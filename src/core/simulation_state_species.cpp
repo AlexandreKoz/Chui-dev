@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1850,6 +1851,42 @@ std::vector<AmrPatchMigrationRecord> SimulationState::packAmrPatchMigrationRecor
         record.temporal_boundary_history_records.push_back(history);
       }
     }
+    // Pass 06: authoritative magnetic face payload of the patch.
+    if (!magnetic_faces.empty()) {
+      bool found = false;
+      for (const MagneticFacePatchRecord& magnetic : magnetic_faces.patches) {
+        if (magnetic.patch_id != record.patch.patch_id) {
+          continue;
+        }
+        const auto count = [](std::uint64_t a, std::uint64_t b, std::uint64_t c) {
+          return checkedIntegralNarrow<std::size_t>(a * b * c, "packAmrPatchMigrationRecords face count");
+        };
+        const std::size_t fx = count(magnetic.nx + 1U, magnetic.ny, magnetic.nz);
+        const std::size_t fy = count(magnetic.nx, magnetic.ny + 1U, magnetic.nz);
+        const std::size_t fz = count(magnetic.nx, magnetic.ny, magnetic.nz + 1U);
+        if (magnetic.flux_x_offset + fx > magnetic_faces.face_flux_x_comoving.size() ||
+            magnetic.flux_y_offset + fy > magnetic_faces.face_flux_y_comoving.size() ||
+            magnetic.flux_z_offset + fz > magnetic_faces.face_flux_z_comoving.size()) {
+          throw std::runtime_error("packAmrPatchMigrationRecords: magnetic record exceeds its face lanes");
+        }
+        record.has_magnetic_faces = true;
+        record.magnetic_record = magnetic;
+        record.magnetic_coefficient_table_sha256 = magnetic_faces.coefficient_table_sha256;
+        const auto slice = [](const std::vector<double>& lane, std::uint64_t offset, std::size_t n) {
+          return std::vector<double>(lane.begin() + static_cast<std::ptrdiff_t>(offset),
+                                     lane.begin() + static_cast<std::ptrdiff_t>(offset + n));
+        };
+        record.magnetic_flux_x_comoving = slice(magnetic_faces.face_flux_x_comoving, magnetic.flux_x_offset, fx);
+        record.magnetic_flux_y_comoving = slice(magnetic_faces.face_flux_y_comoving, magnetic.flux_y_offset, fy);
+        record.magnetic_flux_z_comoving = slice(magnetic_faces.face_flux_z_comoving, magnetic.flux_z_offset, fz);
+        found = true;
+        break;
+      }
+      if (!found && record.patch.cell_count != 0U) {
+        throw std::runtime_error(
+            "packAmrPatchMigrationRecords: magnetized state has no face record for a migrating patch");
+      }
+    }
     records.push_back(std::move(record));
   }
   return records;
@@ -2252,6 +2289,95 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
     }
   }
 
+  // Pass 06 (MHD migration): rebuilt authoritative magnetic layout - kept
+  // records bitwise, outbound records removed, inbound records appended -
+  // validated BEFORE the commit point below.
+  MagneticFaceSoa rebuilt_magnetic{};
+  const bool magnetized = !magnetic_faces.empty() ||
+      std::any_of(commit.inbound_records.begin(), commit.inbound_records.end(),
+                  [](const AmrPatchMigrationRecord& r) { return r.has_magnetic_faces; });
+  if (magnetized) {
+    rebuilt_magnetic.contract = magnetic_faces.contract;
+    rebuilt_magnetic.coefficient_table_sha256 = magnetic_faces.coefficient_table_sha256;
+    rebuilt_magnetic.divergence_max_normalized = magnetic_faces.divergence_max_normalized;
+    for (const AmrPatchMigrationRecord& inbound : commit.inbound_records) {
+      if (!inbound.has_magnetic_faces) {
+        continue;
+      }
+      if (magnetic_faces.empty() && rebuilt_magnetic.coefficient_table_sha256.empty()) {
+        rebuilt_magnetic.coefficient_table_sha256 = inbound.magnetic_coefficient_table_sha256;
+      } else if (inbound.magnetic_coefficient_table_sha256 != rebuilt_magnetic.coefficient_table_sha256) {
+        throw std::invalid_argument(
+            "commitAmrPatchMigration: inbound magnetic patch was produced with a different "
+            "coefficient provider table");
+      }
+    }
+    std::unordered_set<std::uint64_t> removed_ids;
+    for (std::uint32_t patch_index = 0; patch_index < remove_patch.size(); ++patch_index) {
+      if (remove_patch[patch_index] != 0U) {
+        removed_ids.insert(patches.patch_id[patch_index]);
+      }
+    }
+    const auto append = [&](MagneticFacePatchRecord record, std::span<const double> x,
+                            std::span<const double> y, std::span<const double> z) {
+      record.flux_x_offset = rebuilt_magnetic.face_flux_x_comoving.size();
+      record.flux_y_offset = rebuilt_magnetic.face_flux_y_comoving.size();
+      record.flux_z_offset = rebuilt_magnetic.face_flux_z_comoving.size();
+      rebuilt_magnetic.face_flux_x_comoving.insert(rebuilt_magnetic.face_flux_x_comoving.end(), x.begin(), x.end());
+      rebuilt_magnetic.face_flux_y_comoving.insert(rebuilt_magnetic.face_flux_y_comoving.end(), y.begin(), y.end());
+      rebuilt_magnetic.face_flux_z_comoving.insert(rebuilt_magnetic.face_flux_z_comoving.end(), z.begin(), z.end());
+      rebuilt_magnetic.patches.push_back(record);
+    };
+    for (const MagneticFacePatchRecord& record : magnetic_faces.patches) {
+      if (removed_ids.contains(record.patch_id)) {
+        continue;
+      }
+      const std::size_t fx = static_cast<std::size_t>((record.nx + 1ULL) * record.ny * record.nz);
+      const std::size_t fy = static_cast<std::size_t>(record.nx * (record.ny + 1ULL) * record.nz);
+      const std::size_t fz = static_cast<std::size_t>(record.nx * record.ny * (record.nz + 1ULL));
+      append(record,
+             std::span<const double>(magnetic_faces.face_flux_x_comoving).subspan(record.flux_x_offset, fx),
+             std::span<const double>(magnetic_faces.face_flux_y_comoving).subspan(record.flux_y_offset, fy),
+             std::span<const double>(magnetic_faces.face_flux_z_comoving).subspan(record.flux_z_offset, fz));
+    }
+    for (const AmrPatchMigrationRecord& inbound : commit.inbound_records) {
+      if (inbound.patch.cell_count == 0U) {
+        continue;
+      }
+      if (!inbound.has_magnetic_faces) {
+        throw std::invalid_argument(
+            "commitAmrPatchMigration: unmagnetized inbound patch into a magnetized state");
+      }
+      const MagneticFacePatchRecord& r = inbound.magnetic_record;
+      if (r.patch_id != inbound.patch.patch_id || r.nx != inbound.patch.cell_dim_x ||
+          r.ny != inbound.patch.cell_dim_y || r.nz != inbound.patch.cell_dim_z ||
+          inbound.magnetic_flux_x_comoving.size() != (r.nx + 1ULL) * r.ny * r.nz ||
+          inbound.magnetic_flux_y_comoving.size() != r.nx * (r.ny + 1ULL) * r.nz ||
+          inbound.magnetic_flux_z_comoving.size() != r.nx * r.ny * (r.nz + 1ULL)) {
+        throw std::invalid_argument(
+            "commitAmrPatchMigration: inbound magnetic payload does not match its patch geometry");
+      }
+      for (const auto* lane : {&inbound.magnetic_flux_x_comoving, &inbound.magnetic_flux_y_comoving,
+                               &inbound.magnetic_flux_z_comoving}) {
+        if (!std::all_of(lane->begin(), lane->end(), [](double v) { return std::isfinite(v); })) {
+          throw std::invalid_argument("commitAmrPatchMigration: non-finite inbound magnetic face flux");
+        }
+      }
+      append(r, inbound.magnetic_flux_x_comoving, inbound.magnetic_flux_y_comoving,
+             inbound.magnetic_flux_z_comoving);
+    }
+    if (!rebuilt_magnetic.isConsistent()) {
+      throw std::runtime_error("commitAmrPatchMigration: rebuilt magnetic layout is inconsistent");
+    }
+  } else {
+    for (const AmrPatchMigrationRecord& inbound : commit.inbound_records) {
+      if (inbound.has_magnetic_faces) {
+        throw std::invalid_argument(
+            "commitAmrPatchMigration: magnetized inbound patch into an unmagnetized state");
+      }
+    }
+  }
+
   PendingFluxRegisterStore rebuilt_pending_flux_store;
   rebuilt_pending_flux_store.assign(std::move(rebuilt_pending_flux_records));
   AmrTemporalBoundaryHistoryStore rebuilt_temporal_history_store;
@@ -2266,6 +2392,9 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
   gas_cell_identity = std::move(rebuilt_identity);
   pending_flux_registers = std::move(rebuilt_pending_flux_store);
   amr_temporal_boundary_history = std::move(rebuilt_temporal_history_store);
+  if (magnetized) {
+    magnetic_faces = std::move(rebuilt_magnetic);  // pass 06: same commit point
+  }
   bumpCellIndexGeneration();
 }
 

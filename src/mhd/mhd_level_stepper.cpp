@@ -1630,14 +1630,16 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       patch.halo_import.resize(static_cast<std::size_t>(patch.halo.import_doubles), 0.0);
     }
     if (mass_integrals && !m_allocated_mass_integrals) {
-      for (std::size_t axis = 0; axis < 3U; ++axis) {
-        patch.mass_integral[axis].resize(faces[axis], 0.0);
+      for (auto& stage : patch.mass_integral) {
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          stage[axis].resize(faces[axis], 0.0);
+        }
       }
     }
     if (nonideal && !m_allocated_nonideal) {
       // Pass 05 (M05-01): a separate stage-0 gas image exists only when a
       // non-ideal operator can change gas before the ideal SSPRK2 step.
-      patch.stage0_gas.resize(cells);
+      patch.stage0_energy.resize(cells, 0.0);
       patch.energy_rate.resize(cells, 0.0);
       patch.energy_records.resize(g);
     }
@@ -1647,7 +1649,9 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       }
       patch.yjm2_energy.resize(cells, 0.0);
       patch.energy_rate_y0.resize(cells, 0.0);
-      patch.emf_y0.resize(g);
+      if (!rklEmfLentFromSlots()) {
+        patch.emf_y0.resize(g);  // otherwise lent from the slot per RKL2 cycle
+      }
     }
     if (integral && !m_allocated_integral) {
       patch.integral.resize(g);
@@ -1786,8 +1790,10 @@ void MhdLevelStepper::restoreRollback() noexcept {
       }
     }
     if (m_track_mass_integrals) {
-      for (MhdDoubleArray& lane : patch.mass_integral) {
-        lane.fill(0.0);
+      for (auto& stage : patch.mass_integral) {
+        for (MhdDoubleArray& lane : stage) {
+          lane.fill(0.0);
+        }
       }
     }
   }
@@ -1800,12 +1806,9 @@ void MhdLevelStepper::snapshotStage0(bool gas_all_lanes) {
       // restoreRollback() on a retry) and this point only faces are
       // normalized (reconcileFaces never writes gas), so the stage-0 gas
       // image IS the rollback image; no second copy is retained.
-    } else if (gas_all_lanes) {
-      for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
-        copyLane(patch.stage0_gas.lane(lane), patch.binding.gas->lane(lane));
-      }
     } else {
-      copyLane(patch.stage0_gas.totalEnergy(), patch.binding.gas->totalEnergy());
+      // Pass 06: only the energy lane can differ from the rollback image.
+      copyLane(patch.stage0_energy.span(), patch.binding.gas->totalEnergy());
     }
     for (std::size_t axis = 0; axis < 3U; ++axis) {
       copyLane(patch.stage0_faces[axis].span(), faceLane(patch, axis));
@@ -1823,13 +1826,69 @@ void MhdLevelStepper::snapshotStage0(bool gas_all_lanes) {
 }
 
 // magnetic := alpha * stage0 + beta * magnetic   (faces and tracked integral)
-const std::array<MhdDoubleArray, 3>& MhdLevelStepper::faceMassIntegral(std::size_t index) const {
-  return m_local.at(index).mass_integral;
+const std::array<MhdDoubleArray, 3>& MhdLevelStepper::faceMassIntegral(std::size_t index,
+                                                                       std::size_t stage) const {
+  return m_local.at(index).mass_integral.at(stage);
 }
 
 std::span<const double> MhdLevelStepper::stage0GasLane(const PatchRuntime& patch,
                                                       std::size_t lane) const noexcept {
-  return m_stage0_aliases_rollback ? patch.rollback_gas.lane(lane) : patch.stage0_gas.lane(lane);
+  return !m_stage0_aliases_rollback && lane == 4U ? patch.stage0_energy.span()
+                                                  : patch.rollback_gas.lane(lane);
+}
+
+std::span<const double> MhdLevelStepper::stage0Energy(const PatchRuntime& patch) const noexcept {
+  return stage0GasLane(patch, 4U);
+}
+
+bool MhdLevelStepper::rklEmfLentFromSlots() const noexcept {
+  return !m_local.empty() && m_slots.size() == m_local.size();
+}
+
+void MhdLevelStepper::lendRklEmf() {
+  if (!rklEmfLentFromSlots()) {
+    return;
+  }
+  // Verify every lane first: nothing is swapped unless all fit (the y-normal
+  // signal lanes, (n_y+1)(n_z+2)(n_x+2) values, always exceed the edge counts).
+  for (std::size_t index = 0; index < m_local.size(); ++index) {
+    const MhdPatchGeometry& g = m_local[index].binding.geometry;
+    const MhdFaceSignalPatch& signals = m_slots[index].workspace.signals;
+    if (signals.speed_plus[1].ownedCapacityBytes() < mhdAlignedLaneBytes(g.edgeCountX()) ||
+        signals.speed_minus[1].ownedCapacityBytes() < mhdAlignedLaneBytes(g.edgeCountY()) ||
+        signals.induction_correction[1][0].ownedCapacityBytes() <
+            mhdAlignedLaneBytes(g.edgeCountZ())) {
+      throw MhdError(MhdErrorCode::kMemoryBudgetExceeded,
+                     makeContext("mhd_rkl2", "slot signal lanes cannot host the RKL2 L(Y0) EMF"));
+    }
+  }
+  for (std::size_t index = 0; index < m_local.size(); ++index) {
+    PatchRuntime& patch = m_local[index];
+    MhdStageWorkspace& workspace = m_slots[index].workspace;
+    MhdFaceSignalPatch& signals = workspace.signals;
+    patch.emf_y0.exchangeLanes(signals.speed_plus[1], signals.speed_minus[1],
+                               signals.induction_correction[1][0]);
+    signals.nx = signals.ny = signals.nz = 0U;
+    workspace.signals_lent = true;
+    patch.emf_y0.resize(patch.binding.geometry);  // within capacity: no allocation
+  }
+}
+
+void MhdLevelStepper::returnRklEmf() noexcept {
+  if (!rklEmfLentFromSlots()) {
+    return;
+  }
+  for (std::size_t index = 0; index < m_local.size(); ++index) {
+    MhdStageWorkspace& workspace = m_slots[index].workspace;
+    if (!workspace.signals_lent) {
+      continue;
+    }
+    MhdFaceSignalPatch& signals = workspace.signals;
+    m_local[index].emf_y0.exchangeLanes(signals.speed_plus[1], signals.speed_minus[1],
+                                        signals.induction_correction[1][0]);
+    signals.nx = signals.ny = signals.nz = 0U;
+    workspace.signals_lent = false;
+  }
 }
 
 void MhdLevelStepper::combineMagnetic(PatchRuntime& patch, double alpha, double beta) {
@@ -1883,18 +1942,15 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
       // Both outputs are fully overwritten by the kernels (every edge, every
       // boundary face), so the values are bitwise those of the former copy.
       const BorrowedEdgeOutputs borrowed(slot.workspace, patch.emf, &patch.records);
-      // Pass 05 (M03-02): SSPRK2 recurrence of the face mass integral,
-      // I <- beta I + (w / a) F (the stage-0 integral of the ideal step is
-      // zero: no D/H operator moves mass).
+      // Pass 06 (M03-02): stage-resolved face mass, I^(s) = (w / a) F
+      // (stage 0: alpha = 0, w = dt; stage 1: alpha = 1/2, w = dt/2). Each
+      // stage lane is written by exactly one stage evaluation per attempt.
       MhdFaceMassIntegralTarget mass_target{};
+      const std::size_t mass_stage = alpha == 0.0 ? 0U : 1U;
       if (m_track_mass_integrals) {
         for (std::size_t axis = 0; axis < 3U; ++axis) {
-          std::span<double> lane = patch.mass_integral[axis].span();
-          if (beta != 1.0) {
-            for (double& value : lane) {
-              value *= beta;
-            }
-          }
+          std::span<double> lane = patch.mass_integral[mass_stage][axis].span();
+          std::fill(lane.begin(), lane.end(), 0.0);
           mass_target.faces[axis] = lane;
         }
         mass_target.factor = weight / scale_factor;
@@ -1926,7 +1982,7 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
         for (std::size_t axis = 0; axis < 3U; ++axis) {
           const std::size_t t1 = (axis + 1U) % 3U;
           const std::size_t t2 = (axis + 2U) % 3U;
-          std::span<double> lane = patch.mass_integral[axis].span();
+          std::span<double> lane = patch.mass_integral[alpha == 0.0 ? 0U : 1U][axis].span();
           for (std::size_t side = 0; side < 2U; ++side) {
             for (std::size_t b = 0; b < n[t2]; ++b) {
               for (std::size_t a = 0; a < n[t1]; ++a) {
@@ -2076,7 +2132,7 @@ void MhdLevelStepper::explicitNonIdealSubstep(MhdNonIdealOperatorKind kind,
   collective("nonideal.substep2", [&]() {
     for (PatchRuntime& patch : m_local) {
       std::span<double> energy = patch.binding.gas->totalEnergy();
-      const std::span<const double> energy0 = patch.stage0_gas.totalEnergy();
+      const std::span<const double> energy0 = stage0Energy(patch);
       for (std::size_t cell = 0; cell < energy.size(); ++cell) {
         energy[cell] = 0.5 * energy0[cell] + 0.5 * (energy[cell] + h * patch.energy_rate[cell]);
       }
@@ -2110,6 +2166,9 @@ void MhdLevelStepper::rkl2Cycle(const MhdStageContext& sub, std::int32_t stages,
       throw MhdError(MhdErrorCode::kStiffnessBudgetExceeded, std::move(failure));
     }
   };
+  // Pass 06: the RKL2 L(Y_0) EMF borrows idle slot signal lanes for this cycle.
+  lendRklEmf();
+  RollbackGuard rkl_lease([this]() noexcept { returnRklEmf(); });
   snapshotStage0(false);  // Y_0 (energy + faces + integrals)
   require_stable(
       evaluateNonIdealRate(MhdNonIdealOperatorKind::kDiffusion, a_mid, diagnostics, result));
@@ -2118,7 +2177,7 @@ void MhdLevelStepper::rkl2Cycle(const MhdStageContext& sub, std::int32_t stages,
       // Keep L(Y_0) and Y_{j-2} := Y_0.
       copyEdgeField(patch.emf_y0, patch.emf);
       copyLane(patch.energy_rate_y0.span(), patch.energy_rate.span());
-      copyLane(patch.yjm2_energy.span(), patch.stage0_gas.totalEnergy());
+      copyLane(patch.yjm2_energy.span(), stage0Energy(patch));
       for (std::size_t axis = 0; axis < 3U; ++axis) {
         copyLane(patch.yjm2_faces[axis].span(), patch.stage0_faces[axis].span());
       }
@@ -2155,7 +2214,7 @@ void MhdLevelStepper::rkl2Cycle(const MhdStageContext& sub, std::int32_t stages,
         // Y_j = mu Y_{j-1} + nu Y_{j-2} + (1-mu-nu) Y_0 + mu~ tau L(Y_{j-1})
         //       + gamma~ tau L(Y_0); rotate Y_{j-2}.
         std::span<double> energy = patch.binding.gas->totalEnergy();
-        const std::span<const double> energy0 = patch.stage0_gas.totalEnergy();
+        const std::span<const double> energy0 = stage0Energy(patch);
         for (std::size_t cell = 0; cell < energy.size(); ++cell) {
           const double previous = energy[cell];
           energy[cell] = mu * previous + nu * patch.yjm2_energy[cell] + y0_weight * energy0[cell] +
@@ -2438,7 +2497,8 @@ MhdLevelCapacityBreakdown MhdLevelStepper::measuredCapacity() const noexcept {
   std::uint64_t bytes = 0U;
   for (const PatchRuntime& patch : m_local) {
     bytes += patch.halo_import.ownedCapacityBytes() + patch.rollback_gas.ownedCapacityBytes() +
-        patch.stage0_gas.ownedCapacityBytes() + patch.increment.ownedCapacityBytes() +
+        patch.stage0_gas.ownedCapacityBytes() + patch.stage0_energy.ownedCapacityBytes() +
+        patch.increment.ownedCapacityBytes() +
         patch.emf.ownedCapacityBytes() + patch.records.ownedCapacityBytes() +
         patch.energy_rate.ownedCapacityBytes() + patch.energy_records.ownedCapacityBytes() +
         patch.yjm2_energy.ownedCapacityBytes() + patch.energy_rate_y0.ownedCapacityBytes() +
@@ -2530,16 +2590,19 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     std::uint64_t resident = (gas6 + faces3) + faces3 + gas6 + edges3 + gas_records +
         lane(static_cast<std::size_t>(patch.halo.import_doubles));
     if (nonideal) {
-      resident += gas6 + lane(cells) + energy_records;
+      // Pass 06: stage-0 ENERGY lane only (+ rate lane, energy records).
+      resident += lane(cells) + lane(cells) + energy_records;
     }
     if (super) {
-      resident += faces3 + 2U * lane(cells) + edges3;
+      // Pass 06: L(Y_0) EMF lives in the patch's own slot when every patch has
+      // one (single-patch RKL2 reference admission); otherwise level-resident.
+      resident += faces3 + 2U * lane(cells) + (rklEmfLentFromSlots() ? 0U : edges3);
     }
     if (integrals) {
       resident += 2U * edges3 + (super ? edges3 : 0U);
     }
     if (mass_integrals) {
-      resident += faces3;  // pass 05: accepted face mass integrals
+      resident += 2U * faces3;  // pass 06: per-stage accepted face mass integrals
     }
     if (flux_integrals) {
       resident += 3U * gas_records;
@@ -2803,8 +2866,10 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
           }
         }
         if (m_track_mass_integrals) {
-          for (MhdDoubleArray& lane : patch.mass_integral) {
-            lane.fill(0.0);
+          for (auto& stage : patch.mass_integral) {
+            for (MhdDoubleArray& lane : stage) {
+              lane.fill(0.0);
+            }
           }
         }
       }

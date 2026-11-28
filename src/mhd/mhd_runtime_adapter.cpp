@@ -199,6 +199,119 @@ core::MagneticFaceSoa buildMagneticFaceLayout(std::span<const MhdAdapterPatchBin
   return storage;
 }
 
+namespace {
+
+[[nodiscard]] bool removedId(std::span<const std::uint64_t> removed, std::uint64_t id) {
+  return std::find(removed.begin(), removed.end(), id) != removed.end();
+}
+
+}  // namespace
+
+std::uint64_t replacementMagneticFaceBytes(const core::MagneticFaceSoa& old,
+                                           std::span<const std::uint64_t> removed_patch_ids,
+                                           std::span<const MhdInsertedFacePatch> inserted) {
+  std::uint64_t faces = 0U;
+  std::uint64_t records = 0U;
+  for (const core::MagneticFacePatchRecord& record : old.patches) {
+    if (removedId(removed_patch_ids, record.patch_id)) {
+      continue;
+    }
+    const FaceCounts counts = checkedFaceCounts(record.nx, record.ny, record.nz);
+    faces = checkedAdd(faces, checkedAdd(counts.x, checkedAdd(counts.y, counts.z)));
+    ++records;
+  }
+  for (const MhdInsertedFacePatch& patch : inserted) {
+    faces = checkedAdd(faces, static_cast<std::uint64_t>(patch.phi_x.size() + patch.phi_y.size() +
+                                                         patch.phi_z.size()));
+    ++records;
+  }
+  return checkedAdd(faces * sizeof(double), records * sizeof(core::MagneticFacePatchRecord));
+}
+
+core::MagneticFaceSoa replaceMagneticFacePatches(const core::MagneticFaceSoa& old,
+                                                 std::span<const std::uint64_t> removed_patch_ids,
+                                                 std::span<const MhdInsertedFacePatch> inserted) {
+  core::MagneticFaceSoa out{};
+  out.contract = old.contract;
+  out.coefficient_table_sha256 = old.coefficient_table_sha256;
+  out.divergence_max_normalized = old.divergence_max_normalized;
+  FaceCounts total{};
+  std::size_t kept = 0U;
+  for (const core::MagneticFacePatchRecord& record : old.patches) {
+    if (!removedId(removed_patch_ids, record.patch_id)) {
+      const FaceCounts counts = checkedFaceCounts(record.nx, record.ny, record.nz);
+      total.x = checkedAdd(total.x, counts.x);
+      total.y = checkedAdd(total.y, counts.y);
+      total.z = checkedAdd(total.z, counts.z);
+      ++kept;
+    }
+  }
+  for (const MhdInsertedFacePatch& patch : inserted) {
+    const MhdPatchGeometry& g = patch.binding.geometry;
+    if (!g.valid() || patch.phi_x.size() != g.faceCountX() || patch.phi_y.size() != g.faceCountY() ||
+        patch.phi_z.size() != g.faceCountZ()) {
+      throw MhdError(MhdErrorCode::kInvalidField,
+                     adapterContext("mhd_adapter", "inserted magnetic patch face data mismatch"));
+    }
+    total.x = checkedAdd(total.x, g.faceCountX());
+    total.y = checkedAdd(total.y, g.faceCountY());
+    total.z = checkedAdd(total.z, g.faceCountZ());
+  }
+  out.patches.reserve(kept + inserted.size());
+  out.face_flux_x_comoving.reserve(static_cast<std::size_t>(total.x));
+  out.face_flux_y_comoving.reserve(static_cast<std::size_t>(total.y));
+  out.face_flux_z_comoving.reserve(static_cast<std::size_t>(total.z));
+  const auto append = [&](core::MagneticFacePatchRecord record, std::span<const double> x,
+                          std::span<const double> y, std::span<const double> z) {
+    record.flux_x_offset = out.face_flux_x_comoving.size();
+    record.flux_y_offset = out.face_flux_y_comoving.size();
+    record.flux_z_offset = out.face_flux_z_comoving.size();
+    out.face_flux_x_comoving.insert(out.face_flux_x_comoving.end(), x.begin(), x.end());
+    out.face_flux_y_comoving.insert(out.face_flux_y_comoving.end(), y.begin(), y.end());
+    out.face_flux_z_comoving.insert(out.face_flux_z_comoving.end(), z.begin(), z.end());
+    out.patches.push_back(record);
+  };
+  const auto insertAll = [&]() {
+    for (const MhdInsertedFacePatch& patch : inserted) {
+      const MhdPatchGeometry& g = patch.binding.geometry;
+      core::MagneticFacePatchRecord record{};
+      record.patch_id = patch.binding.patch_id;
+      record.geometry_generation = patch.binding.geometry_generation;
+      record.level = patch.binding.level;
+      record.nx = static_cast<std::uint32_t>(g.nx);
+      record.ny = static_cast<std::uint32_t>(g.ny);
+      record.nz = static_cast<std::uint32_t>(g.nz);
+      record.origin_x_comoving = g.origin_x_comoving;
+      record.origin_y_comoving = g.origin_y_comoving;
+      record.origin_z_comoving = g.origin_z_comoving;
+      record.cell_width_x_comoving = g.dx_comoving;
+      record.cell_width_y_comoving = g.dy_comoving;
+      record.cell_width_z_comoving = g.dz_comoving;
+      append(record, patch.phi_x, patch.phi_y, patch.phi_z);
+    }
+  };
+  bool inserted_done = false;
+  for (const core::MagneticFacePatchRecord& record : old.patches) {
+    if (removedId(removed_patch_ids, record.patch_id)) {
+      if (!inserted_done) {
+        insertAll();
+        inserted_done = true;
+      }
+      continue;
+    }
+    const FaceCounts counts = checkedFaceCounts(record.nx, record.ny, record.nz);
+    append(record,
+           std::span<const double>(old.face_flux_x_comoving).subspan(record.flux_x_offset, counts.x),
+           std::span<const double>(old.face_flux_y_comoving).subspan(record.flux_y_offset, counts.y),
+           std::span<const double>(old.face_flux_z_comoving).subspan(record.flux_z_offset, counts.z));
+  }
+  if (!inserted_done) {
+    insertAll();
+  }
+  validateMagneticFaceSoa(out);
+  return out;
+}
+
 void validateMagneticFaceSoa(const core::MagneticFaceSoa& storage) {
   if (!storage.isConsistent()) {
     throw MhdError(MhdErrorCode::kInvalidField,

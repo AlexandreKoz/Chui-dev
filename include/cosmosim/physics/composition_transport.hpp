@@ -142,6 +142,25 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   [[nodiscard]] std::size_t sparseRowsToActivate(const core::SimulationState& state) const;
   CompositionTransportCommitReport commit(core::SimulationState& state) noexcept;
 
+  // Pass 06 (M03-02, stage-consistent SSPRK2 composition). The gas update
+  //   rho^{n+1} = rho^n + (1/2) L(U^n) + (1/2) L(U^(1)),  U^(1) = U^n + L(U^n)
+  // is mirrored for every lane with STAGE donors:
+  //   stage A: M^(1) = M^n + D_A,  D_A = sum_f m_f^(0) X(donor of m_f^(0), M^n)
+  //            (commit as an INTERMEDIATE state: no hydro-mass reconciliation,
+  //            the applied delta D_A is retained),
+  //   stage B: M^{n+1} = M^(1) - D_A/2 + D_B,
+  //            D_B = sum_f (m_f^(1)/2) X(donor of m_f^(1), M^(1)),
+  // i.e. exactly M^n + D_A/2 + D_B = (M^n + M^(1) + 2 D_B)/2, a convex SSPRK2
+  // combination of two forward-Euler donor-cell steps whose donor follows the
+  // sign of EACH stage's accepted face mass flux (flow reversal between stages
+  // is represented, never collapsed into a net transfer).
+  void setIntermediateCommit(bool intermediate) noexcept { m_intermediate = intermediate; }
+  // Delta applied by the last intermediate commit (lanes x rows, row-major
+  // by lane), valid until the next prepare.
+  [[nodiscard]] std::span<const double> retainedDelta() const noexcept { return m_retained; }
+  // Add scale * delta to the prepared delta (before validatePrepared).
+  void addScaledDelta(std::span<const double> delta, double scale);
+
   [[nodiscard]] std::size_t recordCount() const noexcept { return m_records.size(); }
   void reserve(std::size_t records) { m_records.reserve(records); }
   // Records + the lanes x rows delta buffer (phase-resident transport
@@ -180,6 +199,8 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   std::vector<double> m_remote_fractions;
   std::size_t m_remote_lanes = 0U;
   std::vector<RemoteCorrection> m_outbound;
+  bool m_intermediate = false;
+  std::vector<double> m_retained;
 };
 
 }  // namespace cosmosim::physics

@@ -876,6 +876,20 @@ struct AmrPatchMigrationRecord {
   std::vector<GasCellSchedulerMigrationRecord> gas_cell_scheduler_records;
   std::vector<PendingFluxRegisterRecord> pending_flux_register_records;
   std::vector<AmrTemporalBoundaryHistoryRecord> temporal_boundary_history_records;
+  // Pass 06 (MHD migration): the AUTHORITATIVE oriented face fluxes of the
+  // patch travel with its gas as one ownership transaction. Present iff the
+  // source rank holds a magnetic state; the destination refuses a magnetized
+  // inbound patch into an unmagnetized state and vice versa. Face values are
+  // copied bitwise (shared faces are identical on both owners by the
+  // synchronized stepper's reconciliation, so no re-averaging occurs).
+  bool has_magnetic_faces = false;
+  MagneticFacePatchRecord magnetic_record{};
+  // Provider identity of the source layout (restart/bind admission pin), so a
+  // destination that held no magnetic state inherits it exactly.
+  std::string magnetic_coefficient_table_sha256;
+  std::vector<double> magnetic_flux_x_comoving;
+  std::vector<double> magnetic_flux_y_comoving;
+  std::vector<double> magnetic_flux_z_comoving;
 };
 
 struct AmrPatchMigrationCommit {

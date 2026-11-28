@@ -1275,6 +1275,16 @@ if(COSMOSIM_ENABLE_TESTS)
   add_test(NAME integration_mhd_hierarchy_runtime COMMAND test_integration_mhd_hierarchy_runtime)
   set_tests_properties(integration_mhd_hierarchy_runtime PROPERTIES LABELS "mhd;integration")
 
+  # Pass 06 (NOT_RUN): production magnetic lifecycle through the workflow
+  # bridge (magnetized regrid G07/I08, magnetic patch migration commit,
+  # certified face-flux IC import, /MHD/FaceFlux readback).
+  add_executable(test_integration_mhd_production_lifecycle
+    tests/integration/test_mhd_production_lifecycle.cpp)
+  target_include_directories(test_integration_mhd_production_lifecycle PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(test_integration_mhd_production_lifecycle PRIVATE cosmosim_all)
+  add_test(NAME integration_mhd_production_lifecycle COMMAND test_integration_mhd_production_lifecycle)
+  set_tests_properties(integration_mhd_production_lifecycle PROPERTIES LABELS "mhd;integration")
+
   # Pass 04 (NOT_RUN): R-UCT face-consistent edge EMF (M03-08).
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
   target_link_libraries(test_unit_mhd_uct_face_consistency PRIVATE cosmosim_mhd)

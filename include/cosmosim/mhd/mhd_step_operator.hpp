@@ -207,6 +207,9 @@ struct MhdStageWorkspace {
   // `boundary_fluxes`; the owner swaps a patch's own storage in for one
   // evaluation and swaps it back (noexcept) afterwards.
   bool borrows_edge_outputs = false;
+  // Pass 06: three y-normal signal lanes are lent to a patch's RKL2 L(Y_0)
+  // EMF for one RKL2 cycle; resize() must then leave `signals` untouched.
+  bool signals_lent = false;
 
   void resize(const MhdPatchGeometry& geometry, MhdReconstructionMode reconstruction);
   // Allocate every lane ONCE at the layout's count (or keep a larger retained

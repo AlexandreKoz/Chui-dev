@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -71,9 +72,13 @@ struct MhdRestartExpectation {
 // header free of hdf5.h). Validates the storage first (MagneticFaceSoa::
 // isConsistent, finite values); writes flux lanes in <= 8 MiB hyperslabs
 // directly from the canonical lanes (no full mirror copy).
+// Pass 06: `group_path` selects the destination ("/state/mhd" for v26
+// checkpoints, "/MHD/FaceFlux" for the optional v7 science face-flux output;
+// one missing parent group is created).
 void writeMhdRestartGroup(std::int64_t hdf5_file,
                           const core::MagneticFaceSoa& faces,
-                          const MhdRestartGroupMetadata& metadata);
+                          const MhdRestartGroupMetadata& metadata,
+                          std::string_view group_path = "/state/mhd");
 
 // Read and FULLY validate /state/mhd into a fresh MagneticFaceSoa (version,
 // contract, units, table SHA, scale factor, shapes, offsets P+1 monotone from
@@ -83,6 +88,35 @@ void writeMhdRestartGroup(std::int64_t hdf5_file,
 // SimulationState only after every other restart group has also validated.
 [[nodiscard]] core::MagneticFaceSoa readMhdRestartGroup(std::int64_t hdf5_file,
                                                         const MhdRestartExpectation& expected,
-                                                        MhdRestartGroupMetadata* metadata_out);
+                                                        MhdRestartGroupMetadata* metadata_out,
+                                                        std::string_view group_path = "/state/mhd");
+
+// Pass 06 (M03-10): certified oriented face-flux INITIAL CONDITIONS
+// (CHUI-MHD-REF section 10). File contract: root attribute
+//   ic_contract = "chui_mhd_face_flux_ic_v1"
+// and the /state/mhd group of the v26 schema above (same datasets, units
+// "code_comoving_lorentz_heaviside", reference_contract, provider SHA,
+// scale_factor = a_initial). Cell-centred MagneticField datasets are never
+// accepted (any /PartType0/MagneticField or /state/mhd/cell_* dataset is
+// refused). Reading is BOUNDED: the probe reads only the O(P) patch table;
+// the selective reader streams only the requested patches' face ranges in
+// <= 8 MiB hyperslabs. Every selected patch's discrete divergence is checked;
+// geometry/topology/shared-face consistency against the live leaves is the
+// caller's (MhdRuntimeBridge) responsibility.
+inline constexpr std::string_view k_mhd_face_flux_ic_contract = "chui_mhd_face_flux_ic_v1";
+
+struct MhdFaceFluxIcProbe {
+  std::uint64_t patch_count = 0U;
+  std::uint64_t total_faces = 0U;
+  MhdRestartGroupMetadata metadata{};
+};
+
+[[nodiscard]] MhdFaceFluxIcProbe probeMhdFaceFluxInitialConditions(const std::string& path);
+
+// Records of `wanted_patch_ids` (any order, unique) in that order; a wanted id
+// absent from the file throws. `expected` pins contract, provider SHA, a_init.
+[[nodiscard]] core::MagneticFaceSoa readMhdFaceFluxInitialConditions(
+    const std::string& path, const MhdRestartExpectation& expected,
+    std::span<const std::uint64_t> wanted_patch_ids);
 
 }  // namespace cosmosim::io

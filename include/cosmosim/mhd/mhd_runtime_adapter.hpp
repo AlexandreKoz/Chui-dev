@@ -62,6 +62,28 @@ void validateMagneticFaceSoa(const core::MagneticFaceSoa& storage);
 
 [[nodiscard]] MhdPatchGeometry magneticPatchGeometry(const core::MagneticFacePatchRecord& record);
 
+// Pass 06 (M03-07): one patch-level replacement of the authoritative magnetic
+// layout (regrid refine/derefine, migration import/export). Every record whose
+// patch_id is NOT in `removed_patch_ids` is copied with its face data
+// bitwise; the `inserted` records (with their face data, same order) take the
+// position of the first removed record (or are appended). The result is a
+// complete, contiguous, validated layout; `old` is not modified, so the caller
+// commits by a noexcept move only after every other part of its transaction
+// succeeded. Duplicate ids / mismatched face sizes throw before returning.
+struct MhdInsertedFacePatch {
+  MhdAdapterPatchBinding binding{};
+  std::span<const double> phi_x{};
+  std::span<const double> phi_y{};
+  std::span<const double> phi_z{};
+};
+[[nodiscard]] core::MagneticFaceSoa replaceMagneticFacePatches(
+    const core::MagneticFaceSoa& old, std::span<const std::uint64_t> removed_patch_ids,
+    std::span<const MhdInsertedFacePatch> inserted);
+// Exact bytes of the replacement layout (admission before allocation).
+[[nodiscard]] std::uint64_t replacementMagneticFaceBytes(
+    const core::MagneticFaceSoa& old, std::span<const std::uint64_t> removed_patch_ids,
+    std::span<const MhdInsertedFacePatch> inserted);
+
 [[nodiscard]] MhdFaceFluxView makeMagneticFaceView(const core::MagneticFaceSoa& storage,
                                                    const MhdAdapterPatchBinding& binding,
                                                    std::size_t patch_index);
