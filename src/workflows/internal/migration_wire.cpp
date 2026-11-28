@@ -781,6 +781,34 @@ std::vector<std::uint8_t> encodeAmrPatchMigrationRecord(
   for (const auto& history : record.temporal_boundary_history_records) {
     appendTemporalHistoryRecord(out, history);
   }
+  // v6: magnetic face payload (bitwise f64).
+  out.u8(record.has_magnetic_faces ? 1U : 0U);
+  if (record.has_magnetic_faces) {
+    const core::MagneticFacePatchRecord& m = record.magnetic_record;
+    out.u64(static_cast<std::uint64_t>(record.magnetic_coefficient_table_sha256.size()));
+    for (const char c : record.magnetic_coefficient_table_sha256) {
+      out.u8(static_cast<std::uint8_t>(c));
+    }
+    out.u64(m.patch_id);
+    out.u64(m.geometry_generation);
+    out.i32(m.level);
+    out.u32(m.nx);
+    out.u32(m.ny);
+    out.u32(m.nz);
+    for (const double v : {m.origin_x_comoving, m.origin_y_comoving, m.origin_z_comoving,
+                           m.cell_width_x_comoving, m.cell_width_y_comoving,
+                           m.cell_width_z_comoving}) {
+      out.f64(v);
+    }
+    for (const std::vector<double>* lane :
+         {&record.magnetic_flux_x_comoving, &record.magnetic_flux_y_comoving,
+          &record.magnetic_flux_z_comoving}) {
+      out.u64(static_cast<std::uint64_t>(lane->size()));
+      for (const double v : *lane) {
+        out.f64(v);
+      }
+    }
+  }
   return std::move(out).take();
 }
 
@@ -826,6 +854,47 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
       history_count, "amr_patch_temporal_history_count"));
   for (std::uint64_t i = 0U; i < history_count; ++i) {
     record.temporal_boundary_history_records.push_back(readTemporalHistoryRecord(in));
+  }
+  const std::uint8_t magnetic = in.u8("amr_patch_magnetic_flag");
+  if (magnetic > 1U) throw std::runtime_error("AMR patch migration wire magnetic flag is invalid");
+  record.has_magnetic_faces = magnetic == 1U;
+  if (record.has_magnetic_faces) {
+    core::MagneticFacePatchRecord& m = record.magnetic_record;
+    const std::uint64_t sha_length = in.u64("magnetic_sha_length");
+    if (sha_length > 128U) throw std::runtime_error("AMR patch migration wire magnetic SHA is too long");
+    record.magnetic_coefficient_table_sha256.reserve(static_cast<std::size_t>(sha_length));
+    for (std::uint64_t i = 0U; i < sha_length; ++i) {
+      record.magnetic_coefficient_table_sha256.push_back(static_cast<char>(in.u8("magnetic_sha")));
+    }
+    m.patch_id = in.u64("magnetic_patch_id");
+    m.geometry_generation = in.u64("magnetic_geometry_generation");
+    m.level = in.i32("magnetic_level");
+    m.nx = in.u32("magnetic_nx");
+    m.ny = in.u32("magnetic_ny");
+    m.nz = in.u32("magnetic_nz");
+    m.origin_x_comoving = in.f64("magnetic_origin_x");
+    m.origin_y_comoving = in.f64("magnetic_origin_y");
+    m.origin_z_comoving = in.f64("magnetic_origin_z");
+    m.cell_width_x_comoving = in.f64("magnetic_width_x");
+    m.cell_width_y_comoving = in.f64("magnetic_width_y");
+    m.cell_width_z_comoving = in.f64("magnetic_width_z");
+    const std::array<std::uint64_t, 3> expected{
+        (static_cast<std::uint64_t>(m.nx) + 1U) * m.ny * m.nz,
+        static_cast<std::uint64_t>(m.nx) * (m.ny + 1U) * m.nz,
+        static_cast<std::uint64_t>(m.nx) * m.ny * (m.nz + 1U)};
+    std::array<std::vector<double>*, 3> lanes{&record.magnetic_flux_x_comoving,
+                                              &record.magnetic_flux_y_comoving,
+                                              &record.magnetic_flux_z_comoving};
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      const std::uint64_t count = in.u64("magnetic_face_count");
+      if (count != expected[axis] || count > 1'000'000'000ULL) {
+        throw std::runtime_error("AMR patch migration wire magnetic face count mismatch");
+      }
+      lanes[axis]->resize(core::checkedIntegralNarrow<std::size_t>(count, "magnetic_face_count"));
+      for (double& v : *lanes[axis]) {
+        v = in.f64("magnetic_face_flux");
+      }
+    }
   }
   if (!in.atEnd()) throw std::runtime_error("AMR patch migration wire record has trailing bytes");
   return record;
@@ -905,6 +974,18 @@ std::size_t estimateAmrPatchMigrationWireUpperBoundBytes(
   representative.gas_cell_scheduler_records.resize(state.patches.cell_count[local_patch_index]);
   std::size_t bytes = encodeAmrPatchMigrationRecord(representative).size();
   const std::uint64_t patch_id = state.patches.patch_id[local_patch_index];
+  // Pass 06: magnetic face payload (fixed 80 B record header + 3 counts +
+  // 8 B per face), exact for the patch's dimensions.
+  if (!state.magnetic_faces.empty()) {
+    const std::uint64_t nx = state.patches.cell_dim_x[local_patch_index];
+    const std::uint64_t ny = state.patches.cell_dim_y[local_patch_index];
+    const std::uint64_t nz = state.patches.cell_dim_z[local_patch_index];
+    const std::uint64_t faces = (nx + 1U) * ny * nz + nx * (ny + 1U) * nz + nx * ny * (nz + 1U);
+    bytes = core::checkedSizeAdd(
+        bytes, core::checkedIntegralNarrow<std::size_t>(80U + 24U + 8U + 128U + 8U * faces,
+                                                        "magnetic wire bytes"),
+        "AMR migration magnetic wire upper bound");
+  }
   constexpr std::size_t k_pending_flux_wire_bytes = 219U;
   constexpr std::size_t k_temporal_history_fixed_wire_bytes = 50U;
   // 2 identity u64 + 12 conserved endpoint f64 + 2 auxiliary rho*e f64 (v5).
@@ -976,6 +1057,15 @@ std::size_t estimateAmrPatchMigrationDynamicHeapUpperBoundBytes(
           "AMR migration scheduler vector bytes"),
       "AMR migration dynamic heap bytes");
   const std::uint64_t patch_id = state.patches.patch_id[local_patch_index];
+  if (!state.magnetic_faces.empty()) {  // pass 06: three magnetic face vectors
+    const std::uint64_t nx = state.patches.cell_dim_x[local_patch_index];
+    const std::uint64_t ny = state.patches.cell_dim_y[local_patch_index];
+    const std::uint64_t nz = state.patches.cell_dim_z[local_patch_index];
+    const std::uint64_t faces = (nx + 1U) * ny * nz + nx * (ny + 1U) * nz + nx * ny * (nz + 1U);
+    bytes = core::checkedSizeAdd(
+        bytes, core::checkedIntegralNarrow<std::size_t>(8U * faces, "magnetic heap bytes"),
+        "AMR migration magnetic heap bytes");
+  }
   for (const core::PendingFluxRegisterRecord& pending : state.pending_flux_registers.records()) {
     if (pending.coarse_patch_id == patch_id) {
       bytes = core::checkedSizeAdd(

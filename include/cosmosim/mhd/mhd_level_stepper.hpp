@@ -174,9 +174,9 @@ struct MhdLevelAdvanceOptions {
   bool produce_boundary_flux_integrals = false;
   // Pass 05 (M03-02/M04-02): when true, the accepted-interval comoving MASS
   // flux integral of EVERY face of every local patch is produced,
-  //   I_f = sum_stage w_stage F_rho,f / a_stage      (per unit face area)
-  // combined with exactly the SSPRK2 recurrence that acts on the gas (stage 1
-  // I = dt F0/a0; stage 2 I = I/2 + (dt/2) F1/a1). Interior faces come from
+  // PER SSPRK2 STAGE (pass 06): I^(0) = dt F0/a0 and I^(1) = (dt/2) F1/a1
+  // (per unit face area), so the consumer applies stage-specific donors.
+  // Interior faces come from
   // the patch sweep, boundary faces from the owner-RECONCILED records (so a
   // shared face carries one value on both sides and a coarse face equals the
   // sum of its fine faces). mass moved through face f in +axis direction =
@@ -369,7 +369,11 @@ class MhdLevelStepper {
   [[nodiscard]] MhdLevelCapacityBreakdown measuredCapacity() const noexcept;
   // Pass 05 (M03-02): accepted face mass integrals of local patch `index`
   // (valid after an accepted advance with produce_face_mass_integrals).
-  [[nodiscard]] const std::array<MhdDoubleArray, 3>& faceMassIntegral(std::size_t index) const;
+  // Pass 06: stage 0 holds I^(0) = dt F(U^n)/a_n (the FULL first forward-
+  // Euler stage), stage 1 holds I^(1) = (dt/2) F(U^(1))/a_{n+1}; the accepted
+  // gas update is rho^{n+1} - rho^n = -div(I^(0)/2 + I^(1)).
+  [[nodiscard]] const std::array<MhdDoubleArray, 3>& faceMassIntegral(std::size_t index,
+                                                                      std::size_t stage) const;
   // Pass 05 (M03-02): neighbours of every boundary face of local patch
   // `index`, appended in the order (axis, side, t2, t1) with t1/t2 the cyclic
   // successors of axis; `out` is cleared first (caller-admitted storage of
@@ -496,7 +500,11 @@ class MhdLevelStepper {
     // Level-resident synchronized-stage state.
     MhdGasStateSoa rollback_gas{};
     std::array<MhdDoubleArray, 3> rollback_faces{};
-    MhdGasStateSoa stage0_gas{};
+    MhdGasStateSoa stage0_gas{};  // pass 06: never allocated (see stage0_energy)
+    // Pass 06: the D/H operators write ONLY the energy lane (and faces), so the
+    // stage-0 image needs its own energy lane only; rho, momentum and metal
+    // equal the rollback image at every stage-0 snapshot.
+    MhdDoubleArray stage0_energy{};
     std::array<MhdDoubleArray, 3> stage0_faces{};
     MhdGasStateSoa increment{};
     MhdEdgeEmfStorage emf{};
@@ -520,7 +528,8 @@ class MhdLevelStepper {
     MhdBoundaryFaceEnergyFluxes energy_records_y0{};
     MhdBoundaryFaceEnergyFluxes rollback_energy_integral{};
     MhdBoundaryFaceFluxes rollback_gas_integral{};
-    std::array<MhdDoubleArray, 3> mass_integral{};  // pass 05: accepted face mass
+    // Pass 06: accepted face mass per SSPRK2 stage [stage][axis].
+    std::array<std::array<MhdDoubleArray, 3>, 2> mass_integral{};
   };
 
   // Reusable batch workspace (one per active slot).
@@ -624,6 +633,15 @@ class MhdLevelStepper {
   // ideal-only interval, the separate stage-0 image otherwise).
   [[nodiscard]] std::span<const double> stage0GasLane(const PatchRuntime& patch,
                                                       std::size_t lane) const noexcept;
+  [[nodiscard]] std::span<const double> stage0Energy(const PatchRuntime& patch) const noexcept;
+  // Pass 06 (PERF single-patch RKL2 admission): when every local patch has
+  // its own batch slot, the patch's RKL2 L(Y_0) EMF lives in three idle
+  // y-normal signal lanes of that slot for the duration of one RKL2 cycle.
+  [[nodiscard]] bool rklEmfLentFromSlots() const noexcept;
+  // Lend (throws before swapping anything if a lane is too small) / return
+  // (noexcept) the slot lanes.
+  void lendRklEmf();
+  void returnRklEmf() noexcept;
   void combineMagnetic(PatchRuntime& patch, double alpha, double beta);
   void applyCt(PatchRuntime& patch, const MhdEdgeEmfStorage& emf, double weight);
 

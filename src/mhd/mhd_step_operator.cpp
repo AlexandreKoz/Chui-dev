@@ -618,7 +618,8 @@ void MhdStageWorkspace::resize(const MhdPatchGeometry& geometry,
       staggered.tangential_ghost != k_mhd_staggered_tangential_ghost) {
     staggered.resize(geometry.nx, geometry.ny, geometry.nz, k_mhd_staggered_tangential_ghost);
   }
-  if (signals.nx != geometry.nx || signals.ny != geometry.ny || signals.nz != geometry.nz) {
+  if (!signals_lent &&
+      (signals.nx != geometry.nx || signals.ny != geometry.ny || signals.nz != geometry.nz)) {
     signals.resize(geometry);
   }
   if (borrows_edge_outputs) {

@@ -976,12 +976,12 @@ reason. Required/refused combinations:
 | `numerics.global_step_max_retries` | `>= 1` (the global-step transaction owns MHD retries) |
 | `numerics.hierarchical_max_rung` | `0` (one synchronized interval for all leaves) |
 | `numerics.amr_time_stepping`, `mhd_amr.distributed_subcycling` | `synchronized`, `false` (tier `mhd_ref_amr_subcycled` not implemented) |
-| `numerics.amr_regrid_mode` | `off` (magnetic regrid transfer not wired; static 2:1 balanced leaf tiling) |
-| `parallel.decomposition_runtime_rebalance_enabled` with `mpi_ranks_expected > 1` | `false` (magnetic migration payloads not wired) |
+| `numerics.amr_regrid_mode` | any (pass 06: `automatic` applies every refine/derefine as one gas + magnetic transaction, `MhdRuntimeBridge::applyMagnetizedRegridPlan`; patch dimensions must be even; development status, unvalidated) |
+| `parallel.decomposition_runtime_rebalance_enabled` | any (pass 06: AMR patch migration carries the authoritative face fluxes, wire v6; development status, unvalidated) |
 | `numerics.hydro_shadow_enabled` | `false` |
 | `mhd_performance.optional_gpu_backend` | `false` |
 | `mhd_nonideal.coefficient_provider` | `constant` or `table` (`chemistry` refused) |
-| `physics.thermochemistry_backend` | `legacy_cooling` (pass 05: composition TRANSPORT with the accepted MHD mass flux is implemented, unvalidated; the Part-2 SOURCE operators still have no verified MHD total-energy closure, so the selection stays refused) |
+| `physics.thermochemistry_backend` | any (pass 06: Part-2 admitted; stage-consistent SSPRK2 composition transport with stage donors; sources act on the thermal specific energy only; development status, unvalidated) |
 | `observables.enabled`, `instruments.enabled` | `false` (pass 04, M04-02/M04-03: species-dependent products and publication inside `AnalysisHooks` before the global-step transaction commits) |
 | `neutrinos.method` | not `linear_response` (pass 04, M04-01: combined retry of the spectral history unvalidated; `background_only` and `transfer_ratio` are admitted) |
 | `mhd_io.output_divergence_diagnostics` | `true` (pass 04, M03-12: the flux-based `/MHD/Diagnostics` record is mandatory integrity output; `false` is refused at parse time) |
@@ -995,11 +995,12 @@ Fresh-start magnetic seed (`[mhd_io]`, normalized only when `mhd.enabled`):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `initial_field_seed` | `none` | `none` (a v26 checkpoint must supply the field; a fresh start fails closed), `uniform`, `field_loop`, `circular_alfven`, `stochastic`, `magnetized_shock` (pass 05: `B_y = +amplitude` for `x < center_x`, `-amplitude` otherwise; guide field from the uniform part) |
+| `initial_field_seed` | `none` | `none` (a v26 checkpoint must supply the field; a fresh start fails closed), `uniform`, `field_loop`, `circular_alfven`, `stochastic`, `imported_face_flux` (pass 06), `magnetized_shock` (pass 05: `B_y = +amplitude` for `x < center_x`, `-amplitude` otherwise; guide field from the uniform part) |
 | `initial_field_uniform_b_{x,y,z}_comoving` | `0` | Uniform net-flux part `B_c` (normalized code units, `B_c = a_initial^2 B_phys`) |
 | `initial_field_amplitude_comoving` | `0` | Vector-potential mode amplitude |
 | `initial_field_length_comoving` | `0` | Loop radius (`field_loop`) or wavelength (`circular_alfven`); must be `> 0` for those seeds |
 | `initial_field_center_{x,y,z}_comoving` | `0` | Loop centre; `center_x` is the reversal plane of `magnetized_shock` |
+| `initial_field_path` | `""` | Pass 06: certified face-flux IC file (`chui_mhd_face_flux_ic_v1`: root attribute `ic_contract` + the v26 `/state/mhd` schema with `scale_factor = a_initial`); required iff `initial_field_seed = imported_face_flux` |
 | `initial_field_random_seed` | `0` | SplitMix64 seed of the stochastic seed |
 | `initial_field_k_max` | `0` | Stochastic modes `|k| <= k_max (2 pi / L)`, must lie in `[1,64]` for `stochastic` |
 | `initial_field_spectral_index` | `0` | Stochastic amplitude spectral index |
@@ -1029,9 +1030,15 @@ Hermitian half space and projected perpendicular to `k`. Seeding happens once,
 at the legal pre-step boundary `HydroAmrRuntime::initializeMagneticState`
 (TimeCoordinator, before the first retry capture/timestep candidate/output);
 the timestep candidate and `kHydroUpdate` refuse an uninitialized field
-(pass 04, M03-11). `magnetized_shock` is implemented (pass 05); imported
-certified face-flux HDF5 initial conditions (REF section 10) are still NOT
-implemented (no key exists; a fresh start without a seed fails closed).
+(pass 04, M03-11). `magnetized_shock` is implemented (pass 05). Pass 06:
+`imported_face_flux` reads only the patch table plus this rank's leaves in
+8 MiB hyperslabs (admitted first), certifies contract, units, provider SHA,
+`a_initial`, per-patch divergence and full leaf geometry, and installs the
+faces before the strict shared-face check at bind; cell-centred
+`MagneticField` datasets are refused.
+`mhd_io.output_face_flux` (bool, default `false`, pass 06): optional
+authoritative `/MHD/FaceFlux` group in the v7 snapshot (same schema as v26
+`/state/mhd`).
 
 Pass 05 (M05-02) communication budget semantics:
 `mhd_performance.mhd_comm_budget_mib_per_rank` bounds ONE exchange round of the

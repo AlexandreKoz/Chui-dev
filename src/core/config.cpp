@@ -866,9 +866,10 @@ parseInitialConditionMissingFieldPolicy(
   if (lower == "circular_alfven") return MhdInitialFieldSeedConfigMode::kCircularAlfven;
   if (lower == "stochastic") return MhdInitialFieldSeedConfigMode::kStochastic;
   if (lower == "magnetized_shock") return MhdInitialFieldSeedConfigMode::kMagnetizedShock;
+  if (lower == "imported_face_flux") return MhdInitialFieldSeedConfigMode::kImportedFaceFlux;
   throw ConfigError("key 'mhd_io.initial_field_seed': invalid value '" + value +
                     "' (expected none|uniform|field_loop|circular_alfven|stochastic|"
-                    "magnetized_shock)");
+                    "magnetized_shock|imported_face_flux)");
 }
 
 [[nodiscard]] MhdInputProjectionConfigMode parseMhdInputProjectionConfigMode(
@@ -2121,6 +2122,7 @@ struct ConfigKeySpec {
       {"mhd_io.initial_field_format", "face_flux"},
       {"mhd_io.input_projection", "reject"},
       {"mhd_io.output_divergence_diagnostics", "true"},
+      {"mhd_io.output_face_flux", "false"},
       {"mhd_io.initial_field_seed", "none"},
       {"mhd_io.initial_field_uniform_b_x_comoving", "0"},
       {"mhd_io.initial_field_uniform_b_y_comoving", "0"},
@@ -2133,6 +2135,7 @@ struct ConfigKeySpec {
       {"mhd_io.initial_field_random_seed", "0"},
       {"mhd_io.initial_field_k_max", "0"},
       {"mhd_io.initial_field_spectral_index", "0"},
+      {"mhd_io.initial_field_path", ""},
       {"mhd_performance.profile", "workstation_48gib_v01"},
       {"mhd_performance.patch_probe_size", "32"},
       {"mhd_performance.patch_tile_target_cells", "32768"},
@@ -2614,6 +2617,21 @@ void validateMhdConfig(const MhdConfig& mhd) {
         // Amplitude and center_x are finite (checked above); the reversal
         // plane may lie anywhere (outside the box gives a uniform B_y).
         break;
+      case MhdInitialFieldSeedConfigMode::kImportedFaceFlux:
+        if (io.initial_field_path.empty()) {
+          throw ConfigError(
+              "mhd_io.initial_field_path must name a certified face-flux IC file for "
+              "initial_field_seed=imported_face_flux");
+        }
+        if (io.initial_field_format != MhdInitialFieldFormatConfigMode::kFaceFlux) {
+          throw ConfigError("mhd_io.initial_field_format must be face_flux for imported ICs");
+        }
+        break;
+    }
+    if (io.initial_field_seed != MhdInitialFieldSeedConfigMode::kImportedFaceFlux &&
+        !io.initial_field_path.empty()) {
+      throw ConfigError(
+          "mhd_io.initial_field_path is only valid with initial_field_seed=imported_face_flux");
     }
     if (io.initial_field_k_max < 0) {
       throw ConfigError("mhd_io.initial_field_k_max must be >= 0");
@@ -4528,6 +4546,8 @@ class NormalizedConfigStream {
   stream << "input_projection = "
          << mhdInputProjectionConfigModeToString(frozen.config.mhd.io.input_projection)
          << '\n';
+  stream << "output_face_flux = "
+         << (frozen.config.mhd.io.output_face_flux ? "true" : "false") << '\n';
   stream << "output_divergence_diagnostics = "
          << (frozen.config.mhd.io.output_divergence_diagnostics ? "true" : "false")
          << '\n';
@@ -4555,6 +4575,7 @@ class NormalizedConfigStream {
     stream << "initial_field_k_max = " << io.initial_field_k_max << '\n';
     stream << "initial_field_spectral_index = "
            << bridge_number(io.initial_field_spectral_index) << '\n';
+    stream << "initial_field_path = " << io.initial_field_path << '\n';
   }
   stream << "\n[mhd_performance]\n";
   stream << "profile = "
@@ -5118,6 +5139,9 @@ class NormalizedConfigStream {
       entries, consumed, "mhd_io.output_divergence_diagnostics",
       defaultFor("mhd_io.output_divergence_diagnostics")),
       "mhd_io.output_divergence_diagnostics");
+  frozen.config.mhd.io.output_face_flux = parseBool(requireString(
+      entries, consumed, "mhd_io.output_face_flux", defaultFor("mhd_io.output_face_flux")),
+      "mhd_io.output_face_flux");
   {
     MhdConfig::Io& io = frozen.config.mhd.io;
     const auto number = [&](std::string_view key) {
@@ -5143,6 +5167,8 @@ class NormalizedConfigStream {
                       defaultFor("mhd_io.initial_field_k_max")),
         "mhd_io.initial_field_k_max");
     io.initial_field_spectral_index = number("mhd_io.initial_field_spectral_index");
+    io.initial_field_path = requireString(entries, consumed, "mhd_io.initial_field_path",
+                                          defaultFor("mhd_io.initial_field_path"));
   }
   frozen.config.mhd.performance.profile = parseMhdPerformanceProfile(requireString(
       entries, consumed, "mhd_performance.profile",
@@ -6728,6 +6754,7 @@ std::string mhdInitialFieldSeedConfigModeToString(MhdInitialFieldSeedConfigMode 
     case MhdInitialFieldSeedConfigMode::kCircularAlfven: return "circular_alfven";
     case MhdInitialFieldSeedConfigMode::kStochastic: return "stochastic";
     case MhdInitialFieldSeedConfigMode::kMagnetizedShock: return "magnetized_shock";
+    case MhdInitialFieldSeedConfigMode::kImportedFaceFlux: return "imported_face_flux";
   }
   throw ConfigError("unhandled MhdInitialFieldSeedConfigMode enum value during serialization");
 }

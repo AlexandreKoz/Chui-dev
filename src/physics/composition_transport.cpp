@@ -296,6 +296,16 @@ void CompositionFluxAccumulator::addInboundCorrection(
   }
 }
 
+void CompositionFluxAccumulator::addScaledDelta(std::span<const double> delta, double scale) {
+  if (delta.size() != m_delta.size() || !std::isfinite(scale)) {
+    throw std::invalid_argument(
+        "composition transport: stage delta does not match the prepared lane x row layout");
+  }
+  for (std::size_t i = 0; i < delta.size(); ++i) {
+    m_delta[i] += scale * delta[i];
+  }
+}
+
 void CompositionFluxAccumulator::validatePrepared(const core::SimulationState& state) {
   const auto& sidecar = state.gas_composition;
   if (!sidecar.enabled()) {
@@ -397,6 +407,15 @@ CompositionTransportCommitReport CompositionFluxAccumulator::commit(core::Simula
       sidecar.setValue(l, row,
                        std::max(sidecar.value(l, row) + m_delta[l * rows + row], 0.0));
     }
+  }
+  if (m_intermediate) {
+    // Stage-A state of the stage-consistent SSPRK2 update: the hydro cell
+    // mass is the END-of-interval mass, so no reconciliation here; the
+    // applied delta is retained for the stage-B half reversal.
+    m_retained.swap(m_delta);
+    m_delta.clear();
+    m_prepared = false;
+    return report;
   }
   // Reconcile with the hydro cell mass. Differences arise only from the
   // hydro density floor (mass created) or round-off; the correction adds or

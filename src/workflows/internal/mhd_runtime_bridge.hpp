@@ -24,6 +24,8 @@
 #include <string_view>
 #include <vector>
 
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
+#include "cosmosim/amr/amr_production_regrid.hpp"
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
@@ -96,6 +98,13 @@ struct MhdRuntimeTelemetry {
   // Pass 05 (M05-02/MP12): run-wide maximum of the per-interval exchange
   // round communication high water reported by the stepper.
   std::uint64_t communication_peak_bytes = 0U;
+  // Pass 06 (M03-07): magnetized regrid accounting (rank-local, cumulative).
+  std::uint64_t regrid_refinements = 0U;
+  std::uint64_t regrid_derefinements = 0U;
+  std::uint64_t regrid_zero_slope_fallbacks = 0U;
+  double regrid_magnetic_energy_change = 0.0;   // sum of (M_after - M_before)
+  double regrid_thermal_energy_change = 0.0;    // compensating thermal change
+  double regrid_max_divergence = 0.0;
 };
 
 class MhdRuntimeBridge {
@@ -156,9 +165,39 @@ class MhdRuntimeBridge {
   // nothing, physical boundaries use the cell itself as zero-gradient donor.
   // `remote_cell_owner` receives the sorted (gas_cell_id, owner rank) table
   // of every remote cell referenced.
+  // Pass 06 (M03-07/M03-09): PRODUCTION magnetized regrid. Applies every
+  // operation of an admitted rank-local refine/derefine plan as ONE gas +
+  // magnetic transaction per operation:
+  //   refine   parent leaf -> 8 children: divergence-free ratio-two
+  //            prolongation (MhdAmrSynchronizer::prolongFaceFluxes; zero-slope
+  //            fallback), gas copied piecewise-constantly by the AMR owner,
+  //            then per parent cell U_child' = U - (<M_fine> - M_parent) so the
+  //            total gas+magnetic energy of every parent cell is conserved; a
+  //            non-positive U' after the fallback refuses BEFORE any mutation.
+  //   derefine 8 sibling leaves -> parent: exact oriented restriction
+  //            (restrictFaceFluxes, sibling-interface consistency verified),
+  //            gas averaged by the AMR owner, U_parent' = U + (<M_fine> - M_par)
+  //            >= U (convexity: the lost magnetic energy becomes heat).
+  // The candidate magnetic layout is built and validated BEFORE the gas
+  // operation; the magnetic commit is a noexcept move followed by noexcept
+  // thermal updates, so after any exception gas and magnetic state are those
+  // of the last fully committed operation (both consistent). New records carry
+  // the lattice generation used by the directory, so the next bind rebuilds
+  // the global directory, epoch, topology and every communication plan.
+  // Rank-local; the caller agrees failures collectively.
+  [[nodiscard]] amr::ProductionAmrRegridSummary applyMagnetizedRegridPlan(
+      core::SimulationState& state, const amr::ProductionAmrRegridPlan& plan,
+      const amr::ProductionAmrRegridIdWindow& window, const amr::ProductionAmrHydroOptions& options,
+      double scale_factor);
+  // Remote leaves of the bound global directory as AMR descriptors (2:1
+  // balance input of the regrid planner on magnetized runs).
+  [[nodiscard]] std::vector<amr::PatchDescriptor> remoteLeafDescriptors() const;
+
+  // Pass 06: `stage` selects the SSPRK2 stage (0: dt F(U^n)/a_n with donors
+  // at U^n; 1: (dt/2) F(U^(1))/a_{n+1} with donors at the stage-A state).
   [[nodiscard]] std::unique_ptr<physics::CompositionFluxAccumulator> buildCompositionTransfers(
       const core::SimulationState& state,
-      std::vector<std::pair<std::uint64_t, int>>& remote_cell_owner) const;
+      std::vector<std::pair<std::uint64_t, int>>& remote_cell_owner, std::size_t stage) const;
 
  private:
   struct LocalPatch {

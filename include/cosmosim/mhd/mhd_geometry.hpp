@@ -56,6 +56,18 @@ class MhdEdgeEmfStorage final {
   // reallocating. Used to allocate a reusable batch workspace once at its
   // admitted per-lane maximum (no replacement coexistence while growing).
   void reserveLanes(std::size_t count_x, std::size_t count_y, std::size_t count_z);
+  // Pass 06: exchange the three edge lanes with external storage (noexcept
+  // pointer swaps); the storage is left unshaped (default geometry).
+  void exchangeLanes(MhdDoubleArray& x, MhdDoubleArray& y, MhdDoubleArray& z) noexcept {
+    m_emf_x.swap(x);
+    m_emf_y.swap(y);
+    m_emf_z.swap(z);
+    m_geometry = MhdPatchGeometry{};
+  }
+  // Capacity (bytes) of the three lanes.
+  [[nodiscard]] std::array<std::uint64_t, 3> laneCapacityBytes() const noexcept {
+    return {m_emf_x.ownedCapacityBytes(), m_emf_y.ownedCapacityBytes(), m_emf_z.ownedCapacityBytes()};
+  }
   void zero() noexcept;
   [[nodiscard]] const MhdPatchGeometry& geometry() const noexcept { return m_geometry; }
   [[nodiscard]] std::span<double> emfX() noexcept { return m_emf_x.span(); }

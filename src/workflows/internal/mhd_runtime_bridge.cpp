@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -16,6 +17,8 @@
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/stage_transaction.hpp"
 #include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
+#include "cosmosim/io/mhd_restart_state.hpp"
+#include "cosmosim/mhd/mhd_amr.hpp"
 #include "cosmosim/mhd/mhd_initial_conditions.hpp"
 #include "cosmosim/workflows/hydro_amr_runtime.hpp"
 
@@ -26,6 +29,23 @@ constexpr std::uint64_t k_fnv_offset = 1469598103934665603ULL;
 constexpr std::uint64_t k_fnv_prime = 1099511628211ULL;
 constexpr std::size_t k_descriptor_words = 12U;
 constexpr std::uint64_t k_mib = 1024ULL * 1024ULL;
+
+void mix(std::uint64_t& hash, std::uint64_t word) noexcept;
+
+// Lattice digest of one leaf (level, integer origin, cells): the magnetic
+// record geometry generation. Shared by the directory and by every producer
+// of new magnetic records (regrid, migration) so bindFaces always agrees.
+[[nodiscard]] std::uint64_t latticeGeneration(std::int32_t level,
+                                              const std::array<std::int64_t, 3>& origin_cell,
+                                              const std::array<std::int64_t, 3>& cells) noexcept {
+  std::uint64_t generation = k_fnv_offset;
+  mix(generation, static_cast<std::uint64_t>(static_cast<std::int64_t>(level)));
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    mix(generation, static_cast<std::uint64_t>(origin_cell[axis]));
+    mix(generation, static_cast<std::uint64_t>(cells[axis]));
+  }
+  return generation | 1U;
+}
 
 void mix(std::uint64_t& hash, std::uint64_t word) noexcept {
   for (int byte = 0; byte < 8; ++byte) {
@@ -422,13 +442,7 @@ void MhdRuntimeBridge::buildDirectory(const core::SimulationState& state,
         origin_cell[axis] = roundToLattice(
             (d.origin[axis] - domain.origin_comoving[axis]) / spacing[axis], "patch origin");
       }
-      std::uint64_t generation = k_fnv_offset;
-      mix(generation, static_cast<std::uint64_t>(static_cast<std::int64_t>(d.level)));
-      for (std::size_t axis = 0; axis < 3U; ++axis) {
-        mix(generation, static_cast<std::uint64_t>(origin_cell[axis]));
-        mix(generation, static_cast<std::uint64_t>(d.cells[axis]));
-      }
-      generation |= 1U;
+      const std::uint64_t generation = latticeGeneration(d.level, origin_cell, d.cells);
       canonical.push_back({static_cast<std::int64_t>(d.level),
                            static_cast<std::int64_t>(d.patch_id), origin_cell[0], origin_cell[1],
                            origin_cell[2], d.cells[0], d.cells[1], d.cells[2],
@@ -682,6 +696,8 @@ void MhdRuntimeBridge::seedFreshField(core::SimulationState& state, const MhdDom
         potential = mhd::magnetizedShockPotential(io.initial_field_amplitude_comoving,
                                                   io.initial_field_center_x_comoving);
         break;
+      case core::MhdInitialFieldSeedConfigMode::kImportedFaceFlux:
+        break;  // certified face fluxes below; no potential, no uniform part
     }
     // Pass 04 (M03-10): one common geometric edge authority on the composite
     // hierarchy. Every edge line integral is evaluated as the pairwise
@@ -705,12 +721,87 @@ void MhdRuntimeBridge::seedFreshField(core::SimulationState& state, const MhdDom
     // compositeEdgePotential remains available for a future potential without
     // a closed form, with its 2^depth cost forecast.
     double divergence = 0.0;
-    for (std::size_t index = 0; index < m_patches.size(); ++index) {
-      const LocalPatch& patch = m_patches[index];
-      const mhd::MhdAdapterPatchBinding& binding = bindings[index];
-      mhd::MhdFaceFluxMutableView view = mhd::makeMutableMagneticFaceView(storage, binding, index);
-      divergence = std::max(divergence, mhd::seedFaceFlux(patch.geometry, uniform, potential,
-                                                          view.phi_x, view.phi_y, view.phi_z));
+    if (io.initial_field_seed == core::MhdInitialFieldSeedConfigMode::kImportedFaceFlux) {
+      // Pass 06 (M03-10): certified oriented face-flux import. Bounded: the
+      // O(P) table plus only this rank's leaves are read (8 MiB hyperslabs),
+      // admitted before reading. Certified: contract, units, provider SHA,
+      // a_initial, per-patch divergence (reader), and here full geometry and
+      // topology against the live leaves; shared faces are then checked by
+      // the stepper's strict entry consistency at bind. Nothing is projected
+      // from cell-centred data.
+      const io::MhdFaceFluxIcProbe probe = io::probeMhdFaceFluxInitialConditions(io.initial_field_path);
+      if (m_governor != nullptr) {
+        std::uint64_t local_faces = 0U;
+        for (const LocalPatch& patch : m_patches) {
+          local_faces += patch.geometry.faceCountTotal();
+        }
+        seed_table_reservation = m_governor->reserve(
+            core::MemoryClass::kScratchArena,
+            core::checkedMemoryBytesAdd(
+                checkedBytesMultiply(probe.patch_count, 14U * sizeof(std::uint64_t),
+                                     "MHD IC table bytes"),
+                checkedBytesMultiply(local_faces, sizeof(double), "MHD IC face bytes"),
+                "MHD IC bytes"),
+            "mhd_runtime.ic_import");
+        seed_table_reservation.commit();
+      }
+      io::MhdRestartExpectation expected{};
+      expected.reference_contract = std::string(io::k_mhd_restart_reference_contract);
+      expected.coefficient_table_sha256 = storage.coefficient_table_sha256;
+      expected.scale_factor = scale_factor > 0.0 ? scale_factor : 1.0;
+      expected.divergence_tolerance = m_policy.divergence_tolerance;
+      std::vector<std::uint64_t> wanted;
+      wanted.reserve(m_patches.size());
+      for (const LocalPatch& patch : m_patches) {
+        wanted.push_back(patch.patch_id);
+      }
+      const core::MagneticFaceSoa imported =
+          io::readMhdFaceFluxInitialConditions(io.initial_field_path, expected, wanted);
+      for (std::size_t index = 0; index < m_patches.size(); ++index) {
+        const LocalPatch& patch = m_patches[index];
+        const core::MagneticFacePatchRecord& r = imported.patches[index];
+        const mhd::MhdPatchGeometry& g = patch.geometry;
+        bool matches = r.level == patch.level && r.nx == g.nx && r.ny == g.ny && r.nz == g.nz;
+        const std::array<double, 3> width{g.dx_comoving, g.dy_comoving, g.dz_comoving};
+        const std::array<double, 3> origin{g.origin_x_comoving, g.origin_y_comoving,
+                                           g.origin_z_comoving};
+        const std::array<double, 3> r_width{r.cell_width_x_comoving, r.cell_width_y_comoving,
+                                            r.cell_width_z_comoving};
+        const std::array<double, 3> r_origin{r.origin_x_comoving, r.origin_y_comoving,
+                                             r.origin_z_comoving};
+        for (std::size_t axis = 0; axis < 3U && matches; ++axis) {
+          matches = std::abs(r_width[axis] - width[axis]) <= 1.0e-12 * width[axis] &&
+              std::abs(r_origin[axis] - origin[axis]) <=
+                  1.0e-9 * std::max(width[axis], std::abs(origin[axis]));
+        }
+        if (!matches) {
+          fail("initial conditions", "imported face-flux patch " + std::to_string(patch.patch_id) +
+                                         " disagrees with the leaf geometry (level, dims, widths "
+                                         "or origins)");
+        }
+        mhd::MhdFaceFluxMutableView view =
+            mhd::makeMutableMagneticFaceView(storage, bindings[index], index);
+        const auto copy = [&](const core::AlignedVector<double>& lane, std::uint64_t offset,
+                              std::span<double> to) {
+          std::copy(lane.begin() + static_cast<std::ptrdiff_t>(offset),
+                    lane.begin() + static_cast<std::ptrdiff_t>(offset + to.size()), to.begin());
+        };
+        copy(imported.face_flux_x_comoving, r.flux_x_offset, view.phi_x);
+        copy(imported.face_flux_y_comoving, r.flux_y_offset, view.phi_y);
+        copy(imported.face_flux_z_comoving, r.flux_z_offset, view.phi_z);
+        const double normalizer =
+            mhd::magneticDivergenceNormalizer(g, view.phi_x, view.phi_y, view.phi_z);
+        divergence = std::max(divergence, mhd::maxNormalizedFaceDivergence(
+                                              g, view.phi_x, view.phi_y, view.phi_z, normalizer));
+      }
+    } else {
+      for (std::size_t index = 0; index < m_patches.size(); ++index) {
+        const LocalPatch& patch = m_patches[index];
+        const mhd::MhdAdapterPatchBinding& binding = bindings[index];
+        mhd::MhdFaceFluxMutableView view = mhd::makeMutableMagneticFaceView(storage, binding, index);
+        divergence = std::max(divergence, mhd::seedFaceFlux(patch.geometry, uniform, potential,
+                                                            view.phi_x, view.phi_y, view.phi_z));
+      }
     }
     if (!(divergence <= m_policy.divergence_tolerance)) {
       std::ostringstream stream;
@@ -1295,7 +1386,7 @@ void MhdRuntimeBridge::resolveCompositionNeighbours(const core::SimulationState&
 
 std::unique_ptr<physics::CompositionFluxAccumulator> MhdRuntimeBridge::buildCompositionTransfers(
     const core::SimulationState& state,
-    std::vector<std::pair<std::uint64_t, int>>& remote_cell_owner) const {
+    std::vector<std::pair<std::uint64_t, int>>& remote_cell_owner, std::size_t stage) const {
   using Side = physics::CompositionFluxAccumulator::ResolvedSide;
   using Kind = mhd::MhdBoundaryFaceNeighbour::Kind;
   remote_cell_owner.clear();
@@ -1349,7 +1440,7 @@ std::unique_ptr<physics::CompositionFluxAccumulator> MhdRuntimeBridge::buildComp
     const mhd::MhdPatchGeometry& g = patch.geometry;
     const std::array<std::size_t, 3> n{g.nx, g.ny, g.nz};
     const std::array<double, 3> area{g.faceAreaX(), g.faceAreaY(), g.faceAreaZ()};
-    const std::array<mhd::MhdDoubleArray, 3>& integral = m_stepper->faceMassIntegral(index);
+    const std::array<mhd::MhdDoubleArray, 3>& integral = m_stepper->faceMassIntegral(index, stage);
     const auto faceIndex = [&](std::size_t axis, const std::array<std::size_t, 3>& c) {
       return axis == 0U ? g.faceIndexX(c[0], c[1], c[2])
                         : (axis == 1U ? g.faceIndexY(c[0], c[1], c[2]) : g.faceIndexZ(c[0], c[1], c[2]));
@@ -1429,6 +1520,387 @@ std::unique_ptr<physics::CompositionFluxAccumulator> MhdRuntimeBridge::buildComp
   }
   std::sort(remote_cell_owner.begin(), remote_cell_owner.end());
   return flux;
+}
+
+
+// ---------------------------------------------------------------------------
+// Pass 06 (M03-07/M03-09): production magnetized regrid transaction
+// ---------------------------------------------------------------------------
+
+namespace {
+
+[[nodiscard]] mhd::MhdPatchGeometry geometryFromDescriptor(const amr::PatchDescriptor& patch) {
+  mhd::MhdPatchGeometry g{};
+  g.nx = patch.cell_dims[0];
+  g.ny = patch.cell_dims[1];
+  g.nz = patch.cell_dims[2];
+  g.dx_comoving = patch.extent_comov[0] / static_cast<double>(patch.cell_dims[0]);
+  g.dy_comoving = patch.extent_comov[1] / static_cast<double>(patch.cell_dims[1]);
+  g.dz_comoving = patch.extent_comov[2] / static_cast<double>(patch.cell_dims[2]);
+  g.origin_x_comoving = patch.origin_comov[0];
+  g.origin_y_comoving = patch.origin_comov[1];
+  g.origin_z_comoving = patch.origin_comov[2];
+  return g;
+}
+
+[[nodiscard]] double cellMagneticEnergyDensity(const mhd::MhdFaceFluxStorage& faces, std::size_t i,
+                                               std::size_t j, std::size_t k, double a) {
+  const std::array<double, 3> b = faces.cellFieldComoving(i, j, k);
+  return 0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / a;
+}
+
+void copyFaces(const core::MagneticFaceSoa& soa, std::size_t record, mhd::MhdFaceFluxStorage& out) {
+  const core::MagneticFacePatchRecord& r = soa.patches[record];
+  const auto copy = [](std::span<const double> from, std::span<double> to) {
+    std::copy(from.begin(), from.end(), to.begin());
+  };
+  copy(std::span<const double>(soa.face_flux_x_comoving).subspan(r.flux_x_offset, out.fluxX().size()),
+       out.fluxX());
+  copy(std::span<const double>(soa.face_flux_y_comoving).subspan(r.flux_y_offset, out.fluxY().size()),
+       out.fluxY());
+  copy(std::span<const double>(soa.face_flux_z_comoving).subspan(r.flux_z_offset, out.fluxZ().size()),
+       out.fluxZ());
+}
+
+[[nodiscard]] std::size_t recordByPatchId(const core::MagneticFaceSoa& soa, std::uint64_t id) {
+  for (std::size_t r = 0; r < soa.patches.size(); ++r) {
+    if (soa.patches[r].patch_id == id) {
+      return r;
+    }
+  }
+  return soa.patches.size();
+}
+
+[[nodiscard]] std::optional<std::size_t> statePatchRow(const core::SimulationState& state,
+                                                       std::uint64_t id) {
+  for (std::size_t p = 0; p < state.patches.size(); ++p) {
+    if (state.patches.patch_id[p] == id) {
+      return p;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::vector<amr::PatchDescriptor> MhdRuntimeBridge::remoteLeafDescriptors() const {
+  std::vector<amr::PatchDescriptor> out;
+  out.reserve(m_remote.size());
+  for (const mhd::MhdRemotePatchDescriptor& remote : m_remote) {
+    amr::PatchDescriptor patch{};
+    patch.patch_id = remote.patch_id;
+    patch.level = static_cast<std::uint8_t>(remote.level);
+    const double factor = std::ldexp(1.0, -(remote.level - m_level_domain.base_level));
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      const double spacing = m_base_spacing[axis] * factor;
+      patch.origin_comov[axis] =
+          m_level_domain.origin_comoving[axis] + static_cast<double>(remote.origin_cell[axis]) * spacing;
+      patch.extent_comov[axis] = static_cast<double>(remote.cells[axis]) * spacing;
+      patch.cell_dims[axis] = static_cast<std::uint16_t>(remote.cells[axis]);
+    }
+    out.push_back(patch);
+  }
+  return out;
+}
+
+amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
+    core::SimulationState& state, const amr::ProductionAmrRegridPlan& plan,
+    const amr::ProductionAmrRegridIdWindow& window, const amr::ProductionAmrHydroOptions& options,
+    double scale_factor) {
+  amr::ProductionAmrRegridSummary summary{};
+  if (plan.operations.empty()) {
+    return summary;
+  }
+  if (!(scale_factor > 0.0) || !std::isfinite(scale_factor)) {
+    fail("regrid", "invalid scale factor for the magnetized regrid");
+  }
+  if (plan.required_patch_ids > window.patch_id_count ||
+      plan.required_gas_cell_ids > window.gas_cell_id_count) {
+    fail("regrid", "regrid plan exceeds its identity window");
+  }
+  // Lattice of the bound hierarchy (bind precedes every regrid: the
+  // magnetized kHydroUpdate of this step bound it).
+  const auto originCell = [&](std::int32_t level, const std::array<double, 3>& origin) {
+    std::array<std::int64_t, 3> cell{};
+    const double factor = std::ldexp(1.0, -(level - m_level_domain.base_level));
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      cell[axis] = roundToLattice(
+          (origin[axis] - m_level_domain.origin_comoving[axis]) / (m_base_spacing[axis] * factor),
+          "regrid patch origin");
+    }
+    return cell;
+  };
+  const auto binding = [&](std::uint64_t id, std::int32_t level, const mhd::MhdPatchGeometry& g) {
+    mhd::MhdAdapterPatchBinding b{};
+    b.patch_id = id;
+    b.level = level;
+    b.geometry = g;
+    b.geometry_generation = latticeGeneration(
+        level, originCell(level, {g.origin_x_comoving, g.origin_y_comoving, g.origin_z_comoving}),
+        {static_cast<std::int64_t>(g.nx), static_cast<std::int64_t>(g.ny),
+         static_cast<std::int64_t>(g.nz)});
+    return b;
+  };
+  hydro::GasThermodynamicRefreshPolicy refresh{};
+  refresh.adiabatic_index = m_policy.gamma_adiabatic;
+  refresh.scale_factor = scale_factor;
+  refresh.redshift = 1.0 / scale_factor - 1.0;
+  std::uint64_t next_patch_id = window.first_patch_id;
+  std::uint64_t next_gas_cell_id = window.first_gas_cell_id;
+  for (const amr::ProductionAmrRegridOperation& operation : plan.operations) {
+    const amr::PatchDescriptor& target = operation.patch;
+    // Admission of the operation's simultaneous magnetic lifetimes: the
+    // replacement layout coexists with the live one, plus 9 patch-sized face
+    // scratch copies (parent + 8 children) and the per-cell energy deltas.
+    const mhd::MhdPatchGeometry parent_geometry = geometryFromDescriptor(target);
+    const std::uint64_t patch_faces = parent_geometry.faceCountTotal();
+    const std::uint64_t parent_cells = parent_geometry.cellCount();
+    core::MemoryReservation scratch_reservation;
+    core::MemoryReservation layout_reservation;
+    if (m_governor != nullptr) {
+      scratch_reservation = m_governor->reserve(
+          core::MemoryClass::kScratchArena,
+          checkedBytesMultiply(9U * patch_faces + parent_cells, sizeof(double), "MHD regrid scratch"),
+          "mhd_runtime.regrid_scratch");
+      scratch_reservation.commit();
+    }
+    if (operation.kind == amr::AmrRegridOperationKind::kRefine) {
+      const std::size_t record = recordByPatchId(state.magnetic_faces, target.patch_id);
+      if (record == state.magnetic_faces.patches.size()) {
+        fail("regrid", "refined leaf has no magnetic face record");
+      }
+      const auto parent_row_patch = statePatchRow(state, target.patch_id);
+      if (!parent_row_patch.has_value()) {
+        fail("regrid", "refined leaf is absent from the gas patch table");
+      }
+      mhd::MhdFaceFluxStorage parent(parent_geometry);
+      copyFaces(state.magnetic_faces, record, parent);
+      std::array<mhd::MhdFaceFluxStorage, 8> children;
+      for (std::int32_t c = 0; c < 8; ++c) {
+        children[static_cast<std::size_t>(c)] =
+            mhd::MhdFaceFluxStorage(mhd::MhdAmrSynchronizer::childGeometry(parent_geometry, c));
+      }
+      // Thermal admissibility per parent cell, first with MC slopes, then with
+      // the zero-slope fallback; never a floor.
+      std::vector<double> delta_m(parent_cells, 0.0);  // <M_fine> - M_parent (energy density)
+      const std::uint32_t first_row = state.patches.first_cell[*parent_row_patch];
+      const auto attempt = [&](bool zero_slopes) {
+        const mhd::MhdAmrSynchronizer::TransferResult result =
+            mhd::MhdAmrSynchronizer::prolongFaceFluxes(parent_geometry, parent.fluxX(),
+                                                       parent.fluxY(), parent.fluxZ(), children,
+                                                       m_policy.divergence_tolerance, zero_slopes);
+        if (!result.ok) {
+          return false;
+        }
+        m_telemetry.regrid_max_divergence =
+            std::max(m_telemetry.regrid_max_divergence, result.max_cell_divergence_residual);
+        const std::size_t hx = parent_geometry.nx / 2U;
+        const std::size_t hy = parent_geometry.ny / 2U;
+        const std::size_t hz = parent_geometry.nz / 2U;
+        for (std::size_t k = 0; k < parent_geometry.nz; ++k) {
+          for (std::size_t j = 0; j < parent_geometry.ny; ++j) {
+            for (std::size_t i = 0; i < parent_geometry.nx; ++i) {
+              const std::size_t child = (i / hx) + 2U * ((j / hy) + 2U * (k / hz));
+              double fine = 0.0;
+              for (std::size_t s = 0; s < 8U; ++s) {
+                const std::size_t ci = 2U * (i % hx) + (s & 1U);
+                const std::size_t cj = 2U * (j % hy) + ((s >> 1U) & 1U);
+                const std::size_t ck = 2U * (k % hz) + ((s >> 2U) & 1U);
+                fine += cellMagneticEnergyDensity(children[child], ci, cj, ck, scale_factor);
+              }
+              const std::size_t cell = parent_geometry.cellIndex(i, j, k);
+              const double m_parent = cellMagneticEnergyDensity(parent, i, j, k, scale_factor);
+              const double delta = fine / 8.0 - m_parent;
+              const std::uint32_t row = first_row + static_cast<std::uint32_t>(cell);
+              const double thermal =
+                  state.gas_cells.density_code[row] * state.gas_cells.internal_energy_code[row];
+              if (!(thermal - delta > 0.0) || !std::isfinite(delta)) {
+                return false;
+              }
+              delta_m[cell] = delta;
+            }
+          }
+        }
+        return true;
+      };
+      if (parent_geometry.nx % 2U != 0U || parent_geometry.ny % 2U != 0U ||
+          parent_geometry.nz % 2U != 0U) {
+        fail("regrid", "magnetized refinement needs even patch dimensions (ratio-two children)");
+      }
+      if (!attempt(false)) {
+        ++m_telemetry.regrid_zero_slope_fallbacks;
+        if (!attempt(true)) {
+          fail("regrid",
+               "magnetized refinement of leaf " + std::to_string(target.patch_id) +
+                   " would make the thermal energy non-positive even with the zero-slope "
+                   "prolongation; refinement refused before any mutation");
+        }
+      }
+      std::vector<std::uint64_t> removed{target.patch_id};
+      std::vector<mhd::MhdInsertedFacePatch> inserted;
+      inserted.reserve(8U);
+      for (std::size_t c = 0; c < 8U; ++c) {
+        mhd::MhdInsertedFacePatch patch{};
+        patch.binding = binding(next_patch_id + c, static_cast<std::int32_t>(target.level) + 1,
+                                children[c].geometry());
+        patch.phi_x = children[c].fluxX();
+        patch.phi_y = children[c].fluxY();
+        patch.phi_z = children[c].fluxZ();
+        inserted.push_back(patch);
+      }
+      if (m_governor != nullptr) {
+        layout_reservation = m_governor->reserve(
+            core::MemoryClass::kCanonicalPersistent,
+            mhd::replacementMagneticFaceBytes(state.magnetic_faces, removed, inserted),
+            "mhd_runtime.regrid_layout");
+        layout_reservation.commit();
+      }
+      core::MagneticFaceSoa candidate =
+          mhd::replaceMagneticFacePatches(state.magnetic_faces, removed, inserted);
+      double magnetic_after = 0.0;  // net magnetic energy change of the operation
+      const double parent_volume = parent_geometry.cellVolume();
+      for (std::size_t cell = 0; cell < parent_cells; ++cell) {
+        magnetic_after += delta_m[cell] * parent_volume;
+      }
+      // Gas operation (atomic candidate commit inside the AMR owner).
+      const auto diagnostics = amr::refineProductionPatchInSimulationState(
+          state, target, next_patch_id, next_gas_cell_id, options);
+      // Commit point: noexcept move, then noexcept thermal reallocation of
+      // every child cell (children copy the parent state piecewise-constantly).
+      state.magnetic_faces = std::move(candidate);
+      for (std::size_t c = 0; c < 8U; ++c) {
+        const auto child_row = statePatchRow(state, next_patch_id + c);
+        if (!child_row.has_value()) {
+          continue;  // cannot happen after a successful refine commit
+        }
+        const mhd::MhdPatchGeometry& g = children[c].geometry();
+        const std::uint32_t first = state.patches.first_cell[*child_row];
+        for (std::size_t k = 0; k < g.nz; ++k) {
+          for (std::size_t j = 0; j < g.ny; ++j) {
+            for (std::size_t i = 0; i < g.nx; ++i) {
+              const std::size_t pi = (c & 1U) * (g.nx / 2U) + i / 2U;
+              const std::size_t pj = ((c >> 1U) & 1U) * (g.ny / 2U) + j / 2U;
+              const std::size_t pk = ((c >> 2U) & 1U) * (g.nz / 2U) + k / 2U;
+              const double delta = delta_m[parent_geometry.cellIndex(pi, pj, pk)];
+              const std::uint32_t row = first + static_cast<std::uint32_t>(g.cellIndex(i, j, k));
+              state.gas_cells.internal_energy_code[row] -= delta / state.gas_cells.density_code[row];
+              (void)hydro::refreshGasThermodynamicCell(state, row, refresh);
+            }
+          }
+        }
+      }
+      m_telemetry.regrid_magnetic_energy_change += magnetic_after;
+      m_telemetry.regrid_thermal_energy_change -= magnetic_after;
+      ++m_telemetry.regrid_refinements;
+      next_patch_id += operation.new_patch_ids;
+      next_gas_cell_id += operation.new_gas_cell_ids;
+      ++summary.applied_refinements;
+      summary.created_gas_cells += diagnostics.created_gas_cell_count;
+      summary.retired_gas_cells += diagnostics.retired_gas_cell_count;
+      summary.mass_change_code += diagnostics.conserved_mass_after - diagnostics.conserved_mass_before;
+      summary.total_energy_change_code +=
+          diagnostics.conserved_total_energy_after - diagnostics.conserved_total_energy_before;
+      continue;
+    }
+    // Derefine: the eight local siblings of the reconstructed parent.
+    std::array<std::size_t, 8> sibling_record{};
+    std::array<std::uint64_t, 8> sibling_id{};
+    std::array<bool, 8> found{};
+    for (std::size_t p = 0; p < state.patches.size(); ++p) {
+      if (state.patches.parent_patch_id[p] != target.patch_id ||
+          state.patches.morton_key[p] < target.morton_key * 8U + 1U) {
+        continue;
+      }
+      const std::uint64_t octant = state.patches.morton_key[p] - target.morton_key * 8U - 1U;
+      if (octant >= 8U) {
+        continue;
+      }
+      const std::size_t record = recordByPatchId(state.magnetic_faces, state.patches.patch_id[p]);
+      if (record == state.magnetic_faces.patches.size()) {
+        fail("regrid", "derefined sibling has no magnetic face record");
+      }
+      sibling_record[octant] = record;
+      sibling_id[octant] = state.patches.patch_id[p];
+      found[octant] = true;
+    }
+    if (!std::all_of(found.begin(), found.end(), [](bool f) { return f; })) {
+      fail("regrid", "derefinement needs all eight local siblings with magnetic records");
+    }
+    std::array<mhd::MhdFaceFluxStorage, 8> children;
+    std::array<double, 8> sibling_volume{};
+    for (std::size_t c = 0; c < 8U; ++c) {
+      const mhd::MhdPatchGeometry g =
+          mhd::magneticPatchGeometry(state.magnetic_faces.patches[sibling_record[c]]);
+      children[c] = mhd::MhdFaceFluxStorage(g);
+      copyFaces(state.magnetic_faces, sibling_record[c], children[c]);
+      sibling_volume[c] = g.cellVolume();
+    }
+    mhd::MhdFaceFluxStorage parent(parent_geometry);
+    mhd::MhdAmrSynchronizer::restrictFaceFluxes(parent_geometry, parent.fluxX(), parent.fluxY(),
+                                                parent.fluxZ(), children);
+    std::vector<double> delta_m(parent_cells, 0.0);  // M_parent - <M_fine> (<= 0)
+    const std::size_t hx = parent_geometry.nx / 2U;
+    const std::size_t hy = parent_geometry.ny / 2U;
+    const std::size_t hz = parent_geometry.nz / 2U;
+    double magnetic_change = 0.0;
+    for (std::size_t k = 0; k < parent_geometry.nz; ++k) {
+      for (std::size_t j = 0; j < parent_geometry.ny; ++j) {
+        for (std::size_t i = 0; i < parent_geometry.nx; ++i) {
+          const std::size_t child = (i / hx) + 2U * ((j / hy) + 2U * (k / hz));
+          double fine = 0.0;
+          for (std::size_t s = 0; s < 8U; ++s) {
+            fine += cellMagneticEnergyDensity(children[child], 2U * (i % hx) + (s & 1U),
+                                              2U * (j % hy) + ((s >> 1U) & 1U),
+                                              2U * (k % hz) + ((s >> 2U) & 1U), scale_factor);
+          }
+          const std::size_t cell = parent_geometry.cellIndex(i, j, k);
+          delta_m[cell] = cellMagneticEnergyDensity(parent, i, j, k, scale_factor) - fine / 8.0;
+          magnetic_change += delta_m[cell] * parent_geometry.cellVolume();
+        }
+      }
+    }
+    (void)sibling_volume;
+    std::vector<std::uint64_t> removed(sibling_id.begin(), sibling_id.end());
+    std::vector<mhd::MhdInsertedFacePatch> inserted(1U);
+    inserted[0].binding = binding(target.patch_id, static_cast<std::int32_t>(target.level),
+                                  parent_geometry);
+    inserted[0].phi_x = parent.fluxX();
+    inserted[0].phi_y = parent.fluxY();
+    inserted[0].phi_z = parent.fluxZ();
+    if (m_governor != nullptr) {
+      layout_reservation = m_governor->reserve(
+          core::MemoryClass::kCanonicalPersistent,
+          mhd::replacementMagneticFaceBytes(state.magnetic_faces, removed, inserted),
+          "mhd_runtime.regrid_layout");
+      layout_reservation.commit();
+    }
+    core::MagneticFaceSoa candidate =
+        mhd::replaceMagneticFacePatches(state.magnetic_faces, removed, inserted);
+    const auto diagnostics = amr::derefineProductionPatchInSimulationState(
+        state, target, next_gas_cell_id, options);
+    state.magnetic_faces = std::move(candidate);
+    if (const auto parent_row = statePatchRow(state, target.patch_id); parent_row.has_value()) {
+      const std::uint32_t first = state.patches.first_cell[*parent_row];
+      for (std::size_t cell = 0; cell < parent_cells; ++cell) {
+        const std::uint32_t row = first + static_cast<std::uint32_t>(cell);
+        state.gas_cells.internal_energy_code[row] -= delta_m[cell] / state.gas_cells.density_code[row];
+        (void)hydro::refreshGasThermodynamicCell(state, row, refresh);
+      }
+    }
+    m_telemetry.regrid_magnetic_energy_change += magnetic_change;
+    m_telemetry.regrid_thermal_energy_change -= magnetic_change;
+    ++m_telemetry.regrid_derefinements;
+    next_gas_cell_id += operation.new_gas_cell_ids;
+    ++summary.applied_derefinements;
+    summary.created_gas_cells += diagnostics.created_gas_cell_count;
+    summary.retired_gas_cells += diagnostics.retired_gas_cell_count;
+    summary.mass_change_code += diagnostics.conserved_mass_after - diagnostics.conserved_mass_before;
+    summary.total_energy_change_code +=
+        diagnostics.conserved_total_energy_after - diagnostics.conserved_total_energy_before;
+  }
+  // The next bind rebuilds directory, epoch, topology and exchange plans.
+  m_stepper.reset();
+  return summary;
 }
 
 }  // namespace cosmosim::workflows::internal

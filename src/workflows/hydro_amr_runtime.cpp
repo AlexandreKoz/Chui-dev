@@ -1133,36 +1133,63 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       m_mhd->setCompositionTransport(composition_transport);
       m_mhd->advance(context, magnetizedDomain(context.state), m_temperature_k_per_internal_energy_code);
       if (composition_transport) {
-        std::unique_ptr<physics::CompositionFluxAccumulator> mhd_composition;
-        std::vector<std::pair<std::uint64_t, int>> mhd_remote_cell_owner;
-        core::MemoryReservation mhd_composition_reservation;
-        std::exception_ptr composition_failure;
-        try {
-          if (context.state.gas_composition.enabled()) {
-            if (m_memory_governor != nullptr) {
-              mhd_composition_reservation = m_memory_governor->reserve(
-                  core::MemoryClass::kPhaseResident,
-                  physics::CompositionFluxAccumulator::deltaBufferBytes(
-                      context.state.gas_composition.laneCount(), context.state.cells.size()),
-                  "mhd.composition_transport.delta_buffer");
+        // Pass 06 (M03-02): stage-consistent SSPRK2 composition (stage donors,
+        // see CompositionFluxAccumulator::setIntermediateCommit). Stage A
+        // commits M^(1) on every rank (intermediate, no hydro reconciliation);
+        // stage B uses donor fractions of M^(1) (local and exchanged remote)
+        // and removes half of the retained stage-A delta before validation.
+        const bool distributed = m_mpi_context.isEnabled() && m_mpi_context.worldSize() > 1;
+        std::unique_ptr<physics::CompositionFluxAccumulator> stage_a;
+        for (std::size_t stage = 0; stage < 2U; ++stage) {
+          std::unique_ptr<physics::CompositionFluxAccumulator> mhd_composition;
+          std::vector<std::pair<std::uint64_t, int>> mhd_remote_cell_owner;
+          core::MemoryReservation mhd_composition_reservation;
+          std::exception_ptr composition_failure;
+          try {
+            if (context.state.gas_composition.enabled()) {
+              if (m_memory_governor != nullptr) {
+                // Current delta + the retained stage-A delta coexist in stage B.
+                mhd_composition_reservation = m_memory_governor->reserve(
+                    core::MemoryClass::kPhaseResident,
+                    (stage == 0U ? 1U : 2U) *
+                        physics::CompositionFluxAccumulator::deltaBufferBytes(
+                            context.state.gas_composition.laneCount(), context.state.cells.size()),
+                    "mhd.composition_transport.delta_buffer");
+              }
+              mhd_composition =
+                  m_mhd->buildCompositionTransfers(context.state, mhd_remote_cell_owner, stage);
+              mhd_composition->setIntermediateCommit(stage == 0U);
             }
-            mhd_composition = m_mhd->buildCompositionTransfers(context.state, mhd_remote_cell_owner);
+          } catch (...) {
+            composition_failure = std::current_exception();
           }
-        } catch (...) {
-          composition_failure = std::current_exception();
-        }
-        m_mpi_context.rethrowCollectivePreparationFailure(composition_failure,
-                                                          "MHD composition transfer records");
-        if (m_mpi_context.isEnabled() && m_mpi_context.worldSize() > 1) {
-          completeDistributedCompositionTransport(context, mhd_composition.get(),
-                                                  mhd_remote_cell_owner);
-        } else if (mhd_composition != nullptr) {
-          mhd_composition->prepare(context.state);
-          admitCompositionSparseActivation(context.state, *mhd_composition, m_memory_governor,
-                                           "mhd.composition_transport.adaptive_chemistry_rows");
-          m_last_composition_transport = mhd_composition->commit(context.state);
-          (void)physics::synchronizeMetalMirrorFromComposition(context.state,
-                                                               std::span<const std::uint32_t>{});
+          m_mpi_context.rethrowCollectivePreparationFailure(composition_failure,
+                                                            "MHD composition transfer records");
+          const std::span<const double> subtract =
+              stage == 1U && stage_a != nullptr ? stage_a->retainedDelta() : std::span<const double>{};
+          if (distributed) {
+            completeDistributedCompositionTransport(context, mhd_composition.get(),
+                                                    mhd_remote_cell_owner, subtract, -0.5,
+                                                    /*intermediate=*/stage == 0U);
+          } else if (mhd_composition != nullptr) {
+            mhd_composition->prepareDeferred(context.state);
+            if (!subtract.empty()) {
+              mhd_composition->addScaledDelta(subtract, -0.5);
+            }
+            mhd_composition->validatePrepared(context.state);
+            admitCompositionSparseActivation(context.state, *mhd_composition, m_memory_governor,
+                                             "mhd.composition_transport.adaptive_chemistry_rows");
+            const physics::CompositionTransportCommitReport report =
+                mhd_composition->commit(context.state);
+            if (stage == 1U) {
+              m_last_composition_transport = report;
+              (void)physics::synchronizeMetalMirrorFromComposition(context.state,
+                                                                   std::span<const std::uint32_t>{});
+            }
+          }
+          if (stage == 0U) {
+            stage_a = std::move(mhd_composition);
+          }
         }
       }
       // PERF section 13 telemetry into the existing counters.json registry
@@ -1205,6 +1232,33 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         counters.addCount("mhd_hlle_fallback_faces_attempted",
                           last.ideal_attempted.hlle_fallback_faces);
         counters.setCount("mhd_hierarchy_generation", m_mhd->hierarchyGeneration());
+      }
+      // Pass 06 (M03-07): dynamic magnetized AMR at the synchronized hierarchy
+      // boundary of the ACCEPTED interval (after the gas store and the
+      // composition commit, no pending registers: the synchronized stepper
+      // reconciles every stage). Planning, identity windows and failure
+      // agreement are the production regrid owner's; the bridge applies the
+      // plan as gas + magnetic transactions and forces a rebind.
+      if (m_config.numerics.amr_regrid_mode == core::AmrRegridConfigMode::kAutomatic) {
+        amr::ProductionAmrHydroOptions mhd_regrid_options{};
+        mhd_regrid_options.physical_boundary_kind =
+            hydroBoundaryKindFromModePolicy(m_mode_policy.hydro_boundary);
+        mhd_regrid_options.adiabatic_index = k_gamma_adiabatic;
+        mhd_regrid_options.density_floor = m_config.numerics.hydro_density_floor_code;
+        mhd_regrid_options.pressure_floor = m_config.numerics.hydro_pressure_floor_code;
+        mhd_regrid_options.state_time_code = context.integrator_state.current_time_code;
+        mhd_regrid_options.ghost_fill_time_code = context.integrator_state.current_time_code;
+        mhd_regrid_options.regrid_memory_governor = m_memory_governor;
+        std::vector<amr::PatchDescriptor> mhd_remote_leaves;
+        std::exception_ptr leaves_failure;
+        try {
+          mhd_remote_leaves = m_mhd->remoteLeafDescriptors();
+        } catch (...) {
+          leaves_failure = std::current_exception();
+        }
+        m_mpi_context.rethrowCollectivePreparationFailure(leaves_failure,
+                                                          "MHD regrid remote leaf table");
+        runAutomaticAmrRegrid(context, mhd_regrid_options, mhd_remote_leaves);
       }
       // Same compatibility-mirror contract as the production AMR hydro path.
       internal::synchronizeParentParticleCompatibilityMirrors(
@@ -4725,7 +4779,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   void completeDistributedCompositionTransport(
       core::StepContext& context,
       physics::CompositionFluxAccumulator* composition_flux,
-      std::span<const std::pair<std::uint64_t, int>> remote_cell_owner) {
+      std::span<const std::pair<std::uint64_t, int>> remote_cell_owner,
+      std::span<const double> subtract_delta = {}, double subtract_scale = 0.0,
+      bool intermediate = false) {
     const int rank = m_mpi_context.worldRank();
     const auto ownerOf = [&](std::uint64_t id) {
       const auto it = std::lower_bound(remote_cell_owner.begin(), remote_cell_owner.end(),
@@ -4881,6 +4937,10 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
             context.state, inbound_corrections.gas_cell_id[i], inbound_corrections.lanesOf(i));
       }
       if (composition_flux != nullptr) {
+        // Pass 06: stage-B half reversal of the retained stage-A delta.
+        if (!subtract_delta.empty()) {
+          composition_flux->addScaledDelta(subtract_delta, subtract_scale);
+        }
         composition_flux->validatePrepared(context.state);
         admitCompositionSparseActivation(
             context.state, *composition_flux, m_memory_governor,
@@ -4889,8 +4949,11 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     } catch (...) { failure = std::current_exception(); }
     m_mpi_context.rethrowCollectivePreparationFailure(failure, "distributed composition validation");
     if (composition_flux != nullptr) {
-      m_last_composition_transport = composition_flux->commit(context.state);
-      (void)physics::synchronizeMetalMirrorFromComposition(context.state, std::span<const std::uint32_t>{});
+      const physics::CompositionTransportCommitReport report = composition_flux->commit(context.state);
+      if (!intermediate) {
+        m_last_composition_transport = report;
+        (void)physics::synchronizeMetalMirrorFromComposition(context.state, std::span<const std::uint32_t>{});
+      }
     }
   }
 
@@ -5620,8 +5683,13 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     amr::ProductionAmrRegridSummary summary;
     failure = nullptr;
     try {
-      summary = amr::applyProductionAmrRegridPlan(
-          context.state, plan, window, amr_options);
+      // Pass 06 (M03-07): magnetized runs apply the SAME admitted plan as one
+      // gas + magnetic transaction per operation (bridge owner).
+      summary = m_mhd != nullptr
+          ? m_mhd->applyMagnetizedRegridPlan(
+                context.state, plan, window, amr_options,
+                context.timeline_step.cosmological ? context.timeline_step.scale_factor_end : 1.0)
+          : amr::applyProductionAmrRegridPlan(context.state, plan, window, amr_options);
     } catch (...) {
       failure = std::current_exception();
     }

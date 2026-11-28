@@ -590,7 +590,13 @@ Status: source-implemented in pass 02, UNVALIDATED (no build or run).
   `MagneticEnergyComoving`, `ScaleFactor`, `ExactRestartAuthority = false`).
   The field is derived in bounded chunks (no full-population mirror); native
   values are never labelled as an external dialect's magnetic field. v7 is not
-  exact restart authority.
+  exact restart authority. Pass 06: when `mhd_io.output_face_flux = true` the
+  v7 file additionally carries `/MHD/FaceFlux`, the authoritative oriented
+  face fluxes in exactly the v26 `/state/mhd` group schema (patch table,
+  offset tables, `face_flux_{x,y,z}_comoving`, contract/units/SHA/scale-factor
+  attributes, `empty_rank` marker on ranks without leaves); additive and
+  optional, absent by default, so v7 files without it are unchanged. Readable
+  with `io::readMhdRestartGroup(..., "/MHD/FaceFlux")`.
 
 ## CHUI-RT-BH-AGN-REF-v1 (pass 01, UNVALIDATED)
 

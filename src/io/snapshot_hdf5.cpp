@@ -33,6 +33,7 @@
 #include "io/internal/transactional_file.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/io/mhd_restart_state.hpp"
 #include "cosmosim/core/governed_scratch_arena.hpp"
 #include "io/internal/sidecar_row_lookup.hpp"
 #include "core/internal/sha256.hpp"
@@ -1370,6 +1371,19 @@ void writeScienceSnapshotHdf5(
     writeScalarDoubleAttribute(diagnostics.get(), "ScaleFactor", a_snapshot);
     writeScalarStringAttribute(diagnostics.get(), "ExactRestartAuthority",
                                "false (use cosmosim_restart_v26 /state/mhd)");
+    // Pass 06 (M03-12): typed optional authoritative face-flux output. The
+    // canonical lanes are streamed in <= 8 MiB hyperslabs (no mirror copy);
+    // a rank without leaves writes the marked empty group.
+    if (mhd.io.output_face_flux) {
+      io::MhdRestartGroupMetadata face_metadata{};
+      face_metadata.reference_contract = std::string(io::k_mhd_restart_reference_contract);
+      face_metadata.coefficient_table_sha256 = state.magnetic_faces.coefficient_table_sha256;
+      face_metadata.divergence_max_norm = state.magnetic_faces.divergence_max_normalized;
+      face_metadata.scale_factor = a_snapshot;
+      face_metadata.allow_empty_rank = true;
+      io::writeMhdRestartGroup(static_cast<std::int64_t>(file.get()), state.magnetic_faces,
+                               face_metadata, "/MHD/FaceFlux");
+    }
   }
   writeScalarStringAttribute(
       header_group.get(), "CHUISnapshotDialect",

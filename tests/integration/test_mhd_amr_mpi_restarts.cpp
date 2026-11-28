@@ -478,9 +478,11 @@ void testConfigAndCapabilityAdmission() {
     cosmosim::core::SimulationConfig composition = supported.config;
     composition.physics.thermochemistry_backend =
         cosmosim::core::ThermochemistryBackendMode::kFixedHybrid;
+    // Pass 06: Part-2 thermochemistry is admitted with MHD (stage-consistent
+    // composition transport + thermal-energy-only sources).
     CHUI_REQUIRE(cosmosim::workflows::mhdProductionDispatchRefusal(
                      composition, cosmosim::core::ModePolicy{})
-                     .find("thermochemistry_backend") != std::string::npos);
+                     .find("thermochemistry_backend") == std::string::npos);
     cosmosim::core::SimulationConfig observables = supported.config;
     observables.extended.observables.enabled = true;
     CHUI_REQUIRE(cosmosim::workflows::mhdProductionDispatchRefusal(

@@ -779,7 +779,7 @@ std::uint64_t expectedSlotSignalBytes(const std::array<std::int64_t, 3>& c, bool
 // Independent expected level-resident bytes of one patch (periodic domain:
 // no boundary-flux integrals).
 std::uint64_t expectedResidentBytes(const std::array<std::int64_t, 3>& c, bool nonideal,
-                                    bool super) {
+                                    bool super, bool rkl_emf_in_slot) {
   const auto nx = static_cast<std::uint64_t>(c[0]);
   const auto ny = static_cast<std::uint64_t>(c[1]);
   const auto nz = static_cast<std::uint64_t>(c[2]);
@@ -800,10 +800,10 @@ std::uint64_t expectedResidentBytes(const std::array<std::int64_t, 3>& c, bool n
   // only with a non-ideal operator).
   std::uint64_t bytes = (gas6 + faces3) + faces3 + gas6 + edges3 + gas_records;
   if (nonideal) {
-    bytes += gas6 + testLane(cells) + energy_records;
+    bytes += 2U * testLane(cells) + energy_records;  // pass 06: stage-0 energy lane + rate
   }
   if (super) {
-    bytes += faces3 + 2U * testLane(cells) + edges3;
+    bytes += faces3 + 2U * testLane(cells) + (rkl_emf_in_slot ? 0U : edges3);
   }
   return bytes;
 }
@@ -838,7 +838,9 @@ void runGovernedAdmission(const GovernedCase& c) {
   CHUI_REQUIRE(plan.slot_signal_bytes == expectedSlotSignalBytes(c.cells, nonideal));
   CHUI_REQUIRE(plan.level_resident_bytes ==
                static_cast<std::uint64_t>(c.patches_along_x) *
-                   expectedResidentBytes(c.cells, nonideal, c.ohmic));
+                   expectedResidentBytes(c.cells, nonideal, c.ohmic,
+                                         static_cast<std::uint32_t>(c.patches_along_x) <=
+                                             c.batch_patches));
   CHUI_REQUIRE(plan.bytesPerActiveCell() <= 512.0);  // MP02 cap, not raised
   const std::uint64_t required = plan.phasePlusScratchBytes() + plan.topology_bytes;
   cosmosim::core::MemoryGovernorPolicy governor_policy{};
@@ -877,6 +879,9 @@ void testGovernedLevelAdmissionPositive() {
   runGovernedAdmission({{32, 32, 32}, 1, MhdReconstructionMode::kPlmMc, false, false, 1U});
   // 32^3 PPM Hall-only non-ideal (no super-stepping lanes): 503.5 B/cell.
   runGovernedAdmission({{32, 32, 32}, 1, MhdReconstructionMode::kPpm, true, false, 1U});
+  // Pass 06: SINGLE-patch 32^3 PPM Ohmic RKL2 reference admission (formula
+  // 504.3 B/cell: stage-0 energy-only image, L(Y0) EMF in the slot).
+  runGovernedAdmission({{32, 32, 32}, 1, MhdReconstructionMode::kPpm, false, true, 1U});
   // 32^3 PLM Ohmic (RKL2 super-stepping lanes) on two patches sharing one
   // slot (multi-patch batch).
   runGovernedAdmission({{32, 32, 32}, 2, MhdReconstructionMode::kPlmMc, false, true, 1U});
@@ -1239,8 +1244,8 @@ void testOneRankPreparationFailureAgreed() {
 }
 
 
-// Pass 05 (M03-02): the accepted face mass integrals are the exact mass
-// bookkeeping of the gas update. For every cell of every leaf of the
+// Pass 05/06 (M03-02): the accepted per-stage face mass integrals are the
+// exact mass bookkeeping of the gas update (rho^{n+1} - rho^n = -div(I0/2 + I1)). For every cell of every leaf of the
 // two-level hierarchy, (rho_new - rho_old) V equals the net I_f A_f through
 // its six faces from the leaf's own integral lanes (interior faces from the
 // sweep, boundary faces from the reconciled records, coarse faces covered by
@@ -1264,7 +1269,8 @@ void testFaceMassIntegralsMatchGasUpdate() {
     const MhdPatchGeometry& g = h.faces(p).geometry();
     const std::array<std::size_t, 3> n{g.nx, g.ny, g.nz};
     const std::array<double, 3> area{g.faceAreaX(), g.faceAreaY(), g.faceAreaZ()};
-    const auto& integral = stepper.faceMassIntegral(p);
+    const auto& stage0 = stepper.faceMassIntegral(p, 0U);  // dt F0 / a
+    const auto& stage1 = stepper.faceMassIntegral(p, 1U);  // (dt/2) F1 / a
     const auto rho = h.gas(p).lane(0);
     for (std::size_t k = 0; k < n[2]; ++k) {
       for (std::size_t j = 0; j < n[1]; ++j) {
@@ -1279,7 +1285,10 @@ void testFaceMassIntegralsMatchGasUpdate() {
                                 : (axis == 1U ? g.faceIndexY(c[0], c[1], c[2])
                                               : g.faceIndexZ(c[0], c[1], c[2]));
             };
-            net += (integral[axis][index(lo)] - integral[axis][index(hi)]) * area[axis];
+            const auto mass = [&](const std::array<std::size_t, 3>& c) {
+              return 0.5 * stage0[axis][index(c)] + stage1[axis][index(c)];  // SSPRK2
+            };
+            net += (mass(lo) - mass(hi)) * area[axis];
           }
           const std::size_t cell = g.cellIndex(i, j, k);
           const double change = (rho[cell] - rho_before[p][cell]) * g.cellVolume();

@@ -1381,3 +1381,40 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass05_status.md`; audit:
   magnetic patch migration (M03-07/09), imported certified face-flux IC,
   `/MHD/FaceFlux` optional output, v7 readback gate, GPU, observables/CR/RT/AGN
   magnetic couplings.
+
+## 2026-11-28 — CHUI MHD closure pass 06 (source only, unvalidated)
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
+
+* **D-MHD-06-REGRID.** Dynamic magnetized AMR reuses the production regrid
+  planner and gas operations; `MhdRuntimeBridge::applyMagnetizedRegridPlan`
+  wraps each refine/derefine in one gas + magnetic transaction (candidate
+  layout built and validated first, gas candidate commit, noexcept magnetic
+  move + thermal reallocation). Refine: Balsara/Toth-Roe-form ratio-two
+  prolongation, per-parent-cell total-energy conservation by thermal
+  reallocation, zero-slope fallback, refusal before mutation if U' <= 0.
+  Derefine: exact restriction; lost magnetic energy becomes heat. New record
+  generations use the directory lattice digest (`latticeGeneration`).
+* **D-MHD-06-MIGRATION.** `AmrPatchMigrationRecord` carries the magnetic face
+  payload (+ provider SHA); `commitAmrPatchMigration` rebuilds the magnetic
+  layout at the same commit point; wire version 6 (transient, not persisted).
+* **D-MHD-06-COMPOSITION (supersedes D-MHD-05-COMPOSITION).** Per-stage face
+  mass integrals; composition SSPRK2 with stage donors:
+  M^{n+1} = M^n + D_A/2 + D_B (intermediate stage-A commit, retained delta).
+  Part-2 thermochemistry admitted with MHD.
+* **D-MHD-06-IC.** Certified face-flux IC contract `chui_mhd_face_flux_ic_v1`
+  (v26 `/state/mhd` schema + root `ic_contract`); new config keys
+  `mhd_io.initial_field_path`, `mhd_io.output_face_flux`; seed
+  `imported_face_flux`.
+* **D-MHD-06-MEMORY.** Stage-0 image holds the energy lane only (D/H write
+  energy and faces only); with one slot per patch the RKL2 L(Y0) EMF is lent
+  from idle y-normal signal lanes for one cycle (`signals_lent`). Single-patch
+  32^3 PPM RKL2 reference: 504.3 B/cell by formula (cap 512 unchanged).
+* Public interface additions: `MhdInsertedFacePatch`,
+  `replaceMagneticFacePatches`, `replacementMagneticFaceBytes`,
+  `MhdEdgeEmfStorage::{exchangeLanes,laneCapacityBytes}`,
+  `MhdStageWorkspace::signals_lent`, `MhdLevelStepper::faceMassIntegral(index,
+  stage)` (signature change from pass 05), `CompositionFluxAccumulator::
+  {setIntermediateCommit,retainedDelta,addScaledDelta}`,
+  `io::{probeMhdFaceFluxInitialConditions,readMhdFaceFluxInitialConditions}`,
+  `writeMhdRestartGroup/readMhdRestartGroup` group-path parameter (defaulted).

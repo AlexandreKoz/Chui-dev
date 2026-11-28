@@ -160,6 +160,9 @@ enum class MhdInitialFieldSeedConfigMode {
   // Pass 05 (M03-10): Brio-Wu-type tangential-field reversal, B_y = +A for
   // x < center_x and -A for x >= center_x (A = initial_field_amplitude).
   kMagnetizedShock,
+  // Pass 06: certified oriented face-flux import (chui_mhd_face_flux_ic_v1,
+  // HDF5 at mhd_io.initial_field_path; /state/mhd schema of the v26 group).
+  kImportedFaceFlux,
 };
 
 enum class MhdPerformanceProfile {
@@ -238,6 +241,9 @@ struct MhdConfig {
     MhdInputProjectionConfigMode input_projection =
         MhdInputProjectionConfigMode::kReject;
     bool output_divergence_diagnostics = true;
+    // Pass 06: typed request for the OPTIONAL authoritative face-flux science
+    // output /MHD/FaceFlux (same certified schema as /state/mhd of v26).
+    bool output_face_flux = false;
     // Fresh-start seed (comoving code units, B_c = a_initial^2 B_phys).
     MhdInitialFieldSeedConfigMode initial_field_seed = MhdInitialFieldSeedConfigMode::kNone;
     double initial_field_uniform_b_x_comoving = 0.0;
@@ -252,6 +258,8 @@ struct MhdConfig {
     std::uint64_t initial_field_random_seed = 0U;
     int initial_field_k_max = 0;
     double initial_field_spectral_index = 0.0;
+    // Pass 06: certified face-flux IC file (kImportedFaceFlux only).
+    std::string initial_field_path;
     friend bool operator==(const Io&, const Io&) = default;
   } io;
 

@@ -295,6 +295,57 @@ void testResolvedTransfersFromMhdProducer() {
   CHUI_REQUIRE(refused);
 }
 
+
+// Pass 06 (M03-02): stage-consistent SSPRK2 composition with FLOW REVERSAL.
+// Stage A moves m0 from cell 0 to cell 1 (donor 0 at M^n); stage B moves
+// m1/2 back from cell 1 to cell 0 (donor 1 at the stage-A state M^(1)). The
+// final lanes must equal M^n + D_A/2 + D_B exactly as computed independently
+// here (a net-transfer/step-start-donor update would differ), every lane
+// total is conserved, and the composition mass matches the hydro mass.
+void testStageConsistentCompositionWithFlowReversal() {
+  auto state = makeState();
+  const auto layout = ph::CompositionLayout::make({});
+  ph::enableGasComposition(state, layout, {});
+  using Side = ph::CompositionFluxAccumulator::ResolvedSide;
+  const std::uint32_t o_lane = layout.elementLane(ph::ChemicalElement::kO);
+  const double m0 = 4.0e-4;   // stage A: 0 -> 1 (full forward-Euler stage)
+  const double m1 = 6.0e-4;   // stage B: (dt/2) F1 A moves 1 -> 0
+  const double g0 = ph::compositionGasMass(state.gas_composition, 0);
+  const double g1 = ph::compositionGasMass(state.gas_composition, 1);
+  const double o0 = state.gas_composition.value(o_lane, 0);
+  const double o1 = state.gas_composition.value(o_lane, 1);
+  // Independent expectation.
+  const double o0_stage = o0 - m0 * o0 / g0;
+  const double o1_stage = o1 + m0 * o0 / g0;
+  const double g1_stage = g1 + m0;
+  const double x1_stage = o1_stage / g1_stage;
+  const double expected0 = o0 - 0.5 * m0 * o0 / g0 + m1 * x1_stage;
+  const double expected1 = o1 + 0.5 * m0 * o0 / g0 - m1 * x1_stage;
+  ph::CompositionFluxAccumulator stage_a(state);
+  stage_a.recordResolvedTransfer(Side{0U, 0U, true}, Side{1U, 0U, true}, m0);
+  stage_a.setIntermediateCommit(true);
+  stage_a.prepareDeferred(state);
+  stage_a.validatePrepared(state);
+  (void)stage_a.commit(state);
+  CHUI_REQUIRE(std::abs(state.gas_composition.value(o_lane, 0) - o0_stage) < 1.0e-18);
+  ph::CompositionFluxAccumulator stage_b(state);
+  stage_b.recordResolvedTransfer(Side{0U, 0U, true}, Side{1U, 0U, true}, -m1);
+  stage_b.prepareDeferred(state);
+  stage_b.addScaledDelta(stage_a.retainedDelta(), -0.5);
+  stage_b.validatePrepared(state);
+  // Hydro mass of the accepted SSPRK2 update: m0/2 + m1 net back to cell 0.
+  state.cells.mass_code[0] += -0.5 * m0 + m1;
+  state.cells.mass_code[1] += 0.5 * m0 - m1;
+  const ph::CompositionTransportCommitReport report = stage_b.commit(state);
+  CHUI_REQUIRE(report.max_relative_mismatch < 1.0e-12);
+  CHUI_REQUIRE(std::abs(state.gas_composition.value(o_lane, 0) - expected0) <=
+               1.0e-15 * std::abs(expected0));
+  CHUI_REQUIRE(std::abs(state.gas_composition.value(o_lane, 1) - expected1) <=
+               1.0e-15 * std::abs(expected1));
+  CHUI_REQUIRE(std::abs((state.gas_composition.value(o_lane, 0) + state.gas_composition.value(o_lane, 1)) -
+                        (o0 + o1)) < 1.0e-18);
+}
+
 }  // namespace
 
 int main() {
@@ -303,5 +354,6 @@ int main() {
   testFineFaceMirrorsOntoCoarseCell();
   testRecordOrderIndependence();
   testResolvedTransfersFromMhdProducer();
+  testStageConsistentCompositionWithFlowReversal();
   return 0;
 }

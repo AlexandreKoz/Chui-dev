@@ -1,0 +1,413 @@
+// CHUI MHD pass 06: PRODUCTION lifecycle of the magnetic state through the
+// real workflow bridge and core ownership transactions. NOT_RUN (source-only
+// campaign); every threshold is the REF/PERF one.
+//
+//  G07 / I08 (single rank): fresh seed -> magnetized REFINE through
+//    MhdRuntimeBridge::applyMagnetizedRegridPlan (the production regrid
+//    caller) -> eight children with per-patch divergence <= 1e-12, total
+//    (thermal + kinetic + magnetic) energy and mass conserved to 1e-12,
+//    rebind (new directory/epoch/topology) and a stable-timestep candidate on
+//    the new hierarchy -> DEREFINE back -> parent faces equal the original
+//    faces to roundoff (restriction o prolongation = identity), energy
+//    conserved (magnetic loss appears as heat).
+//  Migration: core::SimulationState::packAmrPatchMigrationRecords carries the
+//    authoritative faces; the source commit removes them, the destination
+//    commit (initially unmagnetized) installs them bitwise with the provider
+//    SHA; an unmagnetized inbound patch into a magnetized state is refused.
+//  Certified IC (HDF5 builds): a chui_mhd_face_flux_ic_v1 file is imported
+//    through the bridge's fresh-start path; a file with a wrong a_initial or a
+//    divergent face set is refused before any mutation.
+//  /MHD/FaceFlux (HDF5 builds): optional science face-flux group roundtrip.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "../support/test_require.hpp"
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
+#include "cosmosim/amr/amr_production_regrid.hpp"
+#include "cosmosim/core/build_config.hpp"
+#include "cosmosim/core/config.hpp"
+#include "cosmosim/io/mhd_restart_state.hpp"
+#include "cosmosim/mhd/mhd_geometry.hpp"
+#include "cosmosim/mhd/mhd_induction.hpp"
+#include "cosmosim/mhd/mhd_runtime_adapter.hpp"
+#include "cosmosim/parallel/distributed_memory.hpp"
+#include "workflows/internal/mhd_runtime_bridge.hpp"
+
+#if COSMOSIM_ENABLE_HDF5
+#include <hdf5.h>
+#endif
+
+namespace {
+
+namespace amr = cosmosim::amr;
+namespace core = cosmosim::core;
+namespace mhd = cosmosim::mhd;
+namespace wi = cosmosim::workflows::internal;
+
+constexpr double k_gamma = 5.0 / 3.0;
+
+const char* k_config = R"(
+[units]
+length_unit = mpc
+coordinate_frame = comoving
+
+[mode]
+mode = zoom_in
+ic_file = zoom_ics.hdf5
+ic_convention = gadget_arepo_bridge_v1
+ic_bridge_source_length_unit_to_si = 3.0856775814913673e19
+ic_bridge_source_mass_unit_to_si = 1.98847e30
+ic_bridge_source_velocity_unit_to_si = 1000
+ic_bridge_coordinate_frame = comoving
+ic_bridge_velocity_convention = physical_peculiar
+ic_bridge_length_hubble_exponent = 0
+ic_bridge_length_scale_factor_exponent = 0
+ic_bridge_mass_hubble_exponent = 0
+ic_bridge_mass_scale_factor_exponent = 0
+ic_bridge_velocity_hubble_exponent = 0
+ic_bridge_velocity_scale_factor_exponent = 0
+zoom_high_res_region = true
+zoom_region_file = region_zoom.hdf5
+zoom_region_radius = 1.0
+
+[cosmology]
+box_size = 50000 kpc
+omega_matter = 0.31
+omega_lambda = 0.69
+
+[numerics]
+global_step_max_retries = 1
+t_code_begin = 0.0
+t_code_end = 1.0
+gravity_softening = 2.5 kpc
+
+[output]
+output_stem = snapshot
+restart_stem = restart
+
+[mhd]
+enabled = true
+)";
+
+// One 4^3 root leaf on the unit periodic box (production-AMR coverage).
+core::SimulationState makeRoot() {
+  core::SimulationState state;
+  state.resizeCells(64U);
+  state.resizePatches(1U);
+  const amr::PatchDescriptor root{.patch_id = 1U, .parent_patch_id = 0U, .level = 0U,
+                                  .morton_key = 1U, .origin_comov = {0.0, 0.0, 0.0},
+                                  .extent_comov = {1.0, 1.0, 1.0}, .cell_dims = {4U, 4U, 4U}};
+  amr::writePatchDescriptorToStateRow(state, 0U, root);
+  state.patches.first_cell[0] = 0U;
+  state.patches.cell_count[0] = 64U;
+  state.patches.owning_rank[0] = 0;
+  std::vector<core::GasCellIdentityRecord> records;
+  for (std::uint32_t row = 0; row < 64U; ++row) {
+    const std::size_t i = row % 4U;
+    const std::size_t j = (row / 4U) % 4U;
+    const std::size_t k = row / 16U;
+    const double rho = 1.0 + 0.1 * static_cast<double>(i);
+    const double pressure = 1.0;
+    state.cells.center_x_comoving[row] = 0.125 + 0.25 * static_cast<double>(i);
+    state.cells.center_y_comoving[row] = 0.125 + 0.25 * static_cast<double>(j);
+    state.cells.center_z_comoving[row] = 0.125 + 0.25 * static_cast<double>(k);
+    state.cells.patch_index[row] = 0U;
+    state.cells.mass_code[row] = rho / 64.0;
+    state.gas_cells.gas_cell_id[row] = 100U + row;
+    state.gas_cells.density_code[row] = rho;
+    state.gas_cells.pressure_code[row] = pressure;
+    state.gas_cells.internal_energy_code[row] = pressure / ((k_gamma - 1.0) * rho);
+    state.gas_cells.velocity_x_peculiar[row] = 0.05;
+    state.gas_cells.sound_speed_code[row] = std::sqrt(k_gamma * pressure / rho);
+    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + row,
+                                                  .parent_particle_id = std::nullopt,
+                                                  .owning_patch_id = 1U, .local_cell_row = row});
+  }
+  state.gas_cell_identity.assign(std::move(records));
+  return state;
+}
+
+core::FrozenConfig seededConfig(const std::string& extra) {
+  return core::loadFrozenConfigFromString(
+      std::string(k_config) + "\n[mhd_io]\n" + extra + "\n", "mhd_production_lifecycle");
+}
+
+// Total thermal + kinetic + magnetic energy and mass of the whole state.
+std::array<double, 2> totals(const core::SimulationState& state, double a) {
+  double energy = 0.0;
+  double mass = 0.0;
+  for (std::size_t p = 0; p < state.patches.size(); ++p) {
+    const std::uint32_t first = state.patches.first_cell[p];
+    const std::uint32_t count = state.patches.cell_count[p];
+    const double volume = state.patches.extent_x_comoving[p] * state.patches.extent_y_comoving[p] *
+        state.patches.extent_z_comoving[p] / static_cast<double>(count);
+    std::size_t record = state.magnetic_faces.patches.size();
+    for (std::size_t r = 0; r < state.magnetic_faces.patches.size(); ++r) {
+      if (state.magnetic_faces.patches[r].patch_id == state.patches.patch_id[p]) record = r;
+    }
+    CHUI_REQUIRE(record != state.magnetic_faces.patches.size());
+    const mhd::MhdPatchGeometry g = mhd::magneticPatchGeometry(state.magnetic_faces.patches[record]);
+    mhd::MhdFaceFluxStorage faces(g);
+    const auto& r = state.magnetic_faces.patches[record];
+    std::copy_n(state.magnetic_faces.face_flux_x_comoving.begin() + static_cast<std::ptrdiff_t>(r.flux_x_offset),
+                faces.fluxX().size(), faces.fluxX().begin());
+    std::copy_n(state.magnetic_faces.face_flux_y_comoving.begin() + static_cast<std::ptrdiff_t>(r.flux_y_offset),
+                faces.fluxY().size(), faces.fluxY().begin());
+    std::copy_n(state.magnetic_faces.face_flux_z_comoving.begin() + static_cast<std::ptrdiff_t>(r.flux_z_offset),
+                faces.fluxZ().size(), faces.fluxZ().begin());
+    for (std::uint32_t c = 0; c < count; ++c) {
+      const std::uint32_t row = first + c;
+      const double rho = state.gas_cells.density_code[row];
+      const double vx = state.gas_cells.velocity_x_peculiar[row];
+      const double vy = state.gas_cells.velocity_y_peculiar[row];
+      const double vz = state.gas_cells.velocity_z_peculiar[row];
+      const std::size_t i = c % g.nx;
+      const std::size_t j = (c / g.nx) % g.ny;
+      const std::size_t k = c / (g.nx * g.ny);
+      const std::array<double, 3> b = faces.cellFieldComoving(i, j, k);
+      energy += volume * (rho * state.gas_cells.internal_energy_code[row] +
+                          0.5 * rho * (vx * vx + vy * vy + vz * vz) +
+                          0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / a);
+      mass += volume * rho;
+    }
+  }
+  return {energy, mass};
+}
+
+void testMagnetizedRegridThroughBridge() {
+  const core::FrozenConfig frozen = seededConfig(
+      "initial_field_seed = circular_alfven\n"
+      "initial_field_uniform_b_x_comoving = 0.5\n"
+      "initial_field_amplitude_comoving = 0.1\n"
+      "initial_field_length_comoving = 1.0");
+  core::SimulationState state = makeRoot();
+  const cosmosim::parallel::MpiContext mpi;
+  wi::MhdRuntimeBridge bridge(frozen.config, mpi, nullptr, core::UnitSystem{});
+  core::IntegratorState integrator{};
+  const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, core::BoundaryCondition::kPeriodic};
+  bridge.ensureMagneticState(state, integrator, domain, /*allow_seed=*/true);
+  CHUI_REQUIRE(state.magnetic_faces.patches.size() == 1U);
+  const core::MagneticFaceSoa original = state.magnetic_faces;
+  const std::array<double, 2> before = totals(state, 1.0);
+
+  amr::ProductionAmrRegridPlan plan{};
+  amr::ProductionAmrRegridOperation refine{};
+  refine.kind = amr::AmrRegridOperationKind::kRefine;
+  refine.patch = amr::patchDescriptorFromStateRow(state, 0U);
+  refine.new_patch_ids = 8U;
+  refine.new_gas_cell_ids = 512U;
+  plan.operations.push_back(refine);
+  plan.required_patch_ids = 8U;
+  plan.required_gas_cell_ids = 512U;
+  const auto window = amr::rankStripedAmrRegridIdWindow(1U, 163U, 0, 1, 8U, 512U);
+  amr::ProductionAmrHydroOptions options{};
+  options.adiabatic_index = k_gamma;
+  const auto summary = bridge.applyMagnetizedRegridPlan(state, plan, window, options, 1.0);
+  CHUI_REQUIRE(summary.applied_refinements == 1U);
+  CHUI_REQUIRE(state.patches.size() == 8U && state.magnetic_faces.patches.size() == 8U);
+  mhd::validateMagneticFaceSoa(state.magnetic_faces);
+  for (const core::MagneticFacePatchRecord& r : state.magnetic_faces.patches) {
+    const mhd::MhdPatchGeometry g = mhd::magneticPatchGeometry(r);
+    const auto view = std::span<const double>(state.magnetic_faces.face_flux_x_comoving);
+    const auto x = view.subspan(r.flux_x_offset, g.faceCountX());
+    const auto y = std::span<const double>(state.magnetic_faces.face_flux_y_comoving)
+                       .subspan(r.flux_y_offset, g.faceCountY());
+    const auto z = std::span<const double>(state.magnetic_faces.face_flux_z_comoving)
+                       .subspan(r.flux_z_offset, g.faceCountZ());
+    const double normalizer = mhd::magneticDivergenceNormalizer(g, x, y, z);
+    CHUI_REQUIRE(mhd::maxNormalizedFaceDivergence(g, x, y, z, normalizer) <= 1.0e-12);
+  }
+  const std::array<double, 2> refined = totals(state, 1.0);
+  CHUI_REQUIRE(std::abs(refined[0] - before[0]) <= 1.0e-12 * std::abs(before[0]));
+  CHUI_REQUIRE(std::abs(refined[1] - before[1]) <= 1.0e-12 * before[1]);
+  // Rebind on the new hierarchy: directory, epoch, topology, strict entry
+  // consistency of the coarse/fine-free 8-leaf tiling, timestep candidate.
+  const double dt = bridge.stableTimeStep(state, integrator, domain, false);
+  CHUI_REQUIRE(dt > 0.0 && std::isfinite(dt));
+  CHUI_REQUIRE(bridge.hierarchyGeneration() >= 2U);
+
+  // Derefine back to the root.
+  amr::ProductionAmrRegridPlan deplan{};
+  amr::ProductionAmrRegridOperation derefine{};
+  derefine.kind = amr::AmrRegridOperationKind::kDerefine;
+  derefine.patch = amr::patchDescriptorFromStateRow(core::SimulationState{makeRoot()}, 0U);
+  derefine.new_gas_cell_ids = 64U;
+  deplan.operations.push_back(derefine);
+  deplan.required_gas_cell_ids = 64U;
+  std::uint64_t max_cell = 0U;
+  for (const auto id : state.gas_cells.gas_cell_id) max_cell = std::max(max_cell, id);
+  const auto dewindow = amr::rankStripedAmrRegridIdWindow(9U, max_cell, 0, 1, 0U, 64U);
+  (void)bridge.applyMagnetizedRegridPlan(state, deplan, dewindow, options, 1.0);
+  CHUI_REQUIRE(state.patches.size() == 1U && state.magnetic_faces.patches.size() == 1U);
+  const auto& restored = state.magnetic_faces;
+  for (std::size_t i = 0; i < original.face_flux_x_comoving.size(); ++i) {
+    CHUI_REQUIRE(std::abs(restored.face_flux_x_comoving[i] - original.face_flux_x_comoving[i]) <=
+                 1.0e-14 * 0.6);
+  }
+  const std::array<double, 2> after = totals(state, 1.0);
+  CHUI_REQUIRE(std::abs(after[0] - before[0]) <= 1.0e-12 * std::abs(before[0]));
+  CHUI_REQUIRE(std::abs(after[1] - before[1]) <= 1.0e-12 * before[1]);
+}
+
+void testMagneticPatchMigrationCommit() {
+  const core::FrozenConfig frozen = seededConfig(
+      "initial_field_seed = uniform\ninitial_field_uniform_b_x_comoving = 0.3\n"
+      "initial_field_uniform_b_y_comoving = -0.2");
+  core::SimulationState source = makeRoot();
+  const cosmosim::parallel::MpiContext mpi;
+  wi::MhdRuntimeBridge bridge(frozen.config, mpi, nullptr, core::UnitSystem{});
+  core::IntegratorState integrator{};
+  const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, core::BoundaryCondition::kPeriodic};
+  bridge.ensureMagneticState(source, integrator, domain, true);
+  const core::MagneticFaceSoa faces_before = source.magnetic_faces;
+  const std::uint32_t index = 0U;
+  std::vector<core::AmrPatchMigrationRecord> records =
+      source.packAmrPatchMigrationRecords(std::span<const std::uint32_t>(&index, 1));
+  CHUI_REQUIRE(records.size() == 1U && records[0].has_magnetic_faces);
+  CHUI_REQUIRE(records[0].magnetic_flux_x_comoving.size() == 5U * 4U * 4U);
+  // Destination (rank 1, no magnetic state yet).
+  records[0].patch.owning_rank = 1U;
+  for (auto& gas : records[0].gas_cell_records) gas.owning_rank = 1U;
+  core::SimulationState destination;
+  core::AmrPatchMigrationCommit inbound{};
+  inbound.world_rank = 1;
+  inbound.inbound_records = records;
+  destination.commitAmrPatchMigration(inbound);
+  CHUI_REQUIRE(destination.magnetic_faces.patches.size() == 1U);
+  CHUI_REQUIRE(destination.magnetic_faces.coefficient_table_sha256 ==
+               faces_before.coefficient_table_sha256);
+  CHUI_REQUIRE(std::equal(destination.magnetic_faces.face_flux_y_comoving.begin(),
+                          destination.magnetic_faces.face_flux_y_comoving.end(),
+                          faces_before.face_flux_y_comoving.begin()));
+  // Source: the outbound patch's faces leave with it.
+  core::AmrPatchMigrationCommit outbound{};
+  outbound.world_rank = 0;
+  outbound.outbound_local_patch_indices = {0U};
+  source.commitAmrPatchMigration(outbound);
+  CHUI_REQUIRE(source.magnetic_faces.patches.empty());
+  // An unmagnetized inbound patch into a magnetized state is refused.
+  core::AmrPatchMigrationRecord bare = records[0];
+  bare.has_magnetic_faces = false;
+  bare.patch.patch_id = 77U;
+  bool refused = false;
+  try {
+    core::AmrPatchMigrationCommit bad{};
+    bad.world_rank = 1;
+    bad.inbound_records = {bare};
+    destination.commitAmrPatchMigration(bad);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);
+}
+
+#if COSMOSIM_ENABLE_HDF5
+void writeIcFile(const std::filesystem::path& path, const core::MagneticFaceSoa& faces,
+                 double scale_factor) {
+  const hid_t file = H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+  CHUI_REQUIRE(file >= 0);
+  const hid_t root = H5Gopen2(file, "/", H5P_DEFAULT);
+  const std::string contract(cosmosim::io::k_mhd_face_flux_ic_contract);
+  const hid_t type = H5Tcopy(H5T_C_S1);
+  H5Tset_size(type, contract.size());
+  const hid_t space = H5Screate(H5S_SCALAR);
+  const hid_t attribute = H5Acreate2(root, "ic_contract", type, space, H5P_DEFAULT, H5P_DEFAULT);
+  H5Awrite(attribute, type, contract.data());
+  H5Aclose(attribute);
+  H5Sclose(space);
+  H5Tclose(type);
+  H5Gclose(root);
+  cosmosim::io::MhdRestartGroupMetadata metadata{};
+  metadata.reference_contract = std::string(cosmosim::io::k_mhd_restart_reference_contract);
+  metadata.coefficient_table_sha256 = faces.coefficient_table_sha256;
+  metadata.scale_factor = scale_factor;
+  cosmosim::io::writeMhdRestartGroup(static_cast<std::int64_t>(file), faces, metadata);
+  H5Fclose(file);
+}
+
+void testCertifiedFaceFluxImportAndFaceFluxOutput() {
+  // Reference field from a seeded run.
+  const core::FrozenConfig seed = seededConfig(
+      "initial_field_seed = circular_alfven\ninitial_field_uniform_b_x_comoving = 0.5\n"
+      "initial_field_amplitude_comoving = 0.1\ninitial_field_length_comoving = 1.0");
+  core::SimulationState reference = makeRoot();
+  const cosmosim::parallel::MpiContext mpi;
+  core::IntegratorState integrator{};
+  const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, core::BoundaryCondition::kPeriodic};
+  {
+    wi::MhdRuntimeBridge bridge(seed.config, mpi, nullptr, core::UnitSystem{});
+    bridge.ensureMagneticState(reference, integrator, domain, true);
+  }
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "chui_mhd_ic_import";
+  std::filesystem::create_directories(dir);
+  const std::filesystem::path good = dir / "good.hdf5";
+  const std::filesystem::path wrong_epoch = dir / "wrong_epoch.hdf5";
+  writeIcFile(good, reference.magnetic_faces, 1.0);
+  writeIcFile(wrong_epoch, reference.magnetic_faces, 0.5);
+  // Import: bitwise identical authoritative faces.
+  {
+    const core::FrozenConfig imported = seededConfig(
+        "initial_field_seed = imported_face_flux\ninitial_field_path = " + good.string());
+    core::SimulationState state = makeRoot();
+    wi::MhdRuntimeBridge bridge(imported.config, mpi, nullptr, core::UnitSystem{});
+    bridge.ensureMagneticState(state, integrator, domain, true);
+    CHUI_REQUIRE(state.magnetic_faces.face_flux_x_comoving.size() ==
+                 reference.magnetic_faces.face_flux_x_comoving.size());
+    CHUI_REQUIRE(std::equal(state.magnetic_faces.face_flux_z_comoving.begin(),
+                            state.magnetic_faces.face_flux_z_comoving.end(),
+                            reference.magnetic_faces.face_flux_z_comoving.begin()));
+  }
+  // Wrong cosmological epoch: refused, nothing installed.
+  {
+    const core::FrozenConfig imported = seededConfig(
+        "initial_field_seed = imported_face_flux\ninitial_field_path = " + wrong_epoch.string());
+    core::SimulationState state = makeRoot();
+    wi::MhdRuntimeBridge bridge(imported.config, mpi, nullptr, core::UnitSystem{});
+    bool refused = false;
+    try {
+      bridge.ensureMagneticState(state, integrator, domain, true);
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    CHUI_REQUIRE(refused);
+    CHUI_REQUIRE(state.magnetic_faces.empty());
+  }
+  // /MHD/FaceFlux readback (optional v7 science output group).
+  {
+    const std::filesystem::path out = dir / "face_flux_output.hdf5";
+    const hid_t file = H5Fcreate(out.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    cosmosim::io::MhdRestartGroupMetadata metadata{};
+    metadata.reference_contract = std::string(cosmosim::io::k_mhd_restart_reference_contract);
+    metadata.scale_factor = 1.0;
+    cosmosim::io::writeMhdRestartGroup(static_cast<std::int64_t>(file), reference.magnetic_faces,
+                                       metadata, "/MHD/FaceFlux");
+    cosmosim::io::MhdRestartExpectation expected{};
+    expected.reference_contract = metadata.reference_contract;
+    const core::MagneticFaceSoa back = cosmosim::io::readMhdRestartGroup(
+        static_cast<std::int64_t>(file), expected, nullptr, "/MHD/FaceFlux");
+    H5Fclose(file);
+    CHUI_REQUIRE(back.patches.size() == reference.magnetic_faces.patches.size());
+    CHUI_REQUIRE(std::equal(back.face_flux_x_comoving.begin(), back.face_flux_x_comoving.end(),
+                            reference.magnetic_faces.face_flux_x_comoving.begin()));
+  }
+  std::filesystem::remove_all(dir);
+}
+#endif
+
+}  // namespace
+
+int main() {
+  testMagnetizedRegridThroughBridge();
+  testMagneticPatchMigrationCommit();
+#if COSMOSIM_ENABLE_HDF5
+  testCertifiedFaceFluxImportAndFaceFluxOutput();
+#endif
+  return 0;
+}

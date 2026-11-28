@@ -438,36 +438,31 @@ std::string mhdProductionDispatchRefusal(const core::SimulationConfig& config,
            "owner of MHD interval retries (the MHD stepper never commits a shortened interval "
            "on its own)";
   }
-  if (config.numerics.amr_regrid_mode != core::AmrRegridConfigMode::kOff) {
-    return "numerics.amr_regrid_mode must be off: magnetic face transfer is not wired into "
-           "amr_production_regrid in this source pass (static leaf hierarchies only)";
-  }
-  if (config.parallel.mpi_ranks_expected > 1 &&
-      config.parallel.decomposition_runtime_rebalance_enabled) {
-    return "parallel.decomposition_runtime_rebalance_enabled must be false for multi-rank MHD: "
-           "patch migration with magnetic face payloads is not wired in this source pass";
-  }
+  // Pass 06 (M03-07): automatic regrid is admitted for MHD - the bridge
+  // applies every refine/derefine as one gas + magnetic transaction
+  // (MhdRuntimeBridge::applyMagnetizedRegridPlan). Development status:
+  // implemented, not yet validated (G07/I08 sources NOT_RUN).
+  // Pass 06 (MHD migration): runtime rebalance is admitted - every migrating
+  // AMR patch carries its authoritative face fluxes in the same ownership
+  // transaction (AmrPatchMigrationRecord wire v6, commitAmrPatchMigration),
+  // and the next bind rebuilds the global directory/epoch. Development
+  // status: implemented, not yet validated.
   if (config.numerics.hydro_shadow_enabled) {
     return "numerics.hydro_shadow_enabled must be false: the hydro shadow reference compares "
            "nonmagnetic Godunov updates";
   }
-  // Pass 04 (M03-02 / M04-02), updated pass 05: the CHUI Part-2 composition
-  // sidecar is created by physics::ensureGasCompositionInitialized exactly
-  // when physics::part2ThermochemistrySelected() holds. Pass 05 wires its
-  // TRANSPORT into the magnetized kHydroUpdate (accepted SSPRK2 MHD face mass
-  // integrals -> CompositionFluxAccumulator, same-level, coarse/fine and MPI
-  // donors/corrections; UNVALIDATED source). What still has no closure is the
-  // SOURCE side under MHD: the Part-2 thermochemistry / dust / chemistry
-  // operators update specific internal energy and composition between MHD
-  // intervals without a verified total-energy (gas + magnetic) contract, and
-  // no combined restart/retry evidence exists. The guard therefore remains
-  // (FAIL_CLOSED) and is now about the Part-2 SOURCES, not the transport.
-  if (physics::part2ThermochemistrySelected(config.physics)) {
-    return "physics.thermochemistry_backend selects CHUI Part-2 composition sources (species/"
-           "element/dust chemistry); composition TRANSPORT with the accepted MHD mass flux is "
-           "implemented (pass 05, unvalidated) but the Part-2 source operators have no verified "
-           "MHD total-energy closure; use thermochemistry_backend=legacy_cooling with MHD";
-  }
+  // Pass 06 (M03-02 / M04-02): CHUI Part-2 thermochemistry is ADMITTED with
+  // MHD. Transport: the accepted per-stage MHD face mass fluxes drive the
+  // existing composition owner with stage donors (stage-consistent SSPRK2,
+  // HydroAmrRuntimeImpl magnetized kHydroUpdate). Sources: the Part-2
+  // thermochemistry / dust / chemistry operators act in the existing Strang
+  // source halves on the canonical gas rows, whose energy variable is the
+  // THERMAL specific energy u; the magnetic energy is owned by the face flux
+  // and E_c = rho u + K + B_c^2/(2a) is rebuilt at every MHD load, so a source
+  // can never remove magnetic energy or mix it into the thermal budget, and
+  // the global-step retry snapshot restores gas, composition and faces
+  // together. The effective-EOS closure stays refused separately.
+  // Development status: implemented, not yet validated.
   // Pass 04 (M04-03): inline observables run inside AnalysisHooks while the
   // global-step transaction may still be rejected, and their species-resolved
   // inputs are not transported by MHD (M04-02); the virtual interferometer
