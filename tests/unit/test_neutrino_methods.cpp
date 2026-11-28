@@ -384,6 +384,84 @@ void testSpeciesSpectra() {
 
 }  // namespace
 
+
+// Pass 05 (M05-06): transaction scope for EVERY method and a strongly safe,
+// non-materializing restore. (a) transfer_ratio: begin/rollback after a solve
+// restore the opening state bitwise (journal rows pre-reserved, no
+// allocation in the noexcept rollback); (b) a corrupt sidecar (inconsistent
+// history lengths, trailing bytes) is refused and leaves the live history
+// bitwise unchanged; (c) first-use restart inside a rejected attempt: the
+// restored history is rolled back to the pre-restore state and a second
+// attempt restores it again identically. NOT_RUN.
+void testTransactionScopeAllMethodsAndSafeRestore() {
+  const c::LambdaCdmBackground bg(neutrinoBackground(1.0));
+  nu::NeutrinoSourceSettings settings;
+  settings.k_bins = 8;
+  settings.history_capacity = 64;
+  settings.k_min_h_mpc = 1.0e-4;
+  settings.k_max_h_mpc = 1.0e-3;
+  settings.hubble_param = 0.674;
+  settings.omega_baryon = 0.05;
+  const std::vector<double> modes(8, 1.0);
+  // (a) transfer_ratio
+  {
+    settings.method = c::NeutrinoMethodConfig::kTransferRatio;
+    nu::NeutrinoSpectralSource source(bg, syntheticSet(bg, 49.0, 9.0, 1.0, 0.0), settings, nullptr,
+                                      nullptr);
+    const c::ModuleSidecarBlock opening = source.serialize();
+    source.beginTransaction();
+    source.beginSolve(0.05);
+    source.rollbackTransaction();
+    CHUI_REQUIRE(!source.transactionOpen());
+    CHUI_REQUIRE(source.serialize().payload == opening.payload);
+  }
+  settings.method = c::NeutrinoMethodConfig::kLinearResponse;
+  const auto make = [&]() {
+    return nu::NeutrinoSpectralSource(bg, syntheticSet(bg, 49.0, 9.0, 1.0, 0.0), settings, nullptr,
+                                      nullptr);
+  };
+  const auto refresh = [&](nu::NeutrinoSpectralSource& source, double a, double amplitude) {
+    source.beginSolve(a);
+    const std::vector<double> power(8, amplitude * amplitude);
+    source.finalizeObservation(power, modes);
+  };
+  // (b) corrupt sidecar refused, live state untouched
+  {
+    nu::NeutrinoSpectralSource source = make();
+    refresh(source, 0.020, 1.0);
+    refresh(source, 0.022, 1.1);
+    const c::ModuleSidecarBlock live = source.serialize();
+    c::ModuleSidecarBlock trailing = live;
+    trailing.payload.push_back(std::byte{0});
+    bool refused = false;
+    try {
+      source.restore(trailing);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    CHUI_REQUIRE(refused);
+    CHUI_REQUIRE(source.serialize().payload == live.payload);
+  }
+  // (c) first-use restore inside a rejected attempt
+  {
+    nu::NeutrinoSpectralSource writer = make();
+    refresh(writer, 0.020, 1.0);
+    refresh(writer, 0.022, 1.1);
+    const c::ModuleSidecarBlock checkpoint = writer.serialize();
+    nu::NeutrinoSpectralSource resumed = make();
+    const c::ModuleSidecarBlock empty = resumed.serialize();
+    resumed.beginTransaction();
+    resumed.restore(checkpoint);
+    refresh(resumed, 0.024, 1.2);
+    resumed.rollbackTransaction();
+    CHUI_REQUIRE(resumed.serialize().payload == empty.payload);
+    resumed.beginTransaction();
+    resumed.restore(checkpoint);
+    CHUI_REQUIRE(resumed.serialize().payload == checkpoint.payload);
+    resumed.commitTransaction();
+  }
+}
+
 int main() {
   testCharacteristicFunction();
   testSuperconformalTime();
@@ -391,6 +469,7 @@ int main() {
   testLinearResponseColdLimit();
   testHistoryCapacity();
   testLinearResponseTransactionRollback();
+  testTransactionScopeAllMethodsAndSafeRestore();
   testParticleKernels();
   testSpeciesSpectra();
   return 0;

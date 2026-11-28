@@ -665,6 +665,7 @@ void MhdLevelStepper::planHalo(std::uint32_t topo_index, HaloPlan& plan) const {
   };
   const auto add_item = [&](Item item) {
     item.dst = topo_index;
+    item.ordinal = static_cast<std::uint32_t>(plan.items.size());
     plan.items.push_back(item);
   };
   const auto sample = [&](ItemKind kind, std::uint8_t axis, std::uint32_t src,
@@ -1313,6 +1314,78 @@ void MhdLevelStepper::finalizeItemLists() {
   energy_variant(m_record_cross_items, ItemKind::kEnergyRecordOwner, m_energy_cross_items);
   energy_variant(m_record_fine_items, ItemKind::kEnergyRecordFine, m_energy_fine_items);
   // Halo exchange items are in (destination, plan order) already.
+}
+
+}  // namespace cosmosim::mhd
+
+// ---------------------------------------------------------------------------
+// Pass 05 (M03-02): boundary-face neighbour map for the composition owner
+// ---------------------------------------------------------------------------
+
+namespace cosmosim::mhd {
+
+void MhdLevelStepper::boundaryFaceNeighbours(std::size_t index,
+                                             std::vector<MhdBoundaryFaceNeighbour>& out) const {
+  out.clear();
+  const PatchRuntime& runtime = m_local.at(index);
+  const TopoPatch& patch = m_topo[runtime.topo];
+  const MhdPatchBoundary& boundary = runtime.boundary;
+  const std::array<std::int64_t, 3> n{patch.box.hi[0] - patch.box.lo[0],
+                                      patch.box.hi[1] - patch.box.lo[1],
+                                      patch.box.hi[2] - patch.box.lo[2]};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::size_t t1 = (axis + 1U) % 3U;
+    const std::size_t t2 = (axis + 2U) % 3U;
+    for (std::size_t side = 0; side < 2U; ++side) {
+      const MhdBoundaryKind kind = side == 0U ? boundary.lower[axis] : boundary.upper[axis];
+      for (std::int64_t b = 0; b < n[t2]; ++b) {
+        for (std::int64_t a = 0; a < n[t1]; ++a) {
+          MhdBoundaryFaceNeighbour neighbour{};
+          if (kind == MhdBoundaryKind::kOpen ||
+              kind == MhdBoundaryKind::kReflectingConductingWall) {
+            out.push_back(neighbour);  // kPhysical
+            continue;
+          }
+          std::array<std::int64_t, 3> outside{};
+          outside[axis] = side == 0U ? patch.box.lo[axis] - 1 : patch.box.hi[axis];
+          outside[t1] = patch.box.lo[t1] + a;
+          outside[t2] = patch.box.lo[t2] + b;
+          std::array<std::int64_t, 3> wrapped{};
+          std::int64_t holder = findCellHolder(patch.level, outside, wrapped);
+          if (holder >= 0) {
+            neighbour.kind = MhdBoundaryFaceNeighbour::Kind::kSameLevel;
+          } else {
+            const std::array<std::int64_t, 3> coarse{floorDiv(outside[0], 2),
+                                                     floorDiv(outside[1], 2),
+                                                     floorDiv(outside[2], 2)};
+            holder = findCellHolder(patch.level - 1, coarse, wrapped);
+            if (holder >= 0) {
+              neighbour.kind = MhdBoundaryFaceNeighbour::Kind::kCoarser;
+            } else {
+              const std::array<std::int64_t, 3> fine{2 * outside[0], 2 * outside[1],
+                                                     2 * outside[2]};
+              std::array<std::int64_t, 3> fine_wrapped{};
+              if (findCellHolder(patch.level + 1, fine, fine_wrapped) < 0) {
+                throwTopology(MhdErrorCode::kInvalidField,
+                              "boundary face of a leaf has no same-level, coarser or finer "
+                              "neighbour (hierarchy is not a leaf tiling)");
+              }
+              out.push_back(MhdBoundaryFaceNeighbour{MhdBoundaryFaceNeighbour::Kind::kCovered,
+                                                     0U, -1, {}});
+              continue;
+            }
+          }
+          const TopoPatch& other = m_topo[static_cast<std::size_t>(holder)];
+          neighbour.patch_id = other.patch_id;
+          neighbour.owner_rank = other.owner_rank;
+          for (std::size_t d = 0; d < 3U; ++d) {
+            neighbour.cell[d] = wrapped[d] - other.box.lo[d];
+          }
+          out.push_back(neighbour);
+        }
+      }
+    }
+  }
 }
 
 }  // namespace cosmosim::mhd

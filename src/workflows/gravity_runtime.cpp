@@ -646,18 +646,21 @@ class GravityRuntimeImpl final : public GravityRuntime {
     // Reserve both bounded windows here so commit (noexcept) never allocates.
     m_cadence_records.reserve(k_recent_cadence_limit);
     m_pending_cadence_records.reserve(k_recent_cadence_limit);
-    m_cycle_transaction_open = true;
+    // Pass 04 (M04-01): the live spectral neutrino history is mutable PM-hook
+    // state; journal its opening accepted state (and the first-use restore
+    // status) with the same transaction that owns forces and cadence.
+    // Pass 05 (M05-06): the neutrino journal is opened FIRST and the cycle
+    // transaction is marked open only after it succeeded, so a refused
+    // neutrino begin leaves BOTH owners closed (strong guarantee).
+    if (m_neutrino_source != nullptr) {
+      m_neutrino_source->beginTransaction();
+    }
+    m_neutrino_restored_at_open = m_neutrino_source_restored;
     m_pending_long_range_refreshes = 0U;
     m_pending_long_range_reuses = 0U;
     m_pending_cadence_records.clear();
     m_pending_cadence_records_dropped = 0U;
-    // Pass 04 (M04-01): the live spectral neutrino history is mutable PM-hook
-    // state; journal its opening accepted state (and the first-use restore
-    // status) with the same transaction that owns forces and cadence.
-    m_neutrino_restored_at_open = m_neutrino_source_restored;
-    if (m_neutrino_source != nullptr) {
-      m_neutrino_source->beginTransaction();
-    }
+    m_cycle_transaction_open = true;
   }
   void commitCycleTransaction() noexcept override {
     if (!m_cycle_transaction_open) return;

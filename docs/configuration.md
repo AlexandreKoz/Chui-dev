@@ -981,7 +981,7 @@ reason. Required/refused combinations:
 | `numerics.hydro_shadow_enabled` | `false` |
 | `mhd_performance.optional_gpu_backend` | `false` |
 | `mhd_nonideal.coefficient_provider` | `constant` or `table` (`chemistry` refused) |
-| `physics.thermochemistry_backend` | `legacy_cooling` (pass 04, M03-02/M04-02: Part-2 composition lanes are not transported with the accepted MHD mass flux yet; restarts carrying a composition sidecar are refused as well) |
+| `physics.thermochemistry_backend` | `legacy_cooling` (pass 05: composition TRANSPORT with the accepted MHD mass flux is implemented, unvalidated; the Part-2 SOURCE operators still have no verified MHD total-energy closure, so the selection stays refused) |
 | `observables.enabled`, `instruments.enabled` | `false` (pass 04, M04-02/M04-03: species-dependent products and publication inside `AnalysisHooks` before the global-step transaction commits) |
 | `neutrinos.method` | not `linear_response` (pass 04, M04-01: combined retry of the spectral history unvalidated; `background_only` and `transfer_ratio` are admitted) |
 | `mhd_io.output_divergence_diagnostics` | `true` (pass 04, M03-12: the flux-based `/MHD/Diagnostics` record is mandatory integrity output; `false` is refused at parse time) |
@@ -995,18 +995,29 @@ Fresh-start magnetic seed (`[mhd_io]`, normalized only when `mhd.enabled`):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `initial_field_seed` | `none` | `none` (a v26 checkpoint must supply the field; a fresh start fails closed), `uniform`, `field_loop`, `circular_alfven`, `stochastic` |
+| `initial_field_seed` | `none` | `none` (a v26 checkpoint must supply the field; a fresh start fails closed), `uniform`, `field_loop`, `circular_alfven`, `stochastic`, `magnetized_shock` (pass 05: `B_y = +amplitude` for `x < center_x`, `-amplitude` otherwise; guide field from the uniform part) |
 | `initial_field_uniform_b_{x,y,z}_comoving` | `0` | Uniform net-flux part `B_c` (normalized code units, `B_c = a_initial^2 B_phys`) |
 | `initial_field_amplitude_comoving` | `0` | Vector-potential mode amplitude |
 | `initial_field_length_comoving` | `0` | Loop radius (`field_loop`) or wavelength (`circular_alfven`); must be `> 0` for those seeds |
-| `initial_field_center_{x,y,z}_comoving` | `0` | Loop centre |
+| `initial_field_center_{x,y,z}_comoving` | `0` | Loop centre; `center_x` is the reversal plane of `magnetized_shock` |
 | `initial_field_random_seed` | `0` | SplitMix64 seed of the stochastic seed |
 | `initial_field_k_max` | `0` | Stochastic modes `|k| <= k_max (2 pi / L)`, must lie in `[1,64]` for `stochastic` |
 | `initial_field_spectral_index` | `0` | Stochastic amplitude spectral index |
 
 Every seed is `Phi = Phi_uniform + C(A_edge)` on the real leaf topology
 (divergence-free by construction, checked against `mhd` strict-CT tolerance);
-a restored v26 field is never reseeded. Pass 04 (M03-10): every edge line
+a restored v26 field is never reseeded. Pass 05 (M05-05) supersedes the
+pass-04 finest-lattice enumeration for every production seed: each seed has a
+closed-form edge integral (`field_loop`, `circular_alfven`, `magnetized_shock`:
+the potential component is constant along its edge, so `I = A L` is bitwise
+additive; `stochastic`: exact `L sinc(k_d L/2)[c cos + s sin]` per mode with a
+stable small-argument limit, additive to roundoff, algorithm id
+`stochastic_fourier_closed_form_v2`). The stochastic seed is admitted
+(immutable mode table, `kScratchArena`) and its mode x local-edge work is
+forecast before construction; a forecast above `2^38` evaluations per rank is
+refused. The value of a stochastic seed therefore differs from pass 04 by the
+removed 3-point Gauss quadrature error (deterministic for a given seed).
+Historical pass-04 text follows: every edge line
 integral is the pairwise sum of the integrals over unit sub-edges of the
 finest lattice present in the global hierarchy (integer-lattice start
 points), so coarse and fine edge integrals are additive and coarse/fine
@@ -1018,8 +1029,22 @@ Hermitian half space and projected perpendicular to `k`. Seeding happens once,
 at the legal pre-step boundary `HydroAmrRuntime::initializeMagneticState`
 (TimeCoordinator, before the first retry capture/timestep candidate/output);
 the timestep candidate and `kHydroUpdate` refuse an uninitialized field
-(pass 04, M03-11). `magnetized_shock` and imported face-flux HDF5 initial
-conditions (REF section 10) are NOT implemented in this source pass.
+(pass 04, M03-11). `magnetized_shock` is implemented (pass 05); imported
+certified face-flux HDF5 initial conditions (REF section 10) are still NOT
+implemented (no key exists; a fresh start without a seed fails closed).
+
+Pass 05 (M05-02) communication budget semantics:
+`mhd_performance.mhd_comm_budget_mib_per_rank` bounds ONE exchange round of the
+MHD level stepper including the wire send staging, the received payloads, the
+bounded all-to-all round buffers inside the transport, per-peer headers and
+transport metadata. Rounds are split at item granularity (a large destination
+is subdivided); only a single item (one ghost slab / face plane / edge box)
+larger than the explicit maximum is refused. Pass 05 (M05-01): the 512
+B/active-cell cap is unchanged; corrected formula values for one 32^3 leaf in
+its own slot are 443.7 (PPM ideal), 425.6 (PLM ideal) and 503.5 (PPM
+Hall-only) B/cell; super-stepping (Ohmic/ambipolar RKL2) single-leaf slots
+exceed the cap and need several leaves per slot (`active_batch_target_patches`
+smaller than the local leaf count).
 
 `mhd.emf_scheme = uct_hll` (pass 04, M03-08, reconciliation R-UCT): the edge
 EMF is UCT-HLL plus a face-consistency correction built from the actual

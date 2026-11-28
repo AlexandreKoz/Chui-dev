@@ -501,6 +501,123 @@ void testRetryAndRollback() {
 
 }  // namespace
 
+
+// ===========================================================================
+// Pass 05 (M03-08 / I02 / G05): R-UCT multidimensional evidence SOURCE.
+// NOT_RUN. The R-UCT edge correction is a candidate consistency correction
+// (decision log D-MHD-05-R-UCT), not a certified method; these gates are the
+// evidence it must produce before any certification claim.
+// ===========================================================================
+
+// Oblique (45 degree) circularly polarized Alfven wave on a periodic
+// N x N x 4 box (Lx = Ly = 1): wave vector k = 2 pi (1, 1), wavelength
+// 1/sqrt(2), guide field B0 e_par, exact solution periodic after one Alfven
+// crossing of a wavelength. Vector potential (closed-form edge integrals):
+//   A_z = a cos(phi)/k,   A_perp = a sin(phi)/k (A_x = -s A_perp, A_y = c A_perp),
+// phi = k (c x + s y), giving B_perp = a sin(phi), B_z = a cos(phi).
+double obliqueAlfvenError(std::int64_t cells, MhdReconstructionMode mode, std::int64_t patches_x) {
+  const double amplitude = 0.1;
+  const double c = std::sqrt(0.5);
+  const double s = std::sqrt(0.5);
+  const double k = k_two_pi * std::sqrt(2.0);
+  const auto phase = [&](std::array<double, 3> x) { return k * (c * x[0] + s * x[1]); };
+  const cosmosim::mhd::MhdEdgePotential potential =
+      [&, amplitude, c, s, k](cosmosim::mhd::MhdAxis axis, std::array<double, 3> start,
+                              double length) {
+        const std::size_t d = static_cast<std::size_t>(axis);
+        if (d == 2U) {
+          return amplitude * std::cos(k * (c * start[0] + s * start[1])) / k * length;
+        }
+        // int_0^L sin(k (c x + s y) + k_d t) dt with k_d = k c (x) or k s (y).
+        const double kd = d == 0U ? k * c : k * s;
+        const double half = 0.5 * kd * length;
+        const double mid = k * (c * start[0] + s * start[1]) + half;
+        const double integral = length * std::sin(half) / half * std::sin(mid);
+        const double projection = d == 0U ? -s : c;
+        return projection * amplitude / k * integral;
+      };
+  TestLevel level({cells, cells, 4}, {cells / patches_x, cells, 4},
+                  {1.0 / static_cast<double>(cells), 1.0 / static_cast<double>(cells), 0.25},
+                  cosmosim::mhd::test::periodicDomain());
+  level.initialize(
+      [&](std::array<double, 3> x) {
+        GasPrimitive w{};
+        w.rho = 1.0;
+        w.pressure = 0.1;
+        const double p = phase(x);
+        // v = -B_wave / sqrt(rho) (wave along +e_par), e_perp = (-s, c, 0).
+        w.velocity = {amplitude * s * std::sin(p), -amplitude * c * std::sin(p),
+                      -amplitude * std::cos(p)};
+        return w;
+      },
+      {c, s, 0.0}, potential, 1.0, k_gamma);
+  MhdNumericsPolicy policy{};
+  policy.reconstruction = mode;
+  MhdLevelStepper stepper = level.makeStepper(policy);
+  (void)runUntil(stepper, std::sqrt(0.5), 0.8);  // one wavelength at v_A = 1
+  double error = 0.0;
+  const auto n = static_cast<std::size_t>(cells);
+  for (std::size_t index = 0; index < level.patchCount(); ++index) {
+    const MhdPatchGeometry& g = level.binding(index).geometry;
+    for (std::size_t j = 0; j < g.ny; ++j) {
+      for (std::size_t i = 0; i < g.nx; ++i) {
+        const std::array<double, 3> x{g.origin_x_comoving + (static_cast<double>(i) + 0.5) * g.dx_comoving,
+                                      g.origin_y_comoving + (static_cast<double>(j) + 0.5) * g.dy_comoving,
+                                      0.0};
+        const double numerical = level.faces(index).cellFieldComoving(i, j, 1)[2];
+        error += std::abs(numerical - amplitude * std::cos(phase(x))) /
+            static_cast<double>(n * n);
+      }
+    }
+  }
+  return error;
+}
+
+void testObliqueAlfvenConvergenceRuct() {
+  for (const MhdReconstructionMode mode : {MhdReconstructionMode::kPlmMc, MhdReconstructionMode::kPpm}) {
+    const double coarse = obliqueAlfvenError(16, mode, 1);
+    const double fine = obliqueAlfvenError(32, mode, 1);
+    CHUI_REQUIRE(fine < coarse);
+    CHUI_REQUIRE(std::log2(coarse / fine) >= 1.8);  // same order gate as I01
+    // Shared-edge reconciliation: the same wave on four patches along x
+    // (R-UCT corrections at patch-boundary edges come from ghost-row solves)
+    // must reproduce the single-patch result to roundoff.
+    const double split = obliqueAlfvenError(32, mode, 4);
+    CHUI_REQUIRE(std::abs(split - fine) <= 1.0e-12 * std::max(fine, 1.0e-300) + 1.0e-15);
+  }
+}
+
+// Low-beta robustness (beta = 2 p / B^2 = 2e-4): a weak density/velocity
+// perturbation in a strong oblique field. Every interval must be accepted
+// without floors, keep positive pressure and strict CT divergence, and the
+// fallback fraction must stay below the policy gate. NOT_RUN.
+void testLowBetaRobustnessRuct() {
+  TestLevel level({16, 16, 4}, {8, 16, 4}, {1.0 / 16.0, 1.0 / 16.0, 0.25},
+                  cosmosim::mhd::test::periodicDomain());
+  level.initialize(
+      [](std::array<double, 3> x) {
+        GasPrimitive w{};
+        w.rho = 1.0 + 0.01 * std::sin(k_two_pi * x[0]) * std::sin(k_two_pi * x[1]);
+        w.pressure = 1.0e-4;
+        w.velocity = {0.01 * std::sin(k_two_pi * x[1]), 0.0, 0.0};
+        return w;
+      },
+      {0.8, 0.6, 0.0}, {}, 1.0, k_gamma);
+  MhdLevelStepper stepper = level.makeStepper(MhdNumericsPolicy{});
+  double time = 0.0;
+  for (int step = 0; step < 20; ++step) {
+    MhdStageContext interval = cosmosim::mhd::test::isolatedInterval(time, 1.0);
+    interval.dt_code = 0.5 * stepper.estimateStableTimeStep(interval, {});
+    const MhdLevelAdvanceResult result = stepper.advance(interval, {});
+    CHUI_REQUIRE(result.accepted);
+    CHUI_REQUIRE(result.divergence_max_normalized <= 1.0e-11);
+    CHUI_REQUIRE(!result.fallback_fraction_gate_exceeded);
+    time += result.dt_accepted_code;
+  }
+  const MhdConservationBudget budget = stepper.levelBudget(1.0);
+  CHUI_REQUIRE(budget.energy_thermal > 0.0);
+}
+
 int main() {
   testAdvectionDirection();
   testZeroFieldLimit();
@@ -514,5 +631,7 @@ int main() {
   testConductingWallBox();
   testRetryAndRollback();
   testAlfvenConvergence();
+  testObliqueAlfvenConvergenceRuct();
+  testLowBetaRobustnessRuct();
   return 0;
 }

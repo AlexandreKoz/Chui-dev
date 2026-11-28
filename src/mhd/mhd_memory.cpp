@@ -63,8 +63,6 @@ MhdPatchMemoryEstimate estimatePatchMemory(const MhdMemoryRequest& request) {
                    MhdFailureContext{.owner = "mhd_memory", .detail = "invalid patch geometry"});
   }
   const std::array<std::uint64_t, 3> n{geometry.nx, geometry.ny, geometry.nz};
-  const std::uint64_t g = mhdGhostCells(request.reconstruction);
-  const std::uint64_t gt = k_mhd_staggered_tangential_ghost;
   const std::uint64_t cells = checkedProduct({n[0], n[1], n[2]});
   const std::array<std::uint64_t, 3> faces{checkedProduct({n[0] + 1U, n[1], n[2]}),
                                            checkedProduct({n[0], n[1] + 1U, n[2]}),
@@ -80,22 +78,28 @@ MhdPatchMemoryEstimate estimatePatchMemory(const MhdMemoryRequest& request) {
   };
   MhdPatchMemoryEstimate estimate{};
   estimate.canonical_face_flux_bytes = face_lanes();
-  estimate.primitive_cache_bytes =
-      9U * lane(checkedProduct({n[0] + 2U * g, n[1] + 2U * g, n[2] + 2U * g}));
-  for (std::size_t axis = 0; axis < 3U; ++axis) {
-    const std::uint64_t t1 = n[(axis + 1U) % 3U];
-    const std::uint64_t t2 = n[(axis + 2U) % 3U];
-    estimate.staggered_cache_bytes += lane(checkedProduct({n[axis] + 1U, t1 + 2U * gt, t2 + 2U * gt}));
-    // speed+/speed- plus the two pass-04 R-UCT induction-correction lanes.
-    estimate.face_signal_bytes += 4U * lane(checkedProduct({n[axis] + 1U, t1 + 2U, t2 + 2U}));
-    estimate.boundary_flux_bytes += 2U * lane(checkedProduct({MhdBoundaryFaceFluxes::k_values_per_face, t1, t2}));
-  }
-  estimate.stage_emf_bytes = edge_storage();
+  // Pass 05 (M05-01): the stage-workspace terms come from the single lane
+  // descriptor that MhdStageWorkspace allocates (a standalone workspace owns
+  // its EMF and boundary-record outputs).
+  const MhdStageWorkspaceLayout layout =
+      mhdStageWorkspaceLayout(geometry, request.reconstruction, /*owns_edge_outputs=*/true);
+  const auto layout_bytes = [&](std::size_t begin, std::size_t count) {
+    std::uint64_t bytes = 0U;
+    for (std::size_t index = begin; index < begin + count; ++index) {
+      bytes = checkedSum(bytes, layout.counts[index] == 0U ? 0U : lane(layout.counts[index]));
+    }
+    return bytes;
+  };
+  using Layout = MhdStageWorkspaceLayout;
+  estimate.primitive_cache_bytes = layout_bytes(Layout::k_primitive_begin, Layout::k_primitive_lanes);
+  estimate.staggered_cache_bytes = layout_bytes(Layout::k_staggered_begin, Layout::k_staggered_lanes);
+  estimate.face_signal_bytes = layout_bytes(Layout::k_signal_begin, Layout::k_signal_lanes);
+  estimate.boundary_flux_bytes = layout_bytes(Layout::k_boundary_begin, Layout::k_boundary_lanes);
+  estimate.stage_emf_bytes = layout_bytes(Layout::k_emf_begin, Layout::k_emf_lanes);
   estimate.rollback_image_bytes = MhdGasStateSoa::k_lane_count * lane(cells) + face_lanes();
   estimate.stage0_image_bytes = MhdGasStateSoa::k_lane_count * lane(cells) + face_lanes();
   if (request.nonideal) {
     std::uint64_t bytes = 3U * lane(checkedProduct({n[0] + 2U, n[1] + 2U, n[2] + 2U}));
-    bytes += lane(cells);  // energy_rate_stage
     for (std::size_t axis = 0; axis < 3U; ++axis) {
       bytes += 2U * lane(checkedProduct({n[(axis + 1U) % 3U], n[(axis + 2U) % 3U]}));
     }

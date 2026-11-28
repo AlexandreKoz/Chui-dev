@@ -86,6 +86,25 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   void recordFaceMassTransfer(std::size_t face_index, std::size_t owner_cell,
                               std::size_t neighbor_cell, double mass_transfer_code) override;
 
+  // Pass 05 (M03-02/M04-02): the same face transfer for a producer that is
+  // not a hydro::HydroPatchGeometry sweep - the MHD level stepper, whose
+  // accepted SSPRK2-weighted face mass integrals are already reconciled
+  // between owners (identical value on both sides of a shared face) and
+  // across coarse/fine interfaces. Each side is EITHER a dense local row OR
+  // the stable gas_cell_id of a remote cell; `update` says whether this
+  // record changes that side (same-level patch-boundary faces update only the
+  // recording side, fine faces of a coarse/fine interface also update the
+  // coarse cell, a coarse face covered by fine faces is not recorded). The
+  // donor is the owner side for mass >= 0, else the neighbour side, with the
+  // step-start (SSPRK2 stage-0) fractions - the same update law as above.
+  struct ResolvedSide {
+    std::uint32_t row = k_unresolved;
+    std::uint64_t remote_id = 0U;
+    bool update = false;
+  };
+  void recordResolvedTransfer(const ResolvedSide& owner, const ResolvedSide& neighbor,
+                              double mass_owner_to_neighbor_code);
+
   // Two-phase application, usable inside StageTransaction:
   //  prepare(): may throw; builds the lane deltas from the UNMODIFIED
   //    step-start sidecar and validates positivity. No state mutation.

@@ -572,3 +572,18 @@ sides. Process RSS/PSS stays the responsibility of the time coordinator's
 governor snapshot. Per-peer MPI wait time, OpenMP thread-count determinism
 tests and the 100-interval plateau (MP05) are NOT implemented in this pass;
 nothing here is a measured throughput, roofline or frontier.
+
+## CHUI-MHD corrective pass 05 counters (source only; NOT RUN, no measurements)
+
+* `mhd_communication_round_peak_bytes` (per accepted interval) and
+  `mhd_communication_peak_bytes_run` (run maximum): measured send-buffer
+  capacity + received payload bytes + modelled bounded all-to-all round
+  buffers + per-peer header/metadata of the largest exchange round (MP03/MP12).
+* `MhdLevelStepper::measuredCapacity()` splits retained capacity into level
+  resident, batch scratch, slot signal lanes and communication staging for
+  direct plan comparison (MP01/MP02).
+* `bench_mhd_allocation_plateau` (MP05/MP12): 100 governed intervals emitting
+  retained capacity, governor committed/reserved bytes, `VmRSS`, `Pss` and the
+  RSS-minus-governor accounting delta per interval as JSON. Not executed.
+* Still missing: per-peer MPI wait time, per-phase/per-class HWM breakdown
+  inside an interval, OpenMP thread-count determinism audit.

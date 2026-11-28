@@ -138,14 +138,82 @@ struct MhdStageCounters {
 // SSPRK2 stages, RKL stages and Hall subcycles (stage count never multiplies
 // residency). All lanes are MhdDoubleArray with retained capacity accounted
 // by ownedCapacityBytes().
+// Pass 05 (M05-01): the ONE lane descriptor of MhdStageWorkspace. Allocation
+// (MhdStageWorkspace::resize/reserve), the standalone patch estimator
+// (estimatePatchMemory) and the level-stepper planner
+// (MhdLevelStepper::planMemory) all derive their lane counts from
+// mhdStageWorkspaceLayout(), so a new scratch lane cannot be allocated without
+// being planned. Lane order (fixed):
+//   [0, 9)    primitives rho, vx, vy, vz, p, bx, by, bz, metal: (n+2g)^3
+//   [9, 12)   staggered normal field, axis a: (n_a+1)(n_t1+2gt)(n_t2+2gt)
+//   [12, 24)  face signals, axis a x {speed+, speed-, R-UCT corr t1, t2}:
+//             (n_a+1)(n_t1+2)(n_t2+2)        (MhdFaceSignalPatch)
+//   [24, 27)  stage EMF edges x, y, z        (0 when outputs are borrowed)
+//   [27, 33)  boundary gas flux records [axis][side]: 6 n_t1 n_t2
+//                                             (0 when outputs are borrowed)
+// "Borrowed outputs": the level stepper lends each patch's level-resident EMF
+// and boundary-record storage to the batch workspace for the duration of one
+// evaluation (MhdStageWorkspace::borrows_edge_outputs), so a batch slot owns
+// no EMF/record lanes of its own (they were duplicated before pass 05).
+struct MhdStageWorkspaceLayout {
+  static constexpr std::size_t k_primitive_lanes = 9U;
+  static constexpr std::size_t k_staggered_lanes = 3U;
+  static constexpr std::size_t k_signal_lanes = 3U * MhdFaceSignalPatch::k_lanes_per_normal;
+  static constexpr std::size_t k_emf_lanes = 3U;
+  static constexpr std::size_t k_boundary_lanes = 6U;
+  static constexpr std::size_t k_primitive_begin = 0U;
+  static constexpr std::size_t k_staggered_begin = k_primitive_begin + k_primitive_lanes;
+  static constexpr std::size_t k_signal_begin = k_staggered_begin + k_staggered_lanes;
+  static constexpr std::size_t k_emf_begin = k_signal_begin + k_signal_lanes;
+  static constexpr std::size_t k_boundary_begin = k_emf_begin + k_emf_lanes;
+  static constexpr std::size_t k_lane_count = k_boundary_begin + k_boundary_lanes;
+
+  std::array<std::size_t, k_lane_count> counts{};
+  bool owns_edge_outputs = true;
+
+  // Per-lane maximum (the retained capacity of a reusable slot that serves
+  // several patch shapes: every MhdDoubleArray keeps its largest size).
+  void maxWith(const MhdStageWorkspaceLayout& other) noexcept;
+  // Sum of mhdAlignedLaneBytes(count) over all lanes (checked arithmetic).
+  [[nodiscard]] std::uint64_t alignedBytes() const;
+  [[nodiscard]] std::uint64_t signalBytes() const;
+};
+
+// Pass 05 (M03-02/M04-02): optional accumulation target of the face MASS flux
+// of one ideal stage, for the conservative composition owner. For every
+// INTERIOR face of the patch (0 < f < n_a), evaluateIdealStage adds
+//   faces[a][face_index] += factor * F_rho,face        (factor = w / a_stage)
+// i.e. exactly the per-unit-area comoving mass that the gas update moves
+// through that face in this stage (the cell update is -/+ factor F / dx_a).
+// Boundary faces (f = 0, n_a) are NOT written here: their applied flux is the
+// owner-RECONCILED record, added by the level stepper after reconciliation.
+// Spans use the MhdFaceFluxStorage face layout (faceIndexX/Y/Z).
+struct MhdFaceMassIntegralTarget {
+  std::array<std::span<double>, 3> faces{};
+  double factor = 0.0;
+};
+
+[[nodiscard]] MhdStageWorkspaceLayout mhdStageWorkspaceLayout(
+    const MhdPatchGeometry& geometry, MhdReconstructionMode reconstruction,
+    bool owns_edge_outputs = true);
+
 struct MhdStageWorkspace {
   MhdPrimitivePatch primitives{};
   MhdStaggeredFieldPatch staggered{};
   MhdFaceSignalPatch signals{};
   MhdEdgeEmfStorage emf{};
   MhdBoundaryFaceFluxes boundary_fluxes{};
+  // Pass 05 (M05-01): when true, resize() never allocates `emf` or
+  // `boundary_fluxes`; the owner swaps a patch's own storage in for one
+  // evaluation and swaps it back (noexcept) afterwards.
+  bool borrows_edge_outputs = false;
 
   void resize(const MhdPatchGeometry& geometry, MhdReconstructionMode reconstruction);
+  // Allocate every lane ONCE at the layout's count (or keep a larger retained
+  // capacity) and leave the sub-structures unshaped, so later resize() calls
+  // for any shape covered by the layout never reallocate (no transient
+  // old+new replacement coexistence while a slot grows shape by shape).
+  void reserve(const MhdStageWorkspaceLayout& layout);
   [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept;
 };
 
@@ -216,7 +284,8 @@ class MhdStepOperator {
                           double flux_weight,
                           MhdStageWorkspace& workspace,
                           MhdGasStateSoa& gas_target,
-                          MhdStageCounters& counters) const;
+                          MhdStageCounters& counters,
+                          const MhdFaceMassIntegralTarget* mass_integral = nullptr) const;
 
   // Apply the (reconciled) boundary-face gas fluxes:
   //   lower plane f=0  -> cell 0       gains +w F/(a dx)

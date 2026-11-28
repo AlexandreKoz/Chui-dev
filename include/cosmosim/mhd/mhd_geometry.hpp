@@ -49,6 +49,13 @@ class MhdEdgeEmfStorage final {
   explicit MhdEdgeEmfStorage(const MhdPatchGeometry& geometry);
 
   void resize(const MhdPatchGeometry& geometry);
+  // Pass 05 (M05-01): grow the retained capacity of the three edge lanes to
+  // at least (count_x, count_y, count_z) values WITHOUT changing the logical
+  // geometry semantics: the storage is left unshaped (default geometry) so the
+  // next resize() re-shapes it inside the reserved capacity, never
+  // reallocating. Used to allocate a reusable batch workspace once at its
+  // admitted per-lane maximum (no replacement coexistence while growing).
+  void reserveLanes(std::size_t count_x, std::size_t count_y, std::size_t count_z);
   void zero() noexcept;
   [[nodiscard]] const MhdPatchGeometry& geometry() const noexcept { return m_geometry; }
   [[nodiscard]] std::span<double> emfX() noexcept { return m_emf_x.span(); }

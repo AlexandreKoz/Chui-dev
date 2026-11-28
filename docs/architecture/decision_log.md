@@ -1313,3 +1313,71 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass04_status.md`; audit:
 * No dependency-direction exception; `cosmosim_workflows` already links
   `cosmosim_physics`. Reproducibility: MHD-off text/hash/schemas unchanged;
   magnetized runs change through R-UCT and the prolongation fix only.
+
+## 2026-11-28 — CHUI MHD corrective pass 05 (source only, unvalidated)
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass05_status.md`; audit:
+`docs/architecture/chui_mhd_after_action_audit_20261127_pass05.md`.
+
+* **D-MHD-05-SCRATCH (M05-01).** One lane descriptor (`MhdStageWorkspaceLayout`)
+  for allocation, the standalone estimator and the level planner (twelve
+  face-signal lanes). The 512 B/active-cell MP02 cap is kept; instead the
+  stepper (a) lends each patch's level-resident EMF/record storage to the slot
+  workspace (bitwise identical results, both outputs are fully overwritten),
+  (b) aliases the stage-0 gas image to the rollback image in ideal-only
+  intervals (no operator writes gas between them), (c) hosts the non-ideal
+  coefficients in three face-signal lanes (temporally disjoint uses), and
+  (d) stops allocating the never-read `MhdNonIdealWorkspace::energy_rate_stage`.
+  Public interface additions: `MhdStageWorkspaceLayout`, `mhdStageWorkspaceLayout`,
+  `MhdStageWorkspace::{reserve, borrows_edge_outputs}`,
+  `MhdEdgeEmfStorage::reserveLanes`, `MhdFaceSignalPatch::k_lanes_per_normal`,
+  `MhdLevelCapacityBreakdown`, `MhdLevelStepper::measuredCapacity`,
+  `MhdLevelMemoryPlan::{slot_signal_bytes, communication_pool_bytes}`.
+  Migration: none required (additive; defaults preserve standalone users).
+* **D-MHD-05-ROUNDS (M05-02/M05-03).** Exchange rounds are item-granular: every
+  rank proposes boundaries in a rank-invariant total item order (halo plan
+  ordinal; reconciliation sort key) and the sorted union is the partition.
+  Wire-only staging (no double-typed per-peer mirrors), exact per-round
+  buffer sizing with release-before-growth, round model including the bounded
+  all-to-all round buffers. Every fallible local seam is agreed before the next
+  collective; `MhdLevelStepperConfig::test_fault_injection` is a test-only hook.
+  Supersedes the pass-04 destination ranges (results remain bitwise those of
+  the unsplit exchange). Single items above the explicit maximum are refused
+  (value-range splitting of one item not implemented).
+* **D-MHD-05-COMPOSITION (M03-02/M04-02).** Composition is advected by the
+  EXISTING owner (`CompositionFluxAccumulator`, new `recordResolvedTransfer`)
+  with the accepted SSPRK2-weighted, owner-reconciled MHD face mass integrals
+  and stage-0 (step-start) donor fractions - the Part-2 update law
+  (first-order donor composition). Per-stage donor fractions (a second-order
+  composition RK) were not adopted: they would be a new composition scheme
+  and need N lanes of stage composition state. Distributed donors and
+  coarse-cell corrections use the existing Part-3 exchange. The capability
+  guard on Part-2 thermochemistry SOURCES remains.
+* **D-MHD-05-SEED (M05-05/M03-10).** Closed-form edge integrals for every
+  production seed; the finest-lattice composite wrapper is no longer applied
+  (kept for non-closed-form potentials). Spectral semantics unchanged
+  (`|A_k| ~ |k|^index`). New seed `magnetized_shock`.
+* **D-MHD-05-R-UCT (M03-08/B4), decision record.** R-UCT remains a CANDIDATE
+  consistency correction of UCT-HLL, not a certified method and not the
+  Mignone & Del Zanna (2021) HLLD-coefficient UCT. Exact 1-D reduction along
+  axis `a` for ANY face solver path (HLLD, HLLE fallback, first-order
+  positivity flux): b-faces see identical L/R states, hence `D_b = 0`; both
+  a-faces of the edge carry the same fan and correction, the UCT-HLL part
+  reduces to `-F_HLL^PLM`, so `E_c = -F_HLL^PLM - (F_face - F_HLL^PLM) = -F_face`.
+  Divergence preservation holds for any edge field (CT). NOT shown: magnetic
+  energy consistency / dissipation sign in 2-D/3-D, coarse/fine edge
+  behaviour beyond the inherited reconciliation, discontinuity robustness.
+  Gates written (NOT_RUN): oblique 45-degree Alfven convergence (order >= 1.8,
+  PLM/PPM), four-patch shared-edge equivalence, low-beta (beta = 2e-4)
+  robustness. Certification requires these gates plus I06 discontinuity
+  campaigns; until then the frozen REF UCT-HLL target is recorded as deviated
+  by this candidate correction.
+* **D-MHD-05-NEUTRINO (M05-06).** Neutrino journal rows pre-reserved for every
+  method; the gravity cycle transaction opens the neutrino journal first;
+  `NeutrinoSpectralSource::restore` validates in a first pass and copies into
+  reserved storage in a second (no temporary history copies, strong
+  guarantee). MHD + `linear_response` remains refused.
+* **Not done in pass 05 (guards kept):** dynamic magnetic regrid/coarsening and
+  magnetic patch migration (M03-07/09), imported certified face-flux IC,
+  `/MHD/FaceFlux` optional output, v7 readback gate, GPU, observables/CR/RT/AGN
+  magnetic couplings.

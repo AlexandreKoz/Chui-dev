@@ -482,6 +482,130 @@ MhdStageCounters& MhdStageCounters::operator+=(const MhdStageCounters& rhs) noex
   return *this;
 }
 
+// ---------------------------------------------------------------------------
+// Pass 05 (M05-01): single workspace lane descriptor
+// ---------------------------------------------------------------------------
+
+namespace {
+
+[[nodiscard]] std::size_t checkedLaneCount(std::size_t a, std::size_t b, std::size_t c) {
+  const std::size_t max = std::numeric_limits<std::size_t>::max();
+  if ((a != 0U && b > max / a) || (a * b != 0U && c > max / (a * b))) {
+    throw MhdError(MhdErrorCode::kMemoryBudgetExceeded,
+                   makeContext("mhd_step_operator", "workspace lane count overflow"));
+  }
+  return a * b * c;
+}
+
+}  // namespace
+
+MhdStageWorkspaceLayout mhdStageWorkspaceLayout(const MhdPatchGeometry& geometry,
+                                                MhdReconstructionMode reconstruction,
+                                                bool owns_edge_outputs) {
+  using Layout = MhdStageWorkspaceLayout;
+  Layout layout{};
+  layout.owns_edge_outputs = owns_edge_outputs;
+  const std::array<std::size_t, 3> n{geometry.nx, geometry.ny, geometry.nz};
+  const std::size_t g = mhdGhostCells(reconstruction);
+  const std::size_t gt = k_mhd_staggered_tangential_ghost;
+  const std::size_t primitive =
+      checkedLaneCount(n[0] + 2U * g, n[1] + 2U * g, n[2] + 2U * g);
+  for (std::size_t lane = 0; lane < Layout::k_primitive_lanes; ++lane) {
+    layout.counts[Layout::k_primitive_begin + lane] = primitive;
+  }
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::size_t t1 = n[(axis + 1U) % 3U];
+    const std::size_t t2 = n[(axis + 2U) % 3U];
+    layout.counts[Layout::k_staggered_begin + axis] =
+        checkedLaneCount(n[axis] + 1U, t1 + 2U * gt, t2 + 2U * gt);
+    const std::size_t signal = checkedLaneCount(n[axis] + 1U, t1 + 2U, t2 + 2U);
+    for (std::size_t lane = 0; lane < MhdFaceSignalPatch::k_lanes_per_normal; ++lane) {
+      layout.counts[Layout::k_signal_begin + axis * MhdFaceSignalPatch::k_lanes_per_normal +
+                    lane] = signal;
+    }
+    if (owns_edge_outputs) {
+      layout.counts[Layout::k_boundary_begin + 2U * axis] =
+          checkedLaneCount(MhdBoundaryFaceFluxes::k_values_per_face, t1, t2);
+      layout.counts[Layout::k_boundary_begin + 2U * axis + 1U] =
+          layout.counts[Layout::k_boundary_begin + 2U * axis];
+    }
+  }
+  if (owns_edge_outputs) {
+    layout.counts[Layout::k_emf_begin + 0U] = geometry.edgeCountX();
+    layout.counts[Layout::k_emf_begin + 1U] = geometry.edgeCountY();
+    layout.counts[Layout::k_emf_begin + 2U] = geometry.edgeCountZ();
+  }
+  return layout;
+}
+
+void MhdStageWorkspaceLayout::maxWith(const MhdStageWorkspaceLayout& other) noexcept {
+  for (std::size_t lane = 0; lane < k_lane_count; ++lane) {
+    counts[lane] = std::max(counts[lane], other.counts[lane]);
+  }
+  owns_edge_outputs = owns_edge_outputs || other.owns_edge_outputs;
+}
+
+std::uint64_t MhdStageWorkspaceLayout::alignedBytes() const {
+  std::uint64_t bytes = 0U;
+  for (const std::size_t count : counts) {
+    const std::uint64_t lane = count == 0U ? 0U : mhdAlignedLaneBytes(count);
+    if (lane > std::numeric_limits<std::uint64_t>::max() - bytes) {
+      throw MhdError(MhdErrorCode::kMemoryBudgetExceeded,
+                     makeContext("mhd_step_operator", "workspace byte sum overflow"));
+    }
+    bytes += lane;
+  }
+  return bytes;
+}
+
+std::uint64_t MhdStageWorkspaceLayout::signalBytes() const {
+  std::uint64_t bytes = 0U;
+  for (std::size_t lane = 0; lane < k_signal_lanes; ++lane) {
+    const std::size_t count = counts[k_signal_begin + lane];
+    bytes += count == 0U ? 0U : mhdAlignedLaneBytes(count);
+  }
+  return bytes;
+}
+
+void MhdStageWorkspace::reserve(const MhdStageWorkspaceLayout& layout) {
+  using Layout = MhdStageWorkspaceLayout;
+  const auto grow = [](MhdDoubleArray& lane, std::size_t count) {
+    if (count > lane.size()) {
+      lane.resize(count, 0.0);  // reuses retained capacity when it suffices
+    }
+  };
+  MhdDoubleArray* const primitive_lanes[Layout::k_primitive_lanes] = {
+      &primitives.rho, &primitives.vx, &primitives.vy, &primitives.vz, &primitives.pressure,
+      &primitives.bx,  &primitives.by, &primitives.bz, &primitives.metal};
+  for (std::size_t lane = 0; lane < Layout::k_primitive_lanes; ++lane) {
+    grow(*primitive_lanes[lane], layout.counts[Layout::k_primitive_begin + lane]);
+  }
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    grow(staggered.normal_field[axis], layout.counts[Layout::k_staggered_begin + axis]);
+    const std::size_t base = Layout::k_signal_begin + axis * MhdFaceSignalPatch::k_lanes_per_normal;
+    grow(signals.speed_plus[axis], layout.counts[base + 0U]);
+    grow(signals.speed_minus[axis], layout.counts[base + 1U]);
+    grow(signals.induction_correction[axis][0], layout.counts[base + 2U]);
+    grow(signals.induction_correction[axis][1], layout.counts[base + 3U]);
+  }
+  if (layout.owns_edge_outputs && !borrows_edge_outputs) {
+    emf.reserveLanes(layout.counts[Layout::k_emf_begin + 0U],
+                     layout.counts[Layout::k_emf_begin + 1U],
+                     layout.counts[Layout::k_emf_begin + 2U]);
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      for (std::size_t side = 0; side < 2U; ++side) {
+        grow(boundary_fluxes.values[axis][side],
+             layout.counts[Layout::k_boundary_begin + 2U * axis + side]);
+      }
+    }
+    boundary_fluxes.nx = boundary_fluxes.ny = boundary_fluxes.nz = 0U;
+  }
+  // Unshaped: the next resize() re-shapes every lane inside its capacity.
+  primitives.nx = primitives.ny = primitives.nz = 0U;
+  staggered.nx = staggered.ny = staggered.nz = 0U;
+  signals.nx = signals.ny = signals.nz = 0U;
+}
+
 void MhdStageWorkspace::resize(const MhdPatchGeometry& geometry,
                                MhdReconstructionMode reconstruction) {
   const std::size_t ghost = mhdGhostCells(reconstruction);
@@ -496,6 +620,9 @@ void MhdStageWorkspace::resize(const MhdPatchGeometry& geometry,
   }
   if (signals.nx != geometry.nx || signals.ny != geometry.ny || signals.nz != geometry.nz) {
     signals.resize(geometry);
+  }
+  if (borrows_edge_outputs) {
+    return;  // the patch owner lends its own EMF and record storage
   }
   if (emf.geometry().nx != geometry.nx || emf.geometry().ny != geometry.ny ||
       emf.geometry().nz != geometry.nz) {
@@ -798,7 +925,16 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
                                          double flux_weight,
                                          MhdStageWorkspace& workspace,
                                          MhdGasStateSoa& gas_target,
-                                         MhdStageCounters& counters) const {
+                                         MhdStageCounters& counters,
+                                         const MhdFaceMassIntegralTarget* mass_integral) const {
+  if (mass_integral != nullptr &&
+      (mass_integral->faces[0].size() != geometry.faceCountX() ||
+       mass_integral->faces[1].size() != geometry.faceCountY() ||
+       mass_integral->faces[2].size() != geometry.faceCountZ() ||
+       !std::isfinite(mass_integral->factor))) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   makeContext("mhd_ideal", "face mass integral target does not match the patch"));
+  }
   if (!(a_stage > 0.0) || !std::isfinite(a_stage) || !std::isfinite(hubble_stage) ||
       !std::isfinite(flux_weight)) {
     throw MhdError(MhdErrorCode::kInvalidField,
@@ -807,6 +943,13 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
   if (gas_target.size() != geometry.cellCount()) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    makeContext("mhd_ideal", "gas target does not match the patch"));
+  }
+  // Pass 05 (M05-01): the boundary-record output may be lent by the level
+  // stepper; it must already be shaped for this patch (never resized here).
+  if (workspace.boundary_fluxes.nx != geometry.nx || workspace.boundary_fluxes.ny != geometry.ny ||
+      workspace.boundary_fluxes.nz != geometry.nz) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   makeContext("mhd_ideal", "boundary flux records do not match the patch"));
   }
   const MhdPrimitivePatch& primitives = workspace.primitives;
   const std::array<std::ptrdiff_t, 3> n{static_cast<std::ptrdiff_t>(geometry.nx),
@@ -982,6 +1125,15 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             for (std::size_t lane = 0; lane < values.size(); ++lane) {
               lanes[lane][lower_index] -= weight_per_length * values[lane];
               lanes[lane][upper_index] += weight_per_length * values[lane];
+            }
+            if (mass_integral != nullptr) {
+              const auto i = static_cast<std::size_t>(cell[0]);
+              const auto j = static_cast<std::size_t>(cell[1]);
+              const auto k = static_cast<std::size_t>(cell[2]);
+              const std::size_t face_index = axis == 0U
+                  ? geometry.faceIndexX(i, j, k)
+                  : (axis == 1U ? geometry.faceIndexY(i, j, k) : geometry.faceIndexZ(i, j, k));
+              mass_integral->faces[axis][face_index] += mass_integral->factor * flux.mass_flux;
             }
           }
           previous = current;

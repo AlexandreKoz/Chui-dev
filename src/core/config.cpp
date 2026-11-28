@@ -865,8 +865,10 @@ parseInitialConditionMissingFieldPolicy(
   if (lower == "field_loop") return MhdInitialFieldSeedConfigMode::kFieldLoop;
   if (lower == "circular_alfven") return MhdInitialFieldSeedConfigMode::kCircularAlfven;
   if (lower == "stochastic") return MhdInitialFieldSeedConfigMode::kStochastic;
+  if (lower == "magnetized_shock") return MhdInitialFieldSeedConfigMode::kMagnetizedShock;
   throw ConfigError("key 'mhd_io.initial_field_seed': invalid value '" + value +
-                    "' (expected none|uniform|field_loop|circular_alfven|stochastic)");
+                    "' (expected none|uniform|field_loop|circular_alfven|stochastic|"
+                    "magnetized_shock)");
 }
 
 [[nodiscard]] MhdInputProjectionConfigMode parseMhdInputProjectionConfigMode(
@@ -2607,6 +2609,10 @@ void validateMhdConfig(const MhdConfig& mhd) {
         if (io.initial_field_k_max < 1 || io.initial_field_k_max > 64) {
           throw ConfigError("mhd_io.initial_field_k_max must lie in [1,64] for the stochastic seed");
         }
+        break;
+      case MhdInitialFieldSeedConfigMode::kMagnetizedShock:
+        // Amplitude and center_x are finite (checked above); the reversal
+        // plane may lie anywhere (outside the box gives a uniform B_y).
         break;
     }
     if (io.initial_field_k_max < 0) {
@@ -6721,6 +6727,7 @@ std::string mhdInitialFieldSeedConfigModeToString(MhdInitialFieldSeedConfigMode 
     case MhdInitialFieldSeedConfigMode::kFieldLoop: return "field_loop";
     case MhdInitialFieldSeedConfigMode::kCircularAlfven: return "circular_alfven";
     case MhdInitialFieldSeedConfigMode::kStochastic: return "stochastic";
+    case MhdInitialFieldSeedConfigMode::kMagnetizedShock: return "magnetized_shock";
   }
   throw ConfigError("unhandled MhdInitialFieldSeedConfigMode enum value during serialization");
 }

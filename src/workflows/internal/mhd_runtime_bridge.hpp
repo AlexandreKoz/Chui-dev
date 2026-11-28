@@ -33,6 +33,7 @@
 #include "cosmosim/mhd/mhd_runtime_adapter.hpp"
 #include "cosmosim/mhd/mhd_transport.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/physics/composition_transport.hpp"
 
 namespace cosmosim::workflows::internal {
 
@@ -92,6 +93,9 @@ struct MhdRuntimeTelemetry {
   std::uint64_t attempted_intervals = 0U;
   std::uint64_t exchange_rounds = 0U;
   std::uint64_t exchange_phases = 0U;
+  // Pass 05 (M05-02/MP12): run-wide maximum of the per-interval exchange
+  // round communication high water reported by the stepper.
+  std::uint64_t communication_peak_bytes = 0U;
 };
 
 class MhdRuntimeBridge {
@@ -137,6 +141,25 @@ class MhdRuntimeBridge {
   [[nodiscard]] std::uint64_t hierarchyEpoch() const noexcept { return m_hierarchy_epoch; }
   [[nodiscard]] std::uint64_t hierarchyGeneration() const noexcept { return m_hierarchy_generation; }
 
+  // Pass 05 (M03-02/M04-02): conservative composition transport with the
+  // accepted MHD mass flux. COLLECTIVE-uniform value (the caller reduces the
+  // composition flag first). Changing it forces a rebind, so the stepper is
+  // re-admitted with (or without) the three face-mass integral lanes.
+  void setCompositionTransport(bool enabled);
+  // Rank-LOCAL, fallible (the caller agrees the failure before any
+  // collective): one CompositionFluxAccumulator record per face transfer of
+  // the LAST ACCEPTED interval - interior faces update both cells,
+  // same-level patch-boundary faces only the local side (the neighbouring
+  // leaf records its own side from the same reconciled integral), fine faces
+  // of a coarse/fine interface also the coarse cell (local row or remote
+  // stable id -> outbound correction), coarse faces covered by fine leaves
+  // nothing, physical boundaries use the cell itself as zero-gradient donor.
+  // `remote_cell_owner` receives the sorted (gas_cell_id, owner rank) table
+  // of every remote cell referenced.
+  [[nodiscard]] std::unique_ptr<physics::CompositionFluxAccumulator> buildCompositionTransfers(
+      const core::SimulationState& state,
+      std::vector<std::pair<std::uint64_t, int>>& remote_cell_owner) const;
+
  private:
   struct LocalPatch {
     std::uint64_t patch_id = 0U;
@@ -160,6 +183,18 @@ class MhdRuntimeBridge {
   [[nodiscard]] std::uint64_t topologyFingerprint(const core::SimulationState& state) const;
   // COLLECTIVE: every rank must hold the same value or all ranks throw.
   void agreeHierarchyValue(std::uint64_t value, std::string_view what);
+  // Pass 05 (M03-02): COLLECTIVE, at bind. Boundary-face neighbour maps of
+  // every local leaf and the stable gas_cell_id of every REMOTE face-adjacent
+  // cell (requested from its owner with two bounded all-to-all exchanges;
+  // every local preparation is agreed before each exchange). Admitted before
+  // allocation; the lease lives as long as the cache.
+  void resolveCompositionNeighbours(const core::SimulationState& state);
+  struct RemoteCellIdentity {
+    std::uint64_t patch_id = 0U;
+    std::uint64_t cell = 0U;  // linear index inside the remote leaf
+    std::uint64_t gas_cell_id = 0U;
+    std::int32_t owner_rank = -1;
+  };
 
   const core::SimulationConfig& m_config;
   const parallel::MpiContext& m_mpi;
@@ -167,6 +202,9 @@ class MhdRuntimeBridge {
   core::UnitSystem m_units;
   MpiMhdHaloTransport m_transport;
   mhd::MhdNumericsPolicy m_policy{};
+  // Pass 05 (M05-04): admitted BEFORE the table provider is constructed and
+  // declared before it, so the lease outlives the provider's storage.
+  core::MemoryReservation m_provider_reservation{};
   std::unique_ptr<mhd::MhdCoefficientProvider> m_provider;
   std::unique_ptr<mhd::MhdNonIdealRateOperator> m_rate;
   mhd::MhdLevelDomain m_level_domain{};
@@ -189,6 +227,11 @@ class MhdRuntimeBridge {
   core::MemoryReservation m_staging_reservation{};
   mhd::MhdLevelAdvanceResult m_last{};
   MhdRuntimeTelemetry m_telemetry{};
+  // Pass 05 (M03-02): composition producer state (bind-scoped caches).
+  bool m_composition_transport = false;
+  std::vector<std::vector<mhd::MhdBoundaryFaceNeighbour>> m_face_neighbours;
+  std::vector<RemoteCellIdentity> m_remote_cells;  // sorted (patch_id, cell)
+  core::MemoryReservation m_composition_reservation{};
 };
 
 }  // namespace cosmosim::workflows::internal

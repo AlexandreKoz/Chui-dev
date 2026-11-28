@@ -1139,6 +1139,20 @@ if(COSMOSIM_ENABLE_TESTS)
       test_integration_reference_workflow_distributed_hydro_mpi
       tests/integration/test_reference_workflow_distributed_hydro_mpi.cpp)
     target_link_libraries(test_integration_reference_workflow_distributed_hydro_mpi PRIVATE cosmosim_all)
+    # Pass 05 (M05-02/M05-03, G06; NOT_RUN): real-MPI synchronized MHD level
+    # stepper over the production bounded all-to-all, 1/2/4 ranks (unequal
+    # ownership, zero-work rank, bounded rounds, stale epoch, one-rank fault).
+    add_executable(test_integration_mhd_level_stepper_mpi
+      tests/integration/test_mhd_level_stepper_mpi.cpp)
+    target_link_libraries(test_integration_mhd_level_stepper_mpi PRIVATE cosmosim_mhd cosmosim_parallel)
+    foreach(cosmosim_mhd_mpi_ranks IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_mhd_level_stepper_mpi_${cosmosim_mhd_mpi_ranks}_rank
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_mhd_mpi_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_mhd_level_stepper_mpi_${cosmosim_mhd_mpi_ranks}_rank
+        PROPERTIES LABELS "mhd;mpi;integration")
+    endforeach()
     # C04 MPI shadow fixture (source only): 2- and 4-rank decompositions.
     add_executable(test_integration_hydro_shadow_c04_mpi tests/integration/test_hydro_shadow_c04_mpi.cpp)
     target_link_libraries(test_integration_hydro_shadow_c04_mpi PRIVATE cosmosim_all)
@@ -3148,6 +3162,10 @@ if(COSMOSIM_ENABLE_BENCHMARKS)
   # that needs external codes or the not-yet-wired production dispatch).
   add_executable(bench_mhd_reference_suite bench/mhd/bench_mhd_reference_suite.cpp)
   target_link_libraries(bench_mhd_reference_suite PRIVATE cosmosim_mhd)
+  # Pass 05 (MP05/MP12, NOT_RUN): 100-interval governed allocation plateau
+  # with RSS/PSS and governor-accounting deltas.
+  add_executable(bench_mhd_allocation_plateau bench/mhd/bench_mhd_allocation_plateau.cpp)
+  target_link_libraries(bench_mhd_allocation_plateau PRIVATE cosmosim_mhd)
 
   add_executable(bench_amr_regrid_sync bench/bench_amr_regrid_sync.cpp)
   target_link_libraries(bench_amr_regrid_sync PRIVATE cosmosim_amr)

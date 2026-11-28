@@ -386,6 +386,71 @@ namespace {
 
 }  // namespace
 
+std::uint64_t TableMhdCoefficientProvider::admissionBytes(const std::filesystem::path& table_path) {
+#if COSMOSIM_ENABLE_HDF5
+  if (!std::filesystem::is_regular_file(table_path)) {
+    throwCoefficient("mhd_table_provider",
+                     "coefficient table does not exist: " + table_path.string());
+  }
+  const hid_t file = H5Fopen(table_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+  if (file < 0) {
+    throwCoefficient("mhd_table_provider", "cannot open coefficient table " + table_path.string());
+  }
+  constexpr std::uint64_t k_variable_string_bound = 256U;
+  std::uint64_t retained = 0U;
+  std::uint64_t largest_transient = 0U;
+  const auto extent = [&](const char* name, bool string_dataset) {
+    if (H5Lexists(file, name, H5P_DEFAULT) <= 0) {
+      return;  // construction refuses a missing dataset with its own message
+    }
+    const hid_t dataset = H5Dopen2(file, name, H5P_DEFAULT);
+    if (dataset < 0) {
+      return;
+    }
+    const hid_t space = H5Dget_space(dataset);
+    const hssize_t points = space >= 0 ? H5Sget_simple_extent_npoints(space) : 0;
+    std::uint64_t element = sizeof(double);
+    if (string_dataset) {
+      const hid_t type = H5Dget_type(dataset);
+      const std::uint64_t fixed = type >= 0 && H5Tis_variable_str(type) <= 0
+          ? static_cast<std::uint64_t>(H5Tget_size(type))
+          : k_variable_string_bound;
+      if (type >= 0) {
+        H5Tclose(type);
+      }
+      element = sizeof(std::string) + fixed + 1U;
+      largest_transient = std::max(largest_transient,
+                                   static_cast<std::uint64_t>(points > 0 ? points : 0) *
+                                       std::max<std::uint64_t>(fixed, sizeof(char*)));
+    }
+    if (space >= 0) {
+      H5Sclose(space);
+    }
+    H5Dclose(dataset);
+    if (points > 0) {
+      const auto count = static_cast<std::uint64_t>(points);
+      if (count > std::numeric_limits<std::uint64_t>::max() / element) {
+        throwCoefficient("mhd_table_provider", "coefficient table extent overflows");
+      }
+      retained += count * element;
+    }
+  };
+  for (const char* name : {"/Axes/LogDensityCgs", "/Axes/LogTemperatureK",
+                           "/Axes/LogMagneticFieldGauss", "/EtaOhmicCgs", "/EtaHallCgs",
+                           "/EtaAmbipolarCgs", "/BZeroLimit/EtaOhmicCgs", "/BZeroLimit/EtaHallCgs",
+                           "/BZeroLimit/EtaAmbipolarCgs"}) {
+    extent(name, false);
+  }
+  extent("/Axes/CompositionIds", true);
+  extent("/Axes/GrainModelIds", true);
+  H5Fclose(file);
+  return retained + largest_transient + sizeof(Impl);
+#else
+  (void)table_path;
+  throwCoefficient("mhd_table_provider", "coefficient tables require an HDF5-enabled build");
+#endif
+}
+
 TableMhdCoefficientProvider::TableMhdCoefficientProvider(std::filesystem::path table_path,
                                                          Options options)
     : m_impl(std::make_unique<Impl>()), m_path(std::move(table_path)), m_options(std::move(options)) {
@@ -818,9 +883,9 @@ void MhdNonIdealWorkspace::resize(const MhdPatchGeometry& geometry, bool super_s
   }
   boundary_energy.resize(geometry);
   const std::size_t cells = geometry.cellCount();
-  if (energy_rate_stage.size() != cells) {
-    energy_rate_stage.resize(cells, 0.0);
-  }
+  // Pass 05 (M05-01): `energy_rate_stage` is no longer allocated. No kernel
+  // or driver reads it (the level stepper owns the per-patch energy rate), so
+  // the lane was retained capacity without a consumer (8 B/active cell).
   if (super_stepping_lanes) {
     const std::array<std::size_t, 3> faces{geometry.faceCountX(), geometry.faceCountY(),
                                            geometry.faceCountZ()};

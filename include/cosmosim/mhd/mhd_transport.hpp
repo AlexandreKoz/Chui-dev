@@ -117,6 +117,13 @@ class TableMhdCoefficientProvider final : public MhdCoefficientProvider {
   TableMhdCoefficientProvider(std::filesystem::path table_path, Options options);
   ~TableMhdCoefficientProvider() override;
 
+  // Pass 05 (M05-04/M03-04): checked upper bound of the bytes construction
+  // will hold (retained axes, coefficient and B->0 tables, decoded string
+  // axes) PLUS the largest transient read buffer, computed from dataset
+  // extents only (no dataset is read). The caller admits it BEFORE
+  // constructing the provider and keeps the lease for the provider lifetime.
+  [[nodiscard]] static std::uint64_t admissionBytes(const std::filesystem::path& table_path);
+
   TableMhdCoefficientProvider(const TableMhdCoefficientProvider&) = delete;
   TableMhdCoefficientProvider& operator=(const TableMhdCoefficientProvider&) = delete;
 
@@ -305,7 +312,8 @@ struct MhdNonIdealWorkspace {
   MhdDoubleArray yjm2_energy;
   MhdEdgeEmfStorage emf_y0{};
   MhdDoubleArray energy_rate_y0;
-  // Energy rate of the current stage (also used by explicit SSPRK2 / Hall).
+  // Retained for source compatibility only; pass 05 (M05-01) no longer
+  // allocates it (no consumer: the level stepper owns the per-patch rate).
   MhdDoubleArray energy_rate_stage;
 
   void resize(const MhdPatchGeometry& geometry, bool super_stepping_lanes);
