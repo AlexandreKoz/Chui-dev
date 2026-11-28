@@ -1025,3 +1025,21 @@ Expected values, norms and tolerances are documented per test in
 disabled-path regression. Integrated cross-code comparisons (CLASS P(k) suppression,
 Strömgren with stellar sources, Nyx forest statistics, RASCAS/COLT slabs, POLARIS, OSKAR,
 pyuvsim) are named but not authored as runnable tests (no reference data acquired).
+
+### CHUI MHD corrective pass 05 additions (NOT_RUN, source only)
+
+| Gate | Test source | What it checks |
+|---|---|---|
+| MP02 / M05-01 | `test_mhd_hierarchy_runtime.cpp::testGovernedLevelAdmissionPositive`, `testGovernedLevelAdmissionTightRefusal` | plan == independent lattice formula (12 signal lanes), measured capacity == plan (MhdDoubleArray families), governor charge == plan; 32^3 PPM/PLM ideal, PPM Hall, PLM Ohmic on two leaves, 64x32x16, four 16^3 leaves in two slots; one-byte-short refusal before allocation; 16^3 single-slot MP02 refusal |
+| MP03 / M05-02 | `testMultiPeerBoundedCommunication`, `testLargeDestinationSubdivision`, `test_mhd_level_stepper_mpi.cpp` (1/2/4 ranks) | bitwise split == unsplit, identical round counts on every rank (zero-work rank), per-round high water <= budget and <= reservation, large destination admitted and subdivided |
+| M05-03 | `testOneRankPreparationFailureAgreed`, MPI test fault case | five seams, one-rank failure, no collective mismatch, nothing committed / allocated |
+| M03-02 | `testFaceMassIntegralsMatchGasUpdate`, `test_composition_transport.cpp::testResolvedTransfersFromMhdProducer` | face mass integrals reproduce every cell's density change (two-level); resolved transfers conserve lanes, mirror fine->coarse, physical outflow exact |
+| M03-10 / M05-05 | `testCompositeStochasticSeedAndShock` | two-level stochastic seed consistency <= 1e-12 without the composite wrapper, reproducibility, roundoff additivity, mode count, work forecast saturation, magnetized-shock reversal |
+| I02 / M03-08 | `test_mhd_ideal_reference.cpp::testObliqueAlfvenConvergenceRuct`, `testLowBetaRobustnessRuct` | oblique Alfven order >= 1.8 (PLM/PPM), four-patch shared-edge equivalence, beta = 2e-4 robustness |
+| M05-06 | `test_neutrino_methods.cpp::testTransactionScopeAllMethodsAndSafeRestore` | transfer_ratio journal, corrupt sidecar refused with live state unchanged, first-use restore rolled back |
+| G06 | `test_mhd_level_stepper_mpi.cpp` | real MPI, rank-global budget within 1e-8 of serial |
+| MP05 / MP12 | `bench/mhd/bench_mhd_allocation_plateau.cpp` | 100 governed intervals, retained capacity / governor / RSS / PSS series (owner evaluates the plateau) |
+
+Still without test source: G03 (1000-step CT with dynamic AMR+MPI), G07/I08
+(production regrid: refused), I06, I07, I10, N02, N06, N08, MP04, MP07-MP09,
+MP11 qualification evidence.

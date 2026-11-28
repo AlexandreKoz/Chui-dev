@@ -39,6 +39,16 @@ void MhdEdgeEmfStorage::resize(const MhdPatchGeometry& geometry) {
   m_emf_z.resize(geometry.edgeCountZ(), 0.0);
 }
 
+void MhdEdgeEmfStorage::reserveLanes(std::size_t count_x, std::size_t count_y,
+                                     std::size_t count_z) {
+  m_geometry = MhdPatchGeometry{};
+  // MhdDoubleArray::resize keeps a capacity that already covers the request,
+  // so this allocates only lanes that are still below the reserved maximum.
+  m_emf_x.resize(std::max(count_x, m_emf_x.size()), 0.0);
+  m_emf_y.resize(std::max(count_y, m_emf_y.size()), 0.0);
+  m_emf_z.resize(std::max(count_z, m_emf_z.size()), 0.0);
+}
+
 void MhdEdgeEmfStorage::zero() noexcept {
   m_emf_x.assignFill(0.0);
   m_emf_y.assignFill(0.0);

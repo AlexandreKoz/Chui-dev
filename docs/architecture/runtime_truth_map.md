@@ -735,3 +735,15 @@ drag-free gravity term (`first/second_source_kick_factor_code`).
 | R-UCT face correction `D_n(B_t)` | none (stage scratch in `MhdFaceSignalPatch`) | none | Recomputed every ideal stage; never persisted |
 | Linear-response neutrino history | `NeutrinoSpectralSource` live history | module sidecar `chui_neutrino_response_v1`; bounded rollback journal (opening scalars/rows + popped accepted nodes) | Journal opened/committed/rolled back with the gravity cycle transaction; sidecar restored by the global-step state copy or re-published after a multirate rollback |
 | Accepted physical-boundary MHD budget | `MhdRuntimeTelemetry::boundary_*` (rank-global, cumulative) | stepper boundary-plane integrals (level-resident, admitted) | Produced only for domains with a non-periodic side; accepted intervals only |
+
+### MHD pass 05 additions (UNVALIDATED)
+
+| Fact | Single live authority | Mirrors / scratch | Refresh / invalidation |
+|---|---|---|---|
+| Batch-slot EMF / boundary-record output | the patch's level-resident `PatchRuntime::emf` / `records` | lent to the slot workspace for one evaluation (`BorrowedEdgeOutputs`, noexcept swap), never duplicated | Overwritten by every stage evaluation |
+| Ideal-interval stage-0 gas image | the rollback image `PatchRuntime::rollback_gas` | `stage0_gas` exists only when a non-ideal operator was admitted | Rollback image captured at interval start / restored on retry |
+| Non-ideal coefficients of a slot | stage scratch held in three donor face-signal lanes (`NonIdealCoefficientLease`) | none | Re-evaluated at every non-ideal stage; donor lanes re-shaped before every ideal use |
+| Exchange round partition | `MhdLevelStepper::m_exchange_rounds` (sorted union of every rank's item-key proposals) | none | Re-planned collectively when the topology is rebuilt |
+| Accepted face MASS integrals (composition producer) | `PatchRuntime::mass_integral` (SSPRK2-weighted, reconciled boundary values) | consumed once by `CompositionFluxAccumulator` records | Zeroed at every attempt start and on rollback; valid only after an accepted interval |
+| Gas composition with MHD | `SimulationState::gas_composition` (existing owner) | `CompositionFluxAccumulator` deltas (phase-resident, admitted) | Committed after the accepted MHD gas store, inside the same kHydroUpdate; Part-2 sources stay refused with MHD |
+| Remote face-neighbour gas identities | `MhdRuntimeBridge::m_remote_cells` (bind-scoped cache, admitted `kPersistentCache`) | none | Rebuilt at every bind (topology change, composition flag change) |

@@ -133,6 +133,25 @@ struct Reader {
     if (n > 0) read(v.data(), static_cast<std::size_t>(n) * sizeof(double));
     return v;
   }
+  // Pass 05 (M05-06): validate an array header and skip its payload WITHOUT
+  // materializing it; returns the element count.
+  std::size_t skipVec(std::size_t max_size) {
+    const std::uint64_t n = u64();
+    if (n > max_size) throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar array too large");
+    const std::size_t bytes_needed = static_cast<std::size_t>(n) * sizeof(double);
+    if (offset + bytes_needed > this->bytes.size()) {
+      throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar truncated");
+    }
+    offset += bytes_needed;
+    return static_cast<std::size_t>(n);
+  }
+  // Copy a validated array into a vector whose capacity already covers it
+  // (no allocation, no throw after validation).
+  void vecInto(std::vector<double>& out) {
+    const std::uint64_t n = u64();
+    out.resize(static_cast<std::size_t>(n));
+    if (n > 0) read(out.data(), static_cast<std::size_t>(n) * sizeof(double));
+  }
 };
 
 [[nodiscard]] std::uint64_t mix(std::uint64_t h, std::uint64_t v) {
@@ -237,6 +256,20 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
   for (std::size_t i = 0; i < bins; ++i) m_bin_k_h_mpc[i] = std::exp(0.5 * (m_bin_ln_edges[i] + m_bin_ln_edges[i + 1U]));
   m_current_ratio.assign(bins, 0.0);
   m_current_multiplier.assign(bins, 1.0);
+  // Pass 05 (M05-06): the opening-row journal and the rows it restores are
+  // reserved for EVERY method (transfer_ratio included), so begin/rollback
+  // never allocate; rollback is noexcept and must not reach the allocator.
+  m_initial_delta_ratio.reserve(bins);
+  m_initial_theta_ratio_s.reserve(bins);
+  m_journal_initial_delta_ratio.reserve(bins);
+  m_journal_initial_theta_ratio_s.reserve(bins);
+  m_journal_current_ratio.reserve(bins);
+  m_journal_current_multiplier.reserve(bins);
+  if (m_settings.method != Method::kLinearResponse && governor != nullptr) {
+    m_reservation = governor->reserve(core::MemoryClass::kCanonicalPersistent,
+                                      6U * bins * sizeof(double), k_neutrino_response_module);
+    m_reservation.commit();
+  }
   if (m_settings.method == Method::kLinearResponse) {
     // Bounded authoritative history: reserved once (capacity x (s, a, A, R)).
     const std::uint64_t entry_bytes = (2U + 2U * bins) * sizeof(double);
@@ -269,6 +302,15 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
 void NeutrinoSpectralSource::beginTransaction() {
   if (m_journal_open) throw std::logic_error("neutrino response transaction is already open");
   if (m_solve_open) throw std::logic_error("neutrino response transaction opened inside a PM solve");
+  // Pass 05 (M05-06): strong guarantee. Every journal vector was reserved at
+  // construction for its bounded size, so the assigns below cannot allocate;
+  // the check makes a violated invariant a refusal BEFORE anything changes.
+  if (m_journal_initial_delta_ratio.capacity() < m_initial_delta_ratio.size() ||
+      m_journal_initial_theta_ratio_s.capacity() < m_initial_theta_ratio_s.size() ||
+      m_journal_current_ratio.capacity() < m_current_ratio.size() ||
+      m_journal_current_multiplier.capacity() < m_current_multiplier.size()) {
+    throw std::logic_error("neutrino response journal is not pre-reserved (transaction refused)");
+  }
   m_journal_size = m_history_s.size();
   m_journal_min_size = m_journal_size;
   m_journal_initial_scale_factor = m_initial_scale_factor;
@@ -634,26 +676,45 @@ void NeutrinoSpectralSource::restore(const core::ModuleSidecarBlock& block) {
                              " sidecar was written with a different neutrino method or k binning (restart refused)");
   }
   const std::size_t cap = m_settings.history_capacity;
-  m_initial_scale_factor = reader.f64();
-  m_initial_delta_ratio = reader.vec(bins);
-  m_initial_theta_ratio_s = reader.vec(bins);
-  std::vector<double> s = reader.vec(cap);
-  std::vector<double> a = reader.vec(cap);
-  std::vector<double> amp = reader.vec(cap * bins);
-  std::vector<double> ratio = reader.vec(cap * bins);
-  if (a.size() != s.size() || amp.size() != s.size() * bins || ratio.size() != s.size() * bins) {
+  // Pass 05 (M05-06): two passes over the payload. Pass 1 validates every
+  // header, count and consistency rule without materializing an array (the
+  // pass-04 code built four full temporary history copies next to the live
+  // history and the serialized sidecar). Pass 2 copies straight into the
+  // pre-reserved live vectors; after pass 1 it cannot throw, so a refused
+  // sidecar leaves the live history untouched (strong guarantee).
+  const std::size_t payload_begin = reader.offset;
+  (void)reader.f64();
+  const std::size_t n_delta = reader.skipVec(bins);
+  const std::size_t n_theta = reader.skipVec(bins);
+  const std::size_t n_s = reader.skipVec(cap);
+  const std::size_t n_a = reader.skipVec(cap);
+  const std::size_t n_amp = reader.skipVec(cap * bins);
+  const std::size_t n_ratio = reader.skipVec(cap * bins);
+  const std::size_t n_current = reader.skipVec(bins);
+  const std::size_t n_multiplier = reader.skipVec(bins);
+  if (n_a != n_s || n_amp != n_s * bins || n_ratio != n_s * bins) {
     throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar history is inconsistent");
   }
-  // Keep the reserved capacity (assign into the pre-reserved vectors).
-  m_history_s.assign(s.begin(), s.end());
-  m_history_a.assign(a.begin(), a.end());
-  m_history_amplitude.assign(amp.begin(), amp.end());
-  m_history_ratio.assign(ratio.begin(), ratio.end());
-  m_current_ratio = reader.vec(bins);
-  m_current_multiplier = reader.vec(bins);
-  if (m_current_ratio.size() != bins || m_current_multiplier.size() != bins || reader.offset != block.payload.size()) {
+  if (n_current != bins || n_multiplier != bins || reader.offset != block.payload.size()) {
     throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar has trailing or missing data");
   }
+  if (m_history_s.capacity() < n_s || m_history_a.capacity() < n_a ||
+      m_history_amplitude.capacity() < n_amp || m_history_ratio.capacity() < n_ratio ||
+      m_initial_delta_ratio.capacity() < n_delta || m_initial_theta_ratio_s.capacity() < n_theta ||
+      m_current_ratio.capacity() < bins || m_current_multiplier.capacity() < bins) {
+    throw std::runtime_error(std::string(k_neutrino_response_module) +
+                             " sidecar exceeds the reserved history capacity (restart refused)");
+  }
+  reader.offset = payload_begin;
+  m_initial_scale_factor = reader.f64();
+  reader.vecInto(m_initial_delta_ratio);
+  reader.vecInto(m_initial_theta_ratio_s);
+  reader.vecInto(m_history_s);
+  reader.vecInto(m_history_a);
+  reader.vecInto(m_history_amplitude);
+  reader.vecInto(m_history_ratio);
+  reader.vecInto(m_current_ratio);
+  reader.vecInto(m_current_multiplier);
 }
 
 bool NeutrinoSpectralSource::restoreFrom(const core::ModuleSidecarRegistry& registry) {

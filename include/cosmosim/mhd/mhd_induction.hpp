@@ -117,6 +117,11 @@ struct MhdStaggeredFieldPatch {
 // faces available without clamping. Values are the non-negative upwind
 // weights a^+ = max(0, S_R), a^- = max(0, -S_L) of the face fan.
 struct MhdFaceSignalPatch {
+  // Pass 05 (M05-01): lanes allocated per face normal (speed_plus,
+  // speed_minus and the two R-UCT induction corrections). Every estimator and
+  // planner derives its signal byte count from this constant through
+  // mhdStageWorkspaceLayout(); never restate it as a literal.
+  static constexpr std::size_t k_lanes_per_normal = 4U;
   std::size_t nx = 0;
   std::size_t ny = 0;
   std::size_t nz = 0;

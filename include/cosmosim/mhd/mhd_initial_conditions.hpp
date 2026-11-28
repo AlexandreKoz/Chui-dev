@@ -90,10 +90,42 @@ double seedFaceFlux(const MhdPatchGeometry& geometry,
 // k_max (in units of 2 pi / L), random amplitudes from a SplitMix64 stream
 // seeded by `seed`, each vector potential mode perpendicular to k. The field
 // B = curl A is therefore solenoidal and the discrete faces divergence-free.
+//
+// Pass 05 (M05-05): the edge line integral of every mode is evaluated in
+// CLOSED FORM, for a mode c cos(k.x) + s sin(k.x) along axis d from x0 over
+// length L with u = k_d L / 2:
+//   int A_d = L sinc(u) [c_d cos(k.x0 + u) + s_d sin(k.x0 + u)],
+//   sinc(u) = sin(u)/u, |u| < 1e-4: 1 - u^2/6 + u^4/120 (stable limit),
+// so edge integrals are exact to roundoff and ADDITIVE to roundoff
+// (I(L) = I(L/2) + I'(L/2) + O(eps |A| L)), well inside the 1e-12 strict
+// coarse/fine entry tolerance - no finest-lattice enumeration is needed.
+// The pass-04 3-point Gauss rule was not additive beyond its quadrature
+// error. Spectral semantics are unchanged: |A_k| = amplitude |k|^index (in
+// units of 2 pi / L), hence |B_k| ~ |k|^(index+1); provenance algorithm id
+// "stochastic_fourier_closed_form_v2". The mode table is immutable and
+// shared by every copy of the returned potential (never duplicated).
 [[nodiscard]] MhdEdgePotential stochasticSeedPotential(std::array<double, 3> box_comoving,
                                                        std::int32_t k_max,
                                                        double amplitude,
                                                        double spectral_index,
                                                        std::uint64_t seed);
+
+// Pass 05 (M05-05): exact number of Hermitian half-space modes |k| <= k_max
+// and the bytes of the immutable mode table (admission before construction),
+// and the evaluation work of seeding `edge_count` edges (mode-edge products).
+[[nodiscard]] std::uint64_t stochasticSeedModeCount(std::int32_t k_max);
+[[nodiscard]] std::uint64_t stochasticSeedTableBytes(std::int32_t k_max);
+[[nodiscard]] std::uint64_t stochasticSeedWork(std::int32_t k_max, std::uint64_t edge_count);
+inline constexpr char k_stochastic_seed_algorithm[] = "stochastic_fourier_closed_form_v2";
+
+// Pass 05 (M03-10): magnetized shock seed (Brio & Wu 1988 orientation): the
+// tangential field reverses across the plane x = x_interface,
+//   B_y = +b for x < x_interface,  B_y = -b for x >= x_interface,
+// from A_z(x) = -b |x - x_interface| (B_y = -dA_z/dx). A_z is constant along
+// z-edges, so every edge integral A_z(x_start) L is exact and bitwise
+// additive (power-of-two edge halves). The normal guide field B_x and any
+// net B_z come from the uniform part of seedFaceFlux. The gas left/right
+// states of the shock tube are owned by the hydro initial conditions.
+[[nodiscard]] MhdEdgePotential magnetizedShockPotential(double b_tangential, double x_interface);
 
 }  // namespace cosmosim::mhd

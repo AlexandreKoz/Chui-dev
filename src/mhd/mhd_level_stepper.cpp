@@ -14,6 +14,7 @@
 #include <new>
 #include <sstream>
 #include <tuple>
+#include <utility>
 
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/openmp_runtime.hpp"
@@ -35,6 +36,126 @@ MhdFailureContext makeContext(std::string_view owner, std::string detail) {
   context.detail = std::move(detail);
   return context;
 }
+
+// Pass 05 (M05-01): lends a patch's level-resident stage outputs (EMF and,
+// optionally, boundary gas-flux records) to a batch workspace whose
+// `borrows_edge_outputs` flag is set, and returns them on every exit path.
+// std::swap of the MhdDoubleArray-based storages is noexcept (pointer swaps),
+// so no allocation or copy happens on either side.
+class BorrowedEdgeOutputs final {
+ public:
+  BorrowedEdgeOutputs(MhdStageWorkspace& workspace, MhdEdgeEmfStorage& emf,
+                      MhdBoundaryFaceFluxes* records) noexcept
+      : m_workspace(workspace), m_emf(emf), m_records(records) {
+    std::swap(m_workspace.emf, m_emf);
+    if (m_records != nullptr) {
+      std::swap(m_workspace.boundary_fluxes, *m_records);
+    }
+  }
+  BorrowedEdgeOutputs(const BorrowedEdgeOutputs&) = delete;
+  BorrowedEdgeOutputs& operator=(const BorrowedEdgeOutputs&) = delete;
+  ~BorrowedEdgeOutputs() {
+    std::swap(m_workspace.emf, m_emf);
+    if (m_records != nullptr) {
+      std::swap(m_workspace.boundary_fluxes, *m_records);
+    }
+  }
+
+ private:
+  MhdStageWorkspace& m_workspace;
+  MhdEdgeEmfStorage& m_emf;
+  MhdBoundaryFaceFluxes* m_records;
+};
+
+// Pass 05 (M05-01): lane descriptor of the batch-slot non-ideal workspace as
+// MhdLevelStepper uses it (MhdNonIdealWorkspace::resize(geometry, false)):
+//   [0, 3)  eta_ohmic, eta_hall, eta_ambipolar on cells -1..n: (n+2)^3
+//           NOT owned by the non-ideal workspace: they live in three donor
+//           face-signal lanes of the same slot (NonIdealCoefficientLease)
+//   [3, 9)  boundary_energy [axis][side]: n_t1 n_t2
+// Shared by planMemory() and ensureAllocated().
+constexpr std::size_t k_nonideal_coefficient_lanes = 3U;
+constexpr std::size_t k_nonideal_slot_lanes = k_nonideal_coefficient_lanes + 6U;
+// Donor signal lanes (MhdStageWorkspaceLayout order): speed_plus[x],
+// speed_minus[x], induction_correction[x][0].
+constexpr std::array<std::size_t, k_nonideal_coefficient_lanes> k_coefficient_donor_lanes{
+    MhdStageWorkspaceLayout::k_signal_begin + 0U, MhdStageWorkspaceLayout::k_signal_begin + 1U,
+    MhdStageWorkspaceLayout::k_signal_begin + 2U};
+
+std::array<std::size_t, k_nonideal_slot_lanes> nonIdealSlotCounts(const MhdPatchGeometry& g) {
+  std::array<std::size_t, k_nonideal_slot_lanes> counts{};
+  const std::array<std::size_t, 3> n{g.nx, g.ny, g.nz};
+  const std::size_t padded = (n[0] + 2U) * (n[1] + 2U) * (n[2] + 2U);
+  counts[0] = counts[1] = counts[2] = padded;
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::size_t plane = n[(axis + 1U) % 3U] * n[(axis + 2U) % 3U];
+    counts[3U + 2U * axis] = plane;
+    counts[4U + 2U * axis] = plane;
+  }
+  return counts;
+}
+
+// Fold the coefficient lanes into their donor signal lanes (per-lane max) and
+// clear them from the non-ideal count list: the retained slot model.
+void foldCoefficientLanesIntoSignals(MhdStageWorkspaceLayout& layout,
+                                     std::array<std::size_t, k_nonideal_slot_lanes>& counts) {
+  for (std::size_t lane = 0; lane < k_nonideal_coefficient_lanes; ++lane) {
+    const std::size_t donor = k_coefficient_donor_lanes[lane];
+    layout.counts[donor] = std::max(layout.counts[donor], counts[lane]);
+    counts[lane] = 0U;
+  }
+}
+
+void reserveNonIdealSlot(MhdNonIdealWorkspace& workspace,
+                         const std::array<std::size_t, k_nonideal_slot_lanes>& counts) {
+  const auto grow = [](MhdDoubleArray& lane, std::size_t count) {
+    if (count > lane.size()) {
+      lane.resize(count, 0.0);
+    }
+  };
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    for (std::size_t side = 0; side < 2U; ++side) {
+      grow(workspace.boundary_energy.values[axis][side], counts[3U + 2U * axis + side]);
+    }
+  }
+  workspace.boundary_energy.nx = workspace.boundary_energy.ny = workspace.boundary_energy.nz = 0U;
+}
+
+// Pass 05 (M05-01, MP02): within one batch slot the non-ideal coefficient
+// lanes (evaluateCoefficients -> computeEmf / applyEnergyFlux / stable-dt) and
+// the ideal face-signal lanes (evaluateIdealStage -> buildUctHll) are never
+// live at the same time: every use of either set is preceded by prepareSlot()
+// for that patch and finishes before the slot is reused. The coefficients
+// therefore borrow three signal lanes (reserved at max(signal, (n+2)^3)
+// capacity) for the duration of one non-ideal evaluation. The swaps are
+// noexcept; the destructor returns the storage and marks the signal patch
+// unshaped, so the next recoverPrimitives() -> MhdStageWorkspace::resize()
+// re-shapes the three donor lanes inside their capacity before any ideal use
+// (buildUctHll refuses an unshaped signal patch). No values are carried
+// between the two uses: the coefficients are re-evaluated at every non-ideal
+// stage and the signals at every ideal stage (both fully overwritten).
+class NonIdealCoefficientLease final {
+ public:
+  NonIdealCoefficientLease(MhdStageWorkspace& workspace, MhdNonIdealWorkspace& nonideal) noexcept
+      : m_workspace(workspace), m_nonideal(nonideal) {
+    swapLanes();
+  }
+  NonIdealCoefficientLease(const NonIdealCoefficientLease&) = delete;
+  NonIdealCoefficientLease& operator=(const NonIdealCoefficientLease&) = delete;
+  ~NonIdealCoefficientLease() {
+    swapLanes();
+    m_workspace.signals.nx = m_workspace.signals.ny = m_workspace.signals.nz = 0U;
+  }
+
+ private:
+  void swapLanes() noexcept {
+    m_nonideal.eta_ohmic_code.swap(m_workspace.signals.speed_plus[0]);
+    m_nonideal.eta_hall_code.swap(m_workspace.signals.speed_minus[0]);
+    m_nonideal.eta_ambipolar_code.swap(m_workspace.signals.induction_correction[0][0]);
+  }
+  MhdStageWorkspace& m_workspace;
+  MhdNonIdealWorkspace& m_nonideal;
+};
 
 // Failures that a shorter interval can legitimately cure. Everything else is
 // a contract violation that must not masquerade as a numerical retry.
@@ -256,9 +377,9 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
       std::min<std::size_t>(m_config.batch_patches, std::max<std::size_t>(m_local.size(), 1U));
   m_slots.resize(m_local.empty() ? 0U : slots);
   const auto world = static_cast<std::size_t>(m_transport->size());
-  m_send_values.resize(world);
   m_send_bytes.resize(world);
-  m_recv_values.resize(world);
+  m_send_value_counts.assign(world, 0U);
+  m_peer_cursor.assign(world, 0U);
 }
 
 std::span<double> MhdLevelStepper::faceLane(PatchRuntime& patch, std::size_t axis) noexcept {
@@ -357,66 +478,278 @@ std::uint64_t MhdLevelStepper::exchangeRoundKey(std::uint64_t phase_id) noexcept
   return phase_id;
 }
 
+// ---------------------------------------------------------------------------
+// Pass 05 (M05-02/M05-03): bounded, item-granular exchange rounds
+// ---------------------------------------------------------------------------
+//
+// Round model (this rank, one round, CHUI-MHD-PERF 8.1 / MP03). For every
+// item this rank sends or receives across ranks, 2 x 8 x values bytes: the
+// wire copy (send staging, or the transport's received payload) plus the
+// bounded all-to-all round buffer of the same bytes inside the transport
+// (parallel::exchangeBoundedAlltoallBytes copies each payload once into its
+// round buffer). Per round, a fixed overhead per peer: header words on the
+// send and receive side, each staged twice (wire + round buffer), plus the
+// transport's per-peer count/layout metadata (k_transport_metadata_bytes).
+// The receiver unpacks item by item through m_exchange_scratch (batch
+// scratch, already charged to the MP02 plan), never through a second
+// per-peer double mirror. MPI-library internal buffers are opaque and belong
+// to the governor's external_runtime_reserve_bytes, not to this model.
+
+namespace {
+constexpr std::uint64_t k_transport_metadata_bytes_per_peer = 256U;
+constexpr std::uint64_t k_round_key_words = 9U;
+constexpr std::uint64_t k_round_key_bytes = k_round_key_words * sizeof(std::uint64_t);
+
+[[nodiscard]] std::uint64_t orderedInt(std::int64_t value) noexcept {
+  return static_cast<std::uint64_t>(value) ^ (1ULL << 63U);
+}
+
+void releaseThenReserveExact(std::vector<std::uint8_t>& buffer, std::size_t bytes) {
+  if (buffer.capacity() != bytes) {
+    // Release BEFORE growing: the old and the new allocation never coexist,
+    // and a buffer never retains more than this round's exact need.
+    std::vector<std::uint8_t>().swap(buffer);
+    if (bytes != 0U) {
+      buffer.reserve(bytes);
+    }
+  }
+  buffer.resize(bytes);
+}
+}  // namespace
+
+void MhdLevelStepper::injectFault(std::string_view seam) const {
+  if (m_config.test_fault_injection) {
+    m_config.test_fault_injection(seam);
+  }
+}
+
+bool MhdLevelStepper::exchangeItemCrossesRank(const Item& item) const noexcept {
+  const bool src_local = m_topo[item.src].local != k_npos;
+  const bool dst_local = m_topo[item.dst].local != k_npos;
+  return src_local != dst_local && !(src_local && m_topo[item.dst].owner_rank == m_transport->rank());
+}
+
+std::uint64_t MhdLevelStepper::exchangeItemModelBytes(const Item& item) const noexcept {
+  return 2U * static_cast<std::uint64_t>(itemValueCount(item)) * sizeof(double);
+}
+
+std::uint64_t MhdLevelStepper::exchangeRoundOverheadBytes() const noexcept {
+  const auto world = static_cast<std::uint64_t>(m_transport->size());
+  return world * (4U * k_header_words * sizeof(std::uint64_t) + k_transport_metadata_bytes_per_peer);
+}
+
+MhdLevelStepper::RoundKey MhdLevelStepper::roundKey(std::uint64_t list_key,
+                                                    const Item& item) const noexcept {
+  RoundKey key{};
+  key[0] = item.dst;
+  if (list_key == 1U) {
+    key[2] = item.ordinal;  // halo: planHalo order of the destination
+    return key;
+  }
+  // Reconciliation / cross-level lists: exactly the finalizeItemLists order
+  // (dst, kind, axis, ~src patch id, src_offset, dst_box.lo).
+  key[1] = (static_cast<std::uint64_t>(item.kind) << 8U) | item.axis;
+  key[2] = ~m_topo[item.src].patch_id;
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    key[3U + axis] = orderedInt(item.src_offset[axis]);
+    key[6U + axis] = orderedInt(item.dst_box.lo[axis]);
+  }
+  return key;
+}
+
 void MhdLevelStepper::planExchangeRounds() {
-  m_exchange_rounds.clear();
+  m_exchange_rounds_ready = false;
   const int world = m_transport->size();
   const int me = m_transport->rank();
-  // Fixed, rank-invariant list order (edge fine slots are per global level).
-  std::vector<std::pair<std::uint64_t, const std::vector<Item>*>> lists{
-      {1U, &m_halo_items},          {10U, &m_edge_cross_items},  {20U, &m_record_cross_items},
-      {21U, &m_record_fine_items},  {30U, &m_energy_cross_items}, {31U, &m_energy_fine_items},
-      {40U, &m_face_cross_items},   {41U, &m_face_fine_items}};
-  for (std::size_t slot = 0; slot < m_edge_fine_items.size(); ++slot) {
-    lists.emplace_back(11U | (static_cast<std::uint64_t>(slot + 1U) << 8U), &m_edge_fine_items[slot]);
-  }
-  // Round payload capacity: the per-rank budget minus the per-peer wire
-  // headers of one round, so payload + headers never exceed the budget.
-  const std::uint64_t header_bytes =
-      static_cast<std::uint64_t>(world) * 2U * k_header_words * sizeof(std::uint64_t);
-  const std::uint64_t budget = std::max<std::uint64_t>(
-      m_config.comm_budget_bytes > header_bytes ? m_config.comm_budget_bytes - header_bytes : 0U,
-      1U);
-  std::vector<double> demand(m_topo.size(), 0.0);
-  std::vector<std::uint64_t> local_demand(m_topo.size(), 0U);
-  for (const auto& [key, list] : lists) {
-    ExchangeRounds rounds{};
-    std::fill(demand.begin(), demand.end(), 0.0);
-    std::fill(local_demand.begin(), local_demand.end(), 0U);
-    if (world > 1) {
+  const std::uint64_t overhead = exchangeRoundOverheadBytes();
+  const std::uint64_t payload_budget =
+      m_config.comm_budget_bytes > overhead ? m_config.comm_budget_bytes - overhead : 0U;
+  // (1) Local, fallible: list table, order validation and boundary proposals.
+  std::vector<std::pair<std::uint64_t, const std::vector<Item>*>> lists;
+  std::vector<std::vector<RoundKey>> proposals;
+  std::vector<std::uint64_t> local_max_item;
+  std::exception_ptr failure;
+  try {
+    injectFault("rounds.proposals");
+    lists = {{1U, &m_halo_items},          {10U, &m_edge_cross_items},
+             {20U, &m_record_cross_items}, {21U, &m_record_fine_items},
+             {30U, &m_energy_cross_items}, {31U, &m_energy_fine_items},
+             {40U, &m_face_cross_items},   {41U, &m_face_fine_items}};
+    for (std::size_t slot = 0; slot < m_edge_fine_items.size(); ++slot) {
+      lists.emplace_back(11U | (static_cast<std::uint64_t>(slot + 1U) << 8U),
+                         &m_edge_fine_items[slot]);
+    }
+    proposals.resize(lists.size());
+    local_max_item.assign(lists.size(), 0U);
+    for (std::size_t l = 0; l < lists.size(); ++l) {
+      const auto& [key, list] = lists[l];
+      std::uint64_t round = 0U;
+      bool have_previous = false;
+      RoundKey previous{};
       for (const Item& item : *list) {
-        const bool src_local = m_topo[item.src].local != k_npos;
-        const bool dst_local = m_topo[item.dst].local != k_npos;
-        if (src_local == dst_local || (src_local && m_topo[item.dst].owner_rank == me)) {
+        const RoundKey item_key = roundKey(key, item);
+        if (have_previous && item_key < previous) {
+          throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                         makeContext("mhd_level_exchange",
+                                     "exchange list is not in its rank-invariant round order"));
+        }
+        previous = item_key;
+        have_previous = true;
+        if (!exchangeItemCrossesRank(item)) {
           continue;
         }
-        // values + wire bytes on this rank's side of the transfer.
-        const std::uint64_t bytes = 2U * itemValueCount(item) * sizeof(double);
-        local_demand[item.dst] += bytes;
-        demand[item.dst] += static_cast<double>(bytes);
+        const std::uint64_t bytes = exchangeItemModelBytes(item);
+        local_max_item[l] = std::max(local_max_item[l], bytes);
+        if (round != 0U && round + bytes > payload_budget &&
+            (proposals[l].empty() || proposals[l].back() < item_key)) {
+          proposals[l].push_back(item_key);
+          round = 0U;
+        }
+        round += bytes;
       }
-      // Rank-invariant demand per destination (sum over ranks bounds every
-      // rank's share of that destination).
-      m_transport->allreduceSumDoubles(std::span<double>(demand.data(), demand.size()));
     }
-    rounds.dst_begin.push_back(0U);
-    double round_sum = 0.0;
-    std::uint64_t round_local = 0U;
-    for (std::size_t d = 0; d < demand.size(); ++d) {
-      const double bytes = demand[d];
-      rounds.max_global_destination_bytes = std::max(
-          rounds.max_global_destination_bytes, static_cast<std::uint64_t>(std::ceil(bytes)));
-      if (round_sum > 0.0 && round_sum + bytes > static_cast<double>(budget)) {
-        rounds.dst_begin.push_back(static_cast<std::uint32_t>(d));
-        rounds.max_local_round_bytes = std::max(rounds.max_local_round_bytes, round_local);
-        round_sum = 0.0;
-        round_local = 0U;
-      }
-      round_sum += bytes;
-      round_local += local_demand[d];
-    }
-    rounds.max_local_round_bytes = std::max(rounds.max_local_round_bytes, round_local);
-    m_exchange_rounds.emplace_back(key, std::move(rounds));
+  } catch (...) {
+    failure = std::current_exception();
   }
+  agree(failure, "exchange round planning (local proposals)");
+  if (world <= 1) {
+    m_exchange_rounds.clear();
+    for (std::size_t l = 0; l < lists.size(); ++l) {
+      m_exchange_rounds.emplace_back(lists[l].first, ExchangeRounds{});
+    }
+    m_exchange_rounds_ready = true;
+    return;
+  }
+  // (2) Local, fallible: identical proposal payload for every peer, bounded by
+  // the communication budget (all of it is live during the collective).
+  std::vector<std::vector<std::uint8_t>> send;
+  failure = nullptr;
+  try {
+    injectFault("rounds.staging");
+    std::uint64_t words = 1U;  // list count
+    for (const std::vector<RoundKey>& list : proposals) {
+      words += 1U + k_round_key_words * list.size();
+    }
+    const std::uint64_t payload = words * sizeof(std::uint64_t);
+    if (payload * static_cast<std::uint64_t>(world) > m_config.comm_budget_bytes) {
+      MhdFailureContext context = makeContext(
+          "mhd_level_exchange",
+          "exchange round proposals exceed the per-rank communication budget (MP03)");
+      context.requested_bytes = payload * static_cast<std::uint64_t>(world);
+      context.safe_limit_bytes = m_config.comm_budget_bytes;
+      throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(context));
+    }
+    std::vector<std::uint64_t> flat;
+    flat.reserve(static_cast<std::size_t>(words));
+    flat.push_back(proposals.size());
+    for (const std::vector<RoundKey>& list : proposals) {
+      flat.push_back(list.size());
+      for (const RoundKey& key : list) {
+        flat.insert(flat.end(), key.begin(), key.end());
+      }
+    }
+    send.resize(static_cast<std::size_t>(world));
+    for (int rank = 0; rank < world; ++rank) {
+      if (rank == me) {
+        continue;
+      }
+      std::vector<std::uint8_t>& bytes = send[static_cast<std::size_t>(rank)];
+      bytes.resize(static_cast<std::size_t>(payload));
+      std::memcpy(bytes.data(), flat.data(), static_cast<std::size_t>(payload));
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  agree(failure, "exchange round planning (proposal staging)");
+  std::vector<std::vector<std::uint8_t>> received = m_transport->exchange(send);
+  send.clear();
+  // (3) Local, fallible: parse, union, final per-rank round model.
+  std::vector<std::pair<std::uint64_t, ExchangeRounds>> planned;
+  std::uint64_t local_max_item_all = 0U;
+  failure = nullptr;
+  try {
+    injectFault("rounds.union");
+    if (received.size() != static_cast<std::size_t>(world)) {
+      throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                     makeContext("mhd_level_exchange", "transport returned a wrong rank count"));
+    }
+    for (int rank = 0; rank < world; ++rank) {
+      if (rank == me) {
+        continue;
+      }
+      const std::vector<std::uint8_t>& bytes = received[static_cast<std::size_t>(rank)];
+      std::size_t cursor = 0U;
+      const auto word = [&]() {
+        if (cursor + sizeof(std::uint64_t) > bytes.size()) {
+          throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                         makeContext("mhd_level_exchange", "truncated round proposal payload"));
+        }
+        std::uint64_t value = 0U;
+        std::memcpy(&value, bytes.data() + cursor, sizeof(value));
+        cursor += sizeof(value);
+        return value;
+      };
+      if (word() != proposals.size()) {
+        throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                       makeContext("mhd_level_exchange",
+                                   "peer planned a different exchange list set"));
+      }
+      for (std::size_t l = 0; l < proposals.size(); ++l) {
+        const std::uint64_t count = word();
+        if (count > bytes.size() / k_round_key_bytes) {
+          throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                         makeContext("mhd_level_exchange", "corrupt round proposal count"));
+        }
+        for (std::uint64_t k = 0; k < count; ++k) {
+          RoundKey key{};
+          for (std::uint64_t& value : key) {
+            value = word();
+          }
+          proposals[l].push_back(key);
+        }
+      }
+      if (cursor != bytes.size()) {
+        throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                       makeContext("mhd_level_exchange", "trailing round proposal bytes"));
+      }
+    }
+    received.clear();
+    planned.reserve(lists.size());
+    for (std::size_t l = 0; l < lists.size(); ++l) {
+      ExchangeRounds rounds{};
+      rounds.boundaries = std::move(proposals[l]);
+      std::sort(rounds.boundaries.begin(), rounds.boundaries.end());
+      rounds.boundaries.erase(std::unique(rounds.boundaries.begin(), rounds.boundaries.end()),
+                              rounds.boundaries.end());
+      // Final local model of the merged partition (<= this rank's proposal).
+      std::size_t next = 0U;
+      std::uint64_t round = 0U;
+      for (const Item& item : *lists[l].second) {
+        const RoundKey item_key = roundKey(lists[l].first, item);
+        while (next < rounds.boundaries.size() && !(item_key < rounds.boundaries[next])) {
+          rounds.max_local_round_bytes = std::max(rounds.max_local_round_bytes, round);
+          round = 0U;
+          ++next;
+        }
+        if (exchangeItemCrossesRank(item)) {
+          round += exchangeItemModelBytes(item);
+        }
+      }
+      rounds.max_local_round_bytes = std::max(rounds.max_local_round_bytes, round) + overhead;
+      local_max_item_all = std::max(local_max_item_all, local_max_item[l]);
+      planned.emplace_back(lists[l].first, std::move(rounds));
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  agree(failure, "exchange round planning (union)");
+  // Rank-invariant irreducible-item bound for the collective MP03 refusal.
+  const std::uint64_t global_max_item = m_transport->allreduceMaxUint64(local_max_item_all);
+  for (auto& [key, rounds] : planned) {
+    (void)key;
+    rounds.max_item_bytes = global_max_item + overhead;
+  }
+  m_exchange_rounds = std::move(planned);
   m_exchange_rounds_ready = true;
 }
 
@@ -434,6 +767,19 @@ const MhdLevelStepper::ExchangeRounds& MhdLevelStepper::roundsFor(std::uint64_t 
                  makeContext("mhd_level_exchange", "exchange phase has no planned round partition"));
 }
 
+std::uint64_t MhdLevelStepper::communicationCapacityBytes() const noexcept {
+  std::uint64_t bytes = (m_send_value_counts.capacity() + m_peer_cursor.capacity()) *
+      sizeof(std::uint64_t) + m_send_bytes.capacity() * sizeof(std::vector<std::uint8_t>);
+  for (const std::vector<std::uint8_t>& buffer : m_send_bytes) {
+    bytes += buffer.capacity();
+  }
+  for (const auto& [key, rounds] : m_exchange_rounds) {
+    (void)key;
+    bytes += rounds.boundaries.capacity() * sizeof(RoundKey);
+  }
+  return bytes;
+}
+
 template <class Packer, class Applier>
 void MhdLevelStepper::runItems(std::uint64_t phase_id, std::span<const Item> items, Packer&& pack,
                                Applier&& apply, bool remote_only) {
@@ -445,14 +791,17 @@ void MhdLevelStepper::runItems(std::uint64_t phase_id, std::span<const Item> ite
     return;
   }
   const ExchangeRounds& rounds = roundsFor(phase_id);
+  const std::uint64_t list_key = exchangeRoundKey(phase_id);
   std::size_t begin = 0U;
-  for (std::size_t round = 0; round < rounds.dst_begin.size(); ++round) {
-    const std::uint32_t dst_end = round + 1U < rounds.dst_begin.size()
-        ? rounds.dst_begin[round + 1U]
-        : std::numeric_limits<std::uint32_t>::max();
+  for (std::size_t round = 0; round <= rounds.boundaries.size(); ++round) {
     std::size_t end = begin;
-    while (end < items.size() && items[end].dst < dst_end) {
-      ++end;
+    if (round < rounds.boundaries.size()) {
+      const RoundKey& limit = rounds.boundaries[round];
+      while (end < items.size() && roundKey(list_key, items[end]) < limit) {
+        ++end;
+      }
+    } else {
+      end = items.size();
     }
     // Every rank executes the same round sequence (identical partition), so
     // the phase word and the collective exchange count stay aligned.
@@ -461,11 +810,6 @@ void MhdLevelStepper::runItems(std::uint64_t phase_id, std::span<const Item> ite
     ++m_exchange_round_count;
     begin = end;
   }
-  if (begin != items.size()) {
-    throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                   makeContext("mhd_level_exchange",
-                               "exchange items are not sorted by destination (round partition)"));
-  }
 }
 
 template <class Packer, class Applier>
@@ -473,11 +817,28 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
                                     Packer&& pack, Applier&& apply, bool remote_only) {
   const int world = m_transport->size();
   const int me = m_transport->rank();
+  constexpr std::size_t k_header_bytes = k_header_words * sizeof(std::uint64_t);
+  std::vector<std::vector<std::uint8_t>> received;
+  std::uint64_t staged_send_bytes = 0U;
   if (world > 1) {
     std::exception_ptr failure;
     try {
-      for (std::vector<double>& values : m_send_values) {
-        values.clear();
+      injectFault("exchange.packing");
+      std::fill(m_send_value_counts.begin(), m_send_value_counts.end(), 0U);
+      for (const Item& item : items) {
+        if (m_topo[item.src].local == k_npos || m_topo[item.dst].owner_rank == me) {
+          continue;
+        }
+        m_send_value_counts[static_cast<std::size_t>(m_topo[item.dst].owner_rank)] +=
+            itemValueCount(item);
+      }
+      for (std::size_t rank = 0; rank < m_send_bytes.size(); ++rank) {
+        const std::uint64_t values = static_cast<int>(rank) == me ? 0U : m_send_value_counts[rank];
+        releaseThenReserveExact(
+            m_send_bytes[rank],
+            values == 0U ? 0U : static_cast<std::size_t>(k_header_bytes + values * sizeof(double)));
+        m_peer_cursor[rank] = k_header_bytes;
+        staged_send_bytes += m_send_bytes[rank].capacity();
       }
       for (const Item& item : items) {
         const TopoPatch& src = m_topo[item.src];
@@ -485,45 +846,49 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
         if (src.local == k_npos || dst.owner_rank == me) {
           continue;
         }
-        std::vector<double>& out = m_send_values[static_cast<std::size_t>(dst.owner_rank)];
-        const std::size_t before = out.size();
-        pack(item, out);
-        if (out.size() - before != itemValueCount(item)) {
+        const auto rank = static_cast<std::size_t>(dst.owner_rank);
+        m_exchange_scratch.clear();
+        pack(item, m_exchange_scratch);
+        const std::size_t count = itemValueCount(item);
+        if (m_exchange_scratch.size() != count ||
+            m_peer_cursor[rank] + count * sizeof(double) > m_send_bytes[rank].size()) {
           throw MhdError(MhdErrorCode::kMpiEpochMismatch,
                          makeContext("mhd_level_exchange", "packed value count mismatch"));
         }
+        std::memcpy(m_send_bytes[rank].data() + m_peer_cursor[rank], m_exchange_scratch.data(),
+                    count * sizeof(double));
+        m_peer_cursor[rank] += count * sizeof(double);
       }
-      for (std::size_t rank = 0; rank < m_send_values.size(); ++rank) {
+      for (std::size_t rank = 0; rank < m_send_bytes.size(); ++rank) {
         std::vector<std::uint8_t>& bytes = m_send_bytes[rank];
-        bytes.clear();
-        const std::vector<double>& values = m_send_values[rank];
-        if (values.empty() || static_cast<int>(rank) == me) {
+        if (bytes.empty()) {
           continue;
         }
         const std::array<std::uint64_t, k_header_words> header{
-            k_payload_magic, phase_word, m_config.hierarchy_epoch,
-            static_cast<std::uint64_t>(values.size())};
-        bytes.resize(sizeof(header) + values.size() * sizeof(double));
+            k_payload_magic, phase_word, m_config.hierarchy_epoch, m_send_value_counts[rank]};
         std::memcpy(bytes.data(), header.data(), sizeof(header));
-        std::memcpy(bytes.data() + sizeof(header), values.data(), values.size() * sizeof(double));
       }
     } catch (...) {
       failure = std::current_exception();
     }
     agree(failure, "exchange packing");
-    const std::vector<std::vector<std::uint8_t>> received = m_transport->exchange(m_send_bytes);
+    received = m_transport->exchange(m_send_bytes);
     failure = nullptr;
     try {
+      injectFault("exchange.receive");
       if (received.size() != static_cast<std::size_t>(world)) {
         throw MhdError(MhdErrorCode::kMpiEpochMismatch,
                        makeContext("mhd_level_exchange", "transport returned a wrong rank count"));
       }
+      std::uint64_t received_bytes = 0U;
+      std::uint64_t sent_bytes = 0U;
       for (std::size_t rank = 0; rank < received.size(); ++rank) {
         m_bytes_sent += m_send_bytes[rank].size();
         m_bytes_received += received[rank].size();
-        std::vector<double>& values = m_recv_values[rank];
-        values.clear();
+        sent_bytes += m_send_bytes[rank].size();
+        received_bytes += received[rank].size();
         const std::vector<std::uint8_t>& bytes = received[rank];
+        m_peer_cursor[rank] = k_header_bytes;
         if (bytes.empty()) {
           continue;
         }
@@ -535,6 +900,7 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
         std::memcpy(header.data(), bytes.data(), sizeof(header));
         if (header[0] != k_payload_magic || header[1] != phase_word ||
             header[2] != m_config.hierarchy_epoch ||
+            header[3] > (bytes.size() - sizeof(header)) / sizeof(double) ||
             bytes.size() != sizeof(header) + header[3] * sizeof(double)) {
           MhdFailureContext context = makeContext(
               "mhd_level_exchange",
@@ -542,8 +908,20 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
           context.rank = static_cast<std::int64_t>(rank);
           throw MhdError(MhdErrorCode::kMpiEpochMismatch, std::move(context));
         }
-        values.resize(static_cast<std::size_t>(header[3]));
-        std::memcpy(values.data(), bytes.data() + sizeof(header), values.size() * sizeof(double));
+      }
+      // Measured send capacity + received payloads + modelled transport round
+      // buffers (one copy of each side) + per-peer overhead.
+      const std::uint64_t peak =
+          staged_send_bytes + received_bytes + sent_bytes + received_bytes +
+          exchangeRoundOverheadBytes();
+      m_comm_peak_bytes = std::max(m_comm_peak_bytes, peak);
+      if (m_comm_reservation.valid() && peak > m_comm_reservation.bytes()) {
+        MhdFailureContext context = makeContext(
+            "mhd_level_exchange",
+            "exchange round high water exceeds the admitted communication reservation (MP03)");
+        context.requested_bytes = peak;
+        context.admitted_bytes = m_comm_reservation.bytes();
+        throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(context));
       }
     } catch (...) {
       failure = std::current_exception();
@@ -552,7 +930,6 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
   }
   std::exception_ptr failure;
   try {
-    std::vector<std::size_t> cursor(static_cast<std::size_t>(world), 0U);
     for (const Item& item : items) {
       const TopoPatch& src = m_topo[item.src];
       const TopoPatch& dst = m_topo[item.dst];
@@ -570,17 +947,21 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
         continue;
       }
       const auto rank = static_cast<std::size_t>(src.owner_rank);
-      const std::vector<double>& values = m_recv_values[rank];
-      if (cursor[rank] + count > values.size()) {
+      const std::vector<std::uint8_t>& bytes = received[rank];
+      if (m_peer_cursor[rank] + count * sizeof(double) > bytes.size()) {
         throw MhdError(MhdErrorCode::kMpiEpochMismatch,
                        makeContext("mhd_level_exchange",
                                    "received fewer values than the receiver plan requires"));
       }
-      apply(item, values.data() + cursor[rank]);
-      cursor[rank] += count;
+      m_exchange_scratch.resize(count);
+      std::memcpy(m_exchange_scratch.data(), bytes.data() + m_peer_cursor[rank],
+                  count * sizeof(double));
+      apply(item, m_exchange_scratch.data());
+      m_peer_cursor[rank] += count * sizeof(double);
     }
-    for (std::size_t rank = 0; rank < cursor.size(); ++rank) {
-      if (static_cast<int>(rank) != me && cursor[rank] != m_recv_values[rank].size()) {
+    for (std::size_t rank = 0; rank < received.size(); ++rank) {
+      if (static_cast<int>(rank) != me && !received[rank].empty() &&
+          m_peer_cursor[rank] != received[rank].size()) {
         throw MhdError(MhdErrorCode::kMpiEpochMismatch,
                        makeContext("mhd_level_exchange",
                                    "received more values than the receiver plan consumes"));
@@ -1212,7 +1593,8 @@ void MhdLevelStepper::requireModeAdmitted(const MhdLevelAdvanceOptions& options)
   if ((nonideal && !m_admitted_nonideal) || (super && !m_admitted_super) ||
       (options.produce_edge_integrals && !m_admitted_mode.produce_edge_integrals) ||
       (options.produce_boundary_flux_integrals &&
-       !m_admitted_mode.produce_boundary_flux_integrals)) {
+       !m_admitted_mode.produce_boundary_flux_integrals) ||
+      (options.produce_face_mass_integrals && !m_admitted_mode.produce_face_mass_integrals)) {
     throw MhdError(MhdErrorCode::kMemoryBudgetExceeded,
                    makeContext("mhd_level_stepper",
                                "interval mode needs workspaces that were not admitted"));
@@ -1224,9 +1606,11 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
   const bool super = nonideal && options.nonideal->diffusionEnabled();
   const bool integral = options.produce_edge_integrals;
   const bool flux_integrals = options.produce_boundary_flux_integrals;
+  const bool mass_integrals = options.produce_face_mass_integrals;
   const bool first = m_local.empty() ? false : m_local.front().rollback_gas.size() == 0U;
   const bool grow = first || (nonideal && !m_allocated_nonideal) || (super && !m_allocated_super) ||
-      (integral && !m_allocated_integral) || (flux_integrals && !m_allocated_flux_integrals);
+      (integral && !m_allocated_integral) || (flux_integrals && !m_allocated_flux_integrals) ||
+      (mass_integrals && !m_allocated_mass_integrals);
   if (!grow) {
     return;
   }
@@ -1236,7 +1620,6 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
     const std::array<std::size_t, 3> faces{g.faceCountX(), g.faceCountY(), g.faceCountZ()};
     if (first) {
       patch.rollback_gas.resize(cells);
-      patch.stage0_gas.resize(cells);
       patch.increment.resize(cells);
       for (std::size_t axis = 0; axis < 3U; ++axis) {
         patch.rollback_faces[axis].resize(faces[axis], 0.0);
@@ -1246,7 +1629,15 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       patch.records.resize(g);
       patch.halo_import.resize(static_cast<std::size_t>(patch.halo.import_doubles), 0.0);
     }
+    if (mass_integrals && !m_allocated_mass_integrals) {
+      for (std::size_t axis = 0; axis < 3U; ++axis) {
+        patch.mass_integral[axis].resize(faces[axis], 0.0);
+      }
+    }
     if (nonideal && !m_allocated_nonideal) {
+      // Pass 05 (M05-01): a separate stage-0 gas image exists only when a
+      // non-ideal operator can change gas before the ideal SSPRK2 step.
+      patch.stage0_gas.resize(cells);
       patch.energy_rate.resize(cells, 0.0);
       patch.energy_records.resize(g);
     }
@@ -1297,12 +1688,32 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       max_item_values = std::max(max_item_values, itemValueCount(item));
     }
   }
+  // Pass 05 (M05-01): every slot lane is allocated ONCE at its planned
+  // per-lane maximum (the same descriptor planMemory() charges), so growing a
+  // slot through patches of different shapes never holds an old and a new
+  // allocation of one lane at the same time.
+  MhdStageWorkspaceLayout slot_layout{};
+  slot_layout.owns_edge_outputs = false;
+  std::array<std::size_t, k_nonideal_slot_lanes> nonideal_counts{};
+  for (const PatchRuntime& patch : m_local) {
+    slot_layout.maxWith(mhdStageWorkspaceLayout(patch.binding.geometry, m_policy.reconstruction,
+                                                /*owns_edge_outputs=*/false));
+    const auto counts = nonIdealSlotCounts(patch.binding.geometry);
+    for (std::size_t lane = 0; lane < counts.size(); ++lane) {
+      nonideal_counts[lane] = std::max(nonideal_counts[lane], counts[lane]);
+    }
+  }
+  if (nonideal || m_allocated_nonideal) {
+    foldCoefficientLanesIntoSignals(slot_layout, nonideal_counts);
+  }
   for (BatchSlot& slot : m_slots) {
+    slot.workspace.borrows_edge_outputs = true;
+    slot.workspace.reserve(slot_layout);
+    if (nonideal) {
+      reserveNonIdealSlot(slot.nonideal, nonideal_counts);
+    }
     for (const PatchRuntime& patch : m_local) {
       slot.workspace.resize(patch.binding.geometry, m_policy.reconstruction);
-      if (nonideal) {
-        slot.nonideal.resize(patch.binding.geometry, false);
-      }
     }
     if (slot.cell_samples.size() < 9U * static_cast<std::size_t>(max_cell_samples)) {
       slot.cell_samples.resize(9U * static_cast<std::size_t>(max_cell_samples), 0.0);
@@ -1325,6 +1736,7 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
   m_allocated_super = m_allocated_super || super;
   m_allocated_integral = m_allocated_integral || integral;
   m_allocated_flux_integrals = m_allocated_flux_integrals || flux_integrals;
+  m_allocated_mass_integrals = m_allocated_mass_integrals || mass_integrals;
   if (m_admission.admitted()) {
     if (!m_admission_committed) {
       // Verifies measured retained capacity <= admitted bytes, then commits.
@@ -1373,12 +1785,22 @@ void MhdLevelStepper::restoreRollback() noexcept {
         zeroRecords(patch.energy_integral);
       }
     }
+    if (m_track_mass_integrals) {
+      for (MhdDoubleArray& lane : patch.mass_integral) {
+        lane.fill(0.0);
+      }
+    }
   }
 }
 
 void MhdLevelStepper::snapshotStage0(bool gas_all_lanes) {
   for (PatchRuntime& patch : m_local) {
-    if (gas_all_lanes) {
+    if (gas_all_lanes && m_stage0_aliases_rollback) {
+      // Pass 05 (M05-01): ideal-only interval. Between snapshotRollback() (or
+      // restoreRollback() on a retry) and this point only faces are
+      // normalized (reconcileFaces never writes gas), so the stage-0 gas
+      // image IS the rollback image; no second copy is retained.
+    } else if (gas_all_lanes) {
       for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
         copyLane(patch.stage0_gas.lane(lane), patch.binding.gas->lane(lane));
       }
@@ -1401,6 +1823,15 @@ void MhdLevelStepper::snapshotStage0(bool gas_all_lanes) {
 }
 
 // magnetic := alpha * stage0 + beta * magnetic   (faces and tracked integral)
+const std::array<MhdDoubleArray, 3>& MhdLevelStepper::faceMassIntegral(std::size_t index) const {
+  return m_local.at(index).mass_integral;
+}
+
+std::span<const double> MhdLevelStepper::stage0GasLane(const PatchRuntime& patch,
+                                                      std::size_t lane) const noexcept {
+  return m_stage0_aliases_rollback ? patch.rollback_gas.lane(lane) : patch.stage0_gas.lane(lane);
+}
+
 void MhdLevelStepper::combineMagnetic(PatchRuntime& patch, double alpha, double beta) {
   for (std::size_t axis = 0; axis < 3U; ++axis) {
     std::span<double> lane = faceLane(patch, axis);
@@ -1446,11 +1877,31 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
         std::span<double> values = patch.increment.lane(lane);
         std::fill(values.begin(), values.end(), 0.0);
       }
+      // Pass 05 (M05-01): the evaluation writes straight into the patch's own
+      // level-resident EMF and boundary-record storage (lent to the slot and
+      // returned noexcept on every exit), so the slot owns no duplicate lanes.
+      // Both outputs are fully overwritten by the kernels (every edge, every
+      // boundary face), so the values are bitwise those of the former copy.
+      const BorrowedEdgeOutputs borrowed(slot.workspace, patch.emf, &patch.records);
+      // Pass 05 (M03-02): SSPRK2 recurrence of the face mass integral,
+      // I <- beta I + (w / a) F (the stage-0 integral of the ideal step is
+      // zero: no D/H operator moves mass).
+      MhdFaceMassIntegralTarget mass_target{};
+      if (m_track_mass_integrals) {
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          std::span<double> lane = patch.mass_integral[axis].span();
+          if (beta != 1.0) {
+            for (double& value : lane) {
+              value *= beta;
+            }
+          }
+          mass_target.faces[axis] = lane;
+        }
+        mass_target.factor = weight / scale_factor;
+      }
       m_operator.evaluateIdealStage(patch.binding.geometry, patch.boundary, scale_factor, hubble,
                                     expansion, weight, slot.workspace, patch.increment,
-                                    slot.counters);
-      copyEdgeField(patch.emf, slot.workspace.emf);
-      copyRecords(patch.records, slot.workspace.boundary_fluxes);
+                                    slot.counters, m_track_mass_integrals ? &mass_target : nullptr);
     });
     for (BatchSlot& slot : m_slots) {
       counters += slot.counters;
@@ -1466,13 +1917,39 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
     for (PatchRuntime& patch : m_local) {
       MhdStepOperator::applyBoundaryFaceFluxes(patch.binding.geometry, patch.records, scale_factor,
                                                weight, patch.increment);
+      if (m_track_mass_integrals) {
+        // Boundary faces: the RECONCILED record mass flux, i.e. exactly what
+        // applyBoundaryFaceFluxes just applied to the gas.
+        const MhdPatchGeometry& g = patch.binding.geometry;
+        const std::array<std::size_t, 3> n{g.nx, g.ny, g.nz};
+        const double factor = weight / scale_factor;
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          const std::size_t t1 = (axis + 1U) % 3U;
+          const std::size_t t2 = (axis + 2U) % 3U;
+          std::span<double> lane = patch.mass_integral[axis].span();
+          for (std::size_t side = 0; side < 2U; ++side) {
+            for (std::size_t b = 0; b < n[t2]; ++b) {
+              for (std::size_t a = 0; a < n[t1]; ++a) {
+                std::array<std::size_t, 3> c{};
+                c[axis] = side == 0U ? 0U : n[axis];
+                c[t1] = a;
+                c[t2] = b;
+                const std::size_t face = axis == 0U
+                    ? g.faceIndexX(c[0], c[1], c[2])
+                    : (axis == 1U ? g.faceIndexY(c[0], c[1], c[2]) : g.faceIndexZ(c[0], c[1], c[2]));
+                lane[face] += factor * patch.records.at(axis, side, a, b)[0];
+              }
+            }
+          }
+        }
+      }
       if (m_track_flux_integrals) {
         combineRecords(patch.gas_integral, patch.stage0_gas_integral, alpha, beta, &patch.records,
                        weight / scale_factor);
       }
       for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
         std::span<double> values = patch.binding.gas->lane(lane);
-        const std::span<const double> base = patch.stage0_gas.lane(lane);
+        const std::span<const double> base = stage0GasLane(patch, lane);
         const std::span<const double> delta = patch.increment.lane(lane);
         for (std::size_t cell = 0; cell < values.size(); ++cell) {
           values[cell] = alpha * base[cell] + beta * values[cell] + delta[cell];
@@ -1514,6 +1991,7 @@ double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, doubl
     forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
       PatchRuntime& patch = m_local[index];
       prepareSlot(index, slot, scale_factor);
+      const NonIdealCoefficientLease lease(slot.workspace, slot.nonideal);
       slot.nonideal.resize(patch.binding.geometry, false);
       m_nonideal->evaluateCoefficients(patch.binding.geometry, slot.workspace.primitives,
                                        scale_factor, slot.nonideal, slot.transport);
@@ -1522,9 +2000,10 @@ double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, doubl
           kind == MhdNonIdealOperatorKind::kDiffusion
               ? m_nonideal->diffusionStableTimeStep(patch.binding.geometry, slot.nonideal)
               : m_nonideal->hallStableTimeStep(patch.binding.geometry, slot.nonideal));
+      // Pass 05 (M05-01): computeEmf overwrites every edge of the lent storage.
+      const BorrowedEdgeOutputs borrowed(slot.workspace, patch.emf, nullptr);
       m_nonideal->computeEmf(kind, patch.binding.geometry, patch.boundary, slot.workspace.staggered,
                              scale_factor, slot.nonideal, slot.workspace.emf, slot.transport);
-      copyEdgeField(patch.emf, slot.workspace.emf);
     });
     for (BatchSlot& slot : m_slots) {
       local_stable = std::min(local_stable, slot.stable_dt);
@@ -1541,6 +2020,7 @@ double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, doubl
     forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
       PatchRuntime& patch = m_local[index];
       prepareSlot(index, slot, scale_factor);
+      const NonIdealCoefficientLease lease(slot.workspace, slot.nonideal);
       slot.nonideal.resize(patch.binding.geometry, false);
       std::fill(patch.energy_rate.begin(), patch.energy_rate.end(), 0.0);
       m_nonideal->applyEnergyFlux(patch.binding.geometry, slot.workspace.primitives, patch.emf,
@@ -1825,6 +2305,7 @@ void MhdLevelStepper::forecastNonIdeal(const MhdStageContext& interval,
     forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
       PatchRuntime& patch = m_local[index];
       prepareSlot(index, slot, interval.scale_factor);
+      const NonIdealCoefficientLease lease(slot.workspace, slot.nonideal);
       slot.nonideal.resize(patch.binding.geometry, false);
       m_nonideal->evaluateCoefficients(patch.binding.geometry, slot.workspace.primitives,
                                        interval.scale_factor, slot.nonideal, slot.transport);
@@ -1952,7 +2433,8 @@ std::uint64_t MhdLevelStepper::topologyCapacityBytes() const noexcept {
   return bytes;
 }
 
-std::uint64_t MhdLevelStepper::ownedCapacityBytes() const noexcept {
+MhdLevelCapacityBreakdown MhdLevelStepper::measuredCapacity() const noexcept {
+  MhdLevelCapacityBreakdown measured{};
   std::uint64_t bytes = 0U;
   for (const PatchRuntime& patch : m_local) {
     bytes += patch.halo_import.ownedCapacityBytes() + patch.rollback_gas.ownedCapacityBytes() +
@@ -1974,22 +2456,42 @@ std::uint64_t MhdLevelStepper::ownedCapacityBytes() const noexcept {
           patch.stage0_faces[axis].ownedCapacityBytes() + patch.yjm2_faces[axis].ownedCapacityBytes();
     }
   }
+  measured.level_resident_bytes = bytes;
+  bytes = 0U;
   for (const BatchSlot& slot : m_slots) {
     bytes += slot.workspace.ownedCapacityBytes() + slot.nonideal.ownedCapacityBytes() +
         slot.cell_samples.ownedCapacityBytes() + slot.face_samples.ownedCapacityBytes() +
         slot.values.capacity() * sizeof(double);
+    measured.max_slot_signal_bytes =
+        std::max(measured.max_slot_signal_bytes, slot.workspace.signals.ownedCapacityBytes());
   }
   bytes += m_exchange_scratch.capacity() * sizeof(double);
-  return bytes;
+  measured.batch_scratch_bytes = bytes;
+  measured.communication_bytes = communicationCapacityBytes();
+  return measured;
+}
+
+std::uint64_t MhdLevelStepper::ownedCapacityBytes() const noexcept {
+  const MhdLevelCapacityBreakdown measured = measuredCapacity();
+  return measured.level_resident_bytes + measured.batch_scratch_bytes;
 }
 
 MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mode,
                                                const MhdResourceLimits& limits) const {
   (void)limits;
   MhdLevelMemoryPlan plan{};
-  const bool nonideal = mode.nonideal != nullptr;
-  const bool super = nonideal && mode.nonideal->diffusionEnabled();
-  const auto lane = [](std::size_t count) { return mhdAlignedLaneBytes(count); };
+  // Pass 05 (M05-01): retained capacity is monotonic (ensureAllocated never
+  // frees a lane family once grown), so the plan covers the requested mode
+  // AND every family already allocated by an earlier admitted mode.
+  const bool nonideal = mode.nonideal != nullptr || m_allocated_nonideal;
+  const bool super = (mode.nonideal != nullptr && mode.nonideal->diffusionEnabled()) ||
+      m_allocated_super;
+  const bool integrals = mode.produce_edge_integrals || m_allocated_integral;
+  const bool flux_integrals = mode.produce_boundary_flux_integrals || m_allocated_flux_integrals;
+  const bool mass_integrals = mode.produce_face_mass_integrals || m_allocated_mass_integrals;
+  const auto lane = [](std::size_t count) -> std::uint64_t {
+    return count == 0U ? 0U : mhdAlignedLaneBytes(count);
+  };
   const auto record_bytes = [&](const MhdPatchGeometry& g, std::size_t per_face) {
     std::uint64_t bytes = 0U;
     const std::array<std::size_t, 3> plane{g.ny * g.nz, g.nx * g.nz, g.nx * g.ny};
@@ -2000,13 +2502,16 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
   };
   // Per-lane maxima of the batch workspace over local shapes (retained
   // capacity of a reusable slot: every MhdDoubleArray keeps its largest size).
-  constexpr std::size_t k_slot_lanes = 9U + 3U + 6U + 3U + 6U + 3U + 1U + 6U;
-  std::array<std::size_t, k_slot_lanes> slot_counts{};
+  // Pass 05 (M05-01): derived from the SAME descriptors that ensureAllocated()
+  // reserves (mhdStageWorkspaceLayout with borrowed EMF/record outputs, i.e.
+  // 9 primitive + 3 staggered + 12 signal lanes, and nonIdealSlotCounts), so
+  // the four R-UCT-era signal lanes per normal can no longer be omitted.
+  MhdStageWorkspaceLayout slot_layout{};
+  slot_layout.owns_edge_outputs = false;
+  std::array<std::size_t, k_nonideal_slot_lanes> nonideal_counts{};
   std::uint32_t max_cell_samples = 0U;
   std::uint32_t max_face_samples = 0U;
   std::size_t max_item_values = 0U;
-  const std::size_t g = m_policy.ghostCells();
-  const std::size_t gt = k_mhd_staggered_tangential_ghost;
   for (const PatchRuntime& patch : m_local) {
     const MhdPatchGeometry& geo = patch.binding.geometry;
     const std::size_t cells = geo.cellCount();
@@ -2017,18 +2522,26 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
         lane(geo.edgeCountX()) + lane(geo.edgeCountY()) + lane(geo.edgeCountZ());
     const std::uint64_t gas_records = record_bytes(geo, MhdBoundaryFaceFluxes::k_values_per_face);
     const std::uint64_t energy_records = record_bytes(geo, 1U);
-    std::uint64_t resident = 2U * (gas6 + faces3) + gas6 + edges3 + gas_records +
+    // Level-resident per patch: rollback gas+faces, stage-0 faces, increment,
+    // stage EMF (also the slot's borrowed EMF output), boundary records (also
+    // the slot's borrowed record output), cross-rank halo import. The stage-0
+    // GAS image exists only when a non-ideal operator is admitted (pass 05:
+    // in an ideal-only interval it is the rollback image itself).
+    std::uint64_t resident = (gas6 + faces3) + faces3 + gas6 + edges3 + gas_records +
         lane(static_cast<std::size_t>(patch.halo.import_doubles));
     if (nonideal) {
-      resident += lane(cells) + energy_records;
+      resident += gas6 + lane(cells) + energy_records;
     }
     if (super) {
       resident += faces3 + 2U * lane(cells) + edges3;
     }
-    if (mode.produce_edge_integrals) {
+    if (integrals) {
       resident += 2U * edges3 + (super ? edges3 : 0U);
     }
-    if (mode.produce_boundary_flux_integrals) {
+    if (mass_integrals) {
+      resident += faces3;  // pass 05: accepted face mass integrals
+    }
+    if (flux_integrals) {
       resident += 3U * gas_records;
       if (nonideal) {
         resident += 3U * energy_records;
@@ -2039,41 +2552,13 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     }
     plan.level_resident_bytes += resident;
     plan.active_cells += cells;
-    const std::array<std::size_t, 3> n{geo.nx, geo.ny, geo.nz};
-    std::array<std::size_t, k_slot_lanes> counts{};
-    std::size_t cursor = 0U;
-    for (std::size_t lane_index = 0; lane_index < 9U; ++lane_index) {
-      counts[cursor++] = (n[0] + 2U * g) * (n[1] + 2U * g) * (n[2] + 2U * g);
-    }
-    for (std::size_t axis = 0; axis < 3U; ++axis) {
-      counts[cursor++] =
-          (n[axis] + 1U) * (n[(axis + 1U) % 3U] + 2U * gt) * (n[(axis + 2U) % 3U] + 2U * gt);
-    }
-    for (std::size_t axis = 0; axis < 3U; ++axis) {
-      const std::size_t count =
-          (n[axis] + 1U) * (n[(axis + 1U) % 3U] + 2U) * (n[(axis + 2U) % 3U] + 2U);
-      counts[cursor++] = count;
-      counts[cursor++] = count;
-    }
-    counts[cursor++] = geo.edgeCountX();
-    counts[cursor++] = geo.edgeCountY();
-    counts[cursor++] = geo.edgeCountZ();
-    for (std::size_t axis = 0; axis < 3U; ++axis) {
-      const std::size_t plane = n[(axis + 1U) % 3U] * n[(axis + 2U) % 3U];
-      counts[cursor++] = MhdBoundaryFaceFluxes::k_values_per_face * plane;
-      counts[cursor++] = MhdBoundaryFaceFluxes::k_values_per_face * plane;
-    }
-    for (std::size_t lane_index = 0; lane_index < 3U; ++lane_index) {
-      counts[cursor++] = nonideal ? (n[0] + 2U) * (n[1] + 2U) * (n[2] + 2U) : 0U;
-    }
-    counts[cursor++] = nonideal ? cells : 0U;
-    for (std::size_t axis = 0; axis < 3U; ++axis) {
-      const std::size_t plane = nonideal ? n[(axis + 1U) % 3U] * n[(axis + 2U) % 3U] : 0U;
-      counts[cursor++] = plane;
-      counts[cursor++] = plane;
-    }
-    for (std::size_t index = 0; index < k_slot_lanes; ++index) {
-      slot_counts[index] = std::max(slot_counts[index], counts[index]);
+    slot_layout.maxWith(
+        mhdStageWorkspaceLayout(geo, m_policy.reconstruction, /*owns_edge_outputs=*/false));
+    if (nonideal) {
+      const auto counts = nonIdealSlotCounts(geo);
+      for (std::size_t index = 0; index < counts.size(); ++index) {
+        nonideal_counts[index] = std::max(nonideal_counts[index], counts[index]);
+      }
     }
     max_cell_samples = std::max(max_cell_samples, patch.halo.cell_sample_count);
     max_face_samples = std::max(max_face_samples, patch.halo.face_sample_count);
@@ -2081,56 +2566,70 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
       max_item_values = std::max(max_item_values, itemValueCount(item));
     }
   }
-  std::uint64_t per_slot = 0U;
-  for (const std::size_t count : slot_counts) {
-    per_slot += lane(count);
+  if (nonideal) {
+    foldCoefficientLanesIntoSignals(slot_layout, nonideal_counts);
   }
+  std::uint64_t per_slot = slot_layout.alignedBytes();
+  for (const std::size_t count : nonideal_counts) {
+    per_slot += count == 0U ? 0U : lane(count);
+  }
+  plan.slot_signal_bytes = slot_layout.signalBytes();
   per_slot += lane(9U * static_cast<std::size_t>(max_cell_samples)) +
       lane(static_cast<std::size_t>(max_face_samples)) + max_item_values * sizeof(double);
+  // m_exchange_scratch is reserved by ensureAllocated() to the largest item of
+  // ANY exchange list or halo (pass 05: the plan previously used the halo
+  // maximum only, which could undercount the reservation).
+  std::size_t max_exchange_item = max_item_values;
+  for (const std::vector<Item>* list :
+       {&m_face_cross_items, &m_edge_cross_items, &m_record_cross_items, &m_face_fine_items,
+        &m_record_fine_items, &m_energy_cross_items, &m_energy_fine_items}) {
+    for (const Item& item : *list) {
+      max_exchange_item = std::max(max_exchange_item, itemValueCount(item));
+    }
+  }
   plan.batch_patches = static_cast<std::uint32_t>(m_slots.size());
-  plan.batch_scratch_bytes = per_slot * m_slots.size() + max_item_values * sizeof(double);
+  plan.batch_scratch_bytes = per_slot * m_slots.size() + max_exchange_item * sizeof(double);
   plan.topology_bytes = topologyCapacityBytes();
-  // Communication: largest single exchange phase (send + receive staging, in
-  // both the double and the byte representation).
-  const int me = m_transport->rank();
+  // Communication (pass 05, M05-02): the retained + transient high water of
+  // ONE exchange round on this rank under the round model of
+  // planExchangeRounds (wire staging + received payload + transport round
+  // buffers + per-peer headers/metadata). Before the collective partition is
+  // planned the conservative whole-phase bound is reported.
+  const auto world = static_cast<std::uint64_t>(m_transport->size());
   std::uint64_t max_phase = 0U;
-  const auto phase_bytes = [&](const std::vector<Item>& items, std::size_t per_value_scale) {
+  const auto phase_bytes = [&](const std::vector<Item>& items) {
     std::uint64_t bytes = 0U;
     for (const Item& item : items) {
-      const bool src_local = m_topo[item.src].local != k_npos;
-      const bool dst_local = m_topo[item.dst].local != k_npos;
-      if (src_local == dst_local) {
-        continue;
+      if (exchangeItemCrossesRank(item)) {
+        bytes += exchangeItemModelBytes(item);
       }
-      if (src_local && m_topo[item.dst].owner_rank == me) {
-        continue;
-      }
-      bytes += 2U * per_value_scale * itemValueCount(item) * sizeof(double);
     }
     return bytes;
   };
   for (const std::vector<Item>* list :
        {&m_halo_items, &m_face_cross_items, &m_edge_cross_items, &m_record_cross_items,
         &m_face_fine_items, &m_record_fine_items, &m_energy_cross_items, &m_energy_fine_items}) {
-    max_phase = std::max(max_phase, phase_bytes(*list, 1U));
+    max_phase = std::max(max_phase, phase_bytes(*list));
   }
   for (const std::vector<Item>& list : m_edge_fine_items) {
-    max_phase = std::max(max_phase, phase_bytes(list, 1U));
+    max_phase = std::max(max_phase, phase_bytes(list));
   }
-  const auto world = static_cast<std::uint64_t>(m_transport->size());
-  // Pass 04 (M03-05): with the collective round partition planned, the
-  // simultaneous application staging is the largest ROUND (never the whole
-  // phase); before planning, the conservative whole-phase bound is reported.
+  max_phase += exchangeRoundOverheadBytes();
   if (m_exchange_rounds_ready) {
     std::uint64_t max_round = 0U;
+    std::uint64_t boundary_bytes = 0U;
     for (const auto& [key, rounds] : m_exchange_rounds) {
       (void)key;
       max_round = std::max(max_round, rounds.max_local_round_bytes);
+      boundary_bytes += rounds.boundaries.capacity() * sizeof(RoundKey);
     }
-    max_phase = std::min(max_phase, max_round);
+    max_phase = std::min(max_phase, max_round) + boundary_bytes;
   }
-  plan.communication_bytes =
-      world > 1U ? max_phase + world * 2U * k_header_words * sizeof(std::uint64_t) : 0U;
+  // Retained per-peer metadata (counts, cursors, buffer headers).
+  const std::uint64_t peer_metadata =
+      world * (2U * sizeof(std::uint64_t) + sizeof(std::vector<std::uint8_t>));
+  plan.communication_bytes = world > 1U ? max_phase + peer_metadata : 0U;
+  plan.communication_pool_bytes = plan.communication_bytes;
   for (const PatchRuntime& patch : m_local) {
     const MhdPatchGeometry& g = patch.binding.geometry;
     plan.canonical_face_flux_bytes += 8U * g.faceCountTotal();
@@ -2146,15 +2645,17 @@ void MhdLevelStepper::admitMemory(core::MemoryGovernor& governor, const MhdLevel
     planExchangeRounds();
   }
   if (m_transport->size() > 1) {
+    // max_item_bytes is allreduced, so every rank takes the same decision
+    // here without a further collective (M05-03).
     const std::uint64_t comm_max = std::min(m_config.comm_budget_bytes, limits.comm_max_bytes_per_rank);
     for (const auto& [key, rounds] : m_exchange_rounds) {
-      if (rounds.max_global_destination_bytes > comm_max) {
+      if (rounds.max_item_bytes > comm_max) {
         MhdFailureContext failure = makeContext(
             "mhd_level_stepper",
-            "one destination patch's irreducible MHD exchange round exceeds the explicit "
-            "communication maximum (MP03); use smaller patches or the approved high-memory "
-            "communication profile");
-        failure.requested_bytes = rounds.max_global_destination_bytes;
+            "one exchanged item (a whole ghost slab / face plane / edge box) exceeds the "
+            "explicit communication maximum (MP03); value-range splitting of a single item is "
+            "not implemented - use smaller patches or the approved high-memory profile");
+        failure.requested_bytes = rounds.max_item_bytes;
         failure.safe_limit_bytes = comm_max;
         (void)key;
         throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(failure));
@@ -2260,14 +2761,17 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
     ensureAllocated(options);
   });
   m_nonideal = options.nonideal;
+  m_stage0_aliases_rollback = options.nonideal == nullptr;
   m_track_integral = options.produce_edge_integrals;
   m_track_flux_integrals = options.produce_boundary_flux_integrals;
+  m_track_mass_integrals = options.produce_face_mass_integrals;
   MhdLevelAdvanceResult result{};
   result.dt_requested_code = interval.dt_code;
   const std::uint64_t bytes_sent_before = m_bytes_sent;
   const std::uint64_t bytes_received_before = m_bytes_received;
   const std::uint64_t phases_before = m_exchange_phases;
   const std::uint64_t rounds_before = m_exchange_round_count;
+  m_comm_peak_bytes = 0U;  // per-call high water (MP12 telemetry)
   // (1) Read-only validation BEFORE anything is written; (2) the rollback
   // image is the exact caller state; (3) normalization happens inside the
   // transaction.
@@ -2296,6 +2800,11 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
           zeroRecords(patch.gas_integral);
           if (m_nonideal != nullptr) {
             zeroRecords(patch.energy_integral);
+          }
+        }
+        if (m_track_mass_integrals) {
+          for (MhdDoubleArray& lane : patch.mass_integral) {
+            lane.fill(0.0);
           }
         }
       }
@@ -2337,6 +2846,7 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
       result.mpi_bytes_received = m_bytes_received - bytes_received_before;
       result.exchange_phases = m_exchange_phases - phases_before;
       result.exchange_rounds = m_exchange_round_count - rounds_before;
+      result.communication_peak_bytes = m_comm_peak_bytes;
       return result;
     } catch (const MhdError& error) {
       failure = std::current_exception();

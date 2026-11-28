@@ -248,6 +248,53 @@ void testRecordOrderIndependence() {
   }
 }
 
+// Pass 05 (M03-02): resolved transfers as produced by the MHD level stepper
+// (accepted SSPRK2 face mass integrals). Interior face: both sides; a
+// same-level boundary face: recording side only (the neighbour leaf records
+// its own side from the identical reconciled integral); a fine face of a
+// coarse/fine interface: fine + coarse; a physical open face: the cell itself
+// is the zero-gradient donor. Every lane is conserved except the physical
+// outflow, which removes exactly dm * X(cell); composition mass matches the
+// hydro mass after commit; a malformed side refuses. NOT_RUN.
+void testResolvedTransfersFromMhdProducer() {
+  auto state = makeState();
+  const auto layout = ph::CompositionLayout::make({});
+  ph::enableGasComposition(state, layout, {});
+  using Side = ph::CompositionFluxAccumulator::ResolvedSide;
+  const std::uint32_t o_lane = layout.elementLane(ph::ChemicalElement::kO);
+  double total_before = 0.0;
+  for (std::uint32_t r = 0; r < k_nx; ++r) total_before += state.gas_composition.value(o_lane, r);
+  const double x0 = state.gas_composition.value(o_lane, 0) / ph::compositionGasMass(state.gas_composition, 0);
+  ph::CompositionFluxAccumulator accumulator(state);
+  const double interior = 2.0e-4;   // 0 -> 1, interior face of one leaf
+  const double shared = -1.0e-4;    // leaf A cell 1 | leaf B cell 2 (2 -> 1)
+  const double fine = 1.5e-4;       // fine cell 2 -> coarse cell 3 (fine face)
+  const double open = 5.0e-5;       // cell 0 -> outside through an open face
+  accumulator.recordResolvedTransfer(Side{0U, 0U, true}, Side{1U, 0U, true}, interior);
+  // Shared same-level face, recorded once from each leaf with its own side.
+  accumulator.recordResolvedTransfer(Side{1U, 0U, true}, Side{2U, 0U, false}, shared);
+  accumulator.recordResolvedTransfer(Side{1U, 0U, false}, Side{2U, 0U, true}, shared);
+  accumulator.recordResolvedTransfer(Side{2U, 0U, true}, Side{3U, 0U, true}, fine);
+  accumulator.recordResolvedTransfer(Side{0U, 0U, true}, Side{0U, 0U, false}, open);
+  state.cells.mass_code[0] -= interior + open;
+  state.cells.mass_code[1] += interior + shared;
+  state.cells.mass_code[2] += -shared - fine;
+  state.cells.mass_code[3] += fine;
+  accumulator.prepare(state);
+  const ph::CompositionTransportCommitReport report = accumulator.commit(state);
+  CHUI_REQUIRE(report.max_relative_mismatch < 1.0e-12);
+  double total_after = 0.0;
+  for (std::uint32_t r = 0; r < k_nx; ++r) total_after += state.gas_composition.value(o_lane, r);
+  CHUI_REQUIRE(std::abs(total_after - (total_before - open * x0)) < 1.0e-16);
+  bool refused = false;
+  try {
+    accumulator.recordResolvedTransfer(Side{0U, 77U, true}, Side{1U, 0U, true}, 1.0e-6);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);
+}
+
 }  // namespace
 
 int main() {
@@ -255,5 +302,6 @@ int main() {
   testImportedGhostRefuses();
   testFineFaceMirrorsOntoCoarseCell();
   testRecordOrderIndependence();
+  testResolvedTransfersFromMhdProducer();
   return 0;
 }

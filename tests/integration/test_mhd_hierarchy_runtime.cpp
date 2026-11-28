@@ -11,17 +11,24 @@
 //    accepted counters
 //  * two-rank equivalence through an in-process collective transport (the
 //    exact exchange protocol of MPI runs), including a zero-patch rank
+//  * pass 05: positive governed admission (plan == measured == governor
+//    charge, 32^3 PPM/PLM ideal/non-ideal, rectangular, multi-batch), tight
+//    refusal, multi-peer bounded rounds with a zero-work rank, large
+//    destination subdivision, one-rank preparation failure at every seam
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -696,6 +703,645 @@ void testStaleEpochRejectedCollectively() {
   CHUI_REQUIRE(maxDifference(before, split.snapshot()) == 0.0);  // nothing committed
 }
 
+
+// ===========================================================================
+// Pass 05 (M05-01): POSITIVE governed admission of the production level
+// stepper. The plan, the measured retained capacity and the governor charge
+// are compared independently; the twelve face-signal lanes (speed+/speed-/two
+// R-UCT corrections per normal) are recomputed here from the lattice
+// formula, not from the library descriptor. NOT_RUN.
+// ===========================================================================
+
+std::uint64_t testLane(std::uint64_t count) {
+  return count == 0U ? 0U : ((count * 8U + 63U) / 64U) * 64U;
+}
+
+struct GovernedCase {
+  std::array<std::int64_t, 3> cells{};
+  std::int32_t patches_along_x = 1;
+  cosmosim::mhd::MhdReconstructionMode reconstruction = cosmosim::mhd::MhdReconstructionMode::kPpm;
+  bool hall = false;
+  bool ohmic = false;
+  std::uint32_t batch_patches = 1U;
+};
+
+cosmosim::core::UnitSystem cgsTestUnits() {
+  cosmosim::core::UnitSystem units{};
+  units.length_unit = "cm";
+  units.mass_unit = "g";
+  units.velocity_unit = "cm/s";
+  units.length_si_per_code = 1.0e-2;
+  units.mass_si_per_code = 1.0e-3;
+  units.velocity_si_per_code = 1.0e-2;
+  return units;
+}
+
+Hierarchy makeRow(const std::array<std::int64_t, 3>& cells, std::int32_t count,
+                  const std::vector<std::int32_t>& ranks = {}) {
+  MhdLevelDomain domain = cosmosim::mhd::test::periodicDomain();
+  domain.cells = {cells[0] * count, cells[1], cells[2]};
+  std::vector<PatchSpec> specs;
+  for (std::int32_t p = 0; p < count; ++p) {
+    const std::int32_t rank = ranks.empty() ? 0 : ranks[static_cast<std::size_t>(p)];
+    specs.push_back({static_cast<std::uint64_t>(100 + p), 0, {cells[0] * p, 0, 0}, cells, rank});
+  }
+  return Hierarchy(domain,
+                   {1.0 / static_cast<double>(domain.cells[0]),
+                    1.0 / static_cast<double>(domain.cells[1]),
+                    1.0 / static_cast<double>(domain.cells[2])},
+                   std::move(specs));
+}
+
+// Independent expected face-signal bytes of one batch slot (max over shapes).
+std::uint64_t expectedSlotSignalBytes(const std::array<std::int64_t, 3>& c, bool nonideal) {
+  std::array<std::uint64_t, 12> counts{};
+  for (std::size_t a = 0; a < 3U; ++a) {
+    const auto n = static_cast<std::uint64_t>(c[a]);
+    const auto t1 = static_cast<std::uint64_t>(c[(a + 1U) % 3U]);
+    const auto t2 = static_cast<std::uint64_t>(c[(a + 2U) % 3U]);
+    for (std::size_t lane = 0; lane < 4U; ++lane) {
+      counts[4U * a + lane] = (n + 1U) * (t1 + 2U) * (t2 + 2U);
+    }
+  }
+  if (nonideal) {  // three x-normal donors also host the (n+2)^3 coefficients
+    const auto padded = static_cast<std::uint64_t>((c[0] + 2) * (c[1] + 2) * (c[2] + 2));
+    for (std::size_t lane = 0; lane < 3U; ++lane) {
+      counts[lane] = std::max(counts[lane], padded);
+    }
+  }
+  std::uint64_t bytes = 0U;
+  for (const std::uint64_t count : counts) {
+    bytes += testLane(count);
+  }
+  return bytes;
+}
+
+// Independent expected level-resident bytes of one patch (periodic domain:
+// no boundary-flux integrals).
+std::uint64_t expectedResidentBytes(const std::array<std::int64_t, 3>& c, bool nonideal,
+                                    bool super) {
+  const auto nx = static_cast<std::uint64_t>(c[0]);
+  const auto ny = static_cast<std::uint64_t>(c[1]);
+  const auto nz = static_cast<std::uint64_t>(c[2]);
+  const std::uint64_t cells = nx * ny * nz;
+  const std::uint64_t gas6 = 6U * testLane(cells);
+  const std::uint64_t faces3 =
+      testLane((nx + 1U) * ny * nz) + testLane(nx * (ny + 1U) * nz) + testLane(nx * ny * (nz + 1U));
+  const std::uint64_t edges3 = testLane(nx * (ny + 1U) * (nz + 1U)) +
+      testLane((nx + 1U) * ny * (nz + 1U)) + testLane((nx + 1U) * (ny + 1U) * nz);
+  const std::array<std::uint64_t, 3> planes{ny * nz, nx * nz, nx * ny};
+  std::uint64_t gas_records = 0U;
+  std::uint64_t energy_records = 0U;
+  for (const std::uint64_t plane : planes) {
+    gas_records += 2U * testLane(6U * plane);
+    energy_records += 2U * testLane(plane);
+  }
+  // rollback gas+faces, stage-0 faces, increment, EMF, records (+ stage-0 gas
+  // only with a non-ideal operator).
+  std::uint64_t bytes = (gas6 + faces3) + faces3 + gas6 + edges3 + gas_records;
+  if (nonideal) {
+    bytes += gas6 + testLane(cells) + energy_records;
+  }
+  if (super) {
+    bytes += faces3 + 2U * testLane(cells) + edges3;
+  }
+  return bytes;
+}
+
+void runGovernedAdmission(const GovernedCase& c) {
+  Hierarchy h = makeRow(c.cells, c.patches_along_x);
+  h.initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
+  const std::vector<double> before = h.snapshot();
+  MhdNumericsPolicy policy{};
+  policy.reconstruction = c.reconstruction;
+  MhdLevelStepperConfig config{};
+  config.require_memory_admission = true;
+  config.batch_patches = c.batch_patches;
+  MhdLevelStepper stepper(policy, h.domain(), h.bindings(0), {}, config);
+  const cosmosim::core::UnitSystem units = cgsTestUnits();
+  cosmosim::mhd::ConstantMhdCoefficientProvider provider(c.ohmic ? 1.0e-3 : 0.0,
+                                                         c.hall ? 1.0e-4 : 0.0, 0.0);
+  provider.validateAdmission();
+  cosmosim::mhd::MhdPhysicalPropertyModel properties{};
+  properties.units = &units;
+  properties.mean_molecular_weight = 0.6;
+  const cosmosim::mhd::MhdNonIdealRateOperator rate(&provider, properties,
+                                                    cosmosim::mhd::MhdStiffnessLimits{}, c.ohmic,
+                                                    c.hall, false);
+  MhdLevelAdvanceOptions options{};
+  const bool nonideal = c.hall || c.ohmic;
+  if (nonideal) {
+    options.nonideal = &rate;
+  }
+  const cosmosim::mhd::MhdLevelMemoryPlan plan = stepper.planMemory(options);
+  // Plan vs independent lattice formulas.
+  CHUI_REQUIRE(plan.slot_signal_bytes == expectedSlotSignalBytes(c.cells, nonideal));
+  CHUI_REQUIRE(plan.level_resident_bytes ==
+               static_cast<std::uint64_t>(c.patches_along_x) *
+                   expectedResidentBytes(c.cells, nonideal, c.ohmic));
+  CHUI_REQUIRE(plan.bytesPerActiveCell() <= 512.0);  // MP02 cap, not raised
+  const std::uint64_t required = plan.phasePlusScratchBytes() + plan.topology_bytes;
+  cosmosim::core::MemoryGovernorPolicy governor_policy{};
+  governor_policy.hard_limit_bytes = required + 4096U;
+  cosmosim::core::MemoryGovernor governor(governor_policy);
+  const std::uint64_t committed_before = governor.snapshot().committed_bytes +
+      governor.snapshot().reserved_bytes;
+  stepper.admitMemory(governor, options);
+  CHUI_REQUIRE(stepper.ownedCapacityBytes() == 0U);  // admission never allocates
+  const double dt = 0.25 * stepper.estimateStableTimeStep(isolated(0.0, 1.0), options);
+  const MhdLevelAdvanceResult first = stepper.advance(isolated(0.0, dt), options);
+  CHUI_REQUIRE(first.accepted);
+  const cosmosim::mhd::MhdLevelCapacityBreakdown measured = stepper.measuredCapacity();
+  // Measured vs plan, family by family (MhdDoubleArray lanes are exact; the
+  // two std::vector item buffers may only round up, never exceed the plan).
+  CHUI_REQUIRE(measured.level_resident_bytes == plan.level_resident_bytes);
+  CHUI_REQUIRE(measured.max_slot_signal_bytes == plan.slot_signal_bytes);
+  CHUI_REQUIRE(measured.batch_scratch_bytes <= plan.batch_scratch_bytes);
+  CHUI_REQUIRE(stepper.ownedCapacityBytes() <= plan.phasePlusScratchBytes());
+  // Governor charge vs plan (phase + scratch + topology; no communication on
+  // one rank).
+  const cosmosim::core::MemoryGovernorSnapshot after = governor.snapshot();
+  CHUI_REQUIRE(after.committed_bytes + after.reserved_bytes - committed_before == required);
+  // A second interval never grows retained capacity.
+  const std::uint64_t retained = stepper.ownedCapacityBytes();
+  const MhdLevelAdvanceResult second = stepper.advance(isolated(dt, dt), options);
+  CHUI_REQUIRE(second.accepted);
+  CHUI_REQUIRE(stepper.ownedCapacityBytes() == retained);
+  CHUI_REQUIRE(maxDifference(before, h.snapshot()) > 0.0);  // it really advanced
+}
+
+void testGovernedLevelAdmissionPositive() {
+  using cosmosim::mhd::MhdReconstructionMode;
+  // 32^3 PPM / PLM ideal, one patch, one slot (formula: 443.7 / 425.6 B/cell).
+  runGovernedAdmission({{32, 32, 32}, 1, MhdReconstructionMode::kPpm, false, false, 1U});
+  runGovernedAdmission({{32, 32, 32}, 1, MhdReconstructionMode::kPlmMc, false, false, 1U});
+  // 32^3 PPM Hall-only non-ideal (no super-stepping lanes): 503.5 B/cell.
+  runGovernedAdmission({{32, 32, 32}, 1, MhdReconstructionMode::kPpm, true, false, 1U});
+  // 32^3 PLM Ohmic (RKL2 super-stepping lanes) on two patches sharing one
+  // slot (multi-patch batch).
+  runGovernedAdmission({{32, 32, 32}, 2, MhdReconstructionMode::kPlmMc, false, true, 1U});
+  // Rectangular 64 x 32 x 16 PPM ideal: 457.6 B/cell.
+  runGovernedAdmission({{64, 32, 16}, 1, MhdReconstructionMode::kPpm, false, false, 1U});
+  // Multibatch: four 16^3 PPM patches in two slots.
+  runGovernedAdmission({{16, 16, 16}, 4, MhdReconstructionMode::kPpm, false, false, 2U});
+}
+
+// Tight budget: one byte short of the honest requirement refuses BEFORE any
+// allocation or mutation; the governor holds nothing afterwards. A shape
+// whose corrected plan exceeds the 512 B/cell cap (one 16^3 PPM patch with
+// its own slot: 548 B/cell by formula) is refused by MP02 under an unlimited
+// governor - the cap is a contract, not a tunable.
+void testGovernedLevelAdmissionTightRefusal() {
+  Hierarchy h = makeRow({32, 32, 32}, 1);
+  h.initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
+  const std::vector<double> before = h.snapshot();
+  MhdLevelStepperConfig config{};
+  config.require_memory_admission = true;
+  config.batch_patches = 1U;
+  MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, config);
+  const cosmosim::mhd::MhdLevelMemoryPlan plan = stepper.planMemory({});
+  cosmosim::core::MemoryGovernorPolicy policy{};
+  policy.hard_limit_bytes = plan.phasePlusScratchBytes() + plan.topology_bytes - 1U;
+  cosmosim::core::MemoryGovernor governor(policy);
+  bool refused = false;
+  try {
+    stepper.admitMemory(governor, {});
+  } catch (const MhdError& error) {
+    refused = error.code() == MhdErrorCode::kMemoryBudgetExceeded;
+  }
+  CHUI_REQUIRE(refused);
+  CHUI_REQUIRE(stepper.ownedCapacityBytes() == 0U);
+  CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);
+  CHUI_REQUIRE(governor.snapshot().reserved_bytes == 0U);
+  CHUI_REQUIRE(maxDifference(before, h.snapshot()) == 0.0);
+
+  Hierarchy small = makeRow({16, 16, 16}, 1);
+  small.initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
+  MhdLevelStepper over(MhdNumericsPolicy{}, small.domain(), small.bindings(0), {}, config);
+  CHUI_REQUIRE(over.planMemory({}).bytesPerActiveCell() > 512.0);
+  cosmosim::core::MemoryGovernor unlimited(cosmosim::core::MemoryGovernorPolicy{});
+  refused = false;
+  try {
+    over.admitMemory(unlimited, {});
+  } catch (const MhdError& error) {
+    refused = error.code() == MhdErrorCode::kMemoryBudgetExceeded &&
+        std::string(error.what()).find("MP02") != std::string::npos;
+  }
+  CHUI_REQUIRE(refused);
+  CHUI_REQUIRE(over.ownedCapacityBytes() == 0U);
+}
+
+// ===========================================================================
+// Pass 05 (M05-02/M05-03): bounded retained communication and collective
+// preparation safety through an in-process transport that VERIFIES every
+// collective is the same operation on every rank (a mismatch is recorded and
+// thrown on all ranks instead of silently mixing payloads). NOT_RUN.
+// ===========================================================================
+
+class CheckedHub {
+ public:
+  explicit CheckedHub(int size)
+      : m_size(size), m_barrier(size), m_outbox(size), m_u64(size), m_double(size), m_sums(size),
+        m_kind(size, 0) {}
+  int m_size;
+  std::barrier<> m_barrier;
+  std::vector<std::vector<std::vector<std::uint8_t>>> m_outbox;
+  std::vector<std::uint64_t> m_u64;
+  std::vector<double> m_double;
+  std::vector<std::vector<double>> m_sums;
+  std::vector<int> m_kind;
+  std::atomic<bool> m_mismatch{false};
+};
+
+class CheckedTransport final : public cosmosim::mhd::MhdHaloTransport {
+ public:
+  CheckedTransport(CheckedHub& hub, int rank) : m_hub(hub), m_rank(rank) {}
+  [[nodiscard]] int rank() const noexcept override { return m_rank; }
+  [[nodiscard]] int size() const noexcept override { return m_hub.m_size; }
+  [[nodiscard]] std::vector<std::vector<std::uint8_t>> exchange(
+      const std::vector<std::vector<std::uint8_t>>& send) override {
+    check(1);
+    m_hub.m_outbox[static_cast<std::size_t>(m_rank)] = send;
+    m_hub.m_barrier.arrive_and_wait();
+    std::vector<std::vector<std::uint8_t>> received(static_cast<std::size_t>(m_hub.m_size));
+    for (int r = 0; r < m_hub.m_size; ++r) {
+      if (r != m_rank) {
+        received[static_cast<std::size_t>(r)] =
+            m_hub.m_outbox[static_cast<std::size_t>(r)][static_cast<std::size_t>(m_rank)];
+      }
+    }
+    m_hub.m_barrier.arrive_and_wait();
+    return received;
+  }
+  [[nodiscard]] std::uint64_t allreduceMaxUint64(std::uint64_t value) override {
+    check(2);
+    m_hub.m_u64[static_cast<std::size_t>(m_rank)] = value;
+    m_hub.m_barrier.arrive_and_wait();
+    const std::uint64_t result = *std::max_element(m_hub.m_u64.begin(), m_hub.m_u64.end());
+    m_hub.m_barrier.arrive_and_wait();
+    return result;
+  }
+  [[nodiscard]] double allreduceMinDouble(double value) override {
+    check(3);
+    m_hub.m_double[static_cast<std::size_t>(m_rank)] = value;
+    m_hub.m_barrier.arrive_and_wait();
+    const double result = *std::min_element(m_hub.m_double.begin(), m_hub.m_double.end());
+    m_hub.m_barrier.arrive_and_wait();
+    return result;
+  }
+  [[nodiscard]] double allreduceMaxDouble(double value) override {
+    check(4);
+    m_hub.m_double[static_cast<std::size_t>(m_rank)] = value;
+    m_hub.m_barrier.arrive_and_wait();
+    const double result = *std::max_element(m_hub.m_double.begin(), m_hub.m_double.end());
+    m_hub.m_barrier.arrive_and_wait();
+    return result;
+  }
+  void allreduceSumDoubles(std::span<double> values) override {
+    check(5);
+    m_hub.m_sums[static_cast<std::size_t>(m_rank)].assign(values.begin(), values.end());
+    m_hub.m_barrier.arrive_and_wait();
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      double sum = 0.0;
+      for (int r = 0; r < m_hub.m_size; ++r) {
+        sum += m_hub.m_sums[static_cast<std::size_t>(r)][i];
+      }
+      values[i] = sum;
+    }
+    m_hub.m_barrier.arrive_and_wait();
+  }
+
+ private:
+  void check(int kind) {
+    m_hub.m_kind[static_cast<std::size_t>(m_rank)] = kind;
+    m_hub.m_barrier.arrive_and_wait();
+    bool same = true;
+    for (const int other : m_hub.m_kind) {
+      same = same && other == kind;
+    }
+    m_hub.m_barrier.arrive_and_wait();
+    if (!same) {
+      m_hub.m_mismatch = true;
+      throw std::logic_error("collective operation mismatch between ranks");
+    }
+  }
+  CheckedHub& m_hub;
+  int m_rank;
+};
+
+// Runs `body(rank, transport)` on `world` threads; rethrows the first failure.
+template <class Body>
+void runRanks(int world, Body&& body, CheckedHub* hub_out = nullptr) {
+  CheckedHub local_hub(world);
+  CheckedHub& hub = hub_out != nullptr ? *hub_out : local_hub;
+  std::vector<std::exception_ptr> failures(static_cast<std::size_t>(world));
+  std::vector<std::thread> threads;
+  for (int rank = 0; rank < world; ++rank) {
+    threads.emplace_back([&, rank]() {
+      try {
+        CheckedTransport transport(hub, rank);
+        body(rank, transport);
+      } catch (...) {
+        failures[static_cast<std::size_t>(rank)] = std::current_exception();
+      }
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  CHUI_REQUIRE(!hub.m_mismatch);
+  for (const std::exception_ptr& failure : failures) {
+    if (failure) {
+      std::rethrow_exception(failure);
+    }
+  }
+}
+
+struct DistributedRun {
+  std::vector<std::uint64_t> rounds;
+  std::vector<std::uint64_t> phases;
+  std::vector<std::uint64_t> peak;
+  std::vector<std::uint64_t> comm_capacity;
+  std::vector<std::uint64_t> reservation;
+};
+
+// Governed (when `governed`) distributed run of `steps` intervals.
+DistributedRun runDistributed(Hierarchy& h, int world, double dt, int steps,
+                              std::uint64_t comm_budget_bytes, bool governed) {
+  DistributedRun run;
+  run.rounds.assign(static_cast<std::size_t>(world), 0U);
+  run.phases.assign(static_cast<std::size_t>(world), 0U);
+  run.peak.assign(static_cast<std::size_t>(world), 0U);
+  run.comm_capacity.assign(static_cast<std::size_t>(world), 0U);
+  run.reservation.assign(static_cast<std::size_t>(world), 0U);
+  runRanks(world, [&](int rank, CheckedTransport& transport) {
+    MhdLevelStepperConfig config{};
+    config.transport = &transport;
+    config.hierarchy_epoch = 0xfeedULL;
+    config.comm_budget_bytes = comm_budget_bytes;
+    config.require_memory_admission = governed;
+    config.batch_patches = 2U;
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(rank), h.remote(rank),
+                            config);
+    cosmosim::core::MemoryGovernor governor(cosmosim::core::MemoryGovernorPolicy{});
+    cosmosim::mhd::MhdResourceLimits limits{};
+    limits.scratch_bytes_per_active_cell = 1U << 20U;  // MP02 is not under test here
+    if (governed) {
+      stepper.admitMemory(governor, {}, limits);
+      run.reservation[static_cast<std::size_t>(rank)] = stepper.planMemory({}).communication_bytes;
+    }
+    double t = 0.0;
+    for (int step = 0; step < steps; ++step) {
+      const MhdLevelAdvanceResult result = stepper.advance(isolated(t, dt), {});
+      CHUI_REQUIRE(result.accepted);
+      run.rounds[static_cast<std::size_t>(rank)] += result.exchange_rounds;
+      run.phases[static_cast<std::size_t>(rank)] += result.exchange_phases;
+      run.peak[static_cast<std::size_t>(rank)] =
+          std::max(run.peak[static_cast<std::size_t>(rank)], result.communication_peak_bytes);
+      t += dt;
+    }
+    run.comm_capacity[static_cast<std::size_t>(rank)] =
+        stepper.measuredCapacity().communication_bytes;
+  });
+  return run;
+}
+
+// Multi-peer alternation: four 16^3 patches on ranks {0, 1, 2, 0} plus a
+// fourth, zero-work rank. Rank 0 exchanges with rank 1 through one patch and
+// with rank 2 through the other, so successive rounds are dominated by
+// different peers. Under a budget that forces many rounds: (a) bitwise
+// agreement with the serial and the unsplit run, (b) identical round counts on
+// every rank (zero-work rank included), (c) per-round high water within the
+// budget and within the admitted reservation on every rank, (d) retained
+// communication capacity after the run within the budget. NOT_RUN.
+void testMultiPeerBoundedCommunication() {
+  const std::array<std::int64_t, 3> cells{16, 16, 16};
+  Hierarchy serial = makeRow(cells, 4);
+  Hierarchy unsplit = makeRow(cells, 4, {0, 1, 2, 0});
+  Hierarchy chunked = makeRow(cells, 4, {0, 1, 2, 0});
+  for (Hierarchy* h : {&serial, &unsplit, &chunked}) {
+    h->initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
+  }
+  MhdLevelStepper reference(MhdNumericsPolicy{}, serial.domain(), serial.bindings(0));
+  const double dt = 0.25 * reference.estimateStableTimeStep(isolated(0.0, 1.0), {});
+  runSteps(reference, 2, dt);
+  const DistributedRun full =
+      runDistributed(unsplit, 4, dt, 2, cosmosim::mhd::k_mhd_default_comm_budget_bytes_per_rank,
+                     /*governed=*/true);
+  // One 16^3 PPM ghost slab: 3 x 16 x 16 x 9 values -> 110,592 model bytes;
+  // 192 KiB admits every single item but splits every phase.
+  constexpr std::uint64_t k_budget = 192U * 1024U;
+  const DistributedRun split = runDistributed(chunked, 4, dt, 2, k_budget, /*governed=*/true);
+  CHUI_REQUIRE(maxDifference(serial.snapshot(), unsplit.snapshot()) <= 1.0e-13);
+  CHUI_REQUIRE(maxDifference(unsplit.snapshot(), chunked.snapshot()) == 0.0);
+  for (int rank = 0; rank < 4; ++rank) {
+    const auto r = static_cast<std::size_t>(rank);
+    CHUI_REQUIRE(split.rounds[r] == split.rounds[0]);
+    CHUI_REQUIRE(full.rounds[r] == full.rounds[0]);
+    CHUI_REQUIRE(split.peak[r] <= k_budget);
+    CHUI_REQUIRE(split.peak[r] <= split.reservation[r]);
+    CHUI_REQUIRE(split.reservation[r] <= k_budget);
+    CHUI_REQUIRE(split.comm_capacity[r] <= k_budget);
+  }
+  CHUI_REQUIRE(split.rounds[0] > full.rounds[0]);
+  CHUI_REQUIRE(split.rounds[0] > split.phases[0]);
+}
+
+// One large destination: a 48 x 16 x 16 patch on rank 0 receives the ghost
+// slabs of two 16^3 neighbours on rank 1 (both x sides, periodic). Its total
+// per-destination demand exceeds the budget while every single item fits, so
+// the pass-04 destination partition refused it as irreducible; the pass-05
+// item partition subdivides inside the destination, is admitted, and is
+// bitwise identical to the unsplit exchange. NOT_RUN.
+void testLargeDestinationSubdivision() {
+  MhdLevelDomain domain = cosmosim::mhd::test::periodicDomain();
+  domain.cells = {80, 16, 16};
+  const std::vector<PatchSpec> specs{{7, 0, {0, 0, 0}, {48, 16, 16}, 0},
+                                     {8, 0, {48, 0, 0}, {16, 16, 16}, 1},
+                                     {9, 0, {64, 0, 0}, {16, 16, 16}, 1}};
+  const std::array<double, 3> spacing{1.0 / 80.0, 1.0 / 16.0, 1.0 / 16.0};
+  Hierarchy unsplit(domain, spacing, specs);
+  Hierarchy chunked(domain, spacing, specs);
+  for (Hierarchy* h : {&unsplit, &chunked}) {
+    h->initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
+  }
+  Hierarchy serial(domain, spacing, specs);
+  serial.initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
+  std::vector<MhdLevelPatchBinding> all = serial.bindings(0);
+  for (MhdLevelPatchBinding& binding : serial.bindings(1)) {
+    binding.owner_rank = 0;
+    all.push_back(binding);
+  }
+  MhdLevelStepper reference(MhdNumericsPolicy{}, serial.domain(), std::move(all));
+  const double dt = 0.25 * reference.estimateStableTimeStep(isolated(0.0, 1.0), {});
+  constexpr std::uint64_t k_budget = 160U * 1024U;
+  const DistributedRun full = runDistributed(
+      unsplit, 2, dt, 1, cosmosim::mhd::k_mhd_default_comm_budget_bytes_per_rank, true);
+  const DistributedRun split = runDistributed(chunked, 2, dt, 1, k_budget, true);
+  CHUI_REQUIRE(maxDifference(unsplit.snapshot(), chunked.snapshot()) == 0.0);
+  CHUI_REQUIRE(split.rounds[0] == split.rounds[1]);
+  CHUI_REQUIRE(split.rounds[0] > full.rounds[0]);
+  for (std::size_t r = 0; r < 2U; ++r) {
+    CHUI_REQUIRE(split.peak[r] <= k_budget);
+  }
+}
+
+// M05-03: a fallible LOCAL preparation step fails on rank 1 only, at every
+// seam that precedes a collective (round planning inside admitMemory, packing
+// and receive inside an interval). Every rank must refuse with an MhdError,
+// no collective may be mismatched (CheckedTransport), nothing is committed to
+// the hierarchy, and the governed stepper allocates nothing before
+// admission succeeds. NOT_RUN.
+void testOneRankPreparationFailureAgreed() {
+  for (const std::string seam : {"rounds.proposals", "rounds.staging", "rounds.union",
+                                 "exchange.packing", "exchange.receive"}) {
+    Hierarchy split = makeTwoLevel(/*fine_rank=*/1, /*coarse_rank=*/0);
+    split.initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
+    const std::vector<double> before = split.snapshot();
+    const bool planning = seam.rfind("rounds.", 0) == 0;
+    std::array<bool, 2> refused{false, false};
+    std::array<std::uint64_t, 2> owned{1U, 1U};
+    CheckedHub hub(2);
+    runRanks(
+        2,
+        [&](int rank, CheckedTransport& transport) {
+          MhdLevelStepperConfig config{};
+          config.transport = &transport;
+          config.hierarchy_epoch = 0xabcULL;
+          config.require_memory_admission = planning;
+          if (rank == 1) {
+            config.test_fault_injection = [seam](std::string_view at) {
+              if (at == seam) {
+                throw std::runtime_error("injected rank-local preparation failure");
+              }
+            };
+          }
+          MhdLevelStepper stepper(MhdNumericsPolicy{}, split.domain(), split.bindings(rank),
+                                  split.remote(rank), config);
+          cosmosim::core::MemoryGovernor governor(cosmosim::core::MemoryGovernorPolicy{});
+          cosmosim::mhd::MhdResourceLimits limits{};
+          limits.scratch_bytes_per_active_cell = 1U << 20U;
+          try {
+            if (planning) {
+              stepper.admitMemory(governor, {}, limits);
+            }
+            (void)stepper.advance(isolated(0.0, 1.0e-4), {});
+          } catch (const MhdError&) {
+            refused[static_cast<std::size_t>(rank)] = true;
+          }
+          owned[static_cast<std::size_t>(rank)] = planning ? stepper.ownedCapacityBytes() : 0U;
+        },
+        &hub);
+    CHUI_REQUIRE(refused[0] && refused[1]);
+    CHUI_REQUIRE(owned[0] == 0U && owned[1] == 0U);
+    CHUI_REQUIRE(maxDifference(before, split.snapshot()) == 0.0);
+  }
+}
+
+
+// Pass 05 (M03-02): the accepted face mass integrals are the exact mass
+// bookkeeping of the gas update. For every cell of every leaf of the
+// two-level hierarchy, (rho_new - rho_old) V equals the net I_f A_f through
+// its six faces from the leaf's own integral lanes (interior faces from the
+// sweep, boundary faces from the reconciled records, coarse faces covered by
+// fine leaves carrying the fine sum). A rejected attempt leaves zero lanes.
+// NOT_RUN.
+void testFaceMassIntegralsMatchGasUpdate() {
+  Hierarchy h = makeTwoLevel();
+  h.initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
+  std::vector<std::vector<double>> rho_before;
+  for (std::size_t p = 0; p < h.size(); ++p) {
+    const auto lane = h.gas(p).lane(0);
+    rho_before.emplace_back(lane.begin(), lane.end());
+  }
+  MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0));
+  MhdLevelAdvanceOptions options{};
+  options.produce_face_mass_integrals = true;
+  const double dt = 0.5 * stepper.estimateStableTimeStep(isolated(0.0, 1.0), options);
+  const MhdLevelAdvanceResult result = stepper.advance(isolated(0.0, dt), options);
+  CHUI_REQUIRE(result.accepted);
+  for (std::size_t p = 0; p < h.size(); ++p) {
+    const MhdPatchGeometry& g = h.faces(p).geometry();
+    const std::array<std::size_t, 3> n{g.nx, g.ny, g.nz};
+    const std::array<double, 3> area{g.faceAreaX(), g.faceAreaY(), g.faceAreaZ()};
+    const auto& integral = stepper.faceMassIntegral(p);
+    const auto rho = h.gas(p).lane(0);
+    for (std::size_t k = 0; k < n[2]; ++k) {
+      for (std::size_t j = 0; j < n[1]; ++j) {
+        for (std::size_t i = 0; i < n[0]; ++i) {
+          double net = 0.0;
+          for (std::size_t axis = 0; axis < 3U; ++axis) {
+            std::array<std::size_t, 3> lo{i, j, k};
+            std::array<std::size_t, 3> hi = lo;
+            hi[axis] += 1U;
+            const auto index = [&](const std::array<std::size_t, 3>& c) {
+              return axis == 0U ? g.faceIndexX(c[0], c[1], c[2])
+                                : (axis == 1U ? g.faceIndexY(c[0], c[1], c[2])
+                                              : g.faceIndexZ(c[0], c[1], c[2]));
+            };
+            net += (integral[axis][index(lo)] - integral[axis][index(hi)]) * area[axis];
+          }
+          const std::size_t cell = g.cellIndex(i, j, k);
+          const double change = (rho[cell] - rho_before[p][cell]) * g.cellVolume();
+          CHUI_REQUIRE(std::abs(change - net) <= 1.0e-13 * g.cellVolume());
+        }
+      }
+    }
+  }
+}
+
+
+// Pass 05 (M03-10/M05-05): composite two-level stochastic seed. The seed is
+// applied leaf by leaf WITHOUT the finest-lattice wrapper; the closed-form
+// edge integrals must still give coarse/fine interface consistency within
+// the strict entry tolerance (validateCanonicalConsistency), bitwise
+// reproducibility for one random seed, a different field for another seed,
+// roundoff additivity of a split edge, the exact Hermitian mode count and a
+// saturating work forecast. The magnetized shock reverses B_y exactly.
+// NOT_RUN.
+void testCompositeStochasticSeedAndShock() {
+  using cosmosim::mhd::MhdAxis;
+  const std::array<double, 3> box{1.0, 1.0, 1.0};
+  const auto potential = cosmosim::mhd::stochasticSeedPotential(box, 4, 0.05, -1.5, 77U);
+  Hierarchy a = makeTwoLevel();
+  Hierarchy b = makeTwoLevel();
+  Hierarchy c = makeTwoLevel();
+  a.initialize(smoothProfile, {0.1, 0.0, 0.0}, potential);
+  b.initialize(smoothProfile, {0.1, 0.0, 0.0}, potential);
+  c.initialize(smoothProfile, {0.1, 0.0, 0.0},
+               cosmosim::mhd::stochasticSeedPotential(box, 4, 0.05, -1.5, 78U));
+  CHUI_REQUIRE(maxDifference(a.snapshot(), b.snapshot()) == 0.0);
+  CHUI_REQUIRE(maxDifference(a.snapshot(), c.snapshot()) > 0.0);
+  MhdLevelStepper stepper(MhdNumericsPolicy{}, a.domain(), a.bindings(0));
+  CHUI_REQUIRE(stepper.validateCanonicalConsistency() <= 1.0e-12);
+  // Additivity of the closed form on a split edge.
+  for (const MhdAxis axis : {MhdAxis::kX, MhdAxis::kY, MhdAxis::kZ}) {
+    const std::array<double, 3> start{0.125, 0.375, 0.6875};
+    std::array<double, 3> mid = start;
+    mid[static_cast<std::size_t>(axis)] += 0.0625;
+    const double whole = potential(axis, start, 0.125);
+    const double halves = potential(axis, start, 0.0625) + potential(axis, mid, 0.0625);
+    CHUI_REQUIRE(std::abs(whole - halves) <= 1.0e-14 * std::max(1.0, std::abs(whole)));
+  }
+  CHUI_REQUIRE(cosmosim::mhd::stochasticSeedModeCount(1) == 3U);
+  CHUI_REQUIRE(cosmosim::mhd::stochasticSeedModeCount(2) == 16U);
+  CHUI_REQUIRE(cosmosim::mhd::stochasticSeedWork(64, std::numeric_limits<std::uint64_t>::max()) ==
+               std::numeric_limits<std::uint64_t>::max());
+  // Magnetized shock: B_y = +0.75 left of x = 0.5, -0.75 right of it.
+  MhdLevelDomain domain = cosmosim::mhd::test::periodicDomain();
+  domain.cells = {8, 4, 4};
+  Hierarchy shock(domain, {1.0 / 8.0, 0.25, 0.25}, {{1, 0, {0, 0, 0}, {8, 4, 4}, 0}});
+  shock.initialize(smoothProfile, {1.0, 0.0, 0.0},
+                   cosmosim::mhd::magnetizedShockPotential(0.75, 0.5));
+  const MhdPatchGeometry& g = shock.faces(0).geometry();
+  for (std::size_t i = 0; i < g.nx; ++i) {
+    const std::array<double, 3> b_cell = shock.faces(0).cellFieldComoving(i, 1, 1);
+    const double expected = (static_cast<double>(i) + 0.5) / 8.0 < 0.5 ? 0.75 : -0.75;
+    CHUI_REQUIRE(std::abs(b_cell[1] - expected) <= 1.0e-13);
+    CHUI_REQUIRE(std::abs(b_cell[0] - 1.0) <= 1.0e-13);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -709,5 +1355,13 @@ int main() {
   testTwoRankEquivalence();
   testBoundedExchangeRoundsMatchUnsplit();
   testStaleEpochRejectedCollectively();
+  // Pass 05 (M05-01/02/03).
+  testGovernedLevelAdmissionPositive();
+  testGovernedLevelAdmissionTightRefusal();
+  testMultiPeerBoundedCommunication();
+  testLargeDestinationSubdivision();
+  testOneRankPreparationFailureAgreed();
+  testFaceMassIntegralsMatchGasUpdate();
+  testCompositeStochasticSeedAndShock();
   return 0;
 }

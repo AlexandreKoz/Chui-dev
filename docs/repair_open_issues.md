@@ -1260,3 +1260,20 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass04_status.md` (all NOT_RU
   bridge staging (M03-06), MP05 plateau, MP12 per-peer waits/RSS deltas open.
 * P1 (guarded) — MHD + `linear_response` neutrinos refused until the new
   journal is validated in a combined retry run.
+
+## CHUI MHD corrective pass 05 (2026-11-28) — open blockers
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass05_status.md`.
+
+* P0 (source fixed, NOT_RUN) — M05-01 planner/allocation lane mismatch,
+  M05-02 retained communication high water, M05-03 collective preparation
+  seams. Compile and run the new governed / MPI tests first.
+* P0 (FAIL_CLOSED) — dynamic magnetic regrid/coarsening and magnetic patch
+  migration (M03-07/M03-09) not implemented; `amr_regrid_mode` must be `off`
+  and multi-rank rebalance disabled for MHD.
+* P1 (FAIL_CLOSED) — Part-2 thermochemistry SOURCES with MHD (composition
+  transport itself implemented, unvalidated).
+* P1 — imported certified face-flux IC not implemented; `/MHD/FaceFlux`
+  optional output and v7 readback gate open; per-peer MPI waits open.
+* P1 (guarded) — MHD + `linear_response` neutrinos refused until a combined
+  injected-retry run validates the journal.

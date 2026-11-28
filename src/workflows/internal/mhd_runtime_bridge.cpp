@@ -140,6 +140,18 @@ MhdRuntimeBridge::MhdRuntimeBridge(const core::SimulationConfig& config,
   }
   m_policy = mhd::mhdNumericsPolicyFromConfig(config.mhd);
   if (config.mhd.nonideal.enabled) {
+    // Pass 05 (M05-04/M03-04): the HDF5 table (axes, three coefficient and
+    // three B->0 tables, string axes, largest read buffer) is admitted from
+    // its dataset extents before a single dataset is read.
+    if (m_governor != nullptr &&
+        config.mhd.nonideal.coefficient_provider == core::MhdCoefficientProviderConfigMode::kTable) {
+      m_provider_reservation = m_governor->reserve(
+          core::MemoryClass::kPersistentCache,
+          mhd::TableMhdCoefficientProvider::admissionBytes(
+              std::filesystem::path(config.mhd.nonideal.coefficient_table_path)),
+          "mhd_runtime.coefficient_table");
+      m_provider_reservation.commit();
+    }
     m_provider = mhd::makeConfiguredCoefficientProvider(config.mhd);
     mhd::MhdPhysicalPropertyModel properties{};
     properties.units = &m_units;
@@ -182,7 +194,21 @@ mhd::MhdLevelAdvanceOptions MhdRuntimeBridge::advanceOptions() const {
         m_level_domain.upper[axis] != mhd::MhdBoundaryKind::kPeriodic;
   }
   options.produce_boundary_flux_integrals = physical_boundary;
+  // Pass 05 (M03-02): accepted face mass integrals for the composition owner.
+  options.produce_face_mass_integrals = m_composition_transport;
   return options;
+}
+
+void MhdRuntimeBridge::setCompositionTransport(bool enabled) {
+  if (enabled == m_composition_transport) {
+    return;
+  }
+  m_composition_transport = enabled;
+  // Re-admission with (or without) the face-mass lanes at the next bind.
+  m_stepper.reset();
+  m_face_neighbours.clear();
+  m_remote_cells.clear();
+  m_composition_reservation.release();
 }
 
 std::uint64_t MhdRuntimeBridge::topologyFingerprint(const core::SimulationState& state) const {
@@ -541,6 +567,7 @@ void MhdRuntimeBridge::seedFreshField(core::SimulationState& state, const MhdDom
   core::MagneticFaceSoa storage{};
   core::MemoryReservation layout_reservation{};
   core::MemoryReservation seed_scratch_reservation{};
+  core::MemoryReservation seed_table_reservation{};  // pass 05: stochastic modes
   std::uint64_t process_baseline_before = 0U;
   std::uint64_t old_owned = 0U;
   std::exception_ptr failure;
@@ -619,10 +646,41 @@ void MhdRuntimeBridge::seedFreshField(core::SimulationState& state, const MhdDom
         potential = mhd::circularAlfvenPotential(io.initial_field_amplitude_comoving,
                                                  io.initial_field_length_comoving);
         break;
-      case core::MhdInitialFieldSeedConfigMode::kStochastic:
+      case core::MhdInitialFieldSeedConfigMode::kStochastic: {
+        // Pass 05 (M05-05): seed-specific admission and a bounded work
+        // forecast BEFORE the immutable mode table is built. Work is the
+        // number of (mode, local edge) closed-form evaluations; the cap is a
+        // per-rank engineering bound (about a minute of single-core work),
+        // refused collectively rather than silently running for hours.
+        constexpr std::uint64_t k_seed_work_cap = 1ULL << 38U;
+        std::uint64_t local_edges = 0U;
+        for (const LocalPatch& patch : m_patches) {
+          local_edges = core::checkedMemoryBytesAdd(local_edges,
+                                                    mhd::mhdEdgeCount(patch.geometry),
+                                                    "MHD stochastic seed edge count");
+        }
+        const std::uint64_t work = mhd::stochasticSeedWork(io.initial_field_k_max, local_edges);
+        if (work > k_seed_work_cap) {
+          std::ostringstream stream;
+          stream << "stochastic seed forecast " << work << " mode-edge evaluations on this rank "
+                 << "exceeds the bounded seeding cap " << k_seed_work_cap
+                 << "; reduce mhd_io.initial_field_k_max or distribute the hierarchy";
+          fail("initial conditions", stream.str());
+        }
+        if (m_governor != nullptr) {
+          seed_table_reservation = m_governor->reserve(
+              core::MemoryClass::kScratchArena,
+              mhd::stochasticSeedTableBytes(io.initial_field_k_max), "mhd_runtime.seed_modes");
+          seed_table_reservation.commit();
+        }
         potential = mhd::stochasticSeedPotential(
             domain.extent_comoving, io.initial_field_k_max, io.initial_field_amplitude_comoving,
             io.initial_field_spectral_index, io.initial_field_random_seed);
+        break;
+      }
+      case core::MhdInitialFieldSeedConfigMode::kMagnetizedShock:
+        potential = mhd::magnetizedShockPotential(io.initial_field_amplitude_comoving,
+                                                  io.initial_field_center_x_comoving);
         break;
     }
     // Pass 04 (M03-10): one common geometric edge authority on the composite
@@ -634,11 +692,18 @@ void MhdRuntimeBridge::seedFreshField(core::SimulationState& state, const MhdDom
     // the identical association, so the coarse interface face flux C(A)
     // equals the sum of its four fine faces to roundoff and the strict entry
     // consistency check holds for non-polynomial potentials as well.
-    if (potential) {
-      potential = mhd::compositeEdgePotential(std::move(potential), domain.origin_comoving,
-                                              m_base_spacing,
-                                              m_finest_level - m_level_domain.base_level);
-    }
+    // Pass 05 (M05-05): every production seed now has a CLOSED-FORM edge
+    // integral (uniform: none; field_loop / circular_alfven /
+    // magnetized_shock: the potential component is constant along its
+    // edge, so I = A L is bitwise additive over power-of-two halves;
+    // stochastic: exact sinc form, additive to roundoff), so the pass-04
+    // finest-lattice enumeration (2^depth inner evaluations per coarse edge,
+    // also far from any interface) is no longer applied. Same-level shared
+    // edges are bitwise identical (same function of identical integer-lattice
+    // arguments), and coarse/fine coincident edges agree to O(eps |A| L),
+    // inside the strict 1e-12 entry tolerance of validateCanonicalConsistency.
+    // compositeEdgePotential remains available for a future potential without
+    // a closed form, with its 2^depth cost forecast.
     double divergence = 0.0;
     for (std::size_t index = 0; index < m_patches.size(); ++index) {
       const LocalPatch& patch = m_patches[index];
@@ -668,6 +733,8 @@ void MhdRuntimeBridge::seedFreshField(core::SimulationState& state, const MhdDom
     failure = std::current_exception();
   }
   seed_scratch_reservation.release();
+  // The mode table is owned by `potential` (destroyed at scope exit); its
+  // lease is released after it below the collective decision.
   // Collective success precedes mutation of the authoritative state: a seed
   // failure on any rank leaves every rank's (empty) magnetic state intact.
   m_mpi.rethrowCollectivePreparationFailure(failure, "MHD fresh-start magnetic seed");
@@ -877,6 +944,13 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     failure = std::current_exception();
   }
   m_mpi.rethrowCollectivePreparationFailure(failure, "MHD memory admission");
+  if (m_composition_transport) {
+    resolveCompositionNeighbours(state);
+  } else {
+    m_face_neighbours.clear();
+    m_remote_cells.clear();
+    m_composition_reservation.release();
+  }
   m_fingerprint = fingerprint;
   m_bound_face_data = state.magnetic_faces.face_flux_x_comoving.data();
   m_bound_identity_generation = state.gas_cell_identity.generation();
@@ -956,6 +1030,8 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
   m_telemetry.mpi_bytes_received += m_last.mpi_bytes_received;
   m_telemetry.exchange_rounds += m_last.exchange_rounds;
   m_telemetry.exchange_phases += m_last.exchange_phases;
+  m_telemetry.communication_peak_bytes =
+      std::max(m_telemetry.communication_peak_bytes, m_last.communication_peak_bytes);
   if (!m_last.accepted) {
     ++m_telemetry.rejected_intervals;
     std::ostringstream stream;
@@ -973,6 +1049,9 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
   {
     std::array<double, 3> boundary{0.0, 0.0, 0.0};  // mass, gas energy, Poynting energy out
     const mhd::MhdLevelAdvanceOptions options = advanceOptions();
+    // Pass 05 (M05-03): the local accumulation is agreed before the reduction.
+    std::exception_ptr budget_failure;
+    try {
     if (options.produce_boundary_flux_integrals) {
       for (std::size_t index = 0; index < m_patches.size(); ++index) {
         const mhd::MhdPatchBoundary& sides = m_stepper->patchBoundary(index);
@@ -1006,6 +1085,10 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
         }
       }
     }
+    } catch (...) {
+      budget_failure = std::current_exception();
+    }
+    m_mpi.rethrowCollectivePreparationFailure(budget_failure, "MHD boundary budget accumulation");
     if (m_transport.size() > 1) {
       m_transport.allreduceSumDoubles(std::span<double>(boundary.data(), boundary.size()));
     }
@@ -1055,6 +1138,297 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
   m_telemetry.last_dt_accepted_code = m_last.dt_accepted_code;
   m_telemetry.last_magnetic_energy = m_last.budget_end.energy_magnetic;
   m_telemetry.last_total_energy = m_last.budget_end.energy_total;
+}
+
+
+// ---------------------------------------------------------------------------
+// Pass 05 (M03-02/M04-02): composition transport with the accepted MHD flux
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void appendWord(std::vector<std::uint8_t>& bytes, std::uint64_t word) {
+  const std::size_t offset = bytes.size();
+  bytes.resize(offset + sizeof(word));
+  std::memcpy(bytes.data() + offset, &word, sizeof(word));
+}
+
+[[nodiscard]] std::uint64_t readWord(const std::vector<std::uint8_t>& bytes, std::size_t index) {
+  std::uint64_t word = 0U;
+  std::memcpy(&word, bytes.data() + index * sizeof(word), sizeof(word));
+  return word;
+}
+
+}  // namespace
+
+void MhdRuntimeBridge::resolveCompositionNeighbours(const core::SimulationState& state) {
+  m_face_neighbours.clear();
+  m_remote_cells.clear();
+  m_composition_reservation.release();
+  const int world = m_transport.size();
+  const int me = m_transport.rank();
+  std::vector<std::vector<std::uint8_t>> requests(static_cast<std::size_t>(world));
+  std::exception_ptr failure;
+  try {
+    // Admission BEFORE allocation: one neighbour record per boundary face,
+    // at most one remote identity per boundary face, and the request /
+    // response words (2 + 1 per remote identity, each side of the exchange).
+    std::uint64_t faces = 0U;
+    for (const LocalPatch& patch : m_patches) {
+      const mhd::MhdPatchGeometry& g = patch.geometry;
+      faces = core::checkedMemoryBytesAdd(
+          faces, 2U * (static_cast<std::uint64_t>(g.ny) * g.nz + static_cast<std::uint64_t>(g.nx) * g.nz +
+                       static_cast<std::uint64_t>(g.nx) * g.ny),
+          "MHD composition neighbour faces");
+    }
+    const std::uint64_t per_face = sizeof(mhd::MhdBoundaryFaceNeighbour) +
+        sizeof(RemoteCellIdentity) + 6U * sizeof(std::uint64_t);
+    const std::uint64_t bytes = core::checkedMemoryBytesAdd(
+        checkedBytesMultiply(faces, per_face, "MHD composition neighbour bytes"),
+        checkedBytesMultiply(m_patches.size() + static_cast<std::size_t>(world),
+                             sizeof(std::vector<std::uint8_t>), "MHD composition neighbour bytes"),
+        "MHD composition neighbour bytes");
+    if (m_governor != nullptr) {
+      m_composition_reservation = m_governor->reserve(core::MemoryClass::kPersistentCache, bytes,
+                                                      "mhd_runtime.composition_neighbours");
+      m_composition_reservation.commit();
+    }
+    m_face_neighbours.resize(m_patches.size());
+    for (std::size_t index = 0; index < m_patches.size(); ++index) {
+      m_stepper->boundaryFaceNeighbours(index, m_face_neighbours[index]);
+      for (const mhd::MhdBoundaryFaceNeighbour& n : m_face_neighbours[index]) {
+        if ((n.kind != mhd::MhdBoundaryFaceNeighbour::Kind::kSameLevel &&
+             n.kind != mhd::MhdBoundaryFaceNeighbour::Kind::kCoarser) ||
+            n.owner_rank == me) {
+          continue;
+        }
+        const auto remote = std::find_if(m_remote.begin(), m_remote.end(), [&](const auto& r) {
+          return r.patch_id == n.patch_id;
+        });
+        if (remote == m_remote.end()) {
+          fail("composition", "face neighbour leaf is missing from the remote directory");
+        }
+        const auto cell = static_cast<std::uint64_t>(
+            n.cell[0] + remote->cells[0] * (n.cell[1] + remote->cells[1] * n.cell[2]));
+        m_remote_cells.push_back({n.patch_id, cell, 0U, n.owner_rank});
+      }
+    }
+    std::sort(m_remote_cells.begin(), m_remote_cells.end(), [](const auto& lhs, const auto& rhs) {
+      return std::tie(lhs.patch_id, lhs.cell) < std::tie(rhs.patch_id, rhs.cell);
+    });
+    m_remote_cells.erase(std::unique(m_remote_cells.begin(), m_remote_cells.end(),
+                                     [](const auto& lhs, const auto& rhs) {
+                                       return lhs.patch_id == rhs.patch_id && lhs.cell == rhs.cell;
+                                     }),
+                         m_remote_cells.end());
+    for (const RemoteCellIdentity& remote : m_remote_cells) {
+      std::vector<std::uint8_t>& out = requests[static_cast<std::size_t>(remote.owner_rank)];
+      appendWord(out, remote.patch_id);
+      appendWord(out, remote.cell);
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composition neighbour requests");
+  if (world <= 1) {
+    return;  // every neighbour is local
+  }
+  const std::vector<std::vector<std::uint8_t>> inbound =
+      parallel::exchangeBoundedAlltoallBytes(m_mpi, requests);
+  requests.clear();
+  std::vector<std::vector<std::uint8_t>> responses(static_cast<std::size_t>(world));
+  failure = nullptr;
+  try {
+    for (std::size_t rank = 0; rank < inbound.size(); ++rank) {
+      const std::vector<std::uint8_t>& bytes = inbound[rank];
+      if (bytes.size() % (2U * sizeof(std::uint64_t)) != 0U) {
+        fail("composition", "truncated composition identity request");
+      }
+      const std::size_t count = bytes.size() / (2U * sizeof(std::uint64_t));
+      for (std::size_t r = 0; r < count; ++r) {
+        const std::uint64_t patch_id = readWord(bytes, 2U * r);
+        const std::uint64_t cell = readWord(bytes, 2U * r + 1U);
+        const auto local = std::find_if(m_patches.begin(), m_patches.end(),
+                                        [&](const LocalPatch& p) { return p.patch_id == patch_id; });
+        if (local == m_patches.end() || cell >= local->rows.size()) {
+          fail("composition", "composition identity requested for a leaf cell this rank does not own");
+        }
+        const std::uint32_t row = local->rows[static_cast<std::size_t>(cell)];
+        const std::uint64_t id = state.gas_cells.gas_cell_id[row];
+        if (id == 0U) {
+          fail("composition", "face-adjacent gas cell has no stable identity");
+        }
+        appendWord(responses[rank], id);
+      }
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composition identity responses");
+  const std::vector<std::vector<std::uint8_t>> answered =
+      parallel::exchangeBoundedAlltoallBytes(m_mpi, responses);
+  responses.clear();
+  failure = nullptr;
+  try {
+    std::vector<std::size_t> cursor(static_cast<std::size_t>(world), 0U);
+    for (RemoteCellIdentity& remote : m_remote_cells) {
+      const auto owner = static_cast<std::size_t>(remote.owner_rank);
+      const std::vector<std::uint8_t>& bytes = answered[owner];
+      if ((cursor[owner] + 1U) * sizeof(std::uint64_t) > bytes.size()) {
+        fail("composition", "owner answered fewer composition identities than requested");
+      }
+      remote.gas_cell_id = readWord(bytes, cursor[owner]++);
+      if (remote.gas_cell_id == 0U) {
+        fail("composition", "owner returned an invalid stable gas_cell_id");
+      }
+    }
+    for (std::size_t owner = 0; owner < answered.size(); ++owner) {
+      if (cursor[owner] * sizeof(std::uint64_t) != answered[owner].size()) {
+        fail("composition", "owner answered more composition identities than requested");
+      }
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composition identity assembly");
+}
+
+std::unique_ptr<physics::CompositionFluxAccumulator> MhdRuntimeBridge::buildCompositionTransfers(
+    const core::SimulationState& state,
+    std::vector<std::pair<std::uint64_t, int>>& remote_cell_owner) const {
+  using Side = physics::CompositionFluxAccumulator::ResolvedSide;
+  using Kind = mhd::MhdBoundaryFaceNeighbour::Kind;
+  remote_cell_owner.clear();
+  if (!m_composition_transport || m_stepper == nullptr || !m_last.accepted) {
+    fail("composition", "composition transfers requested without an accepted magnetized interval");
+  }
+  if (m_face_neighbours.size() != m_patches.size()) {
+    fail("composition", "composition neighbour maps are not bound to the current hierarchy");
+  }
+  auto flux = std::make_unique<physics::CompositionFluxAccumulator>(state);
+  std::size_t faces_total = 0U;
+  for (const LocalPatch& patch : m_patches) {
+    faces_total += patch.geometry.faceCountTotal();
+  }
+  flux->reserve(faces_total);
+  const int me = m_transport.rank();
+  const auto localRow = [&](std::uint64_t patch_id, const std::array<std::int64_t, 3>& cell,
+                            bool update) {
+    const auto local = std::find_if(m_patches.begin(), m_patches.end(),
+                                    [&](const LocalPatch& p) { return p.patch_id == patch_id; });
+    if (local == m_patches.end()) {
+      fail("composition", "same-rank face neighbour leaf is not bound locally");
+    }
+    const mhd::MhdPatchGeometry& g = local->geometry;
+    const std::size_t index = g.cellIndex(static_cast<std::size_t>(cell[0]),
+                                          static_cast<std::size_t>(cell[1]),
+                                          static_cast<std::size_t>(cell[2]));
+    return Side{local->rows.at(index), 0U, update};
+  };
+  const auto remoteSide = [&](const mhd::MhdBoundaryFaceNeighbour& n, bool update) {
+    const auto remote = std::find_if(m_remote.begin(), m_remote.end(),
+                                     [&](const auto& r) { return r.patch_id == n.patch_id; });
+    if (remote == m_remote.end()) {
+      fail("composition", "remote face neighbour leaf is missing from the directory");
+    }
+    const auto cell = static_cast<std::uint64_t>(
+        n.cell[0] + remote->cells[0] * (n.cell[1] + remote->cells[1] * n.cell[2]));
+    const auto found = std::lower_bound(
+        m_remote_cells.begin(), m_remote_cells.end(), std::make_pair(n.patch_id, cell),
+        [](const RemoteCellIdentity& lhs, const std::pair<std::uint64_t, std::uint64_t>& key) {
+          return std::tie(lhs.patch_id, lhs.cell) < std::tie(key.first, key.second);
+        });
+    if (found == m_remote_cells.end() || found->patch_id != n.patch_id || found->cell != cell ||
+        found->gas_cell_id == 0U) {
+      fail("composition", "remote face-adjacent cell has no resolved stable identity");
+    }
+    return Side{physics::CompositionFluxAccumulator::k_unresolved, found->gas_cell_id, update};
+  };
+  for (std::size_t index = 0; index < m_patches.size(); ++index) {
+    const LocalPatch& patch = m_patches[index];
+    const mhd::MhdPatchGeometry& g = patch.geometry;
+    const std::array<std::size_t, 3> n{g.nx, g.ny, g.nz};
+    const std::array<double, 3> area{g.faceAreaX(), g.faceAreaY(), g.faceAreaZ()};
+    const std::array<mhd::MhdDoubleArray, 3>& integral = m_stepper->faceMassIntegral(index);
+    const auto faceIndex = [&](std::size_t axis, const std::array<std::size_t, 3>& c) {
+      return axis == 0U ? g.faceIndexX(c[0], c[1], c[2])
+                        : (axis == 1U ? g.faceIndexY(c[0], c[1], c[2]) : g.faceIndexZ(c[0], c[1], c[2]));
+    };
+    const auto row = [&](const std::array<std::size_t, 3>& c) {
+      return patch.rows.at(g.cellIndex(c[0], c[1], c[2]));
+    };
+    // Interior faces: both cells are local real cells of this leaf.
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      if (integral[axis].size() != (axis == 0U ? g.faceCountX() : (axis == 1U ? g.faceCountY() : g.faceCountZ()))) {
+        fail("composition", "face mass integral lanes do not match the leaf geometry");
+      }
+      for (std::size_t k = 0; k < n[2]; ++k) {
+        for (std::size_t j = 0; j < n[1]; ++j) {
+          for (std::size_t i = 0; i < n[0]; ++i) {
+            std::array<std::size_t, 3> upper{i, j, k};
+            if (upper[axis] == 0U) {
+              continue;  // face f = 0 is a boundary face
+            }
+            std::array<std::size_t, 3> lower = upper;
+            lower[axis] -= 1U;
+            const double mass = integral[axis][faceIndex(axis, upper)] * area[axis];
+            flux->recordResolvedTransfer(Side{row(lower), 0U, true}, Side{row(upper), 0U, true}, mass);
+          }
+        }
+      }
+    }
+    // Boundary faces in the (axis, side, t2, t1) order of boundaryFaceNeighbours.
+    std::size_t cursor = 0U;
+    const std::vector<mhd::MhdBoundaryFaceNeighbour>& neighbours = m_face_neighbours[index];
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      const std::size_t t1 = (axis + 1U) % 3U;
+      const std::size_t t2 = (axis + 2U) % 3U;
+      for (std::size_t side = 0; side < 2U; ++side) {
+        for (std::size_t b = 0; b < n[t2]; ++b) {
+          for (std::size_t a = 0; a < n[t1]; ++a) {
+            if (cursor >= neighbours.size()) {
+              fail("composition", "boundary-face neighbour map is shorter than the leaf surface");
+            }
+            const mhd::MhdBoundaryFaceNeighbour& neighbour = neighbours[cursor++];
+            if (neighbour.kind == Kind::kCovered) {
+              continue;  // the fine leaves apply these transfers to this cell
+            }
+            std::array<std::size_t, 3> cell{};
+            cell[axis] = side == 0U ? 0U : n[axis] - 1U;
+            cell[t1] = a;
+            cell[t2] = b;
+            std::array<std::size_t, 3> face = cell;
+            face[axis] = side == 0U ? 0U : n[axis];
+            const double mass = integral[axis][faceIndex(axis, face)] * area[axis];
+            const Side local{row(cell), 0U, true};
+            Side outside{};
+            if (neighbour.kind == Kind::kPhysical) {
+              outside = Side{local.row, 0U, false};  // zero-gradient donor
+            } else {
+              const bool update = neighbour.kind == Kind::kCoarser;
+              outside = neighbour.owner_rank == me ? localRow(neighbour.patch_id, neighbour.cell, update)
+                                                   : remoteSide(neighbour, update);
+            }
+            // Positive mass moves in +axis: lower side -> upper side.
+            if (side == 0U) {
+              flux->recordResolvedTransfer(outside, local, mass);
+            } else {
+              flux->recordResolvedTransfer(local, outside, mass);
+            }
+          }
+        }
+      }
+    }
+    if (cursor != neighbours.size()) {
+      fail("composition", "boundary-face neighbour map is longer than the leaf surface");
+    }
+  }
+  remote_cell_owner.reserve(m_remote_cells.size());
+  for (const RemoteCellIdentity& remote : m_remote_cells) {
+    remote_cell_owner.emplace_back(remote.gas_cell_id, remote.owner_rank);
+  }
+  std::sort(remote_cell_owner.begin(), remote_cell_owner.end());
+  return flux;
 }
 
 }  // namespace cosmosim::workflows::internal

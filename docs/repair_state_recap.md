@@ -2692,3 +2692,17 @@ response rollback journal, boundary budget telemetry, MHD test labels.
 Fail-closed: composition, observables/instruments, linear-response neutrinos,
 regrid/migration, `output_divergence_diagnostics=false`. Details and the
 continuation list: `docs/architecture/chui_mhd_implementation_pass04_status.md`.
+
+## CHUI MHD corrective pass 05 (2026-11-28, source only)
+
+Source-implemented (UNVALIDATED, nothing compiled or run): unified MHD stage
+lane descriptor with corrected 12-lane signal planning and scratch reuse
+(MP02 cap unchanged), item-granular bounded exchange rounds with wire-only
+staging and agreed preparation seams, conservative composition transport with
+the accepted MHD mass flux through the existing composition owner, closed-form
+seed integrals with seed admission/work forecast and a magnetized-shock seed,
+coefficient-table and snapshot-sampler pre-admission, neutrino journal scope,
+real-MPI stepper test, governed admission / fault-injection / R-UCT test
+source and the MP05 plateau harness. Still fail-closed: dynamic regrid and
+migration, Part-2 sources, observables, linear-response neutrinos, imported
+face-flux IC. Details: `docs/architecture/chui_mhd_implementation_pass05_status.md`.

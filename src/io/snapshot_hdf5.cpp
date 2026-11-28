@@ -966,12 +966,25 @@ namespace {
 // per-patch index (O(P)); values are computed chunk by chunk.
 class MhdSnapshotFieldSampler {
  public:
-  explicit MhdSnapshotFieldSampler(const core::SimulationState& state) {
+  explicit MhdSnapshotFieldSampler(const core::SimulationState& state,
+                                   core::MemoryGovernor* governor = nullptr) {
     if (state.magnetic_faces.empty()) {
       return;
     }
     if (!state.magnetic_faces.isConsistent()) {
       throw std::runtime_error("MHD_INVALID_FIELD: inconsistent magnetic face state at output");
+    }
+    // Pass 05 (M03-13/M05-04): the transient sorted index and the retained
+    // row map are admitted (kDiagnostic) BEFORE they are allocated; the lease
+    // lives as long as the sampler (released after its storage).
+    if (governor != nullptr) {
+      const std::uint64_t bytes =
+          static_cast<std::uint64_t>(state.magnetic_faces.patches.size()) *
+              sizeof(std::pair<std::uint64_t, std::size_t>) +
+          static_cast<std::uint64_t>(state.patches.size()) * sizeof(std::size_t);
+      m_reservation = governor->reserve(core::MemoryClass::kDiagnostic, bytes,
+                                        "snapshot.mhd_field_sampler");
+      m_reservation.commit();
     }
     // Pass 04 (M03-13): index the magnetic records once (sorted patch_id ->
     // record, O(P log P)) instead of scanning all records per patch (O(P^2)).
@@ -1053,6 +1066,7 @@ class MhdSnapshotFieldSampler {
 
  private:
   static constexpr std::size_t k_none = static_cast<std::size_t>(-1);
+  core::MemoryReservation m_reservation{};  // declared first: destroyed last
   std::vector<std::size_t> m_record_by_patch_row;
 };
 
@@ -1122,7 +1136,7 @@ void writeScienceSnapshotHdf5(
         "MHD_UNSUPPORTED_PHYSICS: a collective single-file v7 snapshot requires rank-agreed "
         "MHD diagnostics (mhd_diagnostics_global)");
   }
-  const MhdSnapshotFieldSampler mhd_sampler(*payload.state);
+  const MhdSnapshotFieldSampler mhd_sampler(*payload.state, payload.memory_governor);
   if (policy.chunk_particle_count == 0) {
     throw std::runtime_error("chunk_particle_count must be > 0");
   }

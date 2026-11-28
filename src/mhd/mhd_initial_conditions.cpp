@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <memory>
 #include <numbers>
 #include <vector>
 
@@ -235,7 +237,8 @@ MhdEdgePotential stochasticSeedPotential(std::array<double, 3> box_comoving, std
                                      .detail = "invalid stochastic seed parameters"});
   }
   SplitMix64 random{seed};
-  std::vector<FourierMode> modes;
+  auto modes = std::make_shared<std::vector<FourierMode>>();
+  modes->reserve(static_cast<std::size_t>(stochasticSeedModeCount(k_max)));
   // Half k-space (Hermitian symmetry: the real cos/sin pair represents both
   // +k and -k), deterministic lexicographic order.
   for (std::int32_t kz = 0; kz <= k_max; ++kz) {
@@ -259,24 +262,69 @@ MhdEdgePotential stochasticSeedPotential(std::array<double, 3> box_comoving, std
           mode.cos_amplitude[axis] = scale * c[axis];
           mode.sin_amplitude[axis] = scale * s[axis];
         }
-        modes.push_back(mode);
+        modes->push_back(mode);
       }
     }
   }
-  const auto potential = [modes](std::array<double, 3> x) {
-    std::array<double, 3> a{};
-    for (const FourierMode& mode : modes) {
-      const double phase = mode.k[0] * x[0] + mode.k[1] * x[1] + mode.k[2] * x[2];
-      const double cosine = std::cos(phase);
-      const double sine = std::sin(phase);
-      for (std::size_t axis = 0; axis < 3U; ++axis) {
-        a[axis] += mode.cos_amplitude[axis] * cosine + mode.sin_amplitude[axis] * sine;
+  std::shared_ptr<const std::vector<FourierMode>> table = std::move(modes);
+  return [table](MhdAxis axis, std::array<double, 3> start, double length) {
+    const std::size_t d = mhdAxisIndex(axis);
+    double sum = 0.0;
+    for (const FourierMode& mode : *table) {
+      const double half = 0.5 * mode.k[d] * length;
+      const double phase =
+          mode.k[0] * start[0] + mode.k[1] * start[1] + mode.k[2] * start[2] + half;
+      const double u2 = half * half;
+      const double sinc = std::abs(half) < 1.0e-4 ? 1.0 - u2 / 6.0 + u2 * u2 / 120.0
+                                                   : std::sin(half) / half;
+      sum += sinc * (mode.cos_amplitude[d] * std::cos(phase) +
+                     mode.sin_amplitude[d] * std::sin(phase));
+    }
+    return length * sum;
+  };
+}
+
+std::uint64_t stochasticSeedModeCount(std::int32_t k_max) {
+  if (k_max < 1 || k_max > 64) {
+    return 0U;
+  }
+  std::uint64_t count = 0U;
+  for (std::int32_t kz = 0; kz <= k_max; ++kz) {
+    for (std::int32_t ky = -k_max; ky <= k_max; ++ky) {
+      for (std::int32_t kx = -k_max; kx <= k_max; ++kx) {
+        const bool positive_half = kz > 0 || (kz == 0 && (ky > 0 || (ky == 0 && kx > 0)));
+        if (positive_half && kx * kx + ky * ky + kz * kz <= k_max * k_max) {
+          ++count;
+        }
       }
     }
-    return a;
-  };
-  return [potential](MhdAxis axis, std::array<double, 3> start, double length) {
-    return integrateEdgePotential(potential, axis, start, length);
+  }
+  return count;
+}
+
+std::uint64_t stochasticSeedTableBytes(std::int32_t k_max) {
+  return stochasticSeedModeCount(k_max) * sizeof(FourierMode) + 2U * sizeof(std::uint64_t) * 4U;
+}
+
+std::uint64_t stochasticSeedWork(std::int32_t k_max, std::uint64_t edge_count) {
+  const std::uint64_t modes = stochasticSeedModeCount(k_max);
+  if (modes != 0U && edge_count > std::numeric_limits<std::uint64_t>::max() / modes) {
+    return std::numeric_limits<std::uint64_t>::max();
+  }
+  return modes * edge_count;
+}
+
+MhdEdgePotential magnetizedShockPotential(double b_tangential, double x_interface) {
+  if (!std::isfinite(b_tangential) || !std::isfinite(x_interface)) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   MhdFailureContext{.owner = "mhd_initial_conditions",
+                                     .detail = "invalid magnetized-shock parameters"});
+  }
+  return [b_tangential, x_interface](MhdAxis axis, std::array<double, 3> start, double length) {
+    if (axis != MhdAxis::kZ) {
+      return 0.0;
+    }
+    return -b_tangential * std::abs(start[0] - x_interface) * length;
   };
 }
 

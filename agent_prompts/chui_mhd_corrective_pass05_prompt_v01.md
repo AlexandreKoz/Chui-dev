@@ -1,0 +1,35 @@
+# CHUÍ MHD — corrective pass 05, source-only
+
+You are operating in the user's existing local Git clone of CHUÍ. Start with `git status --short`, branch and HEAD, and inspect AGENTS.md. Read the normative REF/PERF markdown specifications and compatibility amendment under docs/architecture, the pass04 ledger, previous audit, and `docs/architecture/chui_mhd_after_action_audit_20261127_pass05.md`. Verify line references in the live tree. Preserve unrelated extended physics work and the existing validated-by-source contracts. Do not configure, build, compile, execute tests, simulations or benchmarks, commit, push, reset or stash. Static inspection and `git diff --check` only. Write code and test source, not just plans. Do not invent successful evidence.
+
+## A. Repair introduced blockers first
+
+A1 M05-01: unify level and patch workspace lane descriptions with actual `MhdFaceSignalPatch` allocations. Correct 6 to 12 signal lanes across three axes and all capacity calculations. Check all other lane lists and retained maxima, simultaneous replacement and alignment. Preserve 512 B/active-cell cap and actual MP02 interpretation, optimize/reuse scratch if required rather than increase limits. Add positive governed 32^3 PPM and PLM ideal/nonideal tests, rectangular shape and multibatch cases; independently compare plan, actual capacities and governor charge. Test tight refusal before mutation/allocation. An ungoverned numerical test does not close this.
+
+A2 M05-02: replace or fully preplan retained per-peer buffers; combine send, receive, reduction, serialization and underlying transport peak bytes; enforce 64 MiB default/128 MiB maximum across simultaneous lifetimes including vector growth. Provide deterministic bounded item/plane/edge subdivision even inside one large destination, no silent loss of contributions; preserve exact ordered application. Implement multi-peer alternating rounds and large-destination tests that inspect actual capacities and compare with unsplit numerical result. Include real MPI 1/2/4-rank tests (zero-work ranks, unequal ownership, stale epoch). Keep shared global hierarchy epoch.
+
+A3 M05-03: admit plan metadata before allocation; collectively agree every fallible local preparation before corresponding collective, including later per-list and transport prep. Inject failure on only one rank, verify all ranks refuse before state mutation, no collective mismatch. Do not use a catch around multiple collectives as a substitute for phase-level agreement.
+
+## B. Finish required reference scope
+
+B1 M03-02/M04-02: connect accepted RK stage mass flux and stage donor composition to existing composition owner. Carry correct species/element/dust conservative fluxes across shared faces, MPI and coarse-fine interfaces; weight by SSPRK2 stage, reconcile coarse/fine accepted contributions, maintain positivity/normalization, rollback with gas and faces. Legacy metal lane is not a substitute. Lift composition guard only after full source closure; observables remain gated pending lifecycle.
+
+B2 M03-07/09: actual governed refine/restrict and patch migration transaction using existing production AMR/rebalance ownership. Full geometry and IDs, area-conservative CT, admissible gas thermal state, ratio-two and anisotropic proof, old/new topology coexistence, rollback and global epoch update, correct interface/ghost reconstruction. No regrid with undrained registers/active transaction; preserve old state on any rank's failure. G07 and I08 source tests. If incomplete, retain precise fail-closed guards.
+
+B3 M03-10/M05-05: finish imported certified oriented flux IC and magnetized shock seed, composite two-level stochastic seed test, seed-specific admission and bounded work forecast. Avoid unconditional finest-lattice enumeration far from interfaces; use analytic Fourier line integrals with stable limits or equivalent certified additive approach. Check spectrum/amplitude semantics and document provenance. No silent conversion from cell-centred B.
+
+B4 M03-08: preserve and document R-UCT as a candidate consistency correction, derive exact one-dimensional reductions (including fallback) and evaluate multidimensional edge, AMR, magnetic energy consistency. Add tests for oblique wave convergence, discontinuities, low-beta robustness and shared edge reconciliation. Do not call it certified or substitute a new method without recording the decision and gates.
+
+## C. Close resource and lifecycle seams
+
+C1 M05-04/M03-04/06: preadmit local descriptors, remote retained metadata, topology, provider tables, seed mode arrays, snapshot sampler; retain leases until physical destruction; remove redundant staging where possible, quantify global rollback + level rollback + stage images coexistence; measure source-level capacity from owners; add fault-injection tests. Never charge after allocation as a substitute for admission.
+
+C2 M05-06/M04-01: transaction begin/restore with strong exception safety for all neutrino methods; pre-reserve journal arrays for transfer_ratio or use correct stateless path; account live history, sidecar and restore copies; first-use restart rollback and fault-injection regression; keep linear-response+MHD guard pending combined verification. Preserve existing unrelated neutrino behavior.
+
+C3 M03-12/13/14: accepted boundary conservation budgets, topology-resolved optional magnetic output with typed request, v7 readback/complete marker, v26 zero-gas rank and provider validation; no v27 collision. Per-phase/per-class memory high-water, MPI wait/byte/round counters, RSS/PSS and accounting delta, deterministic OpenMP; 100-interval allocation plateau harness, no running it.
+
+C4 M04-03/04: keep unsupported observable, CR, RT-MHD, AGN magnetic and GPU couplings refused; do not expand into these research campaigns. If improving common output transaction boundary is needed for reference I/O, ensure publication only from accepted state and bounded memory.
+
+## D. Verification source and ledger
+
+Write missing G/I/N/MP test source and real MPI registrations: G03/G06/G07/G08/G09; I02/I06/I07/I08/I10; N02/N06/N08; complete MP01–09/11/12 and benchmark source. Preserve REF/PERF thresholds and compatibility amendment. Keep existing MHD labels; test discovery source covers all. Clearly separate source presence, mathematical derivation, reachable production dispatch, guarded gaps and NOT_RUN evidence. No automatic enabling of unsupported combos, no dummy tests or weakened tolerances. Maintain `docs/architecture/chui_mhd_implementation_pass05_status.md` continuously with previous 20 finding IDs plus M05-01..06, changed paths/symbols, production caller, authority, memory lifetime, regression source, remaining gaps and evidence NOT_RUN. Update configuration and runtime truth documentation. If interrupted, write precise continuation checkpoint. Finish implementation across work packages, not just A, within your available session; preserve valid partial work and report what remains. User will decide when to compile and validate.

@@ -13,8 +13,15 @@
 
 namespace cosmosim::mhd {
 
-// Exact retained-capacity model of the MHD allocations made by
-// MhdLevelStepper (CHUI-MHD-PERF v1.0 sections 4-6, 9). Every term mirrors one
+// Exact retained-capacity model of ONE STANDALONE patch workspace (a
+// MhdStageWorkspace that owns its EMF and boundary-record outputs, plus the
+// rollback/stage-0 images of a single-patch driver). Pass 05 (M05-01): the
+// workspace terms are computed from mhdStageWorkspaceLayout(), the same lane
+// descriptor MhdStageWorkspace::reserve allocates and
+// MhdLevelStepper::planMemory charges; the LEVEL stepper's own retained model
+// is MhdLevelStepper::planMemory (borrowed outputs, per-patch resident lanes,
+// stage-0 gas only with non-ideal operators). (CHUI-MHD-PERF v1.0 sections
+// 4-6, 9). Every term mirrors one
 // MhdDoubleArray lane allocated by the stepper/workspaces, rounded to the
 // 64-byte allocator request (mhdAlignedLaneBytes), so MP01 can compare it
 // against ownedCapacityBytes() after allocation. Formulas, per patch of
@@ -26,7 +33,7 @@ namespace cosmosim::mhd {
 //   boundary flux   6 x 2 x sum_a n_t1 n_t2
 //   rollback image  6 x N_c (gas) + N_f (faces)          [kPhaseResident]
 //   stage-0 image   6 x N_c (gas) + N_f (faces)          [kPhaseResident]
-//   non-ideal       3 x (nx+2)(ny+2)(nz+2) coefficients + N_c stage rate
+//   non-ideal       3 x (nx+2)(ny+2)(nz+2) coefficients (pass 05: no stage-rate lane)
 //                   + 2 x sum_a n_t1 n_t2 boundary energy
 //     super-step    N_f (Y_{j-2} faces) + 2 N_c + N_e    (RKL2/explicit lanes)
 //   edge integral   3 x N_e (when produce_edge_integrals)

@@ -142,9 +142,20 @@ struct MhdLevelStepperConfig {
   // topologyItemBytesBound); the actual capacity is checked against it after
   // planning and the reservation is handed over to admitMemory().
   core::MemoryGovernor* topology_governor = nullptr;
-  // Communication budget for one exchange phase (send + receive payloads),
-  // PERF section 8.1 (64 MiB default, 128 MiB explicit maximum).
+  // Communication budget for one exchange ROUND on this rank, PERF section
+  // 8.1 (64 MiB default, 128 MiB explicit maximum). Pass 05 (M05-02): it
+  // bounds the simultaneously live wire send staging, received payloads, the
+  // underlying bounded all-to-all round buffers, per-peer headers and the
+  // transport's per-peer count/layout metadata of one round (see
+  // exchangeRoundModelBytes), not only the logical payload.
   std::uint64_t comm_budget_bytes = k_mhd_default_comm_budget_bytes_per_rank;
+  // Pass 05 (M05-03): TEST-ONLY fault injection. When set, it is invoked with
+  // the name of every fallible local preparation seam that precedes a
+  // collective ("rounds.proposals", "rounds.staging", "rounds.union",
+  // "exchange.packing", "exchange.receive"); throwing from it on ONE rank must
+  // make every rank refuse coherently before the next collective. Production
+  // callers leave it empty.
+  std::function<void(std::string_view seam)> test_fault_injection{};
 };
 
 struct MhdLevelAdvanceOptions {
@@ -161,6 +172,33 @@ struct MhdLevelAdvanceOptions {
   // combined with exactly the SSPRK2 / explicit / RKL2 / Hall recurrences
   // that act on the state. External register input and boundary-energy audit.
   bool produce_boundary_flux_integrals = false;
+  // Pass 05 (M03-02/M04-02): when true, the accepted-interval comoving MASS
+  // flux integral of EVERY face of every local patch is produced,
+  //   I_f = sum_stage w_stage F_rho,f / a_stage      (per unit face area)
+  // combined with exactly the SSPRK2 recurrence that acts on the gas (stage 1
+  // I = dt F0/a0; stage 2 I = I/2 + (dt/2) F1/a1). Interior faces come from
+  // the patch sweep, boundary faces from the owner-RECONCILED records (so a
+  // shared face carries one value on both sides and a coarse face equals the
+  // sum of its fine faces). mass moved through face f in +axis direction =
+  // I_f * A_f. Consumer: the conservative composition owner
+  // (physics::CompositionFluxAccumulator). Three face lanes per patch,
+  // level-resident, planned and admitted like every other family.
+  bool produce_face_mass_integrals = false;
+};
+
+// Pass 05 (M03-02): what lies on the other side of one boundary face of a
+// local patch, derived from the global leaf topology.
+struct MhdBoundaryFaceNeighbour {
+  enum class Kind : std::uint8_t {
+    kPhysical = 0,   // open / wall domain boundary (zero-gradient donor)
+    kSameLevel = 1,  // leaf of the same level (incl. periodic image / self)
+    kCoarser = 2,    // this face is a FINE face of a coarse/fine interface
+    kCovered = 3,    // this face is a COARSE face covered by finer leaves
+  };
+  Kind kind = Kind::kPhysical;
+  std::uint64_t patch_id = 0U;   // neighbour leaf (kSameLevel, kCoarser)
+  std::int32_t owner_rank = -1;
+  std::array<std::int64_t, 3> cell{};  // cell index inside the neighbour leaf
 };
 
 struct MhdLevelAdvanceResult {
@@ -193,6 +231,10 @@ struct MhdLevelAdvanceResult {
   // Pass 04 (M03-05/MP12): bounded exchange rounds executed (>= phases when
   // the per-rank communication budget splits a phase).
   std::uint64_t exchange_rounds = 0U;
+  // Pass 05 (M05-02/MP03/MP12): largest per-round communication high water
+  // observed during this call (measured send capacity + received payload
+  // bytes + modelled transport round buffers and metadata).
+  std::uint64_t communication_peak_bytes = 0U;
 };
 
 // Honest resource plan of a stepper (PERF sections 4-9). Level-resident bytes
@@ -208,6 +250,14 @@ struct MhdLevelMemoryPlan {
   std::uint64_t canonical_face_flux_bytes = 0U;
   std::uint64_t active_cells = 0U;
   std::uint32_t batch_patches = 0U;
+  // Pass 05 (M05-01): retained face-signal bytes of ONE batch slot (twelve
+  // lanes: speed+/speed-/two R-UCT corrections per normal), reported so tests
+  // can compare the plan against MhdFaceSignalPatch::ownedCapacityBytes().
+  std::uint64_t slot_signal_bytes = 0U;
+  // Pass 05 (M05-02): retained communication high water (see
+  // MhdLevelStepper::planMemory): fixed send + receive pools, wire-byte
+  // staging and the bounded reduction buffers, all simultaneously live.
+  std::uint64_t communication_pool_bytes = 0U;
   [[nodiscard]] std::uint64_t phasePlusScratchBytes() const noexcept {
     return level_resident_bytes + batch_scratch_bytes;
   }
@@ -216,6 +266,16 @@ struct MhdLevelMemoryPlan {
                               : static_cast<double>(phasePlusScratchBytes()) /
             static_cast<double>(active_cells);
   }
+};
+
+// Pass 05 (M05-01/M05-02): measured retained capacity by family, for direct
+// comparison with MhdLevelMemoryPlan (level_resident_bytes,
+// batch_scratch_bytes, slot_signal_bytes, communication_pool_bytes).
+struct MhdLevelCapacityBreakdown {
+  std::uint64_t level_resident_bytes = 0U;
+  std::uint64_t batch_scratch_bytes = 0U;
+  std::uint64_t max_slot_signal_bytes = 0U;
+  std::uint64_t communication_bytes = 0U;
 };
 
 // Synchronized MHD interval owner for a LEAF-TILED patch hierarchy (one or
@@ -303,6 +363,18 @@ class MhdLevelStepper {
   // COLLECTIVE (rank-global sums; divergence is the rank-global maximum).
   [[nodiscard]] MhdConservationBudget levelBudget(double scale_factor);
   [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept;
+  // Pass 05 (M05-01/M05-02): measured retained capacity by family (level
+  // resident, batch scratch, largest slot signal set, communication staging
+  // and round-partition metadata) for comparison with planMemory().
+  [[nodiscard]] MhdLevelCapacityBreakdown measuredCapacity() const noexcept;
+  // Pass 05 (M03-02): accepted face mass integrals of local patch `index`
+  // (valid after an accepted advance with produce_face_mass_integrals).
+  [[nodiscard]] const std::array<MhdDoubleArray, 3>& faceMassIntegral(std::size_t index) const;
+  // Pass 05 (M03-02): neighbours of every boundary face of local patch
+  // `index`, appended in the order (axis, side, t2, t1) with t1/t2 the cyclic
+  // successors of axis; `out` is cleared first (caller-admitted storage of
+  // 2 sum_a n_t1 n_t2 entries).
+  void boundaryFaceNeighbours(std::size_t index, std::vector<MhdBoundaryFaceNeighbour>& out) const;
   // Pass 04 (M03-01): deterministic digest of the GLOBAL sorted directory
   // (level, patch_id, integer lattice box, owner rank) - identical on every
   // rank that was given the same global hierarchy; zero-patch ranks
@@ -384,6 +456,10 @@ class MhdLevelStepper {
     // import buffer. Sample items: slot index in the destination sample table.
     std::uint64_t import_offset = 0U;
     std::uint32_t slot = 0U;
+    // Pass 05 (M05-02): position of the item in its destination's halo plan
+    // (planHalo order, computed identically on every rank from the global
+    // topology); the rank-invariant sub-key of the halo exchange rounds.
+    std::uint32_t ordinal = 0U;
   };
 
   // Prolonged ghost cell of a fine patch from coarse samples.
@@ -444,6 +520,7 @@ class MhdLevelStepper {
     MhdBoundaryFaceEnergyFluxes energy_records_y0{};
     MhdBoundaryFaceEnergyFluxes rollback_energy_integral{};
     MhdBoundaryFaceFluxes rollback_gas_integral{};
+    std::array<MhdDoubleArray, 3> mass_integral{};  // pass 05: accepted face mass
   };
 
   // Reusable batch workspace (one per active slot).
@@ -486,20 +563,34 @@ class MhdLevelStepper {
   template <class Packer, class Applier>
   void runItemsRound(std::uint64_t phase_word, std::span<const Item> items, Packer&& pack,
                      Applier&& apply, bool remote_only);
-  // Pass 04 (M03-05): bounded application staging. Every exchanged item list
-  // is split into deterministic rounds of contiguous DESTINATION topology
-  // index ranges. The per-destination byte demand (send + receive, values and
-  // wire bytes) is summed over all ranks (rank-invariant), and a round closes
-  // before its sum would exceed MhdLevelStepperConfig::comm_budget_bytes; a
-  // single destination larger than the budget is an irreducible round
-  // (admitMemory refuses it beyond the explicit maximum). Because rounds are
-  // contiguous in the (dst-sorted) list order, application order - and hence
-  // every result bit - equals the unsplit exchange. COLLECTIVE.
+  // Pass 05 (M05-02, supersedes the pass-04 destination ranges): bounded
+  // exchange rounds at ITEM granularity. Every exchanged list is totally
+  // ordered by a rank-invariant key (RoundKey: destination topology index,
+  // then the halo plan ordinal or the reconciliation sort key), and every
+  // rank's list is a subsequence of that global order. Each rank walks its
+  // own list and PROPOSES a boundary before the item that would make its
+  // local round model (exchangeRoundModelBytes) exceed the budget; the
+  // proposals of all ranks are exchanged once and their sorted union is the
+  // partition (identical on every rank). Adding boundaries only shrinks
+  // rounds, so every rank's round fits its own budget, a large destination is
+  // subdivided between its items (planes/edge boxes), and the application
+  // order - hence every result bit - is the unsplit order. Only one item
+  // larger than the budget is irreducible (refused collectively by
+  // admitMemory; value-range splitting of a single item is not implemented).
+  // COLLECTIVE; every fallible local seam is agreed before the next
+  // collective (M05-03).
+  using RoundKey = std::array<std::uint64_t, 9>;
   struct ExchangeRounds {
-    std::vector<std::uint32_t> dst_begin;  // round r covers [dst_begin[r], dst_begin[r+1])
-    std::uint64_t max_local_round_bytes = 0U;
-    std::uint64_t max_global_destination_bytes = 0U;
+    std::vector<RoundKey> boundaries;  // round r covers [boundaries[r-1], boundaries[r])
+    std::uint64_t max_local_round_bytes = 0U;  // this rank, final partition
+    std::uint64_t max_item_bytes = 0U;         // max over ranks (allreduced)
   };
+  [[nodiscard]] RoundKey roundKey(std::uint64_t list_key, const Item& item) const noexcept;
+  [[nodiscard]] std::uint64_t exchangeRoundOverheadBytes() const noexcept;
+  [[nodiscard]] std::uint64_t exchangeItemModelBytes(const Item& item) const noexcept;
+  [[nodiscard]] bool exchangeItemCrossesRank(const Item& item) const noexcept;
+  void injectFault(std::string_view seam) const;
+  [[nodiscard]] std::uint64_t communicationCapacityBytes() const noexcept;
   void planExchangeRounds();
   [[nodiscard]] static std::uint64_t exchangeRoundKey(std::uint64_t phase_id) noexcept;
   [[nodiscard]] const ExchangeRounds& roundsFor(std::uint64_t phase_id);
@@ -529,6 +620,10 @@ class MhdLevelStepper {
   void snapshotRollback();
   void restoreRollback() noexcept;
   void snapshotStage0(bool gas_all_lanes);
+  // Pass 05 (M05-01): stage-0 gas lane (the rollback image itself in an
+  // ideal-only interval, the separate stage-0 image otherwise).
+  [[nodiscard]] std::span<const double> stage0GasLane(const PatchRuntime& patch,
+                                                      std::size_t lane) const noexcept;
   void combineMagnetic(PatchRuntime& patch, double alpha, double beta);
   void applyCt(PatchRuntime& patch, const MhdEdgeEmfStorage& emf, double weight);
 
@@ -593,9 +688,14 @@ class MhdLevelStepper {
   std::vector<BatchSlot> m_slots;
   std::vector<double> m_exchange_scratch;
   // Exchange staging (kCommunication; capacity retained across phases).
-  std::vector<std::vector<double>> m_send_values;
+  // Pass 05 (M05-02): wire staging only. Values are packed straight into the
+  // per-peer wire buffers (sized exactly per round, released before growth)
+  // and unpacked item by item from the transport's received payloads through
+  // m_exchange_scratch; no double-typed per-peer send/receive mirrors exist.
   std::vector<std::vector<std::uint8_t>> m_send_bytes;
-  std::vector<std::vector<double>> m_recv_values;
+  std::vector<std::uint64_t> m_send_value_counts;  // per peer, one round
+  std::vector<std::uint64_t> m_peer_cursor;        // per peer, one round
+  std::uint64_t m_comm_peak_bytes = 0U;            // telemetry high water
   std::uint64_t m_phase_counter = 0U;
   std::vector<std::pair<std::uint64_t, ExchangeRounds>> m_exchange_rounds;  // by list key
   bool m_exchange_rounds_ready = false;
@@ -609,6 +709,9 @@ class MhdLevelStepper {
   const MhdNonIdealRateOperator* m_nonideal = nullptr;
   bool m_track_integral = false;
   bool m_track_flux_integrals = false;
+  bool m_stage0_aliases_rollback = false;  // pass 05: ideal-only interval
+  bool m_track_mass_integrals = false;     // pass 05: composition producer
+  bool m_allocated_mass_integrals = false;
   bool m_allocated_nonideal = false;
   bool m_allocated_super = false;
   bool m_allocated_integral = false;

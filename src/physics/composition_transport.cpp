@@ -147,6 +147,33 @@ void CompositionFluxAccumulator::recordFaceMassTransfer(
   m_records.push_back(record);
 }
 
+void CompositionFluxAccumulator::recordResolvedTransfer(const ResolvedSide& owner,
+                                                        const ResolvedSide& neighbor,
+                                                        double mass_owner_to_neighbor_code) {
+  if (!std::isfinite(mass_owner_to_neighbor_code)) {
+    throw std::runtime_error("composition transport: non-finite resolved face mass transfer");
+  }
+  if (mass_owner_to_neighbor_code == 0.0 || (!owner.update && !neighbor.update)) {
+    return;
+  }
+  for (const ResolvedSide* side : {&owner, &neighbor}) {
+    if ((side->row == k_unresolved) == (side->remote_id == 0U)) {
+      throw std::invalid_argument(
+          "composition transport: a resolved side must be exactly one of a local row or a "
+          "remote stable id");
+    }
+  }
+  Record record;
+  record.mass = mass_owner_to_neighbor_code;
+  record.owner_row = owner.row;
+  record.owner_remote_id = owner.remote_id;
+  record.neighbor_row = neighbor.row;
+  record.neighbor_remote_id = neighbor.remote_id;
+  record.update_owner = owner.update ? 1U : 0U;
+  record.update_neighbor = neighbor.update ? 1U : 0U;
+  m_records.push_back(record);
+}
+
 std::vector<std::uint64_t> CompositionFluxAccumulator::requiredRemoteDonorIds() const {
   std::vector<std::uint64_t> ids;
   for (const Record& record : m_records) {

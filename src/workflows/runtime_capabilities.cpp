@@ -451,22 +451,22 @@ std::string mhdProductionDispatchRefusal(const core::SimulationConfig& config,
     return "numerics.hydro_shadow_enabled must be false: the hydro shadow reference compares "
            "nonmagnetic Godunov updates";
   }
-  // Pass 04 (M03-02 / M04-02): the CHUI Part-2 composition sidecar (species,
-  // element and dust masses) is created by physics::ensureGasCompositionInitialized
-  // exactly when physics::part2ThermochemistrySelected() holds, and its only
-  // transport owner (CompositionFluxAccumulator on the legacy and AMR hydro
-  // paths) is bypassed by the magnetized kHydroUpdate branch. The MHD staging
-  // advects rho, momentum, total energy and the legacy metal-mass lane only.
-  // Until accepted SSPRK2 MHD mass fluxes drive composition transport, every
-  // configuration that creates or restores active composition lanes is
-  // refused. This also covers restarts: a checkpointed sidecar is restored
-  // only under a Part-2 backend, and a sidecar under legacy_cooling is
-  // already refused by ensureGasCompositionInitialized.
+  // Pass 04 (M03-02 / M04-02), updated pass 05: the CHUI Part-2 composition
+  // sidecar is created by physics::ensureGasCompositionInitialized exactly
+  // when physics::part2ThermochemistrySelected() holds. Pass 05 wires its
+  // TRANSPORT into the magnetized kHydroUpdate (accepted SSPRK2 MHD face mass
+  // integrals -> CompositionFluxAccumulator, same-level, coarse/fine and MPI
+  // donors/corrections; UNVALIDATED source). What still has no closure is the
+  // SOURCE side under MHD: the Part-2 thermochemistry / dust / chemistry
+  // operators update specific internal energy and composition between MHD
+  // intervals without a verified total-energy (gas + magnetic) contract, and
+  // no combined restart/retry evidence exists. The guard therefore remains
+  // (FAIL_CLOSED) and is now about the Part-2 SOURCES, not the transport.
   if (physics::part2ThermochemistrySelected(config.physics)) {
-    return "physics.thermochemistry_backend selects CHUI Part-2 composition (species/element/"
-           "dust lanes), but magnetized kHydroUpdate does not yet transport composition with the "
-           "accepted MHD mass flux (pass-04 M03-02); use thermochemistry_backend=legacy_cooling "
-           "with MHD";
+    return "physics.thermochemistry_backend selects CHUI Part-2 composition sources (species/"
+           "element/dust chemistry); composition TRANSPORT with the accepted MHD mass flux is "
+           "implemented (pass 05, unvalidated) but the Part-2 source operators have no verified "
+           "MHD total-energy closure; use thermochemistry_backend=legacy_cooling with MHD";
   }
   // Pass 04 (M04-03): inline observables run inside AnalysisHooks while the
   // global-step transaction may still be rejected, and their species-resolved

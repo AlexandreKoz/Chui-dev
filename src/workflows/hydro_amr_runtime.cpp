@@ -1120,19 +1120,51 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       if (context.state.cells.size() != 0U) {
         context.state.requireGasCellIdentityMapCoversDenseRows("MHD hydro callback");
       }
-      // Pass 04 (M03-02): defense in depth for direct/factory construction and
-      // restored state - active composition lanes have no MHD transport owner.
-      // Collective verdict before any rank mutates gas or face state.
-      {
-        const std::uint64_t local_composition = context.state.gas_composition.enabled() ? 1U : 0U;
-        if (m_mpi_context.allreduceMaxUint64(local_composition) != 0U) {
-          throw std::runtime_error(
-              "MHD_UNSUPPORTED_PHYSICS: an active gas composition sidecar exists, but the "
-              "magnetized kHydroUpdate does not transport composition with the accepted MHD mass "
-              "flux (pass-04 M03-02); nothing was advanced");
+      // Pass 05 (M03-02/M04-02): an active composition sidecar is advected by
+      // the existing composition owner (physics::CompositionFluxAccumulator)
+      // with the ACCEPTED, owner-reconciled, SSPRK2-weighted MHD face mass
+      // integrals and step-start (stage-0) donor fractions - the Part-2
+      // update law. The verdict is collective, so every rank admits the same
+      // stepper mode (face-mass lanes) and enters the same exchanges.
+      // Part-2 THERMOCHEMISTRY SOURCES under MHD remain refused at capability
+      // admission (mhdProductionDispatchRefusal) pending their own closure.
+      const bool composition_transport =
+          m_mpi_context.allreduceMaxUint64(context.state.gas_composition.enabled() ? 1U : 0U) != 0U;
+      m_mhd->setCompositionTransport(composition_transport);
+      m_mhd->advance(context, magnetizedDomain(context.state), m_temperature_k_per_internal_energy_code);
+      if (composition_transport) {
+        std::unique_ptr<physics::CompositionFluxAccumulator> mhd_composition;
+        std::vector<std::pair<std::uint64_t, int>> mhd_remote_cell_owner;
+        core::MemoryReservation mhd_composition_reservation;
+        std::exception_ptr composition_failure;
+        try {
+          if (context.state.gas_composition.enabled()) {
+            if (m_memory_governor != nullptr) {
+              mhd_composition_reservation = m_memory_governor->reserve(
+                  core::MemoryClass::kPhaseResident,
+                  physics::CompositionFluxAccumulator::deltaBufferBytes(
+                      context.state.gas_composition.laneCount(), context.state.cells.size()),
+                  "mhd.composition_transport.delta_buffer");
+            }
+            mhd_composition = m_mhd->buildCompositionTransfers(context.state, mhd_remote_cell_owner);
+          }
+        } catch (...) {
+          composition_failure = std::current_exception();
+        }
+        m_mpi_context.rethrowCollectivePreparationFailure(composition_failure,
+                                                          "MHD composition transfer records");
+        if (m_mpi_context.isEnabled() && m_mpi_context.worldSize() > 1) {
+          completeDistributedCompositionTransport(context, mhd_composition.get(),
+                                                  mhd_remote_cell_owner);
+        } else if (mhd_composition != nullptr) {
+          mhd_composition->prepare(context.state);
+          admitCompositionSparseActivation(context.state, *mhd_composition, m_memory_governor,
+                                           "mhd.composition_transport.adaptive_chemistry_rows");
+          m_last_composition_transport = mhd_composition->commit(context.state);
+          (void)physics::synchronizeMetalMirrorFromComposition(context.state,
+                                                               std::span<const std::uint32_t>{});
         }
       }
-      m_mhd->advance(context, magnetizedDomain(context.state), m_temperature_k_per_internal_energy_code);
       // PERF section 13 telemetry into the existing counters.json registry
       // (actual counts of the accepted interval; never estimates).
       if (context.profiler_session != nullptr) {
@@ -1150,6 +1182,11 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         counters.addCount("mhd_rejection_count", last.rejected_attempts);
         counters.addCount("mhd_mpi_bytes_sent", last.mpi_bytes_sent);
         counters.addCount("mhd_mpi_bytes_recv", last.mpi_bytes_received);
+        // Pass 05 (M05-02/MP03/MP12): per-interval round high water (measured
+        // send capacity + received payload + modelled transport buffers).
+        counters.setCount("mhd_communication_round_peak_bytes", last.communication_peak_bytes);
+        counters.setCount("mhd_communication_peak_bytes_run",
+                          m_mhd->telemetry().communication_peak_bytes);
         counters.addCount("mhd_ghost_prolongation_slope_fallbacks",
                           last.ghost_prolongation_slope_fallbacks);
         counters.setCount("mhd_phase_scratch_capacity_bytes", last.scratch_capacity_bytes);

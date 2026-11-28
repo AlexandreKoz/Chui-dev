@@ -157,6 +157,9 @@ enum class MhdInitialFieldSeedConfigMode {
   kFieldLoop,
   kCircularAlfven,
   kStochastic,
+  // Pass 05 (M03-10): Brio-Wu-type tangential-field reversal, B_y = +A for
+  // x < center_x and -A for x >= center_x (A = initial_field_amplitude).
+  kMagnetizedShock,
 };
 
 enum class MhdPerformanceProfile {
