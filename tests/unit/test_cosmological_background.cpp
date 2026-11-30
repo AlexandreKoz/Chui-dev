@@ -238,7 +238,65 @@ void testConfigAdmission() {
 
 }  // namespace
 
+// Corrective pass 04 (A01-01): authoritative inverse of the cosmic-time
+// integral and equivalence of a / code-time decks with relativistic species.
+void testCosmicTimeInverse() {
+  const c::LambdaCdmBackground bg(planckLike(2.0328, {0.06}, 0.71611));
+  for (const double a_begin : {1.0e-4, 1.0e-2, 0.02, 0.5}) {
+    for (const double a_end_factor : {1.0001, 1.5, 10.0, 50.0}) {
+      const double a_end = a_begin * a_end_factor;
+      const double dt = bg.cosmicTimeIntervalSi(a_begin, a_end);
+      const double inverted = bg.scaleFactorAfterCosmicTimeSi(a_begin, dt);
+      CHUI_REQUIRE(closeRel(inverted, a_end, 1.0e-10));
+    }
+  }
+  CHUI_REQUIRE(bg.scaleFactorAfterCosmicTimeSi(0.3, 0.0) == 0.3);
+  bool threw = false;
+  try {
+    (void)bg.scaleFactorAfterCosmicTimeSi(-1.0, 1.0);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHUI_REQUIRE(threw);
+  // Legacy flat matter+Lambda: closed form and numerical inverse agree.
+  c::CosmologyBackgroundConfig legacy;
+  legacy.hubble_param = 0.7;
+  legacy.omega_matter = 0.3;
+  legacy.omega_lambda = 0.7;
+  const c::LambdaCdmBackground flat(legacy);
+  const double dt = flat.cosmicTimeIntervalSi(0.05, 0.8);
+  const double q = std::sqrt(0.7 / 0.3);
+  const double y = std::asinh(q * std::pow(0.05, 1.5)) + 1.5 * flat.hubble0Si() * std::sqrt(0.7) * dt;
+  CHUI_REQUIRE(closeRel(flat.scaleFactorAfterCosmicTimeSi(0.05, dt), std::pow(std::sinh(y) / q, 2.0 / 3.0),
+                        1.0e-10));
+  CHUI_REQUIRE(closeRel(flat.scaleFactorAfterCosmicTimeSi(0.05, dt), 0.8, 1.0e-10));
+}
+
+// Equivalent a-authority and code-time-authority decks with photons and
+// neutrinos resolve the same endpoint (the code-time path no longer uses the
+// matter+Lambda closed form; high redshift makes the radiation term matter).
+void testCodeTimeDeckEquivalence() {
+  const auto with_numerics = [](const std::string& numerics) {
+    std::string deck = cosmologicalDeck("", "");
+    const std::string legacy = "a_begin = 0.02\na_end = 0.5\n";
+    deck.replace(deck.find(legacy), legacy.size(), numerics);
+    return deck;
+  };
+  const auto scale_deck = c::loadFrozenConfigFromString(
+      with_numerics("integrator_time_variable = scale_factor\na_begin = 1.0e-3\na_end = 0.02\n"),
+      "a_authority");
+  char text[256];
+  std::snprintf(text, sizeof(text),
+                "integrator_time_variable = code_time\na_begin = 1.0e-3\n"
+                "t_code_begin = %.17g\nt_code_end = %.17g\n",
+                scale_deck.config.numerics.t_code_begin, scale_deck.config.numerics.t_code_end);
+  const auto code_deck = c::loadFrozenConfigFromString(with_numerics(text), "code_authority");
+  CHUI_REQUIRE(closeRel(code_deck.config.numerics.a_end, 0.02, 1.0e-9));
+}
+
 int main() {
+  testCosmicTimeInverse();
+  testCodeTimeDeckEquivalence();
   testFermiDiracMoments();
   testPhotonBackground();
   testMassiveNeutrinos();

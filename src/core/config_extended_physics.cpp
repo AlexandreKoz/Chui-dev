@@ -474,6 +474,16 @@ void validateNeutrinos(const SimulationConfig& config) {
   require(buildModePolicy(config.mode).gravity_boundary == GravityBoundaryModel::kPeriodicPoisson,
           "neutrinos.method=" + neutrinoMethodConfigToString(nu.method) +
               " modifies the periodic PM Poisson operator; isolated/open gravity is not supported");
+  // Corrective pass 04 (A01-08): the focused zoom correction is an
+  // isolated/open PM convolution of the high-resolution cold residual; the
+  // neutrino spectral hook is defined only on the periodic host operator and
+  // no global-response vs focused-residual decomposition exists yet (it would
+  // double count or mis-apply the response). Refused until closed.
+  require(config.mode.zoom_long_range_strategy == ZoomLongRangeStrategy::kDisabled,
+          "neutrinos.method=" + neutrinoMethodConfigToString(nu.method) +
+              " with mode.zoom_long_range_strategy=global_coarse_plus_focused_highres_correction is refused: the "
+              "neutrino PM response hook exists only on the periodic global operator and the focused isolated "
+              "correction has no defined neutrino/cold residual split");
 }
 
 }  // namespace

@@ -2363,6 +2363,53 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
           throw std::invalid_argument("commitAmrPatchMigration: non-finite inbound magnetic face flux");
         }
       }
+      // Corrective pass 04 (A03-05): full physical identity of the inbound
+      // face record before publication - level, lattice origin and cell
+      // widths must equal the gas patch descriptor (relative 1e-12), the
+      // geometry generation must be set, and the faces must be solenoidal
+      // inside the patch (constrained transport keeps sum of outward face
+      // fluxes of every cell at roundoff; a corrupted or mis-ordered payload
+      // violates it). Inter-patch face continuity is re-proved by the next
+      // collective bind (shared-face reconciliation) before any update.
+      {
+        const auto close = [](double a, double b) {
+          return std::abs(a - b) <= 1.0e-12 * std::max({1.0, std::abs(a), std::abs(b)});
+        };
+        const auto& pf = inbound.patch;
+        if (r.level != pf.level || r.geometry_generation == 0U || !close(r.origin_x_comoving, pf.origin_x_comoving) ||
+            !close(r.origin_y_comoving, pf.origin_y_comoving) || !close(r.origin_z_comoving, pf.origin_z_comoving) ||
+            !close(r.cell_width_x_comoving * r.nx, pf.extent_x_comoving) ||
+            !close(r.cell_width_y_comoving * r.ny, pf.extent_y_comoving) ||
+            !close(r.cell_width_z_comoving * r.nz, pf.extent_z_comoving) || !(r.cell_width_x_comoving > 0.0) ||
+            !(r.cell_width_y_comoving > 0.0) || !(r.cell_width_z_comoving > 0.0)) {
+          throw std::invalid_argument(
+              "commitAmrPatchMigration: inbound magnetic record level/origin/width/generation disagree with the "
+              "patch descriptor");
+        }
+        const std::size_t nx = r.nx;
+        const std::size_t ny = r.ny;
+        const std::size_t nz = r.nz;
+        const auto& fx = inbound.magnetic_flux_x_comoving;
+        const auto& fy = inbound.magnetic_flux_y_comoving;
+        const auto& fz = inbound.magnetic_flux_z_comoving;
+        double scale = 0.0;
+        for (const auto* lane : {&fx, &fy, &fz}) {
+          for (const double v : *lane) scale = std::max(scale, std::abs(v));
+        }
+        for (std::size_t k = 0; k < nz; ++k) {
+          for (std::size_t j = 0; j < ny; ++j) {
+            for (std::size_t i = 0; i < nx; ++i) {
+              const double div = fx[(i + 1U) + (nx + 1U) * (j + ny * k)] - fx[i + (nx + 1U) * (j + ny * k)] +
+                                 fy[i + nx * ((j + 1U) + (ny + 1U) * k)] - fy[i + nx * (j + (ny + 1U) * k)] +
+                                 fz[i + nx * (j + ny * (k + 1U))] - fz[i + nx * (j + ny * k)];
+              if (std::abs(div) > 1.0e-10 * std::max(scale, std::numeric_limits<double>::min())) {
+                throw std::invalid_argument(
+                    "commitAmrPatchMigration: inbound magnetic faces are not solenoidal inside the patch");
+              }
+            }
+          }
+        }
+      }
       append(r, inbound.magnetic_flux_x_comoving, inbound.magnetic_flux_y_comoving,
              inbound.magnetic_flux_z_comoving);
     }

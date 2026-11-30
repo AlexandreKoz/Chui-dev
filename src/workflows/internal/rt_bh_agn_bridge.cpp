@@ -162,11 +162,23 @@ RtBhAgnSourceBridge::RtBhAgnSourceBridge(const core::SimulationConfig& config, c
     radiation::SpectralShape shape;
     switch (p.rt.source_shape) {
       case core::RtSourceShapeConfig::kSedTable:
+        // Corrective pass 04 (A01-11): the group spectral authority (group
+        // mean photon energies used by the photon-number/chemistry coupling)
+        // is the SED of the configured source population: the AGN SED for
+        // AGN sources, the stellar SED (physics.rt_stellar_sed_table_*, no
+        // longer inert) for stellar sources. Both populations with sed_table
+        // are refused at admission (one group definition cannot carry two
+        // spectral shapes without photon-number transport, F02).
         if (p.rt.agn_sources) {
           m_agn_sed = std::make_unique<radiation::TabulatedSpectrum>(radiation::loadTabulatedSpectrum(
               p.rt.agn_sed_table_path, p.rt.agn_sed_table_sha256, "chui_agn_sed_table_v1"));
           shape.kind = radiation::SpectralShapeKind::kTable;
           shape.table = m_agn_sed.get();
+        } else if (p.rt.stellar_sources) {
+          m_stellar_sed = std::make_unique<radiation::TabulatedSpectrum>(radiation::loadTabulatedSpectrum(
+              p.rt.stellar_sed_table_path, p.rt.stellar_sed_table_sha256, "chui_ssp_sed_table_v1"));
+          shape.kind = radiation::SpectralShapeKind::kTable;
+          shape.table = m_stellar_sed.get();
         } else {
           shape.kind = radiation::SpectralShapeKind::kFlat;  // no sources: shape only sets quadrature weights
         }
@@ -349,8 +361,41 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
   if (m_radiation.has_value()) {
     const std::uint32_t rank = static_cast<std::uint32_t>(m_mpi.worldRank());
     if (state.radiation.empty()) {
+      // Corrective pass 04 (A01-10): the canonical persistent moments are
+      // admitted before allocation and handed to the process baseline.
+      core::MemoryReservation state_reservation;
+      std::uint64_t baseline_before = 0U;
+      if (m_governor != nullptr) {
+        std::uint64_t cells = 0U;
+        for (std::size_t patch = 0; patch < state.patches.size(); ++patch) {
+          cells = core::checkedMemoryBytesAdd(cells, state.patches.cell_count[patch], "RT cells");
+        }
+        const std::uint64_t values = core::checkedMemoryBytesMultiply(
+            cells, m_radiation->settings().spectrum.groupCount(), "RT values");
+        const std::uint64_t bytes = core::checkedMemoryBytesAdd(
+            core::checkedMemoryBytesMultiply(values, 4U * sizeof(double), "RT moments"),
+            core::checkedMemoryBytesMultiply(state.patches.size(), sizeof(core::RadiationPatchRecord), "RT records"),
+            "RT canonical state");
+        baseline_before = m_governor->snapshot().baseline_owned_bytes;
+        state_reservation = m_governor->reserve(core::MemoryClass::kCanonicalPersistent, bytes,
+                                                "radiation.canonical_moments");
+        state_reservation.commit();
+      }
       radiation::allocateRadiationState(state, m_radiation->settings().spectrum, m_config.physics.rt.c_fraction,
                                         in.scale_factor_begin, rank);
+      if (state_reservation.valid()) {
+        const std::uint64_t owned = core::checkedMemoryBytesAdd(
+            core::checkedMemoryBytesMultiply(
+                static_cast<std::uint64_t>(state.radiation.energy_density_comoving.capacity()) +
+                    state.radiation.flux_x_comoving.capacity() + state.radiation.flux_y_comoving.capacity() +
+                    state.radiation.flux_z_comoving.capacity(),
+                sizeof(double), "RT moments"),
+            core::checkedMemoryBytesMultiply(state.radiation.patches.capacity(), sizeof(core::RadiationPatchRecord),
+                                             "RT records"),
+            "RT canonical state");
+        state_reservation.reconcileBaselineOwnedAndRelease(
+            core::checkedMemoryBytesAdd(baseline_before, owned, "RT baseline"));
+      }
     }
     std::string reason;
     if (!radiation::radiationRecordsMatchPatches(state, rank, &reason)) {
@@ -365,6 +410,22 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
     rin.hubble_end_code = in.hubble_end_si * m_units.timeSiPerCode();
     rin.interval_index = in.interval_index;
     rin.frame_end = frame;
+    // A01-10: the deposit list is bounded by (BH + star particles) x groups;
+    // reserve it before it grows.
+    core::MemoryReservation deposit_reservation;
+    {
+      const std::uint64_t emitters = static_cast<std::uint64_t>(state.black_holes.particle_index.size()) +
+                                     state.star_particles.particle_index.size();
+      const std::uint64_t bound = core::checkedMemoryBytesMultiply(
+          core::checkedMemoryBytesMultiply(emitters, m_radiation->settings().spectrum.groupCount(), "RT deposits"),
+          sizeof(radiation::RadiationSourceDeposit), "RT deposit bytes");
+      if (m_governor != nullptr && bound > 0U) {
+        deposit_reservation = m_governor->reserve(core::MemoryClass::kPhaseResident, bound,
+                                                  "radiation.source_deposits");
+        deposit_reservation.commit();
+      }
+      rin.sources.reserve(static_cast<std::size_t>(bound / sizeof(radiation::RadiationSourceDeposit)));
+    }
     if (m_config.physics.rt.agn_sources) {
       (void)radiation::buildAgnRadiationSources(state, m_agn_group_fractions, frame, m_box, dt_proper, rin.sources);
     }

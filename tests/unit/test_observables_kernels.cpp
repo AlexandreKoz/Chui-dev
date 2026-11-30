@@ -12,7 +12,13 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "cosmosim/core/constants.hpp"
@@ -21,6 +27,7 @@
 #include "cosmosim/observables/cmb_secondaries.hpp"
 #include "cosmosim/observables/fits_writer.hpp"
 #include "cosmosim/observables/line_transfer.hpp"
+#include "cosmosim/observables/observable_pipeline.hpp"
 #include "cosmosim/observables/radio_transfer.hpp"
 #include "cosmosim/observables/resonant_lyman_alpha.hpp"
 #include "cosmosim/radiation/radiation_angular.hpp"
@@ -284,9 +291,205 @@ void testFitsHeader() {
   CHUI_REQUIRE(header.find("END     ") != std::string::npos);
 }
 
+// Corrective pass 04 (A01-06): a narrow cold line moved across a channel
+// boundary keeps its channel-integrated equivalent width; centre sampling
+// would lose most of it when the line sits between channel centres.
+void testChannelIntegratedNarrowLine() {
+  const s::AtomicLine& lya = s::hydrogenLymanAlpha();
+  const double sigma = s::lineIntegratedCrossSectionSi(lya);
+  const double ew_thin = sigma * lya.rest_wavelength_m * lya.rest_wavelength_m * 1.0e14 / k::k_speed_of_light_si;
+  const o::VelocityAxis coarse{-4.0e4, 4.0e4, 16, false};  // 5 km/s channels, b(100 K) ~ 1.3 km/s
+  for (const double centre : {0.0, 1.25e3, 2.5e3}) {
+    o::LineSegment seg = slab(1.0e14, 1.0, 100.0);
+    seg.velocity_begin_m_s = centre;
+    seg.velocity_end_m_s = centre;
+    const auto flux = o::lymanAlphaChannelFlux({seg}, coarse, o::LineProfileModel::kDopplerOnly, {});
+    double ew = 0.0;
+    for (const double f : flux) ew += (1.0 - f) * lya.rest_wavelength_m * coarse.width() / k::k_speed_of_light_si;
+    CHUI_REQUIRE(closeRel(ew, ew_thin, 5.0e-3));
+  }
+  // Thick line: channel flux is <exp(-tau)>, never exp(-<tau>).
+  o::LineSegment thick = slab(1.0e18, 1.0, 100.0);
+  const auto flux = o::lymanAlphaChannelFlux({thick}, coarse, o::LineProfileModel::kDopplerOnly, {});
+  const auto tau = o::lymanAlphaOpticalDepth({thick}, coarse, o::LineProfileModel::kDopplerOnly);
+  double max_flux_deficit = 0.0;
+  for (std::size_t p = 0; p < flux.size(); ++p) max_flux_deficit = std::max(max_flux_deficit, 1.0 - flux[p]);
+  CHUI_REQUIRE(max_flux_deficit < 1.0 && max_flux_deficit > 0.0);
+  CHUI_REQUIRE(*std::max_element(tau.begin(), tau.end()) > 0.0);
+  // 21 cm thin limit: channel average of a resolved line equals the centre
+  // sample to quadrature accuracy.
+  o::LineSegment hi = slab(1.0e6, 3.0e20, 1.0e4);
+  hi.spin_temperature_k = 1.0e4;
+  const o::VelocityAxis fine{-6.0e4, 6.0e4, 256, false};
+  const auto averaged = o::hiChannelBrightnessTemperature({hi}, fine, o::HiTransferModel::kFullOpticalDepth, 0.0, {});
+  const auto centred = o::hiBrightnessTemperature({hi}, fine, o::HiTransferModel::kFullOpticalDepth, 0.0);
+  double sum_a = 0.0;
+  double sum_c = 0.0;
+  for (std::size_t p = 0; p < averaged.size(); ++p) {
+    sum_a += averaged[p];
+    sum_c += centred[p];
+  }
+  CHUI_REQUIRE(closeRel(sum_a, sum_c, 1.0e-6));
+}
+
+// Corrective pass 04 (A01-05): common ensemble mean, saturated skewers,
+// permutation invariance and the undefined zero-mean case.
+void testForestEnsembleEstimator() {
+  const o::VelocityAxis axis{0.0, 1.6e6, 16, true};
+  std::vector<double> bright(16);
+  std::vector<double> dim(16);
+  std::vector<double> saturated(16, 0.0);
+  for (std::size_t p = 0; p < 16U; ++p) {
+    bright[p] = 0.9 + 0.05 * std::cos(2.0 * k::k_pi * static_cast<double>(p) / 16.0);
+    dim[p] = 0.3 + 0.05 * std::cos(2.0 * k::k_pi * static_cast<double>(p) / 16.0);
+  }
+  const auto run_order = [&](const std::vector<std::vector<double>>& skewers) {
+    o::ForestEnsembleEstimator est(axis, 10);
+    for (const auto& f : skewers) est.accumulateMean(f);
+    est.finalizeMean();
+    for (const auto& f : skewers) est.accumulatePower(f);
+    return est.result();
+  };
+  const auto ab = run_order({bright, dim, saturated});
+  const auto ba = run_order({saturated, dim, bright});
+  CHUI_REQUIRE(closeRel(ab.mean_flux, (0.9 + 0.3 + 0.0) / 3.0, 1.0e-12));
+  CHUI_REQUIRE(ab.power_defined && ba.power_defined);
+  for (std::size_t m = 0; m < ab.power_m_per_s.size(); ++m) {
+    CHUI_REQUIRE(closeRel(ab.power_m_per_s[m], ba.power_m_per_s[m], 1.0e-12));
+  }
+  // Common mean: the m = 1 mode of each skewer has amplitude 0.05/<F>; the
+  // per-skewer statistic would instead weight 0.05/0.9 and 0.05/0.3.
+  const double mean = ab.mean_flux;
+  const double expected_m1 = 1.6e6 * (2.0 * std::pow(0.05 / mean * 16.0 / 2.0, 2)) / (16.0 * 16.0) / 3.0;
+  CHUI_REQUIRE(closeRel(ab.power_m_per_s[0], expected_m1, 1.0e-10));
+  CHUI_REQUIRE(ab.per_skewer_zero_mean_skipped == 1U && ab.per_skewer_power_sightlines == 2U);
+  // All saturated: the reference power is UNDEFINED, not zero.
+  const auto none = run_order({saturated, saturated});
+  CHUI_REQUIRE(!none.power_defined && none.power_m_per_s.empty());
+}
+
+// Corrective pass 04 (A01-13): covariance admission and correlated T/Q/U.
+void testCorrelatedPrimaryRealization() {
+  const std::string header =
+      "# schema: chui_cmb_cl_v1\n# units: muK2\n# normalization: cl\n# columns: ell TT EE TE\n"
+      "# source_code: synthetic\n# source_version: 0\n# lensed: no\n";
+  bool refused = false;
+  try {
+    (void)o::parseCmbSpectraTable(header + "1 1.0 1.0 2.0\n1000000 1.0 1.0 0.5\n", "bad");
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);  // |TE| > sqrt(TT EE)
+  const auto table = o::parseCmbSpectraTable(header + "1 2.0 1.0 1.2\n1000000 2.0 1.0 1.2\n", "good");
+  const std::size_t n = 64;
+  const double side = 0.05;
+  const auto maps = o::correlatedPrimaryRealizationFlatSky(table, n, side, 7U);
+  const auto t_only = o::gaussianRealizationFlatSky(table, n, side, 7U);
+  for (std::size_t i = 0; i < n * n; ++i) CHUI_REQUIRE(closeRel(maps.t.values[i], t_only.values[i], 1.0e-12) ||
+                                                       std::abs(maps.t.values[i]) < 1.0e-300);
+  // Variance of Q + U carries C_EE over all modes (B = 0): <Q^2 + U^2> = C_EE (n^2-1)/A.
+  double qu = 0.0;
+  for (std::size_t i = 0; i < n * n; ++i) {
+    qu += (maps.q.values[i] * maps.q.values[i] + maps.u.values[i] * maps.u.values[i]) / (n * n);
+  }
+  CHUI_REQUIRE(closeRel(qu, 1.0 * (n * n - 1.0) / (side * side), 0.1));
+  CHUI_REQUIRE(maps.provenance.find("unlensed") != std::string::npos);
+}
+
+// Corrective pass 04 (A01-13): kSZ screening, optically thin limit.
+void testKszScreening() {
+  std::vector<o::SzSegment> thin(1);
+  thin[0].path_proper_m = 1.0;
+  thin[0].electron_density_m3 = 1.0e-3 / k::k_thomson_cross_section_si;  // dtau = 1e-3
+  thin[0].electron_temperature_k = 1.0e7;
+  thin[0].radial_velocity_m_s = 3.0e5;
+  const auto a = o::integrateSz(thin);
+  CHUI_REQUIRE(closeRel(a.ksz_delta_t_over_t, a.ksz_optically_thin_delta_t_over_t, 1.0e-3));
+  std::vector<o::SzSegment> screened = thin;
+  screened.insert(screened.begin(), thin[0]);
+  screened[0].electron_density_m3 = 1.0 / k::k_thomson_cross_section_si;  // tau = 1 foreground
+  screened[0].radial_velocity_m_s = 0.0;
+  const auto b = o::integrateSz(screened);
+  CHUI_REQUIRE(closeRel(b.ksz_delta_t_over_t, std::exp(-1.0) * (-std::expm1(-1.0e-3)) * -3.0e5 / k::k_speed_of_light_si,
+                        1.0e-12));
+}
+
+// Corrective pass 04 (A01-02): streamed FITS equals the resident writer
+// byte for byte; bounded read-back; an unfinished stream leaves no file.
+void testFitsStream() {
+  o::FitsImage image;
+  image.axes.push_back({3, "VRAD", "m/s", 1.0, 0.0, 1.0e3});
+  image.axes.push_back({4, "X", "code_length", 1.0, 0.0, 1.0});
+  image.history.push_back("stream test");
+  std::vector<double> values(12);
+  for (std::size_t i = 0; i < values.size(); ++i) values[i] = 0.25 * static_cast<double>(i) - 1.0;
+  o::FitsImage resident = image;
+  resident.data = values;
+  o::writeFitsImage("pass04_resident.fits", resident);
+  {
+    o::FitsStreamWriter writer("pass04_stream.fits", image);
+    writer.append(std::span<const double>(values).subspan(0, 5));
+    writer.append(std::span<const double>(values).subspan(5));
+    writer.finish();
+    std::vector<double> back(4);
+    o::readFitsDoubles("pass04_stream.fits", writer.headerBytes(), 6, back);
+    for (std::size_t i = 0; i < 4U; ++i) CHUI_REQUIRE(back[i] == values[6 + i]);
+  }
+  std::ifstream r("pass04_resident.fits", std::ios::binary);
+  std::ifstream t("pass04_stream.fits", std::ios::binary);
+  const std::string rb((std::istreambuf_iterator<char>(r)), std::istreambuf_iterator<char>());
+  const std::string tb((std::istreambuf_iterator<char>(t)), std::istreambuf_iterator<char>());
+  CHUI_REQUIRE(rb == tb);
+  {
+    o::FitsStreamWriter abandoned("pass04_abandoned.fits", image);
+    abandoned.append(std::span<const double>(values).subspan(0, 3));
+  }
+  CHUI_REQUIRE(!std::filesystem::exists("pass04_abandoned.fits") &&
+               !std::filesystem::exists("pass04_abandoned.fits.partial"));
+}
+
+// Corrective pass 04 (A01-02): the plan refuses before allocation when one
+// sightline row does not fit, halves deterministically, and reports overflow.
+void testObservableMemoryPlan() {
+  cosmosim::core::SimulationConfig config;
+  auto& obs = config.extended.observables;
+  obs.enabled = true;
+  obs.sightlines_per_side = 4096;
+  obs.hi_cube = true;
+  obs.hi_channels = 65536;
+  const auto unlimited = o::planObservableMemory(config, 1024, 0, std::numeric_limits<std::uint64_t>::max());
+  CHUI_REQUIRE(unlimited.rows_per_batch == 64U);
+  // One row of 4096 sightlines x 65536 channels = 2 GiB: never the whole cube.
+  CHUI_REQUIRE(unlimited.row_batch_bytes == 64ULL * 4096ULL * 65536ULL * 8ULL);
+  const std::uint64_t one_row = 4096ULL * 65536ULL * 8ULL;
+  const auto tight = o::planObservableMemory(config, 1024, 0, one_row + unlimited.sightline_bytes);
+  CHUI_REQUIRE(tight.rows_per_batch == 1U && tight.peak_bytes <= one_row + unlimited.sightline_bytes);
+  bool refused = false;
+  try {
+    (void)o::planObservableMemory(config, 1024, 0, 4096U);
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);
+  bool overflow = false;
+  try {
+    (void)o::planObservableMemory(config, std::numeric_limits<std::uint64_t>::max(), 0,
+                                  std::numeric_limits<std::uint64_t>::max());
+  } catch (const std::overflow_error&) {
+    overflow = true;
+  }
+  CHUI_REQUIRE(overflow);
+}
+
 }  // namespace
 
 int main() {
+  testObservableMemoryPlan();
+  testChannelIntegratedNarrowLine();
+  testForestEnsembleEstimator();
+  testKszScreening();
+  testCorrelatedPrimaryRealization();
+  testFitsStream();
   testLymanAlphaForest();
   testHi21cm();
   testSz();

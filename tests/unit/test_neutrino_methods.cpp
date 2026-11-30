@@ -8,6 +8,8 @@
 
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -191,6 +193,86 @@ void testLinearResponseColdLimit() {
   const std::size_t before = source.historySize();
   source.beginSolve(0.05);  // earlier epoch: later entries are discarded
   CHUI_REQUIRE(source.historySize() < before);
+}
+
+// Corrective pass 04 (A02-02): restore validates semantics and identity in
+// the first (no-copy) pass; every refusal leaves the live state unchanged.
+void testRestoreSemanticValidation() {
+  const c::LambdaCdmBackground bg(neutrinoBackground(1.0));
+  nu::NeutrinoSourceSettings settings;
+  settings.method = c::NeutrinoMethodConfig::kLinearResponse;
+  settings.k_bins = 8;
+  settings.history_capacity = 64;
+  settings.k_min_h_mpc = 1.0e-4;
+  settings.k_max_h_mpc = 1.0e-3;
+  settings.hubble_param = 0.674;
+  settings.omega_baryon = 0.05;
+  const auto make = [&]() {
+    return nu::NeutrinoSpectralSource(bg, syntheticSet(bg, 49.0, 9.0, 1.0, 0.0), settings, nullptr, nullptr);
+  };
+  nu::NeutrinoSpectralSource source = make();
+  const std::vector<double> modes(8, 1.0);
+  for (const double a : {0.03, 0.04, 0.05}) {
+    source.beginSolve(a);
+    source.finalizeObservation(std::vector<double>(8, a * a), modes);
+  }
+  const c::ModuleSidecarBlock good = source.serialize();
+  CHUI_REQUIRE(good.schema_version == 2U);
+  // Payload layout: u64 method, u64 bins, u64 identity, f64 kmin, f64 kmax,
+  // f64 a_initial, then length-prefixed arrays delta, theta, s, a, amplitude,
+  // ratio, current ratio, current multiplier.
+  const auto array_offset = [&](const c::ModuleSidecarBlock& block, std::size_t which) {
+    std::size_t offset = 6U * 8U;
+    for (std::size_t i = 0; i < which; ++i) {
+      std::uint64_t n = 0;
+      std::memcpy(&n, block.payload.data() + offset, 8U);
+      offset += 8U + static_cast<std::size_t>(n) * 8U;
+    }
+    return offset;  // points at the length prefix of array `which`
+  };
+  const auto with_value = [&](std::size_t which, std::size_t index, double value) {
+    c::ModuleSidecarBlock block = good;
+    const std::size_t at = array_offset(block, which) + 8U + index * 8U;
+    std::memcpy(block.payload.data() + at, &value, 8U);
+    return block;
+  };
+  const auto refused = [&](const c::ModuleSidecarBlock& block) {
+    nu::NeutrinoSpectralSource target = make();
+    const c::ModuleSidecarBlock before = target.serialize();
+    try {
+      target.restore(block);
+    } catch (const std::runtime_error&) {
+      return target.serialize().payload == before.payload;  // unchanged live state
+    }
+    return false;
+  };
+  CHUI_REQUIRE(refused(with_value(4, 0, 0.0)));                                     // zero amplitude
+  CHUI_REQUIRE(refused(with_value(5, 1, std::numeric_limits<double>::quiet_NaN())));  // NaN ratio
+  CHUI_REQUIRE(refused(with_value(3, 2, 0.035)));                                   // decreasing a
+  CHUI_REQUIRE(refused(with_value(2, 1, -1.0)));                                    // decreasing s
+  CHUI_REQUIRE(refused(with_value(7, 0, -2.0)));                                    // negative multiplier
+  {
+    // Identity mismatch: same layout, different background/table identity.
+    c::ModuleSidecarBlock block = good;
+    std::uint64_t wrong = source.identityHash() ^ 0x1ULL;
+    std::memcpy(block.payload.data() + 16U, &wrong, 8U);
+    CHUI_REQUIRE(refused(block));
+  }
+  {
+    // Non-empty history with an empty initial delta row.
+    c::ModuleSidecarBlock block = good;
+    const std::size_t at = array_offset(block, 0);
+    std::uint64_t n = 0;
+    std::memcpy(&n, block.payload.data() + at, 8U);
+    block.payload.erase(block.payload.begin() + static_cast<std::ptrdiff_t>(at + 8U),
+                        block.payload.begin() + static_cast<std::ptrdiff_t>(at + 8U + n * 8U));
+    const std::uint64_t zero = 0;
+    std::memcpy(block.payload.data() + at, &zero, 8U);
+    CHUI_REQUIRE(refused(block));
+  }
+  nu::NeutrinoSpectralSource restored = make();
+  restored.restore(good);
+  CHUI_REQUIRE(restored.serialize().payload == good.payload);
 }
 
 // EXT-N03-T06: bounded history refuses instead of dropping entries.
@@ -470,6 +552,7 @@ int main() {
   testHistoryCapacity();
   testLinearResponseTransactionRollback();
   testTransactionScopeAllMethodsAndSafeRestore();
+  testRestoreSemanticValidation();
   testParticleKernels();
   testSpeciesSpectra();
   return 0;

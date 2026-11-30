@@ -16,6 +16,12 @@ end to end as described in its evidence column; it does **not** mean it compiles
 * Status vocabulary: `EXISTING_UNQUALIFIED`, `IMPLEMENTED_UNVALIDATED`, `PARTIAL`, `FAIL_CLOSED`,
   `NOT_STARTED`, `EXCLUDED_RESEARCH`.
 
+> **Superseded status (corrective pass 04, 2026-11-30):** row statuses in this pass-01 ledger
+> are historical. Current per-ID and per-requirement status, changed anchors, authored tests and
+> blockers live in `chui_extended_physics_corrective_pass04_state.md` (audit authority:
+> `chui_extended_physics_independent_audit_pass03_v01.md`). MHD Pass 06 progress is recorded in
+> `chui_mhd_implementation_pass06_status.md`; MHD tests do not certify extended-physics rows.
+
 ---
 
 ## 1. Requirement counts

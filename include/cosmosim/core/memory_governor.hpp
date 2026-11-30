@@ -51,6 +51,12 @@ enum class MemoryPressure : std::uint8_t {
     std::uint64_t lhs,
     std::uint64_t rhs,
     std::string_view context);
+// Corrective pass 04: checked product for element-count x element-size
+// admission arithmetic (throws std::overflow_error).
+[[nodiscard]] std::uint64_t checkedMemoryBytesMultiply(
+    std::uint64_t lhs,
+    std::uint64_t rhs,
+    std::string_view context);
 
 struct MemoryGovernorPolicy {
   // Zero preserves the repository's existing unlimited process-budget

@@ -1043,3 +1043,18 @@ pyuvsim) are named but not authored as runnable tests (no reference data acquire
 Still without test source: G03 (1000-step CT with dynamic AMR+MPI), G07/I08
 (production regrid: refused), I06, I07, I10, N02, N06, N08, MP04, MP07-MP09,
 MP11 qualification evidence.
+
+## CHUI-EXT-PHYS-REF-v1 corrective pass 04 verification sources (ALL NOT_RUN, NOT_QUALIFIED)
+
+Authored and registered in existing CTest targets; none was compiled or executed.
+Ledger: `docs/architecture/chui_extended_physics_corrective_pass04_state.md`.
+
+| Target | New cases | Gate / finding |
+|---|---|---|
+| `integration_mhd_production_lifecycle` | real-governor regrid (baseline == state capacity after each op), two refinements in one plan, low-headroom refusal before mutation, foreign-governor refusal | A03-01, A03-02 |
+| `unit_cosmological_background` | cosmic-time inverse vs forward integral (1e-10), flat closed-form parity, a-authority vs code-time deck equivalence with photons/neutrinos | A01-01 |
+| `unit_observables_kernels` | memory plan (row batching, refusal, overflow), channel-integrated narrow line EW conservation, common-mean forest power/permutation/undefined zero mean, kSZ screening, correlated T/Q/U + PSD admission, streamed FITS byte equality and partial removal | A01-02/05/06/13 |
+| `unit_instrument_rime` | streamed vs resident RIME (1e-12), exact channel-batch invariance, multichannel OSKAR single-file refusal, per-channel spectral export with disjoint lines | A01-02/03 |
+| `unit_neutrino_methods` | restore refusals (zero amplitude, NaN ratio, decreasing a/s, negative multiplier, identity mismatch, missing initial row) leave live state unchanged; schema-2 round trip | A02-02 |
+| `unit_extended_physics_config` | `observables.max_product_mib` refusal; neutrino hook + focused zoom refusal | A01-02, A01-08 |
+| `unit_cosmic_ray_transport` | bin realizability, exact out-of-range slope reconstruction, spectral two-moment per-bin conservation, momentum-dependent diffusion ordering, momentum remap ledger and drift preservation, 32 GiB canonical arithmetic | A01-12 |

@@ -104,6 +104,7 @@ class RtBhAgnSourceBridge {
   [[nodiscard]] bool radiationEnabled() const noexcept { return m_radiation.has_value(); }
   // F01: forwards the run's MemoryGovernor to the RT interval workspaces.
   void setMemoryGovernor(core::MemoryGovernor* governor) noexcept {
+    m_governor = governor;
     if (m_radiation.has_value()) m_radiation->setMemoryGovernor(governor);
   }
   [[nodiscard]] RtBhAgnEpochReport executeDiscreteEpoch(core::SimulationState& state, const RtBhAgnEpochInputs& in);
@@ -119,6 +120,10 @@ class RtBhAgnSourceBridge {
   std::optional<physics::AgnFeedbackInjector> m_agn;
   std::optional<radiation::RadiationRuntime> m_radiation;
   std::unique_ptr<radiation::TabulatedSpectrum> m_agn_sed;
+  // A01-11: stellar SED group authority (sed_table with stellar sources only).
+  std::unique_ptr<radiation::TabulatedSpectrum> m_stellar_sed;
+  // A01-10: canonical RT state and deposit admission.
+  core::MemoryGovernor* m_governor = nullptr;
   std::vector<double> m_agn_group_fractions;
   // CHUI-EXT-PHYS-REF-v1 F02 stellar luminosity provider (null when disabled).
   std::unique_ptr<radiation::StellarLuminosityTable> m_stellar_table;

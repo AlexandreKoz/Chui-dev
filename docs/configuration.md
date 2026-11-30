@@ -1169,6 +1169,15 @@ CR stage / persistence lanes; see the extended-physics ledger).
 need the CMB background), `sz_maps`, `dispersion_map`. Requires a Part 2 thermochemistry backend (species
 lanes) and a single MPI rank.
 
+`max_product_mib` (default `65536`, i.e. 64 GiB; corrective pass 04, A01-02) is the explicit on-disk size
+limit of one epoch's products; a deck whose forest/cube/map (and lower-bound visibility) volume exceeds it is
+refused at admission. Run-time RAM is independent of this limit: products are streamed in row batches whose
+size the memory governor bounds (`observables.pipeline_epoch`, class `diagnostic`). Products are staged under
+`<output_directory>/.chui_observables_staging/step<N>/` and published (manifest last) only after the
+global step that produced them was accepted (A02-05). Since pass 04 the forest flux and the HI cube are
+channel averages of the emergent quantity (composite Gauss–Legendre, sub-intervals ≤ b_min/4), the forest
+power uses the common ensemble mean, and the HI cube FITS axis order is `[VRAD, x, y]` (spectral axis fastest).
+
 ### `[instruments]` (O01–O05)
 
 `enabled`, `backend` = `direct_rime | oskar_export | accelerated` (accelerated refused),

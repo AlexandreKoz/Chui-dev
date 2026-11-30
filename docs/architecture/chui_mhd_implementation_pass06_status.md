@@ -53,3 +53,12 @@ this ledger.
 4. Per-peer MPI wait timers, per-phase/per-class HWM, OpenMP determinism test.
 5. Full v7 snapshot writer→reader test including `/MHD/FaceFlux`.
 6. I06/I07/I10/N02/N06/N08 test sources (pass-05 list).
+
+
+## Cross-campaign note (extended physics corrective pass 04, 2026-11-30)
+
+Audit 03 findings A03-01..A03-06 against this pass were addressed in source by the extended-physics
+corrective pass 04 (`chui_extended_physics_corrective_pass04_state.md`): real-governor lifecycle
+fixture, magnetic regrid baseline handoff, stage-A composition lease lifetime, table coefficients +
+composition fail-closed, collective regrid pre-image rollback, inbound magnetic record physical
+validation, refreshed refusal reasons. All NOT_RUN / NOT_QUALIFIED.

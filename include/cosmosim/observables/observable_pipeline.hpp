@@ -5,22 +5,46 @@
 //   AnalysisRuntime::executeDiagnostics (cadence observables.interval_steps)
 //   -> ObservablePipeline::execute(state) -> lightcone::LeafGeometry over the
 //   populated patches + GasScienceAccessor -> line/SZ/DM kernels -> FITS
-//   products and a provenance summary in output.output_directory.
+//   products and a provenance summary.
 // Products (axis-aligned parallel sightlines, sightlines_per_side^2):
-//   lyman_alpha_forest: flux image [sightline, pixel] + mean flux / PDF / P_F(k);
-//   hi_cube: brightness-temperature cube [channel, y, x] (delta T_b observer
-//            frame in cosmological runs, T_b above zero background otherwise);
-//   sz_maps: Compton-y, tau_e, kSZ Delta T/T images;
+//   lyman_alpha_forest: channel-integrated flux image [pixel, sightline] +
+//            ensemble mean flux / PDF / common-mean P_F(k) (A01-05/A01-06);
+//   hi_cube: channel-averaged brightness-temperature cube, FITS axis order
+//            [VRAD channel (fastest), x, y] so sightlines stream in order
+//            (delta T_b observer frame in cosmological runs, T_b above zero
+//            background otherwise);
+//   sz_maps: Compton-y, tau_e, optically thin snapshot kSZ Delta T/T images;
 //   dispersion_map: DM image (RM only when a magnetic sample is attached).
 // The pipeline never mutates the state; any unavailable input refuses with
 // the provider reason (no zero substitution). Single rank only (admission).
+//
+// Corrective pass 04:
+//  * A01-02 memory: every population-scale buffer is planned with checked
+//    arithmetic (planObservableMemory) and admitted through the process
+//    MemoryGovernor BEFORE allocation. Sightlines are processed in row
+//    batches and FITS products are STREAMED (FitsStreamWriter); the HI cube
+//    is never resident. The interferometer pulls its sky from the staged
+//    cube in fixed component batches and emits (time, channel-batch)
+//    visibility records. Memory pressure only reduces the row and channel
+//    batch sizes, which do not change any value; the component batch is a
+//    fixed constant (deterministic summation order).
+//  * A01-03: multichannel OSKAR export is frequency resolved (one sky model
+//    per channel); the first-channel flat-spectrum export is refused.
+//  * A02-05: products are written to a per-epoch STAGING directory and
+//    published (renamed into output.output_directory, manifest last) only
+//    after the analysis runtime knows the global step was accepted. A
+//    product family is complete iff its manifest exists.
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/cosmology.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/observables/line_transfer.hpp"
@@ -31,20 +55,61 @@ struct ObservablePipelineReport {
   std::uint64_t step = 0;
   std::uint64_t sightlines = 0;
   std::uint64_t segments = 0;
-  std::vector<std::string> written_files;
+  std::uint64_t admitted_peak_bytes = 0;
+  std::uint64_t rows_per_batch = 0;
+  std::uint64_t visibility_channel_batch = 0;
+  std::string staging_directory;
+  std::vector<std::string> written_files;  // staged paths (published names after publication)
 };
+
+// Deterministic memory plan of one pipeline epoch (checked arithmetic).
+struct ObservableMemoryPlan {
+  std::uint64_t sightlines_per_side = 0;
+  std::uint64_t max_segments_per_sightline = 0;
+  std::uint64_t rows_per_batch = 0;            // sightline rows (of n sightlines) per batch
+  std::uint64_t visibility_channel_batch = 0;  // channels per visibility record
+  std::uint64_t sky_component_batch = 0;       // fixed (deterministic order)
+  std::uint64_t oskar_channel_batch = 0;       // simultaneously open per-channel sky files
+  std::uint64_t sightline_bytes = 0;           // per-sightline transient segment storage
+  std::uint64_t row_batch_bytes = 0;           // streamed product buffers of one row batch
+  std::uint64_t forest_power_bytes = 0;        // pass-2 read-back of one sightline + FFT
+  std::uint64_t instrument_bytes = 0;          // visibility batch + sky batch (or OSKAR batch)
+  std::uint64_t peak_bytes = 0;
+};
+
+inline constexpr std::uint64_t k_observable_sky_component_batch = 4096U;
+inline constexpr std::uint64_t k_observable_oskar_open_file_bytes = 65536U;
+
+// Largest batches whose peak fits `budget_bytes` (UINT64_MAX = unlimited).
+// Throws core::MemoryAdmissionError-compatible std::runtime_error when even
+// one sightline row / one channel does not fit; std::overflow_error on
+// arithmetic overflow. Never reduces resolution or channel count.
+[[nodiscard]] ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config,
+                                                        std::uint64_t max_segments_per_sightline,
+                                                        std::uint64_t station_count, std::uint64_t budget_bytes);
 
 class ObservablePipeline {
  public:
   explicit ObservablePipeline(const core::SimulationConfig& config);
   [[nodiscard]] bool due(std::uint64_t step) const noexcept;
-  ObservablePipelineReport execute(const core::SimulationState& state, std::uint64_t step, double scale_factor);
+  // Computes the epoch into a STAGING directory (nothing is visible in the
+  // output directory). `governor` may be null only in unit fixtures.
+  ObservablePipelineReport execute(const core::SimulationState& state, std::uint64_t step, double scale_factor,
+                                   core::MemoryGovernor* governor = nullptr);
+  // A02-05 product-family transaction over the staged epoch.
+  [[nodiscard]] std::optional<std::uint64_t> stagedStep() const noexcept { return m_staged_step; }
+  void publishStaged();
+  void discardStaged() noexcept;
 
  private:
+  [[nodiscard]] std::filesystem::path stagingRoot() const;
+
   core::SimulationConfig m_config;
   core::UnitSystem m_units;
   core::LambdaCdmBackground m_background;
   std::unique_ptr<CollisionalCouplingTable> m_collision_table;
+  std::optional<std::uint64_t> m_staged_step;
+  std::vector<std::string> m_staged_files;  // file names relative to the staging epoch directory
 };
 
 }  // namespace cosmosim::observables

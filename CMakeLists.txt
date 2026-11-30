@@ -716,6 +716,7 @@ add_library(cosmosim_lightcone STATIC
 add_library(cosmosim_cosmic_rays STATIC
   src/cosmic_rays/cosmic_ray_transport.cpp
   src/cosmic_rays/cosmic_ray_spectrum.cpp
+  src/cosmic_rays/cosmic_ray_spectral_two_moment.cpp
   src/cosmic_rays/cosmic_ray_sources.cpp)
 
 # CHUI-EXT-PHYS-REF-v1 O01-O05 virtual interferometer (sky consumer only).

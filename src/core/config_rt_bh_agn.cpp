@@ -200,6 +200,12 @@ void validateRadiation(const SimulationConfig& config) {
             "group edges)");
     require(config.physics.enable_star_formation, "physics.rt_stellar_sources requires star formation");
     if (rt.source_shape == RtSourceShapeConfig::kSedTable) {
+      // Corrective pass 04 (A01-11): the stellar SED is the group spectral
+      // authority for stellar-only runs; with AGN sources too, one group
+      // definition would need two shapes (no photon-number transport yet).
+      require(!rt.agn_sources,
+              "physics.rt_source_shape=sed_table with both rt_stellar_sources and rt_agn_sources is refused: one "
+              "RT group definition cannot carry two source spectra without per-group photon-number transport");
       require(!rt.stellar_sed_table_path.empty() && rt.stellar_sed_table_sha256.size() == 64U,
               "physics.rt_stellar_sources with rt_source_shape=sed_table requires physics.rt_stellar_sed_table_path "
               "and a 64-hex physics.rt_stellar_sed_table_sha256 (schema chui_ssp_sed_table_v1); no stellar SED is "

@@ -145,6 +145,10 @@ class MhdRuntimeBridge {
   [[nodiscard]] const MhdRuntimeTelemetry& telemetry() const noexcept { return m_telemetry; }
   [[nodiscard]] const mhd::MhdLevelAdvanceResult& lastResult() const noexcept { return m_last; }
   [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept;
+  // Corrective pass 04 (A03-05): drop the bound hierarchy (directory, epoch,
+  // exchange plans) after a collective regrid rollback restored an earlier
+  // topology; the next bind rebuilds it from the authoritative state.
+  void invalidateHierarchyBinding() noexcept { m_stepper.reset(); }
   // Pass 04 (M03-01): globally agreed wire epoch of the bound hierarchy
   // (identical on every rank, zero-patch ranks included); 0 before bind.
   [[nodiscard]] std::uint64_t hierarchyEpoch() const noexcept { return m_hierarchy_epoch; }
@@ -238,6 +242,8 @@ class MhdRuntimeBridge {
   const core::SimulationConfig& m_config;
   const parallel::MpiContext& m_mpi;
   core::MemoryGovernor* m_governor = nullptr;
+  // A03-04: true for table (temperature-dependent) non-ideal coefficients.
+  bool m_temperature_dependent_coefficients = false;
   core::UnitSystem m_units;
   MpiMhdHaloTransport m_transport;
   mhd::MhdNumericsPolicy m_policy{};

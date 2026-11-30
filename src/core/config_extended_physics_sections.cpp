@@ -166,6 +166,7 @@ const std::vector<ExtendedKeyDefault>& extendedPhysicsSectionKeyDefaults() {
       {"observables.hi_collision_table_sha256", ""},
       {"observables.sz_maps", "false"},
       {"observables.dispersion_map", "false"},
+      {"observables.max_product_mib", "65536"},
       {"instruments.enabled", "false"},
       {"instruments.backend", "direct_rime"},
       {"instruments.station_layout_path", ""},
@@ -215,6 +216,7 @@ void parseExtendedPhysicsSectionsAfterNeutrinos(const ExtendedKeyLookup& lookup,
   o.hi_collision_table_sha256 = trimmedValue(lookup("observables.hi_collision_table_sha256"));
   o.sz_maps = parseSectionBool(lookup("observables.sz_maps"), "observables.sz_maps");
   o.dispersion_map = parseSectionBool(lookup("observables.dispersion_map"), "observables.dispersion_map");
+  o.max_product_mib = parseSectionUint(lookup("observables.max_product_mib"), "observables.max_product_mib");
   InstrumentsConfig& in = config.extended.instruments;
   const auto key = [](const char* name) { return std::string("instruments.") + name; };
   in.enabled = parseSectionBool(lookup(key("enabled")), key("enabled"));
@@ -265,6 +267,7 @@ void appendExtendedPhysicsSectionsAfterNeutrinos(std::ostream& stream, const Ext
     stream << "hi_collision_table_sha256 = " << o.hi_collision_table_sha256 << '\n';
     stream << "sz_maps = " << (o.sz_maps ? "true" : "false") << '\n';
     stream << "dispersion_map = " << (o.dispersion_map ? "true" : "false") << '\n';
+    stream << "max_product_mib = " << o.max_product_mib << '\n';
   }
   const InstrumentsConfig& in = extended.instruments;
   if (in.enabled) {
@@ -356,6 +359,34 @@ void validateExtendedPhysicsSectionsAfterNeutrinos(const SimulationConfig& confi
   requireSection(config.physics.thermochemistry_backend != ThermochemistryBackendMode::kLegacyCooling,
                  "observables need species-resolved composition lanes (n_HI, n_e) from a Part 2 thermochemistry "
                  "backend; the legacy cooling path carries no species and no value is substituted");
+  // Corrective pass 04 (A01-02): explicit output-size policy. The products
+  // are streamed (bounded RAM), but their on-disk size is the deck's choice;
+  // a deck whose epoch would exceed observables.max_product_mib is refused at
+  // admission instead of discovering an 8 TiB cube at run time. Checked
+  // 128-bit-free arithmetic: every factor is <= 2^32, products are bounded
+  // step by step against the limit.
+  requireSection(o.max_product_mib >= 1U, "observables.max_product_mib must be >= 1");
+  {
+    const long double n2 = static_cast<long double>(o.sightlines_per_side) * o.sightlines_per_side;
+    long double values = 0.0L;
+    if (o.lyman_alpha_forest) values += n2 * o.forest_pixels;
+    if (o.hi_cube) values += n2 * o.hi_channels;
+    if (o.sz_maps) values += 3.0L * n2;
+    if (o.dispersion_map) values += n2;
+    long double bytes = values * 8.0L;
+    const InstrumentsConfig& in = config.extended.instruments;
+    if (in.enabled && o.hi_cube && in.backend == InstrumentBackendConfig::kDirectRime) {
+      // Stations are not known before the layout is read; the per-baseline
+      // visibility volume is checked again by the run-time plan. Here: the
+      // per-baseline volume times one baseline (lower bound, never accepted
+      // as the final size by the runtime).
+      bytes += static_cast<long double>(in.time_steps) * o.hi_channels * 65.0L;
+    }
+    const long double limit = static_cast<long double>(o.max_product_mib) * 1048576.0L;
+    requireSection(bytes <= limit,
+                   "observables products of one epoch would occupy more than observables.max_product_mib MiB on "
+                   "disk; reduce sightlines/channels/pixels or raise the explicit limit");
+  }
   const bool cosmological = buildModePolicy(config.mode).cosmological_comoving_frame;
   if (o.lyman_alpha_forest) {
     requireSection(cosmological, "observables.lyman_alpha_forest needs a cosmological comoving run (Hubble velocity axis)");

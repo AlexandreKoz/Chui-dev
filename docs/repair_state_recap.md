@@ -1,5 +1,12 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-11-30 — extended physics corrective pass 04 (static, NOT RUN)
+
+Source-only corrective campaign against Independent Audit 03 on branch
+`claude/nifty-newton-tn5875` (base `64ba635`). See
+`docs/architecture/chui_extended_physics_corrective_pass04_state.md` for every changed anchor,
+authored test and blocker. Nothing was compiled or executed.
+
 ## 2026-11-11 — post-patch-58 final source closure (static, NOT RUN)
 
 Exact AMR leaf-tiling proof (`include/cosmosim/amr/amr_geometry_coverage.hpp`,

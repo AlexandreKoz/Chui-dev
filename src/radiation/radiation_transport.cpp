@@ -51,6 +51,89 @@ void transverse(int a, int& u, int& v) noexcept {
 
 }  // namespace
 
+RadiationTopology::BucketGrid RadiationTopology::bucketGrid(const core::RadiationMomentSoa& moments) {
+  BucketGrid grid;
+  if (moments.patches.empty()) return grid;
+  std::array<double, 3> lo{1e300, 1e300, 1e300};
+  std::array<double, 3> hi{-1e300, -1e300, -1e300};
+  std::array<double, 3> finest{1e300, 1e300, 1e300};
+  for (const core::RadiationPatchRecord& r : moments.patches) {
+    for (int d = 0; d < 3; ++d) {
+      const double extent = width(r, d) * dim(r, d);
+      lo[d] = std::min(lo[d], origin(r, d));
+      hi[d] = std::max(hi[d], origin(r, d) + extent);
+      finest[d] = std::min(finest[d], extent);
+    }
+  }
+  const double limit = std::max(64.0, 8.0 * static_cast<double>(moments.patches.size()));
+  std::array<double, 3> w = finest;
+  for (;;) {
+    double total = 1.0;
+    for (int d = 0; d < 3; ++d) total *= std::max(1.0, std::ceil((hi[d] - lo[d]) / w[d]));
+    if (total <= limit) break;
+    for (double& x : w) x *= 2.0;
+  }
+  grid.origin = lo;
+  grid.width = w;
+  for (int d = 0; d < 3; ++d) {
+    grid.count[d] = static_cast<std::uint32_t>(std::max(1.0, std::ceil((hi[d] - lo[d]) / w[d])));
+  }
+  return grid;
+}
+
+std::array<std::uint32_t, 6> RadiationTopology::bucketRange(const BucketGrid& grid,
+                                                            const core::RadiationPatchRecord& r) {
+  std::array<std::uint32_t, 6> range{};
+  for (int d = 0; d < 3; ++d) {
+    const double a = (origin(r, d) - grid.origin[d]) / grid.width[d];
+    const double b = (origin(r, d) + width(r, d) * dim(r, d) - grid.origin[d]) / grid.width[d];
+    const auto clamp = [&](double x) {
+      return static_cast<std::uint32_t>(std::clamp<double>(std::floor(x), 0.0, grid.count[d] - 1.0));
+    };
+    range[static_cast<std::size_t>(d)] = clamp(a);
+    range[static_cast<std::size_t>(d) + 3U] = clamp(std::nextafter(b, -1e300));
+  }
+  return range;
+}
+
+std::uint64_t RadiationTopology::constructionBytes(const core::RadiationMomentSoa& moments) {
+  const auto checked_add = [](std::uint64_t a, std::uint64_t b) {
+    if (b > std::numeric_limits<std::uint64_t>::max() - a) throw std::overflow_error("RT topology bytes overflow");
+    return a + b;
+  };
+  const auto checked_mul = [](std::uint64_t a, std::uint64_t b) {
+    if (b != 0U && a > std::numeric_limits<std::uint64_t>::max() / b) {
+      throw std::overflow_error("RT topology bytes overflow");
+    }
+    return a * b;
+  };
+  std::uint64_t ghosts = 0U;
+  std::uint64_t faces = 0U;
+  for (const core::RadiationPatchRecord& r : moments.patches) {
+    for (int a = 0; a < 3; ++a) {
+      int u = 0;
+      int v = 0;
+      transverse(a, u, v);
+      const std::uint64_t slab = checked_mul(dim(r, u), dim(r, v));
+      ghosts = checked_add(ghosts, checked_mul(4U, slab));
+      faces = checked_add(faces, checked_mul(2U, slab));
+    }
+  }
+  const BucketGrid grid = bucketGrid(moments);
+  std::uint64_t entries = 0U;
+  for (const core::RadiationPatchRecord& r : moments.patches) {
+    const auto range = bucketRange(grid, r);
+    entries = checked_add(entries, checked_mul(checked_mul(range[3] - range[0] + 1U, range[4] - range[1] + 1U),
+                                               range[5] - range[2] + 1U));
+  }
+  std::uint64_t bytes = checked_mul(moments.patches.size(), sizeof(RecordInfo));
+  bytes = checked_add(bytes, checked_mul(ghosts, sizeof(GhostSource)));
+  bytes = checked_add(bytes, checked_mul(faces, sizeof(std::uint64_t)));
+  bytes = checked_add(bytes, checked_mul(grid.buckets() + 1U, sizeof(std::uint32_t)));
+  bytes = checked_add(bytes, checked_mul(entries, sizeof(std::uint32_t)));
+  return bytes;
+}
+
 RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, const RadiationTransportSettings& s)
     : m_settings(s) {
   if (!moments.isConsistent()) throw std::invalid_argument("RadiationTopology: inconsistent radiation moments");
@@ -59,6 +142,32 @@ RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, co
     RecordInfo info;
     info.record = rec;
     m_records.push_back(info);
+  }
+  // A01-10 bucket index (two-pass CSR).
+  m_bucket_grid = bucketGrid(moments);
+  if (m_bucket_grid.buckets() > std::numeric_limits<std::uint32_t>::max() - 1U) {
+    throw std::overflow_error("RadiationTopology: bucket index exceeds 32-bit offsets");
+  }
+  m_bucket_offsets.assign(static_cast<std::size_t>(m_bucket_grid.buckets()) + 1U, 0U);
+  const auto bucket_id = [&](std::uint32_t i, std::uint32_t j, std::uint32_t k) {
+    return (static_cast<std::size_t>(k) * m_bucket_grid.count[1] + j) * m_bucket_grid.count[0] + i;
+  };
+  for (const RecordInfo& info : m_records) {
+    const auto range = bucketRange(m_bucket_grid, info.record);
+    for (std::uint32_t k = range[2]; k <= range[5]; ++k)
+      for (std::uint32_t j = range[1]; j <= range[4]; ++j)
+        for (std::uint32_t i = range[0]; i <= range[3]; ++i) ++m_bucket_offsets[bucket_id(i, j, k) + 1U];
+  }
+  for (std::size_t b = 1; b < m_bucket_offsets.size(); ++b) m_bucket_offsets[b] += m_bucket_offsets[b - 1U];
+  m_bucket_records.assign(m_bucket_offsets.back(), 0U);
+  {
+    std::vector<std::uint32_t> fill(m_bucket_offsets.begin(), m_bucket_offsets.end() - 1);
+    for (std::uint32_t ri = 0; ri < m_records.size(); ++ri) {
+      const auto range = bucketRange(m_bucket_grid, m_records[ri].record);
+      for (std::uint32_t k = range[2]; k <= range[5]; ++k)
+        for (std::uint32_t j = range[1]; j <= range[4]; ++j)
+          for (std::uint32_t i = range[0]; i <= range[3]; ++i) m_bucket_records[fill[bucket_id(i, j, k)]++] = ri;
+    }
   }
   const bool periodic = s.boundary == core::RtBoundaryConfig::kPeriodic;
   std::uint64_t cursor = 0U;
@@ -184,7 +293,17 @@ RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, co
 
 std::int64_t RadiationTopology::findContainingRecord(const std::array<double, 3>& p, int preferred_level) const {
   std::int64_t best = -1;
-  for (std::size_t i = 0; i < m_records.size(); ++i) {
+  if (m_records.empty()) return best;
+  std::array<std::uint32_t, 3> cell{};
+  for (int d = 0; d < 3; ++d) {
+    const double t = (p[d] - m_bucket_grid.origin[d]) / m_bucket_grid.width[d];
+    if (!(t >= 0.0) || t >= static_cast<double>(m_bucket_grid.count[d])) return best;
+    cell[static_cast<std::size_t>(d)] = static_cast<std::uint32_t>(t);
+  }
+  const std::size_t bucket =
+      (static_cast<std::size_t>(cell[2]) * m_bucket_grid.count[1] + cell[1]) * m_bucket_grid.count[0] + cell[0];
+  for (std::uint32_t e = m_bucket_offsets[bucket]; e < m_bucket_offsets[bucket + 1U]; ++e) {
+    const std::size_t i = m_bucket_records[e];
     const core::RadiationPatchRecord& r = m_records[i].record;
     bool inside = true;
     for (int d = 0; d < 3 && inside; ++d) {

@@ -93,9 +93,33 @@ class RadiationTopology {
   // Coarse faces whose neighbor is finer: (record, cell, axis, side) -> true.
   [[nodiscard]] bool faceIsCoarseFine(std::uint32_t record, std::uint32_t cell, int axis, int side) const;
   [[nodiscard]] std::size_t recordCount() const noexcept { return m_records.size(); }
+  // Corrective pass 04 (A01-10): exact retained bytes of a topology built
+  // for `moments` (records, ghost slabs, bucket index) plus an upper bound of
+  // the coarse/fine face keys, computed WITHOUT allocating, so the owner can
+  // admit it before construction (checked arithmetic).
+  [[nodiscard]] static std::uint64_t constructionBytes(const core::RadiationMomentSoa& moments);
 
  private:
   friend class RadiationLevelSolver;
+  // Bucket index (A01-10): uniform buckets over the record bounding box,
+  // bucket width = smallest record extent per axis (enlarged until the
+  // bucket count is <= max(64, 8 records)); CSR lists of the records that
+  // overlap each bucket. A point lookup scans one bucket instead of every
+  // record (the pass-01 O(P) scan made construction O(P x ghosts)).
+  struct BucketGrid {
+    std::array<double, 3> origin{};
+    std::array<double, 3> width{};
+    std::array<std::uint32_t, 3> count{1U, 1U, 1U};
+    [[nodiscard]] std::uint64_t buckets() const noexcept {
+      return static_cast<std::uint64_t>(count[0]) * count[1] * count[2];
+    }
+  };
+  [[nodiscard]] static BucketGrid bucketGrid(const core::RadiationMomentSoa& moments);
+  [[nodiscard]] static std::array<std::uint32_t, 6> bucketRange(const BucketGrid& grid,
+                                                                const core::RadiationPatchRecord& record);
+  BucketGrid m_bucket_grid;
+  std::vector<std::uint32_t> m_bucket_offsets;  // size buckets + 1
+  std::vector<std::uint32_t> m_bucket_records;
   struct RecordInfo {
     core::RadiationPatchRecord record{};
     std::array<std::uint64_t, 3> slab_offset{};  // into m_ghosts per axis (both sides, both layers)

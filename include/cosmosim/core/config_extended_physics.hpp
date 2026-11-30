@@ -95,6 +95,9 @@ struct ObservablesConfig {
   std::string hi_collision_table_sha256;
   bool sz_maps = false;
   bool dispersion_map = false;
+  // Corrective pass 04 (A01-02): explicit on-disk size limit of one epoch's
+  // products (MiB). Default 65536 MiB = 64 GiB.
+  std::uint32_t max_product_mib = 65536U;
   bool operator==(const ObservablesConfig&) const = default;
 };
 

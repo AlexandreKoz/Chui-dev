@@ -9,11 +9,13 @@
 #include "../support/test_require.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
 
 #include "cosmosim/cosmic_rays/cosmic_ray_sources.hpp"
+#include "cosmosim/cosmic_rays/cosmic_ray_spectral_two_moment.hpp"
 #include "cosmosim/cosmic_rays/cosmic_ray_spectrum.hpp"
 #include "cosmosim/cosmic_rays/cosmic_ray_transport.hpp"
 
@@ -280,9 +282,105 @@ void testLosses() {
   CHUI_REQUIRE(!cr::CrLossProvider(table).secondaryElectronSource().known());
 }
 
+// Corrective pass 04 (A01-12): realizability of bin moments; N = 0 with
+// E > 0 and means outside the bin are refused; a mean outside the configured
+// slope range is reconstructed EXACTLY (energy conserved, counted).
+void testBinRealizability() {
+  const double rest = cr::crSpeciesRestEnergyJ(cr::CrSpecies::kProton);
+  const double lo = 1.0;
+  const double hi = 3.0;
+  CHUI_REQUIRE(!cr::reconstructPowerLaw(lo, hi, 0.0, 1.0, rest, -10.0, 15.0).realizable);
+  const double t_lo = (std::sqrt(2.0) - 1.0) * rest;
+  const double t_hi = (std::sqrt(10.0) - 1.0) * rest;
+  CHUI_REQUIRE(!cr::crBinRealizable(lo, hi, 1.0, 0.5 * t_lo, rest));
+  CHUI_REQUIRE(!cr::crBinRealizable(lo, hi, 1.0, 1.5 * t_hi, rest));
+  CHUI_REQUIRE(cr::crBinRealizable(lo, hi, 1.0, 0.5 * (t_lo + t_hi), rest));
+  // Steep spectrum outside the configured [q_min, q_max] = [0, 4]: exact.
+  const double q = 9.0;
+  const double n = cr::powerLawNumber(lo, hi, q, 1.0);
+  const double e = cr::powerLawEnergy(lo, hi, q, 1.0, rest);
+  const auto bin = cr::reconstructPowerLaw(lo, hi, n, e, rest, 0.0, 4.0);
+  CHUI_REQUIRE(bin.realizable && bin.clamped);
+  CHUI_REQUIRE(closeRel(cr::powerLawEnergy(lo, hi, bin.q, bin.f0, rest), e, 1.0e-9));
+  CHUI_REQUIRE(closeRel(cr::powerLawNumber(lo, hi, bin.q, bin.f0), n, 1.0e-12));
+}
+
+// Corrective pass 04 (A01-12): spectral two-moment transport conserves
+// number and energy per bin on a periodic grid, keeps realizability, relaxes
+// to the per-bin diffusion limit, and a momentum-space step conserves number
+// with a closed ledger while the flux drift velocity is preserved.
+void testSpectralTwoMoment() {
+  cr::CrGrid grid;
+  grid.n = {64, 1, 1};
+  grid.dx = {1.0 / 64.0, 1.0, 1.0};
+  Medium m(grid.cells());
+  cr::CrSpectralTwoMomentSettings settings;
+  settings.spectrum.species = cr::CrSpecies::kProton;
+  settings.reduced_speed = 50.0;
+  settings.diffusion.kappa_reference = 1.0e-2;
+  settings.diffusion.p_reference = 1.0;
+  settings.diffusion.momentum_index = 0.5;
+  const auto grid_p = cr::CrMomentumGrid::logarithmic(0.5, 50.0, 4);
+  cr::CrSpectralTwoMomentState state(grid_p, settings, grid.cells(), nullptr);
+  CHUI_REQUIRE(cr::CrSpectralTwoMomentState::bytesFor(16, 256ULL * 256ULL * 256ULL) * 2ULL ==
+               32ULL * 1024ULL * 1024ULL * 1024ULL);  // 2 species x 16 bins x 8 lanes at 256^3 = 32 GiB
+  const double rest = cr::crSpeciesRestEnergyJ(cr::CrSpecies::kProton);
+  for (std::size_t b = 0; b < state.bins(); ++b) {
+    for (std::size_t c = 0; c < grid.cells(); ++c) {
+      const double x = (c + 0.5) / 64.0 - 0.5;
+      const double amp = 1.0 + std::exp(-x * x / (2.0 * 0.05 * 0.05));
+      const double f0 = amp * std::pow(grid_p.edges[b] / grid_p.edges[0], -4.5);
+      state.number(b)[c] = cr::powerLawNumber(grid_p.edges[b], grid_p.edges[b + 1U], 4.5, f0);
+      state.energy(b)[c] = cr::powerLawEnergy(grid_p.edges[b], grid_p.edges[b + 1U], 4.5, f0, rest);
+    }
+  }
+  std::vector<double> n0(state.bins());
+  std::vector<double> e0(state.bins());
+  for (std::size_t b = 0; b < state.bins(); ++b) {
+    for (std::size_t c = 0; c < grid.cells(); ++c) {
+      n0[b] += state.number(b)[c];
+      e0[b] += state.energy(b)[c];
+    }
+  }
+  cr::CrSpectralTwoMomentReport report;
+  CHUI_REQUIRE(cr::advanceSpectralTwoMomentSpatial(grid, state, m.view(), 0.02, report));
+  CHUI_REQUIRE(state.realizable());
+  for (std::size_t b = 0; b < state.bins(); ++b) {
+    double n1 = 0.0;
+    double e1 = 0.0;
+    for (std::size_t c = 0; c < grid.cells(); ++c) {
+      n1 += state.number(b)[c];
+      e1 += state.energy(b)[c];
+    }
+    CHUI_REQUIRE(closeRel(n1, n0[b], 1.0e-12) && closeRel(e1, e0[b], 1.0e-12));
+  }
+  // Higher-momentum bins diffuse faster (kappa ~ p^0.5): the central peak of
+  // the top bin decays more than that of the bottom bin.
+  const auto peak_ratio = [&](std::size_t b) {
+    return state.number(b)[32] / (state.number(b)[0] > 0.0 ? state.number(b)[0] : 1.0);
+  };
+  CHUI_REQUIRE(peak_ratio(state.bins() - 1U) < peak_ratio(0));
+  // Momentum space: adiabatic compression conserves number inside the grid
+  // up to the ledgered boundary fluxes and keeps F/M per bin.
+  cr::CrMomentumRate rate;
+  rate.adiabatic_coefficient = 0.01;
+  cr::CrSpectralLedger ledger;
+  double before = 0.0;
+  for (std::size_t b = 0; b < state.bins(); ++b) before += state.number(b)[10];
+  const std::array<double, 3> drift_before{state.numberFlux(1)[10][0] / state.number(1)[10], 0.0, 0.0};
+  CHUI_REQUIRE(cr::advanceSpectralTwoMomentMomentum(state, 10, rate, 0.1, ledger));
+  double after = 0.0;
+  for (std::size_t b = 0; b < state.bins(); ++b) after += state.number(b)[10];
+  CHUI_REQUIRE(closeRel(after + ledger.number_lost_high - ledger.number_lost_low, before, 1.0e-12));
+  CHUI_REQUIRE(closeRel(state.numberFlux(1)[10][0] / state.number(1)[10], drift_before[0], 1.0e-12) ||
+               std::abs(drift_before[0]) < 1.0e-300);
+}
+
 }  // namespace
 
 int main() {
+  testBinRealizability();
+  testSpectralTwoMoment();
   testAdvection();
   testFieldAlignedDiffusion();
   testMonotonicity();

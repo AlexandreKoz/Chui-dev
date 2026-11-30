@@ -8,6 +8,9 @@
 
 #include <cmath>
 #include <complex>
+#include <fstream>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "cosmosim/core/constants.hpp"
@@ -154,9 +157,121 @@ void testPolarUvw() {
   CHUI_REQUIRE(closeAbs(std::hypot(a[0], a[1]), 50.0, 1e-12) && closeAbs(std::hypot(b[0], b[1]), 50.0, 1e-12));
 }
 
+// Corrective pass 04 (A01-02): streamed sky + channel batches reproduce the
+// resident solver; channel batch size changes no value (bitwise), component
+// batches change summation order only.
+void testStreamedRimeEquivalence() {
+  std::vector<in::Station> st = twoStations(120.0);
+  in::Station c;
+  c.name = "C";
+  c.enu_m = {30.0, 75.0, 0.0};
+  st.push_back(c);
+  in::ObservationSettings s;
+  s.integration_s = 60.0;
+  s.time_steps = 2;
+  s.frequencies = cosmosim::spectral::FrequencyAxis::uniform(1.40e9, 1.42e9, 5, 2);
+  std::vector<in::SkyComponent> sky(7);
+  for (std::size_t i = 0; i < sky.size(); ++i) {
+    sky[i].l = 1.0e-3 * static_cast<double>(i);
+    sky[i].m = -5.0e-4 * static_cast<double>(i);
+    for (std::size_t ch = 0; ch < 5U; ++ch) {
+      sky[i].stokes_per_channel.push_back({1.0 + 0.1 * static_cast<double>(i * ch), 0.0, 0.0, 0.0});
+    }
+  }
+  const auto resident = run(st, sky, s);
+  in::SkyBatchProvider provider;
+  provider.component_count = sky.size();
+  provider.fill = [&sky](std::size_t k0, std::size_t k1, std::size_t c0, std::size_t c1, std::vector<in::SkyComponent>& out) {
+    for (std::size_t k = k0; k < k1; ++k) {
+      in::SkyComponent comp{sky[k].l, sky[k].m, {}};
+      comp.stokes_per_channel.assign(sky[k].stokes_per_channel.begin() + static_cast<std::ptrdiff_t>(c0),
+                                     sky[k].stokes_per_channel.begin() + static_cast<std::ptrdiff_t>(c1));
+      out.push_back(comp);
+    }
+  };
+  const auto streamed = [&](std::size_t channel_batch, std::size_t component_batch) {
+    std::vector<in::VisibilityBatch> out;
+    (void)in::simulateVisibilitiesDirectStreamed(st, provider, s, in::RimeBatchPolicy{channel_batch, component_batch},
+                                                 [&out](const in::VisibilityBatch& b) { out.push_back(b); });
+    return out;
+  };
+  const auto one = streamed(1, 3);
+  const auto two = streamed(2, 3);
+  for (const auto* variant : {&one, &two}) {
+    for (const in::VisibilityBatch& b : *variant) {
+      const in::VisibilityBatch& ref = resident[b.time_index];
+      for (std::size_t bl = 0; bl < b.baselines.size(); ++bl) {
+        for (std::size_t ch = 0; ch < b.channel_count; ++ch) {
+          for (std::size_t q = 0; q < 4U; ++q) {
+            const auto x = b.data[bl * b.channel_count + ch][q];
+            const auto y = ref.data[bl * 5U + b.channel_begin + ch][q];
+            CHUI_REQUIRE(std::abs(x - y) <= 1.0e-12 * std::max(1.0, std::abs(y)));
+          }
+        }
+      }
+    }
+  }
+  // Channel batching is exact (same component batches, same order).
+  const auto five = streamed(5, 3);
+  for (const in::VisibilityBatch& b : one) {
+    const in::VisibilityBatch& f = five[b.time_index];
+    for (std::size_t bl = 0; bl < b.baselines.size(); ++bl) {
+      for (std::size_t q = 0; q < 4U; ++q) CHUI_REQUIRE(b.data[bl][q] == f.data[bl * 5U + b.channel_begin][q]);
+    }
+  }
+}
+
+// Corrective pass 04 (A01-03): multichannel single-file OSKAR export is
+// refused; the spectral export keeps disjoint line channels separate.
+void testOskarSpectralExport() {
+  const auto st = twoStations(100.0);
+  std::vector<in::SkyComponent> sky(2);
+  sky[0].l = 1.0e-3;
+  sky[0].stokes_per_channel = {{2.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0}};
+  sky[1].m = 1.0e-3;
+  sky[1].stokes_per_channel = {{0.0, 0.0, 0.0, 0.0}, {3.0, 0.0, 0.0, 0.0}};
+  bool refused = false;
+  try {
+    in::exportOskarInputs("pass04_oskar_single", st, sky, 0.0, 0.0, 0.0, 0.0, 1.4e9);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);
+  in::SkyBatchProvider provider;
+  provider.component_count = sky.size();
+  provider.fill = [&sky](std::size_t k0, std::size_t k1, std::size_t c0, std::size_t c1, std::vector<in::SkyComponent>& out) {
+    for (std::size_t k = k0; k < k1; ++k) {
+      in::SkyComponent comp{sky[k].l, sky[k].m, {}};
+      comp.stokes_per_channel.assign(sky[k].stokes_per_channel.begin() + static_cast<std::ptrdiff_t>(c0),
+                                     sky[k].stokes_per_channel.begin() + static_cast<std::ptrdiff_t>(c1));
+      out.push_back(comp);
+    }
+  };
+  in::OskarObservationMetadata meta;
+  meta.integration_s = 10.0;
+  meta.time_steps = 1;
+  meta.frequencies = cosmosim::spectral::FrequencyAxis({1.40e9, 1.41e9, 1.42e9}, 1);
+  in::exportOskarSpectralInputs("pass04_oskar_spectral", st, provider, meta, in::RimeBatchPolicy{1, 1});
+  const auto rows = [](const char* path) {
+    std::ifstream f(path);
+    std::string line;
+    std::vector<std::string> out;
+    while (std::getline(f, line)) {
+      if (!line.empty() && line[0] != '#') out.push_back(line);
+    }
+    return out;
+  };
+  const auto ch0 = rows("pass04_oskar_spectral/sky_model_ch0.osm");
+  const auto ch1 = rows("pass04_oskar_spectral/sky_model_ch1.osm");
+  CHUI_REQUIRE(ch0.size() == 1U && ch1.size() == 1U);
+  CHUI_REQUIRE(ch0[0].find(" 2 ") != std::string::npos && ch1[0].find(" 3 ") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
+  testStreamedRimeEquivalence();
+  testOskarSpectralExport();
   testPhaseCentre();
   testPhaseSign();
   testBandwidthSmearing();

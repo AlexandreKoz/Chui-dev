@@ -159,6 +159,8 @@ MhdRuntimeBridge::MhdRuntimeBridge(const core::SimulationConfig& config,
     throw std::invalid_argument("MHD_UNSUPPORTED_PHYSICS: " + refusal);
   }
   m_policy = mhd::mhdNumericsPolicyFromConfig(config.mhd);
+  m_temperature_dependent_coefficients = config.mhd.nonideal.enabled &&
+      config.mhd.nonideal.coefficient_provider == core::MhdCoefficientProviderConfigMode::kTable;
   if (config.mhd.nonideal.enabled) {
     // Pass 05 (M05-04/M03-04): the HDF5 table (axes, three coefficient and
     // three B->0 tables, string axes, largest read buffer) is admitted from
@@ -220,6 +222,25 @@ mhd::MhdLevelAdvanceOptions MhdRuntimeBridge::advanceOptions() const {
 }
 
 void MhdRuntimeBridge::setCompositionTransport(bool enabled) {
+  // Corrective pass 04 (A03-04): a temperature-dependent coefficient table
+  // samples T = mu m_p P / (k_B rho) with the Part-1 REFERENCE mean molecular
+  // weight bound at construction, while an active composition sidecar
+  // (Part-2 thermochemistry, ionization) gives every cell its own mu and the
+  // gas thermodynamic refresh already uses that cell-local mu. The two
+  // temperatures disagree for ionized/molecular gas, so the coefficient table
+  // would be sampled at the wrong (rho, T) point. Until the cell-local mu is
+  // carried through the MHD primitive cache including ghosts, the exact
+  // combination is refused (the flag is collective, so every rank refuses
+  // together, before any mutation). Constant coefficients do not depend on T
+  // and stay admitted.
+  if (enabled && m_temperature_dependent_coefficients) {
+    fail("admission",
+         "MHD_UNSUPPORTED_PHYSICS: mhd_nonideal.coefficient_provider=table samples "
+         "temperature with the reference mean molecular weight, but the active gas composition "
+         "makes mu cell-local; temperature-dependent coefficients with composition are refused "
+         "until the authoritative cell-local mu is routed into the coefficient evaluation "
+         "(audit A03-04)");
+  }
   if (enabled == m_composition_transport) {
     return;
   }
@@ -1581,6 +1602,47 @@ void copyFaces(const core::MagneticFaceSoa& soa, std::size_t record, mhd::MhdFac
   return std::nullopt;
 }
 
+// Corrective pass 04 (A03-02): retained capacity of the authoritative
+// magnetic face SoA, measured exactly as core::collectSimulationMemoryReport
+// accounts it (capacity x element size of the three face lanes and records).
+[[nodiscard]] std::uint64_t magneticFaceOwnedBytes(const core::MagneticFaceSoa& faces) {
+  const std::uint64_t lanes = checkedBytesMultiply(
+      static_cast<std::uint64_t>(faces.face_flux_x_comoving.capacity()) +
+          static_cast<std::uint64_t>(faces.face_flux_y_comoving.capacity()) +
+          static_cast<std::uint64_t>(faces.face_flux_z_comoving.capacity()),
+      sizeof(double), "magnetic face lane capacity");
+  const std::uint64_t records = checkedBytesMultiply(
+      static_cast<std::uint64_t>(faces.patches.capacity()), sizeof(core::MagneticFacePatchRecord),
+      "magnetic face record capacity");
+  return core::checkedMemoryBytesAdd(lanes, records, "magnetic face owned capacity");
+}
+
+// Corrective pass 04 (A03-02): hand the committed replacement layout to the
+// process baseline at the single magnetic commit point. The gas AMR owner has
+// already reconciled its own (gas/composition) retained growth; this moves
+// the magnetic old -> new capacity change in the same governor lock and
+// releases the layout lease, so the baseline is neither understated (second
+// refine of the same plan) nor double counted.
+void commitMagneticCandidate(core::SimulationState& state, core::MagneticFaceSoa&& candidate,
+                             core::MemoryGovernor* governor, core::MemoryReservation& layout) {
+  const std::uint64_t old_owned = magneticFaceOwnedBytes(state.magnetic_faces);
+  const std::uint64_t new_owned = magneticFaceOwnedBytes(candidate);
+  std::uint64_t baseline = 0U;
+  if (governor != nullptr) {
+    baseline = governor->snapshot().baseline_owned_bytes;
+    if (baseline < old_owned) {
+      throw std::logic_error(
+          "magnetized regrid: process baseline does not contain the live magnetic face capacity");
+    }
+    baseline = core::checkedMemoryBytesAdd(baseline - old_owned, new_owned,
+                                           "magnetized regrid retained magnetic baseline");
+  }
+  state.magnetic_faces = std::move(candidate);  // nothrow vector moves
+  if (governor != nullptr && layout.valid() && layout.committed()) {
+    layout.reconcileBaselineOwnedAndRelease(baseline);
+  }
+}
+
 }  // namespace
 
 std::vector<amr::PatchDescriptor> MhdRuntimeBridge::remoteLeafDescriptors() const {
@@ -1617,6 +1679,14 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
   if (plan.required_patch_ids > window.patch_id_count ||
       plan.required_gas_cell_ids > window.gas_cell_id_count) {
     fail("regrid", "regrid plan exceeds its identity window");
+  }
+  // Corrective pass 04 (A03-01/A03-02): the gas AMR owner and the magnetic
+  // owner must account against ONE process governor, otherwise the magnetic
+  // retained capacity is invisible to the gas baseline guard.
+  if (m_governor == nullptr || options.regrid_memory_governor != m_governor) {
+    fail("regrid",
+         "magnetized regrid requires the bridge and ProductionAmrHydroOptions to share the "
+         "process MemoryGovernor");
   }
   // Lattice of the bound hierarchy (bind precedes every regrid: the
   // magnetized kHydroUpdate of this step bound it).
@@ -1757,6 +1827,9 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
       }
       core::MagneticFaceSoa candidate =
           mhd::replaceMagneticFacePatches(state.magnetic_faces, removed, inserted);
+      if (magneticFaceOwnedBytes(candidate) > layout_reservation.bytes()) {
+        fail("regrid", "replacement magnetic layout capacity exceeds its admitted bound");
+      }
       double magnetic_after = 0.0;  // net magnetic energy change of the operation
       const double parent_volume = parent_geometry.cellVolume();
       for (std::size_t cell = 0; cell < parent_cells; ++cell) {
@@ -1765,9 +1838,10 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
       // Gas operation (atomic candidate commit inside the AMR owner).
       const auto diagnostics = amr::refineProductionPatchInSimulationState(
           state, target, next_patch_id, next_gas_cell_id, options);
-      // Commit point: noexcept move, then noexcept thermal reallocation of
-      // every child cell (children copy the parent state piecewise-constantly).
-      state.magnetic_faces = std::move(candidate);
+      // Commit point: noexcept move with the A03-02 baseline handoff, then
+      // noexcept thermal reallocation of every child cell (children copy the
+      // parent state piecewise-constantly).
+      commitMagneticCandidate(state, std::move(candidate), m_governor, layout_reservation);
       for (std::size_t c = 0; c < 8U; ++c) {
         const auto child_row = statePatchRow(state, next_patch_id + c);
         if (!child_row.has_value()) {
@@ -1876,9 +1950,12 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
     }
     core::MagneticFaceSoa candidate =
         mhd::replaceMagneticFacePatches(state.magnetic_faces, removed, inserted);
+    if (magneticFaceOwnedBytes(candidate) > layout_reservation.bytes()) {
+      fail("regrid", "replacement magnetic layout capacity exceeds its admitted bound");
+    }
     const auto diagnostics = amr::derefineProductionPatchInSimulationState(
         state, target, next_gas_cell_id, options);
-    state.magnetic_faces = std::move(candidate);
+    commitMagneticCandidate(state, std::move(candidate), m_governor, layout_reservation);
     if (const auto parent_row = statePatchRow(state, target.patch_id); parent_row.has_value()) {
       const std::uint32_t first = state.patches.first_cell[*parent_row];
       for (std::size_t cell = 0; cell < parent_cells; ++cell) {

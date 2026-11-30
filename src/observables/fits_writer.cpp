@@ -10,7 +10,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
+#include <system_error>
 
 namespace cosmosim::observables {
 namespace {
@@ -70,13 +72,20 @@ constexpr std::size_t k_block = 2880U;
 }  // namespace
 
 std::string fitsHeader(const FitsImage& image) {
+  return fitsHeaderForCount(image, image.data.size());
+}
+
+std::string fitsHeaderForCount(const FitsImage& image, std::uint64_t value_count) {
   if (image.axes.empty() || image.axes.size() > 4U) throw std::invalid_argument("FITS image needs 1-4 axes");
-  std::size_t count = 1;
+  std::uint64_t count = 1;
   for (const FitsAxis& a : image.axes) {
     if (a.length == 0U) throw std::invalid_argument("FITS axis length must be > 0");
+    if (count > std::numeric_limits<std::uint64_t>::max() / a.length) {
+      throw std::overflow_error("FITS axis product overflows uint64");
+    }
     count *= a.length;
   }
-  if (count != image.data.size()) throw std::invalid_argument("FITS data size does not match the axes");
+  if (count != value_count) throw std::invalid_argument("FITS data size does not match the axes");
   std::string header;
   header += logicalCard("SIMPLE", true);
   header += integerCard("BITPIX", -64);
@@ -108,6 +117,88 @@ std::string fitsHeader(const FitsImage& image) {
   header += pad80("END");
   header.resize((header.size() + k_block - 1U) / k_block * k_block, ' ');
   return header;
+}
+
+namespace {
+
+[[nodiscard]] std::uint64_t byteSwap64(std::uint64_t bits) noexcept {
+  if constexpr (std::endian::native == std::endian::little) {
+    bits = ((bits & 0x00000000000000FFULL) << 56U) | ((bits & 0x000000000000FF00ULL) << 40U) |
+           ((bits & 0x0000000000FF0000ULL) << 24U) | ((bits & 0x00000000FF000000ULL) << 8U) |
+           ((bits & 0x000000FF00000000ULL) >> 8U) | ((bits & 0x0000FF0000000000ULL) >> 24U) |
+           ((bits & 0x00FF000000000000ULL) >> 40U) | ((bits & 0xFF00000000000000ULL) >> 56U);
+  }
+  return bits;
+}
+
+}  // namespace
+
+FitsStreamWriter::FitsStreamWriter(std::string path, const FitsImage& header_only)
+    : m_path(std::move(path)), m_partial(m_path + ".partial") {
+  std::uint64_t count = 1;
+  for (const FitsAxis& a : header_only.axes) {
+    if (a.length == 0U) throw std::invalid_argument("FITS axis length must be > 0");
+    if (count > std::numeric_limits<std::uint64_t>::max() / a.length) {
+      throw std::overflow_error("FITS axis product overflows uint64");
+    }
+    count *= a.length;
+  }
+  const std::string header = fitsHeaderForCount(header_only, count);
+  m_expected = count;
+  m_header_bytes = header.size();
+  m_out.open(m_partial, std::ios::binary | std::ios::trunc);
+  if (!m_out) throw std::runtime_error("cannot open FITS output '" + m_partial + "'");
+  m_out.write(header.data(), static_cast<std::streamsize>(header.size()));
+  if (!m_out) throw std::runtime_error("FITS header write failed for '" + m_partial + "'");
+}
+
+FitsStreamWriter::~FitsStreamWriter() {
+  if (!m_finished) {
+    m_out.close();
+    std::error_code ignored;
+    std::filesystem::remove(m_partial, ignored);
+  }
+}
+
+void FitsStreamWriter::append(std::span<const double> values) {
+  if (m_finished) throw std::logic_error("FITS stream already finished");
+  if (values.size() > m_expected - m_written) throw std::length_error("FITS stream exceeds its declared axes");
+  for (const double v : values) {
+    const std::uint64_t bits = byteSwap64(std::bit_cast<std::uint64_t>(v));
+    char bytes[8];
+    std::memcpy(bytes, &bits, 8U);
+    m_out.write(bytes, 8);
+  }
+  m_written += values.size();
+  if (!m_out) throw std::runtime_error("FITS stream write failed for '" + m_partial + "'");
+}
+
+void FitsStreamWriter::finish() {
+  if (m_finished) return;
+  if (m_written != m_expected) throw std::logic_error("FITS stream finished with a short data unit");
+  const std::uint64_t data_bytes = m_written * 8U;
+  const std::size_t pad = static_cast<std::size_t>((k_block - data_bytes % k_block) % k_block);
+  const std::string zeros(pad, '\0');
+  m_out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+  m_out.close();
+  if (!m_out) throw std::runtime_error("FITS stream close failed for '" + m_partial + "'");
+  std::filesystem::rename(m_partial, m_path);
+  m_finished = true;
+}
+
+void readFitsDoubles(const std::string& path, std::uint64_t header_bytes, std::uint64_t first,
+                     std::span<double> out) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw std::runtime_error("cannot open FITS product '" + path + "'");
+  in.seekg(static_cast<std::streamoff>(header_bytes + first * 8U));
+  for (double& v : out) {
+    char bytes[8];
+    in.read(bytes, 8);
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, bytes, 8U);
+    v = std::bit_cast<double>(byteSwap64(bits));
+  }
+  if (!in) throw std::runtime_error("FITS read beyond the data unit of '" + path + "'");
 }
 
 void writeFitsImage(const std::string& path, const FitsImage& image) {
