@@ -256,12 +256,21 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
   const std::uint64_t headroom = governor != nullptr ? governor->snapshot().headroom_bytes
                                                      : std::numeric_limits<std::uint64_t>::max();
   const ObservableMemoryPlan plan = planObservableMemory(m_config, max_segments, stations.size(), headroom);
+  // The science accessor keeps one cell-volume lane (rows x 8 B) for the
+  // epoch; it coexists with every phase of the plan.
+  const std::uint64_t epoch_bytes =
+      add(plan.peak_bytes, mul(state.cells.size(), sizeof(double), "science accessor volumes"), "observables epoch");
   core::MemoryReservation reservation;
   if (governor != nullptr) {
-    reservation = governor->reserve(core::MemoryClass::kDiagnostic, plan.peak_bytes, "observables.pipeline_epoch");
+    if (epoch_bytes > headroom) {
+      throw std::runtime_error("observables: epoch needs " + std::to_string(epoch_bytes) +
+                               " bytes but the governed headroom is " + std::to_string(headroom) +
+                               " bytes; refused before allocation");
+    }
+    reservation = governor->reserve(core::MemoryClass::kDiagnostic, epoch_bytes, "observables.pipeline_epoch");
     reservation.commit();
   }
-  report.admitted_peak_bytes = plan.peak_bytes;
+  report.admitted_peak_bytes = epoch_bytes;
   report.rows_per_batch = plan.rows_per_batch;
   report.visibility_channel_batch = plan.visibility_channel_batch;
 
