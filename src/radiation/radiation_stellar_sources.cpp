@@ -272,6 +272,14 @@ StellarRadiationSourceReport buildStellarRadiationSources(const core::Simulation
     const double age0 = in.background->cosmicTimeIntervalSi(a_form, a_start) / year_s;
     const double age1 = in.background->cosmicTimeIntervalSi(a_form, in.scale_factor_end) / year_s;
     const double z = state.star_particles.metallicity_mass_fraction[s];
+    // A01-11 Z = 0 policy: the SSP provider interpolates in log Z over its
+    // positive grid only; a zero-metallicity (Pop III) population has no
+    // provider and is refused explicitly, never clamped to the lowest Z.
+    if (!(z > 0.0)) {
+      throw std::runtime_error(
+          "stellar RT source with metallicity Z = 0: the SSP group table covers Z > 0 only (no Pop III provider); "
+          "refused");
+    }
     const double mass_msun = state.star_particles.birth_mass_code[s] * msun_per_code_mass;
     const std::uint32_t p = state.star_particles.particle_index[s];
     const std::array<double, 3> x = box.wrap({state.particles.position_x_comoving[p], state.particles.position_y_comoving[p],

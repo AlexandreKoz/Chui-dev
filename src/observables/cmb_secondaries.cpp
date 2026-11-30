@@ -71,6 +71,23 @@ double CmbSpectraTable::clTT(double l) const {
   return (1.0 - t) * cl_tt[lo] + t * cl_tt[hi];
 }
 
+namespace {
+
+[[nodiscard]] double interpolateCl(const CmbSpectraTable& table, const std::vector<double>& cl, double l) {
+  if (!(l >= table.ell.front()) || !(l <= table.ell.back())) throw std::out_of_range("multipole outside the C_l table");
+  const auto it = std::upper_bound(table.ell.begin(), table.ell.end(), l);
+  std::size_t hi = static_cast<std::size_t>(std::distance(table.ell.begin(), it));
+  hi = std::clamp<std::size_t>(hi, 1U, table.ell.size() - 1U);
+  const std::size_t lo = hi - 1U;
+  const double t = (l - table.ell[lo]) / (table.ell[hi] - table.ell[lo]);
+  return (1.0 - t) * cl[lo] + t * cl[hi];
+}
+
+}  // namespace
+
+double CmbSpectraTable::clEE(double l) const { return interpolateCl(*this, cl_ee, l); }
+double CmbSpectraTable::clTE(double l) const { return interpolateCl(*this, cl_te, l); }
+
 CmbSpectraTable parseCmbSpectraTable(const std::string& bytes, const std::string& origin) {
   CmbSpectraTable table;
   std::map<std::string, std::string> meta;
@@ -113,6 +130,18 @@ CmbSpectraTable parseCmbSpectraTable(const std::string& bytes, const std::string
       throw std::runtime_error("C_l table '" + origin + "': ell must start at >= 1 and increase");
     }
     const double factor = norm == "dl" ? 2.0 * k::k_pi / (l * (l + 1.0)) : 1.0;
+    // Corrective pass 04 (A01-13): every row must be a valid covariance:
+    // finite, C_TT >= 0, C_EE >= 0 and C_TE^2 <= C_TT C_EE (positive
+    // semidefinite 2x2), which also keeps linear interpolation admissible
+    // (a convex combination of PSD matrices is PSD).
+    const double tt = r[1];
+    const double ee = r[2];
+    const double te = r[3];
+    if (!std::isfinite(tt) || !std::isfinite(ee) || !std::isfinite(te) || tt < 0.0 || ee < 0.0 ||
+        te * te > tt * ee * (1.0 + 1.0e-12)) {
+      throw std::runtime_error("C_l table '" + origin + "': row at ell = " + std::to_string(l) +
+                               " is not a positive semidefinite TT/EE/TE covariance");
+    }
     table.ell.push_back(l);
     table.cl_tt.push_back(r[1] * factor);
     table.cl_ee.push_back(r[2] * factor);
@@ -121,6 +150,79 @@ CmbSpectraTable parseCmbSpectraTable(const std::string& bytes, const std::string
   if (table.ell.size() < 2U) throw std::runtime_error("C_l table '" + origin + "': needs >= 2 rows");
   table.sha256 = core::internal::sha256Hex(bytes);
   return table;
+}
+
+FlatSkyPolarizedMaps correlatedPrimaryRealizationFlatSky(const CmbSpectraTable& table, std::size_t n, double side,
+                                                         std::uint64_t seed) {
+  if (!spectral::isPowerOfTwo(n) || !(side > 0.0)) throw std::invalid_argument("flat-sky map needs n = 2^m, side > 0");
+  const double area = side * side;
+  std::vector<std::complex<double>> at(n * n, {0.0, 0.0});
+  std::vector<std::complex<double>> aq(n * n, {0.0, 0.0});
+  std::vector<std::complex<double>> au(n * n, {0.0, 0.0});
+  for (std::size_t iy = 0; iy < n; ++iy) {
+    for (std::size_t ix = 0; ix < n; ++ix) {
+      const long mx = spectral::fftFrequencyIndex(ix, n);
+      const long my = spectral::fftFrequencyIndex(iy, n);
+      if (mx == 0 && my == 0) continue;
+      const std::size_t cx = (n - ix) % n;
+      const std::size_t cy = (n - iy) % n;
+      const bool self = cx == ix && cy == iy;
+      const bool canonical = self || iy < cy || (iy == cy && ix < cx);
+      if (!canonical) continue;
+      const double lx = 2.0 * k::k_pi / side * static_cast<double>(mx);
+      const double ly = 2.0 * k::k_pi / side * static_cast<double>(my);
+      const double l = std::sqrt(lx * lx + ly * ly);
+      const double tt = table.clTT(l);
+      const double ee = table.clEE(l);
+      const double te = table.clTE(l);
+      // Cholesky of the PSD 2x2 covariance (tt = 0 handled: no T, E free).
+      const double c11 = std::sqrt(tt);
+      const double c21 = tt > 0.0 ? te / c11 : 0.0;
+      const double c22 = std::sqrt(std::max(ee - c21 * c21, 0.0));
+      const double phi = std::atan2(ly, lx);
+      const double cos2 = std::cos(2.0 * phi);
+      const double sin2 = std::sin(2.0 * phi);
+      const std::uint64_t stream = static_cast<std::uint64_t>(iy * n + ix);
+      if (self) {
+        const double g1 = gaussian(seed, stream, 0U);
+        const double g2 = gaussian(seed, stream, 2U);
+        const double norm = std::sqrt(area);
+        const double e = norm * (c21 * g1 + c22 * g2);
+        at[iy * n + ix] = {norm * c11 * g1, 0.0};
+        aq[iy * n + ix] = {e * cos2, 0.0};
+        au[iy * n + ix] = {e * sin2, 0.0};
+      } else {
+        const std::complex<double> g1(gaussian(seed, stream, 0U), gaussian(seed, stream, 1U));
+        const std::complex<double> g2(gaussian(seed, stream, 2U), gaussian(seed, stream, 3U));
+        const double norm = std::sqrt(0.5 * area);
+        const std::complex<double> e = norm * (c21 * g1 + c22 * g2);
+        at[iy * n + ix] = norm * c11 * g1;
+        aq[iy * n + ix] = e * cos2;
+        au[iy * n + ix] = e * sin2;
+        // phi(-l) = phi(l) + pi leaves cos 2phi and sin 2phi unchanged, so
+        // Hermitian symmetry of Q and U follows from that of E.
+        at[cy * n + cx] = std::conj(at[iy * n + ix]);
+        aq[cy * n + cx] = std::conj(aq[iy * n + ix]);
+        au[cy * n + cx] = std::conj(au[iy * n + ix]);
+      }
+    }
+  }
+  FlatSkyPolarizedMaps out;
+  const double scale = static_cast<double>(n * n) / area;
+  const auto finish = [&](std::vector<std::complex<double>>& modes, FlatSkyMap& map) {
+    spectral::fft2d(modes, n, true);
+    map.n = n;
+    map.side_rad = side;
+    map.values.resize(n * n);
+    for (std::size_t i = 0; i < n * n; ++i) map.values[i] = scale * modes[i].real();
+  };
+  finish(at, out.t);
+  finish(aq, out.q);
+  finish(au, out.u);
+  out.provenance = "primary_gaussian_TQU;cholesky_TT_TE_EE;B=0;table_sha256=" + table.sha256 + ";source=" +
+                   table.source_code + " " + table.source_version + ";spectra=" +
+                   (table.lensed ? "lensed_spectra_gaussian_field_not_a_lensed_realization" : "unlensed");
+  return out;
 }
 
 FlatSkyMap gaussianRealizationFlatSky(const CmbSpectraTable& table, std::size_t n, double side, std::uint64_t seed) {

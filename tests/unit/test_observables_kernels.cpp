@@ -368,6 +368,34 @@ void testForestEnsembleEstimator() {
   CHUI_REQUIRE(!none.power_defined && none.power_m_per_s.empty());
 }
 
+// Corrective pass 04 (A01-13): covariance admission and correlated T/Q/U.
+void testCorrelatedPrimaryRealization() {
+  const std::string header =
+      "# schema: chui_cmb_cl_v1\n# units: muK2\n# normalization: cl\n# columns: ell TT EE TE\n"
+      "# source_code: synthetic\n# source_version: 0\n# lensed: no\n";
+  bool refused = false;
+  try {
+    (void)o::parseCmbSpectraTable(header + "1 1.0 1.0 2.0\n1000000 1.0 1.0 0.5\n", "bad");
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);  // |TE| > sqrt(TT EE)
+  const auto table = o::parseCmbSpectraTable(header + "1 2.0 1.0 1.2\n1000000 2.0 1.0 1.2\n", "good");
+  const std::size_t n = 64;
+  const double side = 0.05;
+  const auto maps = o::correlatedPrimaryRealizationFlatSky(table, n, side, 7U);
+  const auto t_only = o::gaussianRealizationFlatSky(table, n, side, 7U);
+  for (std::size_t i = 0; i < n * n; ++i) CHUI_REQUIRE(closeRel(maps.t.values[i], t_only.values[i], 1.0e-12) ||
+                                                       std::abs(maps.t.values[i]) < 1.0e-300);
+  // Variance of Q + U carries C_EE over all modes (B = 0): <Q^2 + U^2> = C_EE (n^2-1)/A.
+  double qu = 0.0;
+  for (std::size_t i = 0; i < n * n; ++i) {
+    qu += (maps.q.values[i] * maps.q.values[i] + maps.u.values[i] * maps.u.values[i]) / (n * n);
+  }
+  CHUI_REQUIRE(closeRel(qu, 1.0 * (n * n - 1.0) / (side * side), 0.1));
+  CHUI_REQUIRE(maps.provenance.find("unlensed") != std::string::npos);
+}
+
 // Corrective pass 04 (A01-13): kSZ screening, optically thin limit.
 void testKszScreening() {
   std::vector<o::SzSegment> thin(1);
@@ -460,6 +488,7 @@ int main() {
   testChannelIntegratedNarrowLine();
   testForestEnsembleEstimator();
   testKszScreening();
+  testCorrelatedPrimaryRealization();
   testFitsStream();
   testLymanAlphaForest();
   testHi21cm();

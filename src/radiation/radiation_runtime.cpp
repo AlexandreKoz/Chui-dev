@@ -137,20 +137,31 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
   const double ch = m_settings.coupling.c_hat_code;
   const std::uint32_t ng = rad.group_count;
   const std::size_t nvalues = rad.energy_density_comoving.size();
-  const RadiationTopology topology(rad, m_settings.transport);
-  const RadiationLevelSolver solver(rad, topology, m_settings.transport);
-  // F01: reserve the interval work copies before allocating them.
+  // F01 / corrective pass 04 (A01-10): the topology (ghost slabs, bucket
+  // index, coarse/fine keys), the interval work copies, the source lane, the
+  // record offsets and the per-cell group scratch are ALL admitted before the
+  // first of them is allocated.
   core::MemoryReservation workspace_reservation;
   if (m_settings.governor != nullptr) {
     std::size_t record_cells = 0;
     for (const core::RadiationPatchRecord& record : rad.patches) {
       record_cells += static_cast<std::size_t>(record.nx) * record.ny * record.nz;
     }
+    const std::uint64_t work = radiationIntervalWorkspaceBytes(
+        nvalues, record_cells, m_settings.coupling_model != RadiationCouplingModel::kNone);
+    const std::uint64_t topology_bytes = RadiationTopology::constructionBytes(rad);
+    const std::uint64_t small = core::checkedMemoryBytesAdd(
+        core::checkedMemoryBytesMultiply(rad.patches.size() + 1U, sizeof(std::size_t), "RT record offsets"),
+        core::checkedMemoryBytesMultiply(ng, 4U * sizeof(double), "RT per-cell group scratch"), "RT scratch");
     workspace_reservation = m_settings.governor->reserve(
         core::MemoryClass::kPhaseResident,
-        radiationIntervalWorkspaceBytes(nvalues, record_cells, m_settings.coupling_model != RadiationCouplingModel::kNone),
+        core::checkedMemoryBytesAdd(core::checkedMemoryBytesAdd(work, topology_bytes, "RT interval"), small,
+                                    "RT interval"),
         "radiation_interval_workspace");
+    workspace_reservation.commit();
   }
+  const RadiationTopology topology(rad, m_settings.transport);
+  const RadiationLevelSolver solver(rad, topology, m_settings.transport);
 
   // Working state (E, G = F c_hat/c), comoving.
   RadiationWorkState u;

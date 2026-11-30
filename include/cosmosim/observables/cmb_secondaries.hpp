@@ -53,6 +53,9 @@ struct CmbSpectraTable {
   std::vector<double> ell;
   std::vector<double> cl_tt, cl_ee, cl_te;  // C_l in muK^2 (normalization removed)
   [[nodiscard]] double clTT(double ell_value) const;  // linear interpolation, throws outside
+  // Corrective pass 04 (A01-13): E-mode and TE cross spectra (same rule).
+  [[nodiscard]] double clEE(double ell_value) const;
+  [[nodiscard]] double clTE(double ell_value) const;
 };
 
 [[nodiscard]] CmbSpectraTable parseCmbSpectraTable(const std::string& bytes, const std::string& origin);
@@ -65,6 +68,25 @@ struct FlatSkyMap {
 
 [[nodiscard]] FlatSkyMap gaussianRealizationFlatSky(const CmbSpectraTable& table, std::size_t n, double side_rad,
                                                     std::uint64_t seed);
+
+// Corrective pass 04 (A01-13): correlated primary T, Q, U flat-sky
+// realization. Per Fourier mode l the (T, E) pair is drawn from the 2x2
+// covariance [[C_TT, C_TE], [C_TE, C_EE]] by Cholesky
+//   a_T = sqrt(C_TT) g1,  a_E = (C_TE / sqrt(C_TT)) g1 + sqrt(C_EE - C_TE^2/C_TT) g2,
+// B = 0 (scalar primary; lensing B-modes need the lens-plane pipeline, C02),
+// and (Q, U) = (E cos 2phi_l, E sin 2phi_l) (flat-sky, phi_l = atan2(l_y,
+// l_x)). The table's lensed/unlensed provenance is carried, not altered:
+// a lensed table yields a Gaussian field with lensed spectra, which is NOT a
+// lensed realization (labelled in `provenance`). The T map equals
+// gaussianRealizationFlatSky for the same seed (shared g1 stream).
+struct FlatSkyPolarizedMaps {
+  FlatSkyMap t;
+  FlatSkyMap q;
+  FlatSkyMap u;
+  std::string provenance;
+};
+[[nodiscard]] FlatSkyPolarizedMaps correlatedPrimaryRealizationFlatSky(const CmbSpectraTable& table, std::size_t n,
+                                                                       double side_rad, std::uint64_t seed);
 
 struct SzSegment {
   double path_proper_m = 0.0;
