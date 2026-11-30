@@ -99,9 +99,13 @@ struct Baseline {
 struct VisibilityBatch {
   std::size_t time_index = 0;
   double hour_angle_rad = 0.0;
+  // Corrective pass 04 (A01-02): a batch covers channels
+  // [channel_begin, channel_begin + channel_count) of one time step.
+  std::size_t channel_begin = 0;
+  std::size_t channel_count = 0;
   std::vector<Baseline> baselines;
   std::vector<std::array<double, 3>> uvw_m;    // per baseline (metres, at the batch mid-time)
-  std::vector<std::array<Complex, 4>> data;    // [baseline * channels + channel] (XX, XY, YX, YY)
+  std::vector<std::array<Complex, 4>> data;    // [baseline * channel_count + (channel - channel_begin)] (XX, XY, YX, YY)
   std::vector<std::uint8_t> flags;             // same indexing
 };
 
@@ -124,12 +128,39 @@ struct RimeReport {
   std::uint64_t component_evaluations = 0;
 };
 
-// Direct RIME (CPU reference). Streams one batch per time step to `sink`.
+// Corrective pass 04 (A01-02/A01-03): bounded streaming. The sky is pulled in
+// FIXED component batches (deterministic summation order, independent of
+// memory pressure) for one channel batch at a time; only the channel batch
+// size may be reduced under memory pressure (it does not change any value).
+struct SkyBatchProvider {
+  std::size_t component_count = 0;
+  // Append components [k_begin, k_end) with stokes for channels
+  // [c_begin, c_end) (stokes_per_channel.size() == c_end - c_begin).
+  std::function<void(std::size_t k_begin, std::size_t k_end, std::size_t c_begin, std::size_t c_end,
+                     std::vector<SkyComponent>& out)>
+      fill;
+};
+struct RimeBatchPolicy {
+  std::size_t channel_batch = 1;
+  std::size_t component_batch = 4096;
+};
+// Peak bytes of one visibility batch / one sky batch (checked arithmetic).
+[[nodiscard]] std::uint64_t visibilityBatchBytes(std::uint64_t stations, std::uint64_t channel_batch);
+[[nodiscard]] std::uint64_t skyBatchBytes(std::uint64_t component_batch, std::uint64_t channel_batch);
+
+// Streamed direct RIME: one batch per (time step, channel batch) to `sink`.
+RimeReport simulateVisibilitiesDirectStreamed(const std::vector<Station>& stations, const SkyBatchProvider& sky,
+                                              const ObservationSettings& settings, const RimeBatchPolicy& policy,
+                                              const VisibilitySink& sink, const FlagFunction& flags = {});
+
+// Direct RIME (CPU reference) on a resident sky; one batch per time step
+// covering every channel (wrapper of the streamed solver).
 RimeReport simulateVisibilitiesDirect(const std::vector<Station>& stations, const std::vector<SkyComponent>& sky,
                                       const ObservationSettings& settings, const VisibilitySink& sink,
                                       const FlagFunction& flags = {});
 
-// Native self-describing product writer (schema chui_visibilities_v1).
+// Native self-describing product writer (schema chui_visibilities_v2: every
+// record carries channel_begin/channel_count; v1 had all channels per time).
 class NativeVisibilityWriter {
  public:
   NativeVisibilityWriter(std::string path, const std::vector<Station>& stations, const ObservationSettings& settings,
@@ -145,12 +176,33 @@ class NativeVisibilityWriter {
 };
 
 // OSKAR interoperability export (inputs only; OSKAR is not executed):
-// sky model text 'RA_deg Dec_deg I Q U V ref_freq_hz spectral_index' for the
-// first channel and a telescope directory with layout.txt (E N U metres) and
-// position.txt (longitude latitude altitude). Format: recalled lead of the
-// OSKAR documentation, to verify in the interoperability test campaign.
+// sky model text 'RA_deg Dec_deg I Q U V ref_freq_hz spectral_index' and a
+// telescope directory with layout.txt (E N U metres) and position.txt
+// (longitude latitude altitude). Format: recalled lead of the OSKAR
+// documentation, to verify in the interoperability test campaign.
+// Corrective pass 04 (A01-03): SINGLE-CHANNEL skies only (a multichannel sky
+// is refused: one flat-spectrum model cannot carry a line spectrum).
 void exportOskarInputs(const std::string& directory, const std::vector<Station>& stations,
                        const std::vector<SkyComponent>& sky, double phase_centre_ra_rad, double phase_centre_dec_rad,
                        double longitude_rad, double latitude_rad, double reference_frequency_hz);
+
+struct OskarObservationMetadata {
+  double phase_centre_ra_rad = 0.0;
+  double phase_centre_dec_rad = 0.0;
+  double longitude_rad = 0.0;
+  double latitude_rad = 0.0;
+  double hour_angle_start_rad = 0.0;
+  double integration_s = 0.0;
+  std::size_t time_steps = 0;
+  spectral::FrequencyAxis frequencies;
+  std::string beam_description;
+  std::string provenance;
+};
+// Frequency-resolved export (schema chui_oskar_spectral_export_v1): one sky
+// model per channel (channel-average flux at the channel centre, index 0),
+// channels.txt and observation.txt metadata, streamed in batches.
+void exportOskarSpectralInputs(const std::string& directory, const std::vector<Station>& stations,
+                               const SkyBatchProvider& sky, const OskarObservationMetadata& observation,
+                               const RimeBatchPolicy& policy);
 
 }  // namespace cosmosim::instruments

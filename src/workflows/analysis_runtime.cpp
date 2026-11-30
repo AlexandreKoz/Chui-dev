@@ -177,8 +177,23 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
                                         std::numeric_limits<std::uint64_t>::max()) {
       // Same completed-state labelling as the diagnostics below.
       const std::uint64_t observed_step = context.integrator_state.step_index + 1U;
+      // Corrective pass 04 (A02-05): products of an epoch are STAGED and
+      // published only once the global step that produced them is known to
+      // be accepted. AnalysisHooks runs inside the global-step transaction:
+      // reaching this stage for a LATER step proves the staged step was
+      // accepted; reaching it again for the SAME step means the staged
+      // attempt was rolled back and retried, so it is discarded. The last
+      // accepted epoch is published by finalizePending.
+      if (const auto staged = m_observables->stagedStep(); staged.has_value()) {
+        if (*staged < observed_step) {
+          m_observables->publishStaged();
+        } else {
+          m_observables->discardStaged();
+        }
+      }
       if (m_observables->due(observed_step)) {
-        static_cast<void>(m_observables->execute(context.state, observed_step, context.timeline_step.scale_factor_end));
+        static_cast<void>(m_observables->execute(context.state, observed_step, context.timeline_step.scale_factor_end,
+                                                 m_services.memory_governor));
       }
     }
     if (!m_config.analysis.enable_diagnostics) {
@@ -397,6 +412,17 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
 
   void finalizePending(std::uint64_t completed_step, double time_code,
                        double scale_factor) override {
+    // A02-05: the run ends after an accepted step; its staged observable
+    // epoch (if any, and not later than the completed step) is published.
+    if (m_observables != nullptr) {
+      if (const auto staged = m_observables->stagedStep(); staged.has_value()) {
+        if (*staged <= completed_step) {
+          m_observables->publishStaged();
+        } else {
+          m_observables->discardStaged();
+        }
+      }
+    }
     const auto drop = [&](internal::OptionalDiagnosticCadence& pending,
                           const char* class_name) {
       if (!pending.pending) { return; }

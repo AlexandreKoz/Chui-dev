@@ -12,8 +12,13 @@
 //           physics::ChemicalSpecies order (HI, HII, H-, H2, H2+, HeI, HeII,
 //           HeIII, ...). Requires a composition layout with >= 8 species
 //           lanes; otherwise every species density is UNAVAILABLE.
-//   n_e     charge neutrality over the stored ionic species (H+, H2+, He+,
-//           2 He++, minus H-); metals' electrons are not included (stated).
+//   n_e     corrective pass 04 (A01-04): the thermochemistry charge
+//           accounting - sum_s Z_s n_s over EVERY stored species of the
+//           configured network (hybrid 8 or detailed 10, incl. C+) with the
+//           authoritative physics::ChemicalSpeciesInfo masses, plus the C02
+//           metal-ion ladder electrons (C+ double count removed). Any invalid
+//           lane, an unrepresentable layout or a ladder row without history
+//           makes the value UNAVAILABLE (never zero); products refuse.
 //   T       GasCellSidecar::temperature_code (kelvin cache of the thermal
 //           refresh).
 //   v       GasCellSidecar::velocity_*_peculiar (code velocity -> m/s, peculiar).
@@ -25,6 +30,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <vector>
@@ -61,12 +67,18 @@ class GasScienceAccessor {
  private:
   static constexpr std::size_t k_no_species = static_cast<std::size_t>(-1);
   [[nodiscard]] spectral::ProviderValue speciesDensity(std::size_t row, std::size_t slot) const;
+  [[nodiscard]] spectral::ProviderValue chargeMoment(std::size_t row, int power) const;
 
   const core::SimulationState& m_state;
   core::UnitSystem m_units;
   double m_a = 1.0;
   std::size_t m_rows = 0;
   std::size_t m_species_begin = k_no_species;
+  std::size_t m_species_count = 0;
+  std::size_t m_element_begin = 0;
+  std::size_t m_ion_lane_begin = 0;
+  std::uint8_t m_ion_mask = 0U;
+  std::string m_layout_refusal;  // non-empty: species/charges unavailable
   std::vector<double> m_row_volume_comoving_code;  // per row, from patch geometry
   std::span<const double> m_bx, m_by, m_bz;
 };

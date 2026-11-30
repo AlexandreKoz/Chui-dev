@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -79,6 +80,162 @@ std::vector<double> lymanAlphaOpticalDepth(const std::vector<LineSegment>& segme
     }
   }
   return tau;
+}
+
+std::size_t channelSubintervals(const std::vector<LineSegment>& segments, const VelocityAxis& axis,
+                                const spectral::AtomicLine& line, const ChannelQuadrature& quadrature) {
+  if (axis.pixels == 0U || !(axis.u_max > axis.u_min)) throw std::invalid_argument("invalid velocity axis");
+  if (!(quadrature.max_subinterval_over_b > 0.0) || quadrature.min_subintervals == 0U) {
+    throw std::invalid_argument("channel quadrature needs max_subinterval_over_b > 0 and >= 1 sub-interval");
+  }
+  double b_min = std::numeric_limits<double>::infinity();
+  for (const LineSegment& seg : segments) {
+    if (!(seg.absorber_density_m3 > 0.0) || !(seg.path_proper_m > 0.0)) continue;
+    if (!(seg.temperature_k > 0.0)) throw std::invalid_argument("line profile needs T > 0");
+    b_min = std::min(b_min, std::sqrt(2.0 * k::k_boltzmann_si * seg.temperature_k / line.atom_mass_kg));
+  }
+  if (!std::isfinite(b_min)) return quadrature.min_subintervals;
+  const double needed = std::ceil(axis.width() / (quadrature.max_subinterval_over_b * b_min));
+  if (!(needed < 1.0e7)) {
+    throw std::runtime_error("channel quadrature would need more than 1e7 sub-intervals per channel");
+  }
+  return std::max(quadrature.min_subintervals, static_cast<std::size_t>(needed));
+}
+
+double lymanAlphaOpticalDepthAt(const std::vector<LineSegment>& segments, double u, const VelocityAxis& axis,
+                                LineProfileModel model) {
+  const spectral::AtomicLine& line = spectral::hydrogenLymanAlpha();
+  const double sigma_lambda = spectral::lineIntegratedCrossSectionSi(line) * line.rest_wavelength_m;
+  double tau = 0.0;
+  for (const LineSegment& seg : segments) {
+    if (!(seg.absorber_density_m3 > 0.0) || !(seg.path_proper_m > 0.0)) continue;
+    tau += seg.absorber_density_m3 * seg.path_proper_m * sigma_lambda *
+           segmentAveragedProfile(line, model, seg.temperature_k, seg.velocity_begin_m_s, seg.velocity_end_m_s, u,
+                                  axis);
+  }
+  return tau;
+}
+
+namespace {
+
+// Composite 3-point Gauss-Legendre channel average of f(u).
+template <class F>
+[[nodiscard]] double channelAverage(const VelocityAxis& axis, std::size_t pixel, std::size_t subintervals, F&& f) {
+  const double w = axis.width();
+  const double lo = axis.u_min + w * static_cast<double>(pixel);
+  const double h = w / static_cast<double>(subintervals);
+  const double node = std::sqrt(3.0 / 5.0);
+  double sum = 0.0;
+  for (std::size_t s = 0; s < subintervals; ++s) {
+    const double mid = lo + h * (static_cast<double>(s) + 0.5);
+    sum += (5.0 / 9.0) * f(mid - 0.5 * h * node) + (8.0 / 9.0) * f(mid) + (5.0 / 9.0) * f(mid + 0.5 * h * node);
+  }
+  return 0.5 * sum / static_cast<double>(subintervals);
+}
+
+}  // namespace
+
+std::vector<double> lymanAlphaChannelFlux(const std::vector<LineSegment>& segments, const VelocityAxis& axis,
+                                          LineProfileModel model, const ChannelQuadrature& quadrature) {
+  const std::size_t sub = channelSubintervals(segments, axis, spectral::hydrogenLymanAlpha(), quadrature);
+  std::vector<double> flux(axis.pixels, 0.0);
+  for (std::size_t p = 0; p < axis.pixels; ++p) {
+    flux[p] = channelAverage(axis, p, sub, [&](double u) {
+      return std::exp(-lymanAlphaOpticalDepthAt(segments, u, axis, model));
+    });
+  }
+  return flux;
+}
+
+ForestEnsembleEstimator::ForestEnsembleEstimator(const VelocityAxis& axis, std::size_t pdf_bins)
+    : m_axis(axis), m_pdf_bins(pdf_bins), m_pdf_counts(pdf_bins, 0.0) {
+  if (axis.pixels == 0U || !(axis.u_max > axis.u_min) || pdf_bins == 0U) {
+    throw std::invalid_argument("forest ensemble estimator needs a valid axis and >= 1 PDF bin");
+  }
+  if (spectral::isPowerOfTwo(axis.pixels)) {
+    m_power_sum.assign(axis.pixels / 2U, 0.0);
+    m_skewer_power_sum.assign(axis.pixels / 2U, 0.0);
+  }
+}
+
+void ForestEnsembleEstimator::accumulateMean(const std::vector<double>& flux) {
+  if (m_mean_final) throw std::logic_error("forest mean already finalized");
+  if (flux.size() != m_axis.pixels) throw std::invalid_argument("forest flux length differs from the axis");
+  for (const double f : flux) {
+    if (!(f >= 0.0) || f > 1.0 + 1.0e-12 || !std::isfinite(f)) {
+      throw std::invalid_argument("forest transmitted flux outside [0, 1]");
+    }
+    m_flux_sum += f;
+    ++m_pixels;
+    const auto bin = std::min(static_cast<std::size_t>(std::min(f, 1.0) * static_cast<double>(m_pdf_bins)),
+                              m_pdf_bins - 1U);
+    m_pdf_counts[bin] += 1.0;
+  }
+  ++m_mean_sightlines;
+}
+
+void ForestEnsembleEstimator::finalizeMean() {
+  if (m_pixels == 0U) throw std::logic_error("forest ensemble has no valid pixels");
+  m_mean = m_flux_sum / static_cast<double>(m_pixels);
+  m_mean_final = true;
+}
+
+void ForestEnsembleEstimator::accumulatePower(const std::vector<double>& flux) {
+  if (!m_mean_final) throw std::logic_error("forest power before the ensemble mean is final");
+  if (flux.size() != m_axis.pixels) throw std::invalid_argument("forest flux length differs from the axis");
+  if (m_power_sum.empty()) return;  // not a power-of-two axis: no power estimator
+  const double length = m_axis.u_max - m_axis.u_min;
+  const double n = static_cast<double>(m_axis.pixels);
+  const auto add_power = [&](double mean, std::vector<double>& target) {
+    std::vector<std::complex<double>> delta(m_axis.pixels);
+    for (std::size_t p = 0; p < m_axis.pixels; ++p) delta[p] = flux[p] / mean - 1.0;
+    spectral::fft1d(delta, false);
+    for (std::size_t m = 1; m <= m_axis.pixels / 2U; ++m) {
+      target[m - 1U] += length * std::norm(delta[m]) / (n * n);
+    }
+  };
+  if (m_mean > 0.0) {
+    add_power(m_mean, m_power_sum);
+    ++m_power_sightlines;
+  }
+  double own = 0.0;
+  for (const double f : flux) own += f;
+  own /= n;
+  if (own > 0.0) {
+    add_power(own, m_skewer_power_sum);
+    ++m_skewer_sightlines;
+  } else {
+    ++m_skewer_skipped;
+  }
+}
+
+ForestEnsembleEstimator::Result ForestEnsembleEstimator::result() const {
+  Result out;
+  out.sightlines = m_mean_sightlines;
+  out.valid_pixels = m_pixels;
+  out.mean_flux = m_mean;
+  out.flux_pdf.assign(m_pdf_bins, 0.0);
+  if (m_pixels > 0U) {
+    for (std::size_t b = 0; b < m_pdf_bins; ++b) {
+      out.flux_pdf[b] = m_pdf_counts[b] * static_cast<double>(m_pdf_bins) / static_cast<double>(m_pixels);
+    }
+  }
+  const double length = m_axis.u_max - m_axis.u_min;
+  for (std::size_t m = 1; m <= m_power_sum.size(); ++m) {
+    out.power_k_s_per_m.push_back(2.0 * k::k_pi * static_cast<double>(m) / length);
+  }
+  out.power_defined = m_mean_final && m_mean > 0.0 && m_power_sightlines > 0U && !m_power_sum.empty();
+  if (out.power_defined) {
+    for (const double v : m_power_sum) out.power_m_per_s.push_back(v / static_cast<double>(m_power_sightlines));
+  }
+  if (m_skewer_sightlines > 0U) {
+    for (const double v : m_skewer_power_sum) {
+      out.per_skewer_power_m_per_s.push_back(v / static_cast<double>(m_skewer_sightlines));
+    }
+  }
+  out.per_skewer_power_sightlines = m_skewer_sightlines;
+  out.per_skewer_zero_mean_skipped = m_skewer_skipped;
+  return out;
 }
 
 ForestStatistics forestStatistics(const std::vector<double>& tau, const VelocityAxis& axis, std::size_t pdf_bins,
@@ -186,6 +343,43 @@ double lymanAlphaCoupling(double p_alpha, double t_gamma) {
   const spectral::AtomicLine& line = spectral::hydrogen21cm();
   const double t_star = k::k_planck_si * line.rest_frequency_hz / k::k_boltzmann_si;
   return 4.0 * p_alpha * t_star / (27.0 * line.einstein_a_s * t_gamma);
+}
+
+double hiBrightnessTemperatureAt(const std::vector<LineSegment>& segments, double u, const VelocityAxis& axis,
+                                 HiTransferModel model, double background_k) {
+  const spectral::AtomicLine& line = spectral::hydrogen21cm();
+  const double nu0 = line.rest_frequency_hz;
+  const double coefficient = 3.0 * std::pow(k::k_speed_of_light_si, 3) * line.einstein_a_s * k::k_planck_si /
+                             (32.0 * k::k_pi * nu0 * nu0 * k::k_boltzmann_si);
+  double t_b = background_k;
+  for (auto it = segments.rbegin(); it != segments.rend(); ++it) {
+    const LineSegment& seg = *it;
+    if (!(seg.absorber_density_m3 > 0.0) || !(seg.path_proper_m > 0.0)) continue;
+    if (!(seg.spin_temperature_k > 0.0)) throw std::invalid_argument("21 cm transfer needs T_s > 0 per segment");
+    const double phi = segmentAveragedProfile(line, LineProfileModel::kDopplerOnly, seg.temperature_k,
+                                              seg.velocity_begin_m_s, seg.velocity_end_m_s, u, axis);
+    const double dtau = coefficient * seg.absorber_density_m3 * seg.path_proper_m * phi / seg.spin_temperature_k;
+    if (model == HiTransferModel::kFullOpticalDepth) {
+      const double absorbed = -std::expm1(-dtau);
+      t_b = t_b * (1.0 - absorbed) + seg.spin_temperature_k * absorbed;
+    } else {
+      t_b += dtau * (seg.spin_temperature_k - background_k);
+    }
+  }
+  return t_b;
+}
+
+std::vector<double> hiChannelBrightnessTemperature(const std::vector<LineSegment>& segments,
+                                                   const VelocityAxis& axis, HiTransferModel model,
+                                                   double background_k, const ChannelQuadrature& quadrature) {
+  const std::size_t sub = channelSubintervals(segments, axis, spectral::hydrogen21cm(), quadrature);
+  std::vector<double> t_b(axis.pixels, 0.0);
+  for (std::size_t p = 0; p < axis.pixels; ++p) {
+    t_b[p] = channelAverage(axis, p, sub, [&](double u) {
+      return hiBrightnessTemperatureAt(segments, u, axis, model, background_k);
+    });
+  }
+  return t_b;
 }
 
 std::vector<double> hiBrightnessTemperature(const std::vector<LineSegment>& segments, const VelocityAxis& axis,

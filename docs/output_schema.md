@@ -624,16 +624,30 @@ observable pipeline (`observables.enabled`), never into snapshots:
 
 * FITS primary HDUs (`<output_directory>/<stem>_<product>_step<N>.fits`; BITPIX −64,
   big-endian, linear WCS, `HISTORY` provenance incl. accessor provenance, scale factor,
-  LOS axis, sightline count, `NOT_QUALIFIED` flag): `lya_flux` [pixel (VELO m/s), sightline],
-  `hi_cube` [x, y (code length), VRAD m/s] in K (observer-frame δT_b for cosmological runs),
-  `compton_y`, `tau_e`, `ksz_dt_over_t`, `dispersion_measure` (m⁻²).
-* `chui_observables_summary_v1` text (`key = value`): step, scale factor, provenance,
-  Ly-a mean flux, flux PDF, 1-D flux power.
-* `chui_visibilities_v1` binary (`*.chuivis`, magic `CHUIVIS1`, u64 header length, text header
+  LOS axis, sightline count, `NOT_QUALIFIED` flag; corrective pass 04 adds `SCALEFAC`, `ZSNAP`,
+  `LUNITM` (metres per code length) and `WCSCLASS = 'LINEAR_SIMULATION_FRAME'` — the transverse
+  axes are NOT a celestial WCS): `lya_flux` [pixel (VELO m/s), sightline] (channel average of
+  e^−τ), `hi_cube` **[VRAD m/s, x, y]** (pass 04: spectral axis fastest, channel-averaged emergent
+  T_b, `RESTFRQ`, `SPECSYS = 'SOURCE'`, `VELDEF = 'RADIO'`) in K (observer-frame δT_b for
+  cosmological runs), `compton_y`, `tau_e`, `ksz_dt_over_t` (pass 04: e^−τ(<s) screened
+  snapshot projection), `dispersion_measure` (m⁻²). All FITS products are streamed.
+* `chui_observables_summary_v2` text (`key = value`): step, scale factor, provenance, admitted
+  peak bytes and batch sizes, Ly-a common-ensemble mean flux, valid pixel count, flux PDF,
+  common-mean 1-D flux power (`lya_power_defined`), and the labelled per-skewer-normalized power.
+  (v1 averaged per-skewer-normalized powers.)
+* `chui_observables_manifest_v1` text (`<stem>_manifest_step<N>.txt`, A02-05): written LAST when a
+  staged epoch is published; an epoch's product family is complete iff its manifest exists.
+* `chui_visibilities_v2` binary (`*.chuivis`, magic `CHUIVIS2`, u64 header length, text header
   with correlation order XX,XY,YX,YY, Jy, Fourier sign, frequency edges, stations, settings,
-  provenance; per-time records: u64 time index, f64 hour angle, u64 baselines, (u32 p, u32 q,
-  3 f64 uvw m) per baseline, then 8 f64 + u8 flag per baseline × channel; native byte order).
-* OSKAR input export directory (`sky_model.osm`, `telescope/layout.txt`, `telescope/position.txt`).
+  provenance; records ordered by time then channel batch: u64 time index, f64 hour angle,
+  u64 channel_begin, u64 channel_count, u64 baselines, (u32 p, u32 q, 3 f64 uvw m) per
+  baseline, then 8 f64 + u8 flag per baseline × channel of the batch; native byte order).
+  v1 (`CHUIVIS1`) had one record per time with every channel and is no longer written.
+* OSKAR input export directory: `telescope/layout.txt`, `telescope/position.txt`; single-channel
+  skies write `sky_model.osm`; multichannel skies (pass 04, A01-03) write
+  `chui_oskar_spectral_export_v1`: `sky_model_ch<c>.osm` per channel (channel-average flux at
+  the channel centre, spectral index 0), `channels.txt`, `observation.txt`. The former
+  first-channel flat-spectrum export of a multichannel cube is refused.
 
 All files are written to `*.partial` and renamed on success. UVH5 / Measurement Set are not
 written (adapter not implemented).

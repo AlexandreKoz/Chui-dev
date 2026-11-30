@@ -74,9 +74,13 @@ struct SzSegment {
 };
 
 struct SzIntegrals {
-  double compton_y = 0.0;
+  double compton_y = 0.0;      // optically thin (nonrelativistic) Compton-y
   double optical_depth = 0.0;
+  // Corrective pass 04 (A01-13): kSZ with exp(-tau(<s)) screening between
+  // scatterer and observer (segments ordered from the observer outward).
   double ksz_delta_t_over_t = 0.0;
+  // Labelled optically thin comparator (no screening).
+  double ksz_optically_thin_delta_t_over_t = 0.0;
 };
 
 [[nodiscard]] SzIntegrals integrateSz(const std::vector<SzSegment>& segments);

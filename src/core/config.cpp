@@ -53,6 +53,16 @@ struct SectionRequirement {
   }
 
   const auto& cosmology = background.config();
+  // Corrective pass 04 (A01-01): the closed-form matter+Lambda inverse is
+  // exact ONLY for the legacy flat two-component background. Any relativistic
+  // species (photons, massless/massive neutrinos), legacy radiation term or
+  // curvature uses the authoritative numerical inverse of the same
+  // cosmicTimeIntervalSi that the a / ln(a) authorities and the runtime
+  // timeline integrate, so equivalent time decks resolve identical endpoints.
+  if (cosmology.radiation_species.enabled || cosmology.omega_radiation != 0.0 ||
+      cosmology.omega_curvature != 0.0) {
+    return background.scaleFactorAfterCosmicTimeSi(scale_factor_begin, elapsed_time_si);
+  }
   const double omega_m = cosmology.omega_matter;
   const double omega_l = cosmology.omega_lambda;
   const double hubble0 = background.hubble0Si();

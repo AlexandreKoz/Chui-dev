@@ -168,9 +168,15 @@ SzIntegrals integrateSz(const std::vector<SzSegment>& segments) {
       throw std::invalid_argument("SZ segment needs non-negative path, density and temperature");
     }
     const double dtau = k::k_thomson_cross_section_si * s.electron_density_m3 * s.path_proper_m;
+    // Corrective pass 04 (A01-13): kSZ photons scattered at optical depth
+    // tau(<s) from the observer are screened by exp(-tau(<s)); exact within
+    // a uniform segment: int_{tau0}^{tau0+dtau} e^-t dt = e^-tau0 (1 - e^-dtau).
+    // Segments are ordered from the observer outward.
+    const double screened = std::exp(-out.optical_depth) * (-std::expm1(-dtau));
+    out.ksz_delta_t_over_t -= screened * s.radial_velocity_m_s / k::k_speed_of_light_si;
+    out.ksz_optically_thin_delta_t_over_t -= dtau * s.radial_velocity_m_s / k::k_speed_of_light_si;
     out.optical_depth += dtau;
     out.compton_y += dtau * k::k_boltzmann_si * s.electron_temperature_k / me_c2;
-    out.ksz_delta_t_over_t -= dtau * s.radial_velocity_m_s / k::k_speed_of_light_si;
   }
   return out;
 }

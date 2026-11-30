@@ -9,37 +9,24 @@
 #include <stdexcept>
 
 #include "cosmosim/core/constants.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/metal_ion_network.hpp"
 
 namespace cosmosim::observables {
 namespace {
 
 namespace k = core::constants;
+namespace ph = physics;
 
-// Persistent species slot order (physics::ChemicalSpecies, layout v1) and the
-// particle masses in atomic mass units of the slots used here.
-constexpr std::size_t k_slot_hi = 0;
-constexpr std::size_t k_slot_hii = 1;
-constexpr std::size_t k_slot_hm = 2;
-constexpr std::size_t k_slot_h2p = 4;
-constexpr std::size_t k_slot_heii = 6;
-constexpr std::size_t k_slot_heiii = 7;
-constexpr double k_amu_h = 1.00782503223;
-constexpr double k_amu_he = 4.00260325413;
-constexpr double k_amu_e = 5.48579909065e-4;
-
-[[nodiscard]] double slotMassAmu(std::size_t slot) {
-  switch (slot) {
-    case 0: return k_amu_h;                    // HI
-    case 1: return k_amu_h - k_amu_e;          // HII
-    case 2: return k_amu_h + k_amu_e;          // H-
-    case 3: return 2.0 * k_amu_h;              // H2
-    case 4: return 2.0 * k_amu_h - k_amu_e;    // H2+
-    case 5: return k_amu_he;                   // HeI
-    case 6: return k_amu_he - k_amu_e;         // HeII
-    case 7: return k_amu_he - 2.0 * k_amu_e;   // HeIII
-    default: break;
+// Corrective pass 04 (A01-04): the species particle masses, charges and slot
+// order are the authoritative physics::ChemicalSpeciesInfo catalogue (the
+// SAME neutral-atomic-weight convention the composition lanes are written
+// with), never a private table.
+[[nodiscard]] const ph::ChemicalSpeciesInfo& slotInfo(std::size_t slot) {
+  if (slot >= ph::k_chemical_species_count) {
+    throw std::out_of_range("species slot outside the chemical species catalogue");
   }
-  throw std::out_of_range("species slot outside the hydrogen/helium network");
+  return ph::chemicalSpeciesInfo(static_cast<ph::ChemicalSpecies>(slot));
 }
 
 }  // namespace
@@ -51,8 +38,36 @@ GasScienceAccessor::GasScienceAccessor(const core::SimulationState& state, const
   if (!(scale_factor > 0.0)) throw std::invalid_argument("science accessor needs a > 0");
   if (state.gas_cells.size() != m_rows) throw std::invalid_argument("gas sidecar rows differ from cell rows");
   const auto& d = state.gas_composition.descriptor();
-  if (state.gas_composition.enabled() && d.species_lane_count >= 8U && state.gas_composition.rowCount() == m_rows) {
-    m_species_begin = d.species_lane_begin;
+  if (state.gas_composition.enabled() && state.gas_composition.rowCount() == m_rows) {
+    // Exact layout: only the hybrid (8) and detailed C/O (10) species
+    // manifests are representable; any other count is refused, never
+    // reinterpreted. Ion ladders require their element set reconstruction.
+    if (d.species_lane_count == ph::k_hybrid_species_count ||
+        d.species_lane_count == ph::k_detailed_species_count) {
+      m_species_begin = d.species_lane_begin;
+      m_species_count = d.species_lane_count;
+      m_element_begin = d.element_lane_begin;
+      if (d.ion_lane_count > 0U) {
+        if (d.species_lane_count != ph::k_detailed_species_count) {
+          m_layout_refusal = "metal-ion ladder lanes without the detailed C/O network";
+        } else {
+          m_ion_lane_begin = d.ion_lane_begin;
+          try {
+            m_ion_mask = ph::MetalIonElementSet::fromStageCount(d.ion_lane_count).mask();
+          } catch (const std::exception& error) {
+            m_layout_refusal = std::string("metal-ion ladder lane count is not a C/O/Si/Fe subset: ") +
+                               error.what();
+          }
+        }
+      }
+    } else if (d.species_lane_count != 0U) {
+      m_layout_refusal = "composition layout with " + std::to_string(d.species_lane_count) +
+                         " species lanes is not a representable network (8 or 10)";
+    } else {
+      m_layout_refusal = "composition layout carries elements only (no species lanes)";
+    }
+  } else {
+    m_layout_refusal = "no species-resolved composition layout in state";
   }
   m_row_volume_comoving_code.assign(m_rows, 0.0);
   const core::PatchSoa& patches = state.patches;
@@ -80,41 +95,101 @@ double GasScienceAccessor::properVolume(std::size_t row) const {
 
 spectral::ProviderValue GasScienceAccessor::speciesDensity(std::size_t row, std::size_t slot) const {
   if (m_species_begin == k_no_species) {
-    return spectral::ProviderValue::unavailable("no species-resolved composition layout (>= 8 species lanes) in state");
+    return spectral::ProviderValue::unavailable(m_layout_refusal);
+  }
+  if (slot >= m_species_count) {
+    // The species is not part of the configured network: it is ABSENT from
+    // the model, which for the hybrid network means C+/CO are not tracked.
+    return spectral::ProviderValue::unavailable("species slot not carried by the configured network");
   }
   const double mass_code = m_state.gas_composition.value(m_species_begin + slot, row);
-  if (!(mass_code >= 0.0)) return spectral::ProviderValue::unavailable("negative species mass lane");
+  if (!std::isfinite(mass_code) || mass_code < 0.0) {
+    return spectral::ProviderValue::unavailable("negative or non-finite species mass lane");
+  }
   if (mass_code == 0.0) return spectral::ProviderValue::physicalZero();
   const double mass_kg = mass_code * m_units.mass_si_per_code;
-  return spectral::ProviderValue::available(mass_kg / (slotMassAmu(slot) * k::k_atomic_mass_unit_si) / properVolume(row));
+  return spectral::ProviderValue::available(
+      mass_kg / (slotInfo(slot).mass_amu * k::k_atomic_mass_unit_si) / properVolume(row));
 }
 
 spectral::ProviderValue GasScienceAccessor::neutralHydrogenDensity(std::size_t row) const {
-  return speciesDensity(row, k_slot_hi);
+  return speciesDensity(row, static_cast<std::size_t>(ph::ChemicalSpecies::kHI));
 }
 
 spectral::ProviderValue GasScienceAccessor::protonDensity(std::size_t row) const {
-  return speciesDensity(row, k_slot_hii);
+  return speciesDensity(row, static_cast<std::size_t>(ph::ChemicalSpecies::kHII));
+}
+
+// Charge accounting identical to the thermochemistry authority
+// (physics::electronDensity over every stored species, plus the C02 metal-ion
+// ladder electrons with the C+ double count removed, cf.
+// ThermochemistryOperator::refreshMetalIonInput). `power` = 1 gives n_e,
+// `power` = 2 gives sum_i Z_i^2 n_i (free-free). Every lane must be valid.
+spectral::ProviderValue GasScienceAccessor::chargeMoment(std::size_t row, int power) const {
+  if (!m_layout_refusal.empty()) return spectral::ProviderValue::unavailable(m_layout_refusal);
+  if (m_species_begin == k_no_species) return spectral::ProviderValue::unavailable("no species layout");
+  double total = 0.0;
+  double n_cii = 0.0;
+  double n_co = 0.0;
+  for (std::size_t slot = 0; slot < m_species_count; ++slot) {
+    const spectral::ProviderValue n = speciesDensity(row, slot);
+    if (!n.known()) return n;
+    const int charge = slotInfo(slot).charge;
+    if (slot == static_cast<std::size_t>(ph::ChemicalSpecies::kCII)) n_cii = n.value;
+    if (slot == static_cast<std::size_t>(ph::ChemicalSpecies::kCO)) n_co = n.value;
+    total += (power == 1 ? static_cast<double>(charge) : static_cast<double>(charge * charge)) * n.value;
+  }
+  if (m_ion_mask != 0U) {
+    const ph::MetalIonElementSet set = ph::MetalIonElementSet::fromMask(m_ion_mask);
+    for (std::size_t e = 0; e < ph::k_metal_ion_element_count; ++e) {
+      const auto element = static_cast<ph::MetalIonElement>(e);
+      if (!set.contains(element)) continue;
+      const ph::ChemicalElement chemical = ph::chemicalElementOf(element);
+      const double element_mass = m_state.gas_composition.value(
+          m_element_begin + static_cast<std::size_t>(chemical), row);
+      if (!std::isfinite(element_mass) || element_mass < 0.0) {
+        return spectral::ProviderValue::unavailable("negative or non-finite element lane");
+      }
+      double nuclei = element_mass * m_units.mass_si_per_code /
+          (ph::chemicalElementInfo(chemical).atomic_mass_amu * k::k_atomic_mass_unit_si) / properVolume(row);
+      if (chemical == ph::ChemicalElement::kC || chemical == ph::ChemicalElement::kO) nuclei -= n_co;
+      nuclei = std::max(nuclei, 0.0);
+      const std::size_t offset = set.stageOffset(element);
+      const std::size_t stages = ph::metalIonStageCount(element);
+      double sum = 0.0;
+      double moment = 0.0;
+      for (std::size_t stage = 0; stage < stages; ++stage) {
+        const double m = m_state.gas_composition.value(m_ion_lane_begin + offset + stage, row);
+        if (!std::isfinite(m) || m < 0.0) {
+          return spectral::ProviderValue::unavailable("negative or non-finite metal-ion stage lane");
+        }
+        sum += m;
+        moment += (power == 1 ? static_cast<double>(stage) : static_cast<double>(stage * stage)) * m;
+      }
+      if (nuclei > 0.0 && !(sum > 0.0)) {
+        // The thermochemistry owner initializes such a row from ionization
+        // equilibrium inside its own radiation context; the observable cannot
+        // reproduce that state, so the electron budget is UNKNOWN.
+        return spectral::ProviderValue::unavailable("metal-ion ladder without stage history for this row");
+      }
+      if (sum > 0.0) total += nuclei * moment / sum;
+      if (element == ph::MetalIonElement::kC && m_species_count > static_cast<std::size_t>(ph::ChemicalSpecies::kCII)) {
+        total -= n_cii;  // C+ already counted once by the species network (Z = Z^2 = 1)
+      }
+    }
+  }
+  if (!std::isfinite(total) || total < 0.0) {
+    return spectral::ProviderValue::unavailable("charge accounting gives a negative or non-finite density");
+  }
+  return total == 0.0 ? spectral::ProviderValue::physicalZero() : spectral::ProviderValue::available(total);
 }
 
 spectral::ProviderValue GasScienceAccessor::electronDensity(std::size_t row) const {
-  const auto hii = speciesDensity(row, k_slot_hii);
-  if (!hii.known()) return hii;
-  const auto hm = speciesDensity(row, k_slot_hm);
-  const auto h2p = speciesDensity(row, k_slot_h2p);
-  const auto heii = speciesDensity(row, k_slot_heii);
-  const auto heiii = speciesDensity(row, k_slot_heiii);
-  const double ne = hii.value + h2p.value + heii.value + 2.0 * heiii.value - hm.value;
-  if (ne < 0.0) return spectral::ProviderValue::unavailable("charge neutrality gives n_e < 0 (inconsistent species)");
-  return ne == 0.0 ? spectral::ProviderValue::physicalZero() : spectral::ProviderValue::available(ne);
+  return chargeMoment(row, 1);
 }
 
 spectral::ProviderValue GasScienceAccessor::ionZ2Density(std::size_t row) const {
-  const auto hii = speciesDensity(row, k_slot_hii);
-  if (!hii.known()) return hii;
-  const double value = hii.value + speciesDensity(row, k_slot_h2p).value + speciesDensity(row, k_slot_heii).value +
-                       4.0 * speciesDensity(row, k_slot_heiii).value;
-  return value == 0.0 ? spectral::ProviderValue::physicalZero() : spectral::ProviderValue::available(value);
+  return chargeMoment(row, 2);
 }
 
 spectral::ProviderValue GasScienceAccessor::temperature(std::size_t row) const {
@@ -147,7 +222,7 @@ std::array<double, 3> GasScienceAccessor::magneticField(std::size_t row) const {
 std::string GasScienceAccessor::provenance() const {
   std::ostringstream text;
   text << "gas_science_accessor_v1;a=" << m_a << ";species=" << (hasSpecies() ? "composition_lanes" : "unavailable")
-       << ";magnetic=" << (hasMagneticField() ? "attached" : "unavailable") << ";electrons=h_he_charge_neutrality";
+       << ";magnetic=" << (hasMagneticField() ? "attached" : "unavailable") << ";electrons=thermochemistry_charge_accounting_species_plus_metal_ion_ladders";
   return text.str();
 }
 

@@ -34,6 +34,7 @@
 //   kappa_10 only from an external versioned table (chui_21cm_collision_rates_v1).
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -82,6 +83,87 @@ struct ForestStatistics {
                                                 std::size_t pdf_bins, double redshift,
                                                 const std::vector<LineSegment>& segments);
 
+// ---------------------------------------------------------------------------
+// Corrective pass 04 (A01-06): CHANNEL-INTEGRATED transfer. An instrument
+// channel of width w centred on u_p records the channel average of the
+// emergent quantity, F_p = (1/w) int_{u_p-w/2}^{u_p+w/2} exp(-tau(u)) du for
+// absorption and <T_b>_p for 21 cm emission/absorption (the emergent
+// intensity is averaged, never the opacity: exp(-<tau>) != <exp(-tau)> for
+// thick lines). Quadrature: composite 3-point Gauss-Legendre with
+// sub-intervals no wider than `max_subinterval_over_b` times the narrowest
+// thermal Doppler width b_min of any absorbing segment, and at least
+// `min_subintervals` per channel, so a line narrower than a channel cannot
+// fall between samples (error controlled by b_min, not by the channel
+// grid). Periodic snapshot axes use the nearest periodic image of the
+// profile (wrapDelta): Voigt wings beyond half a period are truncated, a
+// relative error below a/(pi x_half^2) with x_half = period/(2b) (declared
+// domain: periodic boxes much longer than the Lorentz wings that matter).
+// ---------------------------------------------------------------------------
+struct ChannelQuadrature {
+  std::size_t min_subintervals = 1U;
+  double max_subinterval_over_b = 0.25;
+};
+
+// Number of composite sub-intervals per channel for these segments.
+[[nodiscard]] std::size_t channelSubintervals(const std::vector<LineSegment>& segments, const VelocityAxis& axis,
+                                              const spectral::AtomicLine& line, const ChannelQuadrature& quadrature);
+// Optical depth at an arbitrary velocity u (segment-averaged profile).
+[[nodiscard]] double lymanAlphaOpticalDepthAt(const std::vector<LineSegment>& segments, double u,
+                                              const VelocityAxis& axis, LineProfileModel model);
+// Channel-averaged transmitted flux <exp(-tau)> per pixel.
+[[nodiscard]] std::vector<double> lymanAlphaChannelFlux(const std::vector<LineSegment>& segments,
+                                                        const VelocityAxis& axis, LineProfileModel model,
+                                                        const ChannelQuadrature& quadrature);
+
+// Corrective pass 04 (A01-05): Ly-a forest ENSEMBLE estimator. The reference
+// flux contrast is delta_F = F / <F>_ensemble - 1 with ONE common mean over
+// every valid pixel of every sightline (two passes: accumulateMean for all
+// sightlines, finalizeMean, then accumulatePower for all sightlines). The
+// 1D power is P_F(k_m) = L |FFT(delta_F)_m|^2 / N^2 averaged over sightlines
+// (L = velocity length, N = pixels, power of two; m = 1..N/2), so saturated
+// skewers (F = 0, delta = -1) carry their full amplitude. A zero ensemble
+// mean (all pixels saturated) makes the power UNDEFINED (power_defined =
+// false, no zero substitution). The historical per-skewer-normalized power
+// (each skewer by its own mean, skewers with zero mean skipped and counted)
+// is kept as an explicitly labelled secondary statistic. Results do not
+// depend on sightline order beyond floating-point summation order.
+class ForestEnsembleEstimator {
+ public:
+  ForestEnsembleEstimator(const VelocityAxis& axis, std::size_t pdf_bins);
+  void accumulateMean(const std::vector<double>& flux);
+  void finalizeMean();
+  void accumulatePower(const std::vector<double>& flux);
+
+  struct Result {
+    std::uint64_t sightlines = 0;
+    std::uint64_t valid_pixels = 0;
+    double mean_flux = 0.0;
+    std::vector<double> flux_pdf;  // density on [0, 1] over all valid pixels
+    bool power_defined = false;
+    std::vector<double> power_k_s_per_m;
+    std::vector<double> power_m_per_s;  // common-mean estimator (reference)
+    std::vector<double> per_skewer_power_m_per_s;  // labelled secondary statistic
+    std::uint64_t per_skewer_power_sightlines = 0;
+    std::uint64_t per_skewer_zero_mean_skipped = 0;
+  };
+  [[nodiscard]] Result result() const;
+
+ private:
+  VelocityAxis m_axis;
+  std::size_t m_pdf_bins = 0;
+  double m_flux_sum = 0.0;
+  std::uint64_t m_pixels = 0;
+  std::uint64_t m_mean_sightlines = 0;
+  std::vector<double> m_pdf_counts;
+  bool m_mean_final = false;
+  double m_mean = 0.0;
+  std::uint64_t m_power_sightlines = 0;
+  std::vector<double> m_power_sum;
+  std::vector<double> m_skewer_power_sum;
+  std::uint64_t m_skewer_sightlines = 0;
+  std::uint64_t m_skewer_skipped = 0;
+};
+
 struct SpinTemperatureInputs {
   double kinetic_temperature_k = 0.0;
   double radiation_temperature_k = 0.0;  // T_gamma (CMB at z, from S01)
@@ -116,5 +198,13 @@ enum class HiTransferModel : unsigned char {
 [[nodiscard]] std::vector<double> hiBrightnessTemperature(const std::vector<LineSegment>& segments,
                                                           const VelocityAxis& axis, HiTransferModel model,
                                                           double background_k);
+// Corrective pass 04 (A01-06): T_b at an arbitrary velocity and the
+// channel-averaged brightness temperature <T_b>_p (emergent intensity, RJ).
+[[nodiscard]] double hiBrightnessTemperatureAt(const std::vector<LineSegment>& segments, double u,
+                                               const VelocityAxis& axis, HiTransferModel model, double background_k);
+[[nodiscard]] std::vector<double> hiChannelBrightnessTemperature(const std::vector<LineSegment>& segments,
+                                                                 const VelocityAxis& axis, HiTransferModel model,
+                                                                 double background_k,
+                                                                 const ChannelQuadrature& quadrature);
 
 }  // namespace cosmosim::observables

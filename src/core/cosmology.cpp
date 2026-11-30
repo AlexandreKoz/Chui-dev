@@ -406,6 +406,55 @@ double LambdaCdmBackground::cosmicTimeIntervalSi(
   return sign * adaptiveSimpson(integrand, left, right, tolerance);
 }
 
+double LambdaCdmBackground::scaleFactorAfterCosmicTimeSi(
+    double scale_factor_begin,
+    double elapsed_time_si) const {
+  if (!std::isfinite(scale_factor_begin) || !(scale_factor_begin > 0.0) ||
+      !std::isfinite(elapsed_time_si) || elapsed_time_si < 0.0) {
+    throw std::invalid_argument(
+        "scaleFactorAfterCosmicTimeSi requires a finite positive a_begin and a finite non-negative "
+        "elapsed time");
+  }
+  if (elapsed_time_si == 0.0) {
+    return scale_factor_begin;
+  }
+  // f(x) = t(a_begin -> a_begin e^x) - elapsed, strictly increasing in x.
+  const double ln_begin = std::log(scale_factor_begin);
+  const auto residual = [&](double x) {
+    return cosmicTimeIntervalSi(scale_factor_begin, std::exp(ln_begin + x)) - elapsed_time_si;
+  };
+  // Initial guess from the local Hubble rate: dx ~ H(a_begin) dt.
+  double hi = std::max(hubbleSi(scale_factor_begin) * elapsed_time_si, 1.0e-12);
+  double lo = 0.0;
+  double f_hi = residual(hi);
+  for (int expand = 0; f_hi < 0.0; ++expand) {
+    lo = hi;
+    hi *= 2.0;
+    if (expand > 2000 || ln_begin + hi > std::log(1.0e300)) {
+      throw std::overflow_error(
+          "scaleFactorAfterCosmicTimeSi: elapsed time exceeds the representable expansion");
+    }
+    f_hi = residual(hi);
+  }
+  double x = 0.5 * (lo + hi);
+  const double time_tolerance = std::max(1.0e-12 * elapsed_time_si, 0.0);
+  for (int iteration = 0; iteration < 200; ++iteration) {
+    const double f = residual(x);
+    if (std::abs(f) <= time_tolerance || (hi - lo) <= 1.0e-15 * std::max(1.0, std::abs(x))) {
+      return std::exp(ln_begin + x);
+    }
+    if (f < 0.0) {
+      lo = x;
+    } else {
+      hi = x;
+    }
+    // Newton in ln a: d f / d x = 1 / H(a(x)).
+    const double newton = x - f * hubbleSi(std::exp(ln_begin + x));
+    x = (newton > lo && newton < hi && std::isfinite(newton)) ? newton : 0.5 * (lo + hi);
+  }
+  throw std::runtime_error("scaleFactorAfterCosmicTimeSi did not converge");
+}
+
 double LambdaCdmBackground::cosmicTimeSinceScaleFactorSi(
     double scale_factor,
     double lower_scale_factor) const {

@@ -8,8 +8,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 
 #include "core/internal/sha256.hpp"
 #include "cosmosim/core/constants.hpp"
@@ -81,33 +83,192 @@ bool ObservablePipeline::due(std::uint64_t step) const noexcept {
   return interval > 0U && step % interval == 0U;
 }
 
+namespace {
+
+[[nodiscard]] std::uint64_t mul(std::uint64_t a, std::uint64_t b, const char* what) {
+  return core::checkedMemoryBytesMultiply(a, b, what);
+}
+[[nodiscard]] std::uint64_t add(std::uint64_t a, std::uint64_t b, const char* what) {
+  return core::checkedMemoryBytesAdd(a, b, what);
+}
+
+}  // namespace
+
+ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config, std::uint64_t max_segments,
+                                          std::uint64_t station_count, std::uint64_t budget) {
+  const core::ObservablesConfig& o = config.extended.observables;
+  const core::InstrumentsConfig& in = config.extended.instruments;
+  ObservableMemoryPlan plan;
+  const std::uint64_t n = o.sightlines_per_side;
+  if (n == 0U || max_segments == 0U) throw std::invalid_argument("observable plan needs sightlines and segments");
+  plan.sightlines_per_side = n;
+  plan.max_segments_per_sightline = max_segments;
+  plan.sky_component_batch = k_observable_sky_component_batch;
+  // Per-sightline transients: traced leaf segments plus the product-specific
+  // segment lists (each at most one entry per traced segment).
+  std::uint64_t per_segment = sizeof(lightcone::RaySegment);
+  if (o.lyman_alpha_forest) per_segment += sizeof(LineSegment);
+  if (o.hi_cube) per_segment += sizeof(LineSegment);
+  if (o.sz_maps) per_segment += sizeof(SzSegment);
+  if (o.dispersion_map) per_segment += sizeof(DispersionSegment);
+  plan.sightline_bytes = mul(max_segments, per_segment, "observable sightline segment bytes");
+  // Values per sightline written to the streamed products.
+  std::uint64_t values = 0;
+  if (o.lyman_alpha_forest) values = add(values, o.forest_pixels, "observable values");
+  if (o.hi_cube) values = add(values, o.hi_channels, "observable values");
+  if (o.sz_maps) values = add(values, 3U, "observable values");
+  if (o.dispersion_map) values = add(values, 1U, "observable values");
+  const std::uint64_t row_values = mul(n, values, "observable row values");
+  const std::uint64_t row_bytes = mul(row_values, sizeof(double), "observable row bytes");
+  plan.forest_power_bytes = o.lyman_alpha_forest
+      ? mul(o.forest_pixels, sizeof(double) + 2U * sizeof(double), "forest read-back bytes")
+      : 0U;
+  const bool instrument = in.enabled && o.hi_cube;
+  const std::uint64_t channels = o.hi_channels;
+  const auto instrument_bytes = [&](std::uint64_t channel_batch) -> std::uint64_t {
+    if (!instrument) return 0U;
+    if (in.backend == core::InstrumentBackendConfig::kOskarExport) {
+      return add(mul(channel_batch, k_observable_oskar_open_file_bytes, "OSKAR open files"),
+                 instruments::skyBatchBytes(plan.sky_component_batch, channel_batch), "OSKAR batch bytes");
+    }
+    return add(instruments::visibilityBatchBytes(station_count, channel_batch),
+               instruments::skyBatchBytes(plan.sky_component_batch, channel_batch), "RIME batch bytes");
+  };
+  const auto peak = [&](std::uint64_t rows, std::uint64_t channel_batch) {
+    const std::uint64_t compute = add(plan.sightline_bytes, mul(rows, row_bytes, "observable batch"),
+                                      "observable compute phase");
+    return std::max({compute, add(plan.sightline_bytes, plan.forest_power_bytes, "forest phase"),
+                     instrument_bytes(channel_batch)});
+  };
+  std::uint64_t rows = std::min<std::uint64_t>(n, 64U);
+  std::uint64_t channel_batch = instrument ? std::min<std::uint64_t>(channels, 1024U) : 0U;
+  // Deterministic halving: rows first, then channels; values never change.
+  while (peak(rows, channel_batch) > budget) {
+    if (rows > 1U) {
+      rows /= 2U;
+    } else if (channel_batch > 1U) {
+      channel_batch /= 2U;
+    } else {
+      throw std::runtime_error(
+          "observables: the minimal batch (one sightline row, one channel) needs " +
+          std::to_string(peak(1U, instrument ? 1U : 0U)) + " bytes but the governed headroom is " +
+          std::to_string(budget) + " bytes; the product is refused before allocation");
+    }
+  }
+  plan.rows_per_batch = rows;
+  plan.visibility_channel_batch = channel_batch;
+  plan.oskar_channel_batch = channel_batch;
+  plan.row_batch_bytes = mul(rows, row_bytes, "observable batch");
+  plan.instrument_bytes = instrument_bytes(channel_batch);
+  plan.peak_bytes = peak(rows, channel_batch);
+  return plan;
+}
+
+std::filesystem::path ObservablePipeline::stagingRoot() const {
+  return std::filesystem::path(m_config.output.output_directory) / ".chui_observables_staging";
+}
+
+void ObservablePipeline::discardStaged() noexcept {
+  if (!m_staged_step.has_value()) return;
+  std::error_code ignored;
+  std::filesystem::remove_all(stagingRoot() / ("step" + std::to_string(*m_staged_step)), ignored);
+  m_staged_step.reset();
+  m_staged_files.clear();
+}
+
+void ObservablePipeline::publishStaged() {
+  if (!m_staged_step.has_value()) return;
+  namespace fs = std::filesystem;
+  const fs::path epoch = stagingRoot() / ("step" + std::to_string(*m_staged_step));
+  const fs::path out(m_config.output.output_directory);
+  // Every family member is moved first; the manifest (written last, also by
+  // rename) declares the family complete. A crash between the two leaves an
+  // incomplete family without a manifest, which readers must ignore.
+  std::ostringstream manifest;
+  manifest << "schema = chui_observables_manifest_v1\nstep = " << *m_staged_step
+           << "\nqualification = NOT_QUALIFIED\n";
+  for (const std::string& name : m_staged_files) {
+    fs::rename(epoch / name, out / name);
+    manifest << "member = " << name << '\n';
+  }
+  const fs::path manifest_path = out / (fileName(m_config, "manifest", *m_staged_step) + ".txt");
+  {
+    std::ofstream file(manifest_path.string() + ".partial", std::ios::trunc);
+    file << manifest.str();
+    if (!file) throw std::runtime_error("cannot write observables manifest '" + manifest_path.string() + "'");
+  }
+  fs::rename(manifest_path.string() + ".partial", manifest_path);
+  std::error_code ignored;
+  fs::remove_all(epoch, ignored);
+  m_staged_step.reset();
+  m_staged_files.clear();
+}
+
 ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState& state, std::uint64_t step,
-                                                     double a) {
+                                                     double a, core::MemoryGovernor* governor) {
+  namespace fs = std::filesystem;
+  // A newer epoch supersedes an unpublished one only through the analysis
+  // runtime (publish or discard first); never silently.
+  if (m_staged_step.has_value()) {
+    throw std::logic_error("observables: a staged epoch must be published or discarded before the next one");
+  }
   ObservablePipelineReport report;
   report.step = step;
   const core::ObservablesConfig& o = m_config.extended.observables;
+  const core::InstrumentsConfig& in = m_config.extended.instruments;
   const bool cosmological = core::buildModePolicy(m_config.mode).cosmological_comoving_frame;
   // Domain = bounding box of the populated leaves (periodic box for cosmological runs).
   std::array<double, 3> lo{1e300, 1e300, 1e300};
   std::array<double, 3> hi{-1e300, -1e300, -1e300};
+  double min_spacing_axis = std::numeric_limits<double>::infinity();
+  const std::size_t axis = static_cast<std::size_t>(o.los_axis);
+  std::uint64_t populated = 0;
   for (std::size_t p = 0; p < state.patches.size(); ++p) {
     if (state.patches.cell_count[p] == 0U) continue;
+    ++populated;
     const std::array<double, 3> origin{state.patches.origin_x_comoving[p], state.patches.origin_y_comoving[p],
                                        state.patches.origin_z_comoving[p]};
     const std::array<double, 3> extent{state.patches.extent_x_comoving[p], state.patches.extent_y_comoving[p],
                                        state.patches.extent_z_comoving[p]};
+    const std::array<std::uint32_t, 3> dims{state.patches.cell_dim_x[p], state.patches.cell_dim_y[p],
+                                            state.patches.cell_dim_z[p]};
     for (std::size_t ax = 0; ax < 3U; ++ax) {
       lo[ax] = std::min(lo[ax], origin[ax]);
       hi[ax] = std::max(hi[ax], origin[ax] + extent[ax]);
     }
+    if (dims[axis] > 0U) min_spacing_axis = std::min(min_spacing_axis, extent[axis] / dims[axis]);
   }
-  if (!(hi[0] > lo[0])) throw std::runtime_error("observables: no populated leaf patch (no gas geometry)");
+  if (!(hi[0] > lo[0]) || !std::isfinite(min_spacing_axis)) {
+    throw std::runtime_error("observables: no populated leaf patch (no gas geometry)");
+  }
   const std::array<double, 3> extent{hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+  // Segment bound per sightline: cells crossed along the axis at the finest
+  // spacing plus patch-boundary splits, capped by the tracer limit.
+  constexpr std::uint64_t k_trace_limit = std::uint64_t{1} << 22U;
+  const double crossings = std::ceil(extent[axis] / min_spacing_axis);
+  const std::uint64_t max_segments = std::min<std::uint64_t>(
+      k_trace_limit,
+      add(static_cast<std::uint64_t>(std::min(crossings, 9.0e18)), add(mul(populated, 2U, "segments"), 16U, "s"),
+          "segments"));
+
+  std::vector<instruments::Station> stations;
+  if (in.enabled && o.hi_cube) stations = loadStationLayout(in.station_layout_path, in.station_layout_sha256);
+  const std::uint64_t headroom = governor != nullptr ? governor->snapshot().headroom_bytes
+                                                     : std::numeric_limits<std::uint64_t>::max();
+  const ObservableMemoryPlan plan = planObservableMemory(m_config, max_segments, stations.size(), headroom);
+  core::MemoryReservation reservation;
+  if (governor != nullptr) {
+    reservation = governor->reserve(core::MemoryClass::kDiagnostic, plan.peak_bytes, "observables.pipeline_epoch");
+    reservation.commit();
+  }
+  report.admitted_peak_bytes = plan.peak_bytes;
+  report.rows_per_batch = plan.rows_per_batch;
+  report.visibility_channel_batch = plan.visibility_channel_batch;
+
   const auto geometry = lightcone::LeafGeometry::fromPatches(
       state.patches, lo, extent, cosmological ? lightcone::RayBoundary::kPeriodic : lightcone::RayBoundary::kOpen);
   const GasScienceAccessor gas(state, m_units, a);
   const double length_m = m_units.length_si_per_code;
-  const std::size_t axis = static_cast<std::size_t>(o.los_axis);
   const std::size_t t1 = (axis + 1U) % 3U;
   const std::size_t t2 = (axis + 2U) % 3U;
   const std::size_t n = o.sightlines_per_side;
@@ -117,305 +278,379 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
   const double redshift = 1.0 / a - 1.0;
   const double los_length_code = extent[axis];
   const double t_cmb = cosmological && m_config.cosmology.radiation_species.enabled ? m_background.cmbTemperatureK(a) : 0.0;
+  const ChannelQuadrature quadrature{};
 
-  std::vector<double> forest_flux;
-  std::vector<double> mean_flux_per_sightline;
-  std::vector<double> mean_power;
-  std::vector<double> mean_pdf;
-  std::vector<double> power_k;
-  std::vector<double> hi_cube;
-  std::vector<double> y_map, tau_map, ksz_map, dm_map;
-  VelocityAxis forest_axis;
-  if (o.lyman_alpha_forest) {
-    forest_axis.u_min = 0.0;
-    forest_axis.u_max = a * hubble * los_length_code * length_m;
-    forest_axis.pixels = o.forest_pixels;
-    forest_axis.periodic = true;
-    forest_flux.assign(static_cast<std::size_t>(n) * n * o.forest_pixels, 0.0);
-  }
-  VelocityAxis hi_axis;
-  if (o.hi_cube) {
-    hi_axis.u_min = -o.hi_velocity_half_width_km_s * 1.0e3;
-    hi_axis.u_max = o.hi_velocity_half_width_km_s * 1.0e3;
-    hi_axis.pixels = o.hi_channels;
-    hi_axis.periodic = false;
-    hi_cube.assign(static_cast<std::size_t>(o.hi_channels) * n * n, 0.0);
-  }
-  if (o.sz_maps) {
-    y_map.assign(static_cast<std::size_t>(n) * n, 0.0);
-    tau_map = y_map;
-    ksz_map = y_map;
-  }
-  if (o.dispersion_map) dm_map.assign(static_cast<std::size_t>(n) * n, 0.0);
-  const LineProfileModel forest_model =
-      o.forest_profile == core::ForestProfileConfig::kVoigt ? LineProfileModel::kVoigt : LineProfileModel::kDopplerOnly;
-
-  for (std::size_t j = 0; j < n; ++j) {
-    for (std::size_t i = 0; i < n; ++i) {
-      std::array<double, 3> start = lo;
-      start[t1] = lo[t1] + (static_cast<double>(i) + 0.5) / static_cast<double>(n) * extent[t1];
-      start[t2] = lo[t2] + (static_cast<double>(j) + 0.5) / static_cast<double>(n) * extent[t2];
-      const auto segments = geometry.traceStraightRay(start, dir, los_length_code, std::size_t{1} << 22U);
-      report.segments += segments.size();
-      ++report.sightlines;
-      std::vector<LineSegment> forest_segments;
-      std::vector<LineSegment> hi_segments;
-      std::vector<SzSegment> sz_segments;
-      std::vector<DispersionSegment> dm_segments;
-      for (const auto& seg : segments) {
-        const std::size_t row = seg.cell_row;
-        const double path = a * seg.length() * length_m;
-        const auto v = gas.peculiarVelocity(row);
-        const double v_los = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
-        if (o.lyman_alpha_forest || o.hi_cube) {
-          LineSegment line;
-          line.path_proper_m = path;
-          line.absorber_density_m3 = gas.neutralHydrogenDensity(row).require("n_HI");
-          line.temperature_k = gas.temperature(row).require("T");
-          if (o.lyman_alpha_forest) {
-            LineSegment f = line;
-            f.velocity_begin_m_s = a * hubble * seg.s_begin * length_m + v_los;
-            f.velocity_end_m_s = a * hubble * seg.s_end * length_m + v_los;
-            forest_segments.push_back(f);
-          }
-          if (o.hi_cube) {
-            LineSegment h = line;
-            const double centre = 0.5 * los_length_code;
-            h.velocity_begin_m_s = a * hubble * (seg.s_begin - centre) * length_m + v_los;
-            h.velocity_end_m_s = a * hubble * (seg.s_end - centre) * length_m + v_los;
-            if (o.hi_spin_model == core::HiSpinModelConfig::kSaturatedKinetic) {
-              h.spin_temperature_k = line.temperature_k;
-            } else {
-              SpinTemperatureInputs sin;
-              sin.kinetic_temperature_k = line.temperature_k;
-              sin.radiation_temperature_k = t_cmb;
-              sin.collisional_coupling = m_collision_table->coupling(
-                  line.temperature_k, t_cmb, line.absorber_density_m3, gas.electronDensity(row).require("n_e"),
-                  gas.protonDensity(row).require("n_HII"));
-              sin.lyman_alpha_coupling = 0.0;  // no admitted Ly-a coupling provider (L03 spin coupling FAIL_CLOSED)
-              h.spin_temperature_k = spinTemperature(sin);
-            }
-            hi_segments.push_back(h);
-          }
-        }
-        if (o.sz_maps) {
-          SzSegment s;
-          s.path_proper_m = path;
-          s.electron_density_m3 = gas.electronDensity(row).require("n_e");
-          s.electron_temperature_k = gas.temperature(row).require("T");
-          s.radial_velocity_m_s = v_los;  // observer at -infinity along -dir: +dir recedes
-          sz_segments.push_back(s);
-        }
-        if (o.dispersion_map) {
-          DispersionSegment d;
-          d.path_proper_m = path;
-          d.electron_density_m3 = gas.electronDensity(row).require("n_e");
-          d.redshift = cosmological ? redshift : 0.0;
-          dm_segments.push_back(d);
-        }
-      }
-      const std::size_t pixel = j * n + i;
-      if (o.lyman_alpha_forest) {
-        const auto tau = lymanAlphaOpticalDepth(forest_segments, forest_axis, forest_model);
-        const ForestStatistics stats = forestStatistics(tau, forest_axis, o.forest_pdf_bins, redshift, forest_segments);
-        for (std::size_t p = 0; p < tau.size(); ++p) forest_flux[pixel * o.forest_pixels + p] = std::exp(-tau[p]);
-        mean_flux_per_sightline.push_back(stats.mean_flux);
-        if (mean_power.empty()) {
-          mean_power.assign(stats.power_m_per_s.size(), 0.0);
-          power_k = stats.power_k_s_per_m;
-          mean_pdf.assign(stats.flux_pdf.size(), 0.0);
-        }
-        for (std::size_t q = 0; q < mean_power.size(); ++q) mean_power[q] += stats.power_m_per_s[q] / (n * n);
-        for (std::size_t q = 0; q < mean_pdf.size(); ++q) mean_pdf[q] += stats.flux_pdf[q] / (n * n);
-      }
-      if (o.hi_cube) {
-        const double background = cosmological ? t_cmb : 0.0;
-        const HiTransferModel model = o.hi_transfer == core::HiTransferConfig::kFullOpticalDepth
-                                          ? HiTransferModel::kFullOpticalDepth
-                                          : HiTransferModel::kOpticallyThin;
-        const auto tb = hiBrightnessTemperature(hi_segments, hi_axis, model, background);
-        for (std::size_t c = 0; c < tb.size(); ++c) {
-          hi_cube[(c * n + j) * n + i] = cosmological ? (tb[c] - background) / (1.0 + redshift) : tb[c];
-        }
-      }
-      if (o.sz_maps) {
-        const SzIntegrals sz = integrateSz(sz_segments);
-        y_map[pixel] = sz.compton_y;
-        tau_map[pixel] = sz.optical_depth;
-        ksz_map[pixel] = sz.ksz_delta_t_over_t;
-      }
-      if (o.dispersion_map) dm_map[pixel] = integrateDispersion(dm_segments).dm_m2;
-    }
-  }
-
-  const std::filesystem::path dir_out(m_config.output.output_directory);
-  std::filesystem::create_directories(dir_out);
+  const fs::path epoch_dir = stagingRoot() / ("step" + std::to_string(step));
+  fs::remove_all(epoch_dir);  // a stale staged epoch of a rejected attempt
+  fs::create_directories(epoch_dir);
+  m_staged_step = step;
+  m_staged_files.clear();
+  report.staging_directory = epoch_dir.string();
   const std::string provenance = gas.provenance() + ";a=" + std::to_string(a) + ";los_axis=" +
                                  core::losAxisConfigToString(o.los_axis) + ";sightlines_per_side=" + std::to_string(n) +
-                                 ";geometry=leaf_patches;finite_volume=periodic_box_no_replication";
-  const auto transverse_axes = [&](FitsImage& image) {
-    for (const std::size_t t : {t1, t2}) {
-      FitsAxis ax;
-      ax.length = n;
-      ax.ctype = "COMOV_" + std::string(1, static_cast<char>('X' + t));
-      ax.cunit = "code_length";
-      ax.crpix = 1.0;
-      ax.crval = lo[t] + 0.5 * extent[t] / static_cast<double>(n);
-      ax.cdelt = extent[t] / static_cast<double>(n);
-      image.axes.push_back(ax);
+                                 ";geometry=leaf_patches;finite_volume=periodic_box_no_replication" +
+                                 ";spectral=channel_integrated_composite_gauss_legendre";
+  try {
+    const auto stagedPath = [&](const std::string& product, const std::string& extension) {
+      const std::string name = fileName(m_config, product, step) + extension;
+      m_staged_files.push_back(name);
+      report.written_files.push_back((epoch_dir / name).string());
+      return (epoch_dir / name).string();
+    };
+    const auto transverse_axes = [&](FitsImage& image) {
+      for (const std::size_t t : {t1, t2}) {
+        FitsAxis ax;
+        ax.length = n;
+        ax.ctype = "COMOV_" + std::string(1, static_cast<char>('X' + t));
+        ax.cunit = "code_length";
+        ax.crpix = 1.0;
+        ax.crval = lo[t] + 0.5 * extent[t] / static_cast<double>(n);
+        ax.cdelt = extent[t] / static_cast<double>(n);
+        image.axes.push_back(ax);
+      }
+      // A01-14: the transverse axes are LINEAR simulation-frame coordinates,
+      // not a celestial WCS; the unit conversion is recorded explicitly.
+      image.real_keys.emplace_back("LUNITM", length_m);
+      image.string_keys.emplace_back("WCSCLASS", "LINEAR_SIMULATION_FRAME");
+    };
+    const auto decorate = [&](const std::string& product, FitsImage& image) {
+      image.history.push_back("CHUI-EXT-PHYS-REF-v1 " + product + " (corrective pass 04 source, NOT_QUALIFIED)");
+      image.history.push_back(provenance);
+      image.real_keys.emplace_back("SCALEFAC", a);
+      image.real_keys.emplace_back("ZSNAP", redshift);
+    };
+    VelocityAxis forest_axis;
+    std::unique_ptr<FitsStreamWriter> forest_writer;
+    if (o.lyman_alpha_forest) {
+      forest_axis.u_min = 0.0;
+      forest_axis.u_max = a * hubble * los_length_code * length_m;
+      forest_axis.pixels = o.forest_pixels;
+      forest_axis.periodic = true;
+      FitsImage image;
+      FitsAxis vel;
+      vel.length = o.forest_pixels;
+      vel.ctype = "VELO";
+      vel.cunit = "m/s";
+      vel.crval = forest_axis.center(0);
+      vel.cdelt = forest_axis.width();
+      image.axes.push_back(vel);
+      FitsAxis los;
+      los.length = n * n;
+      los.ctype = "SIGHTLIN";
+      image.axes.push_back(los);
+      image.bunit = "transmitted_flux";
+      image.history.push_back(std::string("profile=") + core::forestProfileConfigToString(o.forest_profile) +
+                              ";flux=channel_average_of_exp(-tau)");
+      decorate("lya_flux", image);
+      forest_writer = std::make_unique<FitsStreamWriter>(stagedPath("lya_flux", ".fits"), image);
     }
-  };
-  const auto write = [&](const std::string& product, FitsImage image) {
-    image.history.push_back("CHUI-EXT-PHYS-REF-v1 " + product + " (source-only pass 01 implementation, NOT_QUALIFIED)");
-    image.history.push_back(provenance);
-    const std::string path = (dir_out / (fileName(m_config, product, step) + ".fits")).string();
-    writeFitsImage(path, image);
-    report.written_files.push_back(path);
-  };
-  if (o.lyman_alpha_forest) {
-    FitsImage image;
-    FitsAxis vel;
-    vel.length = o.forest_pixels;
-    vel.ctype = "VELO";
-    vel.cunit = "m/s";
-    vel.crval = forest_axis.center(0);
-    vel.cdelt = forest_axis.width();
-    image.axes.push_back(vel);
-    FitsAxis los;
-    los.length = static_cast<std::size_t>(n) * n;
-    los.ctype = "SIGHTLIN";
-    image.axes.push_back(los);
-    image.data = forest_flux;
-    image.bunit = "transmitted_flux";
-    image.history.push_back(std::string("profile=") + core::forestProfileConfigToString(o.forest_profile));
-    write("lya_flux", std::move(image));
-  }
-  if (o.hi_cube) {
-    FitsImage image;
-    transverse_axes(image);
-    FitsAxis vel;
-    vel.length = o.hi_channels;
-    vel.ctype = "VRAD";
-    vel.cunit = "m/s";
-    vel.crval = hi_axis.center(0);
-    vel.cdelt = hi_axis.width();
-    image.axes.push_back(vel);
-    image.data = hi_cube;
-    image.bunit = "K";
-    image.history.push_back(std::string("spin=") + core::hiSpinModelConfigToString(o.hi_spin_model) +
-                            ";transfer=" + core::hiTransferConfigToString(o.hi_transfer));
-    write("hi_cube", std::move(image));
-  }
-  if (o.sz_maps) {
-    for (const auto& [name, data] : {std::pair<std::string, std::vector<double>*>{"compton_y", &y_map},
-                                     std::pair<std::string, std::vector<double>*>{"tau_e", &tau_map},
-                                     std::pair<std::string, std::vector<double>*>{"ksz_dt_over_t", &ksz_map}}) {
+    VelocityAxis hi_axis;
+    std::unique_ptr<FitsStreamWriter> hi_writer;
+    if (o.hi_cube) {
+      hi_axis.u_min = -o.hi_velocity_half_width_km_s * 1.0e3;
+      hi_axis.u_max = o.hi_velocity_half_width_km_s * 1.0e3;
+      hi_axis.pixels = o.hi_channels;
+      hi_axis.periodic = false;
+      FitsImage image;
+      FitsAxis vel;
+      vel.length = o.hi_channels;
+      vel.ctype = "VRAD";
+      vel.cunit = "m/s";
+      vel.crval = hi_axis.center(0);
+      vel.cdelt = hi_axis.width();
+      image.axes.push_back(vel);
+      transverse_axes(image);
+      image.bunit = "K";
+      // A01-14 spectral metadata: radio velocity relative to the box centre
+      // (Hubble flow + peculiar), rest frequency of the 21 cm line.
+      image.real_keys.emplace_back("RESTFRQ", s21cm().rest_frequency_hz);
+      image.string_keys.emplace_back("SPECSYS", "SOURCE");
+      image.string_keys.emplace_back("VELDEF", "RADIO");
+      image.history.push_back(std::string("spin=") + core::hiSpinModelConfigToString(o.hi_spin_model) +
+                              ";transfer=" + core::hiTransferConfigToString(o.hi_transfer) +
+                              ";channel=average_of_emergent_T_b");
+      decorate("hi_cube", image);
+      hi_writer = std::make_unique<FitsStreamWriter>(stagedPath("hi_cube", ".fits"), image);
+    }
+    std::array<std::unique_ptr<FitsStreamWriter>, 4> map_writers;  // y, tau, ksz, dm
+    const auto open_map = [&](std::size_t slot, const std::string& product, const std::string& unit,
+                              const std::string& note) {
       FitsImage image;
       transverse_axes(image);
-      image.data = *data;
-      image.bunit = "dimensionless";
-      write(name, std::move(image));
+      image.bunit = unit;
+      if (!note.empty()) image.history.push_back(note);
+      decorate(product, image);
+      map_writers[slot] = std::make_unique<FitsStreamWriter>(stagedPath(product, ".fits"), image);
+    };
+    if (o.sz_maps) {
+      open_map(0, "compton_y", "dimensionless", "");
+      open_map(1, "tau_e", "dimensionless", "");
+      open_map(2, "ksz_dt_over_t", "dimensionless",
+               "kSZ: optically thin SNAPSHOT projection with exp(-tau(<s)) screening along the sightline; "
+               "not a lightcone kSZ map (C03 partial)");
     }
-  }
-  if (o.dispersion_map) {
-    FitsImage image;
-    transverse_axes(image);
-    image.data = dm_map;
-    image.bunit = "m-2";
-    image.history.push_back("RM not produced: no magnetic-field sample attached to the science accessor");
-    write("dispersion_measure", std::move(image));
-  }
-  // O01/O02: observe the HI cube with the virtual interferometer (read-only sky).
-  const core::InstrumentsConfig& in = m_config.extended.instruments;
-  if (in.enabled && o.hi_cube) {
-    const double deg = k::k_pi / 180.0;
-    const double distance_m = cosmological ? m_background.transverseComovingDistanceSi(a)
-                                           : in.source_distance_mpc * k::k_megaparsec_si / a;
-    if (!(distance_m > 0.0)) throw std::runtime_error("instruments: zero distance to the cube (a = 1 snapshot?)");
-    // Transverse comoving (cosmological) or proper (isolated, a = 1) pixel size over the distance.
-    const double pixel_rad_x = extent[t1] / static_cast<double>(n) * length_m / distance_m;
-    const double pixel_rad_y = extent[t2] / static_cast<double>(n) * length_m / distance_m;
-    const double nu_rest = s21cm().rest_frequency_hz;
-    std::vector<double> edges(o.hi_channels + 1U);
-    for (std::size_t c = 0; c <= o.hi_channels; ++c) {
-      const double u_edge = hi_axis.u_min + hi_axis.width() * static_cast<double>(o.hi_channels - c);
-      edges[c] = nu_rest / (1.0 + (cosmological ? redshift : 0.0)) * (1.0 - u_edge / k::k_speed_of_light_si);
+    if (o.dispersion_map) {
+      open_map(3, "dispersion_measure", "m-2", "RM not produced: no magnetic-field sample attached");
     }
-    instruments::ObservationSettings obs;
-    obs.latitude_rad = in.latitude_deg * deg;
-    obs.phase_centre_dec_rad = in.phase_centre_dec_deg * deg;
-    obs.hour_angle_start_rad = in.hour_angle_start_deg * deg;
-    obs.integration_s = in.integration_s;
-    obs.time_steps = in.time_steps;
-    obs.time_subsamples = in.time_subsamples;
-    obs.frequencies = spectral::FrequencyAxis(edges, in.channel_subsamples);
-    obs.sefd_jy = in.sefd_jy;
-    obs.noise_seed = in.noise_seed;
-    obs.beam.model = static_cast<instruments::BeamModel>(in.beam);
-    obs.beam.fwhm_rad = in.beam_fwhm_deg * deg;
-    obs.beam.reference_hz = in.beam_reference_mhz * 1.0e6;
-    obs.beam.dish_diameter_m = in.dish_diameter_m;
-    std::vector<instruments::SkyComponent> sky;
-    for (std::size_t j = 0; j < n; ++j) {
-      for (std::size_t i = 0; i < n; ++i) {
-        instruments::SkyComponent comp;
-        comp.l = (static_cast<double>(i) + 0.5 - 0.5 * static_cast<double>(n)) * pixel_rad_x;
-        comp.m = (static_cast<double>(j) + 0.5 - 0.5 * static_cast<double>(n)) * pixel_rad_y;
-        comp.stokes_per_channel.resize(o.hi_channels);
-        bool any = false;
-        for (std::size_t c = 0; c < o.hi_channels; ++c) {
-          const std::size_t velocity_channel = o.hi_channels - 1U - c;  // ascending frequency order
-          const double nu = obs.frequencies.centerHz(c);
-          const double t_b = hi_cube[(velocity_channel * n + j) * n + i];
-          // Rayleigh-Jeans: S = 2 k T_b nu^2 Omega / c^2, in Jy.
-          const double s_jy = 2.0 * k::k_boltzmann_si * t_b * nu * nu * pixel_rad_x * pixel_rad_y /
-                              (k::k_speed_of_light_si * k::k_speed_of_light_si) * 1.0e26;
-          comp.stokes_per_channel[c] = {s_jy, 0.0, 0.0, 0.0};
-          any = any || s_jy != 0.0;
+    const LineProfileModel forest_model =
+        o.forest_profile == core::ForestProfileConfig::kVoigt ? LineProfileModel::kVoigt : LineProfileModel::kDopplerOnly;
+    ForestEnsembleEstimator forest_estimator(o.lyman_alpha_forest ? forest_axis : VelocityAxis{0.0, 1.0, 1, false},
+                                             std::max<std::size_t>(o.forest_pdf_bins, 1U));
+    const HiTransferModel hi_model = o.hi_transfer == core::HiTransferConfig::kFullOpticalDepth
+                                         ? HiTransferModel::kFullOpticalDepth
+                                         : HiTransferModel::kOpticallyThin;
+    // Row-batch buffers (admitted in plan.row_batch_bytes).
+    std::vector<double> forest_rows;
+    std::vector<double> hi_rows;
+    std::array<std::vector<double>, 4> map_rows;
+    for (std::size_t j0 = 0; j0 < n; j0 += plan.rows_per_batch) {
+      const std::size_t j1 = std::min<std::size_t>(n, j0 + plan.rows_per_batch);
+      const std::size_t batch = (j1 - j0) * n;
+      if (o.lyman_alpha_forest) forest_rows.assign(batch * o.forest_pixels, 0.0);
+      if (o.hi_cube) hi_rows.assign(batch * o.hi_channels, 0.0);
+      for (std::size_t m = 0; m < 4U; ++m) {
+        if (map_writers[m] != nullptr) map_rows[m].assign(batch, 0.0);
+      }
+      for (std::size_t j = j0; j < j1; ++j) {
+        for (std::size_t i = 0; i < n; ++i) {
+          const std::size_t local = (j - j0) * n + i;
+          std::array<double, 3> start = lo;
+          start[t1] = lo[t1] + (static_cast<double>(i) + 0.5) / static_cast<double>(n) * extent[t1];
+          start[t2] = lo[t2] + (static_cast<double>(j) + 0.5) / static_cast<double>(n) * extent[t2];
+          const auto segments = geometry.traceStraightRay(start, dir, los_length_code, plan.max_segments_per_sightline);
+          report.segments += segments.size();
+          ++report.sightlines;
+          std::vector<LineSegment> forest_segments;
+          std::vector<LineSegment> hi_segments;
+          std::vector<SzSegment> sz_segments;
+          std::vector<DispersionSegment> dm_segments;
+          for (const auto& seg : segments) {
+            const std::size_t row = seg.cell_row;
+            const double path = a * seg.length() * length_m;
+            const auto v = gas.peculiarVelocity(row);
+            const double v_los = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
+            if (o.lyman_alpha_forest || o.hi_cube) {
+              LineSegment line;
+              line.path_proper_m = path;
+              line.absorber_density_m3 = gas.neutralHydrogenDensity(row).require("n_HI");
+              line.temperature_k = gas.temperature(row).require("T");
+              if (o.lyman_alpha_forest) {
+                LineSegment f = line;
+                f.velocity_begin_m_s = a * hubble * seg.s_begin * length_m + v_los;
+                f.velocity_end_m_s = a * hubble * seg.s_end * length_m + v_los;
+                forest_segments.push_back(f);
+              }
+              if (o.hi_cube) {
+                LineSegment h = line;
+                const double centre = 0.5 * los_length_code;
+                h.velocity_begin_m_s = a * hubble * (seg.s_begin - centre) * length_m + v_los;
+                h.velocity_end_m_s = a * hubble * (seg.s_end - centre) * length_m + v_los;
+                if (o.hi_spin_model == core::HiSpinModelConfig::kSaturatedKinetic) {
+                  h.spin_temperature_k = line.temperature_k;
+                } else {
+                  SpinTemperatureInputs sin;
+                  sin.kinetic_temperature_k = line.temperature_k;
+                  sin.radiation_temperature_k = t_cmb;
+                  sin.collisional_coupling = m_collision_table->coupling(
+                      line.temperature_k, t_cmb, line.absorber_density_m3, gas.electronDensity(row).require("n_e"),
+                      gas.protonDensity(row).require("n_HII"));
+                  sin.lyman_alpha_coupling = 0.0;  // no admitted Ly-a coupling provider (L03 spin coupling FAIL_CLOSED)
+                  h.spin_temperature_k = spinTemperature(sin);
+                }
+                hi_segments.push_back(h);
+              }
+            }
+            if (o.sz_maps) {
+              SzSegment sz;
+              sz.path_proper_m = path;
+              sz.electron_density_m3 = gas.electronDensity(row).require("n_e");
+              sz.electron_temperature_k = gas.temperature(row).require("T");
+              sz.radial_velocity_m_s = v_los;  // observer at -infinity along -dir: +dir recedes
+              sz_segments.push_back(sz);
+            }
+            if (o.dispersion_map) {
+              DispersionSegment d;
+              d.path_proper_m = path;
+              d.electron_density_m3 = gas.electronDensity(row).require("n_e");
+              d.redshift = cosmological ? redshift : 0.0;
+              dm_segments.push_back(d);
+            }
+          }
+          if (o.lyman_alpha_forest) {
+            const std::vector<double> flux = lymanAlphaChannelFlux(forest_segments, forest_axis, forest_model, quadrature);
+            forest_estimator.accumulateMean(flux);
+            std::copy(flux.begin(), flux.end(), forest_rows.begin() + static_cast<std::ptrdiff_t>(local * o.forest_pixels));
+          }
+          if (o.hi_cube) {
+            const double background = cosmological ? t_cmb : 0.0;
+            const auto tb = hiChannelBrightnessTemperature(hi_segments, hi_axis, hi_model, background, quadrature);
+            for (std::size_t c = 0; c < tb.size(); ++c) {
+              hi_rows[local * o.hi_channels + c] = cosmological ? (tb[c] - background) / (1.0 + redshift) : tb[c];
+            }
+          }
+          if (o.sz_maps) {
+            const SzIntegrals sz = integrateSz(sz_segments);
+            map_rows[0][local] = sz.compton_y;
+            map_rows[1][local] = sz.optical_depth;
+            map_rows[2][local] = sz.ksz_delta_t_over_t;
+          }
+          if (o.dispersion_map) map_rows[3][local] = integrateDispersion(dm_segments).dm_m2;
         }
-        if (any) sky.push_back(std::move(comp));
+      }
+      if (forest_writer) forest_writer->append(forest_rows);
+      if (hi_writer) hi_writer->append(hi_rows);
+      for (std::size_t m = 0; m < 4U; ++m) {
+        if (map_writers[m] != nullptr) map_writers[m]->append(map_rows[m]);
       }
     }
-    const std::vector<instruments::Station> stations = loadStationLayout(in.station_layout_path, in.station_layout_sha256);
-    if (in.backend == core::InstrumentBackendConfig::kOskarExport) {
-      const std::string dir_oskar = (dir_out / (fileName(m_config, "oskar_inputs", step))).string();
-      instruments::exportOskarInputs(dir_oskar, stations, sky, in.phase_centre_ra_deg * deg, obs.phase_centre_dec_rad,
-                                     in.longitude_deg * deg, obs.latitude_rad, obs.frequencies.centerHz(0));
-      report.written_files.push_back(dir_oskar);
-    } else {
-      const std::string vis_path = (dir_out / (fileName(m_config, "visibilities", step) + ".chuivis")).string();
-      instruments::NativeVisibilityWriter writer(vis_path, stations, obs, provenance + ";sky=hi_cube_rayleigh_jeans");
-      const instruments::RimeReport rime = instruments::simulateVisibilitiesDirect(
-          stations, sky, obs, [&writer](const instruments::VisibilityBatch& batch) { writer.consume(batch); });
-      writer.finish();
-      static_cast<void>(rime);
-      report.written_files.push_back(vis_path);
+    // Release the row buffers before the instrument phase (admitted as
+    // alternative phases, not simultaneously).
+    std::vector<double>().swap(forest_rows);
+    std::vector<double>().swap(hi_rows);
+    for (auto& rows : map_rows) std::vector<double>().swap(rows);
+    const std::uint64_t forest_header = forest_writer ? forest_writer->headerBytes() : 0U;
+    const std::uint64_t hi_header = hi_writer ? hi_writer->headerBytes() : 0U;
+    if (forest_writer) forest_writer->finish();
+    if (hi_writer) hi_writer->finish();
+    for (auto& writer : map_writers) {
+      if (writer != nullptr) writer->finish();
     }
+    // A01-05 pass 2: common-mean flux contrast from the staged flux product.
+    ForestEnsembleEstimator::Result forest;
+    if (o.lyman_alpha_forest) {
+      forest_estimator.finalizeMean();
+      const std::string flux_path = (epoch_dir / (fileName(m_config, "lya_flux", step) + ".fits")).string();
+      std::vector<double> flux(o.forest_pixels);
+      for (std::size_t s_index = 0; s_index < n * n; ++s_index) {
+        readFitsDoubles(flux_path, forest_header, static_cast<std::uint64_t>(s_index) * o.forest_pixels, flux);
+        forest_estimator.accumulatePower(flux);
+      }
+      forest = forest_estimator.result();
+    }
+    // O01/O02: observe the staged HI cube with the virtual interferometer.
+    if (in.enabled && o.hi_cube) {
+      const double deg = k::k_pi / 180.0;
+      const double distance_m = cosmological ? m_background.transverseComovingDistanceSi(a)
+                                             : in.source_distance_mpc * k::k_megaparsec_si / a;
+      if (!(distance_m > 0.0)) throw std::runtime_error("instruments: zero distance to the cube (a = 1 snapshot?)");
+      const double pixel_rad_x = extent[t1] / static_cast<double>(n) * length_m / distance_m;
+      const double pixel_rad_y = extent[t2] / static_cast<double>(n) * length_m / distance_m;
+      const double nu_rest = s21cm().rest_frequency_hz;
+      const std::size_t channels = o.hi_channels;
+      std::vector<double> edges(channels + 1U);
+      for (std::size_t c = 0; c <= channels; ++c) {
+        const double u_edge = hi_axis.u_min + hi_axis.width() * static_cast<double>(channels - c);
+        edges[c] = nu_rest / (1.0 + (cosmological ? redshift : 0.0)) * (1.0 - u_edge / k::k_speed_of_light_si);
+      }
+      instruments::ObservationSettings obs;
+      obs.latitude_rad = in.latitude_deg * deg;
+      obs.phase_centre_dec_rad = in.phase_centre_dec_deg * deg;
+      obs.hour_angle_start_rad = in.hour_angle_start_deg * deg;
+      obs.integration_s = in.integration_s;
+      obs.time_steps = in.time_steps;
+      obs.time_subsamples = in.time_subsamples;
+      obs.frequencies = spectral::FrequencyAxis(edges, in.channel_subsamples);
+      obs.sefd_jy = in.sefd_jy;
+      obs.noise_seed = in.noise_seed;
+      obs.beam.model = static_cast<instruments::BeamModel>(in.beam);
+      obs.beam.fwhm_rad = in.beam_fwhm_deg * deg;
+      obs.beam.reference_hz = in.beam_reference_mhz * 1.0e6;
+      obs.beam.dish_diameter_m = in.dish_diameter_m;
+      // Sky provider over the staged cube: pixel p = j n + i, frequency
+      // channel c <-> velocity channel C-1-c (ascending frequency). One
+      // contiguous read per pixel per channel batch.
+      const std::string cube_path = (epoch_dir / (fileName(m_config, "hi_cube", step) + ".fits")).string();
+      const auto edges_copy = obs.frequencies;
+      instruments::SkyBatchProvider sky;
+      sky.component_count = n * n;
+      sky.fill = [&, cube_path](std::size_t k0, std::size_t k1, std::size_t c0, std::size_t c1,
+                                std::vector<instruments::SkyComponent>& out) {
+        std::vector<double> spectrum(c1 - c0);
+        for (std::size_t pixel = k0; pixel < k1; ++pixel) {
+          const std::size_t j = pixel / n;
+          const std::size_t i = pixel % n;
+          readFitsDoubles(cube_path, hi_header,
+                          static_cast<std::uint64_t>(pixel) * channels + (channels - c1), spectrum);
+          instruments::SkyComponent comp;
+          comp.l = (static_cast<double>(i) + 0.5 - 0.5 * static_cast<double>(n)) * pixel_rad_x;
+          comp.m = (static_cast<double>(j) + 0.5 - 0.5 * static_cast<double>(n)) * pixel_rad_y;
+          comp.stokes_per_channel.resize(c1 - c0);
+          bool any = false;
+          for (std::size_t c = c0; c < c1; ++c) {
+            const double t_b = spectrum[c1 - 1U - c];  // velocity channel C-1-c within the read window
+            const double nu = edges_copy.centerHz(c);
+            // Rayleigh-Jeans: S = 2 k T_b nu^2 Omega / c^2, in Jy.
+            const double s_jy = 2.0 * k::k_boltzmann_si * t_b * nu * nu * pixel_rad_x * pixel_rad_y /
+                                (k::k_speed_of_light_si * k::k_speed_of_light_si) * 1.0e26;
+            comp.stokes_per_channel[c - c0] = {s_jy, 0.0, 0.0, 0.0};
+            any = any || s_jy != 0.0;
+          }
+          if (any) out.push_back(std::move(comp));
+        }
+      };
+      instruments::RimeBatchPolicy policy;
+      policy.channel_batch = plan.visibility_channel_batch;
+      policy.component_batch = plan.sky_component_batch;
+      if (in.backend == core::InstrumentBackendConfig::kOskarExport) {
+        const std::string name = fileName(m_config, "oskar_inputs", step);
+        m_staged_files.push_back(name);
+        report.written_files.push_back((epoch_dir / name).string());
+        instruments::OskarObservationMetadata meta;
+        meta.phase_centre_ra_rad = in.phase_centre_ra_deg * deg;
+        meta.phase_centre_dec_rad = obs.phase_centre_dec_rad;
+        meta.longitude_rad = in.longitude_deg * deg;
+        meta.latitude_rad = obs.latitude_rad;
+        meta.hour_angle_start_rad = obs.hour_angle_start_rad;
+        meta.integration_s = obs.integration_s;
+        meta.time_steps = obs.time_steps;
+        meta.frequencies = obs.frequencies;
+        meta.beam_description = "model=" + std::to_string(static_cast<int>(obs.beam.model)) +
+                                ";fwhm_rad=" + std::to_string(obs.beam.fwhm_rad) +
+                                ";reference_hz=" + std::to_string(obs.beam.reference_hz) +
+                                ";dish_m=" + std::to_string(obs.beam.dish_diameter_m);
+        meta.provenance = provenance + ";sky=hi_cube_rayleigh_jeans";
+        instruments::exportOskarSpectralInputs((epoch_dir / name).string(), stations, sky, meta, policy);
+      } else {
+        const std::string vis_path = stagedPath("visibilities", ".chuivis");
+        instruments::NativeVisibilityWriter writer(vis_path, stations, obs, provenance + ";sky=hi_cube_rayleigh_jeans");
+        const instruments::RimeReport rime = instruments::simulateVisibilitiesDirectStreamed(
+            stations, sky, obs, policy, [&writer](const instruments::VisibilityBatch& batch) { writer.consume(batch); });
+        writer.finish();
+        static_cast<void>(rime);
+      }
+    }
+    // Text summary (statistics and provenance).
+    std::ostringstream summary;
+    summary.precision(17);
+    summary << "schema = chui_observables_summary_v2\nstep = " << step << "\nscale_factor = " << a
+            << "\nprovenance = " << provenance << "\nqualification = NOT_QUALIFIED\n"
+            << "admitted_peak_bytes = " << plan.peak_bytes << "\nrows_per_batch = " << plan.rows_per_batch
+            << "\nvisibility_channel_batch = " << plan.visibility_channel_batch << '\n';
+    if (o.lyman_alpha_forest) {
+      summary << "lya_estimator = common_ensemble_mean\nlya_sightlines = " << forest.sightlines
+              << "\nlya_valid_pixels = " << forest.valid_pixels << "\nlya_mean_flux = " << forest.mean_flux
+              << "\nlya_flux_pdf =";
+      for (const double v : forest.flux_pdf) summary << ' ' << v;
+      summary << "\nlya_power_k_s_per_m =";
+      for (const double v : forest.power_k_s_per_m) summary << ' ' << v;
+      summary << "\nlya_power_defined = " << (forest.power_defined ? "true" : "false") << "\nlya_power_m_per_s =";
+      for (const double v : forest.power_m_per_s) summary << ' ' << v;
+      summary << "\nlya_per_skewer_mean_power_m_per_s =";
+      for (const double v : forest.per_skewer_power_m_per_s) summary << ' ' << v;
+      summary << "\nlya_per_skewer_sightlines = " << forest.per_skewer_power_sightlines
+              << "\nlya_per_skewer_zero_mean_skipped = " << forest.per_skewer_zero_mean_skipped << '\n';
+    }
+    const std::string summary_path = stagedPath("summary", ".txt");
+    {
+      std::ofstream out(summary_path + ".partial", std::ios::trunc);
+      out << summary.str();
+      if (!out) throw std::runtime_error("cannot write observables summary '" + summary_path + "'");
+    }
+    fs::rename(summary_path + ".partial", summary_path);
+  } catch (...) {
+    discardStaged();
+    throw;
   }
-  // Text summary (statistics and provenance).
-  std::ostringstream summary;
-  summary.precision(17);
-  summary << "schema = chui_observables_summary_v1\nstep = " << step << "\nscale_factor = " << a
-          << "\nprovenance = " << provenance << "\nqualification = NOT_QUALIFIED\n";
-  if (o.lyman_alpha_forest) {
-    double mean = 0.0;
-    for (const double f : mean_flux_per_sightline) mean += f / static_cast<double>(mean_flux_per_sightline.size());
-    summary << "lya_mean_flux = " << mean << "\nlya_flux_pdf =";
-    for (const double v : mean_pdf) summary << ' ' << v;
-    summary << "\nlya_power_k_s_per_m =";
-    for (const double v : power_k) summary << ' ' << v;
-    summary << "\nlya_power_m_per_s =";
-    for (const double v : mean_power) summary << ' ' << v;
-    summary << '\n';
-  }
-  const std::string summary_path = (dir_out / (fileName(m_config, "summary", step) + ".txt")).string();
-  {
-    std::ofstream out(summary_path + ".partial", std::ios::trunc);
-    out << summary.str();
-    if (!out) throw std::runtime_error("cannot write observables summary '" + summary_path + "'");
-  }
-  std::filesystem::rename(summary_path + ".partial", summary_path);
-  report.written_files.push_back(summary_path);
   return report;
 }
 

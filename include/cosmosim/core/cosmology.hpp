@@ -91,6 +91,18 @@ class LambdaCdmBackground {
   [[nodiscard]] double cosmicTimeIntervalSi(
       double scale_factor_begin,
       double scale_factor_end) const;
+  // Corrective pass 04 (A01-01): authoritative inverse of
+  // cosmicTimeIntervalSi. Returns a_end > 0 with
+  //   integral_{a_begin}^{a_end} da / (a H(a)) = elapsed_time_si
+  // for the SAME H(a) (photons, massless and massive neutrinos, curvature,
+  // Lambda) used by integration. Bracketed monotone root in ln a (dt/dln a =
+  // 1/H > 0) with safeguarded Newton steps; relative time residual <= 1e-12
+  // (bounded by the 1e-11 quadrature target). Throws std::invalid_argument
+  // for invalid input and std::overflow_error if a_end exceeds 1e300 or H
+  // becomes non-positive (recollapse) inside the bracket.
+  [[nodiscard]] double scaleFactorAfterCosmicTimeSi(
+      double scale_factor_begin,
+      double elapsed_time_si) const;
   // Proper cosmic time since a configurable positive lower bound.
   [[nodiscard]] double cosmicTimeSinceScaleFactorSi(
       double scale_factor,
