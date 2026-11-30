@@ -8,7 +8,14 @@
 - CI: `.github/workflows/ci.yml` triggers on `pull_request`, push to `main`, schedule, manual dispatch. A push of this branch triggers nothing; no PR is opened.
 - Rule: no configure/build/compile/test/run/benchmark. Every result below is **NOT_RUN / NOT_QUALIFIED**.
 - Defect authority: `docs/architecture/chui_extended_physics_independent_audit_pass03_v01.md` (preserved unchanged). Requirement authority: bulk charter §4–15.
-- Next action: see "Queue" — first item not marked done.
+- Status at checkpoint (HEAD after slice 7): audit IDs 27 = 20 SOURCE_ADDRESSED_UNVALIDATED,
+  5 PARTIAL (A03-05, A01-09, A01-12, A01-14, A02-06), 2 FAIL_CLOSED (A03-04 exact combination,
+  A01-08). Requirement rows 56 = 2 SOURCE_ADDRESSED_UNVALIDATED, 39 PARTIAL, 10 FAIL_CLOSED,
+  5 NOT_STARTED. Qualified: 0. Nothing compiled or executed.
+- Next action (exact): WP3 F01 — implement RT ghost-slab rank exchange for RadiationTopology
+  (GhostSource kind kRemote with owner rank + bounded per-peer batches through
+  parallel::MpiContext), then radiation reflux and F04 radiation science/restart export; in
+  parallel author the 2/4-rank coordinator regrid/rebalance tests for A03-05.
 
 Status vocabulary: `SOURCE_ADDRESSED_UNVALIDATED`, `PARTIAL`, `FAIL_CLOSED`, `NOT_STARTED`, `NOT_APPLICABLE_WITH_EVIDENCE`. Validation is orthogonal and is NOT_RUN for every row.
 
