@@ -2638,10 +2638,18 @@ class PmSolver::Impl {
             split_filter = treePmGaussianFourierLongRangeFilterUnchecked(
                 std::sqrt(k2), options.tree_pm_split_scale_comoving);
           }
-          const double source_multiplier =
-              hook == nullptr ? 1.0 : hook->multiplier(std::sqrt(k2));
+          // Corrective pass 04 (A01-09): the TreePM split filters the COLD
+          // source only (its short-range complement is the tree force of the
+          // same cold particles). The neutrino term f_nu R(k) delta_cb has no
+          // particle short-range counterpart, so it is applied UNFILTERED on
+          // the mesh: operator ~ [S(k) + (M(k) - 1)] instead of S(k) M(k).
+          // Remaining approximation (declared): neutrino power above the
+          // mesh Nyquist wavenumber is omitted; its relative size is bounded
+          // by NeutrinoSpectralSource::shortRangeOmissionBound(k_Nyquist).
+          const double neutrino_excess =
+              hook == nullptr ? 0.0 : hook->multiplier(std::sqrt(k2)) - 1.0;
           const double poisson_operator =
-              prefactor * window_correction * split_filter * source_multiplier / k2;
+              prefactor * window_correction * (split_filter + neutrino_excess) / k2;
           fourier[index] *= poisson_operator;
         });
 

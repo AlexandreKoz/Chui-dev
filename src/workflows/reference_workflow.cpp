@@ -815,6 +815,17 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
       });
     }
     GravityRuntime& gravity_callback = *runtime_composition.gravity;
+    // Corrective pass 04 (A02-01/A02-03): restart-truth module state is
+    // imported at this accepted pre-transaction boundary (collective failure).
+    {
+      std::exception_ptr module_failure;
+      try {
+        gravity_callback.initializeModuleStateAtStartup(state, integrator_state, restoring_from_restart);
+      } catch (...) {
+        module_failure = std::current_exception();
+      }
+      mpi_context.rethrowCollectivePreparationFailure(module_failure, "gravity module restart-state import");
+    }
     if (restoring_from_restart) {
       const io::RestartReadResult& restart = *options.restart_state_override;
       gravity_callback.restoreDecompositionEpoch(

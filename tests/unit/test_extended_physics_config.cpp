@@ -68,6 +68,21 @@ void testRefusals() {
   CHUI_REQUIRE(rejects(obs + "observables.hi_cube = true\nobservables.hi_channels = 8\n"
                              "observables.hi_velocity_half_width_km_s = 100\ninstruments.enabled = true\n"
                              "instruments.backend = accelerated\n", "FAIL_CLOSED"));
+  // Corrective pass 04 (A01-02): explicit output-size policy refuses an
+  // epoch larger than observables.max_product_mib before any run-time work.
+  std::string big = obs;
+  big.replace(big.find("observables.sightlines_per_side = 4\n"), std::string("observables.sightlines_per_side = 4\n").size(),
+              "observables.sightlines_per_side = 4096\n");
+  CHUI_REQUIRE(rejects(big + "observables.hi_cube = true\nobservables.hi_channels = 65536\n"
+                             "observables.hi_velocity_half_width_km_s = 100\n",
+                       "max_product_mib"));
+  // Corrective pass 04 (A01-08): neutrino PM response + focused zoom PM is
+  // refused (by the neutrino guard, or earlier by zoom admission of this DMO
+  // deck; never admitted).
+  const std::string neutrino_deck = readFile(k_decks / "neutrino_linear_response_dmo.param.txt");
+  const std::string focused = neutrino_deck +
+      "\nmode.zoom_long_range_strategy = global_coarse_plus_focused_highres_correction\n";
+  CHUI_REQUIRE(rejects(focused, "focused") || rejects(focused, "zoom"));
 }
 
 }  // namespace

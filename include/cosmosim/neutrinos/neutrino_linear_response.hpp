@@ -57,7 +57,9 @@
 namespace cosmosim::neutrinos {
 
 inline constexpr const char* k_neutrino_response_module = "chui_neutrino_response_v1";
-inline constexpr std::uint32_t k_neutrino_response_schema = 1U;
+// Corrective pass 04 (A02-02): schema 2 adds the physics/table identity hash
+// (schema 1 remains readable with semantic validation).
+inline constexpr std::uint32_t k_neutrino_response_schema = 2U;
 
 // Characteristic function of the nonrelativistic FD velocity distribution,
 // F(y) = int x^2 f(x) sinc(x y) dx / int x^2 f(x) dx, f = 1/(e^x + 1).
@@ -116,8 +118,11 @@ class NeutrinoSpectralSource final : public gravity::PmSpectralSourceHook {
   void restore(const core::ModuleSidecarBlock& block);
   void storeTo(core::ModuleSidecarRegistry& registry) const { registry.upsert(serialize()); }
   // Restores when the sidecar exists; returns whether it did. An absent
-  // sidecar leaves the live state untouched (fresh-run first use).
-  bool restoreFrom(const core::ModuleSidecarRegistry& registry);
+  // sidecar leaves the live state untouched (fresh-run first use). The
+  // caller decides whether absence is legal (GravityRuntime startup
+  // initialization refuses a restart that requires history, A02-01).
+  [[nodiscard]] bool restoreFrom(const core::ModuleSidecarRegistry& registry);
+  [[nodiscard]] std::uint64_t identityHash() const noexcept { return m_identity_hash; }
 
   // Pass 04 (M04-01): bounded rollback journal driven by the gravity cycle
   // transaction owner (GravityRuntime begin/commit/rollbackCycleTransaction).
@@ -154,6 +159,7 @@ class NeutrinoSpectralSource final : public gravity::PmSpectralSourceHook {
   NeutrinoSourceSettings m_settings;
   const parallel::MpiContext* m_mpi = nullptr;
   core::MemoryReservation m_reservation;
+  std::uint64_t m_identity_hash = 0U;    // A02-02 restart provenance identity
   double m_velocity_scale_m_s = 0.0;     // u_0 = k T_nu,0 / (m c)
   double m_pm_k_to_si = 0.0;             // 1/Mpc -> 1/m
   double m_initial_scale_factor = 0.0;
@@ -186,6 +192,13 @@ class NeutrinoSpectralSource final : public gravity::PmSpectralSourceHook {
   std::vector<double> m_journal_saved_a;
   std::vector<double> m_journal_saved_amplitude;
   std::vector<double> m_journal_saved_ratio;
+  // A02-04 per-solve workspaces (reserved at construction).
+  std::vector<double> m_work_history_amplitude_ratio;
+  std::vector<double> m_work_history_ratio;
+  std::vector<double> m_work_power;
+  std::vector<double> m_work_modes;
+  std::vector<double> m_work_amplitude;
+  std::vector<std::size_t> m_work_observed;
 };
 
 }  // namespace cosmosim::neutrinos

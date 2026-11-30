@@ -37,18 +37,18 @@ Status vocabulary: `SOURCE_ADDRESSED_UNVALIDATED`, `PARTIAL`, `FAIL_CLOSED`, `NO
 | A01-04 | SOURCE_ADDRESSED_UNVALIDATED | gas_science_view.cpp: authoritative ChemicalSpeciesInfo masses/charges, exact layout (8/10 species), every lane validated, chargeMoment (species + C02 metal-ion ladders, C+ double count removed), ladder row without history -> UNAVAILABLE | accessor fixture pending (needs CompositionLayout state fixture) | slice 2 |
 | A01-05 | SOURCE_ADDRESSED_UNVALIDATED | line_transfer: ForestEnsembleEstimator (common mean, two pass via staged FITS read-back, undefined zero mean, labelled per-skewer statistic); pipeline summary v2 | testForestEnsembleEstimator | slice 2 |
 | A01-06 | SOURCE_ADDRESSED_UNVALIDATED | line_transfer: ChannelQuadrature, channelSubintervals (<= b_min/4), lymanAlphaChannelFlux (<exp(-tau)>), hiChannelBrightnessTemperature (<T_b>), periodic nearest-image Voigt domain documented | testChannelIntegratedNarrowLine | slice 2 |
-| A01-07 | PARTIAL (inherited journal) | | | |
-| A01-08 | NOT_STARTED | | | |
-| A01-09 | NOT_STARTED | | | |
+| A01-07 | SOURCE_ADDRESSED_UNVALIDATED | inherited journal kept; restore moved to GravityRuntime::initializeModuleStateAtStartup (reference_workflow.cpp, collective); lazy solve-time restore replaced by a logic_error guard; restore refused inside open transaction/solve | test_neutrino_methods: testRestoreSemanticValidation | slice 3 |
+| A01-08 | FAIL_CLOSED | config_extended_physics.cpp validateNeutrinos refuses focused zoom PM; tree_pm_coupling.cpp owner guard refuses copying the hook into the isolated correction. Open: global response vs cold-only focused residual decomposition | test_extended_physics_config testRefusals | slice 3 |
+| A01-09 | PARTIAL | pm_solver.cpp: neutrino excess f R applied unfiltered ([S + (M-1)]) so the split no longer drops the short-range neutrino force; initial_condition_runtime.cpp: external-IC cold mass closure vs Omega_cb (total-vs-cold message); RMS phase-coherence approximation labelled in neutrino_linear_response.cpp. Open: single-mode analytic force test + split-scale sweep sources, CLASS IC matching | pending | slice 3 |
 | A01-10 | NOT_STARTED | | | |
 | A01-11 | NOT_STARTED | | | |
 | A01-12 | NOT_STARTED | | | |
 | A01-13 | PARTIAL | cmb_secondaries integrateSz: exp(-tau(<s)) kSZ screening + labelled thin comparator; FITS note labels snapshot projection. Open: correlated TT/TE/EE realization + covariance checks | testKszScreening | slice 2 |
 | A01-14 | PARTIAL | FITS: LUNITM, WCSCLASS=LINEAR_SIMULATION_FRAME, RESTFRQ/SPECSYS/VELDEF, SCALEFAC/ZSNAP; OSKAR observation.txt with beam/phase centre. Open: celestial WCS, per-station beams/gains from config, Jones state in native header | pending | slice 2 |
-| A02-01 | NOT_STARTED | | | |
-| A02-02 | NOT_STARTED | | | |
-| A02-03 | NOT_STARTED | | | |
-| A02-04 | NOT_STARTED | | | |
+| A02-01 | SOURCE_ADDRESSED_UNVALIDATED | gravity_runtime.cpp initializeModuleStateAtStartup: fresh start with sidecar refused; restart with accepted PM epoch (step_index>0 or valid PM field) requires sidecar and non-empty history; restoreFrom result checked ([[nodiscard]]) | pending workflow restart fixture | slice 3 |
+| A02-02 | SOURCE_ADDRESSED_UNVALIDATED | neutrino_linear_response.cpp restore: schema v2 identity hash (tables SHA/redshift, background, binning), v1 compat; first-pass semantic validation (complete initial rows, finite positive increasing a and s, a0 <= a_1, positive amplitudes/multipliers, finite ratios) before any mutation | testRestoreSemanticValidation | slice 3 |
+| A02-03 | SOURCE_ADDRESSED_UNVALIDATED | restore happens before any transaction (startup), so rollback can never revert a first-use import nor re-publish an empty state over a not-yet-imported sidecar | pending hierarchical rollback fixture | slice 3 |
+| A02-04 | SOURCE_ADDRESSED_UNVALIDATED | NeutrinoSpectralSource ctor: complete checked footprint (grids, rows, journal, history, workspace, 2x payload) reserved BEFORE first allocation; per-solve workspaces are reserved members; O(B H)/O(B H^2) cost documented | pending tight-capacity fixture | slice 3 |
 | A02-05 | SOURCE_ADDRESSED_UNVALIDATED | observable_pipeline: staging dir per epoch, publishStaged (members then manifest), discardStaged; analysis_runtime.cpp executeDiagnostics publish-if-later/discard-if-same-step, finalizePending publish | pending (workflow retry fixture) | slice 2 |
 | A02-06 | PARTIAL (inherited) | | | |
 | A02-07 | NOT_STARTED | | | |
@@ -66,6 +66,8 @@ Rows carry the Audit 03 classification until changed here. Changed rows:
 - D1 (A03-05): regrid all-or-nothing via a governed rank-local pre-image instead of per-operation inverse journals. Cost: one extra copy of the gas/AMR/magnetic/composition lanes while a multi-operation or multi-rank plan is applied (counted in the governor as `hydro.amr_regrid.collective_preimage`, kPhaseResident). Single-rank single-operation plans keep the existing per-operation atomicity without a pre-image.
 - D2 (A03-04): fail-close table coefficients + composition rather than approximating mu; constant coefficients remain admitted.
 - D3 (A01-02/A02-05): observables are staged per epoch and published at the next analysis boundary (accepted step) or at finalizePending; HI cube FITS axis order changed to [VRAD, x, y] so sightlines stream; schemas bumped (summary v2, visibilities v2/CHUIVIS2, manifest v1, OSKAR spectral export v1). New key observables.max_product_mib (default 64 GiB).
+- D5 (A01-09): PM operator for the neutrino term changed from S(k)M(k) to S(k)+(M(k)-1) (bug fix of the split; changes forces of neutrino runs only).
+- D6 (A02-02): neutrino sidecar schema 2 (identity hash); schema 1 still readable.
 - D4 (A01-06): channel products are channel averages of the emergent quantity; default quadrature resolves b_min/4 (compute grows for wide channels, memory does not).
 
 ## Conditional risks (not confirmed defects)

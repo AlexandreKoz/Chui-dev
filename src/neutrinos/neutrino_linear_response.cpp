@@ -245,7 +245,67 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
     m_velocity_scale_m_s = k::k_boltzmann_si * t_nu0 * k::k_speed_of_light_si / (masses.front() * k::k_electron_volt_si);
   }
   m_pm_k_to_si = 1.0 / k::k_megaparsec_si;
+  // Corrective pass 04 (A02-02): physics/table identity of the persisted
+  // history. A restored history is only meaningful for the SAME transfer
+  // tables (SHA-256 of every epoch), background (h, Omega_m, T_cmb, ratio,
+  // eigenstate masses) and response binning; schema v2 carries this hash.
+  {
+    std::uint64_t h = 0x6e752d6964656e74ULL;
+    for (std::size_t e = 0; e < m_tables.epochCount(); ++e) {
+      for (const char c : m_tables.epoch(e).sha256) h = mix(h, static_cast<unsigned char>(c));
+      h = mix(h, std::bit_cast<std::uint64_t>(m_tables.epoch(e).redshift));
+    }
+    const auto& cfg = m_background.config();
+    h = mix(h, std::bit_cast<std::uint64_t>(cfg.hubble_param));
+    h = mix(h, std::bit_cast<std::uint64_t>(cfg.omega_matter));
+    h = mix(h, std::bit_cast<std::uint64_t>(cfg.radiation_species.t_cmb0_k));
+    h = mix(h, std::bit_cast<std::uint64_t>(cfg.radiation_species.ncdm_temperature_ratio));
+    for (const double m : cfg.radiation_species.ncdm_masses_ev) h = mix(h, std::bit_cast<std::uint64_t>(m));
+    h = mix(h, static_cast<std::uint64_t>(m_settings.method));
+    h = mix(h, m_settings.k_bins);
+    h = mix(h, std::bit_cast<std::uint64_t>(m_settings.k_min_h_mpc));
+    h = mix(h, std::bit_cast<std::uint64_t>(m_settings.k_max_h_mpc));
+    m_identity_hash = h;
+  }
   const std::size_t bins = m_settings.k_bins;
+  // Corrective pass 04 (A02-04): the complete retained/peak footprint is
+  // admitted BEFORE the first allocation of this owner (checked arithmetic):
+  //   grids (2 bins + 1) + current ratio/multiplier (2 bins) + initial rows
+  //   (2 bins) + opening-row journal (4 bins)                      [all methods]
+  //   history capacity x (s, a, amplitude[bins], ratio[bins])     [linear response]
+  //   replay journal k_journal_max_saved_entries x (index, s, a, 2 bins)
+  //   per-solve workspace: 2 x capacity (amplitude/ratio history columns)
+  //     + 4 x bins (power, modes, amplitude, observed index)
+  //   serialization transient: the new payload coexists with the retained
+  //     sidecar block during storeTo (upsert), i.e. 2 x maximal payload.
+  // Cost note: one refresh integrates O(bins x H) history terms; H refreshes
+  // with full history cost O(bins x H^2) in total (reference method; no
+  // acceleration is admitted before parity).
+  {
+    using core::checkedMemoryBytesAdd;
+    using core::checkedMemoryBytesMultiply;
+    const std::uint64_t b = bins;
+    std::uint64_t bytes = checkedMemoryBytesMultiply(10U * b + 1U, sizeof(double), "neutrino grids");
+    if (m_settings.method == Method::kLinearResponse) {
+      const std::uint64_t cap = m_settings.history_capacity;
+      const std::uint64_t entry = checkedMemoryBytesMultiply(2U + 2U * b, sizeof(double), "neutrino entry");
+      bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(entry, cap, "neutrino history"), "neutrino");
+      bytes = checkedMemoryBytesAdd(
+          bytes, checkedMemoryBytesMultiply(k_journal_max_saved_entries, entry + sizeof(std::size_t), "journal"),
+          "neutrino");
+      bytes = checkedMemoryBytesAdd(
+          bytes, checkedMemoryBytesAdd(checkedMemoryBytesMultiply(2U, cap * sizeof(double), "workspace"),
+                                       checkedMemoryBytesMultiply(4U, b * sizeof(double), "workspace"), "workspace"),
+          "neutrino");
+      const std::uint64_t payload = checkedMemoryBytesMultiply(
+          16U + 4U * b + 2U * cap + checkedMemoryBytesMultiply(2U * cap, b, "payload rows"), sizeof(double),
+          "neutrino payload");
+      bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(2U, payload, "payload copies"), "neutrino");
+    }
+    if (governor != nullptr) {
+      m_reservation = governor->reserve(core::MemoryClass::kCanonicalPersistent, bytes, k_neutrino_response_module);
+    }
+  }
   const double ln_lo = std::log(m_settings.k_min_h_mpc);
   const double ln_hi = std::log(m_settings.k_max_h_mpc);
   m_bin_ln_edges.resize(bins + 1U);
@@ -265,38 +325,26 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
   m_journal_initial_theta_ratio_s.reserve(bins);
   m_journal_current_ratio.reserve(bins);
   m_journal_current_multiplier.reserve(bins);
-  if (m_settings.method != Method::kLinearResponse && governor != nullptr) {
-    m_reservation = governor->reserve(core::MemoryClass::kCanonicalPersistent,
-                                      6U * bins * sizeof(double), k_neutrino_response_module);
-    m_reservation.commit();
-  }
   if (m_settings.method == Method::kLinearResponse) {
-    // Bounded authoritative history: reserved once (capacity x (s, a, A, R)).
-    const std::uint64_t entry_bytes = (2U + 2U * bins) * sizeof(double);
-    // Pass 04 (M04-01): the rollback journal (opening ratio/multiplier/initial
-    // rows + bounded saved entries) coexists with the live history and with
-    // the serialized sidecar copy; both journal parts are charged here.
-    const std::uint64_t journal_bytes = 5U * bins * sizeof(double) +
-        k_journal_max_saved_entries * (entry_bytes + sizeof(std::size_t));
-    const std::uint64_t bytes = entry_bytes * m_settings.history_capacity + journal_bytes;
-    if (governor != nullptr) {
-      m_reservation = governor->reserve(core::MemoryClass::kCanonicalPersistent, bytes, k_neutrino_response_module);
-    }
     m_history_s.reserve(m_settings.history_capacity);
     m_history_a.reserve(m_settings.history_capacity);
     m_history_amplitude.reserve(m_settings.history_capacity * bins);
     m_history_ratio.reserve(m_settings.history_capacity * bins);
-    m_journal_initial_delta_ratio.reserve(bins);
-    m_journal_initial_theta_ratio_s.reserve(bins);
-    m_journal_current_ratio.reserve(bins);
-    m_journal_current_multiplier.reserve(bins);
     m_journal_saved_index.reserve(k_journal_max_saved_entries);
     m_journal_saved_s.reserve(k_journal_max_saved_entries);
     m_journal_saved_a.reserve(k_journal_max_saved_entries);
     m_journal_saved_amplitude.reserve(k_journal_max_saved_entries * bins);
     m_journal_saved_ratio.reserve(k_journal_max_saved_entries * bins);
-    if (m_reservation.pending()) m_reservation.commit();
+    // A02-04: per-solve workspaces are members reserved once (no per-solve
+    // allocation inside the PM transaction).
+    m_work_history_amplitude_ratio.reserve(m_settings.history_capacity);
+    m_work_history_ratio.reserve(m_settings.history_capacity);
+    m_work_power.reserve(bins);
+    m_work_modes.reserve(bins);
+    m_work_amplitude.reserve(bins);
+    m_work_observed.reserve(bins);
   }
+  if (m_reservation.pending()) m_reservation.commit();
 }
 
 void NeutrinoSpectralSource::beginTransaction() {
@@ -503,8 +551,10 @@ void NeutrinoSpectralSource::finalizeObservation(std::span<const double> local_b
   if (local_bin_power.size() != bins || local_bin_modes.size() != bins) {
     throw std::logic_error("neutrino response observation has the wrong bin count");
   }
-  std::vector<double> power(local_bin_power.begin(), local_bin_power.end());
-  std::vector<double> modes(local_bin_modes.begin(), local_bin_modes.end());
+  std::vector<double>& power = m_work_power;
+  std::vector<double>& modes = m_work_modes;
+  power.assign(local_bin_power.begin(), local_bin_power.end());
+  modes.assign(local_bin_modes.begin(), local_bin_modes.end());
   if (m_mpi != nullptr && m_mpi->isEnabled() && m_mpi->worldSize() > 1) {
     m_mpi->allreduceSumDoublesInPlace(power);
     m_mpi->allreduceSumDoublesInPlace(modes);
@@ -512,8 +562,13 @@ void NeutrinoSpectralSource::finalizeObservation(std::span<const double> local_b
   // rms amplitude per bin; bins without mesh modes interpolate ln A in ln k
   // between observed bins (growth ratios are smooth in k) and take the nearest
   // observed bin beyond the observed range. At least one bin must be observed.
-  std::vector<double> amplitude(bins, 0.0);
-  std::vector<std::size_t> observed;
+  // A01-09 label: the per-bin RMS amplitude history assumes the response of
+  // each shell is phase-coherent with the cold field (linear, binned,
+  // isotropic approximation of the Vlasov response; not exact nonlinear).
+  std::vector<double>& amplitude = m_work_amplitude;
+  amplitude.assign(bins, 0.0);
+  std::vector<std::size_t>& observed = m_work_observed;
+  observed.clear();
   for (std::size_t b = 0; b < bins; ++b) {
     if (modes[b] > 0.0 && power[b] > 0.0) {
       amplitude[b] = std::sqrt(power[b] / modes[b]);
@@ -597,8 +652,10 @@ void NeutrinoSpectralSource::computeLinearResponse(double a, std::span<const dou
   }
   const double s_now = superconformalTimeSi(a);
   const std::size_t n = m_history_s.size();
-  std::vector<double> amp_ratio(n);
-  std::vector<double> ratios(n);
+  std::vector<double>& amp_ratio = m_work_history_amplitude_ratio;
+  std::vector<double>& ratios = m_work_history_ratio;
+  amp_ratio.resize(n);  // capacity reserved at construction (n < capacity)
+  ratios.resize(n);
   for (std::size_t b = 0; b < bins; ++b) {
     double r = m_initial_delta_ratio[b];
     if (n > 0U) {
@@ -649,6 +706,7 @@ core::ModuleSidecarBlock NeutrinoSpectralSource::serialize() const {
   std::vector<std::byte>& out = block.payload;
   appendU64(out, static_cast<std::uint64_t>(m_settings.method));
   appendU64(out, m_bin_k_h_mpc.size());
+  appendU64(out, m_identity_hash);  // schema v2 (corrective pass 04, A02-02)
   appendF64(out, m_settings.k_min_h_mpc);
   appendF64(out, m_settings.k_max_h_mpc);
   appendF64(out, m_initial_scale_factor);
@@ -664,16 +722,28 @@ core::ModuleSidecarBlock NeutrinoSpectralSource::serialize() const {
 }
 
 void NeutrinoSpectralSource::restore(const core::ModuleSidecarBlock& block) {
-  if (block.module_name != k_neutrino_response_module || block.schema_version != k_neutrino_response_schema ||
+  // Schema 2 adds the physics/table identity hash; schema 1 (pass 01-05) is
+  // read for compatibility with semantic validation only (its provenance is
+  // constrained by the outer checkpoint configuration hash).
+  if (block.module_name != k_neutrino_response_module ||
+      (block.schema_version != k_neutrino_response_schema && block.schema_version != 1U) ||
       block.particle_indexed) {
     throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar has an incompatible schema");
   }
   Reader reader{block.payload, 0U};
   const std::size_t bins = m_bin_k_h_mpc.size();
-  if (reader.u64() != static_cast<std::uint64_t>(m_settings.method) || reader.u64() != bins ||
-      reader.f64() != m_settings.k_min_h_mpc || reader.f64() != m_settings.k_max_h_mpc) {
+  if (reader.u64() != static_cast<std::uint64_t>(m_settings.method) || reader.u64() != bins) {
     throw std::runtime_error(std::string(k_neutrino_response_module) +
                              " sidecar was written with a different neutrino method or k binning (restart refused)");
+  }
+  if (block.schema_version >= 2U && reader.u64() != m_identity_hash) {
+    throw std::runtime_error(std::string(k_neutrino_response_module) +
+                             " sidecar was written with different transfer tables, background or response binning "
+                             "(identity hash mismatch; restart refused)");
+  }
+  if (reader.f64() != m_settings.k_min_h_mpc || reader.f64() != m_settings.k_max_h_mpc) {
+    throw std::runtime_error(std::string(k_neutrino_response_module) +
+                             " sidecar was written with a different k range (restart refused)");
   }
   const std::size_t cap = m_settings.history_capacity;
   // Pass 05 (M05-06): two passes over the payload. Pass 1 validates every
@@ -698,12 +768,54 @@ void NeutrinoSpectralSource::restore(const core::ModuleSidecarBlock& block) {
   if (n_current != bins || n_multiplier != bins || reader.offset != block.payload.size()) {
     throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar has trailing or missing data");
   }
+  // Corrective pass 04 (A02-02): semantic validation in the same no-copy
+  // first pass. A non-empty history needs complete initial rows (the first
+  // evaluation indexes them) and a positive finite initial epoch; epochs are
+  // finite, positive and strictly increasing in a and in s; the
+  // amplitudes (divisors of the response) are finite and > 0; ratios and
+  // multipliers are finite. Nothing is mutated before all checks pass.
+  {
+    const auto fail = [](const char* why) {
+      throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar semantically invalid: " + why +
+                               " (restart refused)");
+    };
+    Reader scan{block.payload, payload_begin};
+    const double a_initial = scan.f64();
+    const auto values = [&scan](auto&& check) {
+      const std::uint64_t n = scan.u64();
+      for (std::uint64_t i = 0; i < n; ++i) check(static_cast<std::size_t>(i), scan.f64());
+    };
+    if (n_s > 0U) {
+      if (!(a_initial > 0.0) || !std::isfinite(a_initial)) fail("non-positive or non-finite initial epoch");
+      if (n_delta != bins || n_theta != bins) fail("history without complete initial rows");
+    }
+    values([&](std::size_t, double v) { if (!std::isfinite(v)) fail("non-finite initial delta ratio"); });
+    values([&](std::size_t, double v) { if (!std::isfinite(v)) fail("non-finite initial theta ratio"); });
+    double previous_s = -std::numeric_limits<double>::infinity();
+    values([&](std::size_t, double v) {
+      if (!std::isfinite(v) || !(v > previous_s)) fail("superconformal times not finite and strictly increasing");
+      previous_s = v;
+    });
+    double previous_a = 0.0;
+    values([&](std::size_t i, double v) {
+      if (!std::isfinite(v) || !(v > previous_a)) fail("scale factors not finite, positive and strictly increasing");
+      if (i == 0U && n_s > 0U && v < a_initial * (1.0 - 1.0e-12)) fail("first history epoch precedes the initial epoch");
+      previous_a = v;
+    });
+    values([&](std::size_t, double v) { if (!(v > 0.0) || !std::isfinite(v)) fail("non-positive history amplitude"); });
+    values([&](std::size_t, double v) { if (!std::isfinite(v)) fail("non-finite history ratio"); });
+    values([&](std::size_t, double v) { if (!std::isfinite(v)) fail("non-finite current ratio"); });
+    values([&](std::size_t, double v) { if (!(v > 0.0) || !std::isfinite(v)) fail("non-positive current multiplier"); });
+  }
   if (m_history_s.capacity() < n_s || m_history_a.capacity() < n_a ||
       m_history_amplitude.capacity() < n_amp || m_history_ratio.capacity() < n_ratio ||
       m_initial_delta_ratio.capacity() < n_delta || m_initial_theta_ratio_s.capacity() < n_theta ||
       m_current_ratio.capacity() < bins || m_current_multiplier.capacity() < bins) {
     throw std::runtime_error(std::string(k_neutrino_response_module) +
                              " sidecar exceeds the reserved history capacity (restart refused)");
+  }
+  if (m_journal_open || m_solve_open) {
+    throw std::logic_error("neutrino history restore inside an open transaction or PM solve (refused)");
   }
   reader.offset = payload_begin;
   m_initial_scale_factor = reader.f64();

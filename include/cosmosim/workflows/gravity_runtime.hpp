@@ -201,6 +201,21 @@ class GravityRuntime : public GravityAccelerationProvider,
   virtual void importRestartForceCache(
       const io::GravityForceCachePersistentState& cache,
       const core::SimulationState& state) = 0;
+  // Corrective pass 04 (A02-01/A02-03): module state that is restart truth
+  // (the linear-response neutrino history) is imported ONCE at the accepted
+  // pre-transaction startup boundary, before the first retry capture, cycle
+  // transaction or PM solve, never lazily inside an open transaction.
+  // `restoring_from_restart` distinguishes a fresh start (no sidecar legal)
+  // from a restart; a restart whose integrator shows an accepted PM epoch
+  // (step_index > 0 or a valid long-range field) REQUIRES the authoritative
+  // payload and fails closed when it is absent or invalid.
+  virtual void initializeModuleStateAtStartup(const core::SimulationState& state,
+                                              const core::IntegratorState& integrator,
+                                              bool restoring_from_restart) {
+    (void)state;
+    (void)integrator;
+    (void)restoring_from_restart;
+  }
   // Hierarchical KDK endpoint reuse (rank-local; callers agree collectively).
   // True when the last all-active synchronization endpoint left Tree and PM
   // split components for every row at the current source positions, with PM

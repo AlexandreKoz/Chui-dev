@@ -726,6 +726,38 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_source_predicted_inactive_count = 0U;
   }
   [[nodiscard]] bool cycleTransactionOpen() const noexcept override { return m_cycle_transaction_open; }
+  void initializeModuleStateAtStartup(const core::SimulationState& state, const core::IntegratorState& integrator,
+                                      bool restoring_from_restart) override {
+    if (m_neutrino_source == nullptr) return;
+    if (m_cycle_transaction_open) {
+      throw std::logic_error("neutrino history startup import inside an open gravity cycle transaction");
+    }
+    if (m_config.extended.neutrinos.method != core::NeutrinoMethodConfig::kLinearResponse) {
+      m_neutrino_source_restored = true;  // stateless method: nothing is restart truth
+      return;
+    }
+    const bool present = state.sidecars.find(neutrinos::k_neutrino_response_module) != nullptr;
+    const bool history_required =
+        restoring_from_restart && (integrator.step_index > 0U || integrator.pm_long_range_field_valid);
+    if (!restoring_from_restart && present) {
+      throw std::runtime_error(
+          "fresh start carries a linear-response neutrino history sidecar; a history-bearing state must be "
+          "started as a restart (refused)");
+    }
+    if (history_required && !present) {
+      throw std::runtime_error(
+          "restart after an accepted PM epoch requires the authoritative linear-response neutrino history sidecar "
+          "(chui_neutrino_response_v1); it is absent, and a history-bearing restart is never reinitialized from "
+          "the transfer tables (refused)");
+    }
+    if (present && !m_neutrino_source->restoreFrom(state.sidecars)) {
+      throw std::logic_error("neutrino history sidecar disappeared during restore");
+    }
+    if (history_required && m_neutrino_source->historySize() == 0U) {
+      throw std::runtime_error("restart neutrino history sidecar holds no accepted history entry (refused)");
+    }
+    m_neutrino_source_restored = true;
+  }
   void synchronizeModuleSidecarsAfterRollback(core::SimulationState& state) override {
     if (m_neutrino_source == nullptr ||
         m_config.extended.neutrinos.method != core::NeutrinoMethodConfig::kLinearResponse) {
@@ -2401,11 +2433,13 @@ class GravityRuntimeImpl final : public GravityRuntime {
 
         .species_policy = m_tree_pm_species_softening,
     };
-    // N03: restore the authoritative linear-response history on first use
-    // after a restart (whole-block module sidecar, replicated on all ranks).
+    // N03 / corrective pass 04 (A02-01/A02-03): the authoritative history was
+    // imported at the startup boundary (initializeModuleStateAtStartup); a
+    // solve never performs a lazy first-use restore inside a transaction.
     if (m_neutrino_source != nullptr && !m_neutrino_source_restored) {
-      static_cast<void>(m_neutrino_source->restoreFrom(context.state.sidecars));
-      m_neutrino_source_restored = true;
+      throw std::logic_error(
+          "neutrino spectral source used before GravityRuntime::initializeModuleStateAtStartup imported or "
+          "certified its restart state");
     }
     gravity::TreePmProfileEvent tree_pm_profile;
     m_tree_pm_coordinator.solveActiveSetWithPmCadence(

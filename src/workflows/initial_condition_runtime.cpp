@@ -13,6 +13,9 @@
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/core/profiling.hpp"
+#include "cosmosim/core/cosmology.hpp"
+#include "cosmosim/core/simulation_mode.hpp"
+#include "cosmosim/core/units.hpp"
 
 namespace cosmosim::workflows::internal {
 namespace {
@@ -285,6 +288,64 @@ InitialConditionStartupResult InitialConditionRuntime::materialize(
       ic_result.state,
       m_services.mpi_context.worldRank(),
       restoring);
+  // Corrective pass 04 (A01-09): cold-matter mass closure for the massive-
+  // neutrino PM response. The PM hook multiplies the DEPOSITED cold field by
+  // 1 + f_nu R(k); the deposited particles (dark matter, and gas or the DMO
+  // baryon convention) must therefore carry Omega_cb = Omega_m - Omega_ncdm,
+  // not the total Omega_m (which would double count the neutrino mass). The
+  // IC header Omega0 is the TOTAL matter density (checked against
+  // cosmology.omega_matter by the reader); the particle mass sum is checked
+  // here against the COLD density. External ICs only (generated toy ICs have
+  // no cosmological mass normalization). Collective.
+  {
+    const core::SimulationConfig& config = m_frozen_config.config;
+    const bool pm_hook = config.extended.neutrinos.method == core::NeutrinoMethodConfig::kTransferRatio ||
+                         config.extended.neutrinos.method == core::NeutrinoMethodConfig::kLinearResponse;
+    std::exception_ptr closure_failure;
+    double local_mass_code = 0.0;
+    const bool applies = !restoring && pm_hook && core::buildModePolicy(config.mode).cosmological_comoving_frame &&
+                         config.mode.ic_convention != core::InitialConditionConvention::kGenerated;
+    if (applies) {
+      for (const double m : ic_result.state.particles.mass_code) local_mass_code += m;
+      for (const double m : ic_result.state.cells.mass_code) local_mass_code += m;
+    }
+    double global_mass_code = local_mass_code;
+    if (applies) {
+      std::vector<double> sum{local_mass_code};
+      if (m_services.mpi_context.isEnabled() && m_services.mpi_context.worldSize() > 1) {
+        m_services.mpi_context.allreduceSumDoublesInPlace(sum);
+      }
+      global_mass_code = sum[0];
+      try {
+        const core::LambdaCdmBackground background(core::cosmologyBackgroundConfigFromSimulation(config));
+        const core::UnitSystem units = core::makeUnitSystem(config.units.length_unit, config.units.mass_unit,
+                                                             config.units.velocity_unit);
+        constexpr double k_mpc_m = 3.0856775814913673e22;
+        const double volume_m3 = config.cosmology.box_size_x_mpc_comoving * k_mpc_m *
+                                 config.cosmology.box_size_y_mpc_comoving * k_mpc_m *
+                                 config.cosmology.box_size_z_mpc_comoving * k_mpc_m;
+        const double mean_kg = global_mass_code * units.mass_si_per_code / volume_m3;
+        const double rho_crit0 = background.criticalDensity0Si();
+        const double omega_particles = mean_kg / rho_crit0;
+        const double omega_cb = background.coldMatterDensityParameter0();
+        if (std::abs(omega_particles - omega_cb) > 1.0e-4 * omega_cb) {
+          const bool total = std::abs(omega_particles - config.cosmology.omega_matter) <=
+                             1.0e-4 * config.cosmology.omega_matter;
+          throw std::runtime_error(
+              "massive-neutrino PM response: IC particle mass corresponds to Omega = " +
+              std::to_string(omega_particles) + " but the deposited cold field must carry Omega_cb = " +
+              std::to_string(omega_cb) +
+              (total ? " (the ICs carry the TOTAL Omega_m including Omega_ncdm; rescale the cold particle masses)"
+                     : " (cold mass normalization mismatch)") +
+              "; refused");
+        }
+      } catch (...) {
+        closure_failure = std::current_exception();
+      }
+    }
+    m_services.mpi_context.rethrowCollectivePreparationFailure(closure_failure,
+                                                               "neutrino cold-mass closure");
+  }
   const io::IcImportCounters& counters = ic_result.report.counters;
   m_services.profiler.recordEvent(core::RuntimeEvent{
       .event_kind = "io.ic_ingestion.summary",
