@@ -1215,9 +1215,11 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         core::MemoryReservation stage_a_reservation;
         std::unique_ptr<physics::CompositionFluxAccumulator> stage_a;
         for (std::size_t stage = 0; stage < 2U; ++stage) {
+          // A03-03: the lease is declared FIRST so it is destroyed LAST (after
+          // the accumulator and the remote-owner list it covers).
+          core::MemoryReservation mhd_composition_reservation;
           std::unique_ptr<physics::CompositionFluxAccumulator> mhd_composition;
           std::vector<std::pair<std::uint64_t, int>> mhd_remote_cell_owner;
-          core::MemoryReservation mhd_composition_reservation;
           std::exception_ptr composition_failure;
           try {
             if (context.state.gas_composition.enabled()) {
