@@ -79,6 +79,10 @@ struct SkyComponent {
 };
 
 struct ObservationSettings {
+  // Corrective pass 04 (A01-14): celestial phase centre and site longitude
+  // are provenance of the product (the direct RIME uses hour angles only).
+  double phase_centre_ra_rad = 0.0;
+  double longitude_rad = 0.0;
   double latitude_rad = 0.0;
   double phase_centre_dec_rad = 0.0;
   double hour_angle_start_rad = 0.0;

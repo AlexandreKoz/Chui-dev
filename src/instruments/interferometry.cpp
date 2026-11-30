@@ -321,8 +321,23 @@ NativeVisibilityWriter::NativeVisibilityWriter(std::string path, const std::vect
          << "\nlatitude_rad=" << settings.latitude_rad << "\nphase_centre_dec_rad=" << settings.phase_centre_dec_rad
          << "\nhour_angle_start_rad=" << settings.hour_angle_start_rad << "\nsefd_jy=" << settings.sefd_jy
          << "\nnoise_seed=" << settings.noise_seed << "\nbeam_model=" << static_cast<int>(settings.beam.model)
+         << "\nbeam_fwhm_rad=" << settings.beam.fwhm_rad << "\nbeam_reference_hz=" << settings.beam.reference_hz
+         << "\nbeam_dish_diameter_m=" << settings.beam.dish_diameter_m
+         << "\nbeam_scope=common_analytic_voltage_beam_all_stations"
+         << "\nphase_centre_ra_rad=" << settings.phase_centre_ra_rad << "\nlongitude_rad=" << settings.longitude_rad
+         << "\nsolver=direct_rime_reference_subset"
+         << "\njones_chain=G(gain,delay) D(leakage) Ion(TEC phase, RM rotation) E(beam)"
          << "\nstations=" << stations.size() << '\n';
-  for (const Station& s : stations) header << "station=" << s.name << ',' << s.enu_m[0] << ',' << s.enu_m[1] << ',' << s.enu_m[2] << '\n';
+  // Station Jones state (A01-14): every direction-independent term is part
+  // of the product provenance (re/im gains and leakages, delay, TEC, RM).
+  for (const Station& s : stations) {
+    header << "station=" << s.name << ',' << s.enu_m[0] << ',' << s.enu_m[1] << ',' << s.enu_m[2]
+           << ";gain_x=" << s.gain_x.real() << ',' << s.gain_x.imag() << ";gain_y=" << s.gain_y.real() << ','
+           << s.gain_y.imag() << ";delay_s=" << s.delay_s << ";leakage_x=" << s.leakage_x.real() << ','
+           << s.leakage_x.imag() << ";leakage_y=" << s.leakage_y.real() << ',' << s.leakage_y.imag()
+           << ";ionosphere_tec_m2=" << s.ionosphere_tec_m2 << ";ionosphere_rm_rad_m2=" << s.ionosphere_rm_rad_m2
+           << '\n';
+  }
   header << "provenance=" << provenance
          << "\nrecord=u64 time_index, f64 hour_angle, u64 channel_begin, u64 channel_count, u64 n_baselines, "
          << "n_baselines x (u32 p, u32 q, 3 f64 uvw_m), "

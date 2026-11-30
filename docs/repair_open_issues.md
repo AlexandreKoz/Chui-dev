@@ -1,3 +1,12 @@
+## Extended physics corrective pass 04 — 2026-11-30 (static, NOT RUN)
+
+Open items and blockers are tracked per audit ID and requirement row in
+`docs/architecture/chui_extended_physics_corrective_pass04_state.md`. No build, test or
+qualification was performed. Principal remaining blockers: RT MPI/halo/reflux and RMHD (F01/F03/F04),
+CR-MHD runtime stage and CR AMR/MPI/checkpoint (CR01/CR07), neutrino particle/delta-f runtime (N04),
+distributed lightcone driver (S03-b), advanced transport backends (R03-R05), radio/full-Stokes runtime
+with a face-field provider (RA03-RA05), accelerated RIME and UVH5/MS adapters (O03/O04).
+
 ## Post-patch-58 final source closure — 2026-11-11 (static, NOT RUN)
 
 Implemented in source (uncommitted, unverified): P1-GEOMETRY exact AMR

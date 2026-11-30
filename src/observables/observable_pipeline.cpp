@@ -543,6 +543,8 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
         edges[c] = nu_rest / (1.0 + (cosmological ? redshift : 0.0)) * (1.0 - u_edge / k::k_speed_of_light_si);
       }
       instruments::ObservationSettings obs;
+      obs.phase_centre_ra_rad = in.phase_centre_ra_deg * deg;
+      obs.longitude_rad = in.longitude_deg * deg;
       obs.latitude_rad = in.latitude_deg * deg;
       obs.phase_centre_dec_rad = in.phase_centre_dec_deg * deg;
       obs.hour_angle_start_rad = in.hour_angle_start_deg * deg;

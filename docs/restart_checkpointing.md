@@ -847,6 +847,18 @@ streaming verifier expects v26 for magnetized payloads.
   stored after every refreshing PM solve and restored on the first gravity execute after a
   restart; a sidecar written with a different method or k binning, or larger than the
   configured capacity, refuses the restart. The transfer-ratio model is stateless.
+* Corrective pass 04 (A02-01..04): the module block schema is now **2** (adds a 64-bit
+  physics/table identity hash: transfer-table SHA-256s and redshifts, background h, Ω_m,
+  T_cmb, ncdm ratio and masses, method and response binning). Schema 1 blocks remain readable
+  (semantic validation only; their provenance is bound by the outer checkpoint config hash).
+  Restore validates, in a no-copy first pass and before any mutation: complete initial rows for
+  a non-empty history, finite positive initial epoch, finite strictly increasing `a` and `s`,
+  first epoch ≥ initial epoch, amplitudes and multipliers > 0, finite ratios. The import happens
+  once at the accepted pre-transaction startup boundary
+  (`GravityRuntime::initializeModuleStateAtStartup`, collective): a fresh start carrying the
+  sidecar is refused; a restart whose integrator shows an accepted PM epoch
+  (`step_index > 0` or a valid long-range field) REQUIRES the sidecar with a non-empty history
+  and is never reinitialized from the tables. The PM solve no longer restores lazily.
 * F02 stellar RT sources carry no pending state (emission is a pure function of stellar age).
 * Kernels with serializable state that are NOT runtime-admitted (causal rays
   `CausalRayTransport::serialize`, CR spectral state) have no checkpoint lane yet (ledger).
