@@ -267,6 +267,16 @@ std::uint64_t checkedMemoryBytesAdd(
   return lhs + rhs;
 }
 
+std::uint64_t checkedMemoryBytesMultiply(
+    std::uint64_t lhs,
+    std::uint64_t rhs,
+    std::string_view context) {
+  if (rhs != 0U && lhs > std::numeric_limits<std::uint64_t>::max() / rhs) {
+    throw std::overflow_error(std::string(context) + ": uint64 byte multiplication overflow");
+  }
+  return lhs * rhs;
+}
+
 MemoryReservation::MemoryReservation(
     MemoryGovernor* governor,
     MemoryClass memory_class,

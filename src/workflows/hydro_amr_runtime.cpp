@@ -70,6 +70,71 @@ static_assert(cosmosim::parallel::k_max_composition_layout_lanes >=
 namespace cosmosim::workflows {
 namespace {
 
+// Corrective pass 04 (A03-05): rank-local pre-image of every authoritative
+// lane a production (magnetized or not) regrid plan may mutate. A plan is
+// applied operation by operation; without this pre-image a failure in a later
+// operation, or on another rank, would leave the hierarchy partially
+// regridded and globally inconsistent. Every rank that mutates captures it
+// under governor admission BEFORE the first operation; the collective verdict
+// either discards it (accept) or moves it back (reject) on every rank, so the
+// published topology, faces, composition, flux registers and temporal
+// boundary history are all-or-nothing across the communicator.
+struct RegridPreImage {
+  bool armed = false;
+  core::CellSoa cells;
+  core::GasCellSidecar gas_cells;
+  core::GasCellIdentityMap gas_cell_identity;
+  core::PatchSoa patches;
+  core::MagneticFaceSoa magnetic_faces;
+  core::GasCompositionSidecar gas_composition;
+  core::PendingFluxRegisterStore pending_flux_registers;
+  core::AmrTemporalBoundaryHistoryStore amr_temporal_boundary_history;
+  std::uint64_t process_baseline_before = 0U;
+  core::MemoryReservation reservation;
+
+  void capture(const core::SimulationState& state, core::MemoryGovernor* governor) {
+    if (governor != nullptr) {
+      const std::uint64_t bytes = core::memoryReportBaselineOwnedBytes(
+          core::collectSimulationMemoryReport(state));
+      process_baseline_before = governor->snapshot().baseline_owned_bytes;
+      reservation = governor->reserve(core::MemoryClass::kPhaseResident, bytes,
+                                      "hydro.amr_regrid.collective_preimage");
+      reservation.commit();
+    }
+    cells = state.cells;
+    gas_cells = state.gas_cells;
+    gas_cell_identity = state.gas_cell_identity;
+    patches = state.patches;
+    magnetic_faces = state.magnetic_faces;
+    gas_composition = state.gas_composition;
+    pending_flux_registers = state.pending_flux_registers;
+    amr_temporal_boundary_history = state.amr_temporal_boundary_history;
+    armed = true;
+  }
+
+  // nothrow except for the governor baseline reconciliation, which restores
+  // the exact pre-plan process baseline (the restored lanes are the captured
+  // capacities, the regridded ones are destroyed here).
+  void restore(core::SimulationState& state, core::MemoryGovernor* governor) {
+    if (!armed) return;
+    state.cells = std::move(cells);
+    state.gas_cells = std::move(gas_cells);
+    state.gas_cell_identity = std::move(gas_cell_identity);
+    state.patches = std::move(patches);
+    state.magnetic_faces = std::move(magnetic_faces);
+    state.gas_composition = std::move(gas_composition);
+    state.pending_flux_registers = std::move(pending_flux_registers);
+    state.amr_temporal_boundary_history = std::move(amr_temporal_boundary_history);
+    state.bumpCellIndexGeneration();
+    armed = false;
+    if (governor != nullptr && reservation.valid()) {
+      reservation.release();
+      governor->setBaselineOwnedBytes(process_baseline_before);
+    }
+  }
+};
+
+
 constexpr double k_gamma_adiabatic = 5.0 / 3.0;
 
 
@@ -1123,11 +1188,15 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       // Pass 05 (M03-02/M04-02): an active composition sidecar is advected by
       // the existing composition owner (physics::CompositionFluxAccumulator)
       // with the ACCEPTED, owner-reconciled, SSPRK2-weighted MHD face mass
-      // integrals and step-start (stage-0) donor fractions - the Part-2
+      // integrals with per-stage donor fractions (pass 06; superseding the pass-05 stage-0 donors) - the Part-2
       // update law. The verdict is collective, so every rank admits the same
       // stepper mode (face-mass lanes) and enters the same exchanges.
-      // Part-2 THERMOCHEMISTRY SOURCES under MHD remain refused at capability
-      // admission (mhdProductionDispatchRefusal) pending their own closure.
+      // Part-2 thermochemistry sources under MHD are ADMITTED since pass 06
+      // (sources act on the thermal energy in the Strang halves); the
+      // composition update itself is the stage-consistent SSPRK2 law below
+      // (stage donors, not stage-0 donors). Corrective pass 04 (A03-04):
+      // table coefficients together with composition are refused in
+      // MhdRuntimeBridge::setCompositionTransport.
       const bool composition_transport =
           m_mpi_context.allreduceMaxUint64(context.state.gas_composition.enabled() ? 1U : 0U) != 0U;
       m_mhd->setCompositionTransport(composition_transport);
@@ -1139,6 +1208,11 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         // stage B uses donor fractions of M^(1) (local and exchanged remote)
         // and removes half of the retained stage-A delta before validation.
         const bool distributed = m_mpi_context.isEnabled() && m_mpi_context.worldSize() > 1;
+        // Corrective pass 04 (A03-03): the stage-A lease is declared BEFORE
+        // the retained stage-A accumulator so that it outlives it (reverse
+        // destruction order) and covers its records + retained delta for the
+        // whole two-stage scope; stage B holds its own lease for its buffers.
+        core::MemoryReservation stage_a_reservation;
         std::unique_ptr<physics::CompositionFluxAccumulator> stage_a;
         for (std::size_t stage = 0; stage < 2U; ++stage) {
           std::unique_ptr<physics::CompositionFluxAccumulator> mhd_composition;
@@ -1147,18 +1221,32 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
           std::exception_ptr composition_failure;
           try {
             if (context.state.gas_composition.enabled()) {
+              // Per stage: one lanes x rows delta buffer plus the face
+              // transfer records (at most six per cell: every interior face is
+              // recorded once, boundary/coarse-fine faces at most once per
+              // side; 48 B is an upper bound of the record layout). The
+              // stage-A retained delta is owned by stage_a_reservation.
+              const std::uint64_t delta_bytes = physics::CompositionFluxAccumulator::deltaBufferBytes(
+                  context.state.gas_composition.laneCount(), context.state.cells.size());
+              const std::uint64_t record_bound = core::checkedMemoryBytesMultiply(
+                  static_cast<std::uint64_t>(context.state.cells.size()), 6U * 48U,
+                  "MHD composition transfer record bound");
+              const std::uint64_t stage_bytes = core::checkedMemoryBytesAdd(
+                  delta_bytes, record_bound, "MHD composition stage buffers");
               if (m_memory_governor != nullptr) {
-                // Current delta + the retained stage-A delta coexist in stage B.
                 mhd_composition_reservation = m_memory_governor->reserve(
-                    core::MemoryClass::kPhaseResident,
-                    (stage == 0U ? 1U : 2U) *
-                        physics::CompositionFluxAccumulator::deltaBufferBytes(
-                            context.state.gas_composition.laneCount(), context.state.cells.size()),
-                    "mhd.composition_transport.delta_buffer");
+                    core::MemoryClass::kPhaseResident, stage_bytes,
+                    stage == 0U ? "mhd.composition_transport.stage_a_buffers"
+                                : "mhd.composition_transport.stage_b_buffers");
+                mhd_composition_reservation.commit();
               }
               mhd_composition =
                   m_mhd->buildCompositionTransfers(context.state, mhd_remote_cell_owner, stage);
               mhd_composition->setIntermediateCommit(stage == 0U);
+              if (mhd_composition->ownedCapacityBytes() > stage_bytes) {
+                throw std::runtime_error(
+                    "MHD composition transfer buffers exceed their admitted bound");
+              }
             }
           } catch (...) {
             composition_failure = std::current_exception();
@@ -1189,6 +1277,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
           }
           if (stage == 0U) {
             stage_a = std::move(mhd_composition);
+            stage_a_reservation = std::move(mhd_composition_reservation);
           }
         }
       }
@@ -5681,6 +5770,21 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     m_mpi_context.rethrowCollectivePreparationFailure(
         failure, "automatic AMR identity-window preparation");
     amr::ProductionAmrRegridSummary summary;
+    // Corrective pass 04 (A03-05): collective all-or-nothing plan. A rank
+    // with local operations captures its pre-image when either it applies
+    // more than one operation or another rank may reject after it commits.
+    RegridPreImage preimage;
+    failure = nullptr;
+    try {
+      if (!plan.operations.empty() &&
+          (plan.operations.size() > 1U || m_mpi_context.worldSize() > 1)) {
+        preimage.capture(context.state, m_memory_governor);
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    m_mpi_context.rethrowCollectivePreparationFailure(
+        failure, "automatic AMR regrid pre-image admission");
     failure = nullptr;
     try {
       // Pass 06 (M03-07): magnetized runs apply the SAME admitted plan as one
@@ -5693,8 +5797,26 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     } catch (...) {
       failure = std::current_exception();
     }
+    const std::uint64_t any_regrid_failure =
+        m_mpi_context.allreduceMaxUint64(failure != nullptr ? 1U : 0U);
+    if (any_regrid_failure != 0U) {
+      std::exception_ptr restore_failure;
+      try {
+        preimage.restore(context.state, m_memory_governor);
+        if (m_mhd != nullptr) m_mhd->invalidateHierarchyBinding();
+      } catch (...) {
+        restore_failure = std::current_exception();
+      }
+      m_mpi_context.rethrowCollectivePreparationFailure(
+          restore_failure, "automatic AMR regrid collective rollback");
+      if (failure == nullptr) {
+        failure = std::make_exception_ptr(std::runtime_error(
+            "automatic AMR regrid rejected on a peer rank; local operations rolled back"));
+      }
+    }
     m_mpi_context.rethrowCollectivePreparationFailure(
         failure, "automatic AMR regrid application");
+    preimage = RegridPreImage{};  // accepted: release the pre-image lease
     // P1-GEOMETRY transactional boundary: the committed refine/derefine
     // transaction must leave an exact leaf tiling. Collective (every rank
     // reaches this point: patch_window/cell_window are global maxima); the

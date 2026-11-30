@@ -463,14 +463,17 @@ std::string mhdProductionDispatchRefusal(const core::SimulationConfig& config,
   // the global-step retry snapshot restores gas, composition and faces
   // together. The effective-EOS closure stays refused separately.
   // Development status: implemented, not yet validated.
-  // Pass 04 (M04-03): inline observables run inside AnalysisHooks while the
-  // global-step transaction may still be rejected, and their species-resolved
-  // inputs are not transported by MHD (M04-02); the virtual interferometer
-  // consumes the observables product of the same analysis step.
+  // Corrective pass 04 (A03-06): composition IS transported by the magnetized
+  // update since pass 06 (stage-consistent SSPRK2). The refusal stays for
+  // the remaining reasons: the magnetic-field consumers of the observables
+  // (Faraday rotation, synchrotron, full Stokes) have no authoritative
+  // face-field provider yet, and the instrument path consumes the observables
+  // product of the same analysis step.
   if (config.extended.observables.enabled || config.extended.instruments.enabled) {
-    return "observables/instruments with MHD are refused: products are published inside "
-           "AnalysisHooks before the global-step transaction is accepted and depend on species "
-           "composition that the magnetized update does not transport (pass-04 M04-02/M04-03)";
+    return "observables/instruments with MHD are refused: the magnetic-field observables "
+           "(Faraday RM, synchrotron, full Stokes) have no authoritative face-field provider "
+           "contract yet; species composition itself is transported by the magnetized update "
+           "(pass 06) and accepted-epoch publication is owned by the analysis runtime";
   }
   // Pass 04 (M04-01): MHD requires global-step retries; the time-dependent
   // linear-response neutrino history is a live stateful PM hook whose
