@@ -109,37 +109,68 @@ double powerLawPressure(double lo, double hi, double q, double f0, double rest) 
          integrateLog(lo, hi, [&](double p) { return p * p * std::pow(p / lo, -q) * rest * p * p / std::sqrt(1.0 + p * p); });
 }
 
+bool crBinRealizable(double lo, double hi, double number, double energy, double rest) noexcept {
+  if (!std::isfinite(number) || !std::isfinite(energy) || number < 0.0 || energy < 0.0) return false;
+  if (number == 0.0) return energy == 0.0;
+  // Any non-negative distribution supported on [lo, hi] has a mean kinetic
+  // energy strictly between the edge energies (equality only for a delta at
+  // an edge, accepted to roundoff).
+  const double t_lo = kinetic(lo, rest);
+  const double t_hi = kinetic(hi, rest);
+  const double mean = energy / number;
+  return mean >= t_lo * (1.0 - 1.0e-12) && mean <= t_hi * (1.0 + 1.0e-12);
+}
+
 CrPowerLawBin reconstructPowerLaw(double lo, double hi, double number, double energy, double rest, double q_min,
                                   double q_max) {
   if (number < 0.0 || energy < 0.0 || !std::isfinite(number) || !std::isfinite(energy)) {
     throw std::invalid_argument("CR bin moments must be finite and >= 0");
   }
   CrPowerLawBin bin;
+  // Corrective pass 04 (A01-12): N = 0 with E > 0, or a mean kinetic energy
+  // outside [T(lo), T(hi)], is NOT realizable by any distribution on the bin
+  // and is reported (callers refuse the step), never reconstructed silently.
+  if (!crBinRealizable(lo, hi, number, energy, rest)) {
+    bin.realizable = false;
+    return bin;
+  }
   if (number == 0.0) return bin;  // empty bin
   const double target = energy / number;
   const auto mean_t = [&](double q) { return powerLawEnergy(lo, hi, q, 1.0, rest) / powerLawNumber(lo, hi, q, 1.0); };
-  const double t_hard = mean_t(q_min);  // largest admissible <T>
-  const double t_soft = mean_t(q_max);
-  double q = 0.0;
-  if (target >= t_hard) {
-    q = q_min;
-    bin.clamped = target > t_hard * (1.0 + 1.0e-12);
-  } else if (target <= t_soft) {
-    q = q_max;
-    bin.clamped = target < t_soft * (1.0 - 1.0e-12);
-  } else {
-    double a = q_min;
-    double b = q_max;
-    for (int it = 0; it < 200 && b - a > 1.0e-13; ++it) {
-      const double mid = 0.5 * (a + b);
-      if (mean_t(mid) > target) {
-        a = mid;
-      } else {
-        b = mid;
-      }
-    }
-    q = 0.5 * (a + b);
+  // The power-law family spans every realizable mean as q runs over the
+  // real line (q -> -inf concentrates at hi, q -> +inf at lo). The
+  // configured [q_min, q_max] is a DIAGNOSTIC range: a mean outside it is
+  // reconstructed exactly with the slope that conserves (N, E) inside
+  // [-k_q_abs, k_q_abs] and counted, never clamped (clamping would change the
+  // stored energy implied by the reconstruction).
+  constexpr double k_q_abs = 80.0;
+  double a = std::min(q_min, -k_q_abs);
+  double b = std::max(q_max, k_q_abs);
+  if (target > mean_t(a) || target < mean_t(b)) {
+    // Representable only by a distribution sharper than |q| = 80 at an
+    // edge: realizable but not by this family; refused explicitly.
+    bin.realizable = false;
+    return bin;
   }
+  if (target >= mean_t(q_min)) {
+    bin.clamped = target > mean_t(q_min) * (1.0 + 1.0e-12);
+    b = q_min;
+  } else if (target <= mean_t(q_max)) {
+    bin.clamped = target < mean_t(q_max) * (1.0 - 1.0e-12);
+    a = q_max;
+  } else {
+    a = q_min;
+    b = q_max;
+  }
+  for (int it = 0; it < 300 && b - a > 1.0e-13 * std::max(1.0, std::abs(a)); ++it) {
+    const double mid = 0.5 * (a + b);
+    if (mean_t(mid) > target) {
+      a = mid;
+    } else {
+      b = mid;
+    }
+  }
+  const double q = 0.5 * (a + b);
   bin.q = q;
   bin.f0 = number / powerLawNumber(lo, hi, q, 1.0);
   return bin;
@@ -249,6 +280,7 @@ bool advanceMomentumSpace(CrSpectralState& state, std::size_t cell, const CrMome
   std::vector<CrPowerLawBin> recon(nb);
   for (std::size_t b = 0; b < nb; ++b) {
     recon[b] = state.reconstruct(b, cell);
+    if (!recon[b].realizable) return false;  // A01-12: unrealizable input refused
     if (recon[b].clamped) ++ledger.clamped_slopes;
   }
   const auto f_in_bin = [&](std::size_t b, double p) { return recon[b].f0 * std::pow(p / grid.edges[b], -recon[b].q); };
@@ -281,6 +313,13 @@ bool advanceMomentumSpace(CrSpectralState& state, std::size_t cell, const CrMome
       if (new_e[b] < 0.0) return false;
     }
     if (new_n[b] < 0.0) return false;
+  }
+  // A01-12: positivity is necessary but not sufficient; every updated bin
+  // must remain a realizable moment pair (else refuse; caller subcycles).
+  if (power_law) {
+    for (std::size_t b = 0; b < nb; ++b) {
+      if (!crBinRealizable(grid.edges[b], grid.edges[b + 1U], new_n[b], new_e[b], rest)) return false;
+    }
   }
   for (std::size_t b = 0; b < nb; ++b) {
     state.number(b)[cell] = new_n[b];
