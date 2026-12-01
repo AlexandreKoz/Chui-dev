@@ -150,7 +150,17 @@ RadiationLocalResult solvePhotoionizationImplicit(const RadiationMatterCell& cel
     // Matter-side: energy alpha c chi E (ledgered for chemistry), momentum
     // alpha chi F/c with F = G c/c_hat.
     for (std::size_t s = 0; s < k_radiation_absorber_count; ++s) {
-      out.absorbed_energy_density[s] += alpha * k.c_code * chi_s[s] * e_rad[g];
+      const double absorbed = alpha * k.c_code * chi_s[s] * e_rad[g];
+      out.absorbed_energy_density[s] += absorbed;
+      const double e_abs_ev = sp.groups[g].absorbed_energy_per_ionization_ev[s];
+      if (absorbed > 0.0 && e_abs_ev > 0.0) {
+        const double absorbed_erg_cm3 = absorbed * k.energy_density_cgs_per_code;
+        const double photons = absorbed_erg_cm3 / (e_abs_ev * k_ev_erg);
+        out.absorbed_photons_cm3[s] += photons;
+        const double threshold_ev = s == 0 ? k_ionization_potential_hi_ev
+                                           : (s == 1 ? k_ionization_potential_hei_ev : k_ionization_potential_heii_ev);
+        out.photoheating_erg_cm3[s] += photons * std::max(e_abs_ev - threshold_ev, 0.0) * k_ev_erg;
+      }
     }
     for (int i = 0; i < 3; ++i) out.gas_momentum_change[i] += alpha * chi * g_rad[g][i] / k.c_hat_code;
   }

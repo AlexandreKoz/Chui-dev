@@ -61,6 +61,10 @@ struct GasWork {
   std::vector<double> tpu;          // K per code specific energy
   std::vector<double> etot;         // proper code energy density
   std::vector<double> px, py, pz;   // proper code momentum density
+  // Continuation (F02): absorbed photons [cm^-3] and photoheating
+  // [erg cm^-3] per absorber (HI, HeI, HeII), staged with the gas lanes.
+  std::array<std::vector<double>, 3> photons;
+  std::array<std::vector<double>, 3> heat;
 };
 
 }  // namespace
@@ -360,6 +364,10 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     gas.px.resize(ncells);
     gas.py.resize(ncells);
     gas.pz.resize(ncells);
+    for (int a = 0; a < 3; ++a) {
+      gas.photons[a].assign(ncells, 0.0);
+      gas.heat[a].assign(ncells, 0.0);
+    }
     for (std::size_t r = 0; r < rad.patches.size(); ++r) {
       const auto it = patch_by_id.find(rad.patches[r].patch_id);
       if (it == patch_by_id.end()) throw std::runtime_error("RadiationRuntime: record without hydro patch");
@@ -464,6 +472,10 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
           gw.px[k] += res.gas_momentum_change[0];
           gw.py[k] += res.gas_momentum_change[1];
           gw.pz[k] += res.gas_momentum_change[2];
+          for (int a = 0; a < 3; ++a) {
+            gw.photons[a][k] += res.absorbed_photons_cm3[static_cast<std::size_t>(a)];
+            gw.heat[a][k] += res.photoheating_erg_cm3[static_cast<std::size_t>(a)];
+          }
         }
       }
     }
@@ -548,6 +560,11 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
             gas_stage.px[k] = gas_saved.px[k] + 0.5 * (gas_s1.px[k] - gas_saved.px[k]);
             gas_stage.py[k] = gas_saved.py[k] + 0.5 * (gas_s1.py[k] - gas_saved.py[k]);
             gas_stage.pz[k] = gas_saved.pz[k] + 0.5 * (gas_s1.pz[k] - gas_saved.pz[k]);
+            // F02: the photon/heating ledger follows the same Heun weights.
+            for (int a = 0; a < 3; ++a) {
+              gas_stage.photons[a][k] = gas_saved.photons[a][k] + 0.5 * (gas_s1.photons[a][k] - gas_saved.photons[a][k]);
+              gas_stage.heat[a][k] = gas_saved.heat[a][k] + 0.5 * (gas_s1.heat[a][k] - gas_saved.heat[a][k]);
+            }
           }
         }
         if (ok) ok = solveLocal(unew, gas_stage, 0.5 * h, a1);
@@ -700,12 +717,42 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
   }
   rad.scale_factor = in.scale_factor_end;
   if (batch.size() > 0U) report.touched_gas_rows = batch.commit(state);
+  // Continuation (F02): photon-conserving transported rates per gas row for
+  // the chemistry of this synchronized interval (photoionization coupling).
+  if (coupled && m_settings.coupling_model == RadiationCouplingModel::kPhotoionization &&
+      state.gas_composition.enabled()) {
+    const auto layout = physics::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+    const double dt_s = in.dt_proper_code * m_settings.coupling.time_s_per_code;
+    constexpr double k_amu_g = 1.66053906660e-24;
+    const physics::ChemicalSpecies species[3] = {physics::ChemicalSpecies::kHI, physics::ChemicalSpecies::kHeI,
+                                                 physics::ChemicalSpecies::kHeII};
+    report.photo_rates.reserve(gas.row.size());
+    for (std::size_t k = 0; k < gas.row.size(); ++k) {
+      const std::uint32_t row = gas.row[k];
+      const double mass = state.cells.mass_code[row];
+      const double rho_cgs = gas.density[k] * m_settings.coupling.density_cgs_per_code;
+      physics::TransportedPhotoRates rates;
+      rates.present = true;
+      double* gamma[3] = {&rates.gamma_hi_s, &rates.gamma_hei_s, &rates.gamma_heii_s};
+      double* heating[3] = {&rates.heat_hi_erg_s, &rates.heat_hei_erg_s, &rates.heat_heii_erg_s};
+      for (int a = 0; a < 3; ++a) {
+        const double lane = state.gas_composition.value(layout.speciesLane(static_cast<std::size_t>(species[a])), row);
+        const double n_cm3 = lane / mass * rho_cgs / (physics::chemicalSpeciesInfo(species[a]).mass_amu * k_amu_g);
+        if (n_cm3 > 0.0 && dt_s > 0.0) {
+          *gamma[a] = gas.photons[a][k] / (n_cm3 * dt_s);
+          *heating[a] = gas.heat[a][k] / (n_cm3 * dt_s);
+        }
+        report.absorbed_photons_cm3_volume += gas.photons[a][k];
+      }
+      report.photo_rates.emplace_back(row, rates);
+    }
+  }
   return report;
 }
 
 std::uint64_t radiationIntervalWorkspaceBytes(std::size_t nvalues, std::size_t ncells, bool coupled) {
   const std::uint64_t work = (6U * 4U + 1U) * static_cast<std::uint64_t>(nvalues) * sizeof(double);
-  const std::uint64_t gas = coupled ? 3U * static_cast<std::uint64_t>(ncells) * (sizeof(std::uint32_t) + 6U * sizeof(double))
+  const std::uint64_t gas = coupled ? 5U * static_cast<std::uint64_t>(ncells) * (sizeof(std::uint32_t) + 12U * sizeof(double))
                                     : 0U;
   return work + gas;
 }
