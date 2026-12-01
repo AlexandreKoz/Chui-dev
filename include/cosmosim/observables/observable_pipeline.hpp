@@ -136,6 +136,11 @@ class ObservablePipeline {
   // A04-06 publication transaction state.
   std::string m_staged_generation;
   bool m_staged_moved = false;
+  // Continuation v03 (A05-10): output-directory ownership claimed (run
+  // isolation) and startup recovery performed, both at the first epoch when
+  // the accepted-state configuration hash is known.
+  bool m_recovered = false;
+  void claimOutputOwnership(const std::string& config_hash);
   double m_staged_scale_factor = 0.0;
   std::string m_staged_config_hash;
   void recoverOrphans();

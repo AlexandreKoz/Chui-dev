@@ -8,6 +8,17 @@
 // 1e-13 relative (identical arithmetic up to the order of reflux sums), and
 // checks the halo carries only neighbour metadata (retained remote records
 // < total records on 4 ranks).
+// Continuation v03 additions (A05-05/06/07/08), NOT RUN:
+//  * mixed coarse/fine ownership: the eight level-1 records are dealt to
+//    different ranks, so coarse ghosts mix local and remote children (served
+//    by self + halo slots, formerly refused);
+//  * zero-work rank: the last rank owns no record yet joins every phase and
+//    the remaining ranks reproduce the reference rates;
+//  * asymmetric low headroom: a 1-byte governor on rank 0 only makes EVERY
+//    rank throw the collective refusal at the same phase (no hang, nothing
+//    else constructed), while the other ranks have unlimited budgets;
+//  * governed construction: the topology leases are visible in the governor
+//    and released at destruction.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -20,6 +31,7 @@
 #include <mpi.h>
 #endif
 
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/radiation/radiation_transport.hpp"
 
@@ -158,6 +170,56 @@ int main(int argc, char** argv) {
       }
     }
     if (size > 1) require(topology.haloSlotCount() > 0U, "remote ghosts are served by halo slots", rank);
+
+    // Zero-work rank (A05-07): the last rank owns nothing.
+    if (size > 1) {
+      std::vector<Leaf> zmine;
+      for (std::size_t i = 0; i < all.size(); ++i) {
+        const int owner = static_cast<int>(i % static_cast<std::size_t>(size - 1));
+        if (owner == rank && rank != size - 1) zmine.push_back(all[i]);
+      }
+      const core::RadiationMomentSoa zlocal = build(zmine);
+      const rad::RadiationTopology ztopology(zlocal, dsettings);
+      const rad::RadiationLevelSolver zsolver(zlocal, ztopology, dsettings);
+      rad::RadiationWorkState zrate;
+      rad::RadiationStageDiagnostics zdiag;
+      require(zsolver.transportRate(work(zlocal), 1.0, false, zrate, zdiag), "zero-work layout rate", rank);
+      for (std::size_t li = 0; li < zmine.size(); ++li) {
+        const std::size_t gi = static_cast<std::size_t>(
+            std::find_if(all.begin(), all.end(), [&](const Leaf& l) { return l.id == zmine[li].id; }) - all.begin());
+        for (std::size_t c = 0; c < 64U; ++c) {
+          require(std::abs(zrate.e[li * 64U + c] - ref_rate.e[gi * 64U + c]) <=
+                      1.0e-13 * std::max(1.0, std::abs(ref_rate.e[gi * 64U + c])),
+                  "zero-work layout reproduces the reference", rank);
+        }
+      }
+    }
+
+    // Governed construction and asymmetric low headroom (A05-05/06).
+    {
+      core::MemoryGovernor governor;
+      rad::RadiationTransportSettings gsettings = dsettings;
+      gsettings.governor = &governor;
+      {
+        const rad::RadiationTopology gtopology(local, gsettings);
+        require(governor.snapshot().committed_bytes > 0U, "topology phases are leased", rank);
+      }
+      require(governor.snapshot().committed_bytes == 0U, "topology leases released at destruction", rank);
+    }
+    if (size > 1) {
+      core::MemoryGovernorPolicy tight;
+      tight.hard_limit_bytes = rank == 0 ? 1U : 0U;
+      core::MemoryGovernor governor(tight);
+      rad::RadiationTransportSettings gsettings = dsettings;
+      gsettings.governor = &governor;
+      bool refused = false;
+      try {
+        const rad::RadiationTopology gtopology(local, gsettings);
+      } catch (const std::runtime_error& e) {
+        refused = std::string(e.what()).find("collective") != std::string::npos;
+      }
+      require(refused, "asymmetric low headroom refuses collectively on every rank", rank);
+    }
   }
 #if COSMOSIM_ENABLE_MPI
   MPI_Finalize();
