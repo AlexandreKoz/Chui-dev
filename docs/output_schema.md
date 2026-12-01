@@ -635,8 +635,12 @@ observable pipeline (`observables.enabled`), never into snapshots:
   peak bytes and batch sizes, Ly-a common-ensemble mean flux, valid pixel count, flux PDF,
   common-mean 1-D flux power (`lya_power_defined`), and the labelled per-skewer-normalized power.
   (v1 averaged per-skewer-normalized powers.)
-* `chui_observables_manifest_v1` text (`<stem>_manifest_step<N>.txt`, A02-05): written LAST when a
-  staged epoch is published; an epoch's product family is complete iff its manifest exists.
+* Publication layout (A04-06, `chui_observables_manifest_v2`): an accepted epoch's products live in
+  the immutable generation directory `<stem>_epoch_step<N>_gen<G>/` (moved from staging by ONE
+  rename); `<stem>_manifest_step<N>.txt` is atomically replaced and names `generation`, every
+  `member`, `step`, `scale_factor` and the normalized `config_hash`. A family is complete iff the
+  manifest references it; unreferenced generations and stale staging are removed at startup.
+  (`chui_observables_manifest_v1` listed loose files in the output directory.)
 * `chui_visibilities_v2` binary (`*.chuivis`, magic `CHUIVIS2`, u64 header length, text header
   with correlation order XX,XY,YX,YY, Jy, Fourier sign, frequency edges, stations, settings,
   provenance; records ordered by time then channel batch: u64 time index, f64 hour angle,

@@ -30,10 +30,13 @@
 //    fixed constant (deterministic summation order).
 //  * A01-03: multichannel OSKAR export is frequency resolved (one sky model
 //    per channel); the first-channel flat-spectrum export is refused.
-//  * A02-05: products are written to a per-epoch STAGING directory and
-//    published (renamed into output.output_directory, manifest last) only
-//    after the analysis runtime knows the global step was accepted. A
-//    product family is complete iff its manifest exists.
+//  * A02-05 / A04-06: products are written to a per-epoch STAGING directory
+//    and published only after the analysis runtime knows the global step was
+//    accepted: one atomic rename into an immutable generation directory
+//    <stem>_epoch_step<N>_gen<G>, then an atomically replaced manifest
+//    (chui_observables_manifest_v2) naming the generation, members and the
+//    accepted-state provenance. A family is complete iff the manifest
+//    references it; startup removes stale staging and orphan generations.
 
 #include <cstdint>
 #include <filesystem>
@@ -130,6 +133,12 @@ class ObservablePipeline {
   std::unique_ptr<CollisionalCouplingTable> m_collision_table;
   std::optional<std::uint64_t> m_staged_step;
   std::vector<std::string> m_staged_files;  // file names relative to the staging epoch directory
+  // A04-06 publication transaction state.
+  std::string m_staged_generation;
+  bool m_staged_moved = false;
+  double m_staged_scale_factor = 0.0;
+  std::string m_staged_config_hash;
+  void recoverOrphans();
 };
 
 }  // namespace cosmosim::observables

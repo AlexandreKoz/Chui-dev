@@ -4,6 +4,7 @@
 #include "cosmosim/observables/observable_pipeline.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -66,6 +67,7 @@ ObservablePipeline::ObservablePipeline(const core::SimulationConfig& config)
                        : core::LambdaCdmBackground()) {
   const core::ObservablesConfig& o = config.extended.observables;
   if (!o.enabled) throw std::invalid_argument("ObservablePipeline constructed with observables.enabled=false");
+  recoverOrphans();  // A04-06 startup reconciliation of a previous crash
   if (o.hi_cube && o.hi_spin_model == core::HiSpinModelConfig::kCollisionalTable) {
     std::ifstream input(o.hi_collision_table_path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot open 21 cm collision table '" + o.hi_collision_table_path + "'");
@@ -225,34 +227,112 @@ void ObservablePipeline::discardStaged() noexcept {
   std::filesystem::remove_all(stagingRoot() / ("step" + std::to_string(*m_staged_step)), ignored);
   m_staged_step.reset();
   m_staged_files.clear();
+  m_staged_generation.clear();
+  m_staged_moved = false;
 }
 
+namespace {
+
+// Manifest name of an accepted epoch, and its generation directories
+// "<stem>_epoch_step<N>_gen<G>".
+[[nodiscard]] std::string epochPrefix(const core::SimulationConfig& config, std::uint64_t step) {
+  return config.extended.observables.output_stem + "_epoch_step" + std::to_string(step) + "_gen";
+}
+
+[[nodiscard]] std::string readManifestGeneration(const std::filesystem::path& manifest) {
+  std::ifstream in(manifest);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("generation = ", 0) == 0) return line.substr(13);
+  }
+  return {};
+}
+
+}  // namespace
+
+// Continuation (A04-06): durable accepted-epoch publication.
+//  1. The whole staged epoch directory is renamed in ONE operation into an
+//     immutable generation directory <stem>_epoch_step<N>_gen<G> (G strictly
+//     larger than every existing generation of that step): readers never see
+//     a partially moved family, and an existing generation is never mutated.
+//  2. The manifest <stem>_manifest_step<N>.txt is written to .partial and
+//     atomically RENAMED over any previous manifest of the step; it names the
+//     generation, its members and the accepted-state provenance (step, scale
+//     factor, normalized configuration hash). A family is complete iff the
+//     manifest references it.
+//  3. Generations of the step no longer referenced are removed.
+// A failure after (1) leaves m_staged_moved set, so a retry resumes at (2)
+// (idempotent). Startup recovery (recoverOrphans) removes stale staging and
+// unreferenced generations left by a crash.
 void ObservablePipeline::publishStaged() {
   if (!m_staged_step.has_value()) return;
   namespace fs = std::filesystem;
-  const fs::path epoch = stagingRoot() / ("step" + std::to_string(*m_staged_step));
+  const std::uint64_t step = *m_staged_step;
   const fs::path out(m_config.output.output_directory);
-  // Every family member is moved first; the manifest (written last, also by
-  // rename) declares the family complete. A crash between the two leaves an
-  // incomplete family without a manifest, which readers must ignore.
-  std::ostringstream manifest;
-  manifest << "schema = chui_observables_manifest_v1\nstep = " << *m_staged_step
-           << "\nqualification = NOT_QUALIFIED\n";
-  for (const std::string& name : m_staged_files) {
-    fs::rename(epoch / name, out / name);
-    manifest << "member = " << name << '\n';
+  const std::string prefix = epochPrefix(m_config, step);
+  if (!m_staged_moved) {
+    std::uint64_t next = 1U;
+    for (const auto& entry : fs::directory_iterator(out)) {
+      const std::string name = entry.path().filename().string();
+      if (name.rfind(prefix, 0) == 0) {
+        const std::string digits = name.substr(prefix.size());
+        if (!digits.empty() && std::all_of(digits.begin(), digits.end(), [](unsigned char c) { return std::isdigit(c); })) {
+          next = std::max<std::uint64_t>(next, std::stoull(digits) + 1U);
+        }
+      }
+    }
+    m_staged_generation = prefix + std::to_string(next);
+    fs::rename(stagingRoot() / ("step" + std::to_string(step)), out / m_staged_generation);
+    m_staged_moved = true;
   }
-  const fs::path manifest_path = out / (fileName(m_config, "manifest", *m_staged_step) + ".txt");
+  std::ostringstream manifest;
+  manifest.precision(17);
+  manifest << "schema = chui_observables_manifest_v2\nstep = " << step << "\ngeneration = " << m_staged_generation
+           << "\nscale_factor = " << m_staged_scale_factor << "\nconfig_hash = " << m_staged_config_hash
+           << "\nqualification = NOT_QUALIFIED\n";
+  for (const std::string& name : m_staged_files) manifest << "member = " << m_staged_generation << '/' << name << '\n';
+  const fs::path manifest_path = out / (fileName(m_config, "manifest", step) + ".txt");
   {
     std::ofstream file(manifest_path.string() + ".partial", std::ios::trunc);
     file << manifest.str();
+    file.flush();
     if (!file) throw std::runtime_error("cannot write observables manifest '" + manifest_path.string() + "'");
   }
-  fs::rename(manifest_path.string() + ".partial", manifest_path);
+  fs::rename(manifest_path.string() + ".partial", manifest_path);  // atomic replace of a prior manifest
   std::error_code ignored;
-  fs::remove_all(epoch, ignored);
+  for (const auto& entry : fs::directory_iterator(out, ignored)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind(prefix, 0) == 0 && name != m_staged_generation) fs::remove_all(entry.path(), ignored);
+  }
   m_staged_step.reset();
   m_staged_files.clear();
+  m_staged_generation.clear();
+  m_staged_moved = false;
+}
+
+void ObservablePipeline::recoverOrphans() {
+  namespace fs = std::filesystem;
+  const fs::path out(m_config.output.output_directory);
+  std::error_code ec;
+  if (!fs::exists(out, ec)) return;
+  // Staged epochs of a previous process were never published: the restart
+  // resumes from a checkpoint and regenerates any epoch it accepts again.
+  fs::remove_all(stagingRoot(), ec);
+  // Generations not referenced by their step's manifest (crash between the
+  // directory rename and the manifest rename) are removed.
+  const std::string stem = m_config.extended.observables.output_stem + "_epoch_step";
+  for (const auto& entry : fs::directory_iterator(out, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind(stem, 0) != 0) continue;
+    const auto gen = name.find("_gen");
+    if (gen == std::string::npos) continue;
+    const std::string step_text = name.substr(stem.size(), gen - stem.size());
+    if (step_text.empty() || !std::all_of(step_text.begin(), step_text.end(), [](unsigned char c) { return std::isdigit(c); })) {
+      continue;
+    }
+    const fs::path manifest = out / (fileName(m_config, "manifest", std::stoull(step_text)) + ".txt");
+    if (!fs::exists(manifest, ec) || readManifestGeneration(manifest) != name) fs::remove_all(entry.path(), ec);
+  }
 }
 
 ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState& state, std::uint64_t step,
@@ -377,6 +457,10 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
   fs::create_directories(epoch_dir);
   m_staged_step = step;
   m_staged_files.clear();
+  m_staged_generation.clear();
+  m_staged_moved = false;
+  m_staged_scale_factor = a;
+  m_staged_config_hash = state.metadata.normalized_config_hash_hex;
   report.staging_directory = epoch_dir.string();
   const std::string provenance = gas.provenance() + ";a=" + std::to_string(a) + ";los_axis=" +
                                  core::losAxisConfigToString(o.los_axis) + ";sightlines_per_side=" + std::to_string(n) +
