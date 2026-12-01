@@ -8,14 +8,9 @@
 - CI: `.github/workflows/ci.yml` triggers on `pull_request`, push to `main`, schedule, manual dispatch. A push of this branch triggers nothing; no PR is opened.
 - Rule: no configure/build/compile/test/run/benchmark. Every result below is **NOT_RUN / NOT_QUALIFIED**.
 - Defect authority: `docs/architecture/chui_extended_physics_independent_audit_pass03_v01.md` (preserved unchanged). Requirement authority: bulk charter §4–15.
-- Status at checkpoint (HEAD after slice 7): audit IDs 27 = 20 SOURCE_ADDRESSED_UNVALIDATED,
-  5 PARTIAL (A03-05, A01-09, A01-12, A01-14, A02-06), 2 FAIL_CLOSED (A03-04 exact combination,
-  A01-08). Requirement rows 56 = 2 SOURCE_ADDRESSED_UNVALIDATED, 39 PARTIAL, 10 FAIL_CLOSED,
-  5 NOT_STARTED. Qualified: 0. Nothing compiled or executed.
-- Next action (exact): WP3 F01 — implement RT ghost-slab rank exchange for RadiationTopology
-  (GhostSource kind kRemote with owner rank + bounded per-peer batches through
-  parallel::MpiContext), then radiation reflux and F04 radiation science/restart export; in
-  parallel author the 2/4-rank coordinator regrid/rebalance tests for A03-05.
+- Continuation v02 (2026-12-01): branch fast-forwarded to f302cd7 (main merge of 5acb968, identical tree), work continues on claude/nifty-newton-tn5875. Audit 04 preserved under docs/architecture.
+- Status: A04-01..10 SOURCE_ADDRESSED_UNVALIDATED; historical IDs per Audit 04 classification with updates below; WP3 F01 (distributed RT), F03 (RT migration/regrid), F04 (RT science export) source added.
+- Next action (exact): WP3 F02 per-group photon-number/chemistry reconciliation; then WP4 grey CR-MHD runtime stage (CR01) using the repaired spectral kernel; then N04 neutrino particles.
 
 Status vocabulary: `SOURCE_ADDRESSED_UNVALIDATED`, `PARTIAL`, `FAIL_CLOSED`, `NOT_STARTED`, `NOT_APPLICABLE_WITH_EVIDENCE`. Validation is orthogonal and is NOT_RUN for every row.
 
@@ -67,13 +62,13 @@ Status vocabulary: `SOURCE_ADDRESSED_UNVALIDATED`, `PARTIAL`, `FAIL_CLOSED`, `NO
 | A04-01 | SOURCE_ADDRESSED_UNVALIDATED | cosmic_ray_spectral_two_moment.cpp momentStep: own conservative kernel (d M/dt + div F = 0 for N and E, F relaxes to M w - K grad M); NO transfer term on the CR side; adiabatic + streaming work moved to the momentum operator (fillMomentumRates: A = -div u/3 + v_st.grad P/(3P)); gas force (phi_b/3) K^-1 (F^E - E w) accumulated only for the gas | testSpectralSpatialConservation (moving compressive/expanding, streaming, periodic + reflecting, gas-present vs gas-null identical) | WP-A |
 | A04-02 | SOURCE_ADDRESSED_UNVALIDATED | cellMomentum: donor flux-moment edge transport (Phi(edge) x donor drift), in-bin work x drift for F^E, empty receivers inherit donor flux; validation pass checks pair realizability and face limits with BOTH cells' new moments before commit | testSpectralMomentumFluxTransport (cooling into empty bin, compression/expansion, refusal leaves state+ledger) | WP-A |
 | A04-03 | SOURCE_ADDRESSED_UNVALIDATED | CrSpectralWorkspace (12 lanes x cells + 26 x bins, governed kScratchArena, allocated before mutation); solver allocates nothing; dry run + deterministic commit; gas accumulator sizes validated before mutation | testSpectralWorkspaceDescriptor | WP-A |
-| A04-04 | NOT_STARTED | | | |
-| A04-05 | NOT_STARTED | | | |
-| A04-06 | NOT_STARTED | | | |
-| A04-07 | NOT_STARTED | | | |
-| A04-08 | NOT_STARTED | | | |
-| A04-09 | NOT_STARTED | | | |
-| A04-10 | NOT_STARTED | | | |
+| A04-04 | SOURCE_ADDRESSED_UNVALIDATED | ray_geometry LeafGeometry::constructionBytes (exact, no allocation); observable_pipeline planObservableMemory resident owners (geometry, providers, accessor, forest estimator) in every phase; forest phase lanes counted; provider admitted before loading; exact segment capacities; forest_pdf_bins <= 65536 | testObservableMemoryPlan (resident) | 187213d |
+| A04-05 | SOURCE_ADDRESSED_UNVALIDATED | estimateObservableDiskBytes (actual stations, batch metadata, OSKAR text, headers) enforced before writing; staged bytes verified before publication; config check documented as lower bound | testObservableMemoryPlan (512-station bound) | 187213d |
+| A04-06 | SOURCE_ADDRESSED_UNVALIDATED | ObservablePipeline::publishStaged: one-rename immutable generation dir, atomically replaced manifest v2 (generation, members, step, a, config hash), idempotent resume (m_staged_moved), recoverOrphans at construction | pending (filesystem fixture) | a7893f0 |
+| A04-07 | SOURCE_ADDRESSED_UNVALIDATED | radiation_transport: 64-bit CSR offsets, checked incidences/prefix sums, cursor fill without temporary copy (construction peak = retained layout = constructionBytes) | pending (pathological tiling) | 1f5c30e+1 |
+| A04-08 | SOURCE_ADDRESSED_UNVALIDATED | workflows/internal/collective_regrid_transaction.{hpp,cpp}: pre-image kept through apply AND acceptance (tiling proof + V02), any local operation captures, restore reconciles measured capacity, includes radiation | tests/integration/test_collective_regrid_transaction_mpi.cpp (np 2/4: accept, apply rejection rank 0 and zero-work rank, final-proof rejection, admission refusal, repeat) | 5f35fc6 |
+| A04-09 | SOURCE_ADDRESSED_UNVALIDATED | time_integration advanceScaleFactorByCosmicTime + estimateDeltaTimeFromScaleFactorStep delegate to LambdaCdmBackground (single authority); midpoint quadrature removed; overflow guarded before exp | testRuntimeTimeAuthority | 2841c06 |
+| A04-10 | SOURCE_ADDRESSED_UNVALIDATED | neutrino schema 3 identity (Lambda, curvature, radiation lanes, N_ur); legacy 1/2 only via restoreFrom(.., config-hash verified); startup refuses history beyond restored a; serializedBytes exact single allocation; tables charged to owner | testRestoreSemanticValidation (legacy, curvature identity) | 1f5c30e |
 
 ## Requirement rows (56) — see audit 03 §5 for contract text
 
@@ -82,11 +77,11 @@ inherited classification; rows not touched keep it, with the exact blocker/next 
 
 | Row | Tier | Audit03 | Pass 04 | Evidence / blocker / next action |
 |---|---|---|---|---|
-| F01 | P0 | PARTIAL | PARTIAL | A01-10 topology O(P) index + pre-admission. Open: RT MPI halo exchange, distributed topology, reflux. Next: rank-exchange of ghost slabs via parallel::MpiContext variable collectives. |
+| F01 | P0 | PARTIAL | PARTIAL | Distributed RT: neighbour-metadata directory, halo slots + bounded per-peer exchange per stage, cross-rank reflux, collective stage decisions (f9bce6f); test_rt_distributed_halo_mpi np 2/4. Open: photon-number/chemistry reconciliation (F02), recursive RT AMR. |
 | F02 | P0 | PARTIAL | PARTIAL | A01-11 source-specific group shape (stellar SED), mixed sed_table refused, Z=0 refused; A03-04 fail-closed. Open: per-group photon-number transport and photoionization budgets. |
-| F03 | P0 | PARTIAL | PARTIAL | A03-01/02/03/05 repaired (governor, capacities, leases, collective rollback, inbound validation). Open: dynamic radiation regrid, recursive magnetic subcycling, joint RT/MHD. |
-| F04 | P0 | PARTIAL | PARTIAL | Unchanged. Open: radiation science export, combined RMHD/chemistry restart schema. |
-| S01 | P0 | PARTIAL | SOURCE_ADDRESSED_UNVALIDATED | A01-01 authoritative cosmic-time inverse; runtime advance already on the same background. |
+| F03 | P0 | PARTIAL | PARTIAL | Collective regrid (A04-08), RT moments migrate (wire v7) and remap conservatively on regrid (7cb8cc4), RT admitted with rebalance/regrid. Open: recursive magnetic subcycling, joint RT/MHD (refused). |
+| F04 | P0 | PARTIAL | PARTIAL | /Radiation/Moments science export (chui_rt_science_moments_v1, 91683eb). Open: combined RMHD/chemistry restart schema (RT+MHD refused). |
+| S01 | P0 | PARTIAL | SOURCE_ADDRESSED_UNVALIDATED | One cosmic-time authority for config and runtime (A04-09). |
 | S02 | P0 | PARTIAL | PARTIAL | A01-04 consumer no longer substitutes zero (UNAVAILABLE), authoritative masses/charges. Open: primary-source verification of recalled rates. |
 | S03-a | P0 | PARTIAL | PARTIAL | Observable sightlines governed/streamed (A01-02). Open: distributed leaf-ray geometry and governed lightcone index. |
 | S03-b | P1 | PARTIAL | PARTIAL | Unchanged. Open: distributed streaming lightcone driver, rank exchange, resumable products. |
@@ -107,7 +102,7 @@ inherited classification; rows not touched keep it, with the exact blocker/next 
 | CR02-b | P1 | FAIL_CLOSED | FAIL_CLOSED | Unchanged. |
 | CR03 | P1 | FAIL_CLOSED | FAIL_CLOSED | Kernel reused per bin by the spectral solver; no runtime stage. |
 | CR04-a | P0 | FAIL_CLOSED | PARTIAL | Realizability closure for number/energy bins (A01-12); runtime absent. |
-| CR04-b | P1 | PARTIAL | PARTIAL | Spectral two-moment kernel with independent N/E flux vectors (8 lanes) implemented; runtime/AMR/MPI absent. |
+| CR04-b | P1 | PARTIAL | PARTIAL | Spectral two-moment kernel repaired (A04-01..03): conservative moments, momentum-space work, donor flux transport, governed workspace. Runtime/AMR/MPI absent. |
 | CR05-a | P0 | FAIL_CLOSED | FAIL_CLOSED | Unchanged: injection debit/losses not wired to feedback budget. |
 | CR05-b | P1 | FAIL_CLOSED | FAIL_CLOSED | Provider data absent (external blocker). |
 | CR06 | P1 | PARTIAL | PARTIAL | Unchanged. |
@@ -134,7 +129,7 @@ inherited classification; rows not touched keep it, with the exact blocker/next 
 | O04 | P1 | NOT_STARTED | NOT_STARTED | UVH5/MS adapters absent (external library blocker: HDF5 UVH5 schema / casacore). |
 | I01 | P0 | PARTIAL | PARTIAL | Accepted-epoch observable publication (A02-05), collective regrid. Open: CR/radiation coupling stages. |
 | I02 | P0 | PARTIAL | PARTIAL | Focused zoom refusal, max_product_mib, sed_table mixed refusal, inert stellar SED consumed. |
-| I03 | P0 | PARTIAL | PARTIAL | Neutrino sidecar lifecycle, inbound magnetic validation. Open: 2/4-rank coordinator tests, CR/RT lifecycle. |
+| I03 | P0 | PARTIAL | PARTIAL | Neutrino startup/epoch checks, inbound magnetic + radiation migration validation, collective regrid MPI test source. Open: CR lifecycle. |
 | I04 | P0 | PARTIAL | PARTIAL | Magnetic baseline, composition lease, RT/observables/neutrino pre-admission. Open: measured peaks (NOT_RUN). |
 | I05 | P0 | PARTIAL | PARTIAL | No new admitted combinations beyond repairs. |
 | I06 | P0 | PARTIAL | PARTIAL | Null-governor fixture fixed; new tests authored; ledgers reconciled. NOT_RUN. |
