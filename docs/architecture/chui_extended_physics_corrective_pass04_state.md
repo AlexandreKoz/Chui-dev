@@ -16,7 +16,10 @@
   56 rows = 1 source-present / 40 partial / 10 fail-closed / 5 not started.
 - v03 slices: 3faaf81 (WP-A coupled photochemistry + M02), 13d346f (runtime photochemistry test),
   e24b4cb (WP-B topology/zero-work/wire v8/regrid), 3326ceb (A05-10 + MPI tests), a40598b (WP-C CR
-  exchange), M02 compact matter staging, docs/ledger slice.
+  exchange), 9888bee (M02 compact matter staging), 9c4178e (docs/ledger), faffc4a (wire v8 test).
+- A04-10 note (not changed in v03): the exact accepted-PM-epoch equality a_last == a(last accepted
+  PM solve) needs an integrator-persisted PM solve epoch (restart schema change) because PM
+  long-range solves may be subcycled; only the a_last <= a_now bound is enforced today.
 - Active ID: none in progress. **Next action (exact):** WP-D — CR01 grey CR-MHD runtime stage
   using `advanceSpectralTwoMomentCoupled` semantics (stage pre-image shared with the RT/MHD stage
   transaction, so the CR pre-image is not additive), then joint photochemistry recombination stage
