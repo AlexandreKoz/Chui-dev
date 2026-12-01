@@ -323,9 +323,61 @@ void testAmrMigrationWireCarriesPendingSynchronizationState() {
   assert(decoded.temporal_boundary_history_records[0].cells[0].end_mass_density_comoving == 2.5);
 }
 
+// Continuation v03 (A05-08), NOT RUN: wire v8 radiation payload carries the
+// epoch; invalid epoch / group count and truncated lanes fail closed before
+// any allocation sized by the packet.
+void testRadiationWireV8EpochAndBounds() {
+  cosmosim::core::AmrPatchMigrationRecord record;
+  record.patch.patch_id = 77U;
+  record.patch.morton_key = 0x5U;
+  record.patch.cell_count = 1U;
+  record.patch.extent_x_comoving = 1.0;
+  record.patch.extent_y_comoving = 1.0;
+  record.patch.extent_z_comoving = 1.0;
+  record.patch.cell_dim_x = 1U;
+  record.patch.cell_dim_y = 1U;
+  record.patch.cell_dim_z = 1U;
+  record.has_radiation = true;
+  record.radiation_spectral_sha256 = "abc";
+  record.radiation_group_count = 2U;
+  record.radiation_scale_factor = 0.5;
+  record.radiation_record.patch_id = 77U;
+  record.radiation_record.geometry_generation = 0x5U;
+  record.radiation_record.nx = record.radiation_record.ny = record.radiation_record.nz = 1U;
+  record.radiation_record.cell_width_x_comoving = 1.0;
+  record.radiation_record.cell_width_y_comoving = 1.0;
+  record.radiation_record.cell_width_z_comoving = 1.0;
+  record.radiation_energy_comoving = {1.0, 2.0};
+  record.radiation_flux_x_comoving = {0.1, 0.2};
+  record.radiation_flux_y_comoving = {0.0, 0.0};
+  record.radiation_flux_z_comoving = {0.0, 0.0};
+  const auto encoded = wire::encodeAmrPatchMigrationRecord(record);
+  const auto decoded = wire::decodeAmrPatchMigrationRecord(encoded);
+  assert(decoded.has_radiation && decoded.radiation_scale_factor == 0.5);
+  assert(decoded.radiation_energy_comoving.size() == 2U && decoded.radiation_flux_x_comoving[1] == 0.2);
+  const auto refuses = [](const cosmosim::core::AmrPatchMigrationRecord& r, std::size_t truncate) {
+    auto bytes = wire::encodeAmrPatchMigrationRecord(r);
+    bytes.resize(bytes.size() - truncate);
+    try {
+      (void)wire::decodeAmrPatchMigrationRecord(bytes);
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
+  auto bad_epoch = record;
+  bad_epoch.radiation_scale_factor = 0.0;
+  assert(refuses(bad_epoch, 0U));
+  auto bad_groups = record;
+  bad_groups.radiation_group_count = 5000U;
+  assert(refuses(bad_groups, 0U));
+  assert(refuses(record, 8U));  // truncated last lane
+}
+
 }  // namespace
 
 int main() {
+  testRadiationWireV8EpochAndBounds();
   testDarkMatterWireIsConditionalAndExplicit();
   testSpeciesPayloadRoundTrips();
   testTruncatedAndFragmentPacketsFailClosed();

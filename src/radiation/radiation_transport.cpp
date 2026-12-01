@@ -497,7 +497,6 @@ RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, co
       const bool periodic_box = s.boundary == core::RtBoundaryConfig::kPeriodic;
       // Two passes: count the retained remote records (validated decode),
       // reserve, then append — the retained set is never grown unadmitted.
-      std::vector<std::pair<core::RadiationPatchRecord, int>> retained;
       for (int pass = 0; pass < 2; ++pass) {
         std::size_t offset = 0;
         std::uint64_t kept = 0U;
