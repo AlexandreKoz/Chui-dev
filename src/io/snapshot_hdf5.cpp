@@ -1389,7 +1389,7 @@ void writeScienceSnapshotHdf5(
   // Continuation (F04): radiation science export. Every RT-enabled science
   // snapshot carries the authoritative M1 moments (records + four lanes) in
   // /Radiation/Moments; non-RT snapshots are unchanged.
-  if (!state.radiation.empty()) {
+  if (state.radiation.initialized()) {  // A05-07: zero-work RT ranks write an empty member
     io::writeRadiationScienceGroup(static_cast<std::int64_t>(file.get()), state.radiation, "/Radiation", "Moments");
   }
   writeScalarStringAttribute(

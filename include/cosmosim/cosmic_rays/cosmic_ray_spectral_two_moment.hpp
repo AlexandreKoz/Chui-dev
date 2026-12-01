@@ -26,13 +26,27 @@
 //   (adiabatic work and streaming losses: summed over the spectrum the energy
 //   rate is 3 A P_cr = -P_cr div u + v_st . grad P_cr), C = radiative losses.
 //   Conservative upwind power-law edge fluxes for (N, E) plus in-bin work.
-//   GAS EXCHANGE (accumulated by S, applied by the caller to the gas):
-//     force density f = sum_b (phi_b / 3) K_E^-1 (F^E_b - E_b w),
-//     phi_b = 3 P_b / E_b (=1 ultrarelativistic), diffusive limit f = -grad P;
-//     gas energy gain (u + v_st) . f (work + streaming heating). The CR side
-//     loses the same energy through P (adiabatic/streaming A); the two
-//     discretizations differ at truncation level, so the step ledger reports
-//     the global residual instead of hiding it.
+//   GAS EXCHANGE — continuation v03 (A05-04), ONE discrete transfer:
+//     The energy moment advects enthalpy: F^E_eq = (E_b + P_b) w (Hopkins,
+//     Squire & Butsky 2022 form of the CR energy flux), the number moment
+//     N_b w. Force density on the gas f = sum_b (phi_b / 3) K_E^-1 (F^E_b -
+//     F^E_eq,b), phi_b = 3 P_b / E_b; diffusive limit f = -grad P_cr, so the
+//     continuum CR energy equation reads d e/dt + div(e w) = -P div u +
+//     v_st . grad P (adiabatic + streaming) with gas gain w . f.
+//     Discretely the face exchange Q_c = sum_faces w . impulse / 2 per cell is
+//     computed ONCE by S (one weak-field criterion, the face one) and NOT
+//     applied to the gas there. The momentum-space operator P is then driven
+//     by A_c = -Q_c / (3 P_cr,c dt) (crExchangeMomentumRates; replaces the
+//     independent centred div u / grad P estimate) and the gas receives
+//     EXACTLY the CR energy removed by P's work sub-operator in that cell
+//     (gas.energy -= work_c). Radiative/escaping losses run as a separate
+//     sub-operator (C only) with their own ledger (CrSpectralLedger::
+//     radiative) and never reach the gas. Closed boxes therefore satisfy
+//     dE_cr + gas_gain - radiative + escaped = 0 to round-off; the
+//     difference between Q and the realized work is the momentum-space
+//     quadrature of 3 A P and is reported, never moved into the gas.
+//     The centred estimate (crCenteredMomentumRates) remains a standalone
+//     comparator for momentum-space-only tests and is never combined with S.
 //   Flux-moment momentum transport (A04-02): flux moments are carried by the
 //   particles that cross bin edges. With donor drift r^M_d = F^M_d / M_d
 //   (donor = upwind bin of the edge), the edge flux of F^M is Phi_M(edge) r^M_d
@@ -125,11 +139,12 @@ class CrSpectralTwoMomentState {
 //   force scale phi_b              1
 //   total CR pressure P_cr         1
 //   momentum rate A                1
-// = 12 lanes x cells, plus per-bin coefficient arrays and two per-cell spectra
-// workspaces of 8 x bins doubles (momentum step). The gas exchange accumulators
-// (4 lanes) are owned by the caller (CrGasExchange) and are size-validated.
+//   face exchange Q, enthalpy ratio            2   (v03, A05-04)
+//   staged gas impulse (3) + energy (1)        4   (v03 coupled-step staging)
+// = 18 lanes x cells, plus per-bin coefficient arrays and per-cell spectra
+// (cell_a 8 x bins scratch, cell_b 32 x bins: load, mid, own, neighbour).
 struct CrSpectralWorkspace {
-  static constexpr std::uint64_t k_cell_lanes = 12U;
+  static constexpr std::uint64_t k_cell_lanes = 18U;
   CrSpectralWorkspace(std::size_t cells, std::size_t bins, core::MemoryGovernor* governor);
   [[nodiscard]] static std::uint64_t bytesFor(std::size_t cells, std::size_t bins);
 
@@ -138,6 +153,8 @@ struct CrSpectralWorkspace {
   std::size_t bins = 0;
   core::MemoryReservation reservation;
   std::vector<double> trial_n, trial_e, updated, force_scale, pressure, rate;
+  std::vector<double> exchange, enthalpy;  // v03: face exchange per cell, (E+P_b)/E of the bin in flight
+  CrGasExchange staged_gas;               // v03: coupled-step staging (committed only on acceptance)
   std::vector<std::array<double, 3>> trial_fn, trial_fe;
   std::vector<double> kappa_momentum_n, kappa_momentum_e;  // per bin
   std::vector<double> cell_a, cell_b;                      // 8 x bins each (per-cell spectra)
@@ -146,7 +163,7 @@ struct CrSpectralWorkspace {
 struct CrSpectralTwoMomentReport {
   std::size_t moment_steps = 0;
   std::size_t substeps = 0;
-  double gas_energy_gain = 0.0;   // volume integrated, this call
+  double exchange_energy = 0.0;   // v03: volume-integrated face exchange Q (drives P; gas gets the realized work)
   double max_speed_ratio = 0.0;   // max |w| / c_r
   std::uint64_t slopes_outside_configured_bounds = 0U;
 };
@@ -160,14 +177,58 @@ struct CrSpectralTwoMomentReport {
                                                    CrSpectralWorkspace& workspace, CrSpectralTwoMomentReport& report,
                                                    CrGasExchange* gas = nullptr);
 
-// Momentum-space operator P over dt for every cell: adiabatic + streaming
-// rate A from the medium and the CR pressure, radiative coefficient C per
-// cell (empty span = no radiative losses), donor flux-moment transport.
-// Returns false with the state and `ledger` unchanged on any realizability
-// or face-limit failure.
+// Momentum-space rates A per cell into workspace.rate:
+//  * crExchangeMomentumRates: A = -Q/(3 P_cr dt) from the face exchange of
+//    the preceding spatial operator (the coupled authority, A05-04);
+//  * crCenteredMomentumRates: -(div u)/3 + v_st . grad P/(3P) from centred
+//    differences (standalone comparator; never combined with S).
+void crExchangeMomentumRates(const CrGrid& grid, const CrSpectralTwoMomentState& state, double dt,
+                             CrSpectralWorkspace& workspace);
+void crCenteredMomentumRates(const CrGrid& grid, const CrSpectralTwoMomentState& state, const CrMediumView& medium,
+                             CrSpectralWorkspace& workspace);
+
+// Momentum-space operator P over dt for every cell: WORK sub-operator with
+// rate_a (one entry per cell), then LOSS sub-operator with the radiative
+// coefficient C per cell (empty span = none), donor flux-moment transport.
+// `gas` (may be null) receives exactly -work per cell. Returns false with
+// the state, `ledger` and `gas` unchanged on any realizability or face-limit
+// failure.
 [[nodiscard]] bool advanceSpectralTwoMomentMomentum(const CrGrid& grid, CrSpectralTwoMomentState& state,
-                                                    const CrMediumView& medium,
+                                                    std::span<const double> rate_a,
                                                     std::span<const double> radiative_coefficient, double dt,
-                                                    CrSpectralWorkspace& workspace, CrSpectralLedger& ledger);
+                                                    CrSpectralWorkspace& workspace, CrSpectralLedger& ledger,
+                                                    CrGasExchange* gas = nullptr);
+
+// Governed pre-image of the spectral state (8 lanes x bins x cells, the
+// irreducible rollback term of the ATOMIC coupled step; admitted once and
+// reused across steps).
+class CrSpectralPreImage {
+ public:
+  CrSpectralPreImage(const CrSpectralTwoMomentState& state, core::MemoryGovernor* governor);
+  void capture(const CrSpectralTwoMomentState& state);
+  void restore(CrSpectralTwoMomentState& state) const;
+
+ private:
+  core::MemoryReservation m_reservation;
+  std::vector<double> m_number, m_energy;
+  std::vector<std::array<double, 3>> m_number_flux, m_energy_flux;
+};
+
+struct CrCoupledStepResult {
+  bool accepted = false;
+  CrSpectralTwoMomentReport report{};
+  CrSpectralLedger ledger{};
+  double energy_residual = 0.0;               // |dE_cr + gas - radiative + escaped| / scale
+  double exchange_quadrature_residual = 0.0;  // |Q + realized work| / |Q|
+};
+
+// Atomic coupled step (A05-04): S (with the face exchange), exchange rates,
+// P (work -> gas, losses separate). Any refusal leaves the state and `gas`
+// unchanged (pre-image restore after a late momentum-space refusal).
+[[nodiscard]] CrCoupledStepResult advanceSpectralTwoMomentCoupled(const CrGrid& grid, CrSpectralTwoMomentState& state,
+                                                                  const CrMediumView& medium,
+                                                                  std::span<const double> radiative_coefficient,
+                                                                  double dt, CrSpectralWorkspace& workspace,
+                                                                  CrSpectralPreImage& preimage, CrGasExchange& gas);
 
 }  // namespace cosmosim::cosmic_rays

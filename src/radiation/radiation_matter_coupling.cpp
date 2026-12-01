@@ -129,74 +129,201 @@ RadiationLocalResult solveGreyThermalImplicit(RadiationMatterCell& cell, double&
   return out;
 }
 
-RadiationLocalResult solvePhotoionizationImplicit(const RadiationMatterCell& cell, const RadiationSpectralDefinition& sp,
-                                                  std::span<double> e_rad, std::span<std::array<double, 3>> g_rad,
-                                                  double alpha, const RadiationCouplingConstants& k) {
-  RadiationLocalResult out;
-  if (e_rad.size() != sp.groupCount() || g_rad.size() != sp.groupCount()) {
-    throw std::invalid_argument("solvePhotoionizationImplicit: group count mismatch");
-  }
+namespace {
+
+constexpr std::array<double, k_radiation_absorber_count> k_absorber_threshold_ev{
+    k_ionization_potential_hi_ev, k_ionization_potential_hei_ev, k_ionization_potential_heii_ev};
+
+// Stage residual F(x) of the coupled backward-Euler system (see header) and
+// the photon densities N'(x). Returns false on a non-finite evaluation.
+bool photochemistryResidual(const RadiationSpectralDefinition& sp, std::span<const double> n_rhs,
+                            const std::array<double, 3>& b, const std::array<double, 3>& x, double coeff,
+                            std::array<double, 3>& gamma, std::array<double, 3>& f) {
+  gamma = {0.0, 0.0, 0.0};
   for (std::size_t g = 0; g < sp.groupCount(); ++g) {
-    // Opacity per proper code length.
-    double chi = 0.0;
-    std::array<double, k_radiation_absorber_count> chi_s{};
-    for (std::size_t s = 0; s < k_radiation_absorber_count; ++s) {
-      chi_s[s] = cell.absorber_number_density_cgs[s] * sp.groups[g].sigma_energy_cm2[s] * k.length_cm_per_code;
-      chi += chi_s[s];
+    double tau = 0.0;
+    for (std::size_t a = 0; a < 3; ++a) tau += coeff * sp.groups[g].sigma_number_cm2[a] * x[a];
+    const double n_new = n_rhs[g] / (1.0 + tau);
+    for (std::size_t a = 0; a < 3; ++a) gamma[a] += coeff * sp.groups[g].sigma_number_cm2[a] * n_new;
+  }
+  f[0] = x[0] * (1.0 + gamma[0]) - b[0];
+  f[1] = x[1] * (1.0 + gamma[1]) - b[1];
+  f[2] = x[2] * (1.0 + gamma[2]) - (b[2] + gamma[1] * x[1]);
+  return std::isfinite(f[0]) && std::isfinite(f[1]) && std::isfinite(f[2]);
+}
+
+[[nodiscard]] bool solve3(std::array<std::array<double, 3>, 3> m, std::array<double, 3>& rhs) {
+  for (int col = 0; col < 3; ++col) {
+    int piv = col;
+    for (int r = col + 1; r < 3; ++r) {
+      if (std::abs(m[r][col]) > std::abs(m[piv][col])) piv = r;
     }
-    const double damp = 1.0 / (1.0 + alpha * k.c_hat_code * chi);
-    e_rad[g] *= damp;
-    for (int i = 0; i < 3; ++i) g_rad[g][i] *= damp;
-    // Matter-side: energy alpha c chi E (ledgered for chemistry), momentum
-    // alpha chi F/c with F = G c/c_hat.
-    for (std::size_t s = 0; s < k_radiation_absorber_count; ++s) {
-      const double absorbed = alpha * k.c_code * chi_s[s] * e_rad[g];
-      out.absorbed_energy_density[s] += absorbed;
-      const double e_abs_ev = sp.groups[g].absorbed_energy_per_ionization_ev[s];
-      if (absorbed > 0.0 && e_abs_ev > 0.0) {
-        const double absorbed_erg_cm3 = absorbed * k.energy_density_cgs_per_code;
-        const double photons = absorbed_erg_cm3 / (e_abs_ev * k_ev_erg);
-        out.absorbed_photons_cm3[s] += photons;
-        const double threshold_ev = s == 0 ? k_ionization_potential_hi_ev
-                                           : (s == 1 ? k_ionization_potential_hei_ev : k_ionization_potential_heii_ev);
-        out.photoheating_erg_cm3[s] += photons * std::max(e_abs_ev - threshold_ev, 0.0) * k_ev_erg;
+    if (!(std::abs(m[piv][col]) > 0.0)) return false;
+    std::swap(m[piv], m[col]);
+    std::swap(rhs[piv], rhs[col]);
+    for (int r = col + 1; r < 3; ++r) {
+      const double f = m[r][col] / m[col][col];
+      for (int c = col; c < 3; ++c) m[r][c] -= f * m[col][c];
+      rhs[r] -= f * rhs[col];
+    }
+  }
+  for (int r = 2; r >= 0; --r) {
+    double s = rhs[r];
+    for (int c = r + 1; c < 3; ++c) s -= m[r][c] * rhs[c];
+    rhs[r] = s / m[r][r];
+  }
+  return std::isfinite(rhs[0]) && std::isfinite(rhs[1]) && std::isfinite(rhs[2]);
+}
+
+}  // namespace
+
+PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const RadiationSpectralDefinition& sp,
+                                                 std::span<double> e_rad, std::span<std::array<double, 3>> g_rad,
+                                                 double alpha, const RadiationCouplingConstants& k,
+                                                 std::span<double> scratch) {
+  PhotochemistryResult out;
+  const std::size_t ng = sp.groupCount();
+  if (e_rad.size() != ng || g_rad.size() != ng || scratch.size() < 2U * ng) {
+    throw std::invalid_argument("solvePhotochemistryImplicit: group/scratch size mismatch");
+  }
+  if (!(alpha >= 0.0) || !(k.c_hat_code > 0.0) || !(k.energy_density_cgs_per_code > 0.0) ||
+      !(k.length_cm_per_code > 0.0) || !(cell.density_code > 0.0)) {
+    throw std::invalid_argument("solvePhotochemistryImplicit: invalid stage constants");
+  }
+  std::span<double> n_rhs = scratch.subspan(0, ng);
+  std::span<double> removed = scratch.subspan(ng, ng);
+  for (std::size_t g = 0; g < ng; ++g) {
+    const double eps_erg = sp.groups[g].mean_photon_energy_ev * k_ev_erg;
+    if (!(eps_erg > 0.0) || !(e_rad[g] >= 0.0) || !std::isfinite(e_rad[g])) {
+      throw std::invalid_argument("solvePhotochemistryImplicit: invalid group energy or mean photon energy");
+    }
+    n_rhs[g] = e_rad[g] * k.energy_density_cgs_per_code / eps_erg;
+    removed[g] = 0.0;
+  }
+  const std::array<double, 3> b = cell.absorber_cm3;
+  for (double v : b) {
+    if (!(v >= 0.0) || !std::isfinite(v)) throw std::invalid_argument("solvePhotochemistryImplicit: invalid absorber");
+  }
+  const double coeff = alpha * k.c_hat_code * k.length_cm_per_code;
+  const std::array<double, 3> upper{b[0], b[1], b[2] + b[1]};
+  const double scale = std::max({b[0] + b[1] + b[2], 1.0e-300});
+  std::array<double, 3> x = b;
+  std::array<double, 3> gamma{};
+  std::array<double, 3> f{};
+  if (!photochemistryResidual(sp, n_rhs, b, x, coeff, gamma, f)) return out;
+  auto norm = [&](const std::array<double, 3>& v) {
+    return std::max({std::abs(v[0]), std::abs(v[1]), std::abs(v[2])}) / scale;
+  };
+  double res = norm(f);
+  const std::uint32_t max_it = std::max<std::uint32_t>(k.max_iterations, 8U);
+  while (res > k.relative_tolerance && out.iterations < max_it) {
+    ++out.iterations;
+    // Finite-difference Jacobian (3 x 3, bounded cost per cell).
+    std::array<std::array<double, 3>, 3> jac{};
+    for (std::size_t j = 0; j < 3; ++j) {
+      std::array<double, 3> xp = x;
+      const double hstep = std::max(1.0e-7 * std::abs(x[j]), 1.0e-12 * scale);
+      xp[j] += hstep;
+      std::array<double, 3> gp{};
+      std::array<double, 3> fp{};
+      if (!photochemistryResidual(sp, n_rhs, b, xp, coeff, gp, fp)) return out;
+      for (std::size_t i = 0; i < 3; ++i) jac[i][j] = (fp[i] - f[i]) / hstep;
+    }
+    std::array<double, 3> step{-f[0], -f[1], -f[2]};
+    if (!solve3(jac, step)) return out;
+    double lambda = 1.0;
+    bool accepted = false;
+    for (int bt = 0; bt < 30; ++bt) {
+      std::array<double, 3> xt{};
+      for (std::size_t i = 0; i < 3; ++i) xt[i] = std::clamp(x[i] + lambda * step[i], 0.0, upper[i]);
+      std::array<double, 3> gt{};
+      std::array<double, 3> ft{};
+      if (photochemistryResidual(sp, n_rhs, b, xt, coeff, gt, ft) && norm(ft) < res) {
+        x = xt;
+        gamma = gt;
+        f = ft;
+        res = norm(ft);
+        accepted = true;
+        break;
       }
+      lambda *= 0.5;
     }
-    for (int i = 0; i < 3; ++i) out.gas_momentum_change[i] += alpha * chi * g_rad[g][i] / k.c_hat_code;
+    if (!accepted) break;
   }
-  out.iterations = 1U;
+  out.residual = res;
+  if (!(res <= k.relative_tolerance)) return out;  // converged = false: caller rejects the substep
+
+  // Exactly-once exchange from the final x (see header).
+  std::array<double, 3> sink{};
+  for (std::size_t g = 0; g < ng; ++g) {
+    double tau = 0.0;
+    for (std::size_t a = 0; a < 3; ++a) tau += coeff * sp.groups[g].sigma_number_cm2[a] * x[a];
+    const double n_new = n_rhs[g] / (1.0 + tau);
+    for (std::size_t a = 0; a < 3; ++a) sink[a] += coeff * sp.groups[g].sigma_number_cm2[a] * x[a] * n_new;
+  }
+  std::array<double, 3> cap{1.0, 1.0, 1.0};
+  if (sink[0] > b[0]) cap[0] = b[0] / sink[0];
+  if (sink[1] > b[1]) cap[1] = b[1] / sink[1];
+  const double heii_available = b[2] + cap[1] * sink[1];
+  if (sink[2] > heii_available) cap[2] = heii_available / sink[2];
+  for (std::size_t a = 0; a < 3; ++a) {
+    if (cap[a] < 1.0) ++out.capped_absorbers;
+  }
+  const double ch2 = k.c_hat_code * k.c_hat_code;
+  for (std::size_t g = 0; g < ng; ++g) {
+    double tau = 0.0;
+    for (std::size_t a = 0; a < 3; ++a) tau += coeff * sp.groups[g].sigma_number_cm2[a] * x[a];
+    const double n_new = n_rhs[g] / (1.0 + tau);
+    const double eps_ev = sp.groups[g].mean_photon_energy_ev;
+    double removed_g = 0.0;
+    for (std::size_t a = 0; a < 3; ++a) {
+      const double ev = cap[a] * coeff * sp.groups[g].sigma_number_cm2[a] * x[a] * n_new;
+      if (!(ev > 0.0)) continue;
+      removed_g += ev;
+      out.events_cm3[a] += ev;
+      const double e_abs_ev = sp.groups[g].absorbed_energy_per_ionization_ev[a];
+      out.ionization_energy_erg_cm3 += ev * k_absorber_threshold_ev[a] * k_ev_erg;
+      out.photoheating_erg_cm3 += ev * std::max(e_abs_ev - k_absorber_threshold_ev[a], 0.0) * k_ev_erg;
+      out.representation_energy_erg_cm3 +=
+          ev * (eps_ev - std::max(e_abs_ev, k_absorber_threshold_ev[a])) * k_ev_erg;
+    }
+    // removed_g <= n_rhs tau/(1+tau) < n_rhs: never more photons than present.
+    removed[g] = removed_g;
+    const double keep = n_rhs[g] > 0.0 ? (n_rhs[g] - removed_g) / n_rhs[g] : 1.0;
+    e_rad[g] = (n_rhs[g] - removed_g) * eps_ev * k_ev_erg / k.energy_density_cgs_per_code;
+    for (int i = 0; i < 3; ++i) {
+      const double dg = g_rad[g][i] * (1.0 - keep);
+      g_rad[g][i] -= dg;
+      out.gas_momentum_change[i] += dg / ch2;
+    }
+    out.photons_absorbed_cm3 += removed_g;
+  }
+  cell.absorber_cm3[0] = b[0] - out.events_cm3[0];
+  cell.absorber_cm3[1] = b[1] - out.events_cm3[1];
+  cell.absorber_cm3[2] = b[2] + out.events_cm3[1] - out.events_cm3[2];
+  for (std::size_t a = 0; a < 3; ++a) {
+    // Round-off of the cap (relative 1e-15) only; never a silent floor.
+    if (cell.absorber_cm3[a] < 0.0) {
+      if (cell.absorber_cm3[a] < -1.0e-12 * scale) {
+        out.converged = false;
+        return out;
+      }
+      cell.absorber_cm3[a] = 0.0;
+    }
+  }
+  // Impulse kinetic energy, drawn from the cell's photoheating.
+  const double rho = cell.density_code;
+  double ke0 = 0.0;
+  double ke1 = 0.0;
+  for (int i = 0; i < 3; ++i) {
+    ke0 += cell.momentum_code[i] * cell.momentum_code[i];
+    const double p1 = cell.momentum_code[i] + out.gas_momentum_change[i];
+    ke1 += p1 * p1;
+    cell.momentum_code[i] = p1;
+  }
+  out.pressure_work_erg_cm3 = 0.5 * (ke1 - ke0) / rho * k.energy_density_cgs_per_code;
+  out.converged = true;
   return out;
-}
-
-physics::TransportedPhotoRates transportedPhotoRates(const RadiationSpectralDefinition& sp,
-                                                     std::span<const double> e_cgs) {
-  physics::TransportedPhotoRates r;
-  r.present = true;
-  constexpr double c_cgs = 2.99792458e10;
-  for (std::size_t g = 0; g < sp.groupCount() && g < e_cgs.size(); ++g) {
-    const RadiationGroup& grp = sp.groups[g];
-    if (!(grp.mean_photon_energy_ev > 0.0) || !(e_cgs[g] > 0.0)) continue;
-    const double photons = e_cgs[g] / (grp.mean_photon_energy_ev * k_ev_erg);
-    const double gamma[3] = {c_cgs * grp.sigma_number_cm2[0] * photons, c_cgs * grp.sigma_number_cm2[1] * photons,
-                             c_cgs * grp.sigma_number_cm2[2] * photons};
-    const double excess[3] = {
-        (grp.absorbed_energy_per_ionization_ev[0] - k_ionization_potential_hi_ev) * k_ev_erg,
-        (grp.absorbed_energy_per_ionization_ev[1] - k_ionization_potential_hei_ev) * k_ev_erg,
-        (grp.absorbed_energy_per_ionization_ev[2] - k_ionization_potential_heii_ev) * k_ev_erg};
-    r.gamma_hi_s += gamma[0];
-    r.gamma_hei_s += gamma[1];
-    r.gamma_heii_s += gamma[2];
-    r.heat_hi_erg_s += gamma[0] * std::max(excess[0], 0.0);
-    r.heat_hei_erg_s += gamma[1] * std::max(excess[1], 0.0);
-    r.heat_heii_erg_s += gamma[2] * std::max(excess[2], 0.0);
-  }
-  return r;
-}
-
-physics::TransportedPhotoRates RadiationPhotoRateCache::ratesForRow(const core::SimulationState&,
-                                                                    std::uint32_t row) const {
-  if (row >= m_rates.size()) return physics::TransportedPhotoRates{};
-  return m_rates[row];
 }
 
 }  // namespace cosmosim::radiation

@@ -13,6 +13,13 @@
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#define CHUI_OBSERVABLES_POSIX_DURABLE 1
+#else
+#define CHUI_OBSERVABLES_POSIX_DURABLE 0
+#endif
 
 #include "core/internal/sha256.hpp"
 #include "cosmosim/core/constants.hpp"
@@ -67,7 +74,8 @@ ObservablePipeline::ObservablePipeline(const core::SimulationConfig& config)
                        : core::LambdaCdmBackground()) {
   const core::ObservablesConfig& o = config.extended.observables;
   if (!o.enabled) throw std::invalid_argument("ObservablePipeline constructed with observables.enabled=false");
-  recoverOrphans();  // A04-06 startup reconciliation of a previous crash
+  // A04-06 startup reconciliation runs at the first epoch, after the run
+  // has claimed the output directory (A05-10 run isolation).
   if (o.hi_cube && o.hi_spin_model == core::HiSpinModelConfig::kCollisionalTable) {
     std::ifstream input(o.hi_collision_table_path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot open 21 cm collision table '" + o.hi_collision_table_path + "'");
@@ -248,7 +256,56 @@ namespace {
   return {};
 }
 
+// Continuation v03 (A05-10): flush file contents (or a directory entry) to
+// stable storage. POSIX: fsync of the file / directory descriptor. Elsewhere
+// no portable directory sync exists; the guarantee is then limited to
+// process-crash recovery (documented, never claimed as power-loss safe).
+void syncPath(const std::filesystem::path& path) {
+#if CHUI_OBSERVABLES_POSIX_DURABLE
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) throw std::runtime_error("observables: cannot open '" + path.string() + "' for fsync");
+  const int rc = ::fsync(fd);
+  ::close(fd);
+  if (rc != 0) throw std::runtime_error("observables: fsync failed for '" + path.string() + "'");
+#else
+  (void)path;
+#endif
+}
+
 }  // namespace
+
+// Continuation v03 (A05-10): one output directory belongs to one run
+// configuration. The first epoch writes <stem>_observables_owner.txt with
+// the normalized configuration hash (exclusive create); a different hash is
+// refused (a restart of the same run reuses it). Recovery may then remove
+// unreferenced generations of THIS stem only.
+void ObservablePipeline::claimOutputOwnership(const std::string& config_hash) {
+  namespace fs = std::filesystem;
+  const fs::path out(m_config.output.output_directory);
+  fs::create_directories(out);
+  const fs::path owner = out / (m_config.extended.observables.output_stem + "_observables_owner.txt");
+  std::error_code ec;
+  if (fs::exists(owner, ec)) {
+    std::ifstream in(owner);
+    std::string line;
+    std::getline(in, line);
+    if (line != "config_hash = " + config_hash) {
+      throw std::runtime_error("observables: output directory '" + out.string() + "' with stem '" +
+                               m_config.extended.observables.output_stem +
+                               "' belongs to another run configuration; refused (use a distinct stem or directory)");
+    }
+    return;
+  }
+  {
+    std::ofstream file(owner.string() + ".partial", std::ios::trunc);
+    file << "config_hash = " << config_hash << '\n';
+    file.flush();
+    if (!file) throw std::runtime_error("observables: cannot write the output ownership record");
+  }
+  syncPath(owner.string() + ".partial");
+  fs::rename(owner.string() + ".partial", owner);
+  syncPath(out);
+}
 
 // Continuation (A04-06): durable accepted-epoch publication.
 //  1. The whole staged epoch directory is renamed in ONE operation into an
@@ -264,6 +321,16 @@ namespace {
 // A failure after (1) leaves m_staged_moved set, so a retry resumes at (2)
 // (idempotent). Startup recovery (recoverOrphans) removes stale staging and
 // unreferenced generations left by a crash.
+// Continuation v03 (A05-10): before the manifest switch every member is
+// validated (exists, regular file) and fsynced, then the generation
+// directory and the output directory; the manifest is fsynced before its
+// rename and the directory after it, and only then are superseded
+// generations removed. On POSIX this gives power-loss durability of the
+// published family; elsewhere (no directory fsync) the guarantee is limited
+// to process-crash recovery. Disk quota: max_product_mib bounds ONE staged
+// epoch; while a re-accepted step is republished the previous generation of
+// that step coexists until the manifest switch (transient peak <= 2 x the
+// epoch bound for that step only).
 void ObservablePipeline::publishStaged() {
   if (!m_staged_step.has_value()) return;
   namespace fs = std::filesystem;
@@ -285,6 +352,16 @@ void ObservablePipeline::publishStaged() {
     fs::rename(stagingRoot() / ("step" + std::to_string(step)), out / m_staged_generation);
     m_staged_moved = true;
   }
+  for (const std::string& name : m_staged_files) {
+    const fs::path member = out / m_staged_generation / name;
+    std::error_code ec;
+    if (!fs::is_regular_file(member, ec)) {
+      throw std::runtime_error("observables: staged member '" + member.string() + "' is missing; not published");
+    }
+    syncPath(member);
+  }
+  syncPath(out / m_staged_generation);
+  syncPath(out);
   std::ostringstream manifest;
   manifest.precision(17);
   manifest << "schema = chui_observables_manifest_v2\nstep = " << step << "\ngeneration = " << m_staged_generation
@@ -298,7 +375,9 @@ void ObservablePipeline::publishStaged() {
     file.flush();
     if (!file) throw std::runtime_error("cannot write observables manifest '" + manifest_path.string() + "'");
   }
+  syncPath(manifest_path.string() + ".partial");
   fs::rename(manifest_path.string() + ".partial", manifest_path);  // atomic replace of a prior manifest
+  syncPath(out);  // the switch is durable before superseded generations go
   std::error_code ignored;
   for (const auto& entry : fs::directory_iterator(out, ignored)) {
     const std::string name = entry.path().filename().string();
@@ -408,7 +487,13 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
   }
   std::vector<instruments::Station> stations;
   if (in.enabled && o.hi_cube) stations = loadStationLayout(in.station_layout_path, in.station_layout_sha256);
-  provider_reservation = core::MemoryReservation{};  // folded into the epoch plan below
+  // A05-10: actual capacity reconciliation of the provider allocation; the
+  // provider lease stays alive (continuous ownership) and the epoch lease
+  // below covers only the remainder of the plan peak.
+  if (provider_reservation.valid() &&
+      mul(stations.capacity(), sizeof(instruments::Station), "station capacity") > provider_bytes) {
+    throw std::runtime_error("observables: station layout capacity exceeds its admitted provider bytes");
+  }
   const ObservableMemoryPlan plan = planObservableMemory(m_config, max_segments, stations.size(), headroom, resident);
   // A04-05: on-disk quota with the ACTUAL station count and batching, before
   // any product is written (distinct from the RAM plan).
@@ -430,8 +515,12 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
                                " bytes but the governed headroom is " + std::to_string(headroom) +
                                " bytes; refused before allocation");
     }
-    reservation = governor->reserve(core::MemoryClass::kDiagnostic, epoch_bytes, "observables.pipeline_epoch");
-    reservation.commit();
+    const std::uint64_t held = provider_reservation.valid() ? provider_bytes : 0U;
+    if (epoch_bytes > held) {
+      reservation = governor->reserve(core::MemoryClass::kDiagnostic, epoch_bytes - held,
+                                      "observables.pipeline_epoch");
+      reservation.commit();
+    }
   }
   report.admitted_peak_bytes = epoch_bytes;
   report.rows_per_batch = plan.rows_per_batch;
@@ -461,6 +550,11 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
   m_staged_moved = false;
   m_staged_scale_factor = a;
   m_staged_config_hash = state.metadata.normalized_config_hash_hex;
+  if (!m_recovered) {
+    claimOutputOwnership(m_staged_config_hash);
+    recoverOrphans();
+    m_recovered = true;
+  }
   report.staging_directory = epoch_dir.string();
   const std::string provenance = gas.provenance() + ";a=" + std::to_string(a) + ";los_axis=" +
                                  core::losAxisConfigToString(o.los_axis) + ";sightlines_per_side=" + std::to_string(n) +

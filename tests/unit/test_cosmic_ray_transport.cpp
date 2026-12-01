@@ -424,7 +424,9 @@ void testSpectralMomentumFluxTransport() {
     double flux_before = 0.0;
     for (std::size_t b = 0; b < state.bins(); ++b) flux_before += state.numberFlux(b)[0][0];
     const std::vector<double> radiative{0.05};
-    CHUI_REQUIRE(cr::advanceSpectralTwoMomentMomentum(grid, state, m.view(), radiative, 0.5, ws, ledger));
+    cr::crCenteredMomentumRates(grid, state, m.view(), ws);  // static medium: A = 0, losses only
+    CHUI_REQUIRE(cr::advanceSpectralTwoMomentMomentum(grid, state, ws.rate, radiative, 0.5, ws, ledger));
+    CHUI_REQUIRE(ledger.radiative < 0.0 && ledger.work == 0.0);  // losses ledgered apart from work
     CHUI_REQUIRE(state.number(receiver)[0] > 0.0);
     CHUI_REQUIRE(state.numberFlux(receiver)[0][0] > 0.0);  // inherited directed flux (was zero)
     double flux_after = 0.0;
@@ -435,7 +437,8 @@ void testSpectralMomentumFluxTransport() {
     // Refusal: an enormous step makes a bin unrealizable -> untouched.
     const double n0 = state.number(donor)[0];
     const double lost = ledger.number_lost_low;
-    CHUI_REQUIRE(!cr::advanceSpectralTwoMomentMomentum(grid, state, m.view(), radiative, 1.0e6, ws, ledger));
+    cr::crCenteredMomentumRates(grid, state, m.view(), ws);
+    CHUI_REQUIRE(!cr::advanceSpectralTwoMomentMomentum(grid, state, ws.rate, radiative, 1.0e6, ws, ledger));
     CHUI_REQUIRE(state.number(donor)[0] == n0 && ledger.number_lost_low == lost);
   }
   // Compression (A > 0) and expansion (A < 0) in one periodic 4-cell flow
@@ -453,7 +456,8 @@ void testSpectralMomentumFluxTransport() {
   }
   cr::CrSpectralWorkspace ws(4, state.bins(), nullptr);
   cr::CrSpectralLedger ledger;
-  CHUI_REQUIRE(cr::advanceSpectralTwoMomentMomentum(four, state, m4.view(), {}, 0.5, ws, ledger));
+  cr::crCenteredMomentumRates(four, state, m4.view(), ws);
+  CHUI_REQUIRE(cr::advanceSpectralTwoMomentMomentum(four, state, ws.rate, {}, 0.5, ws, ledger));
   CHUI_REQUIRE(state.number(1)[1] > 0.0 && state.numberFlux(1)[1][0] > 0.0);  // compressed cell: upward
   CHUI_REQUIRE(state.number(1)[3] == 0.0);                                    // expanding cell: nothing upward
   CHUI_REQUIRE(ledger.number_lost_low > 0.0);                                 // expansion loses at p_min
@@ -463,7 +467,7 @@ void testSpectralMomentumFluxTransport() {
 // per-bin arrays; at 256^3 the lanes alone are 1.5 GiB (explicit, governed).
 void testSpectralWorkspaceDescriptor() {
   const std::uint64_t cells = 256ULL * 256ULL * 256ULL;
-  CHUI_REQUIRE(cr::CrSpectralWorkspace::bytesFor(cells, 16) == cells * 12ULL * 8ULL + 16ULL * 26ULL * 8ULL);
+  CHUI_REQUIRE(cr::CrSpectralWorkspace::bytesFor(cells, 16) == cells * 18ULL * 8ULL + 16ULL * 42ULL * 8ULL);
   CHUI_REQUIRE(cr::CrSpectralTwoMomentState::bytesFor(16, cells) * 2ULL == 32ULL * 1024ULL * 1024ULL * 1024ULL);
   // Mismatched gas accumulator sizes are refused before any mutation.
   cr::CrGrid grid;
@@ -486,10 +490,71 @@ void testSpectralWorkspaceDescriptor() {
   CHUI_REQUIRE(refused && wrong.energy.size() == 4U);
 }
 
+// A05-04 (continuation v03): ONE discrete CR/gas exchange. Closed periodic
+// box with a finite-flux transient (F^E far from equilibrium), a compressive
+// and expanding flow, a CR pressure gradient, streaming, and a weak-field
+// patch (|B| below the threshold in a quarter of the cells), with radiative
+// losses. The coupled step must satisfy dE_cr + gas - radiative + escaped =
+// 0 to round-off, conserve particles up to the ledgered momentum edges, give
+// the gas an impulse, and a late (momentum-space) refusal must leave the CR
+// state and the gas accumulators bitwise unchanged.
+void testSpectralCoupledExchange() {
+  cr::CrGrid grid;
+  grid.n = {32, 1, 1};
+  grid.dx = {1.0 / 32.0, 1.0, 1.0};
+  grid.boundary = cr::CrBoundary::kPeriodic;
+  Medium m(grid.cells());
+  m.vs.assign(grid.cells(), 0.2);
+  for (std::size_t c = 0; c < grid.cells(); ++c) {
+    m.ux[c] = 0.4 * std::sin(2.0 * 3.14159265358979323846 * (c + 0.5) / 32.0);
+    if (c < 8U) m.bx[c] = 1.0e-12;  // weak-field cells
+  }
+  auto settings = spectralSettings();
+  settings.diffusion.weak_field_threshold = 1.0e-6;
+  const auto grid_p = cr::CrMomentumGrid::logarithmic(0.5, 50.0, 4);
+  cr::CrSpectralTwoMomentState state(grid_p, settings, grid.cells(), nullptr);
+  fillPowerLaw(state, grid.cells(), 4.5);
+  for (std::size_t b = 0; b < state.bins(); ++b) {
+    for (std::size_t c = 0; c < grid.cells(); ++c) {
+      const double bump = 1.0 + 0.5 * std::cos(2.0 * 3.14159265358979323846 * (c + 0.5) / 32.0);
+      state.number(b)[c] *= bump;  // pressure gradient
+      state.energy(b)[c] *= bump;
+      state.energyFlux(b)[c] = {0.4 * settings.reduced_speed * state.energy(b)[c] * (c % 2 ? 1.0 : -1.0), 0.0, 0.0};
+    }
+  }
+  CHUI_REQUIRE(state.realizable(grid));
+  cr::CrSpectralWorkspace ws(grid.cells(), state.bins(), nullptr);
+  cr::CrSpectralPreImage preimage(state, nullptr);
+  cr::CrGasExchange gas;
+  gas.resize(grid.cells());
+  const std::vector<double> radiative(grid.cells(), 0.01);
+  const double n0 = state.totalNumber();
+  const auto result = cr::advanceSpectralTwoMomentCoupled(grid, state, m.view(), radiative, 1.0e-3, ws, preimage, gas);
+  CHUI_REQUIRE(result.accepted);
+  CHUI_REQUIRE(result.energy_residual <= 1.0e-11);
+  CHUI_REQUIRE(result.ledger.radiative < 0.0);
+  const double lost = result.ledger.number_lost_low + result.ledger.number_lost_high;
+  CHUI_REQUIRE(closeRel(state.totalNumber() + lost, n0, 1.0e-12));
+  double impulse = 0.0;
+  for (const double v : gas.momentum_x) impulse += std::abs(v);
+  CHUI_REQUIRE(impulse > 0.0);
+  // Late refusal: the spatial operator accepts, the momentum operator refuses
+  // (enormous radiative coefficient makes a bin unrealizable) -> restore.
+  std::vector<double> n_before(state.number(0).begin(), state.number(0).end());
+  const std::vector<double> gas_before = gas.energy;
+  const std::vector<double> huge(grid.cells(), 1.0e9);
+  const auto refused = cr::advanceSpectralTwoMomentCoupled(grid, state, m.view(), huge, 1.0e-3, ws, preimage, gas);
+  CHUI_REQUIRE(!refused.accepted);
+  for (std::size_t c = 0; c < grid.cells(); ++c) {
+    CHUI_REQUIRE(state.number(0)[c] == n_before[c] && gas.energy[c] == gas_before[c]);
+  }
+}
+
 }  // namespace
 
 int main() {
   testBinRealizability();
+  testSpectralCoupledExchange();
   testSpectralSpatialConservation();
   testSpectralDiffusionOrdering();
   testSpectralMomentumFluxTransport();

@@ -362,7 +362,10 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
   }
   if (m_radiation.has_value()) {
     const std::uint32_t rank = static_cast<std::uint32_t>(m_mpi.worldRank());
-    if (state.radiation.empty()) {
+    // A05-07: allocation keys on the RT identity, not on local emptiness: a
+    // zero-work rank is initialized once (metadata, zero records) and keeps
+    // that identity when it later receives or loses patches.
+    if (!state.radiation.initialized()) {
       // Corrective pass 04 (A01-10): the canonical persistent moments are
       // admitted before allocation and handed to the process baseline.
       core::MemoryReservation state_reservation;
@@ -399,6 +402,7 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
             core::checkedMemoryBytesAdd(baseline_before, owned, "RT baseline"));
       }
     }
+    state.radiation.speed_of_light_code = m_radiation->settings().coupling.c_code;  // A05-08 cone mirror
     std::string reason;
     if (!radiation::radiationRecordsMatchPatches(state, rank, &reason)) {
       throw std::runtime_error("RT records no longer match the leaf patch tiling: " + reason +
@@ -442,13 +446,10 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
           state, *m_stellar_table, m_radiation->settings().spectrum, sin, frame, m_box, rin.sources);
     }
     report.radiation = m_radiation->advanceInterval(state, rin);
-    // Continuation (F02): publish the photon-conserving transported rates of
-    // this accepted interval to the thermochemistry provider (rows without
-    // RT data carry present = false; the cache is rebuilt every epoch).
-    m_photo_rates.resize(state.cells.size());
-    for (const auto& [row, rates] : report.radiation.photo_rates) {
-      if (row < m_photo_rates.size()) m_photo_rates.set(row, rates);
-    }
+    // Pass 04 v03 (A05-01): the photochemistry exchange of this interval was
+    // applied to the composition lanes inside the RT commit (photons and
+    // ionizations from the same numbers); no rate cache is published and the
+    // smooth chemistry never receives transported photo-rates.
     merge_rows(report.radiation.touched_gas_rows);
     report.gas_mutated = report.gas_mutated || !report.radiation.touched_gas_rows.empty();
   }

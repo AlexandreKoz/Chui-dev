@@ -63,10 +63,43 @@ void RegridPreImage::release() noexcept {
   *this = RegridPreImage{};
 }
 
+void ControllerSidecarSnapshot::capture(const core::SimulationState& state, const std::vector<std::string>& names,
+                                        core::MemoryGovernor* governor) {
+  std::uint64_t bytes = 0U;
+  for (const std::string& name : names) {
+    const core::ModuleSidecarBlock* block = state.sidecars.find(name);
+    bytes = core::checkedMemoryBytesAdd(
+        bytes, core::checkedMemoryBytesAdd(name.size() + sizeof(core::ModuleSidecarBlock),
+                                           block != nullptr ? block->payload.size() : 0U, "controller snapshot"),
+        "controller snapshot");
+  }
+  if (governor != nullptr && bytes > 0U) {
+    m_reservation = governor->reserve(core::MemoryClass::kPhaseResident, bytes, "hydro.amr_regrid.controller_snapshot");
+    m_reservation.commit();
+  }
+  m_blocks.reserve(names.size());
+  for (const std::string& name : names) {
+    const core::ModuleSidecarBlock* block = state.sidecars.find(name);
+    m_blocks.emplace_back(name, block != nullptr ? std::optional<core::ModuleSidecarBlock>(*block) : std::nullopt);
+  }
+}
+
+void ControllerSidecarSnapshot::restore(core::SimulationState& state) {
+  for (auto& [name, block] : m_blocks) {
+    if (block.has_value()) {
+      state.sidecars.upsert(std::move(*block));
+    } else {
+      state.sidecars.erase(name);
+    }
+  }
+  m_blocks.clear();
+}
+
 namespace {
 
 void collectiveStage(core::SimulationState& state, const parallel::MpiContext& mpi, core::MemoryGovernor* governor,
-                     RegridPreImage& preimage, const std::function<void()>& stage,
+                     RegridPreImage& preimage, ControllerSidecarSnapshot& controllers,
+                     const std::function<void()>& stage,
                      const std::function<void()>& after_restore, const char* phase) {
   std::exception_ptr failure;
   try {
@@ -78,6 +111,7 @@ void collectiveStage(core::SimulationState& state, const parallel::MpiContext& m
     std::exception_ptr restore_failure;
     try {
       preimage.restore(state, governor);
+      controllers.restore(state);  // every rank, also without local operations
       if (after_restore) after_restore();
     } catch (...) {
       restore_failure = std::current_exception();
@@ -98,17 +132,20 @@ void runCollectiveRegridTransaction(core::SimulationState& state, const parallel
                                     core::MemoryGovernor* governor, bool has_local_operations,
                                     const CollectiveRegridHooks& hooks) {
   RegridPreImage preimage;
+  ControllerSidecarSnapshot controllers;
   std::exception_ptr failure;
   try {
     // Any local operation needs a pre-image: even a single operation can be
     // rejected by a peer rank or by the final tiling proof (A04-08).
     if (has_local_operations) preimage.capture(state, governor);
+    controllers.capture(state, hooks.controller_sidecars, governor);
   } catch (...) {
     failure = std::current_exception();
   }
   mpi.rethrowCollectivePreparationFailure(failure, "automatic AMR regrid pre-image admission");
-  collectiveStage(state, mpi, governor, preimage, hooks.apply, hooks.after_restore, "automatic AMR regrid application");
-  collectiveStage(state, mpi, governor, preimage, hooks.accept, hooks.after_restore,
+  collectiveStage(state, mpi, governor, preimage, controllers, hooks.apply, hooks.after_restore,
+                  "automatic AMR regrid application");
+  collectiveStage(state, mpi, governor, preimage, controllers, hooks.accept, hooks.after_restore,
                   "automatic AMR regrid acceptance (tiling proof + controller state)");
   preimage.release();  // accepted on every rank
 }

@@ -108,11 +108,6 @@ class RtBhAgnSourceBridge {
     if (m_radiation.has_value()) m_radiation->setMemoryGovernor(governor);
   }
   [[nodiscard]] RtBhAgnEpochReport executeDiscreteEpoch(core::SimulationState& state, const RtBhAgnEpochInputs& in);
-  // Continuation (F02): photon-conserving RT photoionization rates of the
-  // last accepted RT interval, for ThermochemistryOperator. Null without RT.
-  [[nodiscard]] const physics::TransportedPhotoRateProvider* photoRateProvider() const noexcept {
-    return m_radiation.has_value() ? &m_photo_rates : nullptr;
-  }
 
  private:
   [[nodiscard]] std::vector<physics::BhHaloSeedCandidate> serialHaloCandidates(const core::SimulationState& state,
@@ -129,7 +124,6 @@ class RtBhAgnSourceBridge {
   std::unique_ptr<radiation::TabulatedSpectrum> m_stellar_sed;
   // A01-10: canonical RT state and deposit admission.
   core::MemoryGovernor* m_governor = nullptr;
-  radiation::RadiationPhotoRateCache m_photo_rates;  // F02
   std::vector<double> m_agn_group_fractions;
   // CHUI-EXT-PHYS-REF-v1 F02 stellar luminosity provider (null when disabled).
   std::unique_ptr<radiation::StellarLuminosityTable> m_stellar_table;

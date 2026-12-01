@@ -5726,7 +5726,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
                       : amr::applyProductionAmrRegridPlan(context.state, plan, window, amr_options);
                   // Continuation (F03): radiation moments follow the new leaf
                   // tiling inside the same collective transaction.
-                  if (!context.state.radiation.empty()) {
+                  if (context.state.radiation.initialized()) {  // A05-07: zero-work ranks may gain leaves
                     radiation::remapRadiationAfterRegrid(
                         context.state, static_cast<std::uint32_t>(std::max(m_mpi_context.worldRank(), 0)),
                         m_memory_governor);
@@ -5744,7 +5744,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
             .after_restore =
                 [&]() {
                   if (m_mhd != nullptr) m_mhd->invalidateHierarchyBinding();
-                }});
+                },
+            .controller_sidecars = {std::string(core::k_v02_control_module)}});
     m_last_regrid_summary = summary;
     if (context.profiler_session != nullptr) {
       context.profiler_session->recordEvent(core::RuntimeEvent{

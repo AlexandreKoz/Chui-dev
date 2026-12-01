@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "cosmosim/core/config_rt_bh_agn.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 
@@ -55,6 +56,12 @@ struct RadiationTransportSettings {
   // and coarse/fine registers are reconciled across ranks (no mesh
   // replication: only record METADATA of neighbouring records is held).
   const parallel::MpiContext* mpi = nullptr;
+  // Continuation v03 (A05-06/M01): optional governor. When set, the topology
+  // reserves every construction phase (records, gathered metadata, retained
+  // neighbours, expanded bucket CSR, ghosts, slots, halo values and the
+  // bounded per-stage halo/reflux payloads) BEFORE allocating and holds the
+  // leases for its own lifetime. Not owned.
+  core::MemoryGovernor* governor = nullptr;
 };
 
 // Working moments (E, G) for all records, layout identical to the canonical
@@ -78,6 +85,9 @@ struct RadiationStageDiagnostics {
   std::uint64_t first_order_stage_fallbacks = 0U;
   std::uint64_t inadmissible_cells = 0U;
   double boundary_energy_outflow_code = 0.0;  // integral of E-flux leaving the domain (comoving units * dt)
+  // v03 (A05-05/08): halo payload or reflux contribution rejected (malformed,
+  // non-finite, duplicate or missing); the rate is not formed.
+  bool exchange_rejected = false;
 };
 
 // Ghost-source map and reflux structure of the leaf record tiling.
@@ -86,9 +96,11 @@ class RadiationTopology {
   RadiationTopology(const core::RadiationMomentSoa& moments, const RadiationTransportSettings& settings);
 
   struct GhostSource {
-    // kRemote (F01): source cells on another rank; `cells` hold HALO SLOT
+    // kRemote (F01): source cells read through HALO SLOTS; `cells` hold slot
     // indices (cell_count = 1 same/coarser, 8 finer) and `relation` the level
-    // relation of the remote source (0 same, 1 coarser, 2 finer).
+    // relation of the source (0 same, 1 coarser, 2 finer). Continuation v03
+    // (A05-08): a relation-2 ghost may mix children of several records and
+    // owners; local children use SELF slots refreshed from the local state.
     enum class Kind : std::uint8_t { kSameLevel = 0, kCoarser = 1, kFiner = 2, kOutflow = 3, kReflecting = 4, kRemote = 5 };
     Kind kind = Kind::kOutflow;
     std::uint8_t relation = 0U;
@@ -119,8 +131,15 @@ class RadiationTopology {
   [[nodiscard]] std::size_t localRecordCount() const noexcept { return m_local_count; }
   [[nodiscard]] std::size_t haloSlotCount() const noexcept { return m_slot_source.size(); }
   // COLLECTIVE (distributed only): refresh every halo slot from its owner for
-  // the work state `values` (groups x 4 doubles per slot).
-  void exchangeHalo(const RadiationWorkState& values, std::uint32_t groups) const;
+  // the work state `values` (groups x 4 doubles per slot); self slots are
+  // refreshed locally (also single-rank). Returns false (never throws past
+  // the caller's collective agreement) on a malformed or non-finite payload.
+  [[nodiscard]] bool exchangeHalo(const RadiationWorkState& values, std::uint32_t groups) const;
+  // Checked bytes of the retained halo values plus the bounded per-stage
+  // halo/reflux payloads (admitted in construction phase C).
+  [[nodiscard]] std::uint64_t stagePayloadBound() const noexcept { return m_stage_payload_bound; }
+  [[nodiscard]] std::uint64_t remoteFineFaceCount() const noexcept { return m_remote_fine_faces; }
+  [[nodiscard]] std::uint64_t remoteCoarseFaceCount() const noexcept { return m_remote_coarse_faces; }
   [[nodiscard]] std::span<const double> haloSlot(std::uint32_t slot, std::uint32_t group) const {
     return {m_halo.data() + (static_cast<std::size_t>(slot) * m_groups + group) * 4U, 4U};
   }
@@ -177,6 +196,13 @@ class RadiationTopology {
   std::vector<GhostSource> m_ghosts;
   std::vector<std::uint64_t> m_coarse_fine_faces;  // sorted keys
   RadiationTransportSettings m_settings;
+  // v03: sorted (patch_id, local index) for O(log P) owner lookups.
+  std::vector<std::pair<std::uint64_t, std::size_t>> m_local_by_id;
+  std::uint64_t m_remote_fine_faces = 0U;    // local fine faces whose coarse neighbour is remote (layer 0)
+  std::uint64_t m_remote_coarse_faces = 0U;  // local coarse faces with at least one remote child
+  std::uint64_t m_stage_payload_bound = 0U;
+  std::vector<core::MemoryReservation> m_leases;  // per construction phase, released at destruction
+  void buildGhosts(const RadiationTransportSettings& settings, int world_rank);
 };
 
 // Explicit transport operator T(U) (flux divergence) on the full record set.

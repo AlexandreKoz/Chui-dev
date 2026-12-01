@@ -1,6 +1,7 @@
 #include "workflows/internal/migration_wire.hpp"
 
 #include "cosmosim/core/checked_arithmetic.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 
 #include <array>
 #include <bit>
@@ -816,6 +817,7 @@ std::vector<std::uint8_t> encodeAmrPatchMigrationRecord(
     out.u64(static_cast<std::uint64_t>(record.radiation_spectral_sha256.size()));
     for (const char c : record.radiation_spectral_sha256) out.u8(static_cast<std::uint8_t>(c));
     out.u32(record.radiation_group_count);
+    out.f64(record.radiation_scale_factor);
     out.u64(r.patch_id);
     out.u64(r.geometry_generation);
     out.i32(r.level);
@@ -929,6 +931,11 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
       record.radiation_spectral_sha256.push_back(static_cast<char>(in.u8("radiation_sha")));
     }
     record.radiation_group_count = in.u32("radiation_group_count");
+    record.radiation_scale_factor = in.f64("radiation_scale_factor");
+    if (record.radiation_group_count == 0U || record.radiation_group_count > 4096U ||
+        !(record.radiation_scale_factor > 0.0) || !std::isfinite(record.radiation_scale_factor)) {
+      throw std::runtime_error("AMR patch migration wire radiation group count or epoch is invalid");
+    }
     core::RadiationPatchRecord& r = record.radiation_record;
     r.patch_id = in.u64("radiation_patch_id");
     r.geometry_generation = in.u64("radiation_geometry_generation");
@@ -942,12 +949,21 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
     r.cell_width_x_comoving = in.f64("radiation_width_x");
     r.cell_width_y_comoving = in.f64("radiation_width_y");
     r.cell_width_z_comoving = in.f64("radiation_width_z");
-    const std::uint64_t expected =
-        static_cast<std::uint64_t>(r.nx) * r.ny * r.nz * static_cast<std::uint64_t>(record.radiation_group_count);
+    // A05-08: checked dimensions (patch lanes are 16-bit) and checked value
+    // count; every lane length is verified against the remaining packet
+    // bytes BEFORE it is allocated.
+    if (r.nx == 0U || r.ny == 0U || r.nz == 0U || r.nx > 65535U || r.ny > 65535U || r.nz > 65535U) {
+      throw std::runtime_error("AMR patch migration wire radiation dimensions are invalid");
+    }
+    const std::uint64_t expected = core::checkedMemoryBytesMultiply(
+        core::checkedMemoryBytesMultiply(static_cast<std::uint64_t>(r.nx) * r.ny, r.nz, "radiation cells"),
+        record.radiation_group_count, "radiation values");
     for (std::vector<double>* lane : {&record.radiation_energy_comoving, &record.radiation_flux_x_comoving,
                                       &record.radiation_flux_y_comoving, &record.radiation_flux_z_comoving}) {
       const std::uint64_t count = in.u64("radiation_value_count");
-      if (count != expected || count > 1'000'000'000ULL) {
+      if (count != expected || count > 1'000'000'000ULL ||
+          core::checkedMemoryBytesMultiply(count, sizeof(double), "radiation lane bytes") >
+              static_cast<std::uint64_t>(bytes.size() - in.offset())) {
         throw std::runtime_error("AMR patch migration wire radiation value count mismatch");
       }
       lane->resize(core::checkedIntegralNarrow<std::size_t>(count, "radiation_value_count"));

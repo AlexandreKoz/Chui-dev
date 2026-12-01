@@ -124,6 +124,7 @@ struct CrSpectralLedger {
   double energy_lost_low = 0.0;
   double energy_lost_high = 0.0;
   double work = 0.0;              // sum of W_i dt (energy change from dp/dt)
+  double radiative = 0.0;         // v03: energy change of the separate loss sub-operator (<= 0)
   std::uint64_t clamped_slopes = 0U;
 };
 

@@ -164,11 +164,11 @@ void validateRadiation(const SimulationConfig& config) {
     require(rt.constant_absorption_cm2_g == 0.0 && rt.constant_scattering_cm2_g == 0.0,
             "physics.rt_constant_* opacities are only meaningful with physics.rt_opacity_model=constant_reference");
     require(false,
-            "physics.rt_opacity_model=photoionization: the RT-side frozen-species absorption, transported photo-rate "
-            "provider and chemistry photoionization counters exist (amendment A5), but the per-row reconciliation "
-            "of RT-absorbed photon energy against the chemistry-integrated photoionizations is not yet wired into "
-            "BaryonicSourceStage; without it one absorption event would not create identical matter/radiation "
-            "debit and credit (FAIL_CLOSED, pass 01)");
+            "physics.rt_opacity_model=photoionization: the coupled photon-number/absorber RT stage (pass 04 v03, "
+            "A05-02) applies photons == ionizations to the composition lanes exactly once, but it is split from the "
+            "smooth recombination/collisional chemistry (first order, Lie) and is NOT_RUN / NOT_QUALIFIED; "
+            "admission stays FAIL_CLOSED until the joint recombination stage and the qualification suite "
+            "(test_radiation_core coupled photochemistry, Stromgren/I-front references) are run");
     require(networkThermochemistry(config.physics),
             "physics.rt_opacity_model=photoionization requires a species-evolving thermochemistry backend "
             "(fixed_hybrid or fixed_detailed): opacities are sigma_g n_species of the chemistry authority");

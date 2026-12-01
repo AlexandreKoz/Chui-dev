@@ -13,6 +13,12 @@
 //   3. accept(): final acceptance work that must succeed for the regrid to be
 //      published (global leaf-tiling proof, controller-state publication;
 //      it must validate before it writes).
+//   Continuation v03 (A05-09): EVERY rank (also ranks without local
+//   operations) snapshots the named controller sidecar blocks before apply,
+//   because accept() publishes them on all ranks; a rejection restores (or
+//   erases) them on every rank. Radiation remap is a no-op on ranks whose
+//   tiling did not change (remapRadiationAfterRegrid), so a rank without
+//   local operations mutates no authoritative lane before acceptance.
 //   A failure in 2 or 3 on ANY rank restores the pre-image on every rank
 //   (after_restore() then drops derived caches such as the MHD hierarchy
 //   binding) and the original or a peer-rejection exception is rethrown on
@@ -22,6 +28,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
+#include <string>
+#include <vector>
 
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
@@ -56,6 +65,20 @@ struct CollectiveRegridHooks {
   std::function<void()> apply;
   std::function<void()> accept;
   std::function<void()> after_restore;
+  // Module sidecar blocks that accept() may publish on every rank.
+  std::vector<std::string> controller_sidecars;
+};
+
+// All-rank snapshot of named controller sidecar blocks (A05-09).
+class ControllerSidecarSnapshot {
+ public:
+  void capture(const core::SimulationState& state, const std::vector<std::string>& names,
+               core::MemoryGovernor* governor);
+  void restore(core::SimulationState& state);
+
+ private:
+  std::vector<std::pair<std::string, std::optional<core::ModuleSidecarBlock>>> m_blocks;
+  core::MemoryReservation m_reservation;
 };
 
 // Returns normally only when every rank applied and accepted the plan.

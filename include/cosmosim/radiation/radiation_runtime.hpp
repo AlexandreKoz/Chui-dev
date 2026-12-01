@@ -54,15 +54,20 @@ struct RadiationRuntimeSettings {
   core::MemoryGovernor* governor = nullptr;
 };
 
-// F01 live allocation formula of RadiationRuntime::advanceInterval (source
-// estimate, not RSS): six RadiationWorkState copies of four lanes (u, t0, t1,
-// tmp, ustar, unew), one source lane, and when matter coupling is active
-// five GasWork copies (gas, gas_initial, gas_saved, gas_stage, gas_s1) of one
-// 32-bit row lane and twelve double lanes per record cell (density, T/u,
-// energy, momentum, and the F02 photon/heating ledger of three absorbers). Topology/ghost buffers of the level
-// solver are excluded (they scale with face count and are bounded by the
-// same record set). nvalues = group_count x record cells.
-[[nodiscard]] std::uint64_t radiationIntervalWorkspaceBytes(std::size_t nvalues, std::size_t ncells, bool coupled);
+// Pass 04 v03 (M01/M02) live allocation formula of
+// RadiationRuntime::advanceInterval (source estimate, not RSS):
+//  * three RadiationWorkState copies of four lanes (u, ustar, rate) — the
+//    low-storage PD-ARS identity (see advanceInterval) replaced the former
+//    six copies (u, t0, t1, tmp, ustar, unew) and the dense source lane;
+//  * the sparse source list (value index, rate) per deposit;
+//  * coupled modes: GasConst once (row + density [+ T/u grey]) and GasVar
+//    twice (4 lanes, +8 photochemistry lanes), the patch-id map and the
+//    commit staging (increment + composition transfer per cell);
+//  * record offsets and the 6 x groups per-cell scratch.
+// Topology/halo buffers are admitted separately (RadiationTopology bounds).
+[[nodiscard]] std::uint64_t radiationIntervalWorkspaceBytes(std::size_t nvalues, std::size_t ncells,
+                                                            RadiationCouplingModel model, std::size_t source_terms,
+                                                            std::uint32_t groups, std::size_t hydro_patches);
 
 // Time-integrated source deposit: comoving energy-density rate added to one
 // record cell and group over the whole interval (isotropic: no net flux).
@@ -97,11 +102,19 @@ struct RadiationIntervalReport {
   double radiation_energy_change_comoving = 0.0;  // sum E_comov V_comov change
   double rsla_invariant_residual = 0.0;           // |d(E_gas + (c/c_hat) E_rad) - sources + outflow| / scale
   std::vector<std::uint32_t> touched_gas_rows;
-  // Continuation (F02): photon-conserving per-row transported rates of the
-  // accepted interval (photoionization coupling only) and the summed absorbed
-  // photon density ledger (sum over cells of cm^-3; diagnostic).
-  std::vector<std::pair<std::uint32_t, physics::TransportedPhotoRates>> photo_rates;
-  double absorbed_photons_cm3_volume = 0.0;
+  // Pass 04 v03 (A05-01..03): photochemistry exchange of the accepted
+  // interval, applied to the composition lanes by this commit (no rate cache).
+  // Counts are volume-weighted totals (comoving density x comoving cm^3, i.e.
+  // numbers of photons/atoms), independent of AMR cell size and of a.
+  double photo_events_count = 0.0;          // from the committed composition deltas
+  double photons_absorbed_count = 0.0;      // radiation side, same accepted weights
+  double photon_event_residual = 0.0;       // |events - photons| / photons (gate 1e-9)
+  double photoheating_erg = 0.0;            // added to gas total energy
+  double photo_ionization_energy_erg = 0.0; // to the chemical reservoir
+  double photo_representation_energy_erg = 0.0;  // sum (eps_g - E_abs): group representation
+  double photo_pressure_work_erg = 0.0;     // impulse kinetic energy (part of photoheating)
+  std::uint64_t capped_absorber_solves = 0U;
+  std::uint64_t photo_species_rows = 0U;
 };
 
 // Allocate zero (vacuum) moments on the owned leaf patches of `state`.

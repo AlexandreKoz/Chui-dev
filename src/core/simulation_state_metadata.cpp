@@ -290,6 +290,10 @@ void ModuleSidecarRegistry::clear() noexcept {
   m_sidecars.clear();
 }
 
+void ModuleSidecarRegistry::erase(std::string_view module_name) {
+  m_sidecars.erase(std::string(module_name));
+}
+
 const ModuleSidecarBlock* ModuleSidecarRegistry::find(std::string_view module_name) const {
   const auto it = m_sidecars.find(std::string(module_name));
   if (it == m_sidecars.end()) {
