@@ -756,6 +756,7 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/migration_wire.cpp
   src/workflows/internal/amr_geometry_assurance.cpp
   src/workflows/internal/mhd_runtime_bridge.cpp
+  src/workflows/internal/collective_regrid_transaction.cpp
   src/workflows/internal/rt_bh_agn_bridge.cpp
   src/workflows/internal/gravity_force_endpoint.cpp
   src/workflows/migration_balance_runtime.cpp
@@ -1113,6 +1114,19 @@ if(COSMOSIM_ENABLE_TESTS)
       tests/integration/test_distributed_element_diffusion_mpi.cpp)
     target_include_directories(test_integration_distributed_element_diffusion_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(test_integration_distributed_element_diffusion_mpi PRIVATE cosmosim_all)
+    # Continuation v02 (A03-05/A04-08): collective regrid transaction (NOT RUN).
+    add_executable(test_integration_collective_regrid_transaction_mpi
+      tests/integration/test_collective_regrid_transaction_mpi.cpp)
+    target_include_directories(test_integration_collective_regrid_transaction_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_collective_regrid_transaction_mpi PRIVATE cosmosim_all)
+    foreach(chui_regrid_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_collective_regrid_transaction_mpi_np${chui_regrid_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_regrid_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_collective_regrid_transaction_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_collective_regrid_transaction_mpi_np${chui_regrid_np}
+        PROPERTIES LABELS "extended_physics;mpi;distributed;amr;integration")
+    endforeach()
     # G2.2 octet-family co-location of migration plans (NOT RUN — USER-RESERVED).
     add_executable(test_integration_amr_family_colocation_mpi tests/integration/test_amr_family_colocation_mpi.cpp)
     target_include_directories(test_integration_amr_family_colocation_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)

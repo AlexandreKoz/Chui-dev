@@ -57,6 +57,7 @@
 #include "workflows/internal/particle_ghost_runtime.hpp"
 #include "workflows/internal/mpi_stage_collective_decision.hpp"
 #include "workflows/internal/mhd_runtime_bridge.hpp"
+#include "workflows/internal/collective_regrid_transaction.hpp"
 #include "cosmosim/core/stage_transaction.hpp"
 
 #if COSMOSIM_ENABLE_MPI
@@ -69,85 +70,6 @@ static_assert(cosmosim::parallel::k_max_composition_layout_lanes >=
 
 namespace cosmosim::workflows {
 namespace {
-
-// Corrective pass 04 (A03-05): rank-local pre-image of every authoritative
-// lane a production (magnetized or not) regrid plan may mutate. A plan is
-// applied operation by operation; without this pre-image a failure in a later
-// operation, or on another rank, would leave the hierarchy partially
-// regridded and globally inconsistent. Every rank that mutates captures it
-// under governor admission BEFORE the first operation; the collective verdict
-// either discards it (accept) or moves it back (reject) on every rank, so the
-// published topology, faces, composition, flux registers and temporal
-// boundary history are all-or-nothing across the communicator.
-struct RegridPreImage {
-  bool armed = false;
-  core::CellSoa cells;
-  core::GasCellSidecar gas_cells;
-  core::GasCellIdentityMap gas_cell_identity;
-  core::PatchSoa patches;
-  core::MagneticFaceSoa magnetic_faces;
-  core::GasCompositionSidecar gas_composition;
-  core::PendingFluxRegisterStore pending_flux_registers;
-  core::AmrTemporalBoundaryHistoryStore amr_temporal_boundary_history;
-  std::uint64_t process_baseline_before = 0U;
-  std::uint64_t state_baseline_before = 0U;
-  core::MemoryReservation reservation;
-
-  void capture(const core::SimulationState& state, core::MemoryGovernor* governor) {
-    if (governor != nullptr) {
-      const std::uint64_t bytes = core::memoryReportBaselineOwnedBytes(
-          core::collectSimulationMemoryReport(state));
-      state_baseline_before = bytes;
-      process_baseline_before = governor->snapshot().baseline_owned_bytes;
-      reservation = governor->reserve(core::MemoryClass::kPhaseResident, bytes,
-                                      "hydro.amr_regrid.collective_preimage");
-      reservation.commit();
-    }
-    cells = state.cells;
-    gas_cells = state.gas_cells;
-    gas_cell_identity = state.gas_cell_identity;
-    patches = state.patches;
-    magnetic_faces = state.magnetic_faces;
-    gas_composition = state.gas_composition;
-    pending_flux_registers = state.pending_flux_registers;
-    amr_temporal_boundary_history = state.amr_temporal_boundary_history;
-    armed = true;
-  }
-
-  // nothrow except for the governor baseline reconciliation, which restores
-  // the exact pre-plan process baseline (the restored lanes are the captured
-  // capacities, the regridded ones are destroyed here).
-  void restore(core::SimulationState& state, core::MemoryGovernor* governor) {
-    if (!armed) return;
-    state.cells = std::move(cells);
-    state.gas_cells = std::move(gas_cells);
-    state.gas_cell_identity = std::move(gas_cell_identity);
-    state.patches = std::move(patches);
-    state.magnetic_faces = std::move(magnetic_faces);
-    state.gas_composition = std::move(gas_composition);
-    state.pending_flux_registers = std::move(pending_flux_registers);
-    state.amr_temporal_boundary_history = std::move(amr_temporal_boundary_history);
-    state.bumpCellIndexGeneration();
-    armed = false;
-    if (governor != nullptr && reservation.valid()) {
-      // A04-08: reconcile the ACTUAL retained capacity of the restored lanes
-      // (the moved-back copies' capacities need not equal the originals'),
-      // not the stored nominal process baseline.
-      const std::uint64_t restored = core::memoryReportBaselineOwnedBytes(
-          core::collectSimulationMemoryReport(state));
-      std::uint64_t baseline = process_baseline_before;
-      if (restored >= state_baseline_before) {
-        baseline = core::checkedMemoryBytesAdd(baseline, restored - state_baseline_before,
-                                               "regrid rollback baseline");
-      } else {
-        baseline -= std::min(baseline, state_baseline_before - restored);
-      }
-      reservation.release();
-      governor->setBaselineOwnedBytes(baseline);
-    }
-  }
-};
-
 
 constexpr double k_gamma_adiabatic = 5.0 / 3.0;
 
@@ -5786,86 +5708,35 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     m_mpi_context.rethrowCollectivePreparationFailure(
         failure, "automatic AMR identity-window preparation");
     amr::ProductionAmrRegridSummary summary;
-    // Corrective pass 04 (A03-05): collective all-or-nothing plan. A rank
-    // with local operations captures its pre-image when either it applies
-    // more than one operation or another rank may reject after it commits.
-    RegridPreImage preimage;
-    failure = nullptr;
-    try {
-      if (!plan.operations.empty() &&
-          (plan.operations.size() > 1U || m_mpi_context.worldSize() > 1)) {
-        preimage.capture(context.state, m_memory_governor);
-      }
-    } catch (...) {
-      failure = std::current_exception();
-    }
-    m_mpi_context.rethrowCollectivePreparationFailure(
-        failure, "automatic AMR regrid pre-image admission");
-    failure = nullptr;
-    try {
-      // Pass 06 (M03-07): magnetized runs apply the SAME admitted plan as one
-      // gas + magnetic transaction per operation (bridge owner).
-      summary = m_mhd != nullptr
-          ? m_mhd->applyMagnetizedRegridPlan(
-                context.state, plan, window, amr_options,
-                context.timeline_step.cosmological ? context.timeline_step.scale_factor_end : 1.0)
-          : amr::applyProductionAmrRegridPlan(context.state, plan, window, amr_options);
-    } catch (...) {
-      failure = std::current_exception();
-    }
-    const std::uint64_t any_regrid_failure =
-        m_mpi_context.allreduceMaxUint64(failure != nullptr ? 1U : 0U);
-    if (any_regrid_failure != 0U) {
-      std::exception_ptr restore_failure;
-      try {
-        preimage.restore(context.state, m_memory_governor);
-        if (m_mhd != nullptr) m_mhd->invalidateHierarchyBinding();
-      } catch (...) {
-        restore_failure = std::current_exception();
-      }
-      m_mpi_context.rethrowCollectivePreparationFailure(
-          restore_failure, "automatic AMR regrid collective rollback");
-      if (failure == nullptr) {
-        failure = std::make_exception_ptr(std::runtime_error(
-            "automatic AMR regrid rejected on a peer rank; local operations rolled back"));
-      }
-    }
-    m_mpi_context.rethrowCollectivePreparationFailure(
-        failure, "automatic AMR regrid application");
-    // P1-GEOMETRY transactional boundary: the committed refine/derefine
-    // transaction must leave an exact leaf tiling. Collective (every rank
-    // reaches this point: patch_window/cell_window are global maxima); the
-    // proof is re-run because the regrid changed the populated geometry, and
-    // its cached result serves the next step's pre-ghost-fill check.
-    // Corrective continuation (A04-08): the pre-image stays alive through the
-    // final tiling proof and the V02 publication (which validates before it
-    // writes); a failure of either on ANY rank restores every rank.
-    failure = nullptr;
-    try {
-      (void)globalAmrHierarchyDomain(
-          context.state, amr_options, "production AMR leaf-tiling proof (after automatic regrid)");
-      persist_v02_regrid_state(context.state);
-    } catch (...) {
-      failure = std::current_exception();
-    }
-    if (m_mpi_context.allreduceMaxUint64(failure != nullptr ? 1U : 0U) != 0U) {
-      std::exception_ptr restore_failure;
-      try {
-        preimage.restore(context.state, m_memory_governor);
-        if (m_mhd != nullptr) m_mhd->invalidateHierarchyBinding();
-      } catch (...) {
-        restore_failure = std::current_exception();
-      }
-      m_mpi_context.rethrowCollectivePreparationFailure(
-          restore_failure, "automatic AMR regrid final-proof rollback");
-      if (failure == nullptr) {
-        failure = std::make_exception_ptr(std::runtime_error(
-            "automatic AMR regrid final tiling proof / V02 publication failed on a peer rank; rolled back"));
-      }
-    }
-    m_mpi_context.rethrowCollectivePreparationFailure(
-        failure, "automatic AMR regrid acceptance (tiling proof + V02 state)");
-    preimage = RegridPreImage{};  // accepted collectively: release the pre-image lease
+    // Corrective pass 04 (A03-05) / continuation (A04-08): collective
+    // all-or-nothing regrid through the shared transaction unit (pre-image
+    // kept through the final tiling proof and V02 publication).
+    internal::runCollectiveRegridTransaction(
+        context.state, m_mpi_context, m_memory_governor, !plan.operations.empty(),
+        internal::CollectiveRegridHooks{
+            .apply =
+                [&]() {
+                  // Pass 06 (M03-07): magnetized runs apply the SAME admitted
+                  // plan as one gas + magnetic transaction per operation.
+                  summary = m_mhd != nullptr
+                      ? m_mhd->applyMagnetizedRegridPlan(
+                            context.state, plan, window, amr_options,
+                            context.timeline_step.cosmological ? context.timeline_step.scale_factor_end : 1.0)
+                      : amr::applyProductionAmrRegridPlan(context.state, plan, window, amr_options);
+                },
+            .accept =
+                [&]() {
+                  // P1-GEOMETRY transactional boundary: exact leaf tiling of
+                  // the committed regrid (collective proof), then the V02
+                  // controller state (validates before it writes).
+                  (void)globalAmrHierarchyDomain(
+                      context.state, amr_options, "production AMR leaf-tiling proof (after automatic regrid)");
+                  persist_v02_regrid_state(context.state);
+                },
+            .after_restore =
+                [&]() {
+                  if (m_mhd != nullptr) m_mhd->invalidateHierarchyBinding();
+                }});
     m_last_regrid_summary = summary;
     if (context.profiler_session != nullptr) {
       context.profiler_session->recordEvent(core::RuntimeEvent{
