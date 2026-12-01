@@ -234,9 +234,14 @@ void validateRadiation(const SimulationConfig& config) {
               "sources only, disjoint by origin) or disable the UVB");
     }
   }
-  require(config.parallel.mpi_ranks_expected <= 1,
-          "physics.rt_enabled=true with more than one MPI rank: the RT ghost/halo exchange across ranks is not "
-          "implemented in pass 01 (single-rank level-synchronous transport only; FAIL_CLOSED)");
+  // Continuation (F01): multi-rank RT is admitted with the distributed halo
+  // exchange and cross-rank reflux of RadiationTopology, on a STATIC
+  // decomposition only: radiation moments do not yet travel with migrated
+  // patches, so runtime rebalance stays refused for RT runs.
+  require(config.parallel.mpi_ranks_expected <= 1 || !config.parallel.decomposition_runtime_rebalance_enabled,
+          "physics.rt_enabled=true with more than one MPI rank requires "
+          "parallel.decomposition_runtime_rebalance_enabled=false: radiation moments are not carried by patch "
+          "migration yet (the distributed halo/reflux exchange itself is implemented)");
   require(config.numerics.amr_regrid_mode == AmrRegridConfigMode::kOff,
           "physics.rt_enabled=true requires numerics.amr_regrid_mode=off: radiation moments are not yet carried "
           "through regrid/migration transactions (FAIL_CLOSED)");

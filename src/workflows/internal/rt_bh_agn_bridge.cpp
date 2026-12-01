@@ -220,6 +220,7 @@ RtBhAgnSourceBridge::RtBhAgnSourceBridge(const core::SimulationConfig& config, c
     rs.transport.riemann = p.rt.riemann_solver;
     rs.transport.reconstruction = p.rt.reconstruction;
     rs.transport.boundary = p.rt.boundary;
+    rs.transport.mpi = &mpi;  // F01 distributed halo/reflux (single rank: no-op)
     rs.transport.domain_extent_comoving = box;
     rs.transport.c_hat_code = rs.coupling.c_hat_code;
     if (p.rt.opacity_model == core::RtOpacityModelConfig::kConstantReference && rs.spectrum.grey) {

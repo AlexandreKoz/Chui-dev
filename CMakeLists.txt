@@ -818,7 +818,7 @@ if(COSMOSIM_STRICT_IO_WARNINGS)
   endif()
 endif()
 
-target_link_libraries(cosmosim_radiation PUBLIC cosmosim_physics cosmosim_lightcone)
+target_link_libraries(cosmosim_radiation PUBLIC cosmosim_physics cosmosim_lightcone cosmosim_parallel)
 target_link_libraries(cosmosim_instruments PUBLIC cosmosim_spectral)
 target_link_libraries(cosmosim_observables PUBLIC cosmosim_spectral cosmosim_lightcone cosmosim_radiation cosmosim_instruments)
 target_link_libraries(cosmosim_cosmic_rays PUBLIC cosmosim_mhd cosmosim_spectral)
@@ -1114,6 +1114,18 @@ if(COSMOSIM_ENABLE_TESTS)
       tests/integration/test_distributed_element_diffusion_mpi.cpp)
     target_include_directories(test_integration_distributed_element_diffusion_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(test_integration_distributed_element_diffusion_mpi PRIVATE cosmosim_all)
+    # Continuation v02 (F01): distributed RT halo/reflux equivalence (NOT RUN).
+    add_executable(test_integration_rt_distributed_halo_mpi tests/integration/test_rt_distributed_halo_mpi.cpp)
+    target_include_directories(test_integration_rt_distributed_halo_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_rt_distributed_halo_mpi PRIVATE cosmosim_all)
+    foreach(chui_rt_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_rt_distributed_halo_mpi_np${chui_rt_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_rt_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_rt_distributed_halo_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_rt_distributed_halo_mpi_np${chui_rt_np}
+        PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration")
+    endforeach()
     # Continuation v02 (A03-05/A04-08): collective regrid transaction (NOT RUN).
     add_executable(test_integration_collective_regrid_transaction_mpi
       tests/integration/test_collective_regrid_transaction_mpi.cpp)

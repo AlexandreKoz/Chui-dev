@@ -149,7 +149,18 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     }
     const std::uint64_t work = radiationIntervalWorkspaceBytes(
         nvalues, record_cells, m_settings.coupling_model != RadiationCouplingModel::kNone);
-    const std::uint64_t topology_bytes = RadiationTopology::constructionBytes(rad);
+    std::uint64_t topology_bytes = RadiationTopology::constructionBytes(rad);
+    if (m_settings.transport.mpi != nullptr && m_settings.transport.mpi->isEnabled() &&
+        m_settings.transport.mpi->worldSize() > 1) {
+      const std::uint64_t global_records = m_settings.transport.mpi->allreduceSumUint64(rad.patches.size());
+      std::uint64_t local_ghosts = 0U;
+      for (const core::RadiationPatchRecord& r : rad.patches) {
+        local_ghosts += 4ULL * (static_cast<std::uint64_t>(r.nx) * r.ny + static_cast<std::uint64_t>(r.ny) * r.nz +
+                                static_cast<std::uint64_t>(r.nx) * r.nz);
+      }
+      topology_bytes = core::checkedMemoryBytesAdd(
+          topology_bytes, RadiationTopology::distributedBytesBound(global_records, local_ghosts, ng), "RT halo");
+    }
     const std::uint64_t small = core::checkedMemoryBytesAdd(
         core::checkedMemoryBytesMultiply(rad.patches.size() + 1U, sizeof(std::size_t), "RT record offsets"),
         core::checkedMemoryBytesMultiply(ng, 4U * sizeof(double), "RT per-cell group scratch"), "RT scratch");
@@ -324,6 +335,15 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     return true;
   };
 
+  // Continuation (F01): every decision that gates a (collective) transport
+  // rate evaluation is agreed on all ranks, so the halo/reflux exchanges of
+  // transportRate are entered in the same sequence everywhere.
+  const parallel::MpiContext* mpi = m_settings.transport.mpi;
+  const bool distributed = mpi != nullptr && mpi->isEnabled() && mpi->worldSize() > 1;
+  const auto agree = [&](bool local_ok) {
+    if (!distributed) return local_ok;
+    return mpi->allreduceMaxUint64(local_ok ? 0U : 1U) == 0U;
+  };
   const double total = in.dt_proper_code;
   double t = 0.0;
   std::uint32_t retries_left = m_settings.config.max_retries;
@@ -343,6 +363,7 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     const double a0 = in.scale_factor_begin + frac0 * (in.scale_factor_end - in.scale_factor_begin);
     double h = std::min(solver.stableTimeStep(m_settings.config.cfl, a0), total - t);
     if (h_next > 0.0) h = std::min(h, h_next);
+    if (distributed) h = mpi->allreduceMinDouble(h);
     const double frac1 = (t + h) / total;
     const double a1 = in.scale_factor_begin + frac1 * (in.scale_factor_end - in.scale_factor_begin);
     const GasWork gas_saved = gas;
@@ -350,16 +371,17 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     bool ok = rateWithSources(u, 1.0 / a0, false, t0, diag);
     add(tmp, u, h, t0, 0.0);
     GasWork gas_stage = gas;
+    ok = agree(ok);
     if (ok && m_settings.config.integrator == core::RtIntegratorConfig::kExplicitReference) {
       unew = tmp;
       ok = solveLocal(unew, gas_stage, h, a1);
     } else if (ok) {
       ustar = tmp;
-      ok = solveLocal(ustar, gas_stage, h, a1);
+      ok = agree(solveLocal(ustar, gas_stage, h, a1));
       if (ok) {
         // S(U*) from the stage-1 solve: (U* - U_rhs)/h (radiation and gas).
         GasWork gas_s1 = gas_stage;
-        ok = rateWithSources(ustar, 1.0 / a1, false, t1, diag);
+        ok = agree(rateWithSources(ustar, 1.0 / a1, false, t1, diag));
         for (std::size_t i = 0; i < nvalues && ok; ++i) {
           const double s_e = (ustar.e[i] - tmp.e[i]) / h;
           const double s_x = (ustar.gx[i] - tmp.gx[i]) / h;
@@ -381,17 +403,20 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
         if (ok) ok = solveLocal(unew, gas_stage, 0.5 * h, a1);
       }
     }
+    ok = agree(ok);
     std::uint64_t bad = 0U;
-    if (ok && !solver.admissible(unew, bad)) {
-      // Whole-stage first-order GLF fallback (explicit part), then re-solve.
+    if (ok && !agree(solver.admissible(unew, bad))) {
+      // Whole-stage first-order GLF fallback (explicit part), then re-solve
+      // (taken by every rank when any rank is inadmissible).
       ++report.first_order_fallbacks;
       gas_stage = gas_saved;
       RadiationStageDiagnostics fdiag;
-      ok = rateWithSources(u, 1.0 / a0, true, t0, fdiag);
+      ok = agree(rateWithSources(u, 1.0 / a0, true, t0, fdiag));
       if (ok) {
         add(unew, u, h, t0, 0.0);
         ok = solveLocal(unew, gas_stage, h, a1) && solver.admissible(unew, bad);
       }
+      ok = agree(ok);
     }
     if (!ok) {
       if (retries_left == 0U) {
