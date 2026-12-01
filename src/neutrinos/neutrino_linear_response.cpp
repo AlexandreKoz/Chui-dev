@@ -256,6 +256,14 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
       h = mix(h, std::bit_cast<std::uint64_t>(m_tables.epoch(e).redshift));
     }
     const auto& cfg = m_background.config();
+    // Continuation (A04-10): every expansion input of H(a) enters the
+    // identity (Lambda, curvature, legacy radiation lane, species switch,
+    // massless N_ur), not only the neutrino parameters.
+    h = mix(h, std::bit_cast<std::uint64_t>(cfg.omega_lambda));
+    h = mix(h, std::bit_cast<std::uint64_t>(cfg.omega_curvature));
+    h = mix(h, std::bit_cast<std::uint64_t>(cfg.omega_radiation));
+    h = mix(h, cfg.radiation_species.enabled ? 1U : 0U);
+    h = mix(h, std::bit_cast<std::uint64_t>(cfg.radiation_species.n_ur));
     h = mix(h, std::bit_cast<std::uint64_t>(cfg.hubble_param));
     h = mix(h, std::bit_cast<std::uint64_t>(cfg.omega_matter));
     h = mix(h, std::bit_cast<std::uint64_t>(cfg.radiation_species.t_cmb0_k));
@@ -286,6 +294,18 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
     using core::checkedMemoryBytesMultiply;
     const std::uint64_t b = bins;
     std::uint64_t bytes = checkedMemoryBytesMultiply(10U * b + 1U, sizeof(double), "neutrino grids");
+    // A04-10: the transfer tables are OWNED by this source (moved in by the
+    // constructor); their retained lanes are charged to the same owner so the
+    // governor sees the provider memory (loaded before construction, admitted
+    // here as retained canonical state of the neutrino owner).
+    for (std::size_t e = 0; e < m_tables.epochCount(); ++e) {
+      const spectral::BoltzmannTransferEpoch& epoch = m_tables.epoch(e);
+      const std::uint64_t lanes = static_cast<std::uint64_t>(epoch.k_h_mpc.capacity()) + epoch.delta_cb.capacity() +
+                                  epoch.delta_ncdm.capacity() + epoch.theta_cb.capacity() +
+                                  epoch.theta_ncdm.capacity();
+      bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(lanes, sizeof(double), "neutrino tables"),
+                                    "neutrino");
+    }
     if (m_settings.method == Method::kLinearResponse) {
       const std::uint64_t cap = m_settings.history_capacity;
       const std::uint64_t entry = checkedMemoryBytesMultiply(2U + 2U * b, sizeof(double), "neutrino entry");
@@ -699,11 +719,21 @@ std::uint64_t NeutrinoSpectralSource::fingerprint() const noexcept {
   return h;
 }
 
+std::size_t NeutrinoSpectralSource::serializedBytes() const noexcept {
+  const std::size_t values = m_initial_delta_ratio.size() + m_initial_theta_ratio_s.size() + m_history_s.size() +
+                             m_history_a.size() + m_history_amplitude.size() + m_history_ratio.size() +
+                             m_current_ratio.size() + m_current_multiplier.size();
+  return (6U + 8U + values) * sizeof(double);
+}
+
 core::ModuleSidecarBlock NeutrinoSpectralSource::serialize() const {
   core::ModuleSidecarBlock block;
   block.module_name = k_neutrino_response_module;
   block.schema_version = k_neutrino_response_schema;
   std::vector<std::byte>& out = block.payload;
+  // A04-10: one exact allocation (no incremental growth next to the
+  // retained sidecar): 3 u64 + 3 f64 header, 8 length-prefixed arrays.
+  out.reserve(serializedBytes());
   appendU64(out, static_cast<std::uint64_t>(m_settings.method));
   appendU64(out, m_bin_k_h_mpc.size());
   appendU64(out, m_identity_hash);  // schema v2 (corrective pass 04, A02-02)
@@ -725,10 +755,19 @@ void NeutrinoSpectralSource::restore(const core::ModuleSidecarBlock& block) {
   // Schema 2 adds the physics/table identity hash; schema 1 (pass 01-05) is
   // read for compatibility with semantic validation only (its provenance is
   // constrained by the outer checkpoint configuration hash).
-  if (block.module_name != k_neutrino_response_module ||
-      (block.schema_version != k_neutrino_response_schema && block.schema_version != 1U) ||
-      block.particle_indexed) {
+  if (block.module_name != k_neutrino_response_module || block.schema_version == 0U ||
+      block.schema_version > k_neutrino_response_schema || block.particle_indexed) {
     throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar has an incompatible schema");
+  }
+  // A04-10 migration policy: schema 1 (no identity) and 2 (partial identity)
+  // are accepted ONLY when the caller certifies that the outer restart
+  // authority verified the normalized configuration hash (restoreLegacy);
+  // a plain restore requires the current schema's complete identity.
+  if (block.schema_version != k_neutrino_response_schema && !m_allow_legacy_identity) {
+    throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar schema " +
+                             std::to_string(block.schema_version) +
+                             " lacks the complete physics identity; restore it only through a restart whose "
+                             "configuration hash was verified (restart refused)");
   }
   Reader reader{block.payload, 0U};
   const std::size_t bins = m_bin_k_h_mpc.size();
@@ -736,7 +775,8 @@ void NeutrinoSpectralSource::restore(const core::ModuleSidecarBlock& block) {
     throw std::runtime_error(std::string(k_neutrino_response_module) +
                              " sidecar was written with a different neutrino method or k binning (restart refused)");
   }
-  if (block.schema_version >= 2U && reader.u64() != m_identity_hash) {
+  const std::uint64_t stored_identity = block.schema_version >= 2U ? reader.u64() : m_identity_hash;
+  if (block.schema_version == k_neutrino_response_schema && stored_identity != m_identity_hash) {
     throw std::runtime_error(std::string(k_neutrino_response_module) +
                              " sidecar was written with different transfer tables, background or response binning "
                              "(identity hash mismatch; restart refused)");
@@ -827,6 +867,20 @@ void NeutrinoSpectralSource::restore(const core::ModuleSidecarBlock& block) {
   reader.vecInto(m_history_ratio);
   reader.vecInto(m_current_ratio);
   reader.vecInto(m_current_multiplier);
+}
+
+double NeutrinoSpectralSource::lastHistoryScaleFactor() const noexcept {
+  return m_history_a.empty() ? 0.0 : m_history_a.back();
+}
+
+bool NeutrinoSpectralSource::restoreFrom(const core::ModuleSidecarRegistry& registry,
+                                         bool outer_config_hash_verified) {
+  m_allow_legacy_identity = outer_config_hash_verified;
+  struct Reset {
+    bool& flag;
+    ~Reset() { flag = false; }
+  } reset{m_allow_legacy_identity};
+  return restoreFrom(registry);
 }
 
 bool NeutrinoSpectralSource::restoreFrom(const core::ModuleSidecarRegistry& registry) {

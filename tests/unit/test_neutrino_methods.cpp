@@ -217,7 +217,8 @@ void testRestoreSemanticValidation() {
     source.finalizeObservation(std::vector<double>(8, a * a), modes);
   }
   const c::ModuleSidecarBlock good = source.serialize();
-  CHUI_REQUIRE(good.schema_version == 2U);
+  CHUI_REQUIRE(good.schema_version == 3U);
+  CHUI_REQUIRE(good.payload.size() == source.serializedBytes());  // A04-10 exact single allocation
   // Payload layout: u64 method, u64 bins, u64 identity, f64 kmin, f64 kmax,
   // f64 a_initial, then length-prefixed arrays delta, theta, s, a, amplitude,
   // ratio, current ratio, current multiplier.
@@ -273,6 +274,27 @@ void testRestoreSemanticValidation() {
   nu::NeutrinoSpectralSource restored = make();
   restored.restore(good);
   CHUI_REQUIRE(restored.serialize().payload == good.payload);
+  // A04-10: a legacy schema-2 block is refused by a plain restore and
+  // accepted only through the config-hash-verified migration path.
+  {
+    c::ModuleSidecarBlock legacy = good;
+    legacy.schema_version = 2U;
+    CHUI_REQUIRE(refused(legacy));
+    c::ModuleSidecarRegistry registry;
+    registry.upsert(legacy);
+    nu::NeutrinoSpectralSource migrated = make();
+    CHUI_REQUIRE(migrated.restoreFrom(registry, true));
+    CHUI_REQUIRE(migrated.lastHistoryScaleFactor() == 0.05);
+  }
+  // A04-10: a different curvature/Lambda split changes the identity.
+  {
+    auto cfg = neutrinoBackground(1.0);
+    cfg.omega_curvature = 1.0e-3;
+    cfg.omega_lambda -= 1.0e-3;
+    const c::LambdaCdmBackground curved(cfg);
+    nu::NeutrinoSpectralSource other(curved, syntheticSet(curved, 49.0, 9.0, 1.0, 0.0), settings, nullptr, nullptr);
+    CHUI_REQUIRE(other.identityHash() != source.identityHash());
+  }
 }
 
 // EXT-N03-T06: bounded history refuses instead of dropping entries.

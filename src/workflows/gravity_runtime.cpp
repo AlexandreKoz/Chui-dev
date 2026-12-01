@@ -750,11 +750,26 @@ class GravityRuntimeImpl final : public GravityRuntime {
           "(chui_neutrino_response_v1); it is absent, and a history-bearing restart is never reinitialized from "
           "the transfer tables (refused)");
     }
-    if (present && !m_neutrino_source->restoreFrom(state.sidecars)) {
+    // A restart reaches this point only after restart admission verified the
+    // checkpoint's normalized configuration hash, so legacy schemas (1/2)
+    // may be migrated here (A04-10).
+    if (present && !m_neutrino_source->restoreFrom(state.sidecars, restoring_from_restart)) {
       throw std::logic_error("neutrino history sidecar disappeared during restore");
     }
     if (history_required && m_neutrino_source->historySize() == 0U) {
       throw std::runtime_error("restart neutrino history sidecar holds no accepted history entry (refused)");
+    }
+    // A04-10 epoch consistency: the history can never extend beyond the
+    // accepted state it is restored with (a future history would be replayed
+    // as if accepted), and a history-bearing restart must have reached at
+    // least the last history epoch.
+    if (present && m_neutrino_source->historySize() > 0U) {
+      const double a_last = m_neutrino_source->lastHistoryScaleFactor();
+      const double a_now = integrator.current_scale_factor;
+      if (!(a_now > 0.0) || a_last > a_now * (1.0 + 1.0e-12)) {
+        throw std::runtime_error(
+            "neutrino history extends beyond the restored accepted scale factor (future/stale sidecar; refused)");
+      }
     }
     m_neutrino_source_restored = true;
   }
