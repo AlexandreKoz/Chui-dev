@@ -1,3 +1,13 @@
+## Extended physics corrective pass 04, continuation v0.3 — 2026-12-01 (static, NOT RUN)
+
+- Open: F02 joint recombination stage before photoionization admission (refusal retained);
+  CR01 runtime stage (shared stage pre-image so the CR coupled-step pre-image is not additive);
+  persistent RT halo peer buffers; full 2/4-rank coordinator RT+regrid+restart fixtures;
+  malformed-wire and restart-with-changed-rank-count fixtures; A04-10 accepted PM epoch;
+  A01-08 focused-zoom neutrino decomposition; A03-04 composition-dependent coefficients.
+- Ledger: `docs/architecture/chui_extended_physics_corrective_pass04_state.md`; memory model:
+  `docs/architecture/chui_extended_physics_memory_delta_pass04_v03.md`.
+
 ## Extended physics corrective pass 04 — 2026-11-30 (static, NOT RUN)
 
 Open items and blockers are tracked per audit ID and requirement row in

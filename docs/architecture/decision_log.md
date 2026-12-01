@@ -1418,3 +1418,27 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
   {setIntermediateCommit,retainedDelta,addScaledDelta}`,
   `io::{probeMhdFaceFluxInitialConditions,readMhdFaceFluxInitialConditions}`,
   `writeMhdRestartGroup/readMhdRestartGroup` group-path parameter (defaulted).
+
+## 2026-12-01 — CHUI extended physics corrective pass 04, continuation v0.3 (source only, unvalidated)
+
+- D-v03-1 (A05-01/02): RT photoionization uses the RAMSES-RT convention (Rosdahl et al. 2013):
+  photon number per group, c_hat in BOTH the photon sink and the ionization rate, so one absorbed
+  photon is one ionization; the coupled backward-Euler photochemistry stage applies events to the
+  composition lanes in the RT commit. Consequence: the matter-side photo rate no longer uses c
+  (the former c-convention gave (c/c_hat) x the emitted energy to matter in steady state). The
+  smooth chemistry is never bound to transported rates (reaction partition). Admission of
+  physics.rt_opacity_model=photoionization stays FAIL_CLOSED (Lie split from recombination).
+- D-v03-2 (M02): the RT matter exchange (energy + momentum, no mass/composition) commits through a
+  compact staged delta with the identical arithmetic of SourceTransactionBatch::commit for a
+  mass-free increment, instead of a full transaction plan (memory, no behaviour change).
+- D-v03-3 (A05-04): the CR spectral energy moment advects enthalpy (E + P) w; the gas receives
+  exactly the realized momentum-space work driven by the face exchange; radiative losses are a
+  separate sub-operator. Changes CR kernel results (bug fix of the double discretization; CR
+  runtime is refused, no production run affected).
+- D-v03-4 (A05-07): RT identity (initialized) is distinct from local emptiness; restart schema and
+  science output key on identity. Migration wire v8 (in-memory).
+- D-v03-5 (A05-10): observable publication fsyncs on POSIX and claims the output directory per run
+  configuration; recovery runs at the first epoch after the claim.
+- Reproducibility impact: RT photochemistry and CR kernel results change (bug fixes); grey RT and
+  non-RT runs unchanged except reordering-free arithmetic of the low-storage PD-ARS identity
+  (round-off level differences possible).

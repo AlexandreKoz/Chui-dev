@@ -665,3 +665,9 @@ chui_rt_science_moments_v1`): the same spectral identity attributes, record tabl
 with `ExactRestartAuthority = "false (use cosmosim_restart_v27 /state/radiation)"`. Non-RT snapshots
 are byte-identical to before. Multi-rank file members hold their rank's records (static
 decomposition, F01).
+Continuation v0.3 (A05-07): an RT-enabled rank with no local records writes an empty member
+(identity attributes, zero-length tables) so every member of an RT snapshot carries the group;
+no dataset changed. Observables publication (A05-10): `<stem>_observables_owner.txt`
+(`config_hash = ...`) claims an output directory for one run configuration; members, the
+generation directory, the manifest and the output directory are fsynced before the manifest
+switch on POSIX (power-loss durable); elsewhere the guarantee is process-crash recovery only.

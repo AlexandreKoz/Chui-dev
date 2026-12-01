@@ -829,6 +829,13 @@ streaming verifier expects v26 for magnetized payloads.
   boundaries (pending flux registers, temporal histories, open KDK step). The
   restored scale factor must match the radiation group's.
 * Radiation-MHD has no restart schema (refused at admission and in the writer).
+* Continuation v0.3 (A05-07, NOT_RUN): the v27 selection keys on the RT model
+  identity (`RadiationMomentSoa::initialized()`: group count + spectral hash),
+  not on local emptiness. A zero-work rank of an RT run writes v27 with an
+  empty record table and its spectral identity; the reader restores that
+  identity. No dataset or attribute was added (schema version unchanged).
+  The migration wire (in-memory, not persisted) is v8: it adds the radiation
+  epoch (scale factor) and checked dimension/value-count bounds.
 * `chui_bh_engine_v1` pending feedback budgets, disk state and cumulative
   ledgers are restart truth through the module sidecar; source-interval
   cursors are the existing SourceRuntime interval sequence.
