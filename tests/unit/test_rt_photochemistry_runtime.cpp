@@ -1,0 +1,200 @@
+// Pass 04 v03 (A05-01/02/03) regression, NOT RUN / NOT QUALIFIED.
+//
+// Exercises the actual RadiationRuntime interval with the coupled
+// photochemistry stage on a real SimulationState (patch, gas rows and the
+// hybrid composition sidecar), not the rate algebra:
+//  * photons absorbed == ionizations committed to the composition lanes
+//    (volume-weighted counts, residual gate 1e-9) in every interval;
+//  * element and charge conservation of the committed lanes (H and He
+//    nuclei per row unchanged, absorbers non-negative);
+//  * photon-number budget of the radiation lanes: N_after - N_before =
+//    emitted - absorbed (periodic box, isolated frame, no redshift);
+//  * chronology without a cache: two consecutive intervals with DIFFERENT dt
+//    and a changed source luminosity; the second interval reads the lanes
+//    committed by the first (no stale rates exist to be consumed);
+//  * reduced light speed: c_hat = 0.1 c changes nothing in the identity;
+//  * the grey/uncoupled path reports no photochemistry exchange.
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include "../support/test_require.hpp"
+#include "cosmosim/amr/amr_production_regrid.hpp"
+#include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/radiation/radiation_runtime.hpp"
+
+namespace {
+
+namespace amr = cosmosim::amr;
+namespace core = cosmosim::core;
+namespace ph = cosmosim::physics;
+namespace r = cosmosim::radiation;
+
+core::SimulationState makeState() {
+  core::SimulationState state;
+  state.resizeCells(8U);
+  state.resizePatches(1U);
+  const amr::PatchDescriptor root{.patch_id = 1U, .parent_patch_id = 0U, .level = 0U, .morton_key = 1U,
+                                  .origin_comov = {0.0, 0.0, 0.0}, .extent_comov = {1.0, 1.0, 1.0},
+                                  .cell_dims = {2U, 2U, 2U}};
+  amr::writePatchDescriptorToStateRow(state, 0U, root);
+  state.patches.first_cell[0] = 0U;
+  state.patches.cell_count[0] = 8U;
+  state.patches.owning_rank[0] = 0;
+  std::vector<core::GasCellIdentityRecord> records;
+  for (std::uint32_t row = 0; row < 8U; ++row) {
+    const double rho = 1.0 + 0.25 * static_cast<double>(row % 3U);
+    state.cells.center_x_comoving[row] = 0.25 + 0.5 * static_cast<double>(row % 2U);
+    state.cells.center_y_comoving[row] = 0.25 + 0.5 * static_cast<double>((row / 2U) % 2U);
+    state.cells.center_z_comoving[row] = 0.25 + 0.5 * static_cast<double>(row / 4U);
+    state.cells.patch_index[row] = 0U;
+    state.cells.mass_code[row] = rho * 0.125;
+    state.gas_cells.gas_cell_id[row] = 100U + row;
+    state.gas_cells.density_code[row] = rho;
+    state.gas_cells.internal_energy_code[row] = 1.0;
+    state.gas_cells.temperature_code[row] = 1.0e4;
+    state.gas_cells.pressure_code[row] = (2.0 / 3.0) * rho;
+    state.gas_cells.velocity_x_peculiar[row] = 0.01 * static_cast<double>(row);
+    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + row, .parent_particle_id = std::nullopt,
+                                                  .owning_patch_id = 1U, .local_cell_row = row});
+  }
+  state.gas_cell_identity.assign(std::move(records));
+  ph::enableGasComposition(state, ph::CompositionLayout::make({.network = ph::CompositionNetworkKind::kHybridLight}),
+                           {});
+  // Neutral start: all hydrogen in HI and all helium in HeI.
+  const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+  for (std::uint32_t row = 0; row < 8U; ++row) {
+    const double h = state.gas_composition.value(layout.elementLane(ph::ChemicalElement::kH), row);
+    const double he = state.gas_composition.value(layout.elementLane(ph::ChemicalElement::kHe), row);
+    for (std::size_t s = 0; s < ph::k_hybrid_species_count; ++s) state.gas_composition.setValue(layout.speciesLane(s), row, 0.0);
+    state.gas_composition.setValue(layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHI)), row, h);
+    state.gas_composition.setValue(layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHeI)), row, he);
+  }
+  return state;
+}
+
+r::RadiationRuntimeSettings settings(double c_fraction) {
+  r::RadiationRuntimeSettings s;
+  r::SpectralShape bb;
+  bb.kind = r::SpectralShapeKind::kBlackbody;
+  bb.blackbody_temperature_k = 1.0e5;
+  s.spectrum = r::buildRadiationSpectralDefinition("ionizing3", 100.0, bb);
+  s.config.cfl = 0.3;
+  s.config.max_retries = 8U;
+  s.coupling.c_code = 1.0;
+  s.coupling.c_hat_code = c_fraction;
+  s.coupling.length_cm_per_code = 3.0856775814913673e21;
+  s.coupling.density_cgs_per_code = 1.0e-24;
+  s.coupling.energy_density_cgs_per_code = 1.0e-12;
+  s.coupling.time_s_per_code = 3.15576e13;
+  s.coupling.relative_tolerance = 1.0e-12;
+  s.coupling.max_iterations = 64U;
+  s.coupling_model = r::RadiationCouplingModel::kPhotoionization;
+  s.transport.boundary = core::RtBoundaryConfig::kPeriodic;
+  s.transport.domain_extent_comoving = {1.0, 1.0, 1.0};
+  s.transport.c_hat_code = c_fraction;
+  return s;
+}
+
+struct Nuclei {
+  std::array<double, 8> h{};
+  std::array<double, 8> he{};
+};
+
+Nuclei nuclei(const core::SimulationState& state) {
+  const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+  auto lane = [&](ph::ChemicalSpecies s, std::uint32_t row) {
+    return state.gas_composition.value(layout.speciesLane(static_cast<std::size_t>(s)), row);
+  };
+  Nuclei n;
+  for (std::uint32_t row = 0; row < 8U; ++row) {
+    n.h[row] = lane(ph::ChemicalSpecies::kHI, row) + lane(ph::ChemicalSpecies::kHII, row);
+    n.he[row] = lane(ph::ChemicalSpecies::kHeI, row) + lane(ph::ChemicalSpecies::kHeII, row) +
+                lane(ph::ChemicalSpecies::kHeIII, row);
+    CHUI_REQUIRE(lane(ph::ChemicalSpecies::kHI, row) >= 0.0 && lane(ph::ChemicalSpecies::kHeI, row) >= 0.0 &&
+                 lane(ph::ChemicalSpecies::kHeII, row) >= 0.0);
+  }
+  return n;
+}
+
+// Total photons in the box (comoving count, a = 1): sum E V / eps.
+double photonCount(const core::SimulationState& state, const r::RadiationRuntimeSettings& s) {
+  double n = 0.0;
+  const double length_cm3 = std::pow(s.coupling.length_cm_per_code, 3.0);
+  for (const core::RadiationPatchRecord& rec : state.radiation.patches) {
+    const std::size_t nc = static_cast<std::size_t>(rec.nx) * rec.ny * rec.nz;
+    const double vol = rec.cell_width_x_comoving * rec.cell_width_y_comoving * rec.cell_width_z_comoving * length_cm3;
+    for (std::size_t g = 0; g < s.spectrum.groupCount(); ++g) {
+      const double eps = s.spectrum.groups[g].mean_photon_energy_ev * r::k_ev_erg;
+      for (std::size_t c = 0; c < nc; ++c) {
+        n += state.radiation.energy_density_comoving[rec.value_offset + g * nc + c] * s.coupling.energy_density_cgs_per_code *
+             vol / eps;
+      }
+    }
+  }
+  return n;
+}
+
+void runInterval(core::SimulationState& state, const r::RadiationRuntime& rt, double dt, double luminosity) {
+  const r::RadiationRuntimeSettings& s = rt.settings();
+  const Nuclei before = nuclei(state);
+  const double n_before = photonCount(state, s);
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = dt;
+  in.interval_index = 1U;
+  double emitted = 0.0;
+  const double length_cm3 = std::pow(s.coupling.length_cm_per_code, 3.0);
+  const core::RadiationPatchRecord& rec = state.radiation.patches[0];
+  const double vol = rec.cell_width_x_comoving * rec.cell_width_y_comoving * rec.cell_width_z_comoving;
+  for (std::uint32_t g = 0; g < s.spectrum.groupCount(); ++g) {
+    in.sources.push_back({0U, 3U, g, luminosity});
+    emitted += luminosity * vol * dt * s.coupling.energy_density_cgs_per_code * length_cm3 /
+               (s.spectrum.groups[g].mean_photon_energy_ev * r::k_ev_erg);
+  }
+  const r::RadiationIntervalReport rep = rt.advanceInterval(state, in);
+  CHUI_REQUIRE(rep.photons_absorbed_count > 0.0);
+  CHUI_REQUIRE(rep.photon_event_residual <= 1.0e-9);
+  CHUI_REQUIRE(rep.photo_species_rows > 0U);
+  const Nuclei after = nuclei(state);
+  for (std::size_t row = 0; row < 8U; ++row) {
+    CHUI_REQUIRE(std::abs(after.h[row] - before.h[row]) <= 1.0e-13 * before.h[row]);
+    CHUI_REQUIRE(std::abs(after.he[row] - before.he[row]) <= 1.0e-13 * before.he[row]);
+  }
+  const double n_after = photonCount(state, s);
+  const double budget = n_after - n_before - emitted + rep.photons_absorbed_count;
+  CHUI_REQUIRE(std::abs(budget) <= 1.0e-9 * (n_before + emitted));
+  CHUI_REQUIRE(rep.photoheating_erg >= rep.photo_pressure_work_erg);
+}
+
+void testCoupledIntervalsAndChronology(double c_fraction) {
+  core::SimulationState state = makeState();
+  const r::RadiationRuntime rt(settings(c_fraction));
+  r::allocateRadiationState(state, rt.settings().spectrum, c_fraction, 1.0, 0U);
+  for (double& e : state.radiation.energy_density_comoving) e = 1.0;
+  runInterval(state, rt, 0.02, 5.0);
+  runInterval(state, rt, 0.005, 50.0);  // different dt, ten times the luminosity
+}
+
+void testGreyPathHasNoPhotoExchange() {
+  core::SimulationState state = makeState();
+  r::RadiationRuntimeSettings s = settings(1.0);
+  s.coupling_model = r::RadiationCouplingModel::kNone;
+  const r::RadiationRuntime rt(s);
+  r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = 0.01;
+  const r::RadiationIntervalReport rep = rt.advanceInterval(state, in);
+  CHUI_REQUIRE(rep.photons_absorbed_count == 0.0 && rep.photo_species_rows == 0U);
+}
+
+}  // namespace
+
+int main() {
+  testCoupledIntervalsAndChronology(1.0);
+  testCoupledIntervalsAndChronology(0.1);
+  testGreyPathHasNoPhotoExchange();
+  return 0;
+}
