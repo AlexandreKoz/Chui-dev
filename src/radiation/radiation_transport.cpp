@@ -129,7 +129,7 @@ std::uint64_t RadiationTopology::constructionBytes(const core::RadiationMomentSo
   std::uint64_t bytes = checked_mul(moments.patches.size(), sizeof(RecordInfo));
   bytes = checked_add(bytes, checked_mul(ghosts, sizeof(GhostSource)));
   bytes = checked_add(bytes, checked_mul(faces, sizeof(std::uint64_t)));
-  bytes = checked_add(bytes, checked_mul(grid.buckets() + 1U, sizeof(std::uint32_t)));
+  bytes = checked_add(bytes, checked_mul(grid.buckets() + 1U, sizeof(std::uint64_t)));
   bytes = checked_add(bytes, checked_mul(entries, sizeof(std::uint32_t)));
   return bytes;
 }
@@ -143,32 +143,55 @@ RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, co
     info.record = rec;
     m_records.push_back(info);
   }
-  // A01-10 bucket index (two-pass CSR).
+  // A01-10 / A04-07 bucket index: checked two-pass CSR with 64-bit offsets.
+  // The incidence total is counted (checked) BEFORE the entry array is
+  // allocated, and entries are placed with the offsets themselves as write
+  // cursors (shifted back afterwards), so the construction peak equals the
+  // retained layout counted by constructionBytes (no temporary cursor copy).
+  // Cost scales with record-bucket incidences and bucket occupancy, not
+  // strictly O(records) for pathological tilings.
   m_bucket_grid = bucketGrid(moments);
-  if (m_bucket_grid.buckets() > std::numeric_limits<std::uint32_t>::max() - 1U) {
-    throw std::overflow_error("RadiationTopology: bucket index exceeds 32-bit offsets");
+  const std::uint64_t bucket_count = m_bucket_grid.buckets();
+  if (bucket_count >= static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+    throw std::overflow_error("RadiationTopology: bucket count exceeds size_t");
   }
-  m_bucket_offsets.assign(static_cast<std::size_t>(m_bucket_grid.buckets()) + 1U, 0U);
+  m_bucket_offsets.assign(static_cast<std::size_t>(bucket_count) + 1U, 0U);
   const auto bucket_id = [&](std::uint32_t i, std::uint32_t j, std::uint32_t k) {
     return (static_cast<std::size_t>(k) * m_bucket_grid.count[1] + j) * m_bucket_grid.count[0] + i;
   };
+  std::uint64_t incidences = 0U;
   for (const RecordInfo& info : m_records) {
     const auto range = bucketRange(m_bucket_grid, info.record);
     for (std::uint32_t k = range[2]; k <= range[5]; ++k)
       for (std::uint32_t j = range[1]; j <= range[4]; ++j)
-        for (std::uint32_t i = range[0]; i <= range[3]; ++i) ++m_bucket_offsets[bucket_id(i, j, k) + 1U];
+        for (std::uint32_t i = range[0]; i <= range[3]; ++i) {
+          ++m_bucket_offsets[bucket_id(i, j, k) + 1U];
+          if (++incidences == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("RadiationTopology: record-bucket incidences overflow");
+          }
+        }
   }
-  for (std::size_t b = 1; b < m_bucket_offsets.size(); ++b) m_bucket_offsets[b] += m_bucket_offsets[b - 1U];
-  m_bucket_records.assign(m_bucket_offsets.back(), 0U);
-  {
-    std::vector<std::uint32_t> fill(m_bucket_offsets.begin(), m_bucket_offsets.end() - 1);
-    for (std::uint32_t ri = 0; ri < m_records.size(); ++ri) {
-      const auto range = bucketRange(m_bucket_grid, m_records[ri].record);
-      for (std::uint32_t k = range[2]; k <= range[5]; ++k)
-        for (std::uint32_t j = range[1]; j <= range[4]; ++j)
-          for (std::uint32_t i = range[0]; i <= range[3]; ++i) m_bucket_records[fill[bucket_id(i, j, k)]++] = ri;
+  for (std::size_t b = 1; b < m_bucket_offsets.size(); ++b) {
+    if (m_bucket_offsets[b - 1U] > std::numeric_limits<std::uint64_t>::max() - m_bucket_offsets[b]) {
+      throw std::overflow_error("RadiationTopology: bucket prefix sum overflow");
     }
+    m_bucket_offsets[b] += m_bucket_offsets[b - 1U];
   }
+  if (m_bucket_offsets.back() != incidences ||
+      incidences > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+    throw std::logic_error("RadiationTopology: bucket incidence count mismatch");
+  }
+  m_bucket_records.assign(static_cast<std::size_t>(incidences), 0U);
+  for (std::uint32_t ri = 0; ri < m_records.size(); ++ri) {
+    const auto range = bucketRange(m_bucket_grid, m_records[ri].record);
+    for (std::uint32_t k = range[2]; k <= range[5]; ++k)
+      for (std::uint32_t j = range[1]; j <= range[4]; ++j)
+        for (std::uint32_t i = range[0]; i <= range[3]; ++i) {
+          m_bucket_records[static_cast<std::size_t>(m_bucket_offsets[bucket_id(i, j, k)]++)] = ri;
+        }
+  }
+  for (std::size_t b = m_bucket_offsets.size() - 1U; b > 0U; --b) m_bucket_offsets[b] = m_bucket_offsets[b - 1U];
+  m_bucket_offsets[0] = 0U;
   const bool periodic = s.boundary == core::RtBoundaryConfig::kPeriodic;
   std::uint64_t cursor = 0U;
   for (RecordInfo& info : m_records) {
@@ -302,7 +325,7 @@ std::int64_t RadiationTopology::findContainingRecord(const std::array<double, 3>
   }
   const std::size_t bucket =
       (static_cast<std::size_t>(cell[2]) * m_bucket_grid.count[1] + cell[1]) * m_bucket_grid.count[0] + cell[0];
-  for (std::uint32_t e = m_bucket_offsets[bucket]; e < m_bucket_offsets[bucket + 1U]; ++e) {
+  for (std::uint64_t e = m_bucket_offsets[bucket]; e < m_bucket_offsets[bucket + 1U]; ++e) {
     const std::size_t i = m_bucket_records[e];
     const core::RadiationPatchRecord& r = m_records[i].record;
     bool inside = true;

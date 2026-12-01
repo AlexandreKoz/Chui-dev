@@ -118,7 +118,7 @@ class RadiationTopology {
   [[nodiscard]] static std::array<std::uint32_t, 6> bucketRange(const BucketGrid& grid,
                                                                 const core::RadiationPatchRecord& record);
   BucketGrid m_bucket_grid;
-  std::vector<std::uint32_t> m_bucket_offsets;  // size buckets + 1
+  std::vector<std::uint64_t> m_bucket_offsets;  // size buckets + 1 (A04-07: 64-bit)
   std::vector<std::uint32_t> m_bucket_records;
   struct RecordInfo {
     core::RadiationPatchRecord record{};
