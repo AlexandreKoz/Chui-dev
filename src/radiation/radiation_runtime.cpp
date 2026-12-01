@@ -1,6 +1,7 @@
 #include "cosmosim/radiation/radiation_runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 #include <sstream>
@@ -92,15 +93,164 @@ void allocateRadiationState(core::SimulationState& state, const RadiationSpectra
   state.radiation = std::move(rad);
 }
 
+void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank, core::MemoryGovernor* governor) {
+  // Continuation (F03): conservative geometric remap of the M1 moments onto
+  // the regridded leaf tiling. For every new cell the moments are the exact
+  // volume average of the overlapping old cells (old records are disjoint
+  // leaves): for ratio-2 refinement this copies the parent density into its
+  // children, for derefinement it averages the eight children. Hence
+  //   sum_cells E V and sum_cells F V are conserved exactly (to roundoff),
+  //   and realizability |F| <= c E is preserved (convex combination);
+  // the reconstruction is first order (piecewise constant, declared).
+  core::RadiationMomentSoa& old = state.radiation;
+  if (old.empty()) return;
+  if (!old.isConsistent()) throw std::runtime_error("remapRadiationAfterRegrid: inconsistent radiation state");
+  core::RadiationMomentSoa out;
+  out.contract = old.contract;
+  out.spectral_profile = old.spectral_profile;
+  out.spectral_definition_sha256 = old.spectral_definition_sha256;
+  out.group_count = old.group_count;
+  out.group_edges_ev = old.group_edges_ev;
+  out.c_hat_over_c = old.c_hat_over_c;
+  out.scale_factor = old.scale_factor;
+  const std::uint32_t ng = old.group_count;
+  std::uint64_t offset = 0U;
+  const std::vector<std::uint32_t> leaves = ownedLeafPatches(state, rank);
+  for (const std::uint32_t p : leaves) {
+    core::RadiationPatchRecord r = recordFor(state, p);
+    r.value_offset = offset;
+    offset += static_cast<std::uint64_t>(r.nx) * r.ny * r.nz * ng;
+    out.patches.push_back(r);
+  }
+  core::MemoryReservation reservation;
+  std::uint64_t baseline_before = 0U;
+  if (governor != nullptr) {
+    baseline_before = governor->snapshot().baseline_owned_bytes;
+    reservation = governor->reserve(core::MemoryClass::kCanonicalPersistent,
+                                    core::checkedMemoryBytesMultiply(offset, 4U * sizeof(double), "RT regrid lanes"),
+                                    "radiation.regrid_moments");
+    reservation.commit();
+  }
+  out.energy_density_comoving.assign(offset, 0.0);
+  out.flux_x_comoving.assign(offset, 0.0);
+  out.flux_y_comoving.assign(offset, 0.0);
+  out.flux_z_comoving.assign(offset, 0.0);
+  const auto lo = [](const core::RadiationPatchRecord& r, int d) {
+    return d == 0 ? r.origin_x_comoving : (d == 1 ? r.origin_y_comoving : r.origin_z_comoving);
+  };
+  const auto w = [](const core::RadiationPatchRecord& r, int d) {
+    return d == 0 ? r.cell_width_x_comoving : (d == 1 ? r.cell_width_y_comoving : r.cell_width_z_comoving);
+  };
+  const auto n = [](const core::RadiationPatchRecord& r, int d) { return d == 0 ? r.nx : (d == 1 ? r.ny : r.nz); };
+  for (const core::RadiationPatchRecord& nr : out.patches) {
+    const std::size_t ncells = static_cast<std::size_t>(nr.nx) * nr.ny * nr.nz;
+    std::vector<double> covered(ncells, 0.0);  // overlap volume per new cell (must equal the cell volume)
+    const double new_volume = w(nr, 0) * w(nr, 1) * w(nr, 2);
+    for (const core::RadiationPatchRecord& orr : old.patches) {
+      bool overlaps = true;
+      for (int d = 0; d < 3 && overlaps; ++d) {
+        overlaps = lo(orr, d) < lo(nr, d) + w(nr, d) * n(nr, d) && lo(nr, d) < lo(orr, d) + w(orr, d) * n(orr, d);
+      }
+      if (!overlaps) continue;
+      const std::size_t onc = static_cast<std::size_t>(orr.nx) * orr.ny * orr.nz;
+      for (std::uint32_t k = 0; k < nr.nz; ++k) {
+        for (std::uint32_t j = 0; j < nr.ny; ++j) {
+          for (std::uint32_t i = 0; i < nr.nx; ++i) {
+            const std::array<std::uint32_t, 3> ijk{i, j, k};
+            std::array<std::uint32_t, 3> o_lo{};
+            std::array<std::uint32_t, 3> o_hi{};
+            bool inside = true;
+            for (int d = 0; d < 3 && inside; ++d) {
+              const double a0 = lo(nr, d) + ijk[d] * w(nr, d);
+              const double a1 = a0 + w(nr, d);
+              const double t0 = (a0 - lo(orr, d)) / w(orr, d);
+              const double t1 = (a1 - lo(orr, d)) / w(orr, d);
+              const double first = std::max(0.0, std::floor(t0 + 1.0e-9));
+              const double last = std::min(static_cast<double>(n(orr, d)) - 1.0, std::ceil(t1 - 1.0e-9) - 1.0);
+              inside = last >= first;
+              o_lo[d] = static_cast<std::uint32_t>(first);
+              o_hi[d] = static_cast<std::uint32_t>(std::max(first, last));
+            }
+            if (!inside) continue;
+            const std::size_t nc = i + static_cast<std::size_t>(nr.nx) * (j + static_cast<std::size_t>(nr.ny) * k);
+            for (std::uint32_t ok = o_lo[2]; ok <= o_hi[2]; ++ok) {
+              for (std::uint32_t oj = o_lo[1]; oj <= o_hi[1]; ++oj) {
+                for (std::uint32_t oi = o_lo[0]; oi <= o_hi[0]; ++oi) {
+                  const std::array<std::uint32_t, 3> o{oi, oj, ok};
+                  double overlap = 1.0;
+                  for (int d = 0; d < 3; ++d) {
+                    const double a0 = std::max(lo(nr, d) + ijk[d] * w(nr, d), lo(orr, d) + o[d] * w(orr, d));
+                    const double a1 = std::min(lo(nr, d) + (ijk[d] + 1) * w(nr, d), lo(orr, d) + (o[d] + 1) * w(orr, d));
+                    overlap *= std::max(0.0, a1 - a0);
+                  }
+                  if (!(overlap > 0.0)) continue;
+                  covered[nc] += overlap;
+                  const double weight = overlap / new_volume;
+                  const std::size_t oc = oi + static_cast<std::size_t>(orr.nx) * (oj + static_cast<std::size_t>(orr.ny) * ok);
+                  for (std::uint32_t g = 0; g < ng; ++g) {
+                    const std::size_t src = orr.value_offset + static_cast<std::size_t>(g) * onc + oc;
+                    const std::size_t dst = nr.value_offset + static_cast<std::size_t>(g) * ncells + nc;
+                    out.energy_density_comoving[dst] += weight * old.energy_density_comoving[src];
+                    out.flux_x_comoving[dst] += weight * old.flux_x_comoving[src];
+                    out.flux_y_comoving[dst] += weight * old.flux_y_comoving[src];
+                    out.flux_z_comoving[dst] += weight * old.flux_z_comoving[src];
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    for (std::size_t c = 0; c < ncells; ++c) {
+      if (std::abs(covered[c] - new_volume) > 1.0e-9 * new_volume) {
+        throw std::runtime_error(
+            "remapRadiationAfterRegrid: a new leaf cell is not exactly covered by old radiation records "
+            "(regrid across rank ownership without radiation migration?)");
+      }
+    }
+  }
+  if (!out.isConsistent()) throw std::logic_error("remapRadiationAfterRegrid produced an inconsistent state");
+  const std::uint64_t old_owned = core::checkedMemoryBytesMultiply(
+      static_cast<std::uint64_t>(old.energy_density_comoving.capacity()) + old.flux_x_comoving.capacity() +
+          old.flux_y_comoving.capacity() + old.flux_z_comoving.capacity(),
+      sizeof(double), "RT old lanes");
+  state.radiation = std::move(out);
+  if (reservation.valid()) {
+    const std::uint64_t new_owned = core::checkedMemoryBytesMultiply(
+        static_cast<std::uint64_t>(state.radiation.energy_density_comoving.capacity()) +
+            state.radiation.flux_x_comoving.capacity() + state.radiation.flux_y_comoving.capacity() +
+            state.radiation.flux_z_comoving.capacity(),
+        sizeof(double), "RT new lanes");
+    const std::uint64_t base = baseline_before >= old_owned ? baseline_before - old_owned : 0U;
+    reservation.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(base, new_owned, "RT regrid baseline"));
+  }
+}
+
 bool radiationRecordsMatchPatches(const core::SimulationState& state, std::uint32_t rank, std::string* reason) {
   const std::vector<std::uint32_t> leaves = ownedLeafPatches(state, rank);
   if (leaves.size() != state.radiation.patches.size()) {
     if (reason != nullptr) *reason = "leaf patch count changed (regrid/migration without radiation transfer)";
     return false;
   }
+  // Continuation (F03/I03): records are matched by patch identity (patch
+  // migration appends inbound records; order carries no meaning because the
+  // runtime addresses records through value_offset and patch_id).
+  std::unordered_map<std::uint64_t, std::size_t> by_id;
+  for (std::size_t i = 0; i < state.radiation.patches.size(); ++i) {
+    if (!by_id.emplace(state.radiation.patches[i].patch_id, i).second) {
+      if (reason != nullptr) *reason = "duplicate radiation record";
+      return false;
+    }
+  }
   for (std::size_t i = 0; i < leaves.size(); ++i) {
     const core::RadiationPatchRecord expected = recordFor(state, leaves[i]);
-    const core::RadiationPatchRecord& got = state.radiation.patches[i];
+    const auto found = by_id.find(expected.patch_id);
+    if (found == by_id.end()) {
+      if (reason != nullptr) *reason = "leaf patch " + std::to_string(expected.patch_id) + " has no radiation record";
+      return false;
+    }
+    const core::RadiationPatchRecord& got = state.radiation.patches[found->second];
     if (expected.patch_id != got.patch_id || expected.nx != got.nx || expected.ny != got.ny || expected.nz != got.nz ||
         expected.level != got.level || expected.origin_x_comoving != got.origin_x_comoving ||
         expected.origin_y_comoving != got.origin_y_comoving || expected.origin_z_comoving != got.origin_z_comoving) {

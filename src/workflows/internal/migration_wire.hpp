@@ -14,7 +14,8 @@ inline constexpr std::uint32_t k_dmo_particle_record_wire_version = 1U;
 // v4: CHUI Part 2 gas composition payload. v5 (P1-55-01): temporal-history
 // cells carry the dual-energy auxiliary rho*e start/end endpoints.
 // v6 (pass 06): optional authoritative magnetic face payload (MHD migration).
-inline constexpr std::uint32_t k_amr_patch_record_wire_version = 6U;
+// v7 (continuation F03/I03): + radiation moments payload.
+inline constexpr std::uint32_t k_amr_patch_record_wire_version = 7U;
 inline constexpr std::uint32_t k_fragment_wire_version = 1U;
 inline constexpr std::size_t k_fragment_header_bytes =
     sizeof(std::uint32_t) + sizeof(std::uint64_t) * 3U + sizeof(std::uint32_t);

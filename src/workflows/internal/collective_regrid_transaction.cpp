@@ -27,6 +27,7 @@ void RegridPreImage::capture(const core::SimulationState& state, core::MemoryGov
   m_gas_composition = state.gas_composition;
   m_pending_flux_registers = state.pending_flux_registers;
   m_amr_temporal_boundary_history = state.amr_temporal_boundary_history;
+  m_radiation = state.radiation;
   m_armed = true;
 }
 
@@ -40,6 +41,7 @@ void RegridPreImage::restore(core::SimulationState& state, core::MemoryGovernor*
   state.gas_composition = std::move(m_gas_composition);
   state.pending_flux_registers = std::move(m_pending_flux_registers);
   state.amr_temporal_boundary_history = std::move(m_amr_temporal_boundary_history);
+  state.radiation = std::move(m_radiation);
   state.bumpCellIndexGeneration();
   m_armed = false;
   if (governor != nullptr && m_reservation.valid()) {

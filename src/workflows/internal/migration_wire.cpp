@@ -809,6 +809,29 @@ std::vector<std::uint8_t> encodeAmrPatchMigrationRecord(
       }
     }
   }
+  // v7 (continuation F03/I03): radiation moments payload (bitwise f64).
+  out.u8(record.has_radiation ? 1U : 0U);
+  if (record.has_radiation) {
+    const core::RadiationPatchRecord& r = record.radiation_record;
+    out.u64(static_cast<std::uint64_t>(record.radiation_spectral_sha256.size()));
+    for (const char c : record.radiation_spectral_sha256) out.u8(static_cast<std::uint8_t>(c));
+    out.u32(record.radiation_group_count);
+    out.u64(r.patch_id);
+    out.u64(r.geometry_generation);
+    out.i32(r.level);
+    out.u32(r.nx);
+    out.u32(r.ny);
+    out.u32(r.nz);
+    for (const double v : {r.origin_x_comoving, r.origin_y_comoving, r.origin_z_comoving, r.cell_width_x_comoving,
+                           r.cell_width_y_comoving, r.cell_width_z_comoving}) {
+      out.f64(v);
+    }
+    for (const std::vector<double>* lane : {&record.radiation_energy_comoving, &record.radiation_flux_x_comoving,
+                                            &record.radiation_flux_y_comoving, &record.radiation_flux_z_comoving}) {
+      out.u64(static_cast<std::uint64_t>(lane->size()));
+      for (const double v : *lane) out.f64(v);
+    }
+  }
   return std::move(out).take();
 }
 
@@ -894,6 +917,41 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
       for (double& v : *lanes[axis]) {
         v = in.f64("magnetic_face_flux");
       }
+    }
+  }
+  const std::uint8_t radiative = in.u8("amr_patch_radiation_flag");
+  if (radiative > 1U) throw std::runtime_error("AMR patch migration wire radiation flag is invalid");
+  record.has_radiation = radiative == 1U;
+  if (record.has_radiation) {
+    const std::uint64_t sha_length = in.u64("radiation_sha_length");
+    if (sha_length > 128U) throw std::runtime_error("AMR patch migration wire radiation SHA is too long");
+    for (std::uint64_t i = 0U; i < sha_length; ++i) {
+      record.radiation_spectral_sha256.push_back(static_cast<char>(in.u8("radiation_sha")));
+    }
+    record.radiation_group_count = in.u32("radiation_group_count");
+    core::RadiationPatchRecord& r = record.radiation_record;
+    r.patch_id = in.u64("radiation_patch_id");
+    r.geometry_generation = in.u64("radiation_geometry_generation");
+    r.level = in.i32("radiation_level");
+    r.nx = in.u32("radiation_nx");
+    r.ny = in.u32("radiation_ny");
+    r.nz = in.u32("radiation_nz");
+    r.origin_x_comoving = in.f64("radiation_origin_x");
+    r.origin_y_comoving = in.f64("radiation_origin_y");
+    r.origin_z_comoving = in.f64("radiation_origin_z");
+    r.cell_width_x_comoving = in.f64("radiation_width_x");
+    r.cell_width_y_comoving = in.f64("radiation_width_y");
+    r.cell_width_z_comoving = in.f64("radiation_width_z");
+    const std::uint64_t expected =
+        static_cast<std::uint64_t>(r.nx) * r.ny * r.nz * static_cast<std::uint64_t>(record.radiation_group_count);
+    for (std::vector<double>* lane : {&record.radiation_energy_comoving, &record.radiation_flux_x_comoving,
+                                      &record.radiation_flux_y_comoving, &record.radiation_flux_z_comoving}) {
+      const std::uint64_t count = in.u64("radiation_value_count");
+      if (count != expected || count > 1'000'000'000ULL) {
+        throw std::runtime_error("AMR patch migration wire radiation value count mismatch");
+      }
+      lane->resize(core::checkedIntegralNarrow<std::size_t>(count, "radiation_value_count"));
+      for (double& v : *lane) v = in.f64("radiation_value");
     }
   }
   if (!in.atEnd()) throw std::runtime_error("AMR patch migration wire record has trailing bytes");

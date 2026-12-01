@@ -234,17 +234,14 @@ void validateRadiation(const SimulationConfig& config) {
               "sources only, disjoint by origin) or disable the UVB");
     }
   }
-  // Continuation (F01): multi-rank RT is admitted with the distributed halo
-  // exchange and cross-rank reflux of RadiationTopology, on a STATIC
-  // decomposition only: radiation moments do not yet travel with migrated
-  // patches, so runtime rebalance stays refused for RT runs.
-  require(config.parallel.mpi_ranks_expected <= 1 || !config.parallel.decomposition_runtime_rebalance_enabled,
-          "physics.rt_enabled=true with more than one MPI rank requires "
-          "parallel.decomposition_runtime_rebalance_enabled=false: radiation moments are not carried by patch "
-          "migration yet (the distributed halo/reflux exchange itself is implemented)");
-  require(config.numerics.amr_regrid_mode == AmrRegridConfigMode::kOff,
-          "physics.rt_enabled=true requires numerics.amr_regrid_mode=off: radiation moments are not yet carried "
-          "through regrid/migration transactions (FAIL_CLOSED)");
+  // Continuation (F01, F03/I03): multi-rank RT is admitted: distributed
+  // halo exchange and cross-rank reflux (RadiationTopology) and radiation
+  // moments carried by patch migration (wire v7). Dynamic regrid of
+  // radiation moments remains refused below.
+  // Continuation (F03): automatic regrid is admitted with RT - the M1
+  // moments are remapped conservatively inside the collective regrid
+  // transaction (remapRadiationAfterRegrid) and migrate with patches.
+  // Radiation+MHD stays refused separately (joint RMHD contract).
   require(config.numerics.amr_time_stepping == AmrTimeSteppingConfigMode::kSynchronized,
           "physics.rt_enabled=true requires numerics.amr_time_stepping=synchronized (level-synchronous RT; no "
           "falsely supported asynchronous mode)");

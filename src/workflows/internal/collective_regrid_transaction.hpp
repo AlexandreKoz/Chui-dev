@@ -46,6 +46,7 @@ class RegridPreImage {
   core::GasCompositionSidecar m_gas_composition;
   core::PendingFluxRegisterStore m_pending_flux_registers;
   core::AmrTemporalBoundaryHistoryStore m_amr_temporal_boundary_history;
+  core::RadiationMomentSoa m_radiation;  // continuation F03
   std::uint64_t m_process_baseline_before = 0U;
   std::uint64_t m_state_baseline_before = 0U;
   core::MemoryReservation m_reservation;

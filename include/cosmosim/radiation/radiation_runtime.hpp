@@ -101,6 +101,13 @@ struct RadiationIntervalReport {
 void allocateRadiationState(core::SimulationState& state, const RadiationSpectralDefinition& spectrum,
                             double c_hat_over_c, double scale_factor, std::uint32_t world_rank);
 // Verify the radiation records still match the leaf patch tiling (epoch).
+// Continuation (F03): conservative (exact volume-average) remap of the M1
+// moments onto the current owned leaf tiling after a production regrid;
+// realizability-preserving, first order. Admits the new lanes through
+// `governor` (may be null) and hands the retained capacity to the baseline.
+void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t world_rank,
+                               core::MemoryGovernor* governor);
+
 [[nodiscard]] bool radiationRecordsMatchPatches(const core::SimulationState& state, std::uint32_t world_rank,
                                                 std::string* reason = nullptr);
 // Predicted canonical bytes: 4 lanes * G * 8 * N_cells (PERF01 scale law).

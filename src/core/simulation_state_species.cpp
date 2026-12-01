@@ -1887,6 +1887,35 @@ std::vector<AmrPatchMigrationRecord> SimulationState::packAmrPatchMigrationRecor
             "packAmrPatchMigrationRecords: magnetized state has no face record for a migrating patch");
       }
     }
+    // Continuation (F03/I03): authoritative radiation moments of the patch.
+    if (!radiation.empty()) {
+      bool found = false;
+      for (const RadiationPatchRecord& rr : radiation.patches) {
+        if (rr.patch_id != record.patch.patch_id) continue;
+        const std::size_t n = checkedIntegralNarrow<std::size_t>(
+            static_cast<std::uint64_t>(rr.nx) * rr.ny * rr.nz * radiation.group_count, "radiation migration values");
+        if (rr.value_offset + n > radiation.energy_density_comoving.size()) {
+          throw std::runtime_error("packAmrPatchMigrationRecords: radiation record exceeds its lanes");
+        }
+        const auto slice = [&](const AlignedVector<double>& lane) {
+          return std::vector<double>(lane.begin() + static_cast<std::ptrdiff_t>(rr.value_offset),
+                                     lane.begin() + static_cast<std::ptrdiff_t>(rr.value_offset + n));
+        };
+        record.has_radiation = true;
+        record.radiation_record = rr;
+        record.radiation_spectral_sha256 = radiation.spectral_definition_sha256;
+        record.radiation_group_count = radiation.group_count;
+        record.radiation_energy_comoving = slice(radiation.energy_density_comoving);
+        record.radiation_flux_x_comoving = slice(radiation.flux_x_comoving);
+        record.radiation_flux_y_comoving = slice(radiation.flux_y_comoving);
+        record.radiation_flux_z_comoving = slice(radiation.flux_z_comoving);
+        found = true;
+        break;
+      }
+      if (!found && record.patch.cell_count != 0U) {
+        throw std::runtime_error("packAmrPatchMigrationRecords: radiation state has no record for a migrating patch");
+      }
+    }
     records.push_back(std::move(record));
   }
   return records;
@@ -2425,6 +2454,91 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
     }
   }
 
+  // Continuation (F03/I03): rebuilt radiation moments - kept records
+  // bitwise, outbound removed, inbound appended with recomputed offsets;
+  // spectral identity, geometry and finiteness validated BEFORE commit.
+  RadiationMomentSoa rebuilt_radiation{};
+  const bool radiative = !radiation.empty() ||
+      std::any_of(commit.inbound_records.begin(), commit.inbound_records.end(),
+                  [](const AmrPatchMigrationRecord& r) { return r.has_radiation; });
+  if (radiative) {
+    std::unordered_set<std::uint64_t> removed_ids;
+    for (const std::uint32_t patch_index : commit.outbound_local_patch_indices) {
+      removed_ids.insert(patches.patch_id[patch_index]);
+    }
+    rebuilt_radiation.contract = radiation.contract;
+    rebuilt_radiation.spectral_profile = radiation.spectral_profile;
+    rebuilt_radiation.spectral_definition_sha256 = radiation.spectral_definition_sha256;
+    rebuilt_radiation.group_count = radiation.group_count;
+    rebuilt_radiation.group_edges_ev = radiation.group_edges_ev;
+    rebuilt_radiation.c_hat_over_c = radiation.c_hat_over_c;
+    rebuilt_radiation.scale_factor = radiation.scale_factor;
+    if (radiation.empty()) {
+      // A destination without radiation state cannot reconstruct the
+      // spectral definition (edges, c_hat) from a record: refused.
+      throw std::invalid_argument(
+          "commitAmrPatchMigration: radiative inbound patch into a state without radiation (spectral "
+          "definition unknown)");
+    }
+    const auto append = [&](RadiationPatchRecord rr, std::span<const double> e, std::span<const double> x,
+                            std::span<const double> y, std::span<const double> z) {
+      rr.value_offset = rebuilt_radiation.energy_density_comoving.size();
+      rebuilt_radiation.energy_density_comoving.insert(rebuilt_radiation.energy_density_comoving.end(), e.begin(), e.end());
+      rebuilt_radiation.flux_x_comoving.insert(rebuilt_radiation.flux_x_comoving.end(), x.begin(), x.end());
+      rebuilt_radiation.flux_y_comoving.insert(rebuilt_radiation.flux_y_comoving.end(), y.begin(), y.end());
+      rebuilt_radiation.flux_z_comoving.insert(rebuilt_radiation.flux_z_comoving.end(), z.begin(), z.end());
+      rebuilt_radiation.patches.push_back(rr);
+    };
+    for (const RadiationPatchRecord& rr : radiation.patches) {
+      if (removed_ids.contains(rr.patch_id)) continue;
+      const std::size_t n = static_cast<std::size_t>(rr.nx) * rr.ny * rr.nz * radiation.group_count;
+      append(rr, std::span<const double>(radiation.energy_density_comoving).subspan(rr.value_offset, n),
+             std::span<const double>(radiation.flux_x_comoving).subspan(rr.value_offset, n),
+             std::span<const double>(radiation.flux_y_comoving).subspan(rr.value_offset, n),
+             std::span<const double>(radiation.flux_z_comoving).subspan(rr.value_offset, n));
+    }
+    for (const AmrPatchMigrationRecord& inbound : commit.inbound_records) {
+      if (inbound.patch.cell_count == 0U) continue;
+      if (!inbound.has_radiation) {
+        throw std::invalid_argument("commitAmrPatchMigration: non-radiative inbound patch into a radiative state");
+      }
+      const RadiationPatchRecord& rr = inbound.radiation_record;
+      const auto& pf = inbound.patch;
+      const auto close = [](double a, double b) {
+        return std::abs(a - b) <= 1.0e-12 * std::max({1.0, std::abs(a), std::abs(b)});
+      };
+      const std::size_t n = static_cast<std::size_t>(rr.nx) * rr.ny * rr.nz * radiation.group_count;
+      if (inbound.radiation_spectral_sha256 != radiation.spectral_definition_sha256 ||
+          inbound.radiation_group_count != radiation.group_count || rr.patch_id != pf.patch_id ||
+          rr.level != pf.level || rr.nx != pf.cell_dim_x || rr.ny != pf.cell_dim_y || rr.nz != pf.cell_dim_z ||
+          !close(rr.origin_x_comoving, pf.origin_x_comoving) || !close(rr.origin_y_comoving, pf.origin_y_comoving) ||
+          !close(rr.origin_z_comoving, pf.origin_z_comoving) ||
+          !close(rr.cell_width_x_comoving * rr.nx, pf.extent_x_comoving) ||
+          !close(rr.cell_width_y_comoving * rr.ny, pf.extent_y_comoving) ||
+          !close(rr.cell_width_z_comoving * rr.nz, pf.extent_z_comoving) ||
+          inbound.radiation_energy_comoving.size() != n || inbound.radiation_flux_x_comoving.size() != n ||
+          inbound.radiation_flux_y_comoving.size() != n || inbound.radiation_flux_z_comoving.size() != n) {
+        throw std::invalid_argument(
+            "commitAmrPatchMigration: inbound radiation record disagrees with the spectral definition or patch");
+      }
+      for (const auto* lane : {&inbound.radiation_energy_comoving, &inbound.radiation_flux_x_comoving,
+                               &inbound.radiation_flux_y_comoving, &inbound.radiation_flux_z_comoving}) {
+        if (!std::all_of(lane->begin(), lane->end(), [](double v) { return std::isfinite(v); })) {
+          throw std::invalid_argument("commitAmrPatchMigration: non-finite inbound radiation moment");
+        }
+      }
+      if (!std::all_of(inbound.radiation_energy_comoving.begin(), inbound.radiation_energy_comoving.end(),
+                       [](double v) { return v >= 0.0; })) {
+        throw std::invalid_argument("commitAmrPatchMigration: negative inbound radiation energy");
+      }
+      append(rr, inbound.radiation_energy_comoving, inbound.radiation_flux_x_comoving,
+             inbound.radiation_flux_y_comoving, inbound.radiation_flux_z_comoving);
+    }
+    if (!rebuilt_radiation.isConsistent()) {
+      throw std::runtime_error("commitAmrPatchMigration: rebuilt radiation layout is inconsistent");
+    }
+  }
+
   PendingFluxRegisterStore rebuilt_pending_flux_store;
   rebuilt_pending_flux_store.assign(std::move(rebuilt_pending_flux_records));
   AmrTemporalBoundaryHistoryStore rebuilt_temporal_history_store;
@@ -2441,6 +2555,9 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
   amr_temporal_boundary_history = std::move(rebuilt_temporal_history_store);
   if (magnetized) {
     magnetic_faces = std::move(rebuilt_magnetic);  // pass 06: same commit point
+  }
+  if (radiative) {
+    radiation = std::move(rebuilt_radiation);  // continuation F03/I03: same commit point
   }
   bumpCellIndexGeneration();
 }

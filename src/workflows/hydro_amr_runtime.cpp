@@ -58,6 +58,7 @@
 #include "workflows/internal/mpi_stage_collective_decision.hpp"
 #include "workflows/internal/mhd_runtime_bridge.hpp"
 #include "workflows/internal/collective_regrid_transaction.hpp"
+#include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/core/stage_transaction.hpp"
 
 #if COSMOSIM_ENABLE_MPI
@@ -5723,6 +5724,13 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
                             context.state, plan, window, amr_options,
                             context.timeline_step.cosmological ? context.timeline_step.scale_factor_end : 1.0)
                       : amr::applyProductionAmrRegridPlan(context.state, plan, window, amr_options);
+                  // Continuation (F03): radiation moments follow the new leaf
+                  // tiling inside the same collective transaction.
+                  if (!context.state.radiation.empty()) {
+                    radiation::remapRadiationAfterRegrid(
+                        context.state, static_cast<std::uint32_t>(std::max(m_mpi_context.worldRank(), 0)),
+                        m_memory_governor);
+                  }
                 },
             .accept =
                 [&]() {
