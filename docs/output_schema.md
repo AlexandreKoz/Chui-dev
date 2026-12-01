@@ -655,3 +655,13 @@ observable pipeline (`observables.enabled`), never into snapshots:
 
 All files are written to `*.partial` and renamed on success. UVH5 / Measurement Set are not
 written (adapter not implemented).
+
+## Radiation science moments (continuation v02, F04; NOT_RUN)
+
+Every science snapshot of an RT-enabled run carries `/Radiation/Moments` (`science_schema =
+chui_rt_science_moments_v1`): the same spectral identity attributes, record table (`patch_id`,
+`geometry_generation`, `value_offset`, `refinement_level`, `cell_dims_xyz`, `patch_origin_comoving`,
+`cell_width_comoving`), `group_edges_ev` and the four comoving moment lanes as the v27 restart group,
+with `ExactRestartAuthority = "false (use cosmosim_restart_v27 /state/radiation)"`. Non-RT snapshots
+are byte-identical to before. Multi-rank file members hold their rank's records (static
+decomposition, F01).

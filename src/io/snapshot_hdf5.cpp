@@ -34,6 +34,7 @@
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/io/mhd_restart_state.hpp"
+#include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/core/governed_scratch_arena.hpp"
 #include "io/internal/sidecar_row_lookup.hpp"
 #include "core/internal/sha256.hpp"
@@ -1384,6 +1385,12 @@ void writeScienceSnapshotHdf5(
       io::writeMhdRestartGroup(static_cast<std::int64_t>(file.get()), state.magnetic_faces,
                                face_metadata, "/MHD/FaceFlux");
     }
+  }
+  // Continuation (F04): radiation science export. Every RT-enabled science
+  // snapshot carries the authoritative M1 moments (records + four lanes) in
+  // /Radiation/Moments; non-RT snapshots are unchanged.
+  if (!state.radiation.empty()) {
+    io::writeRadiationScienceGroup(static_cast<std::int64_t>(file.get()), state.radiation, "/Radiation", "Moments");
   }
   writeScalarStringAttribute(
       header_group.get(), "CHUISnapshotDialect",
