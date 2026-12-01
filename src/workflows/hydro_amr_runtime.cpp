@@ -90,12 +90,14 @@ struct RegridPreImage {
   core::PendingFluxRegisterStore pending_flux_registers;
   core::AmrTemporalBoundaryHistoryStore amr_temporal_boundary_history;
   std::uint64_t process_baseline_before = 0U;
+  std::uint64_t state_baseline_before = 0U;
   core::MemoryReservation reservation;
 
   void capture(const core::SimulationState& state, core::MemoryGovernor* governor) {
     if (governor != nullptr) {
       const std::uint64_t bytes = core::memoryReportBaselineOwnedBytes(
           core::collectSimulationMemoryReport(state));
+      state_baseline_before = bytes;
       process_baseline_before = governor->snapshot().baseline_owned_bytes;
       reservation = governor->reserve(core::MemoryClass::kPhaseResident, bytes,
                                       "hydro.amr_regrid.collective_preimage");
@@ -128,8 +130,20 @@ struct RegridPreImage {
     state.bumpCellIndexGeneration();
     armed = false;
     if (governor != nullptr && reservation.valid()) {
+      // A04-08: reconcile the ACTUAL retained capacity of the restored lanes
+      // (the moved-back copies' capacities need not equal the originals'),
+      // not the stored nominal process baseline.
+      const std::uint64_t restored = core::memoryReportBaselineOwnedBytes(
+          core::collectSimulationMemoryReport(state));
+      std::uint64_t baseline = process_baseline_before;
+      if (restored >= state_baseline_before) {
+        baseline = core::checkedMemoryBytesAdd(baseline, restored - state_baseline_before,
+                                               "regrid rollback baseline");
+      } else {
+        baseline -= std::min(baseline, state_baseline_before - restored);
+      }
       reservation.release();
-      governor->setBaselineOwnedBytes(process_baseline_before);
+      governor->setBaselineOwnedBytes(baseline);
     }
   }
 };
@@ -5818,22 +5832,40 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     }
     m_mpi_context.rethrowCollectivePreparationFailure(
         failure, "automatic AMR regrid application");
-    preimage = RegridPreImage{};  // accepted: release the pre-image lease
     // P1-GEOMETRY transactional boundary: the committed refine/derefine
     // transaction must leave an exact leaf tiling. Collective (every rank
     // reaches this point: patch_window/cell_window are global maxima); the
     // proof is re-run because the regrid changed the populated geometry, and
     // its cached result serves the next step's pre-ghost-fill check.
-    (void)globalAmrHierarchyDomain(
-        context.state, amr_options, "production AMR leaf-tiling proof (after automatic regrid)");
+    // Corrective continuation (A04-08): the pre-image stays alive through the
+    // final tiling proof and the V02 publication (which validates before it
+    // writes); a failure of either on ANY rank restores every rank.
     failure = nullptr;
     try {
+      (void)globalAmrHierarchyDomain(
+          context.state, amr_options, "production AMR leaf-tiling proof (after automatic regrid)");
       persist_v02_regrid_state(context.state);
     } catch (...) {
       failure = std::current_exception();
     }
+    if (m_mpi_context.allreduceMaxUint64(failure != nullptr ? 1U : 0U) != 0U) {
+      std::exception_ptr restore_failure;
+      try {
+        preimage.restore(context.state, m_memory_governor);
+        if (m_mhd != nullptr) m_mhd->invalidateHierarchyBinding();
+      } catch (...) {
+        restore_failure = std::current_exception();
+      }
+      m_mpi_context.rethrowCollectivePreparationFailure(
+          restore_failure, "automatic AMR regrid final-proof rollback");
+      if (failure == nullptr) {
+        failure = std::make_exception_ptr(std::runtime_error(
+            "automatic AMR regrid final tiling proof / V02 publication failed on a peer rank; rolled back"));
+      }
+    }
     m_mpi_context.rethrowCollectivePreparationFailure(
-        failure, "automatic AMR V02 state publication");
+        failure, "automatic AMR regrid acceptance (tiling proof + V02 state)");
+    preimage = RegridPreImage{};  // accepted collectively: release the pre-image lease
     m_last_regrid_summary = summary;
     if (context.profiler_session != nullptr) {
       context.profiler_session->recordEvent(core::RuntimeEvent{
