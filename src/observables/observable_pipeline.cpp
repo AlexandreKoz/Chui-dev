@@ -94,8 +94,49 @@ namespace {
 
 }  // namespace
 
+std::uint64_t estimateObservableDiskBytes(const core::SimulationConfig& config, std::uint64_t stations,
+                                          std::uint64_t channel_batch) {
+  const core::ObservablesConfig& o = config.extended.observables;
+  const core::InstrumentsConfig& in = config.extended.instruments;
+  const std::uint64_t n2 = mul(o.sightlines_per_side, o.sightlines_per_side, "sightlines");
+  const auto fits = [&](std::uint64_t values) {
+    // Header <= 64 blocks (HISTORY provenance included); data padded.
+    const std::uint64_t data = mul(values, sizeof(double), "FITS data");
+    return add(64U * 2880U, add(data, 2880U, "FITS padding"), "FITS bytes");
+  };
+  std::uint64_t bytes = 0U;
+  if (o.lyman_alpha_forest) bytes = add(bytes, fits(mul(n2, o.forest_pixels, "forest")), "disk");
+  if (o.hi_cube) bytes = add(bytes, fits(mul(n2, o.hi_channels, "cube")), "disk");
+  if (o.sz_maps) bytes = add(bytes, mul(3U, fits(n2), "maps"), "disk");
+  if (o.dispersion_map) bytes = add(bytes, fits(n2), "disk");
+  if (in.enabled && o.hi_cube) {
+    const std::uint64_t channels = o.hi_channels;
+    if (in.backend == core::InstrumentBackendConfig::kOskarExport) {
+      // Per channel: one model file (header <= 512 B) with at most n^2
+      // component lines of <= 200 B, plus channels.txt / observation.txt /
+      // telescope files (<= 200 B per channel + 256 B per station + 64 KiB).
+      bytes = add(bytes, mul(channels, add(512U, mul(n2, 200U, "OSKAR lines"), "OSKAR"), "OSKAR"), "disk");
+      bytes = add(bytes, add(mul(channels, 200U, "channels"), add(mul(stations, 256U, "layout"), 65536U, "meta"),
+                             "meta"), "disk");
+    } else {
+      const std::uint64_t baselines = instruments::baselineCount(stations);
+      const std::uint64_t batch = std::max<std::uint64_t>(channel_batch, 1U);
+      const std::uint64_t records = mul(in.time_steps, (channels + batch - 1U) / batch, "records");
+      // header: 64 KiB fixed + <= 512 B per station (Jones provenance line)
+      const std::uint64_t header = add(65536U, mul(stations, 512U, "station lines"), "header");
+      const std::uint64_t per_record = add(5U * 8U, mul(baselines, 8U + 24U, "baseline metadata"), "record");
+      const std::uint64_t samples = mul(mul(baselines, channels, "samples"), in.time_steps, "samples");
+      bytes = add(bytes, add(header, add(mul(records, per_record, "records"), mul(samples, 65U, "vis"), "vis"),
+                             "vis"), "disk");
+    }
+  }
+  bytes = add(bytes, 1048576U, "summary + manifest");  // <= 1 MiB text products
+  return bytes;
+}
+
 ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config, std::uint64_t max_segments,
-                                          std::uint64_t station_count, std::uint64_t budget) {
+                                          std::uint64_t station_count, std::uint64_t budget,
+                                          std::uint64_t resident_bytes) {
   const core::ObservablesConfig& o = config.extended.observables;
   const core::InstrumentsConfig& in = config.extended.instruments;
   ObservableMemoryPlan plan;
@@ -120,9 +161,18 @@ ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config, 
   if (o.dispersion_map) values = add(values, 1U, "observable values");
   const std::uint64_t row_values = mul(n, values, "observable row values");
   const std::uint64_t row_bytes = mul(row_values, sizeof(double), "observable row bytes");
+  // Forest pass 2: read-back flux (8), complex FFT lane (16) and two
+  // delta/power result lanes (16) per pixel; the persistent estimator holds
+  // the PDF counts and two half-length power sums for the whole epoch.
   plan.forest_power_bytes = o.lyman_alpha_forest
-      ? mul(o.forest_pixels, sizeof(double) + 2U * sizeof(double), "forest read-back bytes")
+      ? add(mul(o.forest_pixels, 40U, "forest read-back bytes"), mul(o.forest_pdf_bins, 16U, "forest PDF result"),
+            "forest phase")
       : 0U;
+  plan.estimator_bytes = o.lyman_alpha_forest
+      ? add(mul(o.forest_pdf_bins, sizeof(double), "PDF counts"), mul(o.forest_pixels, sizeof(double), "power sums"),
+            "forest estimator")
+      : 0U;
+  plan.resident_bytes = add(resident_bytes, plan.estimator_bytes, "observable resident owners");
   const bool instrument = in.enabled && o.hi_cube;
   const std::uint64_t channels = o.hi_channels;
   const auto instrument_bytes = [&](std::uint64_t channel_batch) -> std::uint64_t {
@@ -137,8 +187,9 @@ ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config, 
   const auto peak = [&](std::uint64_t rows, std::uint64_t channel_batch) {
     const std::uint64_t compute = add(plan.sightline_bytes, mul(rows, row_bytes, "observable batch"),
                                       "observable compute phase");
-    return std::max({compute, add(plan.sightline_bytes, plan.forest_power_bytes, "forest phase"),
-                     instrument_bytes(channel_batch)});
+    const std::uint64_t phase = std::max({compute, add(plan.sightline_bytes, plan.forest_power_bytes, "forest phase"),
+                                          instrument_bytes(channel_batch)});
+    return add(phase, plan.resident_bytes, "observable peak");
   };
   std::uint64_t rows = std::min<std::uint64_t>(n, 64U);
   std::uint64_t channel_batch = instrument ? std::min<std::uint64_t>(channels, 1024U) : 0U;
@@ -251,15 +302,47 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
       add(static_cast<std::uint64_t>(std::min(crossings, 9.0e18)), add(mul(populated, 2U, "segments"), 16U, "s"),
           "segments"));
 
-  std::vector<instruments::Station> stations;
-  if (in.enabled && o.hi_cube) stations = loadStationLayout(in.station_layout_path, in.station_layout_sha256);
+  // A04-04: provider data (station layout: file bytes + parsed records) is
+  // admitted before it is loaded; the geometry construction peak and the
+  // accessor volume lane are planned as epoch-long resident owners.
+  std::uint64_t provider_bytes = 0U;
+  if (in.enabled && o.hi_cube) {
+    std::error_code size_error;
+    const std::uintmax_t layout_size = std::filesystem::file_size(in.station_layout_path, size_error);
+    if (size_error) throw std::runtime_error("cannot stat station layout '" + in.station_layout_path + "'");
+    // bytes string + istringstream copy + at most one Station per 8 bytes of text
+    provider_bytes = add(mul(layout_size, 2U, "layout text"),
+                         mul(layout_size / 8U + 1U, sizeof(instruments::Station) + 32U, "stations"), "providers");
+  }
+  const std::uint64_t geometry_bytes = lightcone::LeafGeometry::constructionBytes(state.patches, lo, extent);
+  const std::uint64_t resident = add(add(provider_bytes, geometry_bytes, "observable residents"),
+                                     mul(state.cells.size(), sizeof(double), "science accessor volumes"),
+                                     "observable residents");
   const std::uint64_t headroom = governor != nullptr ? governor->snapshot().headroom_bytes
                                                      : std::numeric_limits<std::uint64_t>::max();
-  const ObservableMemoryPlan plan = planObservableMemory(m_config, max_segments, stations.size(), headroom);
-  // The science accessor keeps one cell-volume lane (rows x 8 B) for the
-  // epoch; it coexists with every phase of the plan.
-  const std::uint64_t epoch_bytes =
-      add(plan.peak_bytes, mul(state.cells.size(), sizeof(double), "science accessor volumes"), "observables epoch");
+  core::MemoryReservation provider_reservation;
+  if (governor != nullptr && provider_bytes > 0U) {
+    provider_reservation = governor->reserve(core::MemoryClass::kDiagnostic, provider_bytes,
+                                             "observables.provider_station_layout");
+    provider_reservation.commit();
+  }
+  std::vector<instruments::Station> stations;
+  if (in.enabled && o.hi_cube) stations = loadStationLayout(in.station_layout_path, in.station_layout_sha256);
+  provider_reservation = core::MemoryReservation{};  // folded into the epoch plan below
+  const ObservableMemoryPlan plan = planObservableMemory(m_config, max_segments, stations.size(), headroom, resident);
+  // A04-05: on-disk quota with the ACTUAL station count and batching, before
+  // any product is written (distinct from the RAM plan).
+  const std::uint64_t disk_limit = mul(o.max_product_mib, 1048576U, "observables disk limit");
+  const std::uint64_t disk_bound = estimateObservableDiskBytes(m_config, stations.size(), plan.visibility_channel_batch);
+  if (disk_bound > disk_limit) {
+    throw std::runtime_error("observables: epoch products may occupy up to " + std::to_string(disk_bound) +
+                             " bytes on disk, above observables.max_product_mib = " +
+                             std::to_string(o.max_product_mib) + " MiB; refused before writing (raise the explicit "
+                             "limit; resolution and channels are never reduced)");
+  }
+  // The plan peak already contains the resident owners (geometry, providers,
+  // accessor volume lane, forest estimator).
+  const std::uint64_t epoch_bytes = plan.peak_bytes;
   core::MemoryReservation reservation;
   if (governor != nullptr) {
     if (epoch_bytes > headroom) {
@@ -429,10 +512,15 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
           const auto segments = geometry.traceStraightRay(start, dir, los_length_code, plan.max_segments_per_sightline);
           report.segments += segments.size();
           ++report.sightlines;
+          // A04-04: exact capacities (the plan counts max_segments per list).
           std::vector<LineSegment> forest_segments;
           std::vector<LineSegment> hi_segments;
           std::vector<SzSegment> sz_segments;
           std::vector<DispersionSegment> dm_segments;
+          if (o.lyman_alpha_forest) forest_segments.reserve(segments.size());
+          if (o.hi_cube) hi_segments.reserve(segments.size());
+          if (o.sz_maps) sz_segments.reserve(segments.size());
+          if (o.dispersion_map) dm_segments.reserve(segments.size());
           for (const auto& seg : segments) {
             const std::size_t row = seg.cell_row;
             const double path = a * seg.length() * length_m;
@@ -658,6 +746,15 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
       if (!out) throw std::runtime_error("cannot write observables summary '" + summary_path + "'");
     }
     fs::rename(summary_path + ".partial", summary_path);
+    // A04-05: verify the ACTUAL staged bytes against the explicit quota.
+    std::uint64_t staged = 0U;
+    for (const auto& entry : fs::recursive_directory_iterator(epoch_dir)) {
+      if (entry.is_regular_file()) staged = add(staged, entry.file_size(), "staged bytes");
+    }
+    if (staged > disk_limit) {
+      throw std::runtime_error("observables: staged epoch occupies " + std::to_string(staged) +
+                               " bytes, above observables.max_product_mib (bound defect; epoch discarded)");
+    }
   } catch (...) {
     discardStaged();
     throw;

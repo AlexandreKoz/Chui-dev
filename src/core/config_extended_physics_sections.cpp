@@ -376,10 +376,10 @@ void validateExtendedPhysicsSectionsAfterNeutrinos(const SimulationConfig& confi
     long double bytes = values * 8.0L;
     const InstrumentsConfig& in = config.extended.instruments;
     if (in.enabled && o.hi_cube && in.backend == InstrumentBackendConfig::kDirectRime) {
-      // Stations are not known before the layout is read; the per-baseline
-      // visibility volume is checked again by the run-time plan. Here: the
-      // per-baseline volume times one baseline (lower bound, never accepted
-      // as the final size by the runtime).
+      // Stations are not known before the layout is read: this is a LOWER
+      // bound (one baseline). The authoritative check runs when the epoch
+      // starts with the actual station count (estimateObservableDiskBytes,
+      // A04-05) and the staged bytes are verified before publication.
       bytes += static_cast<long double>(in.time_steps) * o.hi_channels * 65.0L;
     }
     const long double limit = static_cast<long double>(o.max_product_mib) * 1048576.0L;
@@ -392,7 +392,8 @@ void validateExtendedPhysicsSectionsAfterNeutrinos(const SimulationConfig& confi
     requireSection(cosmological, "observables.lyman_alpha_forest needs a cosmological comoving run (Hubble velocity axis)");
     requireSection(o.forest_pixels >= 16U && (o.forest_pixels & (o.forest_pixels - 1U)) == 0U,
                    "observables.forest_pixels must be a power of two >= 16 (1-D flux power spectrum)");
-    requireSection(o.forest_pdf_bins >= 2U, "observables.forest_pdf_bins must be >= 2");
+    requireSection(o.forest_pdf_bins >= 2U && o.forest_pdf_bins <= 65536U,
+                   "observables.forest_pdf_bins must lie in [2, 65536] (A04-04: bounded estimator memory)");
   }
   if (o.hi_cube) {
     requireSection(o.hi_channels >= 1U && o.hi_channels <= 65536U, "observables.hi_channels must lie in [1, 65536]");

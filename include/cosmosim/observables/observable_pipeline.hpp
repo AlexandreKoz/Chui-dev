@@ -74,6 +74,8 @@ struct ObservableMemoryPlan {
   std::uint64_t row_batch_bytes = 0;           // streamed product buffers of one row batch
   std::uint64_t forest_power_bytes = 0;        // pass-2 read-back of one sightline + FFT
   std::uint64_t instrument_bytes = 0;          // visibility batch + sky batch (or OSKAR batch)
+  std::uint64_t estimator_bytes = 0;           // persistent forest ensemble estimator
+  std::uint64_t resident_bytes = 0;            // geometry + providers + accessor (all phases)
   std::uint64_t peak_bytes = 0;
 };
 
@@ -84,9 +86,27 @@ inline constexpr std::uint64_t k_observable_oskar_open_file_bytes = 65536U;
 // Throws core::MemoryAdmissionError-compatible std::runtime_error when even
 // one sightline row / one channel does not fit; std::overflow_error on
 // arithmetic overflow. Never reduces resolution or channel count.
+// Continuation (A04-04): `resident_bytes` are the epoch-long owners that
+// coexist with every phase (LeafGeometry construction peak, loaded provider
+// data such as the station layout, the science accessor volume lane); they
+// are added to each phase. The forest phase counts the read-back flux, the
+// FFT lane, result copies and the persistent ensemble estimator.
 [[nodiscard]] ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config,
                                                         std::uint64_t max_segments_per_sightline,
-                                                        std::uint64_t station_count, std::uint64_t budget_bytes);
+                                                        std::uint64_t station_count, std::uint64_t budget_bytes,
+                                                        std::uint64_t resident_bytes = 0U);
+
+// Continuation (A04-05): checked UPPER BOUND of the on-disk bytes of one epoch
+// for the actual station count and channel batching: FITS headers + padded
+// data units, the native visibility header (per-station Jones lines) and
+// every (time, channel batch) record including its per-baseline metadata,
+// the per-channel OSKAR sky/text products (<= 200 B per component line),
+// summary and manifest. Enforced against observables.max_product_mib before
+// any product is written; the staged bytes are verified again before
+// publication.
+[[nodiscard]] std::uint64_t estimateObservableDiskBytes(const core::SimulationConfig& config,
+                                                        std::uint64_t station_count,
+                                                        std::uint64_t channel_batch);
 
 class ObservablePipeline {
  public:
