@@ -2015,10 +2015,11 @@ void validateAmrTemporalBoundaryHistoryForRestart(const core::SimulationState& s
   }
 }
 
-void writeRadiationRestartGroup(hid_t root, const core::RadiationMomentSoa& rad) {
+void writeRadiationRestartGroup(hid_t root, const core::RadiationMomentSoa& rad,
+                                const char* parent_path = "/state", const char* group_name = "radiation") {
   if (!rad.isConsistent()) throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: inconsistent radiation state");
-  Hdf5Handle state_group(openOrCreateGroup(root, "/state"));
-  Hdf5Handle g(openOrCreateGroup(state_group.get(), "radiation"));
+  Hdf5Handle state_group(openOrCreateGroup(root, parent_path));
+  Hdf5Handle g(openOrCreateGroup(state_group.get(), group_name));
   writeScalarU32Attribute(g.get(), "schema_version", k_radiation_restart_group_schema);
   writeScalarStringAttribute(g.get(), "contract", rad.contract);
   writeScalarStringAttribute(g.get(), "spectral_profile", rad.spectral_profile);
@@ -2852,6 +2853,28 @@ void writeRestartDiagnosticsGroup(hid_t root, const RestartDiagnosticsSummary& d
 #endif
 
 }  // namespace
+
+// Continuation (F04): science export of the authoritative M1 moments. Same
+// datasets as the v27 restart group (records, spectral identity, four
+// moment lanes), written under `group_path` of a SCIENCE snapshot with the
+// science schema label chui_rt_science_moments_v1 and the explicit marker
+// that the restart authority remains /state/radiation of cosmosim_restart_v27.
+#if COSMOSIM_ENABLE_HDF5
+void writeRadiationScienceGroup(std::int64_t hdf5_file, const core::RadiationMomentSoa& rad,
+                                const std::string& parent_path, const std::string& group_name) {
+  const hid_t file = static_cast<hid_t>(hdf5_file);
+  writeRadiationRestartGroup(file, rad, parent_path.c_str(), group_name.c_str());
+  Hdf5Handle parent(openOrCreateGroup(file, parent_path.c_str()));
+  Hdf5Handle g(openOrCreateGroup(parent.get(), group_name.c_str()));
+  writeScalarStringAttribute(g.get(), "science_schema", "chui_rt_science_moments_v1");
+  writeScalarStringAttribute(g.get(), "ExactRestartAuthority", "false (use cosmosim_restart_v27 /state/radiation)");
+}
+#else
+void writeRadiationScienceGroup(std::int64_t, const core::RadiationMomentSoa&, const std::string&,
+                                const std::string&) {
+  throw std::runtime_error("radiation science export requires COSMOSIM_ENABLE_HDF5=ON");
+}
+#endif
 
 const RestartSchema& restartSchema() {
   static const RestartSchema schema{};

@@ -1,5 +1,8 @@
-// CHUI-EXT-PHYS-REF-v1 CR04-b spectral two-moment transport (corrective pass
-// 04, A01-12). Source only: NOT_RUN / NOT_QUALIFIED.
+// CHUI-EXT-PHYS-REF-v1 CR04-b spectral two-moment transport. Corrective pass
+// 04 (A01-12) rewritten in continuation v02 (A04-01..03): conservative
+// spatial moment kernel with no gas-work term, adiabatic/streaming work in
+// momentum space, donor flux-moment transport, governed preallocated
+// workspace and dry-run/commit atomicity. Source only: NOT_RUN / NOT_QUALIFIED.
 
 #include "cosmosim/cosmic_rays/cosmic_ray_spectral_two_moment.hpp"
 
@@ -16,7 +19,6 @@ constexpr double k_four_pi = 4.0 * k_pi;
 
 [[nodiscard]] double kineticOf(double p, double rest) { return (std::sqrt(1.0 + p * p) - 1.0) * rest; }
 
-// 16-point Gauss-Legendre on [-1, 1] (abscissae/weights, positive half).
 constexpr std::array<double, 8> k_gl16_x{0.0950125098376374, 0.2816035507792589, 0.4580167776572274,
                                          0.6178762444026438, 0.7554044083550030, 0.8656312023878318,
                                          0.9445750230732326, 0.9894009349916499};
@@ -24,7 +26,7 @@ constexpr std::array<double, 8> k_gl16_w{0.1894506104550685, 0.1826034150449236,
                                          0.1495959888165767, 0.1246289712555339, 0.0951585116824928,
                                          0.0622535239386479, 0.0271524594117541};
 
-// int_lo^hi g(p) dp with 4 panels of 16-point Gauss-Legendre in ln p.
+// int_lo^hi g(p) dp: 4 panels of 16-point Gauss-Legendre in ln p.
 template <class G>
 [[nodiscard]] double integrateLogP(double lo, double hi, const G& g) {
   const double l0 = std::log(lo);
@@ -35,19 +37,207 @@ template <class G>
     for (std::size_t i = 0; i < 8U; ++i) {
       for (const double sign : {-1.0, 1.0}) {
         const double p = std::exp(mid + 0.5 * width * sign * k_gl16_x[i]);
-        sum += 0.5 * width * k_gl16_w[i] * g(p) * p;  // dp = p dln p
+        sum += 0.5 * width * k_gl16_w[i] * g(p) * p;
       }
     }
   }
   return sum;
 }
 
-[[nodiscard]] std::uint64_t checkedProduct(std::uint64_t a, std::uint64_t b) {
+[[nodiscard]] std::uint64_t product(std::uint64_t a, std::uint64_t b) {
   return core::checkedMemoryBytesMultiply(a, b, "CR spectral two-moment bytes");
+}
+
+// ------------------------------------------------------------ grid helpers
+struct Topo {
+  const CrGrid& g;
+  [[nodiscard]] bool active(std::size_t a) const noexcept { return g.n[a] > 1U; }
+  // Neighbour index along axis a by step s (+1/-1). Periodic wraps;
+  // reflecting returns the cell itself across the wall (zero difference).
+  [[nodiscard]] std::size_t step(std::size_t c, std::size_t a, int s) const noexcept {
+    std::array<std::size_t, 3> ijk{c % g.n[0], (c / g.n[0]) % g.n[1], c / (g.n[0] * g.n[1])};
+    const std::size_t n = g.n[a];
+    if (s > 0) {
+      if (ijk[a] + 1U < n) {
+        ++ijk[a];
+      } else if (g.boundary == CrBoundary::kPeriodic) {
+        ijk[a] = 0U;
+      }
+    } else {
+      if (ijk[a] > 0U) {
+        --ijk[a];
+      } else if (g.boundary == CrBoundary::kPeriodic) {
+        ijk[a] = n - 1U;
+      }
+    }
+    return g.index(ijk[0], ijk[1], ijk[2]);
+  }
+  [[nodiscard]] bool wallFace(std::size_t c, std::size_t a) const noexcept {
+    const std::array<std::size_t, 3> ijk{c % g.n[0], (c / g.n[0]) % g.n[1], c / (g.n[0] * g.n[1])};
+    return g.boundary == CrBoundary::kReflecting && ijk[a] + 1U == g.n[a];
+  }
+};
+
+[[nodiscard]] double lane(std::span<const double> v, std::size_t c, double fallback = 0.0) {
+  return v.empty() ? fallback : v[c];
+}
+
+// Face gradient of scalar s at the + face of c along axis a (neighbour q):
+// normal difference and MC-limited transverse differences (Sharma & Hammett
+// 2007 limited form, as the CR02 kernel).
+[[nodiscard]] std::array<double, 3> faceGradient(const Topo& t, std::span<const double> s, std::size_t c,
+                                                 std::size_t q, std::size_t a) {
+  std::array<double, 3> g{0.0, 0.0, 0.0};
+  g[a] = (s[q] - s[c]) / t.g.dx[a];
+  for (std::size_t b = 0; b < 3U; ++b) {
+    if (b == a || !t.active(b)) continue;
+    const double dx = t.g.dx[b];
+    const double c1 = (s[t.step(c, b, +1)] - s[c]) / dx;
+    const double c2 = (s[c] - s[t.step(c, b, -1)]) / dx;
+    const double q1 = (s[t.step(q, b, +1)] - s[q]) / dx;
+    const double q2 = (s[q] - s[t.step(q, b, -1)]) / dx;
+    g[b] = mcLimiter(c1, c2, q1, q2);
+  }
+  return g;
+}
+
+[[nodiscard]] std::array<double, 3> unitField(const CrMediumView& m, std::size_t c, std::size_t q, double threshold,
+                                              bool& weak) {
+  std::array<double, 3> b{0.5 * (lane(m.bx, c) + lane(m.bx, q)), 0.5 * (lane(m.by, c) + lane(m.by, q)),
+                          0.5 * (lane(m.bz, c) + lane(m.bz, q))};
+  const double mag = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+  weak = !(mag > threshold) || mag == 0.0;
+  if (weak) return {0.0, 0.0, 0.0};
+  return {b[0] / mag, b[1] / mag, b[2] / mag};
+}
+
+struct MomentCoefficients {
+  CrDiffusionModel diffusion;
+  double reduced_speed = 0.0;
+  double cfl = 0.4;
+};
+
+// One moment M over dt (in place on m / f), spatial operator S only. The gas
+// force uses the (optional) per-cell phi lane; streaming direction uses the
+// gradient of the CR pressure lane (all bins stream in the same direction).
+// Returns false on negativity or a face-limit violation (outputs then
+// partially updated: callers use trial lanes only).
+[[nodiscard]] bool momentStep(const Topo& t, std::span<double> m, std::span<std::array<double, 3>> f,
+                              std::span<double> updated, const CrMediumView& medium, std::span<const double> pressure,
+                              std::span<const double> phi, const MomentCoefficients& k, double dt, CrGasExchange* gas,
+                              CrSpectralTwoMomentReport& report) {
+  const CrGrid& grid = t.g;
+  const std::size_t n = grid.cells();
+  double rate = 0.0;
+  for (std::size_t a = 0; a < 3U; ++a) {
+    if (t.active(a)) rate += k.reduced_speed / grid.dx[a];
+  }
+  const std::size_t substeps = std::max<std::size_t>(1U, static_cast<std::size_t>(std::ceil(dt * rate / k.cfl)));
+  const double h = dt / static_cast<double>(substeps);
+  const double cr2 = k.reduced_speed * k.reduced_speed;
+  const bool streaming = !medium.streaming_speed.empty() && !pressure.empty();
+  const std::array<std::span<const double>, 3> u{medium.ux, medium.uy, medium.uz};
+  for (std::size_t step = 0; step < substeps; ++step) {
+    // 1. Face fluxes: exact relaxation toward the frozen target (in place:
+    //    each face update reads only its own previous value and M).
+    for (std::size_t c = 0; c < n; ++c) {
+      for (std::size_t a = 0; a < 3U; ++a) {
+        if (!t.active(a)) {
+          f[c][a] = 0.0;
+          continue;
+        }
+        if (t.wallFace(c, a)) {
+          f[c][a] = 0.0;
+          continue;
+        }
+        const std::size_t q = t.step(c, a, +1);
+        bool weak = false;
+        const auto b = unitField(medium, c, q, k.diffusion.weak_field_threshold, weak);
+        const auto g = faceGradient(t, m, c, q, a);
+        double diffusive = 0.0;
+        double kappa_n = 0.0;
+        if (weak) {
+          kappa_n = k.diffusion.kappa_isotropic_weak;
+          diffusive = -kappa_n * g[a];
+        } else {
+          const double bg = b[0] * g[0] + b[1] * g[1] + b[2] * g[2];
+          diffusive = -k.diffusion.kappa_parallel * b[a] * bg -
+                      k.diffusion.kappa_perpendicular * (g[a] - b[a] * bg);
+          kappa_n = b[a] * b[a] * k.diffusion.kappa_parallel + (1.0 - b[a] * b[a]) * k.diffusion.kappa_perpendicular;
+        }
+        double v_st = 0.0;
+        if (streaming && !weak) {
+          const auto gp = faceGradient(t, pressure, c, q, a);
+          const double bgp = b[0] * gp[0] + b[1] * gp[1] + b[2] * gp[2];
+          const double vs = 0.5 * (medium.streaming_speed[c] + medium.streaming_speed[q]);
+          v_st = -vs * b[a] * (bgp > 0.0 ? 1.0 : (bgp < 0.0 ? -1.0 : 0.0));
+        }
+        const double w = 0.5 * (lane(u[a], c) + lane(u[a], q)) + v_st;
+        const double m_up = w > 0.0 ? m[c] : m[q];
+        const double f_eq = m_up * w;
+        const double f_target = f_eq + diffusive;
+        const double f_pre = f[c][a];
+        double f_post = f_target;
+        double avg_minus_eq = diffusive;  // F_avg - F_eq in the instantaneous limit
+        if (kappa_n > 0.0) {
+          const double x = h * cr2 / (3.0 * kappa_n);
+          f_post = f_target + (f_pre - f_target) * std::exp(-x);
+          const double avg_factor = x > 1.0e-12 ? -std::expm1(-x) / x : 1.0 - 0.5 * x;
+          avg_minus_eq = diffusive + (f_pre - f_target) * avg_factor;
+        }
+        f[c][a] = f_post;
+        report.max_speed_ratio = std::max(report.max_speed_ratio, std::abs(w) / k.reduced_speed);
+        if (gas != nullptr && !phi.empty()) {
+          // Gas force on the face: (phi/3) K^-1 (F_avg - F_eq); for K -> 0
+          // the perfectly coupled limit -(phi/3) grad_n M.
+          const double phi_face = 0.5 * (phi[c] + phi[q]);
+          const double impulse = kappa_n > 0.0 ? phi_face * h * avg_minus_eq / (3.0 * kappa_n)
+                                               : -phi_face * h * g[a] / 3.0;
+          const double energy = w * impulse;
+          std::array<std::vector<double>*, 3> mom{&gas->momentum_x, &gas->momentum_y, &gas->momentum_z};
+          (*mom[a])[c] += 0.5 * impulse;
+          (*mom[a])[q] += 0.5 * impulse;
+          gas->energy[c] += 0.5 * energy;
+          gas->energy[q] += 0.5 * energy;
+          report.gas_energy_gain += energy * grid.cellVolume();
+        }
+      }
+    }
+    // 2. Conservative moment update (no source term).
+    for (std::size_t c = 0; c < n; ++c) {
+      double div = 0.0;
+      for (std::size_t a = 0; a < 3U; ++a) {
+        if (!t.active(a)) continue;
+        const std::size_t lo = t.step(c, a, -1);
+        const bool wall_low = grid.boundary == CrBoundary::kReflecting && lo == c;
+        const double f_low = wall_low ? 0.0 : f[lo][a];
+        div += (f[c][a] - f_low) / grid.dx[a];
+      }
+      updated[c] = m[c] - h * div;
+      if (!(updated[c] >= 0.0) || !std::isfinite(updated[c])) return false;
+    }
+    std::copy(updated.begin(), updated.end(), m.begin());
+    ++report.substeps;
+  }
+  // Face limit |F| <= c_r max(M_c, M_q).
+  for (std::size_t c = 0; c < n; ++c) {
+    for (std::size_t a = 0; a < 3U; ++a) {
+      if (!t.active(a)) continue;
+      const std::size_t q = t.step(c, a, +1);
+      if (!std::isfinite(f[c][a]) ||
+          std::abs(f[c][a]) > k.reduced_speed * std::max(m[c], m[q]) * (1.0 + 1.0e-12) +
+                                  std::numeric_limits<double>::min()) {
+        return false;
+      }
+    }
+  }
+  ++report.moment_steps;
+  return true;
 }
 
 }  // namespace
 
+// ------------------------------------------------------------ settings/state
 CrDiffusionModel CrSpectralDiffusionLaw::at(double p) const {
   if (!(p > 0.0) || !(p_reference > 0.0) || kappa_reference < 0.0 || perpendicular_fraction < 0.0) {
     throw std::invalid_argument("CR spectral diffusion law needs p, p_reference > 0 and kappa >= 0");
@@ -83,14 +273,7 @@ CrSpectralTwoMomentState::CrSpectralTwoMomentState(CrMomentumGrid grid, CrSpectr
 }
 
 std::uint64_t CrSpectralTwoMomentState::bytesFor(std::size_t bins, std::size_t cells) {
-  return checkedProduct(checkedProduct(checkedProduct(bins, cells), 8U), sizeof(double));
-}
-
-std::uint64_t CrSpectralTwoMomentState::scratchBytesFor(std::size_t cells) {
-  // One bin at a time: the kernel scratch (1 + 3 lanes), the dry-run trial
-  // copies of both moments (2 x (1 + 3) lanes) and the per-bin gas exchange
-  // accumulator (4 lanes) -> 16 lanes x cells.
-  return checkedProduct(checkedProduct(cells, 16U), sizeof(double));
+  return product(product(product(bins, cells), 8U), sizeof(double));
 }
 
 std::span<double> CrSpectralTwoMomentState::number(std::size_t b) { return {m_number.data() + b * m_cells, m_cells}; }
@@ -140,50 +323,90 @@ double CrSpectralTwoMomentState::totalEnergy() const {
   return sum;
 }
 
-bool CrSpectralTwoMomentState::realizable() const {
+bool CrSpectralTwoMomentState::realizable(const CrGrid& grid) const {
+  if (grid.cells() != m_cells) return false;
+  const Topo t{grid};
   const double rest = crSpeciesRestEnergyJ(m_settings.spectrum.species);
-  const double c = m_settings.reduced_speed;
+  const double c_r = m_settings.reduced_speed;
   for (std::size_t b = 0; b < m_grid.bins(); ++b) {
-    for (std::size_t cell = 0; cell < m_cells; ++cell) {
-      const double n = m_number[b * m_cells + cell];
-      const double e = m_energy[b * m_cells + cell];
-      if (!crBinRealizable(m_grid.edges[b], m_grid.edges[b + 1U], n, e, rest)) return false;
+    const std::size_t base = b * m_cells;
+    for (std::size_t c = 0; c < m_cells; ++c) {
+      if (!crBinRealizable(m_grid.edges[b], m_grid.edges[b + 1U], m_number[base + c], m_energy[base + c], rest)) {
+        return false;
+      }
       for (std::size_t a = 0; a < 3U; ++a) {
-        if (!std::isfinite(m_number_flux[b * m_cells + cell][a]) ||
-            !std::isfinite(m_energy_flux[b * m_cells + cell][a])) {
+        if (!t.active(a)) continue;
+        const std::size_t q = t.step(c, a, +1);
+        const double limit_n = c_r * std::max(m_number[base + c], m_number[base + q]) * (1.0 + 1.0e-12);
+        const double limit_e = c_r * std::max(m_energy[base + c], m_energy[base + q]) * (1.0 + 1.0e-12);
+        if (!std::isfinite(m_number_flux[base + c][a]) || !std::isfinite(m_energy_flux[base + c][a]) ||
+            std::abs(m_number_flux[base + c][a]) > limit_n + std::numeric_limits<double>::min() ||
+            std::abs(m_energy_flux[base + c][a]) > limit_e + std::numeric_limits<double>::min()) {
           return false;
         }
       }
     }
   }
-  (void)c;  // face-flux limits are checked per step where neighbours are known
   return true;
+}
+
+// ------------------------------------------------------------ workspace
+std::uint64_t CrSpectralWorkspace::bytesFor(std::size_t cells, std::size_t bins) {
+  const std::uint64_t lanes = product(product(cells, k_cell_lanes), sizeof(double));
+  // per-bin kappa momenta (2 x bins) + per-cell spectra (cell_a 8 x bins,
+  // cell_b 16 x bins: own cell + neighbour) = 26 x bins doubles.
+  const std::uint64_t per_bin = product(product(bins, 26U), sizeof(double));
+  return core::checkedMemoryBytesAdd(lanes, per_bin, "CR spectral workspace");
+}
+
+CrSpectralWorkspace::CrSpectralWorkspace(std::size_t n_cells, std::size_t n_bins, core::MemoryGovernor* governor)
+    : cells(n_cells), bins(n_bins) {
+  const std::uint64_t bytes = bytesFor(n_cells, n_bins);
+  if (governor != nullptr) {
+    reservation = governor->reserve(core::MemoryClass::kScratchArena, bytes, "cosmic_ray_spectral_workspace");
+  }
+  trial_n.assign(n_cells, 0.0);
+  trial_e.assign(n_cells, 0.0);
+  updated.assign(n_cells, 0.0);
+  force_scale.assign(n_cells, 0.0);
+  pressure.assign(n_cells, 0.0);
+  rate.assign(n_cells, 0.0);
+  trial_fn.assign(n_cells, {0.0, 0.0, 0.0});
+  trial_fe.assign(n_cells, {0.0, 0.0, 0.0});
+  kappa_momentum_n.assign(n_bins, 0.0);
+  kappa_momentum_e.assign(n_bins, 0.0);
+  cell_a.assign(8U * n_bins, 0.0);
+  cell_b.assign(16U * n_bins, 0.0);
+  if (reservation.pending()) reservation.commit();
 }
 
 namespace {
 
-// |F| <= c_r max(M_left, M_right) on every + face (periodic/reflecting grid).
-[[nodiscard]] bool fluxLimited(const CrGrid& grid, std::span<const double> m,
-                               std::span<const std::array<double, 3>> f, double c_r) {
-  for (std::size_t k = 0; k < grid.n[2]; ++k) {
-    for (std::size_t j = 0; j < grid.n[1]; ++j) {
-      for (std::size_t i = 0; i < grid.n[0]; ++i) {
-        const std::size_t c = grid.index(i, j, k);
-        const std::array<std::size_t, 3> idx{i, j, k};
-        for (std::size_t a = 0; a < 3U; ++a) {
-          std::array<std::size_t, 3> r = idx;
-          r[a] = (idx[a] + 1U) % grid.n[a];
-          const double bound = c_r * std::max(m[c], m[grid.index(r[0], r[1], r[2])]) * (1.0 + 1.0e-12);
-          if (std::abs(f[c][a]) > bound + std::numeric_limits<double>::min()) return false;
-        }
-      }
-    }
+void requireWorkspace(const CrSpectralWorkspace& ws, const CrSpectralTwoMomentState& state, const CrGrid& grid) {
+  if (grid.cells() != state.cells() || ws.cells != state.cells() || ws.bins != state.bins()) {
+    throw std::invalid_argument("CR spectral workspace/grid/state sizes differ");
   }
-  return true;
+  if (grid.boundary == CrBoundary::kOutflow) throw std::invalid_argument("CR spectral transport refuses outflow");
 }
 
-// Bin-level representative momenta of the number and energy moments from the
-// domain-aggregated reconstruction (declared finite-bin-width assignment).
+void requireGas(const CrGasExchange* gas, std::size_t cells) {
+  if (gas == nullptr) return;
+  if (gas->energy.size() != cells || gas->momentum_x.size() != cells || gas->momentum_y.size() != cells ||
+      gas->momentum_z.size() != cells) {
+    throw std::invalid_argument("CR spectral gas exchange accumulators must have one entry per cell");
+  }
+}
+
+// Total CR pressure per cell (all bins) into ws.pressure.
+void fillPressure(const CrSpectralTwoMomentState& state, CrSpectralWorkspace& ws) {
+  std::fill(ws.pressure.begin(), ws.pressure.end(), 0.0);
+  for (std::size_t b = 0; b < state.bins(); ++b) {
+    for (std::size_t c = 0; c < state.cells(); ++c) ws.pressure[c] += state.binPressure(b, c);
+  }
+}
+
+// Representative momenta of the number and energy moments of bin b
+// (domain-aggregated reconstruction; declared finite-bin-width assignment).
 [[nodiscard]] std::array<double, 2> representativeMomenta(const CrSpectralTwoMomentState& state, std::size_t b) {
   const double lo = state.grid().edges[b];
   const double hi = state.grid().edges[b + 1U];
@@ -203,193 +426,261 @@ namespace {
   return {num_w > 0.0 ? num_p / num_w : std::sqrt(lo * hi), en_w > 0.0 ? en_p / en_w : std::sqrt(lo * hi)};
 }
 
-// Effective enthalpy index of the bin's energy moment: 1 + P_b / E_b
-// (energy-weighted over cells; exact for a cell-independent slope).
-[[nodiscard]] double binGamma(const CrSpectralTwoMomentState& state, std::size_t b) {
-  double p_sum = 0.0;
-  double e_sum = 0.0;
-  for (std::size_t cell = 0; cell < state.cells(); ++cell) {
-    const double e = state.energy(b)[cell];
-    if (e <= 0.0) continue;
-    p_sum += state.binPressure(b, cell);
-    e_sum += e;
+}  // namespace
+
+bool advanceSpectralTwoMomentSpatial(const CrGrid& grid, CrSpectralTwoMomentState& state, const CrMediumView& medium,
+                                     double dt, CrSpectralWorkspace& ws, CrSpectralTwoMomentReport& report,
+                                     CrGasExchange* gas) {
+  requireWorkspace(ws, state, grid);
+  requireGas(gas, state.cells());
+  if (!(dt > 0.0)) throw std::invalid_argument("CR spectral step needs dt > 0");
+  const Topo t{grid};
+  const std::size_t nb = state.bins();
+  const std::size_t nc = state.cells();
+  const double rest = crSpeciesRestEnergyJ(state.settings().spectrum.species);
+  for (std::size_t b = 0; b < nb; ++b) {
+    const auto momenta = representativeMomenta(state, b);
+    ws.kappa_momentum_n[b] = momenta[0];
+    ws.kappa_momentum_e[b] = momenta[1];
   }
-  return e_sum > 0.0 ? 1.0 + p_sum / e_sum : 4.0 / 3.0;
+  fillPressure(state, ws);  // streaming direction: grad of the total CR pressure (opening state)
+  const auto coefficients = [&](double p) {
+    MomentCoefficients k;
+    k.diffusion = state.settings().diffusion.at(p);
+    k.reduced_speed = state.settings().reduced_speed;
+    k.cfl = state.settings().cfl;
+    return k;
+  };
+  const auto fill_phi = [&](std::size_t b) {
+    for (std::size_t c = 0; c < nc; ++c) {
+      const double e = state.energy(b)[c];
+      ws.force_scale[c] = e > 0.0 ? 3.0 * state.binPressure(b, c) / e : 0.0;
+    }
+  };
+  // Phase 1: dry run of every bin and both moments into trial lanes; pair
+  // realizability per bin. Nothing outside the workspace changes.
+  CrSpectralTwoMomentReport dry{};
+  for (std::size_t b = 0; b < nb; ++b) {
+    std::copy(state.number(b).begin(), state.number(b).end(), ws.trial_n.begin());
+    std::copy(state.numberFlux(b).begin(), state.numberFlux(b).end(), ws.trial_fn.begin());
+    std::copy(state.energy(b).begin(), state.energy(b).end(), ws.trial_e.begin());
+    std::copy(state.energyFlux(b).begin(), state.energyFlux(b).end(), ws.trial_fe.begin());
+    if (!momentStep(t, ws.trial_n, ws.trial_fn, ws.updated, medium, ws.pressure, {},
+                    coefficients(ws.kappa_momentum_n[b]), dt, nullptr, dry) ||
+        !momentStep(t, ws.trial_e, ws.trial_fe, ws.updated, medium, ws.pressure, {},
+                    coefficients(ws.kappa_momentum_e[b]), dt, nullptr, dry)) {
+      return false;
+    }
+    for (std::size_t c = 0; c < nc; ++c) {
+      if (!crBinRealizable(state.grid().edges[b], state.grid().edges[b + 1U], ws.trial_n[c], ws.trial_e[c], rest)) {
+        return false;
+      }
+    }
+  }
+  // Phase 2: deterministic recomputation with gas bookkeeping, then commit.
+  // Same arithmetic on the same opening values, no allocation: it cannot
+  // fail where the dry run succeeded (logic_error otherwise).
+  for (std::size_t b = 0; b < nb; ++b) {
+    fill_phi(b);
+    std::copy(state.number(b).begin(), state.number(b).end(), ws.trial_n.begin());
+    std::copy(state.numberFlux(b).begin(), state.numberFlux(b).end(), ws.trial_fn.begin());
+    std::copy(state.energy(b).begin(), state.energy(b).end(), ws.trial_e.begin());
+    std::copy(state.energyFlux(b).begin(), state.energyFlux(b).end(), ws.trial_fe.begin());
+    if (!momentStep(t, ws.trial_n, ws.trial_fn, ws.updated, medium, ws.pressure, {},
+                    coefficients(ws.kappa_momentum_n[b]), dt, nullptr, report) ||
+        !momentStep(t, ws.trial_e, ws.trial_fe, ws.updated, medium, ws.pressure, ws.force_scale,
+                    coefficients(ws.kappa_momentum_e[b]), dt, gas, report)) {
+      throw std::logic_error("CR spectral two-moment: commit recomputation diverged from the dry run");
+    }
+    std::copy(ws.trial_n.begin(), ws.trial_n.end(), state.number(b).begin());
+    std::copy(ws.trial_fn.begin(), ws.trial_fn.end(), state.numberFlux(b).begin());
+    std::copy(ws.trial_e.begin(), ws.trial_e.end(), state.energy(b).begin());
+    std::copy(ws.trial_fe.begin(), ws.trial_fe.end(), state.energyFlux(b).begin());
+  }
+  return true;
 }
 
-// One moment of one bin: copy into scratch, advance; optionally write back.
-[[nodiscard]] bool stepMoment(const CrGrid& grid, std::span<double> moment, std::span<std::array<double, 3>> flux,
-                              const CrMediumView& medium, const CrTwoMomentSettings& settings, double dt,
-                              bool write_back, CrTwoMomentReport& report, CrGasExchange* gas,
-                              CrTwoMomentState& scratch) {
-  scratch.e.assign(moment.begin(), moment.end());
-  scratch.f.assign(flux.begin(), flux.end());
-  if (!advanceTwoMoment(grid, scratch, medium, settings, dt, report, gas)) return false;
-  for (const double v : scratch.e) {
-    if (!(v >= 0.0) || !std::isfinite(v)) return false;
+namespace {
+
+// Momentum rate A per cell: -(div u)/3 + (v_st . grad P)/(3P), with
+// v_st . grad P = -v_s |b . grad P| (streaming down the gradient) -> loss.
+void fillMomentumRates(const Topo& t, const CrMediumView& m, CrSpectralWorkspace& ws) {
+  const CrGrid& grid = t.g;
+  const std::array<std::span<const double>, 3> u{m.ux, m.uy, m.uz};
+  for (std::size_t c = 0; c < grid.cells(); ++c) {
+    double div_u = 0.0;
+    std::array<double, 3> gp{0.0, 0.0, 0.0};
+    for (std::size_t a = 0; a < 3U; ++a) {
+      if (!t.active(a)) continue;
+      const std::size_t hi = t.step(c, a, +1);
+      const std::size_t lo = t.step(c, a, -1);
+      // Reflecting walls mirror the normal velocity (zero normal u at the
+      // wall); periodic wraps. Central differences over 2 dx.
+      const double u_hi = (grid.boundary == CrBoundary::kReflecting && hi == c) ? -lane(u[a], c) : lane(u[a], hi);
+      const double u_lo = (grid.boundary == CrBoundary::kReflecting && lo == c) ? -lane(u[a], c) : lane(u[a], lo);
+      div_u += (u_hi - u_lo) / (2.0 * grid.dx[a]);
+      gp[a] = (ws.pressure[hi] - ws.pressure[lo]) / (2.0 * grid.dx[a]);
+    }
+    double a_st = 0.0;
+    if (!m.streaming_speed.empty() && ws.pressure[c] > 0.0) {
+      const std::array<double, 3> b{lane(m.bx, c), lane(m.by, c), lane(m.bz, c)};
+      const double mag = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+      if (mag > 0.0) {
+        const double bgp = (b[0] * gp[0] + b[1] * gp[1] + b[2] * gp[2]) / mag;
+        a_st = -m.streaming_speed[c] * std::abs(bgp) / (3.0 * ws.pressure[c]);
+      }
+    }
+    ws.rate[c] = -div_u / 3.0 + a_st;
   }
-  if (!fluxLimited(grid, scratch.e, scratch.f, settings.reduced_speed)) return false;
-  if (write_back) {
-    std::copy(scratch.e.begin(), scratch.e.end(), moment.begin());
-    std::copy(scratch.f.begin(), scratch.f.end(), flux.begin());
+}
+
+struct CellOutcome {
+  double number_lost_low = 0.0, number_lost_high = 0.0, energy_lost_low = 0.0, energy_lost_high = 0.0, work = 0.0;
+  std::uint64_t clamped = 0U;
+};
+
+// New (N, E, F^N, F^E) of every bin of cell c into out[8 * nb] with layout
+// [N | E | FN0 FN1 FN2 | FE0 FE1 FE2] blocks of nb. Uses scratch[8 * nb].
+// Returns false if any bin becomes unrealizable.
+[[nodiscard]] bool cellMomentum(const CrSpectralTwoMomentState& state, std::size_t c, double a_coeff, double c_coeff,
+                                double dt, std::span<double> scratch, std::span<double> out, CellOutcome& outcome) {
+  const CrMomentumGrid& grid = state.grid();
+  const std::size_t nb = grid.bins();
+  const double rest = crSpeciesRestEnergyJ(state.settings().spectrum.species);
+  const CrMomentumRate rate{a_coeff, c_coeff};
+  // scratch layout: phi_n[nb+1] | phi_e[nb+1] | q[nb] | f0[nb] | work[nb]
+  std::span<double> phi_n = scratch.subspan(0, nb + 1U);
+  std::span<double> phi_e = scratch.subspan(nb + 1U, nb + 1U);
+  std::span<double> q = scratch.subspan(2U * nb + 2U, nb);
+  std::span<double> f0 = scratch.subspan(3U * nb + 2U, nb);
+  std::span<double> work = scratch.subspan(4U * nb + 2U, nb);
+  for (std::size_t b = 0; b < nb; ++b) {
+    const CrPowerLawBin bin = state.reconstruct(b, c);
+    if (!bin.realizable) return false;
+    if (bin.clamped) ++outcome.clamped;
+    q[b] = bin.q;
+    f0[b] = bin.f0;
   }
+  const auto f_in = [&](std::size_t b, double p) { return f0[b] * std::pow(p / grid.edges[b], -q[b]); };
+  for (std::size_t e = 0; e <= nb; ++e) {
+    const double p = grid.edges[e];
+    const double a = rate(p);
+    double f_up = 0.0;
+    if (a < 0.0 && e < nb) f_up = f_in(e, p);       // downward from the bin above
+    if (a > 0.0 && e > 0U) f_up = f_in(e - 1U, p);  // upward from the bin below
+    phi_n[e] = k_four_pi * p * p * f_up * a;
+    phi_e[e] = kineticOf(p, rest) * phi_n[e];
+  }
+  for (std::size_t b = 0; b < nb; ++b) {
+    const double lo = grid.edges[b];
+    const double hi = grid.edges[b + 1U];
+    work[b] = f0[b] > 0.0 ? k_four_pi * integrateLogP(lo, hi, [&](double p) {
+                return p * p * f_in(b, p) * rest * p / std::sqrt(1.0 + p * p) * rate(p);
+              })
+                          : 0.0;
+  }
+  // Donor drift ratio of bin b for moment lanes (0 for an empty donor).
+  const auto drift = [&](std::size_t b, std::size_t axis, bool energy) {
+    const double m = energy ? state.energy(b)[c] : state.number(b)[c];
+    if (!(m > 0.0)) return 0.0;
+    const double f = energy ? state.energyFlux(b)[c][axis] : state.numberFlux(b)[c][axis];
+    return f / m;
+  };
+  for (std::size_t b = 0; b < nb; ++b) {
+    const double n_new = state.number(b)[c] + dt * (phi_n[b] - phi_n[b + 1U]);
+    const double e_new = state.energy(b)[c] + dt * (phi_e[b] - phi_e[b + 1U] + work[b]);
+    if (!crBinRealizable(grid.edges[b], grid.edges[b + 1U], n_new, e_new, rest)) return false;
+    out[b] = n_new;
+    out[nb + b] = e_new;
+    // Donor transport of the flux moments through the bin edges: edge e
+    // carries Phi(e) with the drift of its upwind (donor) bin.
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      const auto edge_flux = [&](std::size_t e, bool energy) {
+        const double phi = energy ? phi_e[e] : phi_n[e];
+        if (phi == 0.0) return 0.0;
+        const double a = rate(grid.edges[e]);
+        // donor: below the edge for upward flow, above for downward flow
+        if (a > 0.0) return e > 0U ? phi * drift(e - 1U, axis, energy) : 0.0;
+        return e < nb ? phi * drift(e, axis, energy) : 0.0;
+      };
+      const double fn = state.numberFlux(b)[c][axis] + dt * (edge_flux(b, false) - edge_flux(b + 1U, false));
+      const double fe = state.energyFlux(b)[c][axis] + dt * (edge_flux(b, true) - edge_flux(b + 1U, true) +
+                                                             work[b] * drift(b, axis, true));
+      if (!std::isfinite(fn) || !std::isfinite(fe)) return false;
+      out[(2U + axis) * nb + b] = fn;
+      out[(5U + axis) * nb + b] = fe;
+    }
+  }
+  if (phi_n[0] < 0.0) {
+    outcome.number_lost_low -= phi_n[0] * dt;
+    outcome.energy_lost_low -= phi_e[0] * dt;
+  }
+  if (phi_n[nb] > 0.0) {
+    outcome.number_lost_high += phi_n[nb] * dt;
+    outcome.energy_lost_high += phi_e[nb] * dt;
+  }
+  for (std::size_t b = 0; b < nb; ++b) outcome.work += dt * work[b];
   return true;
 }
 
 }  // namespace
 
-bool advanceSpectralTwoMomentSpatial(const CrGrid& grid, CrSpectralTwoMomentState& state, const CrMediumView& medium,
-                                     double dt, CrSpectralTwoMomentReport& report, CrGasExchange* gas) {
-  if (grid.cells() != state.cells()) throw std::invalid_argument("CR spectral grid differs from the state");
-  if (grid.boundary == CrBoundary::kOutflow) throw std::invalid_argument("CR spectral transport refuses outflow");
+bool advanceSpectralTwoMomentMomentum(const CrGrid& grid, CrSpectralTwoMomentState& state, const CrMediumView& medium,
+                                      std::span<const double> radiative, double dt, CrSpectralWorkspace& ws,
+                                      CrSpectralLedger& ledger) {
+  requireWorkspace(ws, state, grid);
+  if (!radiative.empty() && radiative.size() != state.cells()) {
+    throw std::invalid_argument("CR radiative coefficients must have one entry per cell");
+  }
+  if (!(dt > 0.0)) throw std::invalid_argument("CR momentum step needs dt > 0");
+  const Topo t{grid};
   const std::size_t nb = state.bins();
-  const double rest = crSpeciesRestEnergyJ(state.settings().spectrum.species);
-  if (gas != nullptr && gas->energy.size() != state.cells()) gas->resize(state.cells());
-  CrTwoMomentState scratch;
-  scratch.e.reserve(state.cells());
-  scratch.f.reserve(state.cells());
-  // Per-bin coefficients from the ACCEPTED opening state (frozen over dt).
-  std::vector<CrTwoMomentSettings> number_settings(nb);
-  std::vector<CrTwoMomentSettings> energy_settings(nb);
-  for (std::size_t b = 0; b < nb; ++b) {
-    const auto momenta = representativeMomenta(state, b);
-    CrTwoMomentSettings base;
-    base.reduced_speed = state.settings().reduced_speed;
-    base.cfl = state.settings().cfl;
-    number_settings[b] = base;
-    number_settings[b].gamma_cr = 1.0;  // F^N_eq = N (u + v_st): no enthalpy term
-    number_settings[b].diffusion = state.settings().diffusion.at(momenta[0]);
-    energy_settings[b] = base;
-    energy_settings[b].gamma_cr = binGamma(state, b);
-    energy_settings[b].diffusion = state.settings().diffusion.at(momenta[1]);
-  }
-  // Phase 1 (dry run): every bin and moment must succeed and remain
-  // realizable; nothing is written. Phase 2 recomputes deterministically and
-  // writes. The state is therefore untouched on refusal without a second
-  // canonical copy (bounded scratch: one moment of one bin).
-  for (int phase = 0; phase < 2; ++phase) {
-    const bool write = phase == 1;
-    CrGasExchange local_gas;
-    if (gas != nullptr && write) local_gas.resize(state.cells());
-    for (std::size_t b = 0; b < nb; ++b) {
-      CrTwoMomentReport r_n;
-      CrTwoMomentReport r_e;
-      if (!write) {
-        // Trial bins must also be pairwise realizable AFTER both moments
-        // moved: evaluate both into scratch copies of the bin only.
-        std::vector<double> trial_n(state.number(b).begin(), state.number(b).end());
-        std::vector<std::array<double, 3>> trial_fn(state.numberFlux(b).begin(), state.numberFlux(b).end());
-        if (!stepMoment(grid, trial_n, trial_fn, medium, number_settings[b], dt, true, r_n, nullptr, scratch)) {
-          return false;
-        }
-        std::vector<double> trial_e(state.energy(b).begin(), state.energy(b).end());
-        std::vector<std::array<double, 3>> trial_fe(state.energyFlux(b).begin(), state.energyFlux(b).end());
-        if (!stepMoment(grid, trial_e, trial_fe, medium, energy_settings[b], dt, true, r_e, nullptr, scratch)) {
-          return false;
-        }
-        for (std::size_t cell = 0; cell < state.cells(); ++cell) {
-          if (!crBinRealizable(state.grid().edges[b], state.grid().edges[b + 1U], trial_n[cell], trial_e[cell],
-                               rest)) {
-            return false;
-          }
-        }
-        continue;
-      }
-      if (!stepMoment(grid, state.number(b), state.numberFlux(b), medium, number_settings[b], dt, true, r_n, nullptr,
-                      scratch) ||
-          !stepMoment(grid, state.energy(b), state.energyFlux(b), medium, energy_settings[b], dt, true, r_e,
-                      gas != nullptr ? &local_gas : nullptr, scratch)) {
-        // Deterministic recomputation of a successful dry run cannot fail.
-        throw std::logic_error("CR spectral two-moment: phase-2 recomputation diverged from the dry run");
-      }
-      report.bin_steps += 2U;
-      report.substeps += r_n.substeps + r_e.substeps;
-      report.gas_energy_gain += r_e.gas_energy_gain;
-      report.max_speed_ratio = std::max({report.max_speed_ratio, r_n.max_speed_ratio, r_e.max_speed_ratio});
-      if (gas != nullptr) {
-        for (std::size_t cell = 0; cell < state.cells(); ++cell) {
-          gas->momentum_x[cell] += local_gas.momentum_x[cell];
-          gas->momentum_y[cell] += local_gas.momentum_y[cell];
-          gas->momentum_z[cell] += local_gas.momentum_z[cell];
-          gas->energy[cell] += local_gas.energy[cell];
-          local_gas.momentum_x[cell] = 0.0;
-          local_gas.momentum_y[cell] = 0.0;
-          local_gas.momentum_z[cell] = 0.0;
-          local_gas.energy[cell] = 0.0;
-        }
-      }
-    }
-  }
-  return true;
-}
-
-bool advanceSpectralTwoMomentMomentum(CrSpectralTwoMomentState& state, std::size_t cell, const CrMomentumRate& rate,
-                                      double dt, CrSpectralLedger& ledger) {
-  const CrMomentumGrid& grid = state.grid();
-  const std::size_t nb = grid.bins();
-  const double rest = crSpeciesRestEnergyJ(state.settings().spectrum.species);
-  std::vector<CrPowerLawBin> recon(nb);
-  for (std::size_t b = 0; b < nb; ++b) {
-    recon[b] = state.reconstruct(b, cell);
-    if (!recon[b].realizable) return false;
-    if (recon[b].clamped) ++ledger.clamped_slopes;
-  }
-  const auto f_in_bin = [&](std::size_t b, double p) {
-    return recon[b].f0 * std::pow(p / grid.edges[b], -recon[b].q);
-  };
-  std::vector<double> phi_n(nb + 1U, 0.0);
-  std::vector<double> phi_e(nb + 1U, 0.0);
-  for (std::size_t e = 0; e <= nb; ++e) {
-    const double p = grid.edges[e];
-    const double a = rate(p);
-    double f_up = 0.0;
-    if (a < 0.0 && e < nb) f_up = f_in_bin(e, p);
-    if (a > 0.0 && e > 0U) f_up = f_in_bin(e - 1U, p);
-    phi_n[e] = k_four_pi * p * p * f_up * a;
-    phi_e[e] = kineticOf(p, rest) * phi_n[e];
-  }
-  std::vector<double> new_n(nb);
-  std::vector<double> new_e(nb);
-  double work_total = 0.0;
-  for (std::size_t b = 0; b < nb; ++b) {
-    const double lo = grid.edges[b];
-    const double hi = grid.edges[b + 1U];
-    const double work = recon[b].f0 > 0.0
-        ? k_four_pi * integrateLogP(lo, hi, [&](double p) {
-            return p * p * f_in_bin(b, p) * rest * p / std::sqrt(1.0 + p * p) * rate(p);
-          })
-        : 0.0;
-    new_n[b] = state.number(b)[cell] + dt * (phi_n[b] - phi_n[b + 1U]);
-    new_e[b] = state.energy(b)[cell] + dt * (phi_e[b] - phi_e[b + 1U] + work);
-    work_total += dt * work;
-    if (!crBinRealizable(lo, hi, new_n[b], new_e[b], rest)) return false;
-  }
-  // Conservative flux remap: the drift velocity F^M / M of each bin is
-  // preserved, so the flux moves with its particles; an emptied bin loses its
-  // flux. (Face-normal fluxes are rescaled per cell with the cell's moment
-  // ratio; the face limit |F| <= c_r max(M) is preserved for ratios <= 1 and
-  // re-checked by the next spatial step otherwise.)
-  for (std::size_t b = 0; b < nb; ++b) {
-    const double old_n = state.number(b)[cell];
-    const double old_e = state.energy(b)[cell];
-    const double sn = old_n > 0.0 ? new_n[b] / old_n : 0.0;
-    const double se = old_e > 0.0 ? new_e[b] / old_e : 0.0;
+  const std::size_t nc = state.cells();
+  fillPressure(state, ws);
+  fillMomentumRates(t, medium, ws);
+  std::span<double> scratch(ws.cell_a.data(), 8U * nb);
+  std::span<double> own(ws.cell_b.data(), 8U * nb);
+  std::span<double> other(ws.cell_b.data() + 8U * nb, 8U * nb);
+  const double c_r = state.settings().reduced_speed;
+  // Pass 1+2 (validation, no mutation): every cell realizable and every face
+  // limit satisfied with BOTH cells' new moments (neighbours recomputed).
+  for (std::size_t c = 0; c < nc; ++c) {
+    CellOutcome ignored;
+    if (!cellMomentum(state, c, ws.rate[c], lane(radiative, c), dt, scratch, own, ignored)) return false;
     for (std::size_t a = 0; a < 3U; ++a) {
-      state.numberFlux(b)[cell][a] *= sn;
-      state.energyFlux(b)[cell][a] *= se;
+      if (!t.active(a)) continue;
+      const std::size_t q = t.step(c, a, +1);
+      if (!cellMomentum(state, q, ws.rate[q], lane(radiative, q), dt, scratch, other, ignored)) return false;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const double limit_n = c_r * std::max(own[b], other[b]) * (1.0 + 1.0e-12) + std::numeric_limits<double>::min();
+        const double limit_e =
+            c_r * std::max(own[nb + b], other[nb + b]) * (1.0 + 1.0e-12) + std::numeric_limits<double>::min();
+        if (std::abs(own[(2U + a) * nb + b]) > limit_n || std::abs(own[(5U + a) * nb + b]) > limit_e) return false;
+      }
     }
-    state.number(b)[cell] = new_n[b];
-    state.energy(b)[cell] = new_e[b];
   }
-  if (phi_n[0] < 0.0) {
-    ledger.number_lost_low -= phi_n[0] * dt;
-    ledger.energy_lost_low -= phi_e[0] * dt;
+  // Pass 3: commit (cell-local operator: a committed cell never feeds another
+  // cell's update; deterministic recomputation cannot fail).
+  CellOutcome total;
+  for (std::size_t c = 0; c < nc; ++c) {
+    if (!cellMomentum(state, c, ws.rate[c], lane(radiative, c), dt, scratch, own, total)) {
+      throw std::logic_error("CR spectral momentum commit diverged from validation");
+    }
+    for (std::size_t b = 0; b < nb; ++b) {
+      state.number(b)[c] = own[b];
+      state.energy(b)[c] = own[nb + b];
+      for (std::size_t a = 0; a < 3U; ++a) {
+        state.numberFlux(b)[c][a] = own[(2U + a) * nb + b];
+        state.energyFlux(b)[c][a] = own[(5U + a) * nb + b];
+      }
+    }
   }
-  if (phi_n[nb] > 0.0) {
-    ledger.number_lost_high += phi_n[nb] * dt;
-    ledger.energy_lost_high += phi_e[nb] * dt;
-  }
-  ledger.work += work_total;
+  ledger.number_lost_low += total.number_lost_low;
+  ledger.number_lost_high += total.number_lost_high;
+  ledger.energy_lost_low += total.energy_lost_low;
+  ledger.energy_lost_high += total.energy_lost_high;
+  ledger.work += total.work;
+  ledger.clamped_slopes += total.clamped;
   return true;
 }
 

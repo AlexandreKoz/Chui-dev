@@ -479,6 +479,23 @@ void testObservableMemoryPlan() {
     overflow = true;
   }
   CHUI_REQUIRE(overflow);
+  // A04-05: the disk bound uses the actual stations: 512 stations x 2048
+  // channels x 100 integrations of native visibilities exceed 1.5 TiB, far
+  // above the 64 GiB default quota, although the cube itself is small.
+  cosmosim::core::SimulationConfig radio;
+  radio.extended.observables.enabled = true;
+  radio.extended.observables.sightlines_per_side = 64;
+  radio.extended.observables.hi_cube = true;
+  radio.extended.observables.hi_channels = 2048;
+  radio.extended.instruments.enabled = true;
+  radio.extended.instruments.backend = cosmosim::core::InstrumentBackendConfig::kDirectRime;
+  radio.extended.instruments.time_steps = 100;
+  const std::uint64_t bytes = o::estimateObservableDiskBytes(radio, 512, 256);
+  CHUI_REQUIRE(bytes > 130816ULL * 2048ULL * 100ULL * 65ULL);
+  CHUI_REQUIRE(bytes > 65536ULL * 1048576ULL);
+  // Resident owners are added to every phase.
+  const auto with_resident = o::planObservableMemory(config, 1024, 0, std::numeric_limits<std::uint64_t>::max(), 12345U);
+  CHUI_REQUIRE(with_resident.peak_bytes == unlimited.peak_bytes + 12345U);
 }
 
 }  // namespace

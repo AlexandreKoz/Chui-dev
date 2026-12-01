@@ -214,12 +214,14 @@ RtBhAgnSourceBridge::RtBhAgnSourceBridge(const core::SimulationConfig& config, c
     rs.coupling.radiation_constant_code = physics::k_radiation_constant_si / energy_density_si_per_code;
     rs.coupling.length_cm_per_code = length_cm;
     rs.coupling.energy_density_cgs_per_code = energy_density_si_per_code * 10.0;
+    rs.coupling.time_s_per_code = units.timeSiPerCode();  // F02 photon-conserving rates
     rs.coupling.density_cgs_per_code = units.densityCodeToCgs(1.0);
     rs.coupling.relative_tolerance = p.rt.newton_relative_tolerance;
     rs.coupling.max_iterations = p.rt.newton_max_iterations;
     rs.transport.riemann = p.rt.riemann_solver;
     rs.transport.reconstruction = p.rt.reconstruction;
     rs.transport.boundary = p.rt.boundary;
+    rs.transport.mpi = &mpi;  // F01 distributed halo/reflux (single rank: no-op)
     rs.transport.domain_extent_comoving = box;
     rs.transport.c_hat_code = rs.coupling.c_hat_code;
     if (p.rt.opacity_model == core::RtOpacityModelConfig::kConstantReference && rs.spectrum.grey) {
@@ -440,6 +442,13 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
           state, *m_stellar_table, m_radiation->settings().spectrum, sin, frame, m_box, rin.sources);
     }
     report.radiation = m_radiation->advanceInterval(state, rin);
+    // Continuation (F02): publish the photon-conserving transported rates of
+    // this accepted interval to the thermochemistry provider (rows without
+    // RT data carry present = false; the cache is rebuilt every epoch).
+    m_photo_rates.resize(state.cells.size());
+    for (const auto& [row, rates] : report.radiation.photo_rates) {
+      if (row < m_photo_rates.size()) m_photo_rates.set(row, rates);
+    }
     merge_rows(report.radiation.touched_gas_rows);
     report.gas_mutated = report.gas_mutated || !report.radiation.touched_gas_rows.empty();
   }

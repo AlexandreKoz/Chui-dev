@@ -425,12 +425,16 @@ double LambdaCdmBackground::scaleFactorAfterCosmicTimeSi(
   };
   // Initial guess from the local Hubble rate: dx ~ H(a_begin) dt.
   double hi = std::max(hubbleSi(scale_factor_begin) * elapsed_time_si, 1.0e-12);
+  if (!std::isfinite(hi)) throw std::overflow_error("scaleFactorAfterCosmicTimeSi: non-finite initial bracket");
+  hi = std::min(hi, std::log(1.0e300) - ln_begin);  // first evaluation never overflows exp()
+  if (!(hi > 0.0)) throw std::overflow_error("scaleFactorAfterCosmicTimeSi: a_begin at the representable limit");
   double lo = 0.0;
   double f_hi = residual(hi);
   for (int expand = 0; f_hi < 0.0; ++expand) {
     lo = hi;
     hi *= 2.0;
-    if (expand > 2000 || ln_begin + hi > std::log(1.0e300)) {
+    // A04-09: the overflow guard precedes every exp() of the new bracket.
+    if (expand > 2000 || !std::isfinite(hi) || ln_begin + hi > std::log(1.0e300)) {
       throw std::overflow_error(
           "scaleFactorAfterCosmicTimeSi: elapsed time exceeds the representable expansion");
     }

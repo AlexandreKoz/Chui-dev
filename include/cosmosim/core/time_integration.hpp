@@ -573,6 +573,10 @@ class StepOrchestrator {
 [[nodiscard]] double computeScaleFactorRate(const LambdaCdmBackground& background, double scale_factor);
 
 // Production scale-factor evolution: invert the FLRW time integral dt = integral da/(a H(a)).
+// Corrective continuation (A04-09): delegates to the single authority
+// LambdaCdmBackground::scaleFactorAfterCosmicTimeSi (adaptive quadrature,
+// safeguarded inverse) shared with configuration endpoints;
+// `midpoint_samples` is ignored (kept for interface compatibility).
 [[nodiscard]] double advanceScaleFactorByCosmicTime(
     const LambdaCdmBackground& background,
     double scale_factor,

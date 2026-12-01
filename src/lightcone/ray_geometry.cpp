@@ -82,6 +82,50 @@ LeafGeometry::LeafGeometry(std::vector<LeafPatch> leaves, std::array<double, 3> 
   }
 }
 
+std::uint64_t LeafGeometry::constructionBytes(const core::PatchSoa& patches, std::array<double, 3> origin,
+                                             std::array<double, 3> extent) {
+  const auto add = [](std::uint64_t a, std::uint64_t b) {
+    if (b > std::numeric_limits<std::uint64_t>::max() - a) throw std::overflow_error("leaf geometry bytes overflow");
+    return a + b;
+  };
+  const auto mul = [](std::uint64_t a, std::uint64_t b) {
+    if (b != 0U && a > std::numeric_limits<std::uint64_t>::max() / b) {
+      throw std::overflow_error("leaf geometry bytes overflow");
+    }
+    return a * b;
+  };
+  std::uint64_t leaves = 0U;
+  for (std::size_t p = 0; p < patches.size(); ++p) {
+    if (patches.cell_count[p] != 0U) ++leaves;
+  }
+  if (leaves == 0U) return 0U;
+  // Same default bucket rule as the constructor.
+  const double target = std::cbrt(static_cast<double>(leaves)) * 2.0;
+  const std::uint64_t buckets = static_cast<std::uint64_t>(std::clamp(target, 1.0, 256.0));
+  std::uint64_t incidences = 0U;
+  for (std::size_t p = 0; p < patches.size(); ++p) {
+    if (patches.cell_count[p] == 0U) continue;
+    const std::array<double, 3> o{patches.origin_x_comoving[p], patches.origin_y_comoving[p],
+                                  patches.origin_z_comoving[p]};
+    const std::array<double, 3> e{patches.extent_x_comoving[p], patches.extent_y_comoving[p],
+                                  patches.extent_z_comoving[p]};
+    std::uint64_t span = 1U;
+    for (std::size_t a = 0; a < 3U; ++a) {
+      const double width = extent[a] / static_cast<double>(buckets);
+      const double lo = std::clamp(std::floor((o[a] - origin[a]) / width), 0.0, static_cast<double>(buckets - 1U));
+      const double hi =
+          std::clamp(std::ceil((o[a] + e[a] - origin[a]) / width) - 1.0, 0.0, static_cast<double>(buckets - 1U));
+      span = mul(span, static_cast<std::uint64_t>(hi - lo) + 1U);
+    }
+    incidences = add(incidences, span);
+  }
+  const std::uint64_t total = mul(mul(buckets, buckets), buckets);
+  std::uint64_t bytes = mul(mul(leaves, sizeof(LeafPatch)), 2U);            // built list + member
+  bytes = add(bytes, mul(mul(total + 1U, sizeof(std::uint32_t)), 2U));     // counts + m_bucket_begin
+  bytes = add(bytes, mul(incidences, sizeof(std::uint32_t)));
+  return bytes;
+}
+
 LeafGeometry LeafGeometry::fromPatches(const core::PatchSoa& patches, std::array<double, 3> domain_origin,
                                        std::array<double, 3> domain_extent, RayBoundary boundary) {
   std::vector<LeafPatch> leaves;

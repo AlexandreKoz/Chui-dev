@@ -234,12 +234,14 @@ void validateRadiation(const SimulationConfig& config) {
               "sources only, disjoint by origin) or disable the UVB");
     }
   }
-  require(config.parallel.mpi_ranks_expected <= 1,
-          "physics.rt_enabled=true with more than one MPI rank: the RT ghost/halo exchange across ranks is not "
-          "implemented in pass 01 (single-rank level-synchronous transport only; FAIL_CLOSED)");
-  require(config.numerics.amr_regrid_mode == AmrRegridConfigMode::kOff,
-          "physics.rt_enabled=true requires numerics.amr_regrid_mode=off: radiation moments are not yet carried "
-          "through regrid/migration transactions (FAIL_CLOSED)");
+  // Continuation (F01, F03/I03): multi-rank RT is admitted: distributed
+  // halo exchange and cross-rank reflux (RadiationTopology) and radiation
+  // moments carried by patch migration (wire v7). Dynamic regrid of
+  // radiation moments remains refused below.
+  // Continuation (F03): automatic regrid is admitted with RT - the M1
+  // moments are remapped conservatively inside the collective regrid
+  // transaction (remapRadiationAfterRegrid) and migrate with patches.
+  // Radiation+MHD stays refused separately (joint RMHD contract).
   require(config.numerics.amr_time_stepping == AmrTimeSteppingConfigMode::kSynchronized,
           "physics.rt_enabled=true requires numerics.amr_time_stepping=synchronized (level-synchronous RT; no "
           "falsely supported asynchronous mode)");

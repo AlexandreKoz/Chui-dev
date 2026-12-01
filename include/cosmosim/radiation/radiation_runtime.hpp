@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cosmosim/core/config_rt_bh_agn.hpp"
@@ -56,8 +57,9 @@ struct RadiationRuntimeSettings {
 // F01 live allocation formula of RadiationRuntime::advanceInterval (source
 // estimate, not RSS): six RadiationWorkState copies of four lanes (u, t0, t1,
 // tmp, ustar, unew), one source lane, and when matter coupling is active
-// three GasWork copies (gas, gas_saved, gas_stage) of one 32-bit row lane and
-// six double lanes per record cell. Topology/ghost buffers of the level
+// five GasWork copies (gas, gas_initial, gas_saved, gas_stage, gas_s1) of one
+// 32-bit row lane and twelve double lanes per record cell (density, T/u,
+// energy, momentum, and the F02 photon/heating ledger of three absorbers). Topology/ghost buffers of the level
 // solver are excluded (they scale with face count and are bounded by the
 // same record set). nvalues = group_count x record cells.
 [[nodiscard]] std::uint64_t radiationIntervalWorkspaceBytes(std::size_t nvalues, std::size_t ncells, bool coupled);
@@ -95,12 +97,24 @@ struct RadiationIntervalReport {
   double radiation_energy_change_comoving = 0.0;  // sum E_comov V_comov change
   double rsla_invariant_residual = 0.0;           // |d(E_gas + (c/c_hat) E_rad) - sources + outflow| / scale
   std::vector<std::uint32_t> touched_gas_rows;
+  // Continuation (F02): photon-conserving per-row transported rates of the
+  // accepted interval (photoionization coupling only) and the summed absorbed
+  // photon density ledger (sum over cells of cm^-3; diagnostic).
+  std::vector<std::pair<std::uint32_t, physics::TransportedPhotoRates>> photo_rates;
+  double absorbed_photons_cm3_volume = 0.0;
 };
 
 // Allocate zero (vacuum) moments on the owned leaf patches of `state`.
 void allocateRadiationState(core::SimulationState& state, const RadiationSpectralDefinition& spectrum,
                             double c_hat_over_c, double scale_factor, std::uint32_t world_rank);
 // Verify the radiation records still match the leaf patch tiling (epoch).
+// Continuation (F03): conservative (exact volume-average) remap of the M1
+// moments onto the current owned leaf tiling after a production regrid;
+// realizability-preserving, first order. Admits the new lanes through
+// `governor` (may be null) and hands the retained capacity to the baseline.
+void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t world_rank,
+                               core::MemoryGovernor* governor);
+
 [[nodiscard]] bool radiationRecordsMatchPatches(const core::SimulationState& state, std::uint32_t world_rank,
                                                 std::string* reason = nullptr);
 // Predicted canonical bytes: 4 lanes * G * 8 * N_cells (PERF01 scale law).

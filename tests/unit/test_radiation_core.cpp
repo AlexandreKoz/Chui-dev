@@ -6,6 +6,7 @@
 // NOT RUN in pass 01.
 #include "../support/test_require.hpp"
 
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -187,7 +188,57 @@ void testVetAndMonteCarloReproducibility() {
 
 }  // namespace
 
+// Continuation v02 (F02): photon-conserving photoionization ledger. For
+// every group and absorber the absorbed photons times E_abs equal the
+// absorbed energy (cgs), photoheating = photons (E_abs - I), the radiation
+// energy removed equals the ledgered absorbed energy, and the transported
+// rate built as photons / (n dt) reproduces the absorbed photon count.
+void testPhotonConservingPhotoionization() {
+  r::SpectralShape bb;
+  bb.kind = r::SpectralShapeKind::kBlackbody;
+  bb.blackbody_temperature_k = 1.0e5;
+  const auto def = r::buildRadiationSpectralDefinition("ionizing3", 100.0, bb);
+  r::RadiationCouplingConstants k;
+  k.c_code = 1.0;
+  k.c_hat_code = 1.0;
+  k.length_cm_per_code = 3.0856775814913673e21;
+  k.energy_density_cgs_per_code = 1.0e-12;
+  k.time_s_per_code = 3.15576e13;
+  r::RadiationMatterCell cell;
+  cell.absorber_number_density_cgs = {1.0e-3, 1.0e-4, 1.0e-5};
+  std::vector<double> e(def.groupCount(), 1.0);
+  std::vector<std::array<double, 3>> g(def.groupCount(), {0.1, 0.0, 0.0});
+  const std::vector<double> e0 = e;
+  const double alpha = 0.3;
+  const r::RadiationLocalResult res = r::solvePhotoionizationImplicit(cell, def, e, g, alpha, k);
+  double removed = 0.0;
+  for (std::size_t gr = 0; gr < e.size(); ++gr) removed += e0[gr] - e[gr];
+  double ledger = 0.0;
+  for (std::size_t s = 0; s < 3U; ++s) ledger += res.absorbed_energy_density[s];
+  CHUI_REQUIRE(std::abs(removed - ledger) <= 1.0e-12 * removed);
+  double photons_from_energy = 0.0;
+  for (std::size_t gr = 0; gr < def.groupCount(); ++gr) {
+    for (std::size_t s = 0; s < 3U; ++s) {
+      const double chi = cell.absorber_number_density_cgs[s] * def.groups[gr].sigma_energy_cm2[s] * k.length_cm_per_code;
+      const double absorbed = alpha * k.c_code * chi * e[gr];
+      if (def.groups[gr].absorbed_energy_per_ionization_ev[s] > 0.0) {
+        photons_from_energy +=
+            absorbed * k.energy_density_cgs_per_code / (def.groups[gr].absorbed_energy_per_ionization_ev[s] * r::k_ev_erg);
+      }
+    }
+  }
+  const double photons = res.absorbed_photons_cm3[0] + res.absorbed_photons_cm3[1] + res.absorbed_photons_cm3[2];
+  CHUI_REQUIRE(photons > 0.0 && std::abs(photons - photons_from_energy) <= 1.0e-12 * photons);
+  for (std::size_t s = 0; s < 3U; ++s) CHUI_REQUIRE(res.photoheating_erg_cm3[s] >= 0.0);
+  // Gamma = photons / (n dt): integrating Gamma n dt returns the photons.
+  const double dt_s = 0.01 * k.time_s_per_code;
+  const double gamma = res.absorbed_photons_cm3[0] / (cell.absorber_number_density_cgs[0] * dt_s);
+  CHUI_REQUIRE(std::abs(gamma * cell.absorber_number_density_cgs[0] * dt_s - res.absorbed_photons_cm3[0]) <=
+               1.0e-14 * res.absorbed_photons_cm3[0]);
+}
+
 int main() {
+  testPhotonConservingPhotoionization();
   testClosureLimits();
   testSpectralIdentities();
   testRedshiftTransferConservesInteriorEnergy();

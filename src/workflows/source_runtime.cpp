@@ -1227,6 +1227,12 @@ class SourceRuntimeImpl final : public SourceRuntime {
       m_thermochemistry = std::make_unique<physics::ThermochemistryOperator>(
           physics::makeThermochemistryOperatorConfig(config, units, m_baryonic_data),
           physics::CompositionLayout::make(physics::compositionLayoutRequestFromConfig(config.physics)));
+      // Continuation (F02): RT photoionization feeds the chemistry with the
+      // photon-conserving rates of the accepted RT interval (the provider is
+      // owned by the RT bridge, which outlives no chemistry call).
+      if (m_rt_bh_agn != nullptr && m_rt_bh_agn->photoRateProvider() != nullptr) {
+        m_thermochemistry->setTransportedPhotoRateProvider(m_rt_bh_agn->photoRateProvider());
+      }
     }
   }
 

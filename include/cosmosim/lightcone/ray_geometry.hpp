@@ -72,6 +72,12 @@ class LeafGeometry {
   LeafGeometry(std::vector<LeafPatch> leaves, std::array<double, 3> domain_origin, std::array<double, 3> domain_extent,
                RayBoundary boundary, std::size_t buckets_per_axis = 0);
   // Populated patches of a SimulationState (legacy undeclared geometry is refused).
+  // Continuation (A04-04): exact peak bytes of fromPatches() for these
+  // patches WITHOUT allocating: leaf descriptors (built list + moved copy),
+  // the two bucket count/offset vectors and the bucket-leaf incidences.
+  [[nodiscard]] static std::uint64_t constructionBytes(const core::PatchSoa& patches,
+                                                       std::array<double, 3> domain_origin,
+                                                       std::array<double, 3> domain_extent);
   [[nodiscard]] static LeafGeometry fromPatches(const core::PatchSoa& patches, std::array<double, 3> domain_origin,
                                                 std::array<double, 3> domain_extent, RayBoundary boundary);
   // A single uniform n_x x n_y x n_z grid filling the domain (rows 0..N-1).

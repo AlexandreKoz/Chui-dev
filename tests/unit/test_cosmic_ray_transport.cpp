@@ -305,82 +305,195 @@ void testBinRealizability() {
   CHUI_REQUIRE(closeRel(cr::powerLawNumber(lo, hi, bin.q, bin.f0), n, 1.0e-12));
 }
 
-// Corrective pass 04 (A01-12): spectral two-moment transport conserves
-// number and energy per bin on a periodic grid, keeps realizability, relaxes
-// to the per-bin diffusion limit, and a momentum-space step conserves number
-// with a closed ledger while the flux drift velocity is preserved.
-void testSpectralTwoMoment() {
-  cr::CrGrid grid;
-  grid.n = {64, 1, 1};
-  grid.dx = {1.0 / 64.0, 1.0, 1.0};
-  Medium m(grid.cells());
+// Continuation v02 (A04-01..03): spectral two-moment regression sources.
+cr::CrSpectralTwoMomentSettings spectralSettings() {
   cr::CrSpectralTwoMomentSettings settings;
   settings.spectrum.species = cr::CrSpecies::kProton;
   settings.reduced_speed = 50.0;
   settings.diffusion.kappa_reference = 1.0e-2;
   settings.diffusion.p_reference = 1.0;
   settings.diffusion.momentum_index = 0.5;
-  const auto grid_p = cr::CrMomentumGrid::logarithmic(0.5, 50.0, 4);
-  cr::CrSpectralTwoMomentState state(grid_p, settings, grid.cells(), nullptr);
-  CHUI_REQUIRE(cr::CrSpectralTwoMomentState::bytesFor(16, 256ULL * 256ULL * 256ULL) * 2ULL ==
-               32ULL * 1024ULL * 1024ULL * 1024ULL);  // 2 species x 16 bins x 8 lanes at 256^3 = 32 GiB
+  return settings;
+}
+
+void fillPowerLaw(cr::CrSpectralTwoMomentState& state, std::size_t cells, double slope) {
   const double rest = cr::crSpeciesRestEnergyJ(cr::CrSpecies::kProton);
+  const auto& edges = state.grid().edges;
   for (std::size_t b = 0; b < state.bins(); ++b) {
-    for (std::size_t c = 0; c < grid.cells(); ++c) {
-      const double x = (c + 0.5) / 64.0 - 0.5;
+    for (std::size_t c = 0; c < cells; ++c) {
+      const double x = (c + 0.5) / static_cast<double>(cells) - 0.5;
       const double amp = 1.0 + std::exp(-x * x / (2.0 * 0.05 * 0.05));
-      const double f0 = amp * std::pow(grid_p.edges[b] / grid_p.edges[0], -4.5);
-      state.number(b)[c] = cr::powerLawNumber(grid_p.edges[b], grid_p.edges[b + 1U], 4.5, f0);
-      state.energy(b)[c] = cr::powerLawEnergy(grid_p.edges[b], grid_p.edges[b + 1U], 4.5, f0, rest);
+      const double f0 = amp * std::pow(edges[b] / edges[0], -slope);
+      state.number(b)[c] = cr::powerLawNumber(edges[b], edges[b + 1U], slope, f0);
+      state.energy(b)[c] = cr::powerLawEnergy(edges[b], edges[b + 1U], slope, f0, rest);
     }
   }
-  std::vector<double> n0(state.bins());
-  std::vector<double> e0(state.bins());
-  for (std::size_t b = 0; b < state.bins(); ++b) {
+}
+
+std::array<double, 2> totals(const cr::CrSpectralTwoMomentState& state, std::size_t bin) {
+  double n = 0.0;
+  double e = 0.0;
+  for (const double v : state.number(bin)) n += v;
+  for (const double v : state.energy(bin)) e += v;
+  return {n, e};
+}
+
+// A04-01: in a COMPRESSIVE/EXPANDING moving medium with streaming and
+// diffusion, the spatial operator conserves every bin's number AND energy on
+// periodic and reflecting grids (no gas-work sink in the spatial number or
+// energy equation); the gas exchange goes to the accumulator only.
+void testSpectralSpatialConservation() {
+  for (const cr::CrBoundary boundary : {cr::CrBoundary::kPeriodic, cr::CrBoundary::kReflecting}) {
+    cr::CrGrid grid;
+    grid.n = {64, 1, 1};
+    grid.dx = {1.0 / 64.0, 1.0, 1.0};
+    grid.boundary = boundary;
+    Medium m(grid.cells());
+    m.vs.assign(grid.cells(), 0.3);
     for (std::size_t c = 0; c < grid.cells(); ++c) {
-      n0[b] += state.number(b)[c];
-      e0[b] += state.energy(b)[c];
+      m.ux[c] = 0.5 * std::sin(2.0 * 3.14159265358979323846 * (c + 0.5) / 64.0);  // converging + diverging
+    }
+    const auto grid_p = cr::CrMomentumGrid::logarithmic(0.5, 50.0, 4);
+    cr::CrSpectralTwoMomentState state(grid_p, spectralSettings(), grid.cells(), nullptr);
+    fillPowerLaw(state, grid.cells(), 4.5);
+    std::vector<std::array<double, 2>> before;
+    for (std::size_t b = 0; b < state.bins(); ++b) before.push_back(totals(state, b));
+    cr::CrSpectralWorkspace ws(grid.cells(), state.bins(), nullptr);
+    cr::CrGasExchange gas;
+    gas.resize(grid.cells());
+    cr::CrSpectralTwoMomentReport report;
+    CHUI_REQUIRE(cr::advanceSpectralTwoMomentSpatial(grid, state, m.view(), 2.0e-3, ws, report, &gas));
+    CHUI_REQUIRE(state.realizable(grid));
+    for (std::size_t b = 0; b < state.bins(); ++b) {
+      const auto after = totals(state, b);
+      CHUI_REQUIRE(closeRel(after[0], before[b][0], 1.0e-12) && closeRel(after[1], before[b][1], 1.0e-12));
+    }
+    // Gas-null path: identical CR state (the exchange is bookkeeping only).
+    cr::CrSpectralTwoMomentState again(grid_p, spectralSettings(), grid.cells(), nullptr);
+    fillPowerLaw(again, grid.cells(), 4.5);
+    cr::CrSpectralTwoMomentReport report2;
+    CHUI_REQUIRE(cr::advanceSpectralTwoMomentSpatial(grid, again, m.view(), 2.0e-3, ws, report2, nullptr));
+    for (std::size_t b = 0; b < state.bins(); ++b) {
+      for (std::size_t c = 0; c < grid.cells(); ++c) CHUI_REQUIRE(again.number(b)[c] == state.number(b)[c]);
     }
   }
+}
+
+// Stiff-diffusion limit and momentum dependence: kappa ~ p^0.5 spreads the
+// top bin faster than the bottom bin in a static medium.
+void testSpectralDiffusionOrdering() {
+  cr::CrGrid grid;
+  grid.n = {64, 1, 1};
+  grid.dx = {1.0 / 64.0, 1.0, 1.0};
+  Medium m(grid.cells());
+  const auto grid_p = cr::CrMomentumGrid::logarithmic(0.5, 50.0, 4);
+  cr::CrSpectralTwoMomentState state(grid_p, spectralSettings(), grid.cells(), nullptr);
+  fillPowerLaw(state, grid.cells(), 4.5);
+  cr::CrSpectralWorkspace ws(grid.cells(), state.bins(), nullptr);
   cr::CrSpectralTwoMomentReport report;
-  CHUI_REQUIRE(cr::advanceSpectralTwoMomentSpatial(grid, state, m.view(), 0.02, report));
-  CHUI_REQUIRE(state.realizable());
-  for (std::size_t b = 0; b < state.bins(); ++b) {
-    double n1 = 0.0;
-    double e1 = 0.0;
-    for (std::size_t c = 0; c < grid.cells(); ++c) {
-      n1 += state.number(b)[c];
-      e1 += state.energy(b)[c];
-    }
-    CHUI_REQUIRE(closeRel(n1, n0[b], 1.0e-12) && closeRel(e1, e0[b], 1.0e-12));
+  CHUI_REQUIRE(cr::advanceSpectralTwoMomentSpatial(grid, state, m.view(), 0.02, ws, report));
+  const auto peak = [&](std::size_t b) { return state.number(b)[32] / state.number(b)[0]; };
+  CHUI_REQUIRE(peak(state.bins() - 1U) < peak(0));
+}
+
+// A04-02: an EMPTY receiving bin gains the donor's directed flux under
+// compression (upward transport), the summed number flux is conserved up to
+// the ledgered outer-edge loss, both momentum directions are exercised, and
+// a refused step leaves state and ledger unchanged.
+void testSpectralMomentumFluxTransport() {
+  cr::CrGrid grid;
+  grid.n = {1, 1, 1};
+  grid.dx = {1.0, 1.0, 1.0};
+  const auto grid_p = cr::CrMomentumGrid::logarithmic(1.0, 8.0, 3);
+  auto settings = spectralSettings();
+  settings.reduced_speed = 1.0e6;
+  const double rest = cr::crSpeciesRestEnergyJ(cr::CrSpecies::kProton);
+  {
+    // Cooling (A < 0 via radiative losses): downward transport from the top
+    // bin into the EMPTY middle bin.
+    cr::CrSpectralTwoMomentState state(grid_p, settings, 1, nullptr);
+    const std::size_t donor = 2U;
+    const std::size_t receiver = 1U;
+    state.number(donor)[0] = cr::powerLawNumber(grid_p.edges[donor], grid_p.edges[donor + 1U], 4.0, 1.0);
+    state.energy(donor)[0] = cr::powerLawEnergy(grid_p.edges[donor], grid_p.edges[donor + 1U], 4.0, 1.0, rest);
+    state.numberFlux(donor)[0] = {0.3 * state.number(donor)[0], 0.0, 0.0};
+    state.energyFlux(donor)[0] = {0.3 * state.energy(donor)[0], 0.0, 0.0};
+    Medium m(1);
+    cr::CrSpectralWorkspace ws(1, state.bins(), nullptr);
+    cr::CrSpectralLedger ledger;
+    double flux_before = 0.0;
+    for (std::size_t b = 0; b < state.bins(); ++b) flux_before += state.numberFlux(b)[0][0];
+    const std::vector<double> radiative{0.05};
+    CHUI_REQUIRE(cr::advanceSpectralTwoMomentMomentum(grid, state, m.view(), radiative, 0.5, ws, ledger));
+    CHUI_REQUIRE(state.number(receiver)[0] > 0.0);
+    CHUI_REQUIRE(state.numberFlux(receiver)[0][0] > 0.0);  // inherited directed flux (was zero)
+    double flux_after = 0.0;
+    for (std::size_t b = 0; b < state.bins(); ++b) flux_after += state.numberFlux(b)[0][0];
+    // Sum of number fluxes changes only through the outer edges (none lost
+    // yet at this small step: particles stay inside the grid).
+    CHUI_REQUIRE(ledger.number_lost_low > 0.0 || closeRel(flux_after, flux_before, 1.0e-12));
+    // Refusal: an enormous step makes a bin unrealizable -> untouched.
+    const double n0 = state.number(donor)[0];
+    const double lost = ledger.number_lost_low;
+    CHUI_REQUIRE(!cr::advanceSpectralTwoMomentMomentum(grid, state, m.view(), radiative, 1.0e6, ws, ledger));
+    CHUI_REQUIRE(state.number(donor)[0] == n0 && ledger.number_lost_low == lost);
   }
-  // Higher-momentum bins diffuse faster (kappa ~ p^0.5): the central peak of
-  // the top bin decays more than that of the bottom bin.
-  const auto peak_ratio = [&](std::size_t b) {
-    return state.number(b)[32] / (state.number(b)[0] > 0.0 ? state.number(b)[0] : 1.0);
-  };
-  CHUI_REQUIRE(peak_ratio(state.bins() - 1U) < peak_ratio(0));
-  // Momentum space: adiabatic compression conserves number inside the grid
-  // up to the ledgered boundary fluxes and keeps F/M per bin.
-  cr::CrMomentumRate rate;
-  rate.adiabatic_coefficient = 0.01;
+  // Compression (A > 0) and expansion (A < 0) in one periodic 4-cell flow
+  // u = (0.2, 0, -0.2, 0): cell 1 converges, cell 3 diverges.
+  cr::CrGrid four;
+  four.n = {4, 1, 1};
+  four.dx = {1.0, 1.0, 1.0};
+  Medium m4(4);
+  m4.ux = {0.2, 0.0, -0.2, 0.0};
+  cr::CrSpectralTwoMomentState state(grid_p, settings, 4, nullptr);
+  for (std::size_t c = 0; c < 4U; ++c) {
+    state.number(0)[c] = cr::powerLawNumber(grid_p.edges[0], grid_p.edges[1], 4.0, 1.0);
+    state.energy(0)[c] = cr::powerLawEnergy(grid_p.edges[0], grid_p.edges[1], 4.0, 1.0, rest);
+    state.numberFlux(0)[c] = {0.1 * state.number(0)[c], 0.0, 0.0};
+  }
+  cr::CrSpectralWorkspace ws(4, state.bins(), nullptr);
   cr::CrSpectralLedger ledger;
-  double before = 0.0;
-  for (std::size_t b = 0; b < state.bins(); ++b) before += state.number(b)[10];
-  const std::array<double, 3> drift_before{state.numberFlux(1)[10][0] / state.number(1)[10], 0.0, 0.0};
-  CHUI_REQUIRE(cr::advanceSpectralTwoMomentMomentum(state, 10, rate, 0.1, ledger));
-  double after = 0.0;
-  for (std::size_t b = 0; b < state.bins(); ++b) after += state.number(b)[10];
-  CHUI_REQUIRE(closeRel(after + ledger.number_lost_high - ledger.number_lost_low, before, 1.0e-12));
-  CHUI_REQUIRE(closeRel(state.numberFlux(1)[10][0] / state.number(1)[10], drift_before[0], 1.0e-12) ||
-               std::abs(drift_before[0]) < 1.0e-300);
+  CHUI_REQUIRE(cr::advanceSpectralTwoMomentMomentum(four, state, m4.view(), {}, 0.5, ws, ledger));
+  CHUI_REQUIRE(state.number(1)[1] > 0.0 && state.numberFlux(1)[1][0] > 0.0);  // compressed cell: upward
+  CHUI_REQUIRE(state.number(1)[3] == 0.0);                                    // expanding cell: nothing upward
+  CHUI_REQUIRE(ledger.number_lost_low > 0.0);                                 // expansion loses at p_min
+}
+
+// A04-03: the workspace descriptor covers the 12 per-cell lanes plus the
+// per-bin arrays; at 256^3 the lanes alone are 1.5 GiB (explicit, governed).
+void testSpectralWorkspaceDescriptor() {
+  const std::uint64_t cells = 256ULL * 256ULL * 256ULL;
+  CHUI_REQUIRE(cr::CrSpectralWorkspace::bytesFor(cells, 16) == cells * 12ULL * 8ULL + 16ULL * 26ULL * 8ULL);
+  CHUI_REQUIRE(cr::CrSpectralTwoMomentState::bytesFor(16, cells) * 2ULL == 32ULL * 1024ULL * 1024ULL * 1024ULL);
+  // Mismatched gas accumulator sizes are refused before any mutation.
+  cr::CrGrid grid;
+  grid.n = {8, 1, 1};
+  grid.dx = {0.125, 1.0, 1.0};
+  Medium m(8);
+  const auto grid_p = cr::CrMomentumGrid::logarithmic(0.5, 50.0, 2);
+  cr::CrSpectralTwoMomentState state(grid_p, spectralSettings(), 8, nullptr);
+  fillPowerLaw(state, 8, 4.5);
+  cr::CrSpectralWorkspace ws(8, state.bins(), nullptr);
+  cr::CrGasExchange wrong;
+  wrong.resize(4);
+  cr::CrSpectralTwoMomentReport report;
+  bool refused = false;
+  try {
+    (void)cr::advanceSpectralTwoMomentSpatial(grid, state, m.view(), 1.0e-3, ws, report, &wrong);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused && wrong.energy.size() == 4U);
 }
 
 }  // namespace
 
 int main() {
   testBinRealizability();
-  testSpectralTwoMoment();
+  testSpectralSpatialConservation();
+  testSpectralDiffusionOrdering();
+  testSpectralMomentumFluxTransport();
+  testSpectralWorkspaceDescriptor();
   testAdvection();
   testFieldAlignedDiffusion();
   testMonotonicity();

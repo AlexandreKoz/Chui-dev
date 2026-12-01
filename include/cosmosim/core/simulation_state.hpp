@@ -890,6 +890,18 @@ struct AmrPatchMigrationRecord {
   std::vector<double> magnetic_flux_x_comoving;
   std::vector<double> magnetic_flux_y_comoving;
   std::vector<double> magnetic_flux_z_comoving;
+  // Continuation (F03/I03): authoritative RT M1 moments of the patch travel
+  // with it (wire v7). Present iff the source holds radiation; the spectral
+  // identity must equal the destination's. Lanes are group-major
+  // (group_count x cells), bitwise.
+  bool has_radiation = false;
+  RadiationPatchRecord radiation_record{};
+  std::string radiation_spectral_sha256;
+  std::uint32_t radiation_group_count = 0U;
+  std::vector<double> radiation_energy_comoving;
+  std::vector<double> radiation_flux_x_comoving;
+  std::vector<double> radiation_flux_y_comoving;
+  std::vector<double> radiation_flux_z_comoving;
 };
 
 struct AmrPatchMigrationCommit {

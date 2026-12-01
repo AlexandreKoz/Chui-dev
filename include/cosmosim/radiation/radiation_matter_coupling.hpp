@@ -56,6 +56,7 @@ struct RadiationCouplingConstants {
   double length_cm_per_code = 1.0;      // proper code length in cm (photoionization opacity)
   double energy_density_cgs_per_code = 1.0;
   double density_cgs_per_code = 1.0;    // proper code density -> g cm^-3
+  double time_s_per_code = 1.0;         // F02: code time -> s (photon-conserving rates)
   double relative_tolerance = 1.0e-10;
   std::uint32_t max_iterations = 32U;
 };
@@ -67,6 +68,13 @@ struct RadiationLocalResult {
   double gas_energy_change = 0.0;           // proper code energy density (thermal + kinetic)
   std::array<double, 3> gas_momentum_change{};  // proper code momentum density
   std::array<double, k_radiation_absorber_count> absorbed_energy_density{};  // photoionization ledger
+  // Continuation (F02): photons absorbed per absorber [cm^-3] and the
+  // photoheating (absorbed minus ionization energy) [erg cm^-3] of this
+  // implicit solve, per group with the group's E_abs = sigma_E eps / sigma_N:
+  // photons = absorbed energy / E_abs (exactly the ionizations implied by
+  // sigma_N, the identity of the group definition).
+  std::array<double, k_radiation_absorber_count> absorbed_photons_cm3{};
+  std::array<double, k_radiation_absorber_count> photoheating_erg_cm3{};
 };
 
 // One cell, all groups: E[g], G[g] (proper code energy density and reduced
@@ -90,9 +98,18 @@ struct RadiationLocalResult {
 // Per-row cache of interval-averaged transported rates (implements the
 // chemistry provider interface). Non-persistent derived cache: rebuilt from
 // the canonical moments; refreshed at every RT commit.
+// Continuation (F02): PHOTON-CONSERVING transported rates. The RT interval
+// records, per gas row and absorber, the photons it absorbed (N_s) and the
+// photoheating (H_s) over the accepted interval dt; the cache publishes
+//   Gamma_s = N_s / (n_s dt),   heat_s = H_s / (n_s dt)   (per absorber atom),
+// so the chemistry integrating over the same synchronized interval ionizes
+// exactly the photons the RT removed (no double counting by re-deriving the
+// rate from the already attenuated field). Rows without RT data carry
+// present = false.
 class RadiationPhotoRateCache final : public physics::TransportedPhotoRateProvider {
  public:
   void resize(std::size_t rows) { m_rates.assign(rows, physics::TransportedPhotoRates{}); }
+  void clear() noexcept { m_rates.clear(); }
   void set(std::size_t row, const physics::TransportedPhotoRates& r) { m_rates.at(row) = r; }
   [[nodiscard]] physics::TransportedPhotoRates ratesForRow(const core::SimulationState& state,
                                                            std::uint32_t row) const override;

@@ -210,31 +210,6 @@ void validatePmRefreshDirectiveLegality(const StepContext& context, std::string_
   return 1.0 / scale_factor - 1.0;
 }
 
-[[nodiscard]] double midpointIntegrateCosmicTime(
-    const LambdaCdmBackground& background,
-    double scale_factor_begin,
-    double scale_factor_end,
-    std::uint32_t midpoint_samples) {
-  if (scale_factor_begin <= 0.0 || scale_factor_end <= 0.0) {
-    throw std::invalid_argument("scale factors must be positive for cosmic-time integral");
-  }
-  if (scale_factor_end < scale_factor_begin) {
-    throw std::invalid_argument("scale_factor_end must be >= scale_factor_begin");
-  }
-  const std::uint32_t samples = std::max<std::uint32_t>(midpoint_samples, 1U);
-  const double delta_a = (scale_factor_end - scale_factor_begin) / static_cast<double>(samples);
-  if (delta_a == 0.0) {
-    return 0.0;
-  }
-
-  double accum = 0.0;
-  for (std::uint32_t i = 0; i < samples; ++i) {
-    const double a_mid = scale_factor_begin + (static_cast<double>(i) + 0.5) * delta_a;
-    accum += 1.0 / (a_mid * background.hubbleSi(a_mid));
-  }
-  return accum * delta_a;
-}
-
 [[nodiscard]] std::size_t timestepSourceIndex(TimeStepCandidateSource source) noexcept {
   return static_cast<std::size_t>(source);
 }
@@ -3481,40 +3456,15 @@ double advanceScaleFactorByCosmicTime(
     return scale_factor;
   }
 
-  double lo = scale_factor;
-  double hi = scale_factor * 1.001;
-  if (hi <= lo) {
-    hi = lo + 1.0e-12;
-  }
-
-  const std::uint32_t samples = std::max<std::uint32_t>(midpoint_samples, 8U);
-  for (std::uint32_t iter = 0; iter < 256U; ++iter) {
-    const double covered = midpointIntegrateCosmicTime(background, scale_factor, hi, samples);
-    if (covered >= dt_time_si) {
-      break;
-    }
-    lo = hi;
-    hi *= 2.0;
-    if (!std::isfinite(hi) || hi > 1.0e12) {
-      throw std::runtime_error("failed to bracket FLRW scale-factor advance");
-    }
-  }
-
-  if (midpointIntegrateCosmicTime(background, scale_factor, hi, samples) < dt_time_si) {
-    throw std::runtime_error("failed to bracket FLRW scale-factor advance");
-  }
-
-  lo = scale_factor;
-  for (std::uint32_t iter = 0; iter < 96U; ++iter) {
-    const double mid = 0.5 * (lo + hi);
-    const double covered = midpointIntegrateCosmicTime(background, scale_factor, mid, samples);
-    if (covered < dt_time_si) {
-      lo = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  return 0.5 * (lo + hi);
+  // Corrective continuation (A04-09): ONE cosmological time authority. The
+  // runtime timeline inverts the same adaptive cosmicTimeIntervalSi integral
+  // (via LambdaCdmBackground::scaleFactorAfterCosmicTimeSi) that configuration
+  // uses to resolve a/ln a/code-time endpoints, so both solve the identical
+  // discrete problem (relative time residual <= 1e-12). The former fixed
+  // midpoint quadrature with `midpoint_samples` nodes is retired; the
+  // parameter is kept for interface compatibility and ignored.
+  static_cast<void>(midpoint_samples);
+  return background.scaleFactorAfterCosmicTimeSi(scale_factor, dt_time_si);
 }
 
 double estimateDeltaTimeFromScaleFactorStep(
@@ -3524,7 +3474,8 @@ double estimateDeltaTimeFromScaleFactorStep(
   if (delta_scale_factor < 0.0) {
     throw std::invalid_argument("delta_scale_factor must be non-negative");
   }
-  return midpointIntegrateCosmicTime(background, scale_factor, scale_factor + delta_scale_factor, 64);
+  // A04-09: same authoritative integral as configuration and the inverse.
+  return background.cosmicTimeIntervalSi(scale_factor, scale_factor + delta_scale_factor);
 }
 
 double computeComovingDriftFactor(

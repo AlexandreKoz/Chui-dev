@@ -4,6 +4,7 @@
 #include "cosmosim/observables/observable_pipeline.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -66,6 +67,7 @@ ObservablePipeline::ObservablePipeline(const core::SimulationConfig& config)
                        : core::LambdaCdmBackground()) {
   const core::ObservablesConfig& o = config.extended.observables;
   if (!o.enabled) throw std::invalid_argument("ObservablePipeline constructed with observables.enabled=false");
+  recoverOrphans();  // A04-06 startup reconciliation of a previous crash
   if (o.hi_cube && o.hi_spin_model == core::HiSpinModelConfig::kCollisionalTable) {
     std::ifstream input(o.hi_collision_table_path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot open 21 cm collision table '" + o.hi_collision_table_path + "'");
@@ -94,8 +96,49 @@ namespace {
 
 }  // namespace
 
+std::uint64_t estimateObservableDiskBytes(const core::SimulationConfig& config, std::uint64_t stations,
+                                          std::uint64_t channel_batch) {
+  const core::ObservablesConfig& o = config.extended.observables;
+  const core::InstrumentsConfig& in = config.extended.instruments;
+  const std::uint64_t n2 = mul(o.sightlines_per_side, o.sightlines_per_side, "sightlines");
+  const auto fits = [&](std::uint64_t values) {
+    // Header <= 64 blocks (HISTORY provenance included); data padded.
+    const std::uint64_t data = mul(values, sizeof(double), "FITS data");
+    return add(64U * 2880U, add(data, 2880U, "FITS padding"), "FITS bytes");
+  };
+  std::uint64_t bytes = 0U;
+  if (o.lyman_alpha_forest) bytes = add(bytes, fits(mul(n2, o.forest_pixels, "forest")), "disk");
+  if (o.hi_cube) bytes = add(bytes, fits(mul(n2, o.hi_channels, "cube")), "disk");
+  if (o.sz_maps) bytes = add(bytes, mul(3U, fits(n2), "maps"), "disk");
+  if (o.dispersion_map) bytes = add(bytes, fits(n2), "disk");
+  if (in.enabled && o.hi_cube) {
+    const std::uint64_t channels = o.hi_channels;
+    if (in.backend == core::InstrumentBackendConfig::kOskarExport) {
+      // Per channel: one model file (header <= 512 B) with at most n^2
+      // component lines of <= 200 B, plus channels.txt / observation.txt /
+      // telescope files (<= 200 B per channel + 256 B per station + 64 KiB).
+      bytes = add(bytes, mul(channels, add(512U, mul(n2, 200U, "OSKAR lines"), "OSKAR"), "OSKAR"), "disk");
+      bytes = add(bytes, add(mul(channels, 200U, "channels"), add(mul(stations, 256U, "layout"), 65536U, "meta"),
+                             "meta"), "disk");
+    } else {
+      const std::uint64_t baselines = instruments::baselineCount(stations);
+      const std::uint64_t batch = std::max<std::uint64_t>(channel_batch, 1U);
+      const std::uint64_t records = mul(in.time_steps, (channels + batch - 1U) / batch, "records");
+      // header: 64 KiB fixed + <= 512 B per station (Jones provenance line)
+      const std::uint64_t header = add(65536U, mul(stations, 512U, "station lines"), "header");
+      const std::uint64_t per_record = add(5U * 8U, mul(baselines, 8U + 24U, "baseline metadata"), "record");
+      const std::uint64_t samples = mul(mul(baselines, channels, "samples"), in.time_steps, "samples");
+      bytes = add(bytes, add(header, add(mul(records, per_record, "records"), mul(samples, 65U, "vis"), "vis"),
+                             "vis"), "disk");
+    }
+  }
+  bytes = add(bytes, 1048576U, "summary + manifest");  // <= 1 MiB text products
+  return bytes;
+}
+
 ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config, std::uint64_t max_segments,
-                                          std::uint64_t station_count, std::uint64_t budget) {
+                                          std::uint64_t station_count, std::uint64_t budget,
+                                          std::uint64_t resident_bytes) {
   const core::ObservablesConfig& o = config.extended.observables;
   const core::InstrumentsConfig& in = config.extended.instruments;
   ObservableMemoryPlan plan;
@@ -120,9 +163,18 @@ ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config, 
   if (o.dispersion_map) values = add(values, 1U, "observable values");
   const std::uint64_t row_values = mul(n, values, "observable row values");
   const std::uint64_t row_bytes = mul(row_values, sizeof(double), "observable row bytes");
+  // Forest pass 2: read-back flux (8), complex FFT lane (16) and two
+  // delta/power result lanes (16) per pixel; the persistent estimator holds
+  // the PDF counts and two half-length power sums for the whole epoch.
   plan.forest_power_bytes = o.lyman_alpha_forest
-      ? mul(o.forest_pixels, sizeof(double) + 2U * sizeof(double), "forest read-back bytes")
+      ? add(mul(o.forest_pixels, 40U, "forest read-back bytes"), mul(o.forest_pdf_bins, 16U, "forest PDF result"),
+            "forest phase")
       : 0U;
+  plan.estimator_bytes = o.lyman_alpha_forest
+      ? add(mul(o.forest_pdf_bins, sizeof(double), "PDF counts"), mul(o.forest_pixels, sizeof(double), "power sums"),
+            "forest estimator")
+      : 0U;
+  plan.resident_bytes = add(resident_bytes, plan.estimator_bytes, "observable resident owners");
   const bool instrument = in.enabled && o.hi_cube;
   const std::uint64_t channels = o.hi_channels;
   const auto instrument_bytes = [&](std::uint64_t channel_batch) -> std::uint64_t {
@@ -137,8 +189,9 @@ ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config, 
   const auto peak = [&](std::uint64_t rows, std::uint64_t channel_batch) {
     const std::uint64_t compute = add(plan.sightline_bytes, mul(rows, row_bytes, "observable batch"),
                                       "observable compute phase");
-    return std::max({compute, add(plan.sightline_bytes, plan.forest_power_bytes, "forest phase"),
-                     instrument_bytes(channel_batch)});
+    const std::uint64_t phase = std::max({compute, add(plan.sightline_bytes, plan.forest_power_bytes, "forest phase"),
+                                          instrument_bytes(channel_batch)});
+    return add(phase, plan.resident_bytes, "observable peak");
   };
   std::uint64_t rows = std::min<std::uint64_t>(n, 64U);
   std::uint64_t channel_batch = instrument ? std::min<std::uint64_t>(channels, 1024U) : 0U;
@@ -174,34 +227,112 @@ void ObservablePipeline::discardStaged() noexcept {
   std::filesystem::remove_all(stagingRoot() / ("step" + std::to_string(*m_staged_step)), ignored);
   m_staged_step.reset();
   m_staged_files.clear();
+  m_staged_generation.clear();
+  m_staged_moved = false;
 }
 
+namespace {
+
+// Manifest name of an accepted epoch, and its generation directories
+// "<stem>_epoch_step<N>_gen<G>".
+[[nodiscard]] std::string epochPrefix(const core::SimulationConfig& config, std::uint64_t step) {
+  return config.extended.observables.output_stem + "_epoch_step" + std::to_string(step) + "_gen";
+}
+
+[[nodiscard]] std::string readManifestGeneration(const std::filesystem::path& manifest) {
+  std::ifstream in(manifest);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("generation = ", 0) == 0) return line.substr(13);
+  }
+  return {};
+}
+
+}  // namespace
+
+// Continuation (A04-06): durable accepted-epoch publication.
+//  1. The whole staged epoch directory is renamed in ONE operation into an
+//     immutable generation directory <stem>_epoch_step<N>_gen<G> (G strictly
+//     larger than every existing generation of that step): readers never see
+//     a partially moved family, and an existing generation is never mutated.
+//  2. The manifest <stem>_manifest_step<N>.txt is written to .partial and
+//     atomically RENAMED over any previous manifest of the step; it names the
+//     generation, its members and the accepted-state provenance (step, scale
+//     factor, normalized configuration hash). A family is complete iff the
+//     manifest references it.
+//  3. Generations of the step no longer referenced are removed.
+// A failure after (1) leaves m_staged_moved set, so a retry resumes at (2)
+// (idempotent). Startup recovery (recoverOrphans) removes stale staging and
+// unreferenced generations left by a crash.
 void ObservablePipeline::publishStaged() {
   if (!m_staged_step.has_value()) return;
   namespace fs = std::filesystem;
-  const fs::path epoch = stagingRoot() / ("step" + std::to_string(*m_staged_step));
+  const std::uint64_t step = *m_staged_step;
   const fs::path out(m_config.output.output_directory);
-  // Every family member is moved first; the manifest (written last, also by
-  // rename) declares the family complete. A crash between the two leaves an
-  // incomplete family without a manifest, which readers must ignore.
-  std::ostringstream manifest;
-  manifest << "schema = chui_observables_manifest_v1\nstep = " << *m_staged_step
-           << "\nqualification = NOT_QUALIFIED\n";
-  for (const std::string& name : m_staged_files) {
-    fs::rename(epoch / name, out / name);
-    manifest << "member = " << name << '\n';
+  const std::string prefix = epochPrefix(m_config, step);
+  if (!m_staged_moved) {
+    std::uint64_t next = 1U;
+    for (const auto& entry : fs::directory_iterator(out)) {
+      const std::string name = entry.path().filename().string();
+      if (name.rfind(prefix, 0) == 0) {
+        const std::string digits = name.substr(prefix.size());
+        if (!digits.empty() && std::all_of(digits.begin(), digits.end(), [](unsigned char c) { return std::isdigit(c); })) {
+          next = std::max<std::uint64_t>(next, std::stoull(digits) + 1U);
+        }
+      }
+    }
+    m_staged_generation = prefix + std::to_string(next);
+    fs::rename(stagingRoot() / ("step" + std::to_string(step)), out / m_staged_generation);
+    m_staged_moved = true;
   }
-  const fs::path manifest_path = out / (fileName(m_config, "manifest", *m_staged_step) + ".txt");
+  std::ostringstream manifest;
+  manifest.precision(17);
+  manifest << "schema = chui_observables_manifest_v2\nstep = " << step << "\ngeneration = " << m_staged_generation
+           << "\nscale_factor = " << m_staged_scale_factor << "\nconfig_hash = " << m_staged_config_hash
+           << "\nqualification = NOT_QUALIFIED\n";
+  for (const std::string& name : m_staged_files) manifest << "member = " << m_staged_generation << '/' << name << '\n';
+  const fs::path manifest_path = out / (fileName(m_config, "manifest", step) + ".txt");
   {
     std::ofstream file(manifest_path.string() + ".partial", std::ios::trunc);
     file << manifest.str();
+    file.flush();
     if (!file) throw std::runtime_error("cannot write observables manifest '" + manifest_path.string() + "'");
   }
-  fs::rename(manifest_path.string() + ".partial", manifest_path);
+  fs::rename(manifest_path.string() + ".partial", manifest_path);  // atomic replace of a prior manifest
   std::error_code ignored;
-  fs::remove_all(epoch, ignored);
+  for (const auto& entry : fs::directory_iterator(out, ignored)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind(prefix, 0) == 0 && name != m_staged_generation) fs::remove_all(entry.path(), ignored);
+  }
   m_staged_step.reset();
   m_staged_files.clear();
+  m_staged_generation.clear();
+  m_staged_moved = false;
+}
+
+void ObservablePipeline::recoverOrphans() {
+  namespace fs = std::filesystem;
+  const fs::path out(m_config.output.output_directory);
+  std::error_code ec;
+  if (!fs::exists(out, ec)) return;
+  // Staged epochs of a previous process were never published: the restart
+  // resumes from a checkpoint and regenerates any epoch it accepts again.
+  fs::remove_all(stagingRoot(), ec);
+  // Generations not referenced by their step's manifest (crash between the
+  // directory rename and the manifest rename) are removed.
+  const std::string stem = m_config.extended.observables.output_stem + "_epoch_step";
+  for (const auto& entry : fs::directory_iterator(out, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind(stem, 0) != 0) continue;
+    const auto gen = name.find("_gen");
+    if (gen == std::string::npos) continue;
+    const std::string step_text = name.substr(stem.size(), gen - stem.size());
+    if (step_text.empty() || !std::all_of(step_text.begin(), step_text.end(), [](unsigned char c) { return std::isdigit(c); })) {
+      continue;
+    }
+    const fs::path manifest = out / (fileName(m_config, "manifest", std::stoull(step_text)) + ".txt");
+    if (!fs::exists(manifest, ec) || readManifestGeneration(manifest) != name) fs::remove_all(entry.path(), ec);
+  }
 }
 
 ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState& state, std::uint64_t step,
@@ -251,15 +382,47 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
       add(static_cast<std::uint64_t>(std::min(crossings, 9.0e18)), add(mul(populated, 2U, "segments"), 16U, "s"),
           "segments"));
 
-  std::vector<instruments::Station> stations;
-  if (in.enabled && o.hi_cube) stations = loadStationLayout(in.station_layout_path, in.station_layout_sha256);
+  // A04-04: provider data (station layout: file bytes + parsed records) is
+  // admitted before it is loaded; the geometry construction peak and the
+  // accessor volume lane are planned as epoch-long resident owners.
+  std::uint64_t provider_bytes = 0U;
+  if (in.enabled && o.hi_cube) {
+    std::error_code size_error;
+    const std::uintmax_t layout_size = std::filesystem::file_size(in.station_layout_path, size_error);
+    if (size_error) throw std::runtime_error("cannot stat station layout '" + in.station_layout_path + "'");
+    // bytes string + istringstream copy + at most one Station per 8 bytes of text
+    provider_bytes = add(mul(layout_size, 2U, "layout text"),
+                         mul(layout_size / 8U + 1U, sizeof(instruments::Station) + 32U, "stations"), "providers");
+  }
+  const std::uint64_t geometry_bytes = lightcone::LeafGeometry::constructionBytes(state.patches, lo, extent);
+  const std::uint64_t resident = add(add(provider_bytes, geometry_bytes, "observable residents"),
+                                     mul(state.cells.size(), sizeof(double), "science accessor volumes"),
+                                     "observable residents");
   const std::uint64_t headroom = governor != nullptr ? governor->snapshot().headroom_bytes
                                                      : std::numeric_limits<std::uint64_t>::max();
-  const ObservableMemoryPlan plan = planObservableMemory(m_config, max_segments, stations.size(), headroom);
-  // The science accessor keeps one cell-volume lane (rows x 8 B) for the
-  // epoch; it coexists with every phase of the plan.
-  const std::uint64_t epoch_bytes =
-      add(plan.peak_bytes, mul(state.cells.size(), sizeof(double), "science accessor volumes"), "observables epoch");
+  core::MemoryReservation provider_reservation;
+  if (governor != nullptr && provider_bytes > 0U) {
+    provider_reservation = governor->reserve(core::MemoryClass::kDiagnostic, provider_bytes,
+                                             "observables.provider_station_layout");
+    provider_reservation.commit();
+  }
+  std::vector<instruments::Station> stations;
+  if (in.enabled && o.hi_cube) stations = loadStationLayout(in.station_layout_path, in.station_layout_sha256);
+  provider_reservation = core::MemoryReservation{};  // folded into the epoch plan below
+  const ObservableMemoryPlan plan = planObservableMemory(m_config, max_segments, stations.size(), headroom, resident);
+  // A04-05: on-disk quota with the ACTUAL station count and batching, before
+  // any product is written (distinct from the RAM plan).
+  const std::uint64_t disk_limit = mul(o.max_product_mib, 1048576U, "observables disk limit");
+  const std::uint64_t disk_bound = estimateObservableDiskBytes(m_config, stations.size(), plan.visibility_channel_batch);
+  if (disk_bound > disk_limit) {
+    throw std::runtime_error("observables: epoch products may occupy up to " + std::to_string(disk_bound) +
+                             " bytes on disk, above observables.max_product_mib = " +
+                             std::to_string(o.max_product_mib) + " MiB; refused before writing (raise the explicit "
+                             "limit; resolution and channels are never reduced)");
+  }
+  // The plan peak already contains the resident owners (geometry, providers,
+  // accessor volume lane, forest estimator).
+  const std::uint64_t epoch_bytes = plan.peak_bytes;
   core::MemoryReservation reservation;
   if (governor != nullptr) {
     if (epoch_bytes > headroom) {
@@ -294,6 +457,10 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
   fs::create_directories(epoch_dir);
   m_staged_step = step;
   m_staged_files.clear();
+  m_staged_generation.clear();
+  m_staged_moved = false;
+  m_staged_scale_factor = a;
+  m_staged_config_hash = state.metadata.normalized_config_hash_hex;
   report.staging_directory = epoch_dir.string();
   const std::string provenance = gas.provenance() + ";a=" + std::to_string(a) + ";los_axis=" +
                                  core::losAxisConfigToString(o.los_axis) + ";sightlines_per_side=" + std::to_string(n) +
@@ -429,10 +596,15 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
           const auto segments = geometry.traceStraightRay(start, dir, los_length_code, plan.max_segments_per_sightline);
           report.segments += segments.size();
           ++report.sightlines;
+          // A04-04: exact capacities (the plan counts max_segments per list).
           std::vector<LineSegment> forest_segments;
           std::vector<LineSegment> hi_segments;
           std::vector<SzSegment> sz_segments;
           std::vector<DispersionSegment> dm_segments;
+          if (o.lyman_alpha_forest) forest_segments.reserve(segments.size());
+          if (o.hi_cube) hi_segments.reserve(segments.size());
+          if (o.sz_maps) sz_segments.reserve(segments.size());
+          if (o.dispersion_map) dm_segments.reserve(segments.size());
           for (const auto& seg : segments) {
             const std::size_t row = seg.cell_row;
             const double path = a * seg.length() * length_m;
@@ -658,6 +830,15 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
       if (!out) throw std::runtime_error("cannot write observables summary '" + summary_path + "'");
     }
     fs::rename(summary_path + ".partial", summary_path);
+    // A04-05: verify the ACTUAL staged bytes against the explicit quota.
+    std::uint64_t staged = 0U;
+    for (const auto& entry : fs::recursive_directory_iterator(epoch_dir)) {
+      if (entry.is_regular_file()) staged = add(staged, entry.file_size(), "staged bytes");
+    }
+    if (staged > disk_limit) {
+      throw std::runtime_error("observables: staged epoch occupies " + std::to_string(staged) +
+                               " bytes, above observables.max_product_mib (bound defect; epoch discarded)");
+    }
   } catch (...) {
     discardStaged();
     throw;

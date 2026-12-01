@@ -322,4 +322,10 @@ struct RestartVerificationResult {
     const std::filesystem::path& input_path,
     const RestartReadPolicy& policy = {});
 
+// Continuation (F04): radiation moments in a science snapshot (see
+// docs/output_schema.md, chui_rt_science_moments_v1). `hdf5_file` is an open
+// HDF5 file id; groups are created as needed.
+void writeRadiationScienceGroup(std::int64_t hdf5_file, const core::RadiationMomentSoa& rad,
+                                const std::string& parent_path, const std::string& group_name);
+
 }  // namespace cosmosim::io

@@ -1,6 +1,7 @@
 #include "cosmosim/radiation/radiation_runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 #include <sstream>
@@ -60,6 +61,10 @@ struct GasWork {
   std::vector<double> tpu;          // K per code specific energy
   std::vector<double> etot;         // proper code energy density
   std::vector<double> px, py, pz;   // proper code momentum density
+  // Continuation (F02): absorbed photons [cm^-3] and photoheating
+  // [erg cm^-3] per absorber (HI, HeI, HeII), staged with the gas lanes.
+  std::array<std::vector<double>, 3> photons;
+  std::array<std::vector<double>, 3> heat;
 };
 
 }  // namespace
@@ -92,15 +97,164 @@ void allocateRadiationState(core::SimulationState& state, const RadiationSpectra
   state.radiation = std::move(rad);
 }
 
+void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank, core::MemoryGovernor* governor) {
+  // Continuation (F03): conservative geometric remap of the M1 moments onto
+  // the regridded leaf tiling. For every new cell the moments are the exact
+  // volume average of the overlapping old cells (old records are disjoint
+  // leaves): for ratio-2 refinement this copies the parent density into its
+  // children, for derefinement it averages the eight children. Hence
+  //   sum_cells E V and sum_cells F V are conserved exactly (to roundoff),
+  //   and realizability |F| <= c E is preserved (convex combination);
+  // the reconstruction is first order (piecewise constant, declared).
+  core::RadiationMomentSoa& old = state.radiation;
+  if (old.empty()) return;
+  if (!old.isConsistent()) throw std::runtime_error("remapRadiationAfterRegrid: inconsistent radiation state");
+  core::RadiationMomentSoa out;
+  out.contract = old.contract;
+  out.spectral_profile = old.spectral_profile;
+  out.spectral_definition_sha256 = old.spectral_definition_sha256;
+  out.group_count = old.group_count;
+  out.group_edges_ev = old.group_edges_ev;
+  out.c_hat_over_c = old.c_hat_over_c;
+  out.scale_factor = old.scale_factor;
+  const std::uint32_t ng = old.group_count;
+  std::uint64_t offset = 0U;
+  const std::vector<std::uint32_t> leaves = ownedLeafPatches(state, rank);
+  for (const std::uint32_t p : leaves) {
+    core::RadiationPatchRecord r = recordFor(state, p);
+    r.value_offset = offset;
+    offset += static_cast<std::uint64_t>(r.nx) * r.ny * r.nz * ng;
+    out.patches.push_back(r);
+  }
+  core::MemoryReservation reservation;
+  std::uint64_t baseline_before = 0U;
+  if (governor != nullptr) {
+    baseline_before = governor->snapshot().baseline_owned_bytes;
+    reservation = governor->reserve(core::MemoryClass::kCanonicalPersistent,
+                                    core::checkedMemoryBytesMultiply(offset, 4U * sizeof(double), "RT regrid lanes"),
+                                    "radiation.regrid_moments");
+    reservation.commit();
+  }
+  out.energy_density_comoving.assign(offset, 0.0);
+  out.flux_x_comoving.assign(offset, 0.0);
+  out.flux_y_comoving.assign(offset, 0.0);
+  out.flux_z_comoving.assign(offset, 0.0);
+  const auto lo = [](const core::RadiationPatchRecord& r, int d) {
+    return d == 0 ? r.origin_x_comoving : (d == 1 ? r.origin_y_comoving : r.origin_z_comoving);
+  };
+  const auto w = [](const core::RadiationPatchRecord& r, int d) {
+    return d == 0 ? r.cell_width_x_comoving : (d == 1 ? r.cell_width_y_comoving : r.cell_width_z_comoving);
+  };
+  const auto n = [](const core::RadiationPatchRecord& r, int d) { return d == 0 ? r.nx : (d == 1 ? r.ny : r.nz); };
+  for (const core::RadiationPatchRecord& nr : out.patches) {
+    const std::size_t ncells = static_cast<std::size_t>(nr.nx) * nr.ny * nr.nz;
+    std::vector<double> covered(ncells, 0.0);  // overlap volume per new cell (must equal the cell volume)
+    const double new_volume = w(nr, 0) * w(nr, 1) * w(nr, 2);
+    for (const core::RadiationPatchRecord& orr : old.patches) {
+      bool overlaps = true;
+      for (int d = 0; d < 3 && overlaps; ++d) {
+        overlaps = lo(orr, d) < lo(nr, d) + w(nr, d) * n(nr, d) && lo(nr, d) < lo(orr, d) + w(orr, d) * n(orr, d);
+      }
+      if (!overlaps) continue;
+      const std::size_t onc = static_cast<std::size_t>(orr.nx) * orr.ny * orr.nz;
+      for (std::uint32_t k = 0; k < nr.nz; ++k) {
+        for (std::uint32_t j = 0; j < nr.ny; ++j) {
+          for (std::uint32_t i = 0; i < nr.nx; ++i) {
+            const std::array<std::uint32_t, 3> ijk{i, j, k};
+            std::array<std::uint32_t, 3> o_lo{};
+            std::array<std::uint32_t, 3> o_hi{};
+            bool inside = true;
+            for (int d = 0; d < 3 && inside; ++d) {
+              const double a0 = lo(nr, d) + ijk[d] * w(nr, d);
+              const double a1 = a0 + w(nr, d);
+              const double t0 = (a0 - lo(orr, d)) / w(orr, d);
+              const double t1 = (a1 - lo(orr, d)) / w(orr, d);
+              const double first = std::max(0.0, std::floor(t0 + 1.0e-9));
+              const double last = std::min(static_cast<double>(n(orr, d)) - 1.0, std::ceil(t1 - 1.0e-9) - 1.0);
+              inside = last >= first;
+              o_lo[d] = static_cast<std::uint32_t>(first);
+              o_hi[d] = static_cast<std::uint32_t>(std::max(first, last));
+            }
+            if (!inside) continue;
+            const std::size_t nc = i + static_cast<std::size_t>(nr.nx) * (j + static_cast<std::size_t>(nr.ny) * k);
+            for (std::uint32_t ok = o_lo[2]; ok <= o_hi[2]; ++ok) {
+              for (std::uint32_t oj = o_lo[1]; oj <= o_hi[1]; ++oj) {
+                for (std::uint32_t oi = o_lo[0]; oi <= o_hi[0]; ++oi) {
+                  const std::array<std::uint32_t, 3> o{oi, oj, ok};
+                  double overlap = 1.0;
+                  for (int d = 0; d < 3; ++d) {
+                    const double a0 = std::max(lo(nr, d) + ijk[d] * w(nr, d), lo(orr, d) + o[d] * w(orr, d));
+                    const double a1 = std::min(lo(nr, d) + (ijk[d] + 1) * w(nr, d), lo(orr, d) + (o[d] + 1) * w(orr, d));
+                    overlap *= std::max(0.0, a1 - a0);
+                  }
+                  if (!(overlap > 0.0)) continue;
+                  covered[nc] += overlap;
+                  const double weight = overlap / new_volume;
+                  const std::size_t oc = oi + static_cast<std::size_t>(orr.nx) * (oj + static_cast<std::size_t>(orr.ny) * ok);
+                  for (std::uint32_t g = 0; g < ng; ++g) {
+                    const std::size_t src = orr.value_offset + static_cast<std::size_t>(g) * onc + oc;
+                    const std::size_t dst = nr.value_offset + static_cast<std::size_t>(g) * ncells + nc;
+                    out.energy_density_comoving[dst] += weight * old.energy_density_comoving[src];
+                    out.flux_x_comoving[dst] += weight * old.flux_x_comoving[src];
+                    out.flux_y_comoving[dst] += weight * old.flux_y_comoving[src];
+                    out.flux_z_comoving[dst] += weight * old.flux_z_comoving[src];
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    for (std::size_t c = 0; c < ncells; ++c) {
+      if (std::abs(covered[c] - new_volume) > 1.0e-9 * new_volume) {
+        throw std::runtime_error(
+            "remapRadiationAfterRegrid: a new leaf cell is not exactly covered by old radiation records "
+            "(regrid across rank ownership without radiation migration?)");
+      }
+    }
+  }
+  if (!out.isConsistent()) throw std::logic_error("remapRadiationAfterRegrid produced an inconsistent state");
+  const std::uint64_t old_owned = core::checkedMemoryBytesMultiply(
+      static_cast<std::uint64_t>(old.energy_density_comoving.capacity()) + old.flux_x_comoving.capacity() +
+          old.flux_y_comoving.capacity() + old.flux_z_comoving.capacity(),
+      sizeof(double), "RT old lanes");
+  state.radiation = std::move(out);
+  if (reservation.valid()) {
+    const std::uint64_t new_owned = core::checkedMemoryBytesMultiply(
+        static_cast<std::uint64_t>(state.radiation.energy_density_comoving.capacity()) +
+            state.radiation.flux_x_comoving.capacity() + state.radiation.flux_y_comoving.capacity() +
+            state.radiation.flux_z_comoving.capacity(),
+        sizeof(double), "RT new lanes");
+    const std::uint64_t base = baseline_before >= old_owned ? baseline_before - old_owned : 0U;
+    reservation.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(base, new_owned, "RT regrid baseline"));
+  }
+}
+
 bool radiationRecordsMatchPatches(const core::SimulationState& state, std::uint32_t rank, std::string* reason) {
   const std::vector<std::uint32_t> leaves = ownedLeafPatches(state, rank);
   if (leaves.size() != state.radiation.patches.size()) {
     if (reason != nullptr) *reason = "leaf patch count changed (regrid/migration without radiation transfer)";
     return false;
   }
+  // Continuation (F03/I03): records are matched by patch identity (patch
+  // migration appends inbound records; order carries no meaning because the
+  // runtime addresses records through value_offset and patch_id).
+  std::unordered_map<std::uint64_t, std::size_t> by_id;
+  for (std::size_t i = 0; i < state.radiation.patches.size(); ++i) {
+    if (!by_id.emplace(state.radiation.patches[i].patch_id, i).second) {
+      if (reason != nullptr) *reason = "duplicate radiation record";
+      return false;
+    }
+  }
   for (std::size_t i = 0; i < leaves.size(); ++i) {
     const core::RadiationPatchRecord expected = recordFor(state, leaves[i]);
-    const core::RadiationPatchRecord& got = state.radiation.patches[i];
+    const auto found = by_id.find(expected.patch_id);
+    if (found == by_id.end()) {
+      if (reason != nullptr) *reason = "leaf patch " + std::to_string(expected.patch_id) + " has no radiation record";
+      return false;
+    }
+    const core::RadiationPatchRecord& got = state.radiation.patches[found->second];
     if (expected.patch_id != got.patch_id || expected.nx != got.nx || expected.ny != got.ny || expected.nz != got.nz ||
         expected.level != got.level || expected.origin_x_comoving != got.origin_x_comoving ||
         expected.origin_y_comoving != got.origin_y_comoving || expected.origin_z_comoving != got.origin_z_comoving) {
@@ -149,7 +303,18 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     }
     const std::uint64_t work = radiationIntervalWorkspaceBytes(
         nvalues, record_cells, m_settings.coupling_model != RadiationCouplingModel::kNone);
-    const std::uint64_t topology_bytes = RadiationTopology::constructionBytes(rad);
+    std::uint64_t topology_bytes = RadiationTopology::constructionBytes(rad);
+    if (m_settings.transport.mpi != nullptr && m_settings.transport.mpi->isEnabled() &&
+        m_settings.transport.mpi->worldSize() > 1) {
+      const std::uint64_t global_records = m_settings.transport.mpi->allreduceSumUint64(rad.patches.size());
+      std::uint64_t local_ghosts = 0U;
+      for (const core::RadiationPatchRecord& r : rad.patches) {
+        local_ghosts += 4ULL * (static_cast<std::uint64_t>(r.nx) * r.ny + static_cast<std::uint64_t>(r.ny) * r.nz +
+                                static_cast<std::uint64_t>(r.nx) * r.nz);
+      }
+      topology_bytes = core::checkedMemoryBytesAdd(
+          topology_bytes, RadiationTopology::distributedBytesBound(global_records, local_ghosts, ng), "RT halo");
+    }
     const std::uint64_t small = core::checkedMemoryBytesAdd(
         core::checkedMemoryBytesMultiply(rad.patches.size() + 1U, sizeof(std::size_t), "RT record offsets"),
         core::checkedMemoryBytesMultiply(ng, 4U * sizeof(double), "RT per-cell group scratch"), "RT scratch");
@@ -199,6 +364,10 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     gas.px.resize(ncells);
     gas.py.resize(ncells);
     gas.pz.resize(ncells);
+    for (int a = 0; a < 3; ++a) {
+      gas.photons[a].assign(ncells, 0.0);
+      gas.heat[a].assign(ncells, 0.0);
+    }
     for (std::size_t r = 0; r < rad.patches.size(); ++r) {
       const auto it = patch_by_id.find(rad.patches[r].patch_id);
       if (it == patch_by_id.end()) throw std::runtime_error("RadiationRuntime: record without hydro patch");
@@ -303,6 +472,10 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
           gw.px[k] += res.gas_momentum_change[0];
           gw.py[k] += res.gas_momentum_change[1];
           gw.pz[k] += res.gas_momentum_change[2];
+          for (int a = 0; a < 3; ++a) {
+            gw.photons[a][k] += res.absorbed_photons_cm3[static_cast<std::size_t>(a)];
+            gw.heat[a][k] += res.photoheating_erg_cm3[static_cast<std::size_t>(a)];
+          }
         }
       }
     }
@@ -324,6 +497,15 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     return true;
   };
 
+  // Continuation (F01): every decision that gates a (collective) transport
+  // rate evaluation is agreed on all ranks, so the halo/reflux exchanges of
+  // transportRate are entered in the same sequence everywhere.
+  const parallel::MpiContext* mpi = m_settings.transport.mpi;
+  const bool distributed = mpi != nullptr && mpi->isEnabled() && mpi->worldSize() > 1;
+  const auto agree = [&](bool local_ok) {
+    if (!distributed) return local_ok;
+    return mpi->allreduceMaxUint64(local_ok ? 0U : 1U) == 0U;
+  };
   const double total = in.dt_proper_code;
   double t = 0.0;
   std::uint32_t retries_left = m_settings.config.max_retries;
@@ -343,6 +525,7 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     const double a0 = in.scale_factor_begin + frac0 * (in.scale_factor_end - in.scale_factor_begin);
     double h = std::min(solver.stableTimeStep(m_settings.config.cfl, a0), total - t);
     if (h_next > 0.0) h = std::min(h, h_next);
+    if (distributed) h = mpi->allreduceMinDouble(h);
     const double frac1 = (t + h) / total;
     const double a1 = in.scale_factor_begin + frac1 * (in.scale_factor_end - in.scale_factor_begin);
     const GasWork gas_saved = gas;
@@ -350,16 +533,17 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     bool ok = rateWithSources(u, 1.0 / a0, false, t0, diag);
     add(tmp, u, h, t0, 0.0);
     GasWork gas_stage = gas;
+    ok = agree(ok);
     if (ok && m_settings.config.integrator == core::RtIntegratorConfig::kExplicitReference) {
       unew = tmp;
       ok = solveLocal(unew, gas_stage, h, a1);
     } else if (ok) {
       ustar = tmp;
-      ok = solveLocal(ustar, gas_stage, h, a1);
+      ok = agree(solveLocal(ustar, gas_stage, h, a1));
       if (ok) {
         // S(U*) from the stage-1 solve: (U* - U_rhs)/h (radiation and gas).
         GasWork gas_s1 = gas_stage;
-        ok = rateWithSources(ustar, 1.0 / a1, false, t1, diag);
+        ok = agree(rateWithSources(ustar, 1.0 / a1, false, t1, diag));
         for (std::size_t i = 0; i < nvalues && ok; ++i) {
           const double s_e = (ustar.e[i] - tmp.e[i]) / h;
           const double s_x = (ustar.gx[i] - tmp.gx[i]) / h;
@@ -376,22 +560,30 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
             gas_stage.px[k] = gas_saved.px[k] + 0.5 * (gas_s1.px[k] - gas_saved.px[k]);
             gas_stage.py[k] = gas_saved.py[k] + 0.5 * (gas_s1.py[k] - gas_saved.py[k]);
             gas_stage.pz[k] = gas_saved.pz[k] + 0.5 * (gas_s1.pz[k] - gas_saved.pz[k]);
+            // F02: the photon/heating ledger follows the same Heun weights.
+            for (int a = 0; a < 3; ++a) {
+              gas_stage.photons[a][k] = gas_saved.photons[a][k] + 0.5 * (gas_s1.photons[a][k] - gas_saved.photons[a][k]);
+              gas_stage.heat[a][k] = gas_saved.heat[a][k] + 0.5 * (gas_s1.heat[a][k] - gas_saved.heat[a][k]);
+            }
           }
         }
         if (ok) ok = solveLocal(unew, gas_stage, 0.5 * h, a1);
       }
     }
+    ok = agree(ok);
     std::uint64_t bad = 0U;
-    if (ok && !solver.admissible(unew, bad)) {
-      // Whole-stage first-order GLF fallback (explicit part), then re-solve.
+    if (ok && !agree(solver.admissible(unew, bad))) {
+      // Whole-stage first-order GLF fallback (explicit part), then re-solve
+      // (taken by every rank when any rank is inadmissible).
       ++report.first_order_fallbacks;
       gas_stage = gas_saved;
       RadiationStageDiagnostics fdiag;
-      ok = rateWithSources(u, 1.0 / a0, true, t0, fdiag);
+      ok = agree(rateWithSources(u, 1.0 / a0, true, t0, fdiag));
       if (ok) {
         add(unew, u, h, t0, 0.0);
         ok = solveLocal(unew, gas_stage, h, a1) && solver.admissible(unew, bad);
       }
+      ok = agree(ok);
     }
     if (!ok) {
       if (retries_left == 0U) {
@@ -525,12 +717,42 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
   }
   rad.scale_factor = in.scale_factor_end;
   if (batch.size() > 0U) report.touched_gas_rows = batch.commit(state);
+  // Continuation (F02): photon-conserving transported rates per gas row for
+  // the chemistry of this synchronized interval (photoionization coupling).
+  if (coupled && m_settings.coupling_model == RadiationCouplingModel::kPhotoionization &&
+      state.gas_composition.enabled()) {
+    const auto layout = physics::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+    const double dt_s = in.dt_proper_code * m_settings.coupling.time_s_per_code;
+    constexpr double k_amu_g = 1.66053906660e-24;
+    const physics::ChemicalSpecies species[3] = {physics::ChemicalSpecies::kHI, physics::ChemicalSpecies::kHeI,
+                                                 physics::ChemicalSpecies::kHeII};
+    report.photo_rates.reserve(gas.row.size());
+    for (std::size_t k = 0; k < gas.row.size(); ++k) {
+      const std::uint32_t row = gas.row[k];
+      const double mass = state.cells.mass_code[row];
+      const double rho_cgs = gas.density[k] * m_settings.coupling.density_cgs_per_code;
+      physics::TransportedPhotoRates rates;
+      rates.present = true;
+      double* gamma[3] = {&rates.gamma_hi_s, &rates.gamma_hei_s, &rates.gamma_heii_s};
+      double* heating[3] = {&rates.heat_hi_erg_s, &rates.heat_hei_erg_s, &rates.heat_heii_erg_s};
+      for (int a = 0; a < 3; ++a) {
+        const double lane = state.gas_composition.value(layout.speciesLane(static_cast<std::size_t>(species[a])), row);
+        const double n_cm3 = lane / mass * rho_cgs / (physics::chemicalSpeciesInfo(species[a]).mass_amu * k_amu_g);
+        if (n_cm3 > 0.0 && dt_s > 0.0) {
+          *gamma[a] = gas.photons[a][k] / (n_cm3 * dt_s);
+          *heating[a] = gas.heat[a][k] / (n_cm3 * dt_s);
+        }
+        report.absorbed_photons_cm3_volume += gas.photons[a][k];
+      }
+      report.photo_rates.emplace_back(row, rates);
+    }
+  }
   return report;
 }
 
 std::uint64_t radiationIntervalWorkspaceBytes(std::size_t nvalues, std::size_t ncells, bool coupled) {
   const std::uint64_t work = (6U * 4U + 1U) * static_cast<std::uint64_t>(nvalues) * sizeof(double);
-  const std::uint64_t gas = coupled ? 3U * static_cast<std::uint64_t>(ncells) * (sizeof(std::uint32_t) + 6U * sizeof(double))
+  const std::uint64_t gas = coupled ? 5U * static_cast<std::uint64_t>(ncells) * (sizeof(std::uint32_t) + 12U * sizeof(double))
                                     : 0U;
   return work + gas;
 }

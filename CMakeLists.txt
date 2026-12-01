@@ -756,6 +756,7 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/migration_wire.cpp
   src/workflows/internal/amr_geometry_assurance.cpp
   src/workflows/internal/mhd_runtime_bridge.cpp
+  src/workflows/internal/collective_regrid_transaction.cpp
   src/workflows/internal/rt_bh_agn_bridge.cpp
   src/workflows/internal/gravity_force_endpoint.cpp
   src/workflows/migration_balance_runtime.cpp
@@ -817,7 +818,7 @@ if(COSMOSIM_STRICT_IO_WARNINGS)
   endif()
 endif()
 
-target_link_libraries(cosmosim_radiation PUBLIC cosmosim_physics cosmosim_lightcone)
+target_link_libraries(cosmosim_radiation PUBLIC cosmosim_physics cosmosim_lightcone cosmosim_parallel)
 target_link_libraries(cosmosim_instruments PUBLIC cosmosim_spectral)
 target_link_libraries(cosmosim_observables PUBLIC cosmosim_spectral cosmosim_lightcone cosmosim_radiation cosmosim_instruments)
 target_link_libraries(cosmosim_cosmic_rays PUBLIC cosmosim_mhd cosmosim_spectral)
@@ -1113,6 +1114,31 @@ if(COSMOSIM_ENABLE_TESTS)
       tests/integration/test_distributed_element_diffusion_mpi.cpp)
     target_include_directories(test_integration_distributed_element_diffusion_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(test_integration_distributed_element_diffusion_mpi PRIVATE cosmosim_all)
+    # Continuation v02 (F01): distributed RT halo/reflux equivalence (NOT RUN).
+    add_executable(test_integration_rt_distributed_halo_mpi tests/integration/test_rt_distributed_halo_mpi.cpp)
+    target_include_directories(test_integration_rt_distributed_halo_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_rt_distributed_halo_mpi PRIVATE cosmosim_all)
+    foreach(chui_rt_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_rt_distributed_halo_mpi_np${chui_rt_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_rt_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_rt_distributed_halo_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_rt_distributed_halo_mpi_np${chui_rt_np}
+        PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration")
+    endforeach()
+    # Continuation v02 (A03-05/A04-08): collective regrid transaction (NOT RUN).
+    add_executable(test_integration_collective_regrid_transaction_mpi
+      tests/integration/test_collective_regrid_transaction_mpi.cpp)
+    target_include_directories(test_integration_collective_regrid_transaction_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_collective_regrid_transaction_mpi PRIVATE cosmosim_all)
+    foreach(chui_regrid_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_collective_regrid_transaction_mpi_np${chui_regrid_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_regrid_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_collective_regrid_transaction_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_collective_regrid_transaction_mpi_np${chui_regrid_np}
+        PROPERTIES LABELS "extended_physics;mpi;distributed;amr;integration")
+    endforeach()
     # G2.2 octet-family co-location of migration plans (NOT RUN — USER-RESERVED).
     add_executable(test_integration_amr_family_colocation_mpi tests/integration/test_amr_family_colocation_mpi.cpp)
     target_include_directories(test_integration_amr_family_colocation_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -1479,7 +1505,7 @@ if(COSMOSIM_ENABLE_TESTS)
 
   # CHUI-RT-BH-AGN-REF-v1 pass-01 verification sources (written, NOT RUN).
   # CHUI-EXT-PHYS-REF-v1 unit/reference test sources (NOT RUN in source-only pass 01).
-  foreach(cosmosim_ext_phys_unit IN ITEMS cosmological_background spectral_data neutrino_methods lightcone_geometry rhd_reference_backends cosmic_ray_transport observables_kernels instrument_rime extended_physics_config)
+  foreach(cosmosim_ext_phys_unit IN ITEMS cosmological_background spectral_data neutrino_methods lightcone_geometry rhd_reference_backends cosmic_ray_transport observables_kernels instrument_rime extended_physics_config radiation_regrid_remap)
     add_executable(test_unit_${cosmosim_ext_phys_unit} tests/unit/test_${cosmosim_ext_phys_unit}.cpp)
     target_link_libraries(test_unit_${cosmosim_ext_phys_unit} PRIVATE cosmosim_all)
     target_compile_definitions(test_unit_${cosmosim_ext_phys_unit} PRIVATE COSMOSIM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

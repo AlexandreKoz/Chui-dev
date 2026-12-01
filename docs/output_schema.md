@@ -635,8 +635,12 @@ observable pipeline (`observables.enabled`), never into snapshots:
   peak bytes and batch sizes, Ly-a common-ensemble mean flux, valid pixel count, flux PDF,
   common-mean 1-D flux power (`lya_power_defined`), and the labelled per-skewer-normalized power.
   (v1 averaged per-skewer-normalized powers.)
-* `chui_observables_manifest_v1` text (`<stem>_manifest_step<N>.txt`, A02-05): written LAST when a
-  staged epoch is published; an epoch's product family is complete iff its manifest exists.
+* Publication layout (A04-06, `chui_observables_manifest_v2`): an accepted epoch's products live in
+  the immutable generation directory `<stem>_epoch_step<N>_gen<G>/` (moved from staging by ONE
+  rename); `<stem>_manifest_step<N>.txt` is atomically replaced and names `generation`, every
+  `member`, `step`, `scale_factor` and the normalized `config_hash`. A family is complete iff the
+  manifest references it; unreferenced generations and stale staging are removed at startup.
+  (`chui_observables_manifest_v1` listed loose files in the output directory.)
 * `chui_visibilities_v2` binary (`*.chuivis`, magic `CHUIVIS2`, u64 header length, text header
   with correlation order XX,XY,YX,YY, Jy, Fourier sign, frequency edges, stations, settings,
   provenance; records ordered by time then channel batch: u64 time index, f64 hour angle,
@@ -651,3 +655,13 @@ observable pipeline (`observables.enabled`), never into snapshots:
 
 All files are written to `*.partial` and renamed on success. UVH5 / Measurement Set are not
 written (adapter not implemented).
+
+## Radiation science moments (continuation v02, F04; NOT_RUN)
+
+Every science snapshot of an RT-enabled run carries `/Radiation/Moments` (`science_schema =
+chui_rt_science_moments_v1`): the same spectral identity attributes, record table (`patch_id`,
+`geometry_generation`, `value_offset`, `refinement_level`, `cell_dims_xyz`, `patch_origin_comoving`,
+`cell_width_comoving`), `group_edges_ev` and the four comoving moment lanes as the v27 restart group,
+with `ExactRestartAuthority = "false (use cosmosim_restart_v27 /state/radiation)"`. Non-RT snapshots
+are byte-identical to before. Multi-rank file members hold their rank's records (static
+decomposition, F01).

@@ -14,6 +14,7 @@
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/constants.hpp"
 #include "cosmosim/core/cosmology.hpp"
+#include "cosmosim/core/time_integration.hpp"
 
 namespace c = cosmosim::core;
 namespace k = cosmosim::core::constants;
@@ -294,7 +295,29 @@ void testCodeTimeDeckEquivalence() {
   CHUI_REQUIRE(closeRel(code_deck.config.numerics.a_end, 0.02, 1.0e-9));
 }
 
+// Continuation v02 (A04-09): the runtime timeline and configuration share
+// one time authority in radiation-, matter- and Lambda-dominated epochs, for
+// short and long intervals (bitwise: same function).
+void testRuntimeTimeAuthority() {
+  const c::LambdaCdmBackground bg(planckLike(2.0328, {0.06}, 0.71611));
+  for (const double a0 : {1.0e-5, 1.0e-3, 0.3, 0.9}) {
+    for (const double frac : {1.0e-6, 0.01, 1.0}) {
+      const double dt = frac * bg.cosmicTimeIntervalSi(a0, 2.0 * a0);
+      CHUI_REQUIRE(c::advanceScaleFactorByCosmicTime(bg, a0, dt) == bg.scaleFactorAfterCosmicTimeSi(a0, dt));
+      CHUI_REQUIRE(closeRel(bg.cosmicTimeIntervalSi(a0, c::advanceScaleFactorByCosmicTime(bg, a0, dt)), dt, 1.0e-10));
+    }
+  }
+  bool threw = false;
+  try {
+    (void)bg.scaleFactorAfterCosmicTimeSi(1.0, 1.0e300);
+  } catch (const std::overflow_error&) {
+    threw = true;
+  }
+  CHUI_REQUIRE(threw);
+}
+
 int main() {
+  testRuntimeTimeAuthority();
   testCosmicTimeInverse();
   testCodeTimeDeckEquivalence();
   testFermiDiracMoments();

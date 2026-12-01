@@ -57,9 +57,11 @@
 namespace cosmosim::neutrinos {
 
 inline constexpr const char* k_neutrino_response_module = "chui_neutrino_response_v1";
-// Corrective pass 04 (A02-02): schema 2 adds the physics/table identity hash
-// (schema 1 remains readable with semantic validation).
-inline constexpr std::uint32_t k_neutrino_response_schema = 2U;
+// Corrective pass 04 (A02-02): schema 2 added a physics/table identity hash;
+// continuation (A04-10) schema 3 extends it to every expansion input
+// (Lambda, curvature, radiation lanes, N_ur). Schemas 1/2 are restored only
+// through restoreFrom(registry, outer_config_hash_verified = true).
+inline constexpr std::uint32_t k_neutrino_response_schema = 3U;
 
 // Characteristic function of the nonrelativistic FD velocity distribution,
 // F(y) = int x^2 f(x) sinc(x y) dx / int x^2 f(x) dx, f = 1/(e^x + 1).
@@ -122,6 +124,11 @@ class NeutrinoSpectralSource final : public gravity::PmSpectralSourceHook {
   // caller decides whether absence is legal (GravityRuntime startup
   // initialization refuses a restart that requires history, A02-01).
   [[nodiscard]] bool restoreFrom(const core::ModuleSidecarRegistry& registry);
+  // Legacy-schema migration (A04-10): the restart owner passes true only
+  // after verifying the checkpoint's normalized configuration hash.
+  [[nodiscard]] bool restoreFrom(const core::ModuleSidecarRegistry& registry, bool outer_config_hash_verified);
+  [[nodiscard]] double lastHistoryScaleFactor() const noexcept;
+  [[nodiscard]] std::size_t serializedBytes() const noexcept;
   [[nodiscard]] std::uint64_t identityHash() const noexcept { return m_identity_hash; }
 
   // Pass 04 (M04-01): bounded rollback journal driven by the gravity cycle
@@ -160,6 +167,7 @@ class NeutrinoSpectralSource final : public gravity::PmSpectralSourceHook {
   const parallel::MpiContext* m_mpi = nullptr;
   core::MemoryReservation m_reservation;
   std::uint64_t m_identity_hash = 0U;    // A02-02 restart provenance identity
+  bool m_allow_legacy_identity = false;  // A04-10 (set only inside restoreFrom(.., true))
   double m_velocity_scale_m_s = 0.0;     // u_0 = k T_nu,0 / (m c)
   double m_pm_k_to_si = 0.0;             // 1/Mpc -> 1/m
   double m_initial_scale_factor = 0.0;
