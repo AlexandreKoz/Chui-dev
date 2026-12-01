@@ -165,9 +165,72 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
   //   sum_cells E V and sum_cells F V are conserved exactly (to roundoff),
   //   and realizability |F| <= c E is preserved (convex combination);
   // the reconstruction is first order (piecewise constant, declared).
+  // Continuation v03 (A05-09/M04):
+  //  * an unchanged tiling returns immediately (no allocation, no scan), so
+  //    ranks without local regrid operations do no remap work;
+  //  * records whose identity and geometry are unchanged are copied bitwise
+  //    (identity lookup O(P log P)); only CHANGED new records are remapped,
+  //    and only against the old records that were not carried over, so the
+  //    overlap scan is O(changed_new x changed_old), never all-pairs P x P;
+  //  * every owner (new lanes, new record table, coverage scratch) is
+  //    reserved BEFORE allocation and the baseline is reconciled with the
+  //    actual capacity of lanes AND record tables (old out, new in).
   core::RadiationMomentSoa& old = state.radiation;
-  if (old.empty()) return;
+  if (!old.initialized()) return;
   if (!old.isConsistent()) throw std::runtime_error("remapRadiationAfterRegrid: inconsistent radiation state");
+  if (radiationRecordsMatchPatches(state, rank, nullptr)) return;
+  const std::uint32_t ng = old.group_count;
+  const std::vector<std::uint32_t> leaves = ownedLeafPatches(state, rank);
+  std::vector<std::pair<std::uint64_t, std::size_t>> old_by_id;
+  old_by_id.reserve(old.patches.size());
+  for (std::size_t i = 0; i < old.patches.size(); ++i) old_by_id.emplace_back(old.patches[i].patch_id, i);
+  std::sort(old_by_id.begin(), old_by_id.end());
+  const auto same_geometry = [](const core::RadiationPatchRecord& x, const core::RadiationPatchRecord& y) {
+    return x.patch_id == y.patch_id && x.geometry_generation == y.geometry_generation && x.level == y.level &&
+           x.nx == y.nx && x.ny == y.ny && x.nz == y.nz && x.origin_x_comoving == y.origin_x_comoving &&
+           x.origin_y_comoving == y.origin_y_comoving && x.origin_z_comoving == y.origin_z_comoving &&
+           x.cell_width_x_comoving == y.cell_width_x_comoving && x.cell_width_y_comoving == y.cell_width_y_comoving &&
+           x.cell_width_z_comoving == y.cell_width_z_comoving;
+  };
+  std::vector<core::RadiationPatchRecord> new_records;
+  std::vector<std::int64_t> carried;           // per new record: old record index or -1
+  std::vector<std::uint8_t> old_reused(old.patches.size(), 0U);
+  new_records.reserve(leaves.size());
+  carried.reserve(leaves.size());
+  std::uint64_t offset = 0U;
+  std::uint64_t max_changed_cells = 0U;
+  for (const std::uint32_t p : leaves) {
+    core::RadiationPatchRecord r = recordFor(state, p);
+    r.value_offset = offset;
+    const std::uint64_t cells = static_cast<std::uint64_t>(r.nx) * r.ny * r.nz;
+    offset = core::checkedMemoryBytesAdd(offset, core::checkedMemoryBytesMultiply(cells, ng, "RT regrid values"),
+                                         "RT regrid values");
+    std::int64_t from = -1;
+    const auto it = std::lower_bound(old_by_id.begin(), old_by_id.end(), std::make_pair(r.patch_id, std::size_t{0}));
+    if (it != old_by_id.end() && it->first == r.patch_id && same_geometry(old.patches[it->second], r)) {
+      from = static_cast<std::int64_t>(it->second);
+      old_reused[it->second] = 1U;
+    } else {
+      max_changed_cells = std::max(max_changed_cells, cells);
+    }
+    new_records.push_back(r);
+    carried.push_back(from);
+  }
+  core::MemoryReservation reservation;
+  std::uint64_t baseline_before = 0U;
+  if (governor != nullptr) {
+    baseline_before = governor->snapshot().baseline_owned_bytes;
+    std::uint64_t bytes = core::checkedMemoryBytesMultiply(offset, 4U * sizeof(double), "RT regrid lanes");
+    bytes = core::checkedMemoryBytesAdd(
+        bytes, core::checkedMemoryBytesMultiply(new_records.size(), sizeof(core::RadiationPatchRecord), "RT records"),
+        "RT regrid records");
+    bytes = core::checkedMemoryBytesAdd(
+        bytes, core::checkedMemoryBytesMultiply(max_changed_cells, sizeof(double), "RT coverage"), "RT coverage");
+    bytes = core::checkedMemoryBytesAdd(
+        bytes, core::checkedMemoryBytesMultiply(old.group_edges_ev.size(), sizeof(double), "RT edges"), "RT edges");
+    reservation = governor->reserve(core::MemoryClass::kCanonicalPersistent, bytes, "radiation.regrid_moments");
+    reservation.commit();
+  }
   core::RadiationMomentSoa out;
   out.contract = old.contract;
   out.spectral_profile = old.spectral_profile;
@@ -176,28 +239,13 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
   out.group_edges_ev = old.group_edges_ev;
   out.c_hat_over_c = old.c_hat_over_c;
   out.scale_factor = old.scale_factor;
-  const std::uint32_t ng = old.group_count;
-  std::uint64_t offset = 0U;
-  const std::vector<std::uint32_t> leaves = ownedLeafPatches(state, rank);
-  for (const std::uint32_t p : leaves) {
-    core::RadiationPatchRecord r = recordFor(state, p);
-    r.value_offset = offset;
-    offset += static_cast<std::uint64_t>(r.nx) * r.ny * r.nz * ng;
-    out.patches.push_back(r);
-  }
-  core::MemoryReservation reservation;
-  std::uint64_t baseline_before = 0U;
-  if (governor != nullptr) {
-    baseline_before = governor->snapshot().baseline_owned_bytes;
-    reservation = governor->reserve(core::MemoryClass::kCanonicalPersistent,
-                                    core::checkedMemoryBytesMultiply(offset, 4U * sizeof(double), "RT regrid lanes"),
-                                    "radiation.regrid_moments");
-    reservation.commit();
-  }
+  out.speed_of_light_code = old.speed_of_light_code;
+  out.patches = std::move(new_records);
   out.energy_density_comoving.assign(offset, 0.0);
   out.flux_x_comoving.assign(offset, 0.0);
   out.flux_y_comoving.assign(offset, 0.0);
   out.flux_z_comoving.assign(offset, 0.0);
+  std::vector<double> covered(static_cast<std::size_t>(max_changed_cells), 0.0);
   const auto lo = [](const core::RadiationPatchRecord& r, int d) {
     return d == 0 ? r.origin_x_comoving : (d == 1 ? r.origin_y_comoving : r.origin_z_comoving);
   };
@@ -205,11 +253,27 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
     return d == 0 ? r.cell_width_x_comoving : (d == 1 ? r.cell_width_y_comoving : r.cell_width_z_comoving);
   };
   const auto n = [](const core::RadiationPatchRecord& r, int d) { return d == 0 ? r.nx : (d == 1 ? r.ny : r.nz); };
-  for (const core::RadiationPatchRecord& nr : out.patches) {
+  for (std::size_t ri = 0; ri < out.patches.size(); ++ri) {
+    const core::RadiationPatchRecord& nr = out.patches[ri];
     const std::size_t ncells = static_cast<std::size_t>(nr.nx) * nr.ny * nr.nz;
-    std::vector<double> covered(ncells, 0.0);  // overlap volume per new cell (must equal the cell volume)
+    if (carried[ri] >= 0) {
+      const core::RadiationPatchRecord& orr = old.patches[static_cast<std::size_t>(carried[ri])];
+      const std::size_t count = ncells * ng;
+      std::copy_n(old.energy_density_comoving.begin() + static_cast<std::ptrdiff_t>(orr.value_offset), count,
+                  out.energy_density_comoving.begin() + static_cast<std::ptrdiff_t>(nr.value_offset));
+      std::copy_n(old.flux_x_comoving.begin() + static_cast<std::ptrdiff_t>(orr.value_offset), count,
+                  out.flux_x_comoving.begin() + static_cast<std::ptrdiff_t>(nr.value_offset));
+      std::copy_n(old.flux_y_comoving.begin() + static_cast<std::ptrdiff_t>(orr.value_offset), count,
+                  out.flux_y_comoving.begin() + static_cast<std::ptrdiff_t>(nr.value_offset));
+      std::copy_n(old.flux_z_comoving.begin() + static_cast<std::ptrdiff_t>(orr.value_offset), count,
+                  out.flux_z_comoving.begin() + static_cast<std::ptrdiff_t>(nr.value_offset));
+      continue;
+    }
+    std::fill_n(covered.begin(), ncells, 0.0);
     const double new_volume = w(nr, 0) * w(nr, 1) * w(nr, 2);
-    for (const core::RadiationPatchRecord& orr : old.patches) {
+    for (std::size_t oi_rec = 0; oi_rec < old.patches.size(); ++oi_rec) {
+      if (old_reused[oi_rec] != 0U) continue;  // carried records cannot overlap a changed region
+      const core::RadiationPatchRecord& orr = old.patches[oi_rec];
       bool overlaps = true;
       for (int d = 0; d < 3 && overlaps; ++d) {
         overlaps = lo(orr, d) < lo(nr, d) + w(nr, d) * n(nr, d) && lo(nr, d) < lo(orr, d) + w(orr, d) * n(orr, d);
@@ -274,17 +338,23 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
     }
   }
   if (!out.isConsistent()) throw std::logic_error("remapRadiationAfterRegrid produced an inconsistent state");
-  const std::uint64_t old_owned = core::checkedMemoryBytesMultiply(
-      static_cast<std::uint64_t>(old.energy_density_comoving.capacity()) + old.flux_x_comoving.capacity() +
-          old.flux_y_comoving.capacity() + old.flux_z_comoving.capacity(),
-      sizeof(double), "RT old lanes");
+  const std::uint64_t old_owned = core::checkedMemoryBytesAdd(
+      core::checkedMemoryBytesMultiply(
+          static_cast<std::uint64_t>(old.energy_density_comoving.capacity()) + old.flux_x_comoving.capacity() +
+              old.flux_y_comoving.capacity() + old.flux_z_comoving.capacity() + old.group_edges_ev.capacity(),
+          sizeof(double), "RT old lanes"),
+      core::checkedMemoryBytesMultiply(old.patches.capacity(), sizeof(core::RadiationPatchRecord), "RT old records"),
+      "RT old owned");
   state.radiation = std::move(out);
   if (reservation.valid()) {
-    const std::uint64_t new_owned = core::checkedMemoryBytesMultiply(
-        static_cast<std::uint64_t>(state.radiation.energy_density_comoving.capacity()) +
-            state.radiation.flux_x_comoving.capacity() + state.radiation.flux_y_comoving.capacity() +
-            state.radiation.flux_z_comoving.capacity(),
-        sizeof(double), "RT new lanes");
+    const core::RadiationMomentSoa& nw = state.radiation;
+    const std::uint64_t new_owned = core::checkedMemoryBytesAdd(
+        core::checkedMemoryBytesMultiply(
+            static_cast<std::uint64_t>(nw.energy_density_comoving.capacity()) + nw.flux_x_comoving.capacity() +
+                nw.flux_y_comoving.capacity() + nw.flux_z_comoving.capacity() + nw.group_edges_ev.capacity(),
+            sizeof(double), "RT new lanes"),
+        core::checkedMemoryBytesMultiply(nw.patches.capacity(), sizeof(core::RadiationPatchRecord), "RT new records"),
+        "RT new owned");
     const std::uint64_t base = baseline_before >= old_owned ? baseline_before - old_owned : 0U;
     reservation.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(base, new_owned, "RT regrid baseline"));
   }
@@ -366,8 +436,6 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     if (!distributed) return local_ok;
     return mpi->allreduceMaxUint64(local_ok ? 0U : 1U) == 0U;
   };
-  const std::uint64_t global_records =
-      distributed ? mpi->allreduceSumUint64(rad.patches.size()) : static_cast<std::uint64_t>(rad.patches.size());
 
   core::MemoryReservation workspace_reservation;
   std::vector<std::size_t> cell_base;
@@ -404,19 +472,11 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     if (m_settings.governor != nullptr) {
       const std::uint64_t work = radiationIntervalWorkspaceBytes(nvalues, ncells, m_settings.coupling_model,
                                                                  in.sources.size(), ng, state.patches.size());
-      std::uint64_t topology_bytes = RadiationTopology::constructionBytes(rad);
-      if (distributed) {
-        std::uint64_t local_ghosts = 0U;
-        for (const core::RadiationPatchRecord& r : rad.patches) {
-          local_ghosts += 4ULL * (static_cast<std::uint64_t>(r.nx) * r.ny + static_cast<std::uint64_t>(r.ny) * r.nz +
-                                  static_cast<std::uint64_t>(r.nx) * r.nz);
-        }
-        topology_bytes = core::checkedMemoryBytesAdd(
-            topology_bytes, RadiationTopology::distributedBytesBound(global_records, local_ghosts, ng), "RT halo");
-      }
-      workspace_reservation = m_settings.governor->reserve(
-          core::MemoryClass::kPhaseResident, core::checkedMemoryBytesAdd(work, topology_bytes, "RT interval"),
-          "radiation_interval_workspace");
+      // The topology admits its own phases (expanded remote CSR, ghosts,
+      // slots, halo/reflux payloads: A05-06) through the same governor and
+      // holds those leases for its lifetime; it is not double charged here.
+      workspace_reservation = m_settings.governor->reserve(core::MemoryClass::kPhaseResident, work,
+                                                           "radiation_interval_workspace");
       workspace_reservation.commit();
     }
     // Sparse source list (M02): no dense source lane.
@@ -505,8 +565,10 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     throw std::runtime_error("RadiationRuntime: collective interval admission refused before any exchange: " +
                              (local_error.empty() ? std::string("refused on a peer rank") : local_error));
   }
-  const RadiationTopology topology(rad, m_settings.transport);
-  const RadiationLevelSolver solver(rad, topology, m_settings.transport);
+  RadiationTransportSettings transport = m_settings.transport;
+  transport.governor = m_settings.governor;
+  const RadiationTopology topology(rad, transport);  // collective, phase-agreed (A05-05)
+  const RadiationLevelSolver solver(rad, topology, transport);
 
   auto value_index = [&](std::size_t r, std::uint32_t g, std::size_t c0) {
     const std::size_t nc = cell_base[r + 1U] - cell_base[r];

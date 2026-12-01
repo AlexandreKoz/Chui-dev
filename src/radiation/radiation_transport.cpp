@@ -179,136 +179,7 @@ std::uint64_t RadiationTopology::constructionBytes(const core::RadiationMomentSo
   return bytes;
 }
 
-RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, const RadiationTransportSettings& s)
-    : m_settings(s) {
-  if (!moments.isConsistent()) throw std::invalid_argument("RadiationTopology: inconsistent radiation moments");
-  m_records.reserve(moments.patches.size());
-  for (const core::RadiationPatchRecord& rec : moments.patches) {
-    RecordInfo info;
-    info.record = rec;
-    m_records.push_back(info);
-  }
-  m_local_count = m_records.size();
-  m_groups = moments.group_count;
-  const int world_rank = s.mpi != nullptr ? s.mpi->worldRank() : 0;
-  m_owner.assign(m_local_count, world_rank);
-  if (s.mpi != nullptr && s.mpi->isEnabled() && s.mpi->worldSize() > 1) {
-    m_mpi = s.mpi;
-    // F01 remote directory: all ranks gather record METADATA once (bounded
-    // allgather), and each keeps only remote records that overlap its local
-    // records dilated by two cells of the coarsest local width (ghost layers
-    // 1-2 of every local record, ratio-2 balanced), with periodic images.
-    std::vector<std::uint8_t> local;
-    putPod(local, static_cast<std::uint32_t>(world_rank));
-    putPod(local, static_cast<std::uint32_t>(m_local_count));
-    for (const RecordInfo& info : m_records) {
-      const core::RadiationPatchRecord& r = info.record;
-      putPod(local, r.patch_id);
-      putPod(local, static_cast<std::int32_t>(r.level));
-      putPod(local, r.nx);
-      putPod(local, r.ny);
-      putPod(local, r.nz);
-      for (int d = 0; d < 3; ++d) putPod(local, origin(r, d));
-      for (int d = 0; d < 3; ++d) putPod(local, width(r, d));
-    }
-    const std::vector<std::uint8_t> all = s.mpi->allgatherBytesBounded(local);
-    std::array<double, 3> lo{1e300, 1e300, 1e300};
-    std::array<double, 3> hi{-1e300, -1e300, -1e300};
-    for (const RecordInfo& info : m_records) {
-      for (int d = 0; d < 3; ++d) {
-        const double margin = 2.0 * 2.0 * width(info.record, d);  // two ghost layers at a coarser neighbour
-        lo[d] = std::min(lo[d], origin(info.record, d) - margin);
-        hi[d] = std::max(hi[d], origin(info.record, d) + width(info.record, d) * dim(info.record, d) + margin);
-      }
-    }
-    const bool periodic_box = s.boundary == core::RtBoundaryConfig::kPeriodic;
-    std::size_t offset = 0;
-    while (offset < all.size()) {
-      const auto rank = static_cast<int>(getPod<std::uint32_t>(all, offset));
-      const auto count = getPod<std::uint32_t>(all, offset);
-      for (std::uint32_t i = 0; i < count; ++i) {
-        core::RadiationPatchRecord r{};
-        r.patch_id = getPod<std::uint64_t>(all, offset);
-        r.level = getPod<std::int32_t>(all, offset);
-        r.nx = getPod<std::uint32_t>(all, offset);
-        r.ny = getPod<std::uint32_t>(all, offset);
-        r.nz = getPod<std::uint32_t>(all, offset);
-        r.origin_x_comoving = getPod<double>(all, offset);
-        r.origin_y_comoving = getPod<double>(all, offset);
-        r.origin_z_comoving = getPod<double>(all, offset);
-        r.cell_width_x_comoving = getPod<double>(all, offset);
-        r.cell_width_y_comoving = getPod<double>(all, offset);
-        r.cell_width_z_comoving = getPod<double>(all, offset);
-        if (rank == world_rank || m_local_count == 0U) continue;
-        bool overlaps = true;
-        for (int d = 0; d < 3 && overlaps; ++d) {
-          bool axis = false;
-          const double period = s.domain_extent_comoving[d];
-          for (const double shift : {-1.0, 0.0, 1.0}) {
-            if (shift != 0.0 && (!periodic_box || !(period > 0.0))) continue;
-            const double a0 = origin(r, d) + shift * period;
-            const double a1 = a0 + width(r, d) * dim(r, d);
-            axis = axis || (a1 > lo[d] && a0 < hi[d]);
-          }
-          overlaps = axis;
-        }
-        if (!overlaps) continue;
-        m_records.push_back(RecordInfo{r, {}});
-        m_owner.push_back(rank);
-      }
-    }
-    m_recv_slots.assign(static_cast<std::size_t>(s.mpi->worldSize()), {});
-    m_send_cells.assign(static_cast<std::size_t>(s.mpi->worldSize()), {});
-  }
-  // A01-10 / A04-07 bucket index over local AND retained remote records.
-  // The incidence total is counted (checked) BEFORE the entry array is
-  // allocated, and entries are placed with the offsets themselves as write
-  // cursors (shifted back afterwards), so the construction peak equals the
-  // retained layout counted by constructionBytes (no temporary cursor copy).
-  // Cost scales with record-bucket incidences and bucket occupancy, not
-  // strictly O(records) for pathological tilings.
-  m_bucket_grid = bucketGridOf(m_records);
-  const std::uint64_t bucket_count = m_bucket_grid.buckets();
-  if (bucket_count >= static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-    throw std::overflow_error("RadiationTopology: bucket count exceeds size_t");
-  }
-  m_bucket_offsets.assign(static_cast<std::size_t>(bucket_count) + 1U, 0U);
-  const auto bucket_id = [&](std::uint32_t i, std::uint32_t j, std::uint32_t k) {
-    return (static_cast<std::size_t>(k) * m_bucket_grid.count[1] + j) * m_bucket_grid.count[0] + i;
-  };
-  std::uint64_t incidences = 0U;
-  for (const RecordInfo& info : m_records) {
-    const auto range = bucketRange(m_bucket_grid, info.record);
-    for (std::uint32_t k = range[2]; k <= range[5]; ++k)
-      for (std::uint32_t j = range[1]; j <= range[4]; ++j)
-        for (std::uint32_t i = range[0]; i <= range[3]; ++i) {
-          ++m_bucket_offsets[bucket_id(i, j, k) + 1U];
-          if (++incidences == std::numeric_limits<std::uint64_t>::max()) {
-            throw std::overflow_error("RadiationTopology: record-bucket incidences overflow");
-          }
-        }
-  }
-  for (std::size_t b = 1; b < m_bucket_offsets.size(); ++b) {
-    if (m_bucket_offsets[b - 1U] > std::numeric_limits<std::uint64_t>::max() - m_bucket_offsets[b]) {
-      throw std::overflow_error("RadiationTopology: bucket prefix sum overflow");
-    }
-    m_bucket_offsets[b] += m_bucket_offsets[b - 1U];
-  }
-  if (m_bucket_offsets.back() != incidences ||
-      incidences > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-    throw std::logic_error("RadiationTopology: bucket incidence count mismatch");
-  }
-  m_bucket_records.assign(static_cast<std::size_t>(incidences), 0U);
-  for (std::uint32_t ri = 0; ri < m_records.size(); ++ri) {
-    const auto range = bucketRange(m_bucket_grid, m_records[ri].record);
-    for (std::uint32_t k = range[2]; k <= range[5]; ++k)
-      for (std::uint32_t j = range[1]; j <= range[4]; ++j)
-        for (std::uint32_t i = range[0]; i <= range[3]; ++i) {
-          m_bucket_records[static_cast<std::size_t>(m_bucket_offsets[bucket_id(i, j, k)]++)] = ri;
-        }
-  }
-  for (std::size_t b = m_bucket_offsets.size() - 1U; b > 0U; --b) m_bucket_offsets[b] = m_bucket_offsets[b - 1U];
-  m_bucket_offsets[0] = 0U;
+void RadiationTopology::buildGhosts(const RadiationTransportSettings& s, int /*world_rank*/) {
   const bool periodic = s.boundary == core::RtBoundaryConfig::kPeriodic;
   std::uint64_t cursor = 0U;
   for (std::size_t li = 0; li < m_local_count; ++li) {
@@ -403,6 +274,7 @@ RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, co
                     if (r.level - rq.level != 1) throw std::runtime_error("RadiationTopology: tiling is not 2:1 balanced");
                     g.relation = 1U;
                     g.cells[0] = slotFor(static_cast<std::uint32_t>(q), cell_of(rq, p));
+                    if (layer == 0) ++m_remote_fine_faces;
                   } else {
                     if (rq.level - r.level != 1) throw std::runtime_error("RadiationTopology: tiling is not 2:1 balanced");
                     g.relation = 2U;
@@ -414,10 +286,11 @@ RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, co
                           const Vec3 pc{p[0] + 0.25 * cx * width(r, 0), p[1] + 0.25 * cy * width(r, 1),
                                         p[2] + 0.25 * cz * width(r, 2)};
                           const std::int64_t qc = findContainingRecord(pc, rq.level);
-                          if (qc < 0 || static_cast<std::size_t>(qc) < m_local_count) {
-                            throw std::runtime_error(
-                                "RadiationTopology: ratio-2 children of a ghost mix local and remote owners");
+                          if (qc < 0 || m_records[static_cast<std::size_t>(qc)].record.level != rq.level) {
+                            throw std::runtime_error("RadiationTopology: ratio-2 child of a ghost not found");
                           }
+                          // A05-08: local children of a mixed-ownership ghost
+                          // use self slots (filled from the local state).
                           g.cells[n++] = slotFor(static_cast<std::uint32_t>(qc),
                                                  cell_of(m_records[static_cast<std::size_t>(qc)].record, pc));
                         }
@@ -429,6 +302,7 @@ RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, co
                       idx[ua] = iu;
                       idx[va] = iv;
                       m_coarse_fine_faces.push_back(faceKey(ri, cellIndex(r, idx[0], idx[1], idx[2]), a, side));
+                      ++m_remote_coarse_faces;
                     }
                   }
                 } else if (rq.level == r.level) {
@@ -442,23 +316,43 @@ RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, co
                   g.cells[0] = cell_of(rq, p);
                 } else {
                   if (rq.level - r.level != 1) throw std::runtime_error("RadiationTopology: tiling is not 2:1 balanced");
-                  // Eight ratio-2 children of the ghost cell; all must lie in
-                  // ONE finer record for this pass-01 representation.
-                  g.kind = GhostSource::Kind::kFiner;
-                  g.record = static_cast<std::uint32_t>(q);
-                  g.cell_count = 8U;
+                  // Eight ratio-2 children of the ghost cell. When they all
+                  // lie in ONE local finer record the direct kFiner form is
+                  // used; otherwise (children in several records, local
+                  // and/or remote: A05-08 mixed ownership) every child is
+                  // read through a halo or self slot (kRemote, relation 2).
+                  std::array<std::int64_t, 8> child{};
+                  std::array<Vec3, 8> child_point{};
+                  bool single = true;
+                  bool any_remote = false;
                   std::uint32_t n = 0U;
                   for (int cx = -1; cx <= 1; cx += 2) {
                     for (int cy = -1; cy <= 1; cy += 2) {
                       for (int cz = -1; cz <= 1; cz += 2) {
                         const Vec3 pc{p[0] + 0.25 * cx * width(r, 0), p[1] + 0.25 * cy * width(r, 1),
                                       p[2] + 0.25 * cz * width(r, 2)};
-                        if (findContainingRecord(pc, rq.level) != q) {
-                          throw std::runtime_error(
-                              "RadiationTopology: ratio-2 children of a coarse ghost span several fine records");
+                        const std::int64_t qc = findContainingRecord(pc, rq.level);
+                        if (qc < 0 || m_records[static_cast<std::size_t>(qc)].record.level != rq.level) {
+                          throw std::runtime_error("RadiationTopology: ratio-2 child of a coarse ghost not found");
                         }
-                        g.cells[n++] = cell_of(rq, pc);
+                        single = single && qc == q;
+                        any_remote = any_remote || static_cast<std::size_t>(qc) >= m_local_count;
+                        child_point[n] = pc;
+                        child[n++] = qc;
                       }
+                    }
+                  }
+                  g.record = static_cast<std::uint32_t>(q);
+                  g.cell_count = 8U;
+                  if (single) {
+                    g.kind = GhostSource::Kind::kFiner;
+                    for (std::uint32_t m = 0; m < 8U; ++m) g.cells[m] = cell_of(rq, child_point[m]);
+                  } else {
+                    g.kind = GhostSource::Kind::kRemote;
+                    g.relation = 2U;
+                    for (std::uint32_t m = 0; m < 8U; ++m) {
+                      const auto qc = static_cast<std::uint32_t>(child[m]);
+                      g.cells[m] = slotFor(qc, cell_of(m_records[qc].record, child_point[m]));
                     }
                   }
                   if (layer == 0) {
@@ -467,6 +361,7 @@ RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, co
                     idx[ua] = iu;
                     idx[va] = iv;
                     m_coarse_fine_faces.push_back(faceKey(ri, cellIndex(r, idx[0], idx[1], idx[2]), a, side));
+                    if (any_remote) ++m_remote_coarse_faces;
                   }
                 }
               }
@@ -480,45 +375,359 @@ RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, co
     }
   }
   std::sort(m_coarse_fine_faces.begin(), m_coarse_fine_faces.end());
-  if (m_mpi != nullptr) {
-    // F01 request exchange (once per topology): each rank tells every owner
-    // which (patch_id, cell) values it needs, in slot order.
-    const std::size_t world = static_cast<std::size_t>(m_mpi->worldSize());
-    std::vector<std::vector<std::uint8_t>> requests(world);
-    for (std::size_t rank = 0; rank < world; ++rank) {
-      for (const std::uint32_t slot : m_recv_slots[rank]) {
-        const auto [record, cell] = m_slot_source[slot];
-        putPod(requests[rank], m_records[record].record.patch_id);
-        putPod(requests[rank], cell);
+}
+
+RadiationTopology::RadiationTopology(const core::RadiationMomentSoa& moments, const RadiationTransportSettings& s)
+    : m_settings(s) {
+  // Continuation v03 (A05-05/A05-06/A05-08): construction is split into
+  // collective-safe phases. Every rank-local admission, validation, count and
+  // reservation runs in a LOCAL phase whose verdict is agreed by all ranks
+  // before the next collective (metadata allgather, request alltoall). A
+  // failure on any rank makes EVERY rank throw at the same phase boundary, so
+  // no peer is left inside a collective and nothing outside the (unfinished)
+  // topology was mutated. Memory: each phase reserves its exact counted bytes
+  // (checked arithmetic) in the governor BEFORE allocating; the leases live
+  // as long as the topology (continuous lease, no handoff gap).
+  const bool dist = s.mpi != nullptr && s.mpi->isEnabled() && s.mpi->worldSize() > 1;
+  const int world_rank = s.mpi != nullptr ? s.mpi->worldRank() : 0;
+  const std::size_t world = dist ? static_cast<std::size_t>(s.mpi->worldSize()) : 1U;
+  const auto agreeOrThrow = [&](const char* phase, const std::string& error) {
+    bool ok = error.empty();
+    if (dist) ok = s.mpi->allreduceMaxUint64(ok ? 0U : 1U) == 0U;
+    if (!ok) {
+      throw std::runtime_error(std::string("RadiationTopology: collective ") + phase + " refused" +
+                               (error.empty() ? std::string(" on a peer rank") : ": " + error));
+    }
+  };
+  const auto lease = [&](std::uint64_t bytes, const char* owner) {
+    if (s.governor == nullptr || bytes == 0U) return;
+    core::MemoryReservation r = s.governor->reserve(core::MemoryClass::kPhaseResident, bytes, owner);
+    r.commit();
+    m_leases.push_back(std::move(r));
+  };
+  using core::checkedMemoryBytesAdd;
+  using core::checkedMemoryBytesMultiply;
+
+  // Phase A (local): identity, local records, metadata payload.
+  std::string error;
+  std::vector<std::uint8_t> local;
+  try {
+    if (!moments.isConsistent()) throw std::invalid_argument("inconsistent radiation moments");
+    m_groups = moments.group_count;
+    const std::uint64_t record_bytes =
+        checkedMemoryBytesMultiply(moments.patches.size(), sizeof(RecordInfo) + sizeof(int) + 16U, "RT records");
+    const std::uint64_t payload_bytes =
+        dist ? checkedMemoryBytesAdd(8U, checkedMemoryBytesMultiply(moments.patches.size(), kRemoteRecordBytes,
+                                                                    "RT metadata"), "RT metadata")
+             : 0U;
+    lease(checkedMemoryBytesAdd(record_bytes, payload_bytes, "RT topology phase A"), "radiation.topology.records");
+    m_records.reserve(moments.patches.size());
+    for (const core::RadiationPatchRecord& rec : moments.patches) {
+      if (rec.nx == 0U || rec.ny == 0U || rec.nz == 0U) throw std::invalid_argument("record without dimensions");
+      RecordInfo info;
+      info.record = rec;
+      m_records.push_back(info);
+    }
+    m_local_count = m_records.size();
+    m_owner.assign(m_local_count, world_rank);
+    m_local_by_id.reserve(m_local_count);
+    for (std::size_t i = 0; i < m_local_count; ++i) m_local_by_id.emplace_back(m_records[i].record.patch_id, i);
+    std::sort(m_local_by_id.begin(), m_local_by_id.end());
+    for (std::size_t i = 1; i < m_local_by_id.size(); ++i) {
+      if (m_local_by_id[i].first == m_local_by_id[i - 1U].first) throw std::invalid_argument("duplicate patch id");
+    }
+    if (dist) {
+      local.reserve(static_cast<std::size_t>(payload_bytes));
+      putPod(local, static_cast<std::uint32_t>(world_rank));
+      putPod(local, static_cast<std::uint32_t>(m_local_count));
+      for (const RecordInfo& info : m_records) {
+        const core::RadiationPatchRecord& r = info.record;
+        putPod(local, r.patch_id);
+        putPod(local, static_cast<std::int32_t>(r.level));
+        putPod(local, r.nx);
+        putPod(local, r.ny);
+        putPod(local, r.nz);
+        for (int d = 0; d < 3; ++d) putPod(local, origin(r, d));
+        for (int d = 0; d < 3; ++d) putPod(local, width(r, d));
       }
     }
-    const auto received = parallel::exchangeBoundedAlltoallBytes(*m_mpi, requests);
-    for (std::size_t rank = 0; rank < world && rank < received.size(); ++rank) {
+  } catch (const std::exception& e) {
+    error = e.what();
+  }
+  agreeOrThrow("metadata admission", error);
+
+  // Collective 1: bounded metadata allgather (record METADATA only, never
+  // moments). Global directory replication of metadata is admitted
+  // explicitly here (A05-06): global_records x 136 B per rank for the gather
+  // buffer, retained neighbours filtered below.
+  std::vector<std::uint8_t> all;
+  if (dist) {
+    m_mpi = s.mpi;
+    // The gather buffer is admitted from the agreed global record count
+    // BEFORE the allgather allocates it.
+    const std::uint64_t global_records = s.mpi->allreduceSumUint64(m_local_count);
+    error.clear();
+    try {
+      lease(checkedMemoryBytesAdd(checkedMemoryBytesMultiply(world, 8U, "RT gather"),
+                                  checkedMemoryBytesMultiply(global_records, kRemoteRecordBytes, "RT gather"),
+                                  "RT gather"),
+            "radiation.topology.gather");
+    } catch (const std::exception& e) {
+      error = e.what();
+    }
+    agreeOrThrow("metadata gather admission", error);
+    all = s.mpi->allgatherBytesBounded(local);
+    std::vector<std::uint8_t>().swap(local);
+  }
+
+  // Phase B (local): decode + filter, counted expanded topology, ghosts.
+  error.clear();
+  std::vector<std::vector<std::uint8_t>> requests;
+  try {
+    if (dist) {
+      std::array<double, 3> lo{1e300, 1e300, 1e300};
+      std::array<double, 3> hi{-1e300, -1e300, -1e300};
+      for (const RecordInfo& info : m_records) {
+        for (int d = 0; d < 3; ++d) {
+          const double margin = 2.0 * 2.0 * width(info.record, d);  // two ghost layers at a coarser neighbour
+          lo[d] = std::min(lo[d], origin(info.record, d) - margin);
+          hi[d] = std::max(hi[d], origin(info.record, d) + width(info.record, d) * dim(info.record, d) + margin);
+        }
+      }
+      const bool periodic_box = s.boundary == core::RtBoundaryConfig::kPeriodic;
+      // Two passes: count the retained remote records (validated decode),
+      // reserve, then append — the retained set is never grown unadmitted.
+      std::vector<std::pair<core::RadiationPatchRecord, int>> retained;
+      for (int pass = 0; pass < 2; ++pass) {
+        std::size_t offset = 0;
+        std::uint64_t kept = 0U;
+        std::vector<std::uint8_t> seen_rank(world, 0U);
+        while (offset < all.size()) {
+          const auto rank = getPod<std::uint32_t>(all, offset);
+          const auto count = getPod<std::uint32_t>(all, offset);
+          if (rank >= world || seen_rank[rank] != 0U) throw std::runtime_error("malformed metadata directory");
+          seen_rank[rank] = 1U;
+          for (std::uint32_t i = 0; i < count; ++i) {
+            core::RadiationPatchRecord r{};
+            r.patch_id = getPod<std::uint64_t>(all, offset);
+            r.level = getPod<std::int32_t>(all, offset);
+            r.nx = getPod<std::uint32_t>(all, offset);
+            r.ny = getPod<std::uint32_t>(all, offset);
+            r.nz = getPod<std::uint32_t>(all, offset);
+            r.origin_x_comoving = getPod<double>(all, offset);
+            r.origin_y_comoving = getPod<double>(all, offset);
+            r.origin_z_comoving = getPod<double>(all, offset);
+            r.cell_width_x_comoving = getPod<double>(all, offset);
+            r.cell_width_y_comoving = getPod<double>(all, offset);
+            r.cell_width_z_comoving = getPod<double>(all, offset);
+            if (r.nx == 0U || r.ny == 0U || r.nz == 0U || !(r.cell_width_x_comoving > 0.0) ||
+                !(r.cell_width_y_comoving > 0.0) || !(r.cell_width_z_comoving > 0.0)) {
+              throw std::runtime_error("malformed remote record metadata");
+            }
+            if (static_cast<int>(rank) == world_rank || m_local_count == 0U) continue;
+            bool overlaps = true;
+            for (int d = 0; d < 3 && overlaps; ++d) {
+              bool axis = false;
+              const double period = s.domain_extent_comoving[d];
+              for (const double shift : {-1.0, 0.0, 1.0}) {
+                if (shift != 0.0 && (!periodic_box || !(period > 0.0))) continue;
+                const double a0 = origin(r, d) + shift * period;
+                const double a1 = a0 + width(r, d) * dim(r, d);
+                axis = axis || (a1 > lo[d] && a0 < hi[d]);
+              }
+              overlaps = axis;
+            }
+            if (!overlaps) continue;
+            ++kept;
+            if (pass == 1) {
+              m_records.push_back(RecordInfo{r, {}});
+              m_owner.push_back(static_cast<int>(rank));
+            }
+          }
+        }
+        if (pass == 0) {
+          lease(checkedMemoryBytesMultiply(kept, sizeof(RecordInfo) + sizeof(int), "RT retained records"),
+                "radiation.topology.retained");
+          m_records.reserve(m_local_count + static_cast<std::size_t>(kept));
+          m_owner.reserve(m_local_count + static_cast<std::size_t>(kept));
+        }
+      }
+      std::vector<std::uint8_t>().swap(all);
+    }
+    m_recv_slots.assign(world, {});
+    if (dist) m_send_cells.assign(world, {});
+    // A01-10 / A04-07 bucket index over local AND retained remote records
+    // (A05-06: counted from the EXPANDED record set, reserved before the
+    // CSR arrays are allocated).
+    m_bucket_grid = bucketGridOf(m_records);
+    const std::uint64_t bucket_count = m_bucket_grid.buckets();
+    if (bucket_count >= static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+      throw std::overflow_error("bucket count exceeds size_t");
+    }
+    std::uint64_t incidences = 0U;
+    for (const RecordInfo& info : m_records) {
+      const auto range = bucketRange(m_bucket_grid, info.record);
+      incidences = checkedMemoryBytesAdd(
+          incidences,
+          checkedMemoryBytesMultiply(checkedMemoryBytesMultiply(range[3] - range[0] + 1U, range[4] - range[1] + 1U,
+                                                                "RT incidences"),
+                                     range[5] - range[2] + 1U, "RT incidences"),
+          "RT incidences");
+    }
+    if (incidences > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+      throw std::overflow_error("record-bucket incidences exceed size_t");
+    }
+    std::uint64_t ghosts = 0U;
+    for (std::size_t li = 0; li < m_local_count; ++li) {
+      for (int a = 0; a < 3; ++a) {
+        int u = 0;
+        int v = 0;
+        transverse(a, u, v);
+        ghosts = checkedMemoryBytesAdd(
+            ghosts, checkedMemoryBytesMultiply(4U, checkedMemoryBytesMultiply(dim(m_records[li].record, u),
+                                                                              dim(m_records[li].record, v), "RT slab"),
+                                               "RT slab"),
+            "RT ghosts");
+      }
+    }
+    // Slots: at most 8 children per ghost; each slot costs its source pair,
+    // its receive index, one map node (conservative 48 B) and 12 request bytes.
+    const std::uint64_t slot_bound = checkedMemoryBytesMultiply(ghosts, 8U, "RT slots");
+    std::uint64_t bytes = checkedMemoryBytesMultiply(bucket_count + 1U, sizeof(std::uint64_t), "RT buckets");
+    bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(incidences, sizeof(std::uint32_t), "RT CSR"),
+                                  "RT CSR");
+    bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(ghosts, sizeof(GhostSource), "RT ghosts"),
+                                  "RT ghosts");
+    bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(ghosts / 2U, sizeof(std::uint64_t), "RT cf"),
+                                  "RT cf faces");
+    bytes = checkedMemoryBytesAdd(
+        bytes, checkedMemoryBytesMultiply(slot_bound, 8U + 4U + 48U + (dist ? 12U : 0U), "RT slots"), "RT slots");
+    lease(bytes, "radiation.topology.index");
+    m_bucket_offsets.assign(static_cast<std::size_t>(bucket_count) + 1U, 0U);
+    const auto bucket_id = [&](std::uint32_t i, std::uint32_t j, std::uint32_t k) {
+      return (static_cast<std::size_t>(k) * m_bucket_grid.count[1] + j) * m_bucket_grid.count[0] + i;
+    };
+    for (const RecordInfo& info : m_records) {
+      const auto range = bucketRange(m_bucket_grid, info.record);
+      for (std::uint32_t k = range[2]; k <= range[5]; ++k)
+        for (std::uint32_t j = range[1]; j <= range[4]; ++j)
+          for (std::uint32_t i = range[0]; i <= range[3]; ++i) ++m_bucket_offsets[bucket_id(i, j, k) + 1U];
+    }
+    for (std::size_t b = 1; b < m_bucket_offsets.size(); ++b) m_bucket_offsets[b] += m_bucket_offsets[b - 1U];
+    if (m_bucket_offsets.back() != incidences) throw std::logic_error("bucket incidence count mismatch");
+    m_bucket_records.assign(static_cast<std::size_t>(incidences), 0U);
+    for (std::uint32_t ri = 0; ri < m_records.size(); ++ri) {
+      const auto range = bucketRange(m_bucket_grid, m_records[ri].record);
+      for (std::uint32_t k = range[2]; k <= range[5]; ++k)
+        for (std::uint32_t j = range[1]; j <= range[4]; ++j)
+          for (std::uint32_t i = range[0]; i <= range[3]; ++i) {
+            m_bucket_records[static_cast<std::size_t>(m_bucket_offsets[bucket_id(i, j, k)]++)] = ri;
+          }
+    }
+    for (std::size_t b = m_bucket_offsets.size() - 1U; b > 0U; --b) m_bucket_offsets[b] = m_bucket_offsets[b - 1U];
+    m_bucket_offsets[0] = 0U;
+    buildGhosts(s, world_rank);
+    if (dist) {
+      requests.assign(world, {});
+      for (std::size_t rank = 0; rank < world; ++rank) {
+        if (static_cast<int>(rank) == world_rank) continue;  // self slots are never requested
+        requests[rank].reserve(m_recv_slots[rank].size() * 12U);
+        for (const std::uint32_t slot : m_recv_slots[rank]) {
+          const auto [record, cell] = m_slot_source[slot];
+          putPod(requests[rank], m_records[record].record.patch_id);
+          putPod(requests[rank], cell);
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    error = e.what();
+  }
+  agreeOrThrow("topology construction", error);
+
+  // Collective 2 (distributed): request exchange, then Phase C (local):
+  // validated decode, independently counted halo/reflux capacities.
+  std::vector<std::vector<std::uint8_t>> received;
+  if (dist) received = parallel::exchangeBoundedAlltoallBytes(*m_mpi, requests);
+  error.clear();
+  try {
+    std::uint64_t send_cells = 0U;
+    for (std::size_t rank = 0; rank < received.size(); ++rank) {
+      if (received[rank].size() % 12U != 0U) throw std::runtime_error("malformed halo request payload");
+      send_cells = checkedMemoryBytesAdd(send_cells, received[rank].size() / 12U, "RT send cells");
+    }
+    const std::uint64_t value_bytes = checkedMemoryBytesMultiply(m_groups, 4U * sizeof(double), "RT value");
+    std::uint64_t remote_slots = 0U;
+    for (std::size_t rank = 0; rank < m_recv_slots.size(); ++rank) {
+      if (static_cast<int>(rank) != world_rank) remote_slots += m_recv_slots[rank].size();
+    }
+    // Retained: halo values, send lists. Per stage (bounded, simultaneous):
+    // send + receive halo payloads and their exchange copies (x2), outbound
+    // and inbound reflux records (56 B per (face, group) contribution).
+    std::uint64_t bytes = checkedMemoryBytesMultiply(m_slot_source.size(), value_bytes, "RT halo");
+    bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(send_cells, 8U, "RT send list"), "RT send list");
+    bytes = checkedMemoryBytesAdd(
+        bytes,
+        checkedMemoryBytesMultiply(2U, checkedMemoryBytesMultiply(send_cells + remote_slots, value_bytes, "RT halo"),
+                                   "RT halo payload"),
+        "RT halo payload");
+    const std::uint64_t reflux = checkedMemoryBytesMultiply(
+        checkedMemoryBytesAdd(m_remote_fine_faces, checkedMemoryBytesMultiply(m_remote_coarse_faces, 4U, "RT reflux"),
+                              "RT reflux"),
+        checkedMemoryBytesMultiply(m_groups, 2U * 56U, "RT reflux"), "RT reflux");
+    bytes = checkedMemoryBytesAdd(bytes, reflux, "RT reflux");
+    lease(bytes, "radiation.topology.halo");
+    m_stage_payload_bound = bytes;
+    for (std::size_t rank = 0; rank < received.size(); ++rank) {
+      if (static_cast<int>(rank) == world_rank) continue;
+      m_send_cells[rank].reserve(received[rank].size() / 12U);
       std::size_t offset = 0;
       while (offset < received[rank].size()) {
         const auto patch_id = getPod<std::uint64_t>(received[rank], offset);
         const auto cell = getPod<std::uint32_t>(received[rank], offset);
-        const std::int64_t local = localRecordByPatchId(patch_id);
-        if (local < 0 || cell >= ncell(m_records[static_cast<std::size_t>(local)].record)) {
-          throw std::runtime_error("RadiationTopology: halo request for a cell this rank does not own");
+        const std::int64_t li = localRecordByPatchId(patch_id);
+        if (li < 0 || cell >= ncell(m_records[static_cast<std::size_t>(li)].record)) {
+          throw std::runtime_error("halo request for a cell this rank does not own");
         }
-        m_send_cells[rank].emplace_back(static_cast<std::uint32_t>(local), cell);
+        m_send_cells[rank].emplace_back(static_cast<std::uint32_t>(li), cell);
       }
     }
     m_halo.assign(m_slot_source.size() * m_groups * 4U, 0.0);
+  } catch (const std::exception& e) {
+    error = e.what();
   }
+  agreeOrThrow("halo request decode", error);
 }
 
 std::int64_t RadiationTopology::localRecordByPatchId(std::uint64_t patch_id) const {
-  for (std::size_t i = 0; i < m_local_count; ++i) {
-    if (m_records[i].record.patch_id == patch_id) return static_cast<std::int64_t>(i);
-  }
-  return -1;
+  const auto it = std::lower_bound(m_local_by_id.begin(), m_local_by_id.end(),
+                                   std::make_pair(patch_id, std::size_t{0}));
+  if (it == m_local_by_id.end() || it->first != patch_id) return -1;
+  return static_cast<std::int64_t>(it->second);
 }
 
-void RadiationTopology::exchangeHalo(const RadiationWorkState& st, std::uint32_t groups) const {
-  if (m_mpi == nullptr) return;
+bool RadiationTopology::exchangeHalo(const RadiationWorkState& st, std::uint32_t groups) const {
   if (groups != m_groups) throw std::logic_error("RadiationTopology: halo group count mismatch");
+  const int self = m_mpi != nullptr ? m_mpi->worldRank() : 0;
+  // Self slots (A05-08 mixed ownership): local children of a ghost that also
+  // has remote (or several local) children are served from the local state.
+  const auto fill = [&](std::uint32_t slot, std::uint32_t record, std::uint32_t cell) {
+    const core::RadiationPatchRecord& r = m_records[record].record;
+    for (std::uint32_t g = 0; g < groups; ++g) {
+      const std::size_t k = r.value_offset + static_cast<std::size_t>(g) * ncell(r) + cell;
+      double* out = m_halo.data() + (static_cast<std::size_t>(slot) * groups + g) * 4U;
+      out[0] = st.e[k];
+      out[1] = st.gx[k];
+      out[2] = st.gy[k];
+      out[3] = st.gz[k];
+    }
+  };
+  if (static_cast<std::size_t>(self) < m_recv_slots.size()) {
+    for (const std::uint32_t slot : m_recv_slots[static_cast<std::size_t>(self)]) {
+      const auto [record, cell] = m_slot_source[slot];
+      fill(slot, record, cell);
+    }
+  }
+  if (m_mpi == nullptr) return true;
   const std::size_t world = static_cast<std::size_t>(m_mpi->worldSize());
   std::vector<std::vector<std::uint8_t>> payloads(world);
   for (std::size_t rank = 0; rank < world; ++rank) {
@@ -535,18 +744,28 @@ void RadiationTopology::exchangeHalo(const RadiationWorkState& st, std::uint32_t
     }
   }
   const auto received = parallel::exchangeBoundedAlltoallBytes(*m_mpi, payloads);
-  for (std::size_t rank = 0; rank < world; ++rank) {
+  // Decode failures are reported (false), never thrown past the caller's
+  // collective agreement (A05-05).
+  bool ok = received.size() == world;
+  for (std::size_t rank = 0; rank < world && ok; ++rank) {
+    if (static_cast<int>(rank) == self) continue;
     const std::size_t expected = m_recv_slots[rank].size() * groups * 4U * sizeof(double);
-    if (rank >= received.size() || received[rank].size() != expected) {
-      throw std::runtime_error("RadiationTopology: halo payload size mismatch");
+    if (received[rank].size() != expected) {
+      ok = false;
+      break;
     }
     std::size_t offset = 0;
     for (const std::uint32_t slot : m_recv_slots[rank]) {
       for (std::uint32_t g = 0; g < groups; ++g) {
-        for (int q = 0; q < 4; ++q) m_halo[(static_cast<std::size_t>(slot) * groups + g) * 4U + q] = getPod<double>(received[rank], offset);
+        for (int q = 0; q < 4; ++q) {
+          const double v = getPod<double>(received[rank], offset);
+          ok = ok && std::isfinite(v);
+          m_halo[(static_cast<std::size_t>(slot) * groups + g) * 4U + q] = v;
+        }
       }
     }
   }
+  return ok;
 }
 
 std::int64_t RadiationTopology::findContainingRecord(const std::array<double, 3>& p, int preferred_level) const {
@@ -629,8 +848,10 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
     const std::size_t k = r.value_offset + static_cast<std::size_t>(g) * ncell(r) + cell;
     return M1State{st.e[k], {st.gx[k], st.gy[k], st.gz[k]}};
   };
-  // F01: refresh remote ghost sources first (collective on every rank).
-  m_topology.exchangeHalo(st, m_groups);
+  // F01: refresh remote ghost sources first (collective on every rank). A
+  // malformed payload is reported through the return value so that every
+  // rank still reaches the caller's collective verdict (A05-05).
+  bool exchange_ok = m_topology.exchangeHalo(st, m_groups);
   auto ghostValue = [&](const RadiationTopology::GhostSource& gs, std::uint32_t g) {
     if (gs.kind == Kind::kRemote) {
       M1State sum{};
@@ -732,7 +953,11 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
 
   // Pre-pass: fine fluxes on coarse/fine faces, accumulated into the coarse
   // register (area ratio 1/4 for ratio-2 refinement).
-  std::map<std::pair<std::uint64_t, std::uint32_t>, std::array<double, 4>> reg;
+  // A05-08: every register counts its contributions; a coarse face is used
+  // only with EXACTLY four quarter-area fine contributions (ratio-2), so a
+  // missing or duplicated (local or remote) contribution is rejected before
+  // any rate is formed.
+  std::map<std::pair<std::uint64_t, std::uint32_t>, std::array<double, 5>> reg;
   // F01 cross-rank reflux: fine faces whose coarse neighbour is remote send
   // their quarter-area contributions to the coarse owner.
   std::vector<std::vector<std::uint8_t>> outbound;
@@ -771,6 +996,7 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
               const auto key = std::make_pair(faceKey(gs.record, gs.cells[0], a, 1 - side), g);
               auto& acc = reg[key];
               for (int q = 0; q < 4; ++q) acc[q] += 0.25 * f[q];
+              acc[4] += 1.0;
             }
           }
         }
@@ -779,20 +1005,43 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
   }
   if (m_topology.distributed()) {
     const auto inbound = parallel::exchangeBoundedAlltoallBytes(*m_settings.mpi, outbound);
+    constexpr std::size_t k_record = 8U + 4U + 4U + 4U + 4U + 4U * sizeof(double);
     for (const auto& bytes : inbound) {
+      if (bytes.size() % k_record != 0U) {
+        exchange_ok = false;
+        break;
+      }
       std::size_t offset = 0;
-      while (offset < bytes.size()) {
+      while (offset < bytes.size() && exchange_ok) {
         const auto patch = getPod<std::uint64_t>(bytes, offset);
         const auto cell = getPod<std::uint32_t>(bytes, offset);
         const auto axis = getPod<std::int32_t>(bytes, offset);
         const auto side = getPod<std::int32_t>(bytes, offset);
         const auto g = getPod<std::uint32_t>(bytes, offset);
+        std::array<double, 4> f{};
+        for (int q = 0; q < 4; ++q) f[q] = getPod<double>(bytes, offset);
         const std::int64_t local = m_topology.localRecordByPatchId(patch);
-        if (local < 0) throw std::runtime_error("RadiationLevelSolver: reflux contribution for a non-local coarse record");
+        // Validated key: a local coarse record, an existing cell, a declared
+        // coarse/fine face, a configured group and finite values.
+        if (local < 0 || axis < 0 || axis > 2 || side < 0 || side > 1 || g >= m_groups ||
+            cell >= ncell(m_topology.recordAt(static_cast<std::uint32_t>(local))) ||
+            !m_topology.faceIsCoarseFine(static_cast<std::uint32_t>(local), cell, axis, side) ||
+            !std::isfinite(f[0] + f[1] + f[2] + f[3])) {
+          exchange_ok = false;
+          break;
+        }
         auto& acc = reg[std::make_pair(faceKey(static_cast<std::uint32_t>(local), cell, axis, side), g)];
-        for (int q = 0; q < 4; ++q) acc[q] += getPod<double>(bytes, offset);
+        for (int q = 0; q < 4; ++q) acc[q] += f[q];
+        acc[4] += 1.0;
       }
     }
+  }
+  for (const auto& [key, acc] : reg) {
+    if (acc[4] != 4.0) exchange_ok = false;  // missing or duplicate fine contribution
+  }
+  if (!exchange_ok) {
+    diag.exchange_rejected = true;
+    return false;
   }
   // Main pass: divergence per record with shared/replaced faces.
   for (std::uint32_t ri = 0; ri < recs.size(); ++ri) {
@@ -824,8 +1073,11 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
                 const std::uint32_t cell = cellIndex(r, idx[0], idx[1], idx[2]);
                 if (m_topology.faceIsCoarseFine(ri, cell, a, side)) {
                   const auto it = reg.find(std::make_pair(faceKey(ri, cell, a, side), g));
-                  if (it == reg.end()) throw std::logic_error("RadiationLevelSolver: missing fine flux register");
-                  f = it->second;
+                  if (it == reg.end()) {
+                    diag.exchange_rejected = true;
+                    return false;  // missing register: never silently use the coarse flux
+                  }
+                  for (int q = 0; q < 4; ++q) f[q] = it->second[q];
                   replaced = true;
                 }
               }

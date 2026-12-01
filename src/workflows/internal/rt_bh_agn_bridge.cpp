@@ -362,7 +362,10 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
   }
   if (m_radiation.has_value()) {
     const std::uint32_t rank = static_cast<std::uint32_t>(m_mpi.worldRank());
-    if (state.radiation.empty()) {
+    // A05-07: allocation keys on the RT identity, not on local emptiness: a
+    // zero-work rank is initialized once (metadata, zero records) and keeps
+    // that identity when it later receives or loses patches.
+    if (!state.radiation.initialized()) {
       // Corrective pass 04 (A01-10): the canonical persistent moments are
       // admitted before allocation and handed to the process baseline.
       core::MemoryReservation state_reservation;
@@ -399,6 +402,7 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
             core::checkedMemoryBytesAdd(baseline_before, owned, "RT baseline"));
       }
     }
+    state.radiation.speed_of_light_code = m_radiation->settings().coupling.c_code;  // A05-08 cone mirror
     std::string reason;
     if (!radiation::radiationRecordsMatchPatches(state, rank, &reason)) {
       throw std::runtime_error("RT records no longer match the leaf patch tiling: " + reason +

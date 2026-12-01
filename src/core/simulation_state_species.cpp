@@ -1888,7 +1888,7 @@ std::vector<AmrPatchMigrationRecord> SimulationState::packAmrPatchMigrationRecor
       }
     }
     // Continuation (F03/I03): authoritative radiation moments of the patch.
-    if (!radiation.empty()) {
+    if (radiation.initialized() && !radiation.empty()) {
       bool found = false;
       for (const RadiationPatchRecord& rr : radiation.patches) {
         if (rr.patch_id != record.patch.patch_id) continue;
@@ -1905,6 +1905,7 @@ std::vector<AmrPatchMigrationRecord> SimulationState::packAmrPatchMigrationRecor
         record.radiation_record = rr;
         record.radiation_spectral_sha256 = radiation.spectral_definition_sha256;
         record.radiation_group_count = radiation.group_count;
+        record.radiation_scale_factor = radiation.scale_factor;
         record.radiation_energy_comoving = slice(radiation.energy_density_comoving);
         record.radiation_flux_x_comoving = slice(radiation.flux_x_comoving);
         record.radiation_flux_y_comoving = slice(radiation.flux_y_comoving);
@@ -2458,7 +2459,10 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
   // bitwise, outbound removed, inbound appended with recomputed offsets;
   // spectral identity, geometry and finiteness validated BEFORE commit.
   RadiationMomentSoa rebuilt_radiation{};
-  const bool radiative = !radiation.empty() ||
+  // A05-07: an enabled zero-work rank (initialized, no local records) keeps
+  // its spectral identity and may receive its first radiative patch; a rank
+  // without RT identity still rejects radiative payloads.
+  const bool radiative = radiation.initialized() ||
       std::any_of(commit.inbound_records.begin(), commit.inbound_records.end(),
                   [](const AmrPatchMigrationRecord& r) { return r.has_radiation; });
   if (radiative) {
@@ -2473,7 +2477,8 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
     rebuilt_radiation.group_edges_ev = radiation.group_edges_ev;
     rebuilt_radiation.c_hat_over_c = radiation.c_hat_over_c;
     rebuilt_radiation.scale_factor = radiation.scale_factor;
-    if (radiation.empty()) {
+    rebuilt_radiation.speed_of_light_code = radiation.speed_of_light_code;
+    if (!radiation.initialized()) {
       // A destination without radiation state cannot reconstruct the
       // spectral definition (edges, c_hat) from a record: refused.
       throw std::invalid_argument(
@@ -2507,9 +2512,13 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
       const auto close = [](double a, double b) {
         return std::abs(a - b) <= 1.0e-12 * std::max({1.0, std::abs(a), std::abs(b)});
       };
-      const std::size_t n = static_cast<std::size_t>(rr.nx) * rr.ny * rr.nz * radiation.group_count;
+      const std::size_t n = checkedIntegralNarrow<std::size_t>(
+          static_cast<std::uint64_t>(rr.nx) * rr.ny * rr.nz * radiation.group_count, "inbound radiation values");
+      // A05-08: identity, epoch and geometry generation of the moments.
       if (inbound.radiation_spectral_sha256 != radiation.spectral_definition_sha256 ||
-          inbound.radiation_group_count != radiation.group_count || rr.patch_id != pf.patch_id ||
+          inbound.radiation_group_count != radiation.group_count ||
+          !close(inbound.radiation_scale_factor, radiation.scale_factor) ||
+          rr.geometry_generation != pf.morton_key || rr.patch_id != pf.patch_id ||
           rr.level != pf.level || rr.nx != pf.cell_dim_x || rr.ny != pf.cell_dim_y || rr.nz != pf.cell_dim_z ||
           !close(rr.origin_x_comoving, pf.origin_x_comoving) || !close(rr.origin_y_comoving, pf.origin_y_comoving) ||
           !close(rr.origin_z_comoving, pf.origin_z_comoving) ||
@@ -2530,6 +2539,23 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
       if (!std::all_of(inbound.radiation_energy_comoving.begin(), inbound.radiation_energy_comoving.end(),
                        [](double v) { return v >= 0.0; })) {
         throw std::invalid_argument("commitAmrPatchMigration: negative inbound radiation energy");
+      }
+      // A05-08: physical flux cone |F| <= c E (stored F is physical; the
+      // reduced G = F c_hat/c obeys |G| <= c_hat E equivalently). Tolerance
+      // 1e-10 relative: realizability round-off of the M1 update, never a
+      // repair. Checked whenever the RT owner published c (always in
+      // production; 0 only in isolated core fixtures).
+      if (radiation.speed_of_light_code > 0.0) {
+        const double cc = radiation.speed_of_light_code;
+        for (std::size_t i = 0; i < n; ++i) {
+          const double fx = inbound.radiation_flux_x_comoving[i];
+          const double fy = inbound.radiation_flux_y_comoving[i];
+          const double fz = inbound.radiation_flux_z_comoving[i];
+          const double bound = cc * inbound.radiation_energy_comoving[i] * (1.0 + 1.0e-10);
+          if (fx * fx + fy * fy + fz * fz > bound * bound) {
+            throw std::invalid_argument("commitAmrPatchMigration: inbound radiation flux violates |F| <= c E");
+          }
+        }
       }
       append(rr, inbound.radiation_energy_comoving, inbound.radiation_flux_x_comoving,
              inbound.radiation_flux_y_comoving, inbound.radiation_flux_z_comoving);

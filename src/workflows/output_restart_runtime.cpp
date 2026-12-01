@@ -924,11 +924,11 @@ bool maybeWriteOutputs(
                     // Pass 04 (M03-03): run-wide schema identity; RT v27 is
                     // reported as written (never combined with v26).
                     {"restart_schema", config.mhd.enabled ? io::mhdRestartSchema().name
-                                       : (!state.radiation.empty() ? io::radiationRestartSchema().name
+                                       : (state.radiation.initialized() ? io::radiationRestartSchema().name
                                                                    : io::restartSchema().name)},
                     {"restart_schema_version",
                      std::to_string(config.mhd.enabled ? io::mhdRestartSchema().version
-                                    : (!state.radiation.empty() ? io::radiationRestartSchema().version
+                                    : (state.radiation.initialized() ? io::radiationRestartSchema().version
                                                                 : io::restartSchema().version))},
                     {"boundary_kind", std::string(core::stepBoundaryKindName(integrator_state.last_completed_boundary_kind))},
                     {"scheduler_current_tick", std::to_string(scheduler.currentTick())},

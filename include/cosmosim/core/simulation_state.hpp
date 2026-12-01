@@ -450,9 +450,24 @@ struct RadiationMomentSoa {
   AlignedVector<double> flux_y_comoving;
   AlignedVector<double> flux_z_comoving;
 
+  // Continuation v03 (A05-07): physical speed of light in code units, a
+  // configuration MIRROR set by the RT owner each epoch (not persisted; 0 =
+  // unknown). Used only to validate the physical flux cone |F| <= c E of
+  // inbound migrated moments.
+  double speed_of_light_code = 0.0;
+
+  // No local payload (no records and no moment lanes). This is NOT "RT
+  // disabled": an enabled zero-work rank is empty() but initialized().
   [[nodiscard]] bool empty() const noexcept {
     return patches.empty() && energy_density_comoving.empty() && flux_x_comoving.empty() &&
         flux_y_comoving.empty() && flux_z_comoving.empty();
+  }
+  // Continuation v03 (A05-07): RT model identity is present (group count and
+  // spectral hash), independent of local cells. Every rank of an RT run is
+  // initialized at startup; schema selection, science output, migration and
+  // regrid key on this predicate, never on empty().
+  [[nodiscard]] bool initialized() const noexcept {
+    return group_count > 0U && !spectral_definition_sha256.empty();
   }
   void clear() noexcept {
     patches.clear();
@@ -566,6 +581,9 @@ class ModuleSidecarRegistry {
   // Insert or replace sidecar payload for a module.
   void upsert(ModuleSidecarBlock block);
   void clear() noexcept;
+  // Continuation v03 (A05-09): remove one module block (transactional
+  // restore of a block that did not exist before the transaction).
+  void erase(std::string_view module_name);
   [[nodiscard]] const ModuleSidecarBlock* find(std::string_view module_name) const;
   [[nodiscard]] std::size_t size() const noexcept;
   [[nodiscard]] std::vector<const ModuleSidecarBlock*> blocksSortedByName() const;
@@ -896,6 +914,9 @@ struct AmrPatchMigrationRecord {
   // (group_count x cells), bitwise.
   bool has_radiation = false;
   RadiationPatchRecord radiation_record{};
+  // Wire v8 (A05-08): radiation epoch (scale factor of the moments) of the
+  // source; the destination requires it to equal its own epoch.
+  double radiation_scale_factor = 0.0;
   std::string radiation_spectral_sha256;
   std::uint32_t radiation_group_count = 0U;
   std::vector<double> radiation_energy_comoving;

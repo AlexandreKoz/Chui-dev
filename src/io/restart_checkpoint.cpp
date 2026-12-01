@@ -4074,7 +4074,10 @@ void writeRestartCheckpointHdf5(
   // configuration's decision (identical on every rank); an empty rank of a
   // magnetized run writes v26 with a valid empty /state/mhd group.
   const bool magnetized = restartPayloadIsMagnetized(payload);
-  const bool radiated = !payload.persistent_state.simulation_state->radiation.empty();
+  // A05-07: schema identity is the RT model identity (identical on every
+  // rank), not local emptiness: a zero-work RT rank writes the radiation
+  // schema with empty record tables.
+  const bool radiated = payload.persistent_state.simulation_state->radiation.initialized();
   if (magnetized && radiated) {
     throw std::invalid_argument(
         "RT_RESTART_SCHEMA_MISMATCH: radiation-MHD states have no restart schema (refused at admission)");
@@ -4658,7 +4661,7 @@ RestartVerificationResult verifyRestartCheckpointHdf5(
     const bool expected_magnetized = expected.persistent_state.simulation_state != nullptr &&
         restartPayloadIsMagnetized(expected);
     const bool expected_radiated = expected.persistent_state.simulation_state != nullptr &&
-        !expected.persistent_state.simulation_state->radiation.empty();
+        expected.persistent_state.simulation_state->radiation.initialized();
     const RestartSchema& expected_schema = expected_radiated
         ? radiationRestartSchema()
         : (expected_magnetized ? mhdRestartSchema() : restartSchema());
