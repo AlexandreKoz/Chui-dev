@@ -442,13 +442,10 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
           state, *m_stellar_table, m_radiation->settings().spectrum, sin, frame, m_box, rin.sources);
     }
     report.radiation = m_radiation->advanceInterval(state, rin);
-    // Continuation (F02): publish the photon-conserving transported rates of
-    // this accepted interval to the thermochemistry provider (rows without
-    // RT data carry present = false; the cache is rebuilt every epoch).
-    m_photo_rates.resize(state.cells.size());
-    for (const auto& [row, rates] : report.radiation.photo_rates) {
-      if (row < m_photo_rates.size()) m_photo_rates.set(row, rates);
-    }
+    // Pass 04 v03 (A05-01): the photochemistry exchange of this interval was
+    // applied to the composition lanes inside the RT commit (photons and
+    // ionizations from the same numbers); no rate cache is published and the
+    // smooth chemistry never receives transported photo-rates.
     merge_rows(report.radiation.touched_gas_rows);
     report.gas_mutated = report.gas_mutated || !report.radiation.touched_gas_rows.empty();
   }

@@ -83,6 +83,7 @@ int main(int argc, char** argv) {
               static_cast<unsigned long long>(report.component_evaluations), seconds(t0, t1));
   std::printf("rt_interval_workspace_bytes(n^3 cells, 3 groups, coupled)=%llu\n",
               static_cast<unsigned long long>(cosmosim::radiation::radiationIntervalWorkspaceBytes(
-                  3U * static_cast<std::size_t>(n) * n * n, static_cast<std::size_t>(n) * n * n, true)));
+                  3U * static_cast<std::size_t>(n) * n * n, static_cast<std::size_t>(n) * n * n,
+                  cosmosim::radiation::RadiationCouplingModel::kPhotoionization, 0U, 3U, 1U)));
   return 0;
 }

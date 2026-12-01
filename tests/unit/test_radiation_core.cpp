@@ -188,57 +188,159 @@ void testVetAndMonteCarloReproducibility() {
 
 }  // namespace
 
-// Continuation v02 (F02): photon-conserving photoionization ledger. For
-// every group and absorber the absorbed photons times E_abs equal the
-// absorbed energy (cgs), photoheating = photons (E_abs - I), the radiation
-// energy removed equals the ledgered absorbed energy, and the transported
-// rate built as photons / (n dt) reproduces the absorbed photon count.
-void testPhotonConservingPhotoionization() {
-  r::SpectralShape bb;
-  bb.kind = r::SpectralShapeKind::kBlackbody;
-  bb.blackbody_temperature_k = 1.0e5;
-  const auto def = r::buildRadiationSpectralDefinition("ionizing3", 100.0, bb);
+// Pass 04 v03 (A05-02): coupled photochemistry stage. Every test exercises
+// the stage kernel used by RadiationRuntime (not Gamma n0 dt algebra).
+namespace {
+
+struct PhotoFixture {
+  r::RadiationSpectralDefinition def;
   r::RadiationCouplingConstants k;
-  k.c_code = 1.0;
-  k.c_hat_code = 1.0;
-  k.length_cm_per_code = 3.0856775814913673e21;
-  k.energy_density_cgs_per_code = 1.0e-12;
-  k.time_s_per_code = 3.15576e13;
-  r::RadiationMatterCell cell;
-  cell.absorber_number_density_cgs = {1.0e-3, 1.0e-4, 1.0e-5};
-  std::vector<double> e(def.groupCount(), 1.0);
-  std::vector<std::array<double, 3>> g(def.groupCount(), {0.1, 0.0, 0.0});
-  const std::vector<double> e0 = e;
-  const double alpha = 0.3;
-  const r::RadiationLocalResult res = r::solvePhotoionizationImplicit(cell, def, e, g, alpha, k);
-  double removed = 0.0;
-  for (std::size_t gr = 0; gr < e.size(); ++gr) removed += e0[gr] - e[gr];
-  double ledger = 0.0;
-  for (std::size_t s = 0; s < 3U; ++s) ledger += res.absorbed_energy_density[s];
-  CHUI_REQUIRE(std::abs(removed - ledger) <= 1.0e-12 * removed);
-  double photons_from_energy = 0.0;
-  for (std::size_t gr = 0; gr < def.groupCount(); ++gr) {
-    for (std::size_t s = 0; s < 3U; ++s) {
-      const double chi = cell.absorber_number_density_cgs[s] * def.groups[gr].sigma_energy_cm2[s] * k.length_cm_per_code;
-      const double absorbed = alpha * k.c_code * chi * e[gr];
-      if (def.groups[gr].absorbed_energy_per_ionization_ev[s] > 0.0) {
-        photons_from_energy +=
-            absorbed * k.energy_density_cgs_per_code / (def.groups[gr].absorbed_energy_per_ionization_ev[s] * r::k_ev_erg);
-      }
-    }
+  PhotoFixture() {
+    r::SpectralShape bb;
+    bb.kind = r::SpectralShapeKind::kBlackbody;
+    bb.blackbody_temperature_k = 1.0e5;
+    def = r::buildRadiationSpectralDefinition("ionizing3", 100.0, bb);
+    k.c_code = 1.0;
+    k.c_hat_code = 1.0;
+    k.length_cm_per_code = 1.0;
+    k.energy_density_cgs_per_code = 1.0;
+    k.relative_tolerance = 1.0e-13;
+    k.max_iterations = 64U;
   }
-  const double photons = res.absorbed_photons_cm3[0] + res.absorbed_photons_cm3[1] + res.absorbed_photons_cm3[2];
-  CHUI_REQUIRE(photons > 0.0 && std::abs(photons - photons_from_energy) <= 1.0e-12 * photons);
-  for (std::size_t s = 0; s < 3U; ++s) CHUI_REQUIRE(res.photoheating_erg_cm3[s] >= 0.0);
-  // Gamma = photons / (n dt): integrating Gamma n dt returns the photons.
-  const double dt_s = 0.01 * k.time_s_per_code;
-  const double gamma = res.absorbed_photons_cm3[0] / (cell.absorber_number_density_cgs[0] * dt_s);
-  CHUI_REQUIRE(std::abs(gamma * cell.absorber_number_density_cgs[0] * dt_s - res.absorbed_photons_cm3[0]) <=
-               1.0e-14 * res.absorbed_photons_cm3[0]);
+  [[nodiscard]] double eps(std::size_t g) const { return def.groups[g].mean_photon_energy_ev * r::k_ev_erg; }
+};
+
+r::PhotochemistryResult runStage(const PhotoFixture& f, r::PhotochemistryCell& cell, std::vector<double>& n_photons,
+                                 std::vector<std::array<double, 3>>& g, double alpha,
+                                 const r::RadiationCouplingConstants& k) {
+  std::vector<double> e(n_photons.size());
+  for (std::size_t i = 0; i < e.size(); ++i) e[i] = n_photons[i] * f.eps(i);
+  std::vector<double> scratch(2U * e.size());
+  const r::PhotochemistryResult res = r::solvePhotochemistryImplicit(cell, f.def, e, g, alpha, k, scratch);
+  for (std::size_t i = 0; i < e.size(); ++i) n_photons[i] = e[i] / f.eps(i);
+  return res;
 }
 
+// B = n_open counterexample of Audit 05: one HI band, photons = absorbers.
+// The frozen-rate conversion ionizes only (1 - e^-1) n0 = 0.632 n0 even with
+// exact integration; the coupled stage absorbs min(N, n) asymptotically
+// (x = (sqrt(1 + 4 kappa n) - 1)/(2 kappa) remain) with photons == events.
+void testCoupledPhotochemistryCounterexample() {
+  PhotoFixture f;
+  const double n0 = 1.0;
+  const double sigma = f.def.groups[0].sigma_number_cm2[0];
+  CHUI_REQUIRE(sigma > 0.0 && f.def.groups[0].sigma_number_cm2[1] == 0.0);
+  const double alpha = 1.0e8 / (sigma * n0);  // kappa n0 = 1e8
+  r::PhotochemistryCell cell;
+  cell.absorber_cm3 = {n0, 0.0, 0.0};
+  cell.density_code = 1.0;
+  std::vector<double> n_ph{n0, 0.0, 0.0};
+  std::vector<std::array<double, 3>> g(3, {0.0, 0.0, 0.0});
+  const r::PhotochemistryResult res = runStage(f, cell, n_ph, g, alpha, f.k);
+  CHUI_REQUIRE(res.converged);
+  const double kappa = alpha * sigma;
+  const double x_exact = (std::sqrt(1.0 + 4.0 * kappa * n0) - 1.0) / (2.0 * kappa);
+  CHUI_REQUIRE(std::abs(cell.absorber_cm3[0] - x_exact) <= 1.0e-8 * x_exact);
+  CHUI_REQUIRE(res.events_cm3[0] > 0.999 * n0 && res.events_cm3[0] > (1.0 - std::exp(-1.0)) * n0);
+  CHUI_REQUIRE(std::abs(res.events_cm3[0] - res.photons_absorbed_cm3) <= 1.0e-14 * n0);
+  CHUI_REQUIRE(std::abs((n0 - n_ph[0]) - res.photons_absorbed_cm3) <= 1.0e-12 * n0);
+}
+
+// Saturation: ten photons per atom. Never more ionizations than atoms; the
+// unused photons stay in the radiation field.
+void testCoupledPhotochemistrySaturation() {
+  PhotoFixture f;
+  const double sigma = f.def.groups[0].sigma_number_cm2[0];
+  r::PhotochemistryCell cell;
+  cell.absorber_cm3 = {1.0, 0.0, 0.0};
+  cell.density_code = 1.0;
+  std::vector<double> n_ph{10.0, 0.0, 0.0};
+  std::vector<std::array<double, 3>> g(3, {0.0, 0.0, 0.0});
+  const r::PhotochemistryResult res = runStage(f, cell, n_ph, g, 1.0e6 / sigma, f.k);
+  CHUI_REQUIRE(res.converged);
+  CHUI_REQUIRE(res.events_cm3[0] <= 1.0 && cell.absorber_cm3[0] >= 0.0);
+  CHUI_REQUIRE(close(n_ph[0], 10.0 - res.events_cm3[0], 1.0e-12));
+  CHUI_REQUIRE(n_ph[0] >= 9.0);
+}
+
+// H/He multigroup competition, reduced light speed, flux and energy ledger:
+// photons == events per stage, atoms and charge conserved, the radiation
+// energy removed == photoheating + ionization + representation exactly, the
+// impulse equals dG / c_hat^2 and its kinetic energy is part of the heating.
+void testCoupledPhotochemistryMultigroupLedger() {
+  PhotoFixture f;
+  r::RadiationCouplingConstants k = f.k;
+  k.c_hat_code = 0.1;
+  r::PhotochemistryCell cell;
+  cell.absorber_cm3 = {1.0e-2, 2.0e-3, 5.0e-4};
+  cell.density_code = 2.0;
+  cell.momentum_code = {0.01, -0.02, 0.0};
+  std::vector<double> n_ph{3.0e-3, 1.0e-3, 4.0e-4};
+  std::vector<std::array<double, 3>> g(3, {1.0e-14, 0.0, -2.0e-15});
+  const std::vector<double> n_before = n_ph;
+  const std::vector<std::array<double, 3>> g_before = g;
+  const auto x0 = cell.absorber_cm3;
+  const auto p0 = cell.momentum_code;
+  const r::PhotochemistryResult res = runStage(f, cell, n_ph, g, 1.0e17, k);
+  CHUI_REQUIRE(res.converged);
+  double removed = 0.0;
+  double removed_erg = 0.0;
+  for (std::size_t i = 0; i < 3U; ++i) {
+    removed += n_before[i] - n_ph[i];
+    removed_erg += (n_before[i] - n_ph[i]) * f.eps(i);
+  }
+  const double events = res.events_cm3[0] + res.events_cm3[1] + res.events_cm3[2];
+  CHUI_REQUIRE(events > 0.0 && std::abs(removed - events) <= 1.0e-12 * events);
+  CHUI_REQUIRE(close(x0[0] - cell.absorber_cm3[0], res.events_cm3[0], 1.0e-12));
+  CHUI_REQUIRE(close(x0[1] - cell.absorber_cm3[1], res.events_cm3[1], 1.0e-12));
+  CHUI_REQUIRE(std::abs((cell.absorber_cm3[2] - x0[2]) - (res.events_cm3[1] - res.events_cm3[2])) <= 1.0e-12 * x0[2]);
+  for (double v : cell.absorber_cm3) CHUI_REQUIRE(v >= 0.0);
+  const double closure = res.photoheating_erg_cm3 + res.ionization_energy_erg_cm3 + res.representation_energy_erg_cm3;
+  CHUI_REQUIRE(std::abs(removed_erg - closure) <= 1.0e-12 * removed_erg);
+  for (int i = 0; i < 3; ++i) {
+    double dg = 0.0;
+    for (std::size_t gr = 0; gr < 3U; ++gr) dg += g_before[gr][i] - g[gr][i];
+    const double expect = dg / (k.c_hat_code * k.c_hat_code);
+    CHUI_REQUIRE(std::abs((cell.momentum_code[i] - p0[i]) - expect) <= 1.0e-12 * std::abs(expect) + 1.0e-30);
+  }
+  CHUI_REQUIRE(res.pressure_work_erg_cm3 <= res.photoheating_erg_cm3 || res.photoheating_erg_cm3 == 0.0);
+}
+
+// Convergence to the continuous coupled solution (pure absorber, N0 = n0):
+// n(t) = n0 / (1 + kappa n0 t). Backward-Euler stages converge at first
+// order; the error ratio for doubled substeps tends to 2.
+void testCoupledPhotochemistryConvergence() {
+  PhotoFixture f;
+  const double sigma = f.def.groups[0].sigma_number_cm2[0];
+  const double n0 = 1.0;
+  const double total = 4.0 / (sigma * n0);  // kappa n0 t = 4
+  auto run = [&](int m) {
+    r::PhotochemistryCell cell;
+    cell.absorber_cm3 = {n0, 0.0, 0.0};
+    cell.density_code = 1.0;
+    std::vector<double> n_ph{n0, 0.0, 0.0};
+    std::vector<std::array<double, 3>> g(3, {0.0, 0.0, 0.0});
+    double events = 0.0;
+    for (int i = 0; i < m; ++i) {
+      const auto res = runStage(f, cell, n_ph, g, total / m, f.k);
+      CHUI_REQUIRE(res.converged);
+      events += res.events_cm3[0];
+    }
+    CHUI_REQUIRE(std::abs((n0 - n_ph[0]) - events) <= 1.0e-12);
+    return std::abs(cell.absorber_cm3[0] - n0 / (1.0 + 4.0));
+  };
+  const double e1 = run(64);
+  const double e2 = run(128);
+  CHUI_REQUIRE(e2 < e1 && e1 / e2 > 1.8 && e1 / e2 < 2.2);
+}
+
+}  // namespace
+
 int main() {
-  testPhotonConservingPhotoionization();
+  testCoupledPhotochemistryCounterexample();
+  testCoupledPhotochemistrySaturation();
+  testCoupledPhotochemistryMultigroupLedger();
+  testCoupledPhotochemistryConvergence();
   testClosureLimits();
   testSpectralIdentities();
   testRedshiftTransferConservesInteriorEnergy();

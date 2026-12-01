@@ -17,6 +17,7 @@
 #include "cosmosim/lightcone/ray_geometry.hpp"
 #include "cosmosim/radiation/radiation_causal_transport.hpp"
 #include "cosmosim/radiation/radiation_reference_transport.hpp"
+#include "cosmosim/physics/source_transaction.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_stellar_sources.hpp"
 
@@ -236,9 +237,24 @@ void testStellarTable() {
     threw = true;
   }
   CHUI_REQUIRE(threw);
-  // F01 workspace formula: 25 lanes of nvalues plus 3 gas copies.
-  CHUI_REQUIRE(r::radiationIntervalWorkspaceBytes(100, 10, true) == 25U * 100U * 8U + 3U * 10U * (4U + 48U));
-  CHUI_REQUIRE(r::radiationIntervalWorkspaceBytes(100, 10, false) == 25U * 100U * 8U);
+  // Pass 04 v03 (M02) workspace formula: 12 lanes of nvalues (u, ustar,
+  // rate), offsets, 6 x groups scratch; coupled modes add GasConst once,
+  // GasVar twice, the patch map and the commit staging.
+  {
+    const std::uint64_t base = 12U * 100U * 8U + 11U * 8U + 6U * 2U * 8U;
+    CHUI_REQUIRE(r::radiationIntervalWorkspaceBytes(100, 10, r::RadiationCouplingModel::kNone, 0U, 2U, 3U) == base);
+    const std::uint64_t grey = base + 10U * (4U + 16U + 2U * 8U * 4U) + 3U * 64U +
+                               10U * sizeof(cosmosim::physics::GasCellIncrement);
+    CHUI_REQUIRE(r::radiationIntervalWorkspaceBytes(100, 10, r::RadiationCouplingModel::kGreyThermalReference, 0U, 2U,
+                                                    3U) == grey);
+    const std::uint64_t photo = base + 10U * (4U + 8U + 2U * 8U * 12U) + 3U * 64U +
+                                10U * (sizeof(cosmosim::physics::GasCellIncrement) + 48U);
+    CHUI_REQUIRE(r::radiationIntervalWorkspaceBytes(100, 10, r::RadiationCouplingModel::kPhotoionization, 0U, 2U,
+                                                    3U) == photo);
+    // Strict reduction vs the pass-04 v02 formula (25 lanes + 5 x 100 B gas copies).
+    const std::uint64_t v02 = 25U * 100U * 8U + 5U * 10U * (4U + 12U * 8U);
+    CHUI_REQUIRE(photo < v02);
+  }
 }
 
 }  // namespace

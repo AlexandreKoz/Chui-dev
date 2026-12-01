@@ -21,20 +21,23 @@
 //    that keeps T > 0 and E >= 0; residuals are scaled per conserved quantity;
 //    bounded iterations; on failure the caller rolls back and retries with a
 //    smaller dt. No energy floor is ever applied silently.
-//  * photoionization (frozen absorber densities over the RT interval):
-//    chi_g = sum_s n_s sigma_E,g,s;  E' = E_rhs/(1 + alpha c_hat chi_g),
-//    G' = G_rhs/(1 + alpha c_hat chi_g); radiation pressure on matter
-//    dp = alpha chi_g F'/c (exact for pure absorption). The absorbed energy
-//    alpha c chi E' is LEDGERED per absorber for the chemistry authority (it is
-//    NOT deposited as heat here; chemistry owns photoheating). Production
-//    admission is FAIL_CLOSED until the per-row reconciliation is wired.
-
+//  * photochemistry (pass 04 v03, A05-01/02/03): COUPLED photon-number /
+//    absorber backward-Euler stage, replacing the former frozen-density
+//    absorption + interval-rate cache. Reference method: the RAMSES-RT
+//    thermochemistry coupling (Rosdahl et al. 2013, MNRAS 436, 2188, §2-3:
+//    photon number N_g per group, number cross sections sigma^N for photon
+//    depletion and ionization, sigma^E/sigma^N for photoheating, reduced
+//    light speed c_hat in BOTH the photon sink and the ionization rate, so
+//    one absorbed photon is exactly one ionization). See
+//    solvePhotochemistryImplicit for the discrete stage equations.
+//    The ionization events are applied to the canonical composition lanes by
+//    the RT commit (no rate cache, no second application by the smooth
+//    chemistry, which no longer receives transported photo-rates).
 #include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
 
-#include "cosmosim/physics/thermochemistry_operator.hpp"
 #include "cosmosim/radiation/radiation_spectrum.hpp"
 
 namespace cosmosim::radiation {
@@ -44,7 +47,6 @@ struct RadiationMatterCell {
   double specific_internal_energy = 0.0;  // code
   double temperature_per_specific_energy = 0.0;  // K per code specific energy (cell EOS ratio, frozen)
   std::array<double, 3> velocity{};
-  std::array<double, k_radiation_absorber_count> absorber_number_density_cgs{};
 };
 
 struct RadiationCouplingConstants {
@@ -67,14 +69,6 @@ struct RadiationLocalResult {
   double residual = 0.0;
   double gas_energy_change = 0.0;           // proper code energy density (thermal + kinetic)
   std::array<double, 3> gas_momentum_change{};  // proper code momentum density
-  std::array<double, k_radiation_absorber_count> absorbed_energy_density{};  // photoionization ledger
-  // Continuation (F02): photons absorbed per absorber [cm^-3] and the
-  // photoheating (absorbed minus ionization energy) [erg cm^-3] of this
-  // implicit solve, per group with the group's E_abs = sigma_E eps / sigma_N:
-  // photons = absorbed energy / E_abs (exactly the ionizations implied by
-  // sigma_N, the identity of the group definition).
-  std::array<double, k_radiation_absorber_count> absorbed_photons_cm3{};
-  std::array<double, k_radiation_absorber_count> photoheating_erg_cm3{};
 };
 
 // One cell, all groups: E[g], G[g] (proper code energy density and reduced
@@ -83,40 +77,71 @@ struct RadiationLocalResult {
                                                             std::array<double, 3>& g_rad, double alpha,
                                                             const RadiationCouplingConstants& k);
 
-[[nodiscard]] RadiationLocalResult solvePhotoionizationImplicit(const RadiationMatterCell& cell,
-                                                                const RadiationSpectralDefinition& spectrum,
-                                                                std::span<double> e_rad,
-                                                                std::span<std::array<double, 3>> g_rad, double alpha,
-                                                                const RadiationCouplingConstants& k);
-
-// Transported photo-rates of one cell from its group moments (proper cgs
-// energy densities): Gamma_s = sum_g c sigma_N,g,s E_g/<h nu>_g,
-// heat_s = sum_g c sigma_N,g,s (E_g/<h nu>_g)(eps_g,s - I_s).
-[[nodiscard]] physics::TransportedPhotoRates transportedPhotoRates(const RadiationSpectralDefinition& spectrum,
-                                                                   std::span<const double> group_energy_density_cgs);
-
-// Per-row cache of interval-averaged transported rates (implements the
-// chemistry provider interface). Non-persistent derived cache: rebuilt from
-// the canonical moments; refreshed at every RT commit.
-// Continuation (F02): PHOTON-CONSERVING transported rates. The RT interval
-// records, per gas row and absorber, the photons it absorbed (N_s) and the
-// photoheating (H_s) over the accepted interval dt; the cache publishes
-//   Gamma_s = N_s / (n_s dt),   heat_s = H_s / (n_s dt)   (per absorber atom),
-// so the chemistry integrating over the same synchronized interval ionizes
-// exactly the photons the RT removed (no double counting by re-deriving the
-// rate from the already attenuated field). Rows without RT data carry
-// present = false.
-class RadiationPhotoRateCache final : public physics::TransportedPhotoRateProvider {
- public:
-  void resize(std::size_t rows) { m_rates.assign(rows, physics::TransportedPhotoRates{}); }
-  void clear() noexcept { m_rates.clear(); }
-  void set(std::size_t row, const physics::TransportedPhotoRates& r) { m_rates.at(row) = r; }
-  [[nodiscard]] physics::TransportedPhotoRates ratesForRow(const core::SimulationState& state,
-                                                           std::uint32_t row) const override;
-  [[nodiscard]] std::size_t size() const noexcept { return m_rates.size(); }
-
- private:
-  std::vector<physics::TransportedPhotoRates> m_rates;
+// ---------------------------------------------------------------------------
+// Coupled photochemistry stage (A05-02). One cell, all groups, absorbers
+// a in {HI, HeI, HeII} with products {HII, HeII, HeIII}. Proper cgs inside.
+//
+// Unknowns: absorber densities x_a (cm^-3) at the stage end. With
+//   tau_g(x)   = alpha c_hat L sum_a sigma^N_{g,a} x_a          (dimensionless)
+//   N_g'(x)    = N_g^rhs / (1 + tau_g(x))                         (photons cm^-3)
+//   Gamma_a(x) = alpha c_hat L sum_g sigma^N_{g,a} N_g'(x)       (per absorber)
+// the backward-Euler stage is
+//   x_HI   (1 + Gamma_HI)   = n_HI^rhs
+//   x_HeI  (1 + Gamma_HeI)  = n_HeI^rhs
+//   x_HeII (1 + Gamma_HeII) = n_HeII^rhs + Gamma_HeI x_HeI
+// (L: cm per proper code length; alpha: stage weight in code time). It is
+// solved by a damped Newton iteration in the box 0 <= x <= available
+// (bounded iterations; failure => the RT substep is rejected and retried).
+// Exactly-once exchange, independent of the iteration error: from the final
+// x the per-(group, absorber) photon sinks
+//   r_{g,a} = alpha c_hat L sigma^N_{g,a} x_a N_g'(x)
+// are formed, each absorber is capped by its available atoms (n_HI^rhs,
+// n_HeI^rhs, n_HeII^rhs + HeI events) by scaling its sinks — photons not
+// used stay in the radiation field — and BOTH sides are updated from the same
+// numbers: N_g^final = N_g^rhs - sum_a e_{g,a}, n_a^final = n_a^rhs - sum_g e_{g,a}
+// (+ product). Photon number and atoms are therefore conserved to round-off
+// for every cell, group and stage; positivity holds by construction.
+// Energy: the radiation loses eps_g per photon (fixed group mean energy, the
+// representation of the canonical energy-density lanes); matter receives the
+// ionization potential I_a (chemical reservoir) plus the photoheating
+// (E_abs,g,a - I_a), E_abs = eps_g sigma^E/sigma^N (RAMSES-RT eq. 3 heating).
+// The group-representation difference eps_g - E_abs is NOT hidden: it is
+// returned as representation_energy_erg_cm3 and ledgered by the runtime
+// (exact energy closure would require a second, number-independent spectral
+// moment per group; not claimed). Radiation momentum: the flux is depleted
+// with the same absorbed fraction as N_g (isotropic absorbers), and the gas
+// receives dp = dG / c_hat^2 (invariant p_gas + F/(c c_hat)); the kinetic
+// energy of that impulse is drawn from the photoheating of the same cell
+// (gas total energy changes by exactly the photoheating), reported as
+// pressure_work_erg_cm3.
+struct PhotochemistryCell {
+  std::array<double, k_radiation_absorber_count> absorber_cm3{};  // in: rhs, out: stage end (proper)
+  double density_code = 0.0;                                      // proper code mass density
+  std::array<double, 3> momentum_code{};                          // proper code momentum density (in/out)
 };
+
+struct PhotochemistryResult {
+  bool converged = false;
+  std::uint32_t iterations = 0U;
+  double residual = 0.0;
+  std::array<double, k_radiation_absorber_count> events_cm3{};    // ionizations = absorbed photons
+  double photons_absorbed_cm3 = 0.0;                              // radiation side, sum over groups
+  double photoheating_erg_cm3 = 0.0;                              // to gas total energy
+  double ionization_energy_erg_cm3 = 0.0;                         // chemical reservoir
+  double representation_energy_erg_cm3 = 0.0;                     // sum e (eps_g - E_abs)
+  double pressure_work_erg_cm3 = 0.0;                             // kinetic energy of the impulse
+  std::array<double, 3> gas_momentum_change{};                    // proper code momentum density
+  std::uint32_t capped_absorbers = 0U;                            // availability caps applied
+};
+
+// e_rad / g_rad: proper code energy density and reduced flux per group,
+// updated in place from their stage right-hand-side values. `scratch` must
+// hold >= 2 x group count doubles (caller-owned, no allocation here).
+[[nodiscard]] PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell,
+                                                               const RadiationSpectralDefinition& spectrum,
+                                                               std::span<double> e_rad,
+                                                               std::span<std::array<double, 3>> g_rad,
+                                                               double alpha, const RadiationCouplingConstants& k,
+                                                               std::span<double> scratch);
 
 }  // namespace cosmosim::radiation
