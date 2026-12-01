@@ -17,7 +17,6 @@
 #include "cosmosim/lightcone/ray_geometry.hpp"
 #include "cosmosim/radiation/radiation_causal_transport.hpp"
 #include "cosmosim/radiation/radiation_reference_transport.hpp"
-#include "cosmosim/physics/source_transaction.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_stellar_sources.hpp"
 
@@ -243,12 +242,10 @@ void testStellarTable() {
   {
     const std::uint64_t base = 12U * 100U * 8U + 11U * 8U + 6U * 2U * 8U;
     CHUI_REQUIRE(r::radiationIntervalWorkspaceBytes(100, 10, r::RadiationCouplingModel::kNone, 0U, 2U, 3U) == base);
-    const std::uint64_t grey = base + 10U * (4U + 16U + 2U * 8U * 4U) + 3U * 64U +
-                               10U * sizeof(cosmosim::physics::GasCellIncrement);
+    const std::uint64_t grey = base + 10U * (4U + 16U + 2U * 8U * 4U) + 3U * 64U + 10U * (40U + 4U);
     CHUI_REQUIRE(r::radiationIntervalWorkspaceBytes(100, 10, r::RadiationCouplingModel::kGreyThermalReference, 0U, 2U,
                                                     3U) == grey);
-    const std::uint64_t photo = base + 10U * (4U + 8U + 2U * 8U * 12U) + 3U * 64U +
-                                10U * (sizeof(cosmosim::physics::GasCellIncrement) + 48U);
+    const std::uint64_t photo = base + 10U * (4U + 8U + 2U * 8U * 12U) + 3U * 64U + 10U * (40U + 4U + 48U);
     CHUI_REQUIRE(r::radiationIntervalWorkspaceBytes(100, 10, r::RadiationCouplingModel::kPhotoionization, 0U, 2U,
                                                     3U) == photo);
     // Strict reduction vs the pass-04 v02 formula (25 lanes + 5 x 100 B gas copies).

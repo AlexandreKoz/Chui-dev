@@ -836,7 +836,18 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
   // transfers (photochemistry) and radiation lanes. Every local validation
   // happens here, its verdict is agreed by all ranks, and only then is any
   // state mutated (A05-05 final commit decision).
-  physics::SourceTransactionBatch batch(physics::TransactionFloors{1.0e-300, 0.0});
+  // M02 (pass 04 v03): the matter exchange is energy + momentum only (no
+  // mass, elements or composition), so it is staged as a COMPACT delta (row,
+  // dE, dp: 40 B per cell) instead of a SourceTransactionBatch plan (184 B
+  // GasCellIncrement per cell plus a ~180 B row aggregate per row in
+  // prepare()). The commit arithmetic below is identical to
+  // SourceTransactionBatch::commit for a mass-free increment.
+  struct GasDelta {
+    std::uint32_t row = 0U;
+    double energy = 0.0;
+    std::array<double, 3> momentum{};
+  };
+  std::vector<GasDelta> gas_deltas;
   struct SpeciesTransfer {
     std::uint32_t row = 0U;
     std::array<double, 5> lane_value{};  // HI, HII, HeI, HeII, HeIII (code mass)
@@ -845,10 +856,7 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
   local_error.clear();
   try {
     if (coupled) {
-      physics::SourceTransactionPlan plan;
-      plan.id = physics::SourceTransactionId{0U, in.interval_index, physics::SourceChannel::kRtMatterExchange, 0U};
-      plan.topology_epoch = state.cellIndexGeneration();
-      plan.cells.reserve(cell_base.back());
+      gas_deltas.reserve(cell_base.back());
       if (photo) transfers.reserve(cell_base.back());
       double gas_energy_initial = 0.0;
       double gas_energy_final = 0.0;
@@ -868,17 +876,25 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
           const double vy = state.gas_cells.velocity_y_peculiar[row];
           const double vz = state.gas_cells.velocity_z_peculiar[row];
           const double etot0 = rho * (uu + 0.5 * (vx * vx + vy * vy + vz * vz));
-          physics::GasCellIncrement inc;
-          inc.local_row = row;
-          inc.gas_cell_id = state.gas_cells.gas_cell_id[row];
-          inc.delta.total_energy_code = (gas.etot[k] - etot0) * vol;
-          inc.delta.momentum_code = {(gas.px[k] - rho * vx) * vol, (gas.py[k] - rho * vy) * vol,
-                                     (gas.pz[k] - rho * vz) * vol};
+          GasDelta d;
+          d.row = row;
+          d.energy = (gas.etot[k] - etot0) * vol;
+          d.momentum = {(gas.px[k] - rho * vx) * vol, (gas.py[k] - rho * vy) * vol, (gas.pz[k] - rho * vz) * vol};
           gas_energy_initial += etot0 * vol;
           gas_energy_final += gas.etot[k] * vol;
-          if (inc.delta.total_energy_code != 0.0 || inc.delta.momentum_code[0] != 0.0 ||
-              inc.delta.momentum_code[1] != 0.0 || inc.delta.momentum_code[2] != 0.0) {
-            plan.cells.push_back(inc);
+          if (d.energy != 0.0 || d.momentum[0] != 0.0 || d.momentum[1] != 0.0 || d.momentum[2] != 0.0) {
+            // Validate the committed state now (same arithmetic as commit).
+            const double m = state.cells.mass_code[row];
+            const double px = m * vx + d.momentum[0];
+            const double py = m * vy + d.momentum[1];
+            const double pz = m * vz + d.momentum[2];
+            const double e_total = m * (uu + 0.5 * (vx * vx + vy * vy + vz * vz)) + d.energy;
+            const double u_new = (e_total - (px * px + py * py + pz * pz) / (2.0 * m)) / m;
+            if (!(m > 0.0) || !(u_new > 0.0) || !std::isfinite(u_new)) {
+              throw std::runtime_error("RadiationRuntime: matter exchange would leave a non-positive internal "
+                                       "energy at row " + std::to_string(row));
+            }
+            gas_deltas.push_back(d);
           }
           if (!photo) continue;
           // Composition transfer from the final absorber state; element and
@@ -923,9 +939,6 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
           report.photoheating_erg += gas.heat[k] * vol_comoving_cm3;
         }
       }
-      physics::ConservedIncrement total_gas{};
-      for (const auto& cinc : plan.cells) total_gas += cinc.delta;
-      plan.source_increment = total_gas.negated();  // supplied by the radiation field
       report.gas_energy_exchange_code = gas_energy_final - gas_energy_initial;
       if (!photo && in.scale_factor_begin == in.scale_factor_end && in.hubble_begin_code == 0.0 &&
           in.hubble_end_code == 0.0) {
@@ -946,12 +959,6 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
                                    std::to_string(report.photon_event_residual) + ")");
         }
       }
-      if (!plan.cells.empty()) batch.add(std::move(plan));
-    }
-    if (batch.size() > 0U) {
-      if (!batch.prepare(state) || !batch.validate() || !batch.authorize(true)) {
-        throw std::runtime_error("RadiationRuntime: matter exchange commit rejected: " + batch.report().failure);
-      }
     }
   } catch (const std::exception& e) {
     local_error = e.what();
@@ -968,7 +975,28 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     rad.flux_z_comoving[i] = u.gz[i] * c / ch;
   }
   rad.scale_factor = in.scale_factor_end;
-  if (batch.size() > 0U) report.touched_gas_rows = batch.commit(state);
+  if (!gas_deltas.empty()) {
+    report.touched_gas_rows.reserve(gas_deltas.size());
+    for (const GasDelta& d : gas_deltas) {
+      const std::uint32_t row = d.row;
+      const double m = state.cells.mass_code[row];
+      const double vx = state.gas_cells.velocity_x_peculiar[row];
+      const double vy = state.gas_cells.velocity_y_peculiar[row];
+      const double vz = state.gas_cells.velocity_z_peculiar[row];
+      const double uu = state.gas_cells.internal_energy_code[row];
+      const double px = m * vx + d.momentum[0];
+      const double py = m * vy + d.momentum[1];
+      const double pz = m * vz + d.momentum[2];
+      const double e_total = m * (uu + 0.5 * (vx * vx + vy * vy + vz * vz)) + d.energy;
+      state.gas_cells.velocity_x_peculiar[row] = px / m;
+      state.gas_cells.velocity_y_peculiar[row] = py / m;
+      state.gas_cells.velocity_z_peculiar[row] = pz / m;
+      state.gas_cells.internal_energy_code[row] = (e_total - (px * px + py * py + pz * pz) / (2.0 * m)) / m;
+      report.touched_gas_rows.push_back(row);
+    }
+    state.notifyGasThermodynamicMutation();
+    std::sort(report.touched_gas_rows.begin(), report.touched_gas_rows.end());
+  }
   if (photo) {
     constexpr std::array<physics::ChemicalSpecies, 5> lanes{
         physics::ChemicalSpecies::kHI, physics::ChemicalSpecies::kHII, physics::ChemicalSpecies::kHeI,
@@ -1011,7 +1039,9 @@ std::uint64_t radiationIntervalWorkspaceBytes(std::size_t nvalues, std::size_t n
     // the commit staging (increments + composition transfers).
     bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(hydro_patches, 64U, "RT patch map"),
                                   "RT patch map");
-    const std::uint64_t staged = sizeof(physics::GasCellIncrement) + (photo ? 48U : 0U);
+    // Compact gas delta (row + dE + dp, 40 B) + touched row (4 B), plus the
+    // composition transfer (row + 5 lane values, 48 B) for photochemistry.
+    const std::uint64_t staged = 40U + 4U + (photo ? 48U : 0U);
     bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(ncells, staged, "RT commit staging"),
                                   "RT commit staging");
   }
