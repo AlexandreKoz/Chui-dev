@@ -10,7 +10,7 @@
 - Defect authority: `docs/architecture/chui_extended_physics_independent_audit_pass03_v01.md` (preserved unchanged). Requirement authority: bulk charter §4–15.
 - Continuation v02 (2026-12-01): branch fast-forwarded to f302cd7 (main merge of 5acb968, identical tree), work continues on claude/nifty-newton-tn5875. Audit 04 preserved under docs/architecture.
 - Status: A04-01..10 SOURCE_ADDRESSED_UNVALIDATED; historical IDs per Audit 04 classification with updates below; WP3 F01 (distributed RT), F03 (RT migration/regrid), F04 (RT science export) source added.
-- Next action (exact): WP3 F02 per-group photon-number/chemistry reconciliation; then WP4 grey CR-MHD runtime stage (CR01) using the repaired spectral kernel; then N04 neutrino particles.
+- Next action (exact): prove/enforce the in-step ordering for F02 (RT epoch before both chemistry halves or split the cached rates per half); then WP4 CR01 grey CR-MHD runtime stage (canonical CR lane in SimulationState, MHD bridge stage, checkpoint/migration), integrating the repaired spectral kernel afterwards; then N04 neutrino particles; WP5 items per the 56-row table.
 
 Status vocabulary: `SOURCE_ADDRESSED_UNVALIDATED`, `PARTIAL`, `FAIL_CLOSED`, `NOT_STARTED`, `NOT_APPLICABLE_WITH_EVIDENCE`. Validation is orthogonal and is NOT_RUN for every row.
 
@@ -78,7 +78,7 @@ inherited classification; rows not touched keep it, with the exact blocker/next 
 | Row | Tier | Audit03 | Pass 04 | Evidence / blocker / next action |
 |---|---|---|---|---|
 | F01 | P0 | PARTIAL | PARTIAL | Distributed RT: neighbour-metadata directory, halo slots + bounded per-peer exchange per stage, cross-rank reflux, collective stage decisions (f9bce6f); test_rt_distributed_halo_mpi np 2/4. Open: photon-number/chemistry reconciliation (F02), recursive RT AMR. |
-| F02 | P0 | PARTIAL | PARTIAL | A01-11 source-specific group shape (stellar SED), mixed sed_table refused, Z=0 refused; A03-04 fail-closed. Open: per-group photon-number transport and photoionization budgets. |
+| F02 | P0 | PARTIAL | PARTIAL | Photon-conserving RT photoionization -> thermochemistry (d48de63): absorbed photons/heating ledgered per absorber, staged with Heun weights, Gamma = N/(n dt) via RadiationPhotoRateCache bound to ThermochemistryOperator; stellar SED authority (A01-11). Open/conditional: exact conservation requires the chemistry to integrate the cached rates over the same synchronized interval (in-step ordering of Strang halves vs RT epoch to be proven); mixed stellar+AGN sed_table refused. |
 | F03 | P0 | PARTIAL | PARTIAL | Collective regrid (A04-08), RT moments migrate (wire v7) and remap conservatively on regrid (7cb8cc4), RT admitted with rebalance/regrid. Open: recursive magnetic subcycling, joint RT/MHD (refused). |
 | F04 | P0 | PARTIAL | PARTIAL | /Radiation/Moments science export (chui_rt_science_moments_v1, 91683eb). Open: combined RMHD/chemistry restart schema (RT+MHD refused). |
 | S01 | P0 | PARTIAL | SOURCE_ADDRESSED_UNVALIDATED | One cosmic-time authority for config and runtime (A04-09). |
@@ -91,8 +91,8 @@ inherited classification; rows not touched keep it, with the exact blocker/next 
 | N04 | P1 | FAIL_CLOSED | FAIL_CLOSED | Unchanged: particle/delta-f runtime, signed PM estimator, migration/restart. |
 | N05-a | P0 | PARTIAL | PARTIAL | Unchanged: species/cross P(k) not a runtime diagnostic. |
 | N05-b | P1 | PARTIAL | PARTIAL | Unchanged. |
-| R01 | P0 | PARTIAL | PARTIAL | A01-10 admission/topology. Open: photoionization coupling, MPI/reflux, recursive AMR. |
-| R02-a | P0 | PARTIAL | PARTIAL | A01-11. Open: photon-number/chemistry consistency per group. |
+| R01 | P0 | PARTIAL | PARTIAL | Distributed transport (F01), RT regrid/migration (F03), photoionization coupled to chemistry (F02). Open: recursive AMR RT, qualification. |
+| R02-a | P0 | PARTIAL | PARTIAL | Group photon-number/energy identity used for photon-conserving chemistry coupling (F02). Open: per-group photon-number transport for multi-source shapes. |
 | R02-b | P1 | NOT_STARTED | NOT_STARTED | No FUV/LW/optical/IR/X-ray cross-section provider set (external data blocker). |
 | R03 | P1 | PARTIAL | PARTIAL | Unchanged. |
 | R04 | P1 | PARTIAL | PARTIAL | Unchanged. |
@@ -127,10 +127,10 @@ inherited classification; rows not touched keep it, with the exact blocker/next 
 | O02 | P1 | PARTIAL | PARTIAL | Streamed batches, Jones provenance (A01-02/14). Open: per-station beams/gains from config. |
 | O03 | P1 | FAIL_CLOSED | FAIL_CLOSED | Accelerated backend absent. |
 | O04 | P1 | NOT_STARTED | NOT_STARTED | UVH5/MS adapters absent (external library blocker: HDF5 UVH5 schema / casacore). |
-| I01 | P0 | PARTIAL | PARTIAL | Accepted-epoch observable publication (A02-05), collective regrid. Open: CR/radiation coupling stages. |
+| I01 | P0 | PARTIAL | PARTIAL | Accepted-epoch publication (A04-06), collective regrid with RT remap, RT->chemistry coupling. Open: CR coupling stage. |
 | I02 | P0 | PARTIAL | PARTIAL | Focused zoom refusal, max_product_mib, sed_table mixed refusal, inert stellar SED consumed. |
 | I03 | P0 | PARTIAL | PARTIAL | Neutrino startup/epoch checks, inbound magnetic + radiation migration validation, collective regrid MPI test source. Open: CR lifecycle. |
-| I04 | P0 | PARTIAL | PARTIAL | Magnetic baseline, composition lease, RT/observables/neutrino pre-admission. Open: measured peaks (NOT_RUN). |
+| I04 | P0 | PARTIAL | PARTIAL | A04-03/04/05/07/10 accounting, RT halo/regrid/migration admission, RT GasWork formula corrected. Open: measured peaks (NOT_RUN). |
 | I05 | P0 | PARTIAL | PARTIAL | No new admitted combinations beyond repairs. |
 | I06 | P0 | PARTIAL | PARTIAL | Null-governor fixture fixed; new tests authored; ledgers reconciled. NOT_RUN. |
 
