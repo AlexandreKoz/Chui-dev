@@ -81,6 +81,10 @@ std::string agnRadiationCouplingConfigToString(AgnRadiationCouplingConfig v) {
 std::string rtRmhdCouplingConfigToString(RtRmhdCouplingConfig v) {
   return internal::rtBhAgnChoiceToString(v, internal::k_rt_rmhd_coupling_config_names, "RtRmhdCouplingConfig");
 }
+std::string agnUnresolvedPolicyConfigToString(AgnUnresolvedPolicyConfig v) {
+  return internal::rtBhAgnChoiceToString(v, internal::k_agn_unresolved_policy_config_names,
+                                         "AgnUnresolvedPolicyConfig");
+}
 std::string agnJetModelConfigToString(AgnJetModelConfig v) {
   return internal::rtBhAgnChoiceToString(v, internal::k_agn_jet_model_config_names, "AgnJetModelConfig");
 }
@@ -517,6 +521,14 @@ void validateAgn(const SimulationConfig& config) {
   if (agn.refinement_enabled) {
     require(finitePositive(agn.refinement_injection_cells),
             "physics.agn_refinement_injection_cells must be > 0 (chosen by convergence, not a physical constant)");
+    require(config.numerics.amr_regrid_mode == AmrRegridConfigMode::kAutomatic,
+            "physics.agn_refinement_enabled=true requires numerics.amr_regrid_mode=automatic: injection-adequacy "
+            "requests are consumed by the production AMR regrid (forced refinement of the support's host patches); "
+            "without automatic regrid they would be inert");
+  } else {
+    require(agn.unresolved_policy == AgnUnresolvedPolicyConfig::kInjectUnresolvedVolumetric,
+            "physics.agn_unresolved_policy requires physics.agn_refinement_enabled=true (adequacy is only "
+            "evaluated with an explicit N_j)");
   }
   require(!agn.magnetic_injection,
           "physics.agn_magnetic_injection is a P1 CT-compatible channel: source exists but is not qualified; "

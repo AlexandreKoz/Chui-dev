@@ -1934,6 +1934,7 @@ struct ConfigKeySpec {
       {"physics.agn_jet_velocity_km_s", "0.0"},
       {"physics.agn_jet_half_opening_deg", "15.0"},
       {"physics.agn_jet_model", "momentum_entrainment"},
+      {"physics.agn_unresolved_policy", "inject_unresolved_volumetric"},
       {"physics.agn_max_velocity_c_fraction", "0.1"},
       {"physics.agn_radiation_coupling", "none"},
       {"physics.agn_local_empirical_fraction", "0.0"},
@@ -4269,6 +4270,9 @@ class NormalizedConfigStream {
     stream << "agn_local_empirical_fraction = " << frozen.config.physics.agn.local_empirical_fraction << '\n';
     stream << "agn_refinement_enabled = " << (frozen.config.physics.agn.refinement_enabled ? "true" : "false") << '\n';
     stream << "agn_refinement_injection_cells = " << frozen.config.physics.agn.refinement_injection_cells << '\n';
+    if (frozen.config.physics.agn.refinement_enabled) {
+      stream << "agn_unresolved_policy = " << agnUnresolvedPolicyConfigToString(frozen.config.physics.agn.unresolved_policy) << '\n';
+    }
     stream << "agn_magnetic_injection = " << (frozen.config.physics.agn.magnetic_injection ? "true" : "false") << '\n';
     stream << "agn_nozzle = " << (frozen.config.physics.agn.nozzle ? "true" : "false") << '\n';
   }
@@ -5859,6 +5863,7 @@ class NormalizedConfigStream {
   frozen.config.physics.agn.jet_efficiency = parseFloating(requireString(entries, consumed, "physics.agn_jet_efficiency", defaultFor("physics.agn_jet_efficiency")), "physics.agn_jet_efficiency");
   frozen.config.physics.agn.jet_velocity_km_s = parseFloating(requireString(entries, consumed, "physics.agn_jet_velocity_km_s", defaultFor("physics.agn_jet_velocity_km_s")), "physics.agn_jet_velocity_km_s");
   frozen.config.physics.agn.jet_half_opening_deg = parseFloating(requireString(entries, consumed, "physics.agn_jet_half_opening_deg", defaultFor("physics.agn_jet_half_opening_deg")), "physics.agn_jet_half_opening_deg");
+  frozen.config.physics.agn.unresolved_policy = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.agn_unresolved_policy", defaultFor("physics.agn_unresolved_policy")), "physics.agn_unresolved_policy", internal::k_agn_unresolved_policy_config_names);
   frozen.config.physics.agn.jet_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.agn_jet_model", defaultFor("physics.agn_jet_model")), "physics.agn_jet_model", internal::k_agn_jet_model_config_names);
   frozen.config.physics.agn.max_velocity_c_fraction = parseFloating(requireString(entries, consumed, "physics.agn_max_velocity_c_fraction", defaultFor("physics.agn_max_velocity_c_fraction")), "physics.agn_max_velocity_c_fraction");
   frozen.config.physics.agn.radiation_coupling = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.agn_radiation_coupling", defaultFor("physics.agn_radiation_coupling")), "physics.agn_radiation_coupling", internal::k_agn_radiation_coupling_config_names);

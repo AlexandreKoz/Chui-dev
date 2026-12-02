@@ -53,7 +53,7 @@ enum class BhSupportRound : std::uint32_t {
   kRtStellarDeposit = 9,
 };
 
-inline constexpr std::size_t k_bh_query_parameter_count = 24U;
+inline constexpr std::size_t k_bh_query_parameter_count = 32U;  // pass 02: +8 AGN slots (A05/A11/A14)
 inline constexpr std::size_t k_bh_reply_accumulator_count = 48U;
 
 // Trivially copyable wire record (serialized with memcpy by the MPI exchange).

@@ -158,6 +158,15 @@ enum class AgnRadiationCouplingConfig : std::uint8_t {
   kLocalEmpirical = 2,   // named no-RT local coupling of a declared fraction
 };
 
+// Pass 02 (A14): behaviour when the injection support is not resolved by
+// physics.agn_refinement_injection_cells (coarsest recipient width).
+//  * inject_unresolved_volumetric: the explicitly NAMED unresolved closure -
+//    the selected channels are injected volumetrically at the available
+//    resolution, recorded as unresolved (refinement requested meanwhile).
+//  * hold_until_resolved: mechanical budgets are retained until the support
+//    is resolved (refinement requested); nothing is injected unresolved.
+enum class AgnUnresolvedPolicyConfig : std::uint8_t { kInjectUnresolvedVolumetric = 0, kHoldUntilResolved = 1 };
+
 // Pass 02 (A11): coherent jet model choice.
 //  * momentum_entrainment: energy-constrained bipolar momentum injection into
 //    ambient (entrained) gas; the outflow speed is DERIVED from the budget and
@@ -184,6 +193,7 @@ struct AgnFeedbackConfig {
   double local_empirical_fraction = 0.0;
   bool refinement_enabled = false;
   double refinement_injection_cells = 8.0;  // N_j: injection diameter / dx_phys
+  AgnUnresolvedPolicyConfig unresolved_policy = AgnUnresolvedPolicyConfig::kInjectUnresolvedVolumetric;  // pass 02 (A14)
   bool magnetic_injection = false;  // P1: rejected at admission
   bool nozzle = false;              // P1: rejected at admission
   bool operator==(const AgnFeedbackConfig&) const = default;
@@ -224,5 +234,6 @@ enum class RtMatterCouplingCapability : std::uint8_t {
 };
 [[nodiscard]] RtMatterCouplingCapability rtMatterCouplingCapability(const RadiationTransportConfig& rt);
 [[nodiscard]] std::string agnJetModelConfigToString(AgnJetModelConfig value);
+[[nodiscard]] std::string agnUnresolvedPolicyConfigToString(AgnUnresolvedPolicyConfig value);
 
 }  // namespace cosmosim::core

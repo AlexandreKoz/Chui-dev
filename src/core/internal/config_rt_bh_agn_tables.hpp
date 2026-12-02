@@ -158,4 +158,9 @@ inline constexpr std::array<RtBhAgnChoice<AgnJetModelConfig>, 2> k_agn_jet_model
     {"mass_loaded_disk", AgnJetModelConfig::kMassLoadedDisk},
 }};
 
+inline constexpr std::array<RtBhAgnChoice<AgnUnresolvedPolicyConfig>, 2> k_agn_unresolved_policy_config_names{{
+    {"inject_unresolved_volumetric", AgnUnresolvedPolicyConfig::kInjectUnresolvedVolumetric},
+    {"hold_until_resolved", AgnUnresolvedPolicyConfig::kHoldUntilResolved},
+}};
+
 }  // namespace cosmosim::core::internal

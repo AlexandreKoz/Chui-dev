@@ -5257,14 +5257,25 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     // another rank is not forced" limitation.
     const double predictive_age = m_config.numerics.amr_predictive_feedback_age_years;
     const double lookahead_years = m_config.numerics.amr_predictive_event_lookahead_years;
-    const bool predictive_enabled = predictive_age > 0.0 || lookahead_years > 0.0;
+    // Pass 02 (A14): AGN injection-adequacy requests use the same distributed
+    // forced-refinement path (mandatory class: requested by the physics
+    // operator); the points are all-gathered like the stellar forecasts.
+    const bool agn_refinement = m_config.physics.agn.refinement_enabled && m_source_runtime != nullptr;
+    const bool predictive_enabled = predictive_age > 0.0 || lookahead_years > 0.0 || agn_refinement;
     failure = nullptr;
     try {
       if (predictive_enabled) {
         // Local current/drifted event positions: one or two per star,
         // admitted before allocation (no hidden growth in the loop below).
-        const std::size_t maximum_points = core::checkedSizeMultiply(
-            context.state.star_particles.size(), lookahead_years > 0.0 ? 2U : 1U,
+        const std::span<const std::array<double, 4>> agn_requests =
+            agn_refinement ? m_source_runtime->agnRefinementRequestPoints()
+                           : std::span<const std::array<double, 4>>{};
+        const std::size_t maximum_points = core::checkedSizeAdd(
+            (predictive_age > 0.0 || lookahead_years > 0.0)
+                ? core::checkedSizeMultiply(context.state.star_particles.size(), lookahead_years > 0.0 ? 2U : 1U,
+                                            "predictive refinement local position capacity")
+                : std::size_t{0},
+            core::checkedSizeMultiply(agn_requests.size(), 7U, "AGN refinement request points"),
             "predictive refinement local position capacity");
         if (m_memory_governor != nullptr && maximum_points > 0U) {
           predictive_local_reservation = m_memory_governor->reserve(
@@ -5302,7 +5313,37 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         const double drift_scale = m_config.units.coordinate_frame == core::CoordinateFrame::kComoving
             ? 1.0 / a : 1.0;
         const double lookahead_code = lookahead_years * k_year_s / m_units.timeSiPerCode();
-        for (std::size_t s = 0; s < context.state.star_particles.size(); ++s) {
+        // A14: support centre plus its six axis extremes (stored comoving,
+        // periodic wrap). Repeated regrids refine the support progressively
+        // until the coarsest recipient satisfies the adequacy criterion.
+        for (const std::array<double, 4>& request : agn_requests) {
+          const double radius = request[3];
+          const std::array<std::array<double, 3>, 7> offsets{{{0.0, 0.0, 0.0},
+                                                              {radius, 0.0, 0.0},
+                                                              {-radius, 0.0, 0.0},
+                                                              {0.0, radius, 0.0},
+                                                              {0.0, -radius, 0.0},
+                                                              {0.0, 0.0, radius},
+                                                              {0.0, 0.0, -radius}}};
+          for (const auto& offset : offsets) {
+            PredictiveRefinementPoint point{.x_comoving = request[0] + offset[0],
+                                            .y_comoving = request[1] + offset[1],
+                                            .z_comoving = request[2] + offset[2]};
+            double* coordinates[3] = {&point.x_comoving, &point.y_comoving, &point.z_comoving};
+            bool inside = true;
+            for (std::size_t c = 0; c < 3U; ++c) {
+              const double box = amr_options.periodic_box_extent_comoving[c];
+              if (amr_options.physical_boundary_kind == hydro::HydroBoundaryKind::kPeriodic && box > 0.0) {
+                *coordinates[c] -= box * std::floor(*coordinates[c] / box);
+              } else if (box > 0.0 && (*coordinates[c] < 0.0 || *coordinates[c] >= box)) {
+                inside = false;  // extreme outside a non-periodic domain: no host patch
+              }
+            }
+            if (inside) local_predictive_points.push_back(point);
+          }
+        }
+        for (std::size_t s = 0;
+             (predictive_age > 0.0 || lookahead_years > 0.0) && s < context.state.star_particles.size(); ++s) {
           const double age = context.state.star_particles.stellar_age_years_last[s];
           const std::uint32_t p = context.state.star_particles.particle_index[s];
           if (p >= context.state.particles.size()) {

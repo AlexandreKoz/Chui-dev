@@ -32,5 +32,7 @@ agn_jet_efficiency = 0.01
 agn_jet_model = momentum_entrainment
 agn_jet_half_opening_deg = 15
 agn_radiation_coupling = none
-agn_refinement_enabled = true
+# Pass 02 (A14): adequacy requests are consumed only by automatic AMR regrid;
+# this deck has no AMR controller, so refinement requests are disabled here.
+agn_refinement_enabled = false
 agn_refinement_injection_cells = 8
