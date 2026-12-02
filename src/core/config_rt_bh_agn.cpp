@@ -152,12 +152,12 @@ void validateRadiationMhdCombination(const SimulationConfig& config) {
           "physics.rt_rmhd_coupling=ideal_reference is an unqualified REFERENCE profile; set "
           "physics.rt_allow_reference_models=true to admit it for qualification work");
   require(!config.mhd.nonideal.enabled,
-          "physics.rt_rmhd_coupling=ideal_reference with mhd.nonideal.enabled=true: the non-ideal coefficient "
+          "physics.rt_rmhd_coupling=ideal_reference with mhd_nonideal.enabled=true: the non-ideal coefficient "
           "provider is not evaluated at the RT exchange stage temperature/ionization and its Joule heating is not "
           "reconciled with the radiation thermal ledger (FAIL_CLOSED, see chui_rmhd_integration_specification_v01 "
           "section 9)");
   require(!config.mhd.amr.distributed_subcycling,
-          "physics.rt_rmhd_coupling=ideal_reference requires mhd.amr.distributed_subcycling=false: combined "
+          "physics.rt_rmhd_coupling=ideal_reference requires mhd_amr.distributed_subcycling=false: combined "
           "recursive subcycling has no RT temporal ghosts/flux registers (synchronized AMR is the mandatory first "
           "combined path)");
   require(rt.integrator == RtIntegratorConfig::kImexPdArs,

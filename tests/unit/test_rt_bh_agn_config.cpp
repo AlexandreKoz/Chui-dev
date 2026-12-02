@@ -73,9 +73,14 @@ void testReferenceEngineRefusals() {
   // Wind without a mass origin.
   CHUI_REQUIRE(rejects(referenceEngine() + "physics.agn_wind_efficiency = 0.01\nphysics.agn_wind_velocity_km_s = 1000\n",
                        "bh_disk_wind_loading"));
-  // Superluminal-domain jet rejected, not capped.
-  CHUI_REQUIRE(rejects(referenceEngine() + "physics.agn_jet_efficiency = 0.01\nphysics.agn_jet_velocity_km_s = 2.0e5\n",
+  // Superluminal-domain jet rejected, not capped (pass 02 A11: the velocity
+  // key only exists for the velocity-constrained mass-loaded jet model).
+  CHUI_REQUIRE(rejects(referenceEngine() + "physics.agn_jet_efficiency = 0.01\nphysics.agn_jet_model = mass_loaded_disk\n"
+                                           "physics.bh_disk_wind_loading = 1.0\nphysics.agn_jet_velocity_km_s = 2.0e5\n",
                        "nonrelativistic"));
+  // An energy-constrained jet with an explicit (inert) velocity is refused.
+  CHUI_REQUIRE(rejects(referenceEngine() + "physics.agn_jet_efficiency = 0.01\nphysics.agn_jet_velocity_km_s = 1.0e4\n",
+                       "momentum_entrainment"));
 }
 
 void testRadiationAdmission() {

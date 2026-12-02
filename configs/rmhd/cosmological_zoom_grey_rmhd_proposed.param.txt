@@ -1,0 +1,41 @@
+# PROPOSED cosmological zoom radiation-MHD deck (corrective pass 02; NOT RUN,
+# NOT QUALIFIED). Full speed of light only: the cosmological reduced-speed-
+# of-light equation is not derived (RT companion 4) and is refused.
+# REQUIRED BEFORE A RUN (not bundled):
+#  * zoom initial conditions (ic_file, GADGET/AREPO bridge metadata) and the
+#    zoom region file, chosen by the qualification campaign;
+#  * cosmological magnetic seed (mhd_io.initial_field_*), comoving B_c = a^2 B.
+# Grey constant opacity is a REFERENCE model; it is not an astrophysical
+# cosmological opacity and this deck is for coupling/persistence exercises
+# (restart cosmosim_restart_v28, joint regrid, migration), not science.
+schema_version = 1
+
+[units]
+length_unit = mpc
+coordinate_frame = comoving
+
+[mode]
+mode = zoom_in
+ic_file = zoom_ics.hdf5
+zoom_high_res_region = true
+zoom_region_file = region_zoom.hdf5
+zoom_region_radius = 1.0
+
+[cosmology]
+box_size = 50000 kpc
+omega_matter = 0.31
+omega_lambda = 0.69
+
+[physics]
+enable_cooling = false
+rt_enabled = true
+rt_spectral_profile = grey
+rt_c_fraction = 1.0
+rt_opacity_model = constant_reference
+rt_constant_absorption_cm2_g = 0.4
+rt_allow_reference_models = true
+rt_boundary = periodic
+rt_rmhd_coupling = ideal_reference
+
+[mhd]
+enabled = true

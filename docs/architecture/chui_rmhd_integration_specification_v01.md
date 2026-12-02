@@ -27,7 +27,7 @@ through the existing radiation–matter exchange. A simultaneous enable flag is 
 | Ideal MHD + grey M1, RSLA, cosmological | REFUSED | cosmological RSLA not derived (RT §4), independent of MHD |
 | Ideal MHD + ionizing multigroup (photoionization) | REFUSED | inherits the photoionization production gate (joint recombination stage NOT qualified, N03) |
 | Non-ideal MHD (Ohmic/ambipolar/Hall) + any RT | REFUSED | coefficient provider not evaluated at the RT exchange's stage-consistent T/ionization; Joule-heating ledger not reconciled with RT thermal ledger (§9) |
-| Recursive AMR subcycling (`mhd.amr.distributed_subcycling=true` or `numerics.amr_time_stepping!=synchronized`) | REFUSED | no RT temporal ghosts / flux registers; synchronized AMR is the mandatory first combined path |
+| Recursive AMR subcycling (`mhd_amr.distributed_subcycling=true` or `numerics.amr_time_stepping!=synchronized`) | REFUSED | no RT temporal ghosts / flux registers; synchronized AMR is the mandatory first combined path |
 | Static and dynamic (automatic regrid) synchronized AMR | ADMITTED (reference) | joint regrid transaction (§6) |
 | MPI distributed | ADMITTED (reference) | both engines' halo/reflux/migration paths; joint migration payload (§7) |
 | AGN mechanical channels with RMHD | ADMITTED (reference) | gas-lane transactions; magnetic face flux untouched |

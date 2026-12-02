@@ -1,0 +1,51 @@
+# PROPOSED isolated cluster AGN + radiation-MHD deck (corrective pass 02;
+# NOT RUN, NOT QUALIFIED, NO CALIBRATION). Reference BH engine + AGN
+# mechanical channels on magnetized gas, grey M1 transport of the AGN
+# radiative budget (quote -> RT commit -> receipt, A07).
+# REQUIRED BEFORE A SCIENCE RUN (not bundled, not invented):
+#  * isolated cluster initial conditions with a magnetic face-flux seed
+#    (mhd_io.initial_field_*), selected by the qualification campaign;
+#  * a versioned AGN SED table (schema chui_agn_sed_table_v1, path + SHA-256)
+#    replacing the analytic blackbody REFERENCE shape used here;
+#  * calibrated AGN efficiencies (the values below only exercise code paths).
+# AGN magnetic (CT) injection stays refused (R07 FAIL_CLOSED).
+schema_version = 1
+
+[mode]
+mode = isolated_cluster
+
+[physics]
+enable_cooling = false
+enable_black_hole_agn = true
+bh_engine_model = reference_v1
+bh_supply_model = bondi
+bh_kernel_radius_min_kpc_phys = 0.5
+bh_kernel_radius_max_kpc_phys = 4.0
+bh_kernel_target_gas_mass_code = 1.0e8
+bh_disk_model = scalar_reservoir
+bh_disk_viscous_time_years = 1.0e7
+bh_disk_wind_loading = 1.0
+bh_mass_ledger = relativistic_defect
+bh_eddington_cap = reference_rate
+agn_feedback_model = channels_v1
+agn_thermal_mode = continuous
+agn_thermal_efficiency = 0.005
+agn_jet_efficiency = 0.01
+agn_jet_model = momentum_entrainment
+agn_jet_half_opening_deg = 15
+agn_radiation_coupling = rt_transport
+rt_enabled = true
+rt_spectral_profile = grey
+rt_integrator = imex_pd_ars
+rt_c_fraction = 1.0
+rt_opacity_model = constant_reference
+rt_constant_absorption_cm2_g = 0.4
+rt_allow_reference_models = true
+rt_boundary = outflow
+rt_agn_sources = true
+rt_source_shape = blackbody_reference
+rt_source_blackbody_temperature_k = 1.0e5
+rt_rmhd_coupling = ideal_reference
+
+[mhd]
+enabled = true
