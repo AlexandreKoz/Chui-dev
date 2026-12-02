@@ -49,6 +49,11 @@ struct BhSeedingParameters {
   double halo_mass_threshold_code = 0.0;
   double seed_mass_code = 0.0;
   double mass_floor_code = 1.0e-20;
+  // Pass 02 (A04): scale factor of the committed seeding epoch (1 in
+  // isolated modes). The new particle's drift metadata is stamped with
+  // (event_time_code, event_scale_factor): it is born AT the epoch, never
+  // drifted from time zero, and is scheduled from the next legal tick.
+  double event_scale_factor = 1.0;
 };
 
 struct BhSeedingReport {

@@ -1,4 +1,4 @@
-# CHUI-RT-BH-AGN-REF-v1 validation deck (pass 01; NOT RUN, no calibration).
+# CHUI-RT-BH-AGN-REF-v1 validation deck (pass 01, updated pass 02; NOT RUN, no calibration).
 # Cluster cooling-flow style reference BH engine + AGN channels (V08). Every
 # efficiency below is an explicit, UNCALIBRATED science input chosen only to
 # exercise the code path; it is not a recommended or validated value.
@@ -27,8 +27,12 @@ agn_thermal_efficiency = 0.005
 agn_wind_efficiency = 0.002
 agn_wind_velocity_km_s = 3000
 agn_jet_efficiency = 0.01
-agn_jet_velocity_km_s = 10000
+# Pass 02 (A11): energy-constrained entrainment jet; the outflow speed is
+# derived from the budget (agn_jet_velocity_km_s would be inert and is refused).
+agn_jet_model = momentum_entrainment
 agn_jet_half_opening_deg = 15
 agn_radiation_coupling = none
-agn_refinement_enabled = true
+# Pass 02 (A14): adequacy requests are consumed only by automatic AMR regrid;
+# this deck has no AMR controller, so refinement requests are disabled here.
+agn_refinement_enabled = false
 agn_refinement_injection_cells = 8

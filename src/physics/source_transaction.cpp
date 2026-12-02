@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -76,6 +77,53 @@ namespace {
 
 }  // namespace
 
+bool donorImageCloses(const DonorImage& donor, const ConservedIncrement& received_by_source, double relative_tolerance,
+                      double* residual, std::string* failure) {
+  double r = 0.0;
+  if (!finiteIncrement(donor.before) || !finiteIncrement(donor.after) || !finiteIncrement(received_by_source)) {
+    if (failure != nullptr) *failure = "donor image or source increment is not finite";
+    if (residual != nullptr) *residual = std::numeric_limits<double>::infinity();
+    return false;
+  }
+  const ConservedIncrement& b = donor.before;
+  const ConservedIncrement& a = donor.after;
+  const ConservedIncrement& d = received_by_source;
+  r = std::max(r, closureResidual(a.mass_code, -b.mass_code, d.mass_code));
+  r = std::max(r, closureResidual(a.total_energy_code, -b.total_energy_code, d.total_energy_code));
+  for (std::size_t k = 0; k < 3; ++k) {
+    r = std::max(r, closureResidual(a.momentum_code[k], -b.momentum_code[k], d.momentum_code[k]));
+    r = std::max(r, closureResidual(a.angular_momentum_code[k], -b.angular_momentum_code[k],
+                                    d.angular_momentum_code[k]));
+  }
+  for (std::size_t e = 0; e < k_chemical_element_count; ++e) {
+    r = std::max(r, closureResidual(a.element_mass_code[e], -b.element_mass_code[e], d.element_mass_code[e]));
+  }
+  if (residual != nullptr) *residual = r;
+  if (r > relative_tolerance) {
+    if (failure != nullptr) {
+      std::ostringstream msg;
+      msg << "donor image does not reproduce the source increment (residual " << r << ")";
+      *failure = msg.str();
+    }
+    return false;
+  }
+  const double mass_scale = std::max(std::abs(b.mass_code), 1.0e-300);
+  const double energy_scale = std::max(std::abs(b.total_energy_code), 1.0e-300);
+  bool overdraw = (donor.nonnegative_mass && a.mass_code < -relative_tolerance * mass_scale) ||
+      (donor.nonnegative_energy && a.total_energy_code < -relative_tolerance * energy_scale);
+  if (donor.nonnegative_elements) {
+    for (std::size_t e = 0; e < k_chemical_element_count; ++e) {
+      overdraw = overdraw ||
+          a.element_mass_code[e] < -relative_tolerance * std::max(std::abs(b.element_mass_code[e]), 1.0e-300);
+    }
+  }
+  if (overdraw) {
+    if (failure != nullptr) *failure = "source transaction overdraws its donor reservoir";
+    return false;
+  }
+  return true;
+}
+
 SourceTransactionBatch::SourceTransactionBatch(TransactionFloors floors) : m_floors(floors) {}
 
 void SourceTransactionBatch::add(SourceTransactionPlan plan) {
@@ -107,6 +155,36 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
   const std::uint64_t epoch = state.cellIndexGeneration();
   std::vector<RowAggregate> rows;
   for (const SourceTransactionPlan& plan : m_plans) {
+    // Pass 02 (A09): persistent exactly-once semantics. A plan whose interval
+    // is not newer than the source's last committed interval for the channel
+    // is a replay (restart re-execution, duplicated message) and is refused.
+    if (m_cursor) {
+      std::uint64_t last = 0U;
+      if (m_cursor(plan.id.source_id, plan.id.channel, last) && plan.id.interval_index <= last) {
+        std::ostringstream msg;
+        msg << "replayed source event (channel " << sourceChannelLabel(plan.id.channel) << ", source "
+            << plan.id.source_id << ", interval " << plan.id.interval_index << " <= committed cursor " << last << ")";
+        reject(msg.str());
+        return false;
+      }
+    }
+    if (plan.donor.declared && m_version) {
+      std::uint64_t current = 0U;
+      if (!m_version(plan.id.source_id, current)) {
+        reject("source transaction donor is missing (no live owner record for source " +
+               std::to_string(plan.id.source_id) + ")");
+        return false;
+      }
+      if (current != plan.donor.owner_version) {
+        reject("source transaction donor version is stale (planned against version " +
+               std::to_string(plan.donor.owner_version) + ", current " + std::to_string(current) + ")");
+        return false;
+      }
+    }
+    if (plan.donor.declared && (!finiteIncrement(plan.donor.before) || !finiteIncrement(plan.donor.after))) {
+      reject("source transaction donor image is not finite");
+      return false;
+    }
     if (plan.topology_epoch != epoch) {
       reject("source transaction topology epoch is stale (planned against a different cell index generation)");
       return false;
@@ -127,6 +205,18 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
       if (!finiteIncrement(cell.delta) || !(cell.withdrawal_fraction >= 0.0) || cell.withdrawal_fraction > 1.0) {
         reject("source transaction carries a non-finite delta or invalid withdrawal fraction");
         return false;
+      }
+      // Pass 02 (A09): element/metal debits exist only as lane-derived
+      // withdrawals; commit() never applies a free negative element delta, so
+      // accepting one would silently break element conservation.
+      if (cell.withdrawal_fraction == 0.0) {
+        bool negative = cell.delta.metal_mass_code < 0.0;
+        for (const double e : cell.delta.element_mass_code) negative = negative || e < 0.0;
+        if (negative) {
+          reject("source transaction carries a negative element/metal increment without a withdrawal fraction "
+                 "(element debits must be lane-derived)");
+          return false;
+        }
       }
       rows.push_back(RowAggregate{cell.gas_cell_id, cell.local_row, cell.delta, 1.0 - cell.withdrawal_fraction});
     }
@@ -178,6 +268,11 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
       return false;
     }
   }
+  // No-fail commit (A09): every container commit() writes is sized here.
+  m_touched.clear();
+  m_touched.reserve(m_rows.size());
+  m_touched_rows.clear();
+  m_touched_rows.reserve(m_rows.size());
   m_phase = TransactionPhase::kPrepared;
   m_report.phase = m_phase;
   m_report.plans = m_plans.size();
@@ -199,6 +294,41 @@ bool SourceTransactionBatch::validate() {
     }
     r = std::max(r, closureResidual(gas.total_energy_code, plan.source_increment.total_energy_code,
                                     plan.external_increment.total_energy_code));
+    // Pass 02 (A09): element and metal closure (withdrawal rows derive their
+    // element increments from the lanes; those plans close through the donor
+    // image below instead, so lane-derived rows are excluded here).
+    bool lane_derived = false;
+    for (const GasCellIncrement& c : plan.cells) lane_derived = lane_derived || c.withdrawal_fraction > 0.0;
+    if (!lane_derived) {
+      for (std::size_t e = 0; e < k_chemical_element_count; ++e) {
+        r = std::max(r, closureResidual(gas.element_mass_code[e], plan.source_increment.element_mass_code[e],
+                                        plan.external_increment.element_mass_code[e]));
+      }
+      r = std::max(r, closureResidual(gas.metal_mass_code, plan.source_increment.metal_mass_code,
+                                      plan.external_increment.metal_mass_code));
+    }
+    if (plan.check_angular_momentum) {
+      for (std::size_t a = 0; a < 3; ++a) {
+        r = std::max(r, closureResidual(gas.angular_momentum_code[a], plan.source_increment.angular_momentum_code[a],
+                                        plan.external_increment.angular_momentum_code[a]));
+      }
+    }
+    // Independent donor image: the donor owner's own before/after totals must
+    // reproduce the declared source increment (no tautological -gas closure)
+    // and no declared non-negative reservoir may be overdrawn.
+    if (plan.donor.declared) {
+      std::string failure;
+      double donor_residual = 0.0;
+      if (!donorImageCloses(plan.donor, plan.source_increment, plan.relative_tolerance, &donor_residual, &failure)) {
+        std::ostringstream msg;
+        msg << failure << " (channel " << sourceChannelLabel(plan.id.channel) << ", source " << plan.id.source_id
+            << ")";
+        reject(msg.str());
+        m_report.max_relative_closure_residual = std::max({worst, r, donor_residual});
+        return false;
+      }
+      r = std::max(r, donor_residual);
+    }
     worst = std::max(worst, r);
     if (r > plan.relative_tolerance) {
       std::ostringstream msg;
@@ -240,8 +370,10 @@ std::vector<std::uint32_t> SourceTransactionBatch::commit(core::SimulationState&
   const bool composition = state.gas_composition.enabled();
   std::optional<CompositionLayout> layout;
   if (composition) layout = CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
-  std::vector<std::uint32_t> touched;
-  touched.reserve(m_rows.size());
+  // Containers were sized in prepare(): no allocation after authorization.
+  std::vector<std::uint32_t>& touched = m_touched;
+  touched.clear();
+  m_touched_rows.clear();
   for (const RowAggregate& r : m_rows) {
     const std::uint32_t row = r.row;
     const double m = state.cells.mass_code[row];
@@ -255,6 +387,7 @@ std::vector<std::uint32_t> SourceTransactionBatch::commit(core::SimulationState&
     const double pz = m * vz + r.delta.momentum_code[2];
     const double e_total = m * (u + 0.5 * (vx * vx + vy * vy + vz * vz)) + r.delta.total_energy_code;
     const double u_new = (e_total - (px * px + py * py + pz * pz) / (2.0 * m_new)) / m_new;
+    m_touched_rows.push_back(SourceTouchedRow{row, u});
     state.gas_cells.velocity_x_peculiar[row] = px / m_new;
     state.gas_cells.velocity_y_peculiar[row] = py / m_new;
     state.gas_cells.velocity_z_peculiar[row] = pz / m_new;
@@ -295,8 +428,12 @@ std::vector<std::uint32_t> SourceTransactionBatch::commit(core::SimulationState&
   if (composition && !touched.empty()) (void)synchronizeMetalMirrorFromComposition(state, touched);
   if (!touched.empty()) state.notifyGasThermodynamicMutation();
   std::sort(touched.begin(), touched.end());
+  std::sort(m_touched_rows.begin(), m_touched_rows.end(),
+            [](const SourceTouchedRow& a, const SourceTouchedRow& b) { return a.row < b.row; });
   m_report.touched_rows = touched.size();
-  return touched;
+  // Hand the prepared storage to the caller (move: no allocation); the
+  // per-row thermodynamic record stays in touchedRows().
+  return std::move(m_touched);
 }
 
 }  // namespace cosmosim::physics

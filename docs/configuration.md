@@ -1195,3 +1195,41 @@ cosmological modes with the `ionizing3` profile (the previous FAIL_CLOSED refusa
 requirements). The keys appear in the normalized text only when set.
 
 Example decks: `configs/extended_physics/*.param.txt` (NOT RUN).
+
+## CHUI-RT-BH-AGN-REF-v1 + RMHD corrective pass 02 (source only, NOT RUN)
+
+New typed keys (all in `[physics]`, registry defaults, typed parse, validation and model-aware normalized
+dump; full rationale in `docs/architecture/chui_rt_bh_agn_compatibility_amendment_v02.md`):
+
+| Key | Default | Values | Dumped when | Meaning |
+|---|---|---|---|---|
+| `rt_rmhd_coupling` | `none` | `none`, `ideal_reference` | value ≠ `none` | combined nonrelativistic radiation–MHD profile (R09); `ideal_reference` requires `mhd.enabled=true`, `rt_allow_reference_models=true`, `mhd_nonideal.enabled=false`, `mhd_amr.distributed_subcycling=false`, `rt_integrator=imex_pd_ars`; RT + MHD with `none` is refused |
+| `agn_jet_model` | `momentum_entrainment` | `momentum_entrainment`, `mass_loaded_disk` | `agn_jet_efficiency > 0` | A11: energy-constrained entrainment jet (speed derived; `agn_jet_velocity_km_s` must be 0) or velocity-constrained mass-loaded jet (requires `agn_jet_velocity_km_s > 0`, `bh_disk_wind_loading > 0`, `agn_wind_efficiency = 0`) |
+| `agn_unresolved_policy` | `inject_unresolved_volumetric` | `inject_unresolved_volumetric`, `hold_until_resolved` | `agn_refinement_enabled = true` | A14: named unresolved closure vs retaining every mechanical budget until the support is resolved |
+
+Changed admission (pass 02):
+
+* **A01** — `bh_epsilon_f` / `bh_feedback_coupling_efficiency` are dumped only for `bh_engine_model = legacy_host_cell`;
+  reference-engine decks now reparse their own normalized text. Legacy and disabled normalized text and hash are
+  unchanged. **Migration:** a `reference_v1` checkpoint written before pass 02 carries a normalized text with these two
+  lines; its config hash differs from the pass-02 hash of the same deck (restart admission compares hashes).
+* **A02** — `rt_opacity_model = constant_reference` is grey-only (`rtMatterCouplingCapability`); `ionizing3` +
+  `constant_reference` is refused (it previously transported radiation through transparent gas). Consequently stellar
+  RT sources (which require `ionizing3`) have no admissible opacity until photoionization is admitted.
+* **A11** — pass-01 decks that set `agn_jet_velocity_km_s` with a jet must either remove it (default energy-constrained
+  model; the normalized text gains `agn_jet_model = momentum_entrainment`) or select `agn_jet_model = mass_loaded_disk`.
+* **A14** — `agn_refinement_enabled = true` requires `numerics.amr_regrid_mode = automatic` (requests are consumed by
+  the production regrid's forced-refinement path).
+* **A15** — with `reference_v1`, non-default `bh_seed_max_per_cell`, `bh_newton_g_si` or `bh_speed_of_light_si` are
+  refused (the reference engine does not read them); `bh_duty_cycle_active_edd_ratio_threshold` is now honoured
+  (time-weighted active duty cycle).
+* Rank-local BH models are refused with `parallel.mpi_ranks_expected > 1`: `bh_merger_model = bound_pair` and
+  `bh_dynamics_model = unresolved_chandrasekhar` (distributed pair arbitration / background statistics not implemented).
+* RT + MHD is no longer a blanket refusal: it is admitted only through `rt_rmhd_coupling = ideal_reference` with the
+  grey constant-opacity coupling (full c; RSLA in isolated modes), synchronized AMR, ideal MHD. See
+  `docs/architecture/chui_rmhd_integration_specification_v01.md` §1 for the complete matrix.
+
+Decks: `configs/rmhd/grey_rmhd_reference.param.txt`, `configs/rmhd/grey_rmhd_rsla_reference.param.txt`,
+`configs/rmhd/isolated_cluster_agn_rmhd_proposed.param.txt`, `configs/rmhd/cosmological_zoom_grey_rmhd_proposed.param.txt`
+(NOT RUN; required datasets named in each header). `configs/rt_bh_agn/isolated_cluster_reference_bh_agn.param.txt`
+migrated (A11 jet model; AGN refinement disabled because the deck has no automatic regrid).

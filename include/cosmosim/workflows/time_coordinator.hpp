@@ -173,6 +173,7 @@ class TimeCoordinator {
   // Keeping this distinct from the ownership ledger prevents migrations from
   // being mistaken for particle creation.
   std::vector<std::uint64_t> m_newly_created_particle_ids;
+  std::vector<std::uint64_t> m_retired_particle_ids;  // pass 02 (A03)
   // Immutable configuration-derived EOS table; build once per coordinator,
   // not once per adaptive-bin refresh.
   std::shared_ptr<const physics::EffectiveMultiphaseEosTable> m_effective_eos_table;

@@ -747,3 +747,18 @@ drag-free gravity term (`first/second_source_kick_factor_code`).
 | Accepted face MASS integrals (composition producer) | `PatchRuntime::mass_integral` (SSPRK2-weighted, reconciled boundary values) | consumed once by `CompositionFluxAccumulator` records | Zeroed at every attempt start and on rollback; valid only after an accepted interval |
 | Gas composition with MHD | `SimulationState::gas_composition` (existing owner) | `CompositionFluxAccumulator` deltas (phase-resident, admitted) | Committed after the accepted MHD gas store, inside the same kHydroUpdate; Part-2 sources stay refused with MHD |
 | Remote face-neighbour gas identities | `MhdRuntimeBridge::m_remote_cells` (bind-scoped cache, admitted `kPersistentCache`) | none | Rebuilt at every bind (topology change, composition flag change) |
+
+### RT/BH/AGN + RMHD corrective pass 02 (2026-12-02, source only, NOT_RUN)
+
+| Fact | Single live authority | Mirrors / scratch | Refresh / invalidation |
+|---|---|---|---|
+| BH pending radiation budget | `chui_bh_engine_v1::pending_radiation_energy_code` | `AgnEmissionQuote` (immutable, interval-local) | Debited ONLY by `commitAgnRadiationReceipts` after the collective RT commit; quote discarded on failure |
+| Exactly-once source cursors | `chui_bh_engine_v1::{radiation_emission_cursor, mechanical_event_cursor}` (schema 2) | none | Advanced at commit; checked at quote / source collection / transaction prepare |
+| Retired particle IDs | `chui_bh_retired_ids_v1` (rank-local lineage) | ID-registry occupied shard | Appended at merger commit; registry rebuild includes them |
+| Expected global particle IDs | `TimeCoordinator` expected-ID rank shard | — | Births appended; retirements removed collectively exactly once per step (`applyRetiredParticleIdsToExpectedShard`) |
+| BH birth epoch | particle drift metadata + `chui_bh_engine_v1::{birth_time_code, birth_scale_factor}` | — | Stamped at the committed seeding epoch |
+| Gas thermal energy in RMHD | `GasCellSidecar::internal_energy_code` (thermal only) | RT increment lanes (interval scratch) | RT commit updates u directly (ΔU = ΔE − ΔK, ΔE_B = 0); MHD rebuilds E_mhd on load |
+| Magnetic field in RMHD | `MagneticFaceSoa` (CT) | none in RT | Never touched by RT; bridge gates bit-identical magnetic energy across the RT interval |
+| Thermodynamic caches before RT | `refreshGasThermodynamics` (single contract) | — | AGN-touched rows refreshed (u_before rescaling) before the RT interval; all touched rows after the epoch |
+| AGN refinement requests | `SourceRuntimeImpl::m_agn_refinement_points` (non-persistent, regenerated each AGN evaluation) | predictive refinement points (all-gathered) | Replaced at every committed AGN evaluation; consumed by the production regrid |
+| Radiation record identity | `RadiationMomentSoa::patches` (full geometry incl. widths, generation) | — | Verified at every RT interval and in the joint regrid accept hook (`verifyRadiationState`) |

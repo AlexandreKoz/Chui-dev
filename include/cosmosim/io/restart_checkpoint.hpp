@@ -40,8 +40,17 @@ struct RestartSchema {
 // non-empty MagneticFaceSoa; restartSchema() (v25) stays the nonmagnetic
 // current schema.
 [[nodiscard]] const RestartSchema& mhdRestartSchema();
-// CHUI-RT companion: cosmosim_restart_v27 (radiation moments; never combined with v26).
+// CHUI-RT companion: cosmosim_restart_v27 (radiation moments, no MHD).
 [[nodiscard]] const RestartSchema& radiationRestartSchema();
+// Pass 02 (R08): cosmosim_restart_v28 = v25 + /state/mhd (v26 group) +
+// /state/radiation (v27 group), the combined radiation-MHD schema.
+[[nodiscard]] const RestartSchema& rmhdRestartSchema();
+// Run-wide write schema from the two independent capability decisions.
+[[nodiscard]] const RestartSchema& restartWriteSchemaFor(bool magnetized, bool radiated);
+// Capability table of the optional authoritative groups (v26/v28: MHD,
+// v27/v28: radiation; every other version: neither).
+[[nodiscard]] bool restartSchemaHasMhd(std::uint32_t schema_version) noexcept;
+[[nodiscard]] bool restartSchemaHasRadiation(std::uint32_t schema_version) noexcept;
 [[nodiscard]] bool isRestartSchemaCompatible(std::uint32_t file_schema_version);
 [[nodiscard]] const std::vector<std::string_view>& exactRestartCompletenessChecklist();
 

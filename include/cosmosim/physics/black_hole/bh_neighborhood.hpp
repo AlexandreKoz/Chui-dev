@@ -46,9 +46,14 @@ enum class BhSupportRound : std::uint32_t {
   kWithdrawal = 3,
   kAgnStatistics = 4,
   kAgnCommit = 5,
+  // Pass 02 (D01/D03): distributed radiation-source routing rounds.
+  kRtAgnStatistics = 6,
+  kRtAgnDeposit = 7,
+  kRtStellarLocate = 8,
+  kRtStellarDeposit = 9,
 };
 
-inline constexpr std::size_t k_bh_query_parameter_count = 24U;
+inline constexpr std::size_t k_bh_query_parameter_count = 32U;  // pass 02: +8 AGN slots (A05/A11/A14)
 inline constexpr std::size_t k_bh_reply_accumulator_count = 48U;
 
 // Trivially copyable wire record (serialized with memcpy by the MPI exchange).

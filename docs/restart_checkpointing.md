@@ -872,3 +872,22 @@ streaming verifier expects v26 for magnetized payloads.
 * Reproducibility: disabled extended physics leaves config text/hash, schemas and outputs
   unchanged; enabled N03 is deterministic for a fixed rank count (serial storage-order bin
   sums, then a collective reduction).
+
+## CHUI-RT-BH-AGN-REF-v1 + RMHD corrective pass 02 (source only, NOT RUN)
+
+* Combined radiation–MHD states write `cosmosim_restart_v28` (R08): `restartWriteSchemaFor(magnetized, radiated)`
+  selects v25/v26/v27/v28; the previous refusal of magnetized+radiated states in the writer is removed. The unsafe-
+  boundary guards of both families apply (no pending flux registers, temporal histories or open KDK step).
+* Resume admission (collective verdict, before any state is adopted): a magnetized configuration requires an
+  MHD-capable schema (v26 or v28) on every rank; a checkpoint carrying `/state/radiation` (v27, v28) is refused when
+  `physics.rt_enabled = false`. An RT run may still resume from v25/v26 if no RT interval had allocated the moments
+  before the checkpoint (lazy allocation; unchanged).
+* Exactly-once source events across restart: BH radiation emission and AGN mechanical releases advance per-BH cursors
+  (`chui_bh_engine_v1` schema 2) only at commit; a replayed interval after restart is not re-quoted or re-injected.
+  Pending radiation energy is debited only by a receipt after the RT commit; a checkpoint never contains a debited
+  but undelivered budget.
+* Retired particle IDs (`chui_bh_retired_ids_v1`) are restored with the state; the ID registry treats them as
+  occupied.
+* Reproducibility impact: reference-engine/AGN/RT trajectories change versus pass 01 where the pass-01 behaviour was
+  a defect (A05 cross term, A06 recoil frame, A07 debit timing, A08 RSLA source credit, A10 temperature refresh, R02
+  thermal recovery round-off, overlap deferral). Disabled models and legacy engines are unchanged.

@@ -122,6 +122,14 @@ class SourceRuntime {
   [[nodiscard]] virtual bool fillAmrCoolingTimes(
       core::StepContext&, std::span<double>) { return false; }
 
+  // Pass 02 (A14): AGN injection-adequacy refinement requests of the last
+  // committed AGN evaluation on THIS rank, as (x, y, z, support radius) in
+  // stored comoving coordinates. The production regrid forces refinement of
+  // the host patches of the support centre and its six axis extremes
+  // (all-gathered with the predictive points, so the owner of every host
+  // patch acts). Requests persist until the next AGN evaluation replaces them.
+  [[nodiscard]] virtual std::span<const std::array<double, 4>> agnRefinementRequestPoints() const { return {}; }
+
   // G1.6 whole-step transaction: persistent source-controller state that
   // lives OUTSIDE SimulationState (model clamp/diagnostic counters, the
   // particle-ID occupancy cache, last published ledgers) is checkpointed at

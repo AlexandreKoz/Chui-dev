@@ -16,6 +16,7 @@
 // Derived quantities (a*, L/L_Edd, r_B/dx, kernel radius) are diagnostics.
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -28,7 +29,12 @@ class SimulationState;
 namespace cosmosim::physics {
 
 inline constexpr const char* k_bh_engine_module = "chui_bh_engine_v1";
-inline constexpr std::uint32_t k_bh_engine_schema = 1U;
+// Pass 02: schema 2 APPENDS trailing fields (exactly-once cursors, birth
+// epoch, receipted radiation delivery). Schema-1 rows (stride
+// k_bh_engine_record_v1_bytes) are read and zero-extended; the store always
+// writes schema 2. No schema-1 field changes meaning or offset.
+inline constexpr std::uint32_t k_bh_engine_schema = 2U;
+inline constexpr std::uint32_t k_bh_engine_schema_v1 = 1U;
 
 enum BhEngineFlag : std::uint32_t {
   kBhFlagInitialized = 1U << 0U,
@@ -93,12 +99,41 @@ struct BlackHoleEngineRecord {
   std::uint64_t rng_counter = 0U;
   std::uint32_t flags = 0U;
   std::uint32_t reserved = 0U;
+  // ---------------------------------------------------- schema 2 (pass 02)
+  // Birth epoch of the BH particle (A04): proper code time and scale factor
+  // of the committed seeding event (0 for adopted legacy / schema-1 rows).
+  double birth_time_code = 0.0;
+  double birth_scale_factor = 0.0;
+  // Radiation energy whose RT emission receipt was COMMITTED (A07); the
+  // pending budget is debited by exactly this amount at the RT commit.
+  double cumulative_rt_delivered_energy_code = 0.0;
+  // Exactly-once cursors (A09): 1 + interval index of the last committed
+  // event of the channel family (0 = none). Plans at or before the cursor
+  // are replays and are refused by SourceTransactionBatch.
+  std::uint64_t radiation_emission_cursor = 0U;
+  std::uint64_t mechanical_event_cursor = 0U;
+  std::uint64_t schema2_reserved = 0U;
 
   [[nodiscard]] double pendingEjectaMassCode() const noexcept { return pending_wind_mass_code; }
   [[nodiscard]] double dynamicalMassCode() const noexcept {
     return horizon_mass_code + disk_mass_code + pending_wind_mass_code;
   }
 };
+
+// Byte size of a schema-1 row: every schema-2 field is appended after it
+// (schema 1 ended with two uint32 lanes, so the first appended double starts
+// exactly at the old sizeof).
+inline constexpr std::size_t k_bh_engine_record_v1_bytes = offsetof(BlackHoleEngineRecord, birth_time_code);
+
+// Cursor helpers: interval -> stored cursor and back.
+[[nodiscard]] constexpr std::uint64_t bhEventCursorFor(std::uint64_t interval_index) noexcept {
+  return interval_index + 1U;
+}
+[[nodiscard]] constexpr bool bhEventCursorInterval(std::uint64_t cursor, std::uint64_t& interval_index) noexcept {
+  if (cursor == 0U) return false;
+  interval_index = cursor - 1U;
+  return true;
+}
 
 class BlackHoleEngineStore {
  public:

@@ -32,6 +32,38 @@
 // above max_velocity_c_fraction c holds the channel (rejected, never capped).
 // Missing support (no owned leaf cells, empty lobe, undefined axis) retains
 // the budget with a diagnostic flag.
+//
+// Pass 02 corrections:
+//  * A05 sequential channel staging. Channels are applied in the fixed order
+//    thermal -> kick -> jet -> wind on the evolving staged state. The jet
+//    quadratic includes the kick cross term: for cell i at fixed mass,
+//    dK_i = v.dp_k + |dp_k|^2/2m + v.dp_j + |dp_j|^2/2m + dp_k.dp_j/m, so the
+//    jet linear coefficient is B_j + A_k X with X = sum_lobes s omega^2 (r.n)/(m W).
+//    Distinct sources never stack momentum in one cell within an interval:
+//    when two or more momentum-carrying sources share a support cell, only
+//    the source with the smallest interval-rotated priority hash
+//    (splitmix64(bh_id ^ interval)) injects momentum channels; the others
+//    retain their kick/jet/wind budgets (held_overlap). Independent of rank
+//    layout and threading (each cell's owner sees every routed source).
+//  * A06 recoil frame. A mass-loaded release (wind, mass-loaded jet) is
+//    boosted with the BH velocity AFTER the kick recoil, v_b'. The closed-
+//    system energy drawn from the budget is E_rest + |P|^2/(2 M') (P = rest-
+//    frame net ejected momentum, M' = dynamical mass after release); the
+//    v_b'.P and dm|v_b'|^2/2 terms cancel between gas and BH and are not
+//    charged to the budget (the pass-01 -v_bh.P term was wrong).
+//  * A11 jet models: momentum_entrainment (energy-constrained, derived speed;
+//    effective lobe velocity reported) or mass_loaded_disk (velocity-
+//    constrained, m_j = 2 E_j / v_j^2 from the disk-wind reservoir, equal
+//    masses per lobe, rest-frame net momentum zero; mass-limited releases
+//    keep the unused energy pending).
+//  * A14 adequacy uses the COARSEST recipient width (and the kernel-weighted
+//    unresolved mass fraction), not the finest; requests feed the production
+//    AMR forced-refinement path; hold_until_resolved retains budgets.
+//  * Owner closure gate BEFORE commit: per source, the planned gas energy plus
+//    the predicted BH kinetic change must equal the released budget; the
+//    collective vote includes this gate (no post-mutation first check).
+//  * Exactly-once: the record's mechanical_event_cursor is advanced at commit;
+//    a source already committed for the interval is not re-injected.
 
 #include <array>
 #include <cstdint>
@@ -58,7 +90,8 @@ struct AgnRefinementRequest {
   std::array<double, 3> position_stored{};
   double support_radius_stored = 0.0;
   double required_cell_width_proper = 0.0;  // injection diameter / N_j
-  double current_cell_width_proper = 0.0;
+  double current_cell_width_proper = 0.0;   // pass 02: COARSEST recipient width
+  double unresolved_mass_fraction = 0.0;    // pass 02: kernel-weighted mass in cells wider than required
 };
 
 struct AgnInjectionReport {
@@ -69,6 +102,12 @@ struct AgnInjectionReport {
   std::uint64_t held_axis_undefined = 0U;
   std::uint64_t reservoir_waiting = 0U;
   std::uint64_t unresolved_injection = 0U;
+  std::uint64_t held_overlap = 0U;            // pass 02 (A05): momentum channels deferred (shared support)
+  std::uint64_t held_unresolved = 0U;         // pass 02 (A14): hold_until_resolved
+  std::uint64_t replay_skipped = 0U;          // pass 02: interval already committed (cursor)
+  double max_unresolved_mass_fraction = 0.0;  // pass 02 (A14): kernel-weighted mass in under-resolved cells
+  double max_jet_effective_velocity_code = 0.0;  // pass 02 (A11): entrainment jets, max lobe cell dv
+  double jet_mass_injected_code = 0.0;        // pass 02 (A11): mass-loaded jets
   double thermal_injected_code = 0.0;
   double kinetic_budget_injected_code = 0.0;
   double jet_budget_injected_code = 0.0;
@@ -79,6 +118,10 @@ struct AgnInjectionReport {
   double max_energy_closure_residual = 0.0;
   double max_lobe_imbalance = 0.0;
   std::vector<std::uint32_t> touched_gas_rows;
+  // Pass 02 (A10): committed rows with their pre-commit specific internal
+  // energy, for the single thermodynamic refresh contract before any
+  // dependent stage (RT) reads temperature/pressure caches.
+  std::vector<SourceTouchedRow> thermodynamic_touches;
   std::vector<AgnRefinementRequest> refinement_requests;
   bool gas_mutated = false;
 };

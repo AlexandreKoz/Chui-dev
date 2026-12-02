@@ -33,7 +33,9 @@
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_spectrum.hpp"
+#include "cosmosim/radiation/radiation_sources.hpp"
 #include "cosmosim/radiation/radiation_stellar_sources.hpp"
+#include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
 
 namespace cosmosim::core {
 class HierarchicalTimeBinScheduler;
@@ -81,6 +83,10 @@ struct RtBhAgnEpochInputs {
   std::span<const std::uint8_t> owned_leaf_mask;
   core::HierarchicalTimeBinScheduler* particle_scheduler = nullptr;
   physics::ParticleIdPrecommit* id_precommit = nullptr;
+  // Pass 02 (A10): the run's single thermodynamic refresh policy; when set,
+  // rows mutated by BH/AGN are refreshed from authoritative state BEFORE the
+  // RT interval reads temperature caches (touched rows only).
+  const hydro::GasThermodynamicRefreshPolicy* thermodynamic_refresh = nullptr;
 };
 
 struct RtBhAgnEpochReport {
@@ -93,6 +99,10 @@ struct RtBhAgnEpochReport {
   physics::AgnInjectionReport agn{};
   radiation::RadiationIntervalReport radiation{};
   radiation::StellarRadiationSourceReport stellar_sources{};  // F02 emission ledger
+  radiation::AgnRadiationSourceReport agn_sources{};          // pass 02: quoted AGN emission
+  radiation::AgnRadiationReceiptReport agn_receipts{};        // pass 02: receipted (debited) AGN emission
+  std::uint64_t thermodynamic_refreshed_rows = 0U;            // pass 02 (A10)
+  double rmhd_magnetic_energy_comoving = 0.0;                 // pass 02 (R03): local, unchanged by RT
   std::uint64_t seeded = 0U;
 };
 
@@ -108,6 +118,16 @@ class RtBhAgnSourceBridge {
     if (m_radiation.has_value()) m_radiation->setMemoryGovernor(governor);
   }
   [[nodiscard]] RtBhAgnEpochReport executeDiscreteEpoch(core::SimulationState& state, const RtBhAgnEpochInputs& in);
+  // Pass 02 (A12/R09): source-based pre-run/phase estimate of the RT peak on
+  // this rank: canonical moments (if not yet allocated) + the interval
+  // workspace scale law (3 four-lane work states, coupled gas lanes, commit
+  // staging). Joint RMHD admission: the run's single MemoryGovernor admits
+  // every RT lease against ALL live leases, including the MHD owner's
+  // canonical face flux and its persistent level-stepper topology /
+  // communication leases (mhd_level_stepper.cpp), so the joint peak is
+  // admitted by construction rather than assumed disjoint. The pre-run
+  // estimate reports this RT term next to the MHD owner's own estimate.
+  [[nodiscard]] std::uint64_t radiationPeakEstimateBytes(const core::SimulationState& state) const;
 
  private:
   [[nodiscard]] std::vector<physics::BhHaloSeedCandidate> serialHaloCandidates(const core::SimulationState& state,

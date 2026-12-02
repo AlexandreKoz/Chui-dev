@@ -948,13 +948,11 @@ bool maybeWriteOutputs(
         .payload = {{"path", report.restart_path.string()},
                     // Pass 04 (M03-03): run-wide schema identity; RT v27 is
                     // reported as written (never combined with v26).
-                    {"restart_schema", config.mhd.enabled ? io::mhdRestartSchema().name
-                                       : (state.radiation.initialized() ? io::radiationRestartSchema().name
-                                                                   : io::restartSchema().name)},
+                    {"restart_schema",
+                     io::restartWriteSchemaFor(config.mhd.enabled, state.radiation.initialized()).name},
                     {"restart_schema_version",
-                     std::to_string(config.mhd.enabled ? io::mhdRestartSchema().version
-                                    : (state.radiation.initialized() ? io::radiationRestartSchema().version
-                                                                : io::restartSchema().version))},
+                     std::to_string(
+                         io::restartWriteSchemaFor(config.mhd.enabled, state.radiation.initialized()).version)},
                     {"boundary_kind", std::string(core::stepBoundaryKindName(integrator_state.last_completed_boundary_kind))},
                     {"scheduler_current_tick", std::to_string(scheduler.currentTick())},
                     {"scheduler_max_bin", std::to_string(scheduler.maxBin())},
@@ -1084,7 +1082,18 @@ void validateRestartResumeTopologyOrThrowImpl(
   // refused on EVERY rank (collective verdict before any state is adopted).
   {
     const bool expected_v26 = config.mhd.enabled;
-    const bool read_v26 = restart.diagnostics.restart_schema_version == io::mhdRestartSchema().version;
+    // Pass 02 (R08): v28 (radiation-MHD) carries the same /state/mhd group.
+    const bool read_v26 = io::restartSchemaHasMhd(restart.diagnostics.restart_schema_version);
+    // Pass 02 (R08): a checkpoint carrying /state/radiation (v27/v28) cannot
+    // be resumed by a configuration without RT (the moments would be dropped).
+    const bool radiation_orphaned =
+        io::restartSchemaHasRadiation(restart.diagnostics.restart_schema_version) && !config.physics.rt.enabled;
+    if ((mpi_context.isEnabled() && mpi_context.worldSize() > 1
+             ? mpi_context.allreduceMaxUint64(radiation_orphaned ? 1U : 0U)
+             : (radiation_orphaned ? 1U : 0U)) != 0U) {
+      throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: a checkpoint with /state/radiation (cosmosim_restart_v27/"
+                               "v28) cannot be resumed with physics.rt_enabled=false");
+    }
     const std::uint64_t local_mismatch = expected_v26 != read_v26 ? 1U : 0U;
     const std::uint64_t mismatch = mpi_context.isEnabled() && mpi_context.worldSize() > 1
         ? mpi_context.allreduceMaxUint64(local_mismatch)

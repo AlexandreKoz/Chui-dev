@@ -1,4 +1,5 @@
 #include "cosmosim/physics/black_hole/bh_engine.hpp"
+#include "cosmosim/physics/black_hole/bh_lifecycle.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -712,7 +713,17 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     state.black_holes.feedback_energy_code[bh.bh_row] = mechanical + total.radiative_energy_code;
     state.black_holes.cumulative_accreted_mass_code[bh.bh_row] += inner;
     state.black_holes.cumulative_feedback_energy_code[bh.bh_row] += mechanical + total.radiative_energy_code;
-    state.black_holes.duty_cycle_total_time_code[bh.bh_row] += ctx.time_end_code - ctx.time_begin_code;
+    // Pass 02 (A15): time-weighted duty cycle. The interval counts as ACTIVE
+    // when the accepted inner-engine rate relative to the reference Eddington
+    // rate reaches physics.bh_duty_cycle_active_edd_ratio_threshold (the same
+    // key and meaning as the legacy model; no longer inert for reference_v1).
+    {
+      const double interval_code = ctx.time_end_code - ctx.time_begin_code;
+      state.black_holes.duty_cycle_total_time_code[bh.bh_row] += interval_code;
+      if (total.rate_eddington_reference_ratio >= P.duty_cycle_active_eddington_ratio) {
+        state.black_holes.duty_cycle_active_time_code[bh.bh_row] += interval_code;
+      }
+    }
     report.particle_mass_mutated = true;
     report.requested_mass_code += requested;
     report.withdrawn_mass_code += withdrawn;
@@ -907,6 +918,10 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     }
   }
   store.store(state);
+  // Pass 02 (A03): mergers retire the absorbed IDs as population events; the
+  // lineage ledger keeps them occupied in the ID registry (never reused) and
+  // the workflow removes them from the expected-ID ledger exactly once.
+  if (!report.removed_particle_ids.empty()) appendRetiredParticleIds(state, report.removed_particle_ids);
   if (report.particle_mass_mutated || report.mergers > 0U) state.notifyParticleMassMutation();
   std::sort(report.touched_gas_rows.begin(), report.touched_gas_rows.end());
   report.touched_gas_rows.erase(std::unique(report.touched_gas_rows.begin(), report.touched_gas_rows.end()),
@@ -927,6 +942,7 @@ BlackHoleEngineParameters makeBlackHoleEngineParameters(const core::PhysicsConfi
   p.alpha_bondi = physics.bh_alpha_bondi;
   p.proton_mass_si = physics.bh_proton_mass_si;
   p.thomson_cross_section_si = physics.bh_thomson_cross_section_si;
+  p.duty_cycle_active_eddington_ratio = physics.bh_duty_cycle_active_edd_ratio_threshold;  // pass 02 (A15)
   const double time_si = units.timeSiPerCode();
   p.viscous_time_code = physics.bh_engine.disk_viscous_time_years * k_year_si / time_si;
   const double kpc_code = core::constants::k_kiloparsec_si / units.length_si_per_code;

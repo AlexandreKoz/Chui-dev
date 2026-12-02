@@ -1,0 +1,29 @@
+# CHUI combined radiation-MHD reference deck (corrective pass 02; NOT RUN,
+# NOT QUALIFIED). Ideal MHD (face-flux CT) + grey M1 radiation with a
+# REFERENCE-ONLY constant opacity, full speed of light, isolated frame.
+# Purpose: R10 radiation-modified magnetosonic wave / magnetized thermal
+# relaxation / radiation-pressure acceleration on magnetized gas
+# (docs/architecture/chui_rmhd_integration_specification_v01.md section 12).
+# No dataset is required. Radiative cooling is owned by the RT exchange, so
+# thermochemistry cooling is disabled (single radiative-cooling authority).
+schema_version = 1
+
+[mode]
+mode = isolated_galaxy
+
+[physics]
+enable_cooling = false
+rt_enabled = true
+rt_spectral_profile = grey
+rt_integrator = imex_pd_ars
+rt_c_fraction = 1.0
+rt_cfl = 0.3
+rt_opacity_model = constant_reference
+rt_constant_absorption_cm2_g = 0.4
+rt_constant_scattering_cm2_g = 0.0
+rt_allow_reference_models = true
+rt_boundary = periodic
+rt_rmhd_coupling = ideal_reference
+
+[mhd]
+enabled = true

@@ -47,6 +47,14 @@ enum Acc : std::size_t {
   kKickShare = 30,
   kJetShare = 31,
   kWindShare = 32,
+  // Pass 02 statistics slots.
+  kLobePlusX = 35,         // sum_lobe+  omega^2 (r.n) / m   (kick-jet cross term)
+  kLobeMinusX = 36,        // sum_lobe- -omega^2 (r.n) / m
+  kMaxCellWidth = 37,      // max slot: coarsest recipient full width (A14)
+  kLobePlusWm = 38,        // sum_lobe+ w m (mass-loaded jets)
+  kLobeMinusWm = 39,
+  kOverlapDeferred = 40,   // cells where a higher-priority momentum source wins (A05)
+  kUnresolvedMass = 41,    // sum w m over cells wider than the required width (A14)
 };
 // Commit parameters.
 enum Par : std::size_t {
@@ -64,7 +72,28 @@ enum Par : std::size_t {
   kWindNorm = 11,
   kWindElementFraction = 12,  // 12..22
   kWindMetalFraction = 23,
+  // Pass 02 parameter slots (k_bh_query_parameter_count = 32).
+  kJetMassLoaded = 24,
+  kJetMass = 25,
+  kJetVelocity = 26,
+  kLobePlusWmNorm = 27,
+  kLobeMinusWmNorm = 28,
+  kMomentumFlag = 29,      // statistics round: source carries momentum channels
+  kPriority = 30,          // statistics round: interval-rotated priority (exact in double: 52-bit)
+  kRequiredWidth = 31,     // statistics round: required cell width (proper) or 0
 };
+
+[[nodiscard]] std::uint64_t splitmix64(std::uint64_t x) noexcept {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31U);
+}
+// 52-bit priority: exactly representable in the double parameter lane; ties
+// are broken by the BH id.
+[[nodiscard]] double overlapPriority(std::uint64_t bh_id, std::uint64_t interval) noexcept {
+  return static_cast<double>(splitmix64(bh_id ^ splitmix64(interval)) >> 12U);
+}
 
 struct Pending {
   std::uint32_t bh_row = 0U;
@@ -79,12 +108,14 @@ struct Pending {
   double jet_q = 0.0;
   double wind_q = 0.0;
   double wind_mass = 0.0;
+  double jet_mass = 0.0;        // pass 02 (A11): mass-loaded jet release
+  double kick_amplitude = 0.0;  // pass 02 (A05): staged for the jet cross term
 };
 
 void mergeStats(std::array<double, k_bh_reply_accumulator_count>& into,
                 const std::array<double, k_bh_reply_accumulator_count>& from, bool first) {
   for (std::size_t k = 0; k < k_bh_reply_accumulator_count; ++k) {
-    if (k == kMaxOmegaOverMass || k == kMaxLobeOmegaOverMass || k == kMinCellWidth) {
+    if (k == kMaxOmegaOverMass || k == kMaxLobeOmegaOverMass || k == kMinCellWidth || k == kMaxCellWidth) {
       into[k] = first ? from[k] : std::max(into[k], from[k]);
     } else {
       into[k] += from[k];
@@ -142,6 +173,13 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     s.id = state.particle_sidecar.particle_id[s.particle_row];
     if (!store.has(s.id)) continue;
     s.record = store.get(s.id);
+    {
+      std::uint64_t last = 0U;
+      if (bhEventCursorInterval(s.record.mechanical_event_cursor, last) && last >= ctx.interval_index) {
+        ++report.replay_skipped;  // exactly-once: this interval was already committed
+        continue;
+      }
+    }
     s.position = {state.particles.position_x_comoving[s.particle_row], state.particles.position_y_comoving[s.particle_row],
                   state.particles.position_z_comoving[s.particle_row]};
     s.velocity = {state.particles.velocity_x_peculiar[s.particle_row], state.particles.velocity_y_peculiar[s.particle_row],
@@ -198,6 +236,13 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     q.axis = n > 0.0 ? Vec3{j[0] / n, j[1] / n, j[2] / n} : Vec3{0.0, 0.0, 0.0};
     q.bh_mass_code = state.particles.mass_code[s.particle_row];
     q.parameters[kCosHalfAngle] = cos_half;
+    const BlackHoleEngineRecord& rr = s.record;
+    q.parameters[kMomentumFlag] = (rr.pending_kick_energy_code > 0.0 || rr.pending_jet_energy_code > 0.0 ||
+                                   rr.pending_wind_energy_code > 0.0 || rr.pending_wind_mass_code > 0.0)
+        ? 1.0 : 0.0;
+    q.parameters[kPriority] = overlapPriority(s.id, ctx.interval_index);
+    q.parameters[kRequiredWidth] = m_config.refinement_enabled
+        ? 2.0 * q.kernel_radius_proper / m_config.refinement_injection_cells : 0.0;
     queries.push_back(q);
   }
   auto evaluate = [&](std::span<const BhSupportQuery> routed, bool commit_round,
@@ -234,6 +279,27 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
         const double u = state.gas_cells.internal_energy_code[row];
         const double t = state.gas_cells.temperature_code[row];
         const double cv = t > 0.0 ? u / t : 0.0;
+        const double coarse_width = 2.0 * std::max({hw[0], hw[1], hw[2]});
+        // Pass 02 (A05): at most one momentum-carrying source per cell and
+        // interval. The winner (smallest priority, ties by id) is the same on
+        // every rank because the cell's owner sees all routed sources.
+        std::uint32_t momentum_hits = 0U;
+        std::uint32_t winner = std::numeric_limits<std::uint32_t>::max();
+        if (!commit_round) {
+          for (const std::uint32_t qi : hits) {
+            const BhSupportQuery& q = routed[qi];
+            if (!(q.parameters[kMomentumFlag] > 0.5)) continue;
+            const Vec3 dq = ctx.box.delta(q.position_stored, x);
+            const Vec3 rq{ctx.frame.properLength(dq[0]), ctx.frame.properLength(dq[1]), ctx.frame.properLength(dq[2])};
+            if (norm(rq) > q.kernel_radius_proper || !(bhCellKernelWeight(rq, hw, q.kernel_radius_proper) > 0.0)) continue;
+            ++momentum_hits;
+            if (winner == std::numeric_limits<std::uint32_t>::max() ||
+                q.parameters[kPriority] < routed[winner].parameters[kPriority] ||
+                (q.parameters[kPriority] == routed[winner].parameters[kPriority] && q.bh_id < routed[winner].bh_id)) {
+              winner = qi;
+            }
+          }
+        }
         for (const std::uint32_t qi : hits) {
           const BhSupportQuery& q = routed[qi];
           const Vec3 d = ctx.box.delta(q.position_stored, x);
@@ -272,6 +338,21 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
             acc[kMaxOmegaOverMass] = std::max(acc[kMaxOmegaOverMass], omega / m);
             if (lobe_plus || lobe_minus) acc[kMaxLobeOmegaOverMass] = std::max(acc[kMaxLobeOmegaOverMass], omega / m);
             acc[kMinCellWidth] = std::max(acc[kMinCellWidth], -2.0 * std::min({hw[0], hw[1], hw[2]}));
+            acc[kMaxCellWidth] = std::max(acc[kMaxCellWidth], coarse_width);
+            if (q.parameters[kRequiredWidth] > 0.0 && coarse_width > q.parameters[kRequiredWidth]) {
+              acc[kUnresolvedMass] += w * m;
+            }
+            if (lobe_plus) {
+              acc[kLobePlusX] += omega * omega * dot(rhat, q.axis) / m;
+              acc[kLobePlusWm] += w * m;
+            }
+            if (lobe_minus) {
+              acc[kLobeMinusX] -= omega * omega * dot(rhat, q.axis) / m;
+              acc[kLobeMinusWm] += w * m;
+            }
+            if (momentum_hits >= 2U && q.parameters[kMomentumFlag] > 0.5 && qi != winner) {
+              acc[kOverlapDeferred] += 1.0;
+            }
             continue;
           }
           // Commit round: build the combined per-cell increment of all channels.
@@ -297,8 +378,29 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
             de += dk;
             acc[kKickShare] += dk;
           }
-          // Jets: balanced lobes.
-          if (par[kJetA] > 0.0 && (lobe_plus || lobe_minus)) {
+          // Mass-loaded jets (A11): equal masses per lobe at +-v_j along the
+          // axis in the BH rest frame, boosted with the post-kick BH velocity.
+          if (par[kJetMassLoaded] > 0.5 && par[kJetMass] > 0.0 && (lobe_plus || lobe_minus)) {
+            const double lobe_wm = lobe_plus ? par[kLobePlusWmNorm] : par[kLobeMinusWmNorm];
+            const double sign = lobe_plus ? 1.0 : -1.0;
+            if (lobe_wm > 0.0) {
+              const double dmj = 0.5 * par[kJetMass] * w * m / lobe_wm;
+              const double vj = par[kJetVelocity];
+              const Vec3 dp_rest{sign * dmj * vj * q.axis[0], sign * dmj * vj * q.axis[1], sign * dmj * vj * q.axis[2]};
+              const Vec3& vb = q.velocity_peculiar;
+              const double e = dmj * 0.5 * vj * vj + dot(vb, dp_rest) + 0.5 * dmj * dot(vb, vb);
+              for (std::size_t a = 0; a < 3; ++a) dp[a] += dp_rest[a] + dmj * vb[a];
+              dm += dmj;
+              de += e;
+              acc[kJetShare] += e;
+              for (std::size_t el = 0; el < k_chemical_element_count; ++el) {
+                inc.delta.element_mass_code[el] += dmj * par[kWindElementFraction + el];
+              }
+              inc.delta.metal_mass_code += dmj * par[kWindMetalFraction];
+            }
+          }
+          // Jets: balanced lobes (momentum entrainment, A05 staged after kicks).
+          if (par[kJetMassLoaded] < 0.5 && par[kJetA] > 0.0 && (lobe_plus || lobe_minus)) {
             const double norm_lobe = lobe_plus ? par[kLobePlusNorm] : par[kLobeMinusNorm];
             const double sign = lobe_plus ? 1.0 : -1.0;
             if (norm_lobe > 0.0) {
@@ -366,7 +468,9 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     }
   }
 
-  // Owner: channel amplitudes.
+  // Owner: channel amplitudes, staged in the fixed order thermal -> kick ->
+  // jet -> wind on the evolving source/gas state (A05/A06).
+  const bool mass_loaded_jet = m_config.jet_model == core::AgnJetModelConfig::kMassLoadedDisk;
   for (std::size_t i = 0; i < sources.size(); ++i) {
     Pending& s = sources[i];
     BlackHoleEngineRecord& r = s.record;
@@ -382,17 +486,25 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
       continue;
     }
     const double m_bh = q.bh_mass_code;
-    // Refinement adequacy (AGN05): injection diameter / N_j vs current width.
-    const double width = -st[kMinCellWidth];
-    if (m_config.refinement_enabled && width > 0.0) {
+    // Refinement adequacy (A14): COARSEST recipient width vs injection
+    // diameter / N_j, plus the kernel-weighted unresolved mass fraction.
+    if (m_config.refinement_enabled) {
       const double required = 2.0 * q.kernel_radius_proper / m_config.refinement_injection_cells;
-      if (width > required) {
-        report.refinement_requests.push_back(
-            AgnRefinementRequest{s.id, s.position, q.support_radius_stored, required, width});
+      const double coarsest = st[kMaxCellWidth];
+      const double unresolved_fraction = st[kSumWeightMass] > 0.0 ? st[kUnresolvedMass] / st[kSumWeightMass] : 0.0;
+      report.max_unresolved_mass_fraction = std::max(report.max_unresolved_mass_fraction, unresolved_fraction);
+      if (coarsest > required) {
+        report.refinement_requests.push_back(AgnRefinementRequest{s.id, s.position, q.support_radius_stored, required,
+                                                                  coarsest, unresolved_fraction});
         ++report.unresolved_injection;
+        if (m_config.unresolved_policy == core::AgnUnresolvedPolicyConfig::kHoldUntilResolved) {
+          r.flags |= kBhFlagPendingFeedbackHeld;
+          ++report.held_unresolved;
+          continue;  // every mechanical budget retained until the support is resolved
+        }
       }
     }
-    // Thermal.
+    // Thermal (no momentum: never part of the overlap rule).
     if (r.pending_thermal_energy_code > 0.0) {
       if (m_config.thermal_mode == core::AgnThermalModeConfig::kContinuous) {
         q.parameters[kThermalQ] = r.pending_thermal_energy_code;
@@ -410,9 +522,19 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
         }
       }
     }
-    // Kicks with recoil in the same budget.
+    // A05: a source sharing support cells with a higher-priority momentum
+    // source keeps every momentum budget this interval (no stacked impulses).
+    if (st[kOverlapDeferred] > 0.0) {
+      if (r.pending_kick_energy_code > 0.0 || r.pending_jet_energy_code > 0.0 || r.pending_wind_mass_code > 0.0) {
+        r.flags |= kBhFlagPendingFeedbackHeld;
+        ++report.held_overlap;
+      }
+      q.velocity_peculiar = s.velocity;
+      continue;
+    }
+    // Kick (stage 1) with BH recoil in the same budget.
+    const Vec3 net{st[kKickNet], st[kKickNet + 1], st[kKickNet + 2]};
     if (r.pending_kick_energy_code > 0.0) {
-      const Vec3 net{st[kKickNet], st[kKickNet + 1], st[kKickNet + 2]};
       const double b = st[kKickB] - dot(net, s.velocity);
       const double c = st[kKickC] + dot(net, net) / (2.0 * m_bh);
       double a = 0.0;
@@ -420,23 +542,33 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
           a * st[kMaxOmegaOverMass] <= v_max) {
         q.parameters[kKickA] = a;
         s.kick_q = r.pending_kick_energy_code;
+        s.kick_amplitude = a;
       } else {
         r.flags |= kBhFlagPendingFeedbackHeld;
         ++report.held_velocity_domain;
       }
     }
-    // Jets: independent lobe normalization (equal and opposite momenta).
+    // BH velocity after the kick recoil (fixed dynamical mass): the frame of
+    // every subsequent mass-loaded release (A06).
+    const Vec3 v_after_kick{s.velocity[0] - s.kick_amplitude * net[0] / m_bh,
+                            s.velocity[1] - s.kick_amplitude * net[1] / m_bh,
+                            s.velocity[2] - s.kick_amplitude * net[2] / m_bh};
+    q.velocity_peculiar = v_after_kick;
+    // Jets (stage 2).
     if (r.pending_jet_energy_code > 0.0) {
       const double wp = st[kLobePlusOmega];
       const double wm = st[kLobeMinusOmega];
       if (norm(q.axis) == 0.0) {
         r.flags |= kBhFlagPendingFeedbackHeld;
         ++report.held_axis_undefined;
-      } else if (!(wp > 0.0) || !(wm > 0.0)) {
+      } else if (!(wp > 0.0) || !(wm > 0.0) || (mass_loaded_jet && (!(st[kLobePlusWm] > 0.0) || !(st[kLobeMinusWm] > 0.0)))) {
         r.flags |= kBhFlagPendingFeedbackHeld;
         ++report.held_lobe_imbalance;
-      } else {
-        const double b = st[kLobePlusB] / wp + st[kLobeMinusB] / wm;
+      } else if (!mass_loaded_jet) {
+        // Momentum entrainment, energy-constrained: B_eff includes the kick
+        // cross term A_k X evaluated on the staged (post-kick) gas state.
+        const double cross = st[kLobePlusX] / wp + st[kLobeMinusX] / wm;
+        const double b = st[kLobePlusB] / wp + st[kLobeMinusB] / wm + s.kick_amplitude * cross;
         const double c = st[kLobePlusC] / (wp * wp) + st[kLobeMinusC] / (wm * wm);
         double a = 0.0;
         if (solveEnergyConsistentAmplitude(c, b, r.pending_jet_energy_code, a) &&
@@ -446,32 +578,58 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
           q.parameters[kLobeMinusNorm] = wm;
           s.jet_q = r.pending_jet_energy_code;
           report.max_lobe_imbalance = std::max(report.max_lobe_imbalance, std::abs(wp - wm) / (wp + wm));
+          report.max_jet_effective_velocity_code =
+              std::max(report.max_jet_effective_velocity_code, a * st[kMaxLobeOmegaOverMass] / std::min(wp, wm));
         } else {
           r.flags |= kBhFlagPendingFeedbackHeld;
           ++report.held_velocity_domain;
         }
+      } else {
+        // Mass-loaded (velocity-constrained): m_j = 2 E_j / v_j^2 from the
+        // disk-wind reservoir; a mass-limited release keeps the energy that
+        // could not be launched at v_j pending (speed never reinterpreted).
+        const double vj = m_config.jet_velocity_km_s * km_s_code;
+        const double m_request = 2.0 * r.pending_jet_energy_code / (vj * vj);
+        const double m_j = std::min(m_request, r.pending_wind_mass_code);
+        if (m_j > 0.0 && m_bh - m_j > 0.0) {
+          q.parameters[kJetMassLoaded] = 1.0;
+          q.parameters[kJetMass] = m_j;
+          q.parameters[kJetVelocity] = vj;
+          q.parameters[kLobePlusWmNorm] = st[kLobePlusWm];
+          q.parameters[kLobeMinusWmNorm] = st[kLobeMinusWm];
+          const double inv = 1.0 / r.pending_wind_mass_code;
+          for (std::size_t el = 0; el < k_chemical_element_count; ++el) {
+            q.parameters[kWindElementFraction + el] = r.pending_wind_element_mass_code[el] * inv;
+          }
+          q.parameters[kWindMetalFraction] = r.pending_wind_metal_mass_code * inv;
+          s.jet_mass = m_j;
+          s.jet_q = 0.5 * m_j * vj * vj;  // rest-frame net momentum 0: no recoil term
+          if (m_j < m_request) r.flags |= kBhFlagPendingFeedbackHeld;
+        } else {
+          r.flags |= kBhFlagPendingFeedbackHeld;
+        }
       }
     }
-    // Mass-loaded wind.
-    if (r.pending_wind_mass_code > 0.0 && st[kSumWeightMass] > 0.0) {
+    // Mass-loaded wind (stage 3), boosted with v_after_kick. Budget:
+    // E_rest + |P|^2 / (2 M') (A06; no v_b.P term).
+    if (!mass_loaded_jet && r.pending_wind_mass_code > 0.0 && st[kSumWeightMass] > 0.0) {
       const double vw = m_config.wind_velocity_km_s * km_s_code;
       double m_launch = r.pending_wind_mass_code;
       const double e_avail = r.pending_wind_energy_code;
       const Vec3 dir{st[kWindDirection] / st[kSumWeightMass], st[kWindDirection + 1] / st[kSumWeightMass],
                      st[kWindDirection + 2] / st[kSumWeightMass]};
       double m_after = m_bh - m_launch;
-      double dk_bh = 0.0;
-      // Launchable mass at v_w with the recoil kinetic change charged to the
-      // same budget (fixed-point on the second-order recoil term).
-      for (int iteration = 0; iteration < 4; ++iteration) {
+      double recoil_ke = 0.0;
+      for (int iteration = 0; iteration < 8; ++iteration) {
         const Vec3 recoil{m_launch * vw * dir[0], m_launch * vw * dir[1], m_launch * vw * dir[2]};
         m_after = m_bh - m_launch;
-        dk_bh = m_after > 0.0 ? -dot(recoil, s.velocity) + dot(recoil, recoil) / (2.0 * m_after) : 0.0;
-        if (!(vw > 0.0) || 0.5 * m_launch * vw * vw + dk_bh <= e_avail) break;
-        m_launch = std::max(0.0, 2.0 * (e_avail - std::max(dk_bh, 0.0)) / (vw * vw)) * (1.0 - 1.0e-12);
+        recoil_ke = m_after > 0.0 ? dot(recoil, recoil) / (2.0 * m_after) : 0.0;
+        if (!(vw > 0.0) || 0.5 * m_launch * vw * vw + recoil_ke <= e_avail) break;
+        // The required energy is increasing in m: shrink to the launchable mass.
+        const double per_mass = 0.5 * vw * vw + (m_after > 0.0 ? recoil_ke / m_launch : 0.0);
+        m_launch = std::max(0.0, e_avail / per_mass) * (1.0 - 1.0e-12);
       }
-      const double e_used = e_avail;
-      const double thermal_total = e_used - 0.5 * m_launch * vw * vw - dk_bh;
+      const double thermal_total = e_avail - 0.5 * m_launch * vw * vw - recoil_ke;
       if (m_launch > 0.0 && m_after > 0.0 && thermal_total >= 0.0) {
         q.parameters[kWindMass] = m_launch;
         q.parameters[kWindVelocity] = vw;
@@ -482,7 +640,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
           q.parameters[kWindElementFraction + el] = r.pending_wind_element_mass_code[el] * inv;
         }
         q.parameters[kWindMetalFraction] = r.pending_wind_metal_mass_code * inv;
-        s.wind_q = e_used;
+        s.wind_q = e_avail;
         s.wind_mass = m_launch;
         if (m_launch < r.pending_wind_mass_code) r.flags |= kBhFlagPendingFeedbackHeld;
       } else {
@@ -491,26 +649,19 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     }
   }
 
-  // Round B: commit (prepare -> vote -> commit), then BH-side updates.
+  // Round B: plan on the recipients, return the planned gas totals to the
+  // owners, gate the owner closure, vote, then commit (prepare -> owner gate
+  // -> unanimous vote -> commit). Nothing is mutated before the vote.
   SourceTransactionBatch batch(TransactionFloors{ctx.mass_floor_code, ctx.specific_internal_energy_floor_code});
   std::vector<BhSupportReply> commit_replies;
+  bool local_ok = true;
+  std::string failure;
   {
     const auto routed = exchange.routeQueries(queries);
     std::vector<BhSupportReply> local = evaluate(routed, true, &batch);
-    bool ok = true;
-    std::string failure;
     if (batch.size() > 0U) {
-      ok = batch.prepare(state) && batch.validate();
-      if (!ok) failure = batch.report().failure;
-    }
-    if (!exchange.allAgree(ok)) {
-      throw std::runtime_error("AGN injection transaction rejected collectively (no state mutated)" +
-                               (failure.empty() ? std::string() : ": " + failure));
-    }
-    if (batch.size() > 0U) {
-      if (!batch.authorize(true)) throw std::logic_error("AGN injection authorization failed after unanimous vote");
-      report.touched_gas_rows = batch.commit(state);
-      report.gas_mutated = !report.touched_gas_rows.empty();
+      local_ok = batch.prepare(state) && batch.validate();
+      if (!local_ok) failure = batch.report().failure;
     }
     commit_replies = exchange.returnReplies(local);
   }
@@ -526,43 +677,93 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     shares[r.query_index][2] += r.accumulators[kJetShare];
     shares[r.query_index][3] += r.accumulators[kWindShare];
   }
+  // Owner closure gate (A05/A09): planned gas energy + predicted BH kinetic
+  // change == released budget; BH mass stays positive; no budget overdrawn.
+  std::vector<Vec3> v_new_by_source(sources.size());
+  for (std::size_t i = 0; i < sources.size() && local_ok; ++i) {
+    const Pending& s = sources[i];
+    const BlackHoleEngineRecord& r = s.record;
+    const ConservedIncrement& gas = gas_by_source[i];
+    const double m_old = state.particles.mass_code[s.particle_row];
+    const double m_new = m_old - gas.mass_code;
+    if (!(m_new > 0.0)) {
+      local_ok = false;
+      failure = "AGN release would make a BH dynamical mass non-positive";
+      break;
+    }
+    const Vec3 v_new{(m_old * s.velocity[0] - gas.momentum_code[0]) / m_new,
+                     (m_old * s.velocity[1] - gas.momentum_code[1]) / m_new,
+                     (m_old * s.velocity[2] - gas.momentum_code[2]) / m_new};
+    v_new_by_source[i] = v_new;
+    const double dk_bh = 0.5 * m_new * dot(v_new, v_new) - 0.5 * m_old * dot(s.velocity, s.velocity);
+    const double released = s.thermal_q + s.kick_q + s.jet_q + s.wind_q;
+    const bool overdraw = s.thermal_q > r.pending_thermal_energy_code * (1.0 + 1.0e-12) ||
+        s.kick_q > r.pending_kick_energy_code * (1.0 + 1.0e-12) ||
+        s.jet_q > r.pending_jet_energy_code * (1.0 + 1.0e-12) ||
+        s.wind_q > r.pending_wind_energy_code * (1.0 + 1.0e-12) ||
+        s.wind_mass + s.jet_mass > r.pending_wind_mass_code * (1.0 + 1.0e-12);
+    if (overdraw) {
+      local_ok = false;
+      failure = "AGN release overdraws a pending budget of BH " + std::to_string(s.id);
+      break;
+    }
+    if (released > 0.0) {
+      const double residual = std::abs(gas.total_energy_code + dk_bh - released) / released;
+      report.max_energy_closure_residual = std::max(report.max_energy_closure_residual, residual);
+      if (!(residual <= 1.0e-10)) {
+        local_ok = false;
+        failure = "AGN energy closure fails before commit for BH " + std::to_string(s.id) + " (residual " +
+                  std::to_string(residual) + ")";
+        break;
+      }
+    }
+  }
+  if (!exchange.allAgree(local_ok)) {
+    throw std::runtime_error("AGN injection transaction rejected collectively (no state mutated)" +
+                             (failure.empty() ? std::string() : ": " + failure));
+  }
+  if (batch.size() > 0U) {
+    if (!batch.authorize(true)) throw std::logic_error("AGN injection authorization failed after unanimous vote");
+    report.touched_gas_rows = batch.commit(state);
+    report.thermodynamic_touches.assign(batch.touchedRows().begin(), batch.touchedRows().end());
+    report.gas_mutated = !report.touched_gas_rows.empty();
+  }
   for (std::size_t i = 0; i < sources.size(); ++i) {
     Pending& s = sources[i];
     BlackHoleEngineRecord& r = s.record;
     const ConservedIncrement& gas = gas_by_source[i];
     const std::size_t p = s.particle_row;
     const double m_old = state.particles.mass_code[p];
-    const Vec3 mom_old{m_old * s.velocity[0], m_old * s.velocity[1], m_old * s.velocity[2]};
     const double m_new = m_old - gas.mass_code;
-    if (!(m_new > 0.0)) throw std::runtime_error("AgnFeedbackInjector: BH dynamical mass became non-positive");
-    const Vec3 v_new{(mom_old[0] - gas.momentum_code[0]) / m_new, (mom_old[1] - gas.momentum_code[1]) / m_new,
-                     (mom_old[2] - gas.momentum_code[2]) / m_new};
+    const Vec3& v_new = v_new_by_source[i];
     const double dk_bh = 0.5 * m_new * dot(v_new, v_new) - 0.5 * m_old * dot(s.velocity, s.velocity);
     state.particles.velocity_x_peculiar[p] = v_new[0];
     state.particles.velocity_y_peculiar[p] = v_new[1];
     state.particles.velocity_z_peculiar[p] = v_new[2];
-    // Budget debits use the released amounts.
+    // Budget debits use the released amounts (validated above).
     const double released = s.thermal_q + s.kick_q + s.jet_q + s.wind_q;
     if (s.thermal_q > 0.0) r.pending_thermal_energy_code = std::max(r.pending_thermal_energy_code - s.thermal_q, 0.0);
     if (s.kick_q > 0.0) r.pending_kick_energy_code = 0.0;
-    if (s.jet_q > 0.0) r.pending_jet_energy_code = 0.0;
-    if (s.wind_mass > 0.0) {
-      const double frac = s.wind_mass / r.pending_wind_mass_code;
+    if (s.jet_q > 0.0) r.pending_jet_energy_code = std::max(r.pending_jet_energy_code - s.jet_q, 0.0);
+    const double mass_released = s.wind_mass + s.jet_mass;
+    if (mass_released > 0.0) {
+      const double frac = std::min(mass_released / r.pending_wind_mass_code, 1.0);
       for (std::size_t el = 0; el < k_chemical_element_count; ++el) r.pending_wind_element_mass_code[el] *= (1.0 - frac);
       r.pending_wind_metal_mass_code *= (1.0 - frac);
-      r.pending_wind_mass_code -= s.wind_mass;
-      r.pending_wind_energy_code = std::max(r.pending_wind_energy_code - s.wind_q, 0.0);
-    }
-    if (released > 0.0) {
-      const double residual = std::abs(gas.total_energy_code + dk_bh - released) / released;
-      report.max_energy_closure_residual = std::max(report.max_energy_closure_residual, residual);
+      r.pending_wind_mass_code = std::max(r.pending_wind_mass_code - mass_released, 0.0);
+      if (s.wind_mass > 0.0) r.pending_wind_energy_code = std::max(r.pending_wind_energy_code - s.wind_q, 0.0);
     }
     r.cumulative_deposited_energy_code += gas.total_energy_code + dk_bh;
+    if (released > 0.0) {
+      r.mechanical_event_cursor = bhEventCursorFor(ctx.interval_index);
+      ++r.event_sequence;
+    }
     report.thermal_injected_code += shares[i][0];
     report.kinetic_budget_injected_code += s.kick_q;
     report.jet_budget_injected_code += s.jet_q;
     report.wind_budget_injected_code += s.wind_q;
     report.wind_mass_injected_code += s.wind_mass;
+    report.jet_mass_injected_code += s.jet_mass;
     state.particles.mass_code[p] = r.dynamicalMassCode();
     store.put(s.id, r);
   }

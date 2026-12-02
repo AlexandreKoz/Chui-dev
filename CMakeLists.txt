@@ -599,6 +599,7 @@ add_library(cosmosim_physics STATIC
   src/physics/source_interval.cpp
   src/physics/source_transaction.cpp
   src/physics/black_hole/bh_engine_state.cpp
+  src/physics/black_hole/bh_lifecycle.cpp
   src/physics/black_hole/bh_supply.cpp
   src/physics/black_hole/bh_disk.cpp
   src/physics/black_hole/bh_budget.cpp
@@ -1535,12 +1536,17 @@ if(COSMOSIM_ENABLE_TESTS)
   endforeach()
 
   foreach(cosmosim_rt_bh_agn_unit IN ITEMS rt_bh_agn_config source_transaction bh_agn_numerics radiation_core
-                                       rt_photochemistry_runtime)
+                                       rt_photochemistry_runtime rt_bh_agn_pass02)
     add_executable(test_unit_${cosmosim_rt_bh_agn_unit} tests/unit/test_${cosmosim_rt_bh_agn_unit}.cpp)
     target_link_libraries(test_unit_${cosmosim_rt_bh_agn_unit} PRIVATE cosmosim_all)
     add_test(NAME unit_${cosmosim_rt_bh_agn_unit} COMMAND test_unit_${cosmosim_rt_bh_agn_unit})
     cosmosim_append_test_labels(unit_${cosmosim_rt_bh_agn_unit} rt_bh_agn unit)
   endforeach()
+  # Corrective pass 02 (R10): combined radiation-MHD sources (NOT_RUN).
+  add_executable(test_unit_rmhd_integration tests/unit/test_rmhd_integration.cpp)
+  target_link_libraries(test_unit_rmhd_integration PRIVATE cosmosim_all)
+  add_test(NAME unit_rmhd_integration COMMAND test_unit_rmhd_integration)
+  cosmosim_append_test_labels(unit_rmhd_integration rmhd rt_bh_agn unit)
 
   add_executable(test_unit_stellar_evolution tests/unit/test_stellar_evolution.cpp)
   target_link_libraries(test_unit_stellar_evolution PRIVATE cosmosim_all)
@@ -3251,6 +3257,9 @@ if(COSMOSIM_ENABLE_BENCHMARKS)
   target_link_libraries(bench_black_hole_agn_sparse_update PRIVATE cosmosim_all)
   add_executable(bench_rt_transport_throughput bench/bench_rt_transport_throughput.cpp)
   target_link_libraries(bench_rt_transport_throughput PRIVATE cosmosim_all)
+  # Corrective pass 02 (A07/D01/R09): source routing + RMHD exchange driver (NOT RUN).
+  add_executable(bench_rmhd_source_exchange bench/bench_rmhd_source_exchange.cpp)
+  target_link_libraries(bench_rmhd_source_exchange PRIVATE cosmosim_all)
   # CHUI-EXT-PHYS-REF-v1 I04 benchmark driver (source only; NOT RUN).
   add_executable(bench_extended_physics_kernels bench/bench_extended_physics_kernels.cpp)
   target_link_libraries(bench_extended_physics_kernels PRIVATE cosmosim_all)
