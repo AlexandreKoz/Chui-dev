@@ -144,6 +144,13 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t world
 
 [[nodiscard]] bool radiationRecordsMatchPatches(const core::SimulationState& state, std::uint32_t world_rank,
                                                 std::string* reason = nullptr);
+// Pass 02 (R05/D06): acceptance of a (re)published radiation state, used
+// by the joint regrid transaction BEFORE topology publication and by the
+// RMHD restart verifier: record/leaf geometric identity (incl. widths and
+// generation), lane consistency, finiteness, E >= 0 and |F| <= c E (relative
+// tolerance 1e-12). Pure; returns false with a reason.
+[[nodiscard]] bool verifyRadiationState(const core::SimulationState& state, std::uint32_t world_rank,
+                                        std::string* reason = nullptr);
 // Predicted canonical bytes: 4 lanes * G * 8 * N_cells (PERF01 scale law).
 [[nodiscard]] std::uint64_t radiationCanonicalBytes(std::uint64_t cells, std::uint32_t groups);
 

@@ -5788,6 +5788,21 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
                   if (m_mhd != nullptr) {
                     m_mhd->acceptMagnetizedRegrid(context.state, magnetizedDomain(context.state));
                   }
+                  // Pass 02 (R05): radiation acceptance BEFORE publication
+                  // (identity incl. widths/generation, finiteness,
+                  // realizability); collective verdict so every rank rolls
+                  // back the joint gas+magnetic+radiation pre-image together.
+                  {
+                    std::string radiation_reason;
+                    const bool radiation_ok = radiation::verifyRadiationState(
+                        context.state, static_cast<std::uint32_t>(std::max(m_mpi_context.worldRank(), 0)),
+                        &radiation_reason);
+                    if (m_mpi_context.allreduceMaxUint64(radiation_ok ? 0U : 1U) != 0U) {
+                      throw std::runtime_error("joint regrid: radiation acceptance failed" +
+                                               (radiation_ok ? std::string(" on a peer rank")
+                                                             : std::string(": ") + radiation_reason));
+                    }
+                  }
                   persist_v02_regrid_state(context.state);
                 },
             .after_restore =

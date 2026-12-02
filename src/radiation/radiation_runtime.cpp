@@ -68,7 +68,13 @@ struct GasConst {
 };
 
 struct GasVar {
-  std::vector<double> etot;         // proper code energy density
+  // Pass 02 (R02): material total-energy INCREMENT density since the opening
+  // of the interval (proper code), not the absolute total. The thermal energy
+  // is recovered as rho u0 + dE - (p0.dp + |dp|^2/2)/rho, well conditioned
+  // for cold high-Mach gas (no difference of two large kinetic terms) and
+  // independent of the magnetic energy, which the exchange never changes
+  // (magnetic face flux is MHD truth; u is the thermal-only lane).
+  std::vector<double> etot;  // dE density since interval opening
   std::vector<double> px, py, pz;   // proper code momentum density
   // Photochemistry: absorber densities HI, HeI, HeII and the ionization
   // events of the interval, both COMOVING (proper cm^-3 x a^3, so a count per
@@ -401,6 +407,32 @@ bool radiationRecordsMatchPatches(const core::SimulationState& state, std::uint3
   return true;
 }
 
+bool verifyRadiationState(const core::SimulationState& state, std::uint32_t rank, std::string* reason) {
+  const core::RadiationMomentSoa& rad = state.radiation;
+  if (!rad.initialized()) return true;  // RT disabled: nothing to verify
+  if (!rad.isConsistent()) {
+    if (reason != nullptr) *reason = "radiation lanes/records are inconsistent";
+    return false;
+  }
+  if (!radiationRecordsMatchPatches(state, rank, reason)) return false;
+  const double c = rad.speed_of_light_code;
+  for (std::size_t i = 0; i < rad.energy_density_comoving.size(); ++i) {
+    const double e = rad.energy_density_comoving[i];
+    const double fx = rad.flux_x_comoving[i];
+    const double fy = rad.flux_y_comoving[i];
+    const double fz = rad.flux_z_comoving[i];
+    if (!std::isfinite(e) || !std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz) || e < 0.0) {
+      if (reason != nullptr) *reason = "non-finite or negative radiation moment at value " + std::to_string(i);
+      return false;
+    }
+    if (c > 0.0 && std::sqrt(fx * fx + fy * fy + fz * fz) > c * e * (1.0 + 1.0e-12) + 1.0e-300) {
+      if (reason != nullptr) *reason = "unrealizable radiation moment (|F| > c E) at value " + std::to_string(i);
+      return false;
+    }
+  }
+  return true;
+}
+
 RadiationRuntime::RadiationRuntime(RadiationRuntimeSettings settings) : m_settings(std::move(settings)) {
   if (m_settings.spectrum.groupCount() == 0U) throw std::invalid_argument("RadiationRuntime: no radiation groups");
   if (!(m_settings.coupling.c_code > 0.0) || !(m_settings.coupling.c_hat_code > 0.0) ||
@@ -547,7 +579,7 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
           const double vx = state.gas_cells.velocity_x_peculiar[row];
           const double vy = state.gas_cells.velocity_y_peculiar[row];
           const double vz = state.gas_cells.velocity_z_peculiar[row];
-          gas.etot[k] = rho * (uu + 0.5 * (vx * vx + vy * vy + vz * vz));
+          gas.etot[k] = 0.0;  // R02: increment lane (opening state read from the canonical row)
           gas.px[k] = rho * vx;
           gas.py[k] = rho * vy;
           gas.pz[k] = rho * vz;
@@ -609,6 +641,21 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
                            rad.patches[r].cell_width_z_comoving * length_cm3;  // comoving cm^3
     }
   }
+  // Pass 02 (R02): thermal energy density of work cell k from the increment
+  // lanes and the unmutated canonical opening row (no cancellation between
+  // large kinetic terms; magnetic energy never enters).
+  auto thermalDensity = [&](const GasVar& gw, std::size_t k) {
+    const std::uint32_t row = gas_const.row[k];
+    const double rho = gas_const.density[k];
+    const double p0x = rho * state.gas_cells.velocity_x_peculiar[row];
+    const double p0y = rho * state.gas_cells.velocity_y_peculiar[row];
+    const double p0z = rho * state.gas_cells.velocity_z_peculiar[row];
+    const double dpx = gw.px[k] - p0x;
+    const double dpy = gw.py[k] - p0y;
+    const double dpz = gw.pz[k] - p0z;
+    const double dk = (p0x * dpx + p0y * dpy + p0z * dpz + 0.5 * (dpx * dpx + dpy * dpy + dpz * dpz)) / rho;
+    return rho * state.gas_cells.internal_energy_code[row] + gw.etot[k] - dk;
+  };
   // Implicit local solve U - alpha S(U) = U_rhs at scale factor a (pure
   // local: no collective inside).
   auto solveLocal = [&](RadiationWorkState& w, GasVar& gw, double alpha, double a) -> bool {
@@ -624,8 +671,7 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
           cell.density = rho;
           cell.temperature_per_specific_energy = gas_const.tpu[k];
           cell.velocity = {gw.px[k] / rho, gw.py[k] / rho, gw.pz[k] / rho};
-          const double ke = 0.5 * (gw.px[k] * gw.px[k] + gw.py[k] * gw.py[k] + gw.pz[k] * gw.pz[k]) / rho;
-          cell.specific_internal_energy = (gw.etot[k] - ke) / rho;
+          cell.specific_internal_energy = thermalDensity(gw, k) / rho;
           if (!(cell.specific_internal_energy > 0.0)) return false;
           const std::size_t vi = value_index(r, 0U, c0);
           double e = w.e[vi] / a4;
@@ -681,8 +727,7 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
         tally.ionization_erg += res.ionization_energy_erg_cm3 * a3 * cell_volume_cm3[r];
         tally.representation_erg += res.representation_energy_erg_cm3 * a3 * cell_volume_cm3[r];
         tally.pressure_work_erg += res.pressure_work_erg_cm3 * a3 * cell_volume_cm3[r];
-        const double ke = 0.5 * (gw.px[k] * gw.px[k] + gw.py[k] * gw.py[k] + gw.pz[k] * gw.pz[k]) / rho;
-        if (!((gw.etot[k] - ke) / rho > 0.0)) return false;
+        if (!(thermalDensity(gw, k) / rho > 0.0)) return false;
       }
     }
     return true;
@@ -911,18 +956,19 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
           const double etot0 = rho * (uu + 0.5 * (vx * vx + vy * vy + vz * vz));
           GasDelta d;
           d.row = row;
-          d.energy = (gas.etot[k] - etot0) * vol;
+          d.energy = gas.etot[k] * vol;  // R02: increment lane
           d.momentum = {(gas.px[k] - rho * vx) * vol, (gas.py[k] - rho * vy) * vol, (gas.pz[k] - rho * vz) * vol};
           gas_energy_initial += etot0 * vol;
-          gas_energy_final += gas.etot[k] * vol;
+          gas_energy_final += etot0 * vol + d.energy;
           if (d.energy != 0.0 || d.momentum[0] != 0.0 || d.momentum[1] != 0.0 || d.momentum[2] != 0.0) {
-            // Validate the committed state now (same arithmetic as commit).
+            // Validate the committed state now (same arithmetic as commit):
+            // u' = u + (dE - (m v.dp + |dp|^2/2)/m)/m, the well-conditioned
+            // form of (E' - |p'|^2/2m)/m at fixed mass (R02).
             const double m = state.cells.mass_code[row];
-            const double px = m * vx + d.momentum[0];
-            const double py = m * vy + d.momentum[1];
-            const double pz = m * vz + d.momentum[2];
-            const double e_total = m * (uu + 0.5 * (vx * vx + vy * vy + vz * vz)) + d.energy;
-            const double u_new = (e_total - (px * px + py * py + pz * pz) / (2.0 * m)) / m;
+            const double dk = (m * (vx * d.momentum[0] + vy * d.momentum[1] + vz * d.momentum[2]) +
+                               0.5 * (d.momentum[0] * d.momentum[0] + d.momentum[1] * d.momentum[1] +
+                                      d.momentum[2] * d.momentum[2])) / m;
+            const double u_new = uu + (d.energy - dk) / m;
             if (!(m > 0.0) || !(u_new > 0.0) || !std::isfinite(u_new)) {
               throw std::runtime_error("RadiationRuntime: matter exchange would leave a non-positive internal "
                                        "energy at row " + std::to_string(row));
@@ -1022,14 +1068,15 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
       const double vy = state.gas_cells.velocity_y_peculiar[row];
       const double vz = state.gas_cells.velocity_z_peculiar[row];
       const double uu = state.gas_cells.internal_energy_code[row];
-      const double px = m * vx + d.momentum[0];
-      const double py = m * vy + d.momentum[1];
-      const double pz = m * vz + d.momentum[2];
-      const double e_total = m * (uu + 0.5 * (vx * vx + vy * vy + vz * vz)) + d.energy;
-      state.gas_cells.velocity_x_peculiar[row] = px / m;
-      state.gas_cells.velocity_y_peculiar[row] = py / m;
-      state.gas_cells.velocity_z_peculiar[row] = pz / m;
-      state.gas_cells.internal_energy_code[row] = (e_total - (px * px + py * py + pz * pz) / (2.0 * m)) / m;
+      const double dk = (m * (vx * d.momentum[0] + vy * d.momentum[1] + vz * d.momentum[2]) +
+                         0.5 * (d.momentum[0] * d.momentum[0] + d.momentum[1] * d.momentum[1] +
+                                d.momentum[2] * d.momentum[2])) / m;
+      state.gas_cells.velocity_x_peculiar[row] = vx + d.momentum[0] / m;
+      state.gas_cells.velocity_y_peculiar[row] = vy + d.momentum[1] / m;
+      state.gas_cells.velocity_z_peculiar[row] = vz + d.momentum[2] / m;
+      // R02: thermal-only lane; magnetic energy (face flux) is unchanged, so
+      // dU_th = dE_mhd - dK exactly (no dE_B term for a pure exchange).
+      state.gas_cells.internal_energy_code[row] = uu + (d.energy - dk) / m;
       report.touched_gas_rows.push_back(row);
     }
     state.notifyGasThermodynamicMutation();

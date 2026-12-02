@@ -1702,10 +1702,14 @@ class SourceRuntimeImpl final : public SourceRuntime {
 
   [[nodiscard]] RuntimeTaskMemoryEstimate estimateMemory(
       const core::SimulationState& state) const override {
+    // Pass 02 (A12/R09): the RT interval peak is part of the source owner's
+    // estimate (it was zero for RT-only runs).
+    const std::uint64_t radiation_peak =
+        m_rt_bh_agn != nullptr ? m_rt_bh_agn->radiationPeakEstimateBytes(state) : 0U;
     if (!m_star_formation.config().enabled &&
         !m_stellar_evolution.config().enabled &&
         !m_metal_diffusion.config().enabled &&
-        !m_source_stage_config.sgs.has_value() && !m_bh_enabled) {
+        !m_source_stage_config.sgs.has_value() && !m_bh_enabled && radiation_peak == 0U) {
       return {0U, true, {}};
     }
     const std::uint64_t cell_count = static_cast<std::uint64_t>(state.cells.size());
@@ -1775,6 +1779,10 @@ class SourceRuntimeImpl final : public SourceRuntime {
       }
       peak = std::max(peak, transport);
     }
+    // The RT interval runs after the other source phases of the discrete
+    // epoch released their batch staging (sequential within the source
+    // owner); leases of other owners (MHD, hydro) are summed by the governor.
+    peak = std::max(peak, radiation_peak);
     return {peak, false,
             "source staging modeled; population growth, ID coordination and topology scratch require owner-local admission"};
   }

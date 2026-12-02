@@ -14,6 +14,7 @@
 #include "cosmosim/physics/star_formation.hpp"
 #include "cosmosim/radiation/radiation_sources.hpp"
 #include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
+#include "cosmosim/mhd/mhd_runtime_adapter.hpp"
 
 namespace cosmosim::workflows::internal {
 namespace {
@@ -239,6 +240,24 @@ RtBhAgnSourceBridge::RtBhAgnSourceBridge(const core::SimulationConfig& config, c
     }
     m_radiation.emplace(std::move(rs));
   }
+}
+
+std::uint64_t RtBhAgnSourceBridge::radiationPeakEstimateBytes(const core::SimulationState& state) const {
+  if (!m_radiation.has_value()) return 0U;
+  const std::uint32_t groups = static_cast<std::uint32_t>(m_radiation->settings().spectrum.groupCount());
+  std::uint64_t cells = 0U;
+  for (std::size_t patch = 0; patch < state.patches.size(); ++patch) {
+    cells = core::checkedMemoryBytesAdd(cells, state.patches.cell_count[patch], "RT estimate cells");
+  }
+  const std::uint64_t values = core::checkedMemoryBytesMultiply(cells, groups, "RT estimate values");
+  std::uint64_t bytes = radiation::radiationIntervalWorkspaceBytes(
+      static_cast<std::size_t>(values), static_cast<std::size_t>(cells), m_radiation->settings().coupling_model, 0U,
+      groups, state.patches.size());
+  if (!state.radiation.initialized()) {
+    bytes = core::checkedMemoryBytesAdd(bytes, radiation::radiationCanonicalBytes(cells, groups),
+                                        "RT estimate canonical");
+  }
+  return bytes;
 }
 
 std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::serialHaloCandidates(const core::SimulationState& state,
@@ -524,9 +543,32 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
     if (m_stellar_table != nullptr) {
       radiation::fillStellarRadiationSources(state, stellar_plan, frame, m_box, dt_proper, *exchange, rin.sources);
     }
+    // Pass 02 (R02/R03): in the combined RMHD profile the radiation-matter
+    // exchange changes gas momentum and total energy at FIXED magnetic face
+    // flux (CT owns B; no Lorentz force or magnetic work is added by RT). The
+    // magnetic energy of this rank is captured before and must be bit-
+    // identical after the RT commit; a difference is an authority violation.
+    const bool rmhd = m_config.physics.rt.rmhd_coupling != core::RtRmhdCouplingConfig::kNone;
+    double magnetic_energy_before = 0.0;
+    if (rmhd) {
+      for (std::size_t i = 0; i < state.magnetic_faces.patches.size(); ++i) {
+        magnetic_energy_before += mhd::patchMagneticEnergy(state.magnetic_faces, i, in.scale_factor_end);
+      }
+    }
     // RT interval: collective prepare/commit inside the runtime. A throw here
     // leaves every BH pending budget, event ID and cursor untouched (A07).
     report.radiation = m_radiation->advanceInterval(state, rin);
+    if (rmhd) {
+      double magnetic_energy_after = 0.0;
+      for (std::size_t i = 0; i < state.magnetic_faces.patches.size(); ++i) {
+        magnetic_energy_after += mhd::patchMagneticEnergy(state.magnetic_faces, i, in.scale_factor_end);
+      }
+      if (magnetic_energy_after != magnetic_energy_before) {
+        throw std::logic_error("RMHD: the radiation-matter exchange changed the magnetic energy (face flux is MHD "
+                               "truth; fatal authority violation, recover from the last checkpoint)");
+      }
+      report.rmhd_magnetic_energy_comoving = magnetic_energy_after;
+    }
     // A07: receipts only after the RT commit succeeded on every rank (the
     // runtime's commit vote is unanimous). Debits exactly the quoted energy.
     report.agn_receipts = radiation::commitAgnRadiationReceipts(state, agn_plan);

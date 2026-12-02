@@ -71,7 +71,29 @@ constexpr std::string_view k_restart_schema_name_v26 = "cosmosim_restart_v26";
 // byte-for-byte.
 constexpr std::uint32_t k_restart_schema_v27 = 27;
 constexpr std::string_view k_restart_schema_name_v27 = "cosmosim_restart_v27";
+// CHUI RT/BH/AGN + RMHD pass 02 (R08): the combined radiation-MHD variant of
+// the v25 layout = v25 + /state/mhd (exactly the v26 group) + /state/radiation
+// (exactly the v27 group). Written ONLY when the run-wide schema is magnetized
+// AND radiation is initialized (physics.rt_rmhd_coupling=ideal_reference).
+// v25/v26/v27 layouts, digests and dispatch are unchanged; dispatch goes
+// through restartSchemaCapabilities (no brittle '>= version' / exact-only
+// tests for the optional MHD/radiation groups).
+constexpr std::uint32_t k_restart_schema_v28 = 28;
+constexpr std::string_view k_restart_schema_name_v28 = "cosmosim_restart_v28";
 constexpr std::uint32_t k_radiation_restart_group_schema = 1U;
+
+struct RestartSchemaCapabilities {
+  bool mhd = false;
+  bool radiation = false;
+};
+[[nodiscard]] constexpr RestartSchemaCapabilities restartSchemaCapabilities(std::uint32_t version) noexcept {
+  switch (version) {
+    case k_restart_schema_v26: return {true, false};
+    case k_restart_schema_v27: return {false, true};
+    case k_restart_schema_v28: return {true, true};
+    default: return {false, false};
+  }
+}
 // Per-group layout identities, versioned independently of the outer restart
 // schema. /state/amr_pending_flux_registers has carried group schema 2 since
 // it was introduced (the v22 metal flux lanes are optional by presence) and
@@ -806,22 +828,25 @@ void validateRestartCheckpointSchema(hid_t file, std::uint32_t schema_version);
 void requireMhdGroupForSchema(hid_t file, std::uint32_t schema_version) {
   const bool has_mhd = H5Lexists(file, "/state", H5P_DEFAULT) > 0 &&
       H5Lexists(file, "/state/mhd", H5P_DEFAULT) > 0;
-  if (schema_version == k_restart_schema_v26 && !has_mhd) {
-    throw std::runtime_error(
-        "MHD_RESTART_SCHEMA_MISMATCH: cosmosim_restart_v26 requires the /state/mhd group");
+  const RestartSchemaCapabilities caps = restartSchemaCapabilities(schema_version);
+  if (caps.mhd && !has_mhd) {
+    throw std::runtime_error("MHD_RESTART_SCHEMA_MISMATCH: cosmosim_restart_v" + std::to_string(schema_version) +
+                             " requires the /state/mhd group");
   }
-  if (schema_version != k_restart_schema_v26 && has_mhd) {
+  if (!caps.mhd && has_mhd) {
     throw std::runtime_error(
-        "MHD_RESTART_SCHEMA_MISMATCH: /state/mhd is present in a non-v26 checkpoint "
-        "(v25 and v27 checkpoints are MHD-disabled by definition)");
+        "MHD_RESTART_SCHEMA_MISMATCH: /state/mhd is present in a checkpoint whose schema has no MHD capability "
+        "(only v26 and v28 carry /state/mhd)");
   }
   const bool has_radiation = H5Lexists(file, "/state", H5P_DEFAULT) > 0 &&
       H5Lexists(file, "/state/radiation", H5P_DEFAULT) > 0;
-  if (schema_version == k_restart_schema_v27 && !has_radiation) {
-    throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: cosmosim_restart_v27 requires the /state/radiation group");
+  if (caps.radiation && !has_radiation) {
+    throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: cosmosim_restart_v" + std::to_string(schema_version) +
+                             " requires the /state/radiation group");
   }
-  if (schema_version != k_restart_schema_v27 && has_radiation) {
-    throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: /state/radiation is present in a non-v27 checkpoint");
+  if (!caps.radiation && has_radiation) {
+    throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: /state/radiation is present in a checkpoint whose schema "
+                             "has no radiation capability (only v27 and v28 carry /state/radiation)");
   }
 }
 
@@ -2909,6 +2934,28 @@ const RestartSchema& radiationRestartSchema() {
   return schema;
 }
 
+const RestartSchema& rmhdRestartSchema() {
+  static const RestartSchema schema{std::string(k_restart_schema_name_v28), k_restart_schema_v28};
+  return schema;
+}
+
+bool restartSchemaHasMhd(std::uint32_t schema_version) noexcept {
+  return restartSchemaCapabilities(schema_version).mhd;
+}
+bool restartSchemaHasRadiation(std::uint32_t schema_version) noexcept {
+  return restartSchemaCapabilities(schema_version).radiation;
+}
+
+// Pass 02 (R08): run-wide write schema from the two independent capability
+// decisions (identical on every rank: magnetic selection is run-wide, the
+// radiation identity is initialized on every RT rank incl. zero-work ranks).
+const RestartSchema& restartWriteSchemaFor(bool magnetized, bool radiated) {
+  if (magnetized && radiated) return rmhdRestartSchema();
+  if (radiated) return radiationRestartSchema();
+  if (magnetized) return mhdRestartSchema();
+  return restartSchema();
+}
+
 bool restartPayloadIsMagnetized(const RestartWritePayload& payload) {
   const core::SimulationState* state = payload.persistent_state.simulation_state;
   const bool local_magnetized = state != nullptr && !state->magnetic_faces.empty();
@@ -2937,6 +2984,7 @@ bool isRestartSchemaCompatible(std::uint32_t file_schema_version) {
   return file_schema_version == restartSchema().version ||
       file_schema_version == k_restart_schema_v26 ||
       file_schema_version == k_restart_schema_v27 ||
+      file_schema_version == k_restart_schema_v28 ||
       file_schema_version == k_restart_schema_v24 ||
       file_schema_version == k_restart_schema_v23 ||
       file_schema_version == k_restart_schema_v22 ||
@@ -4078,10 +4126,7 @@ void writeRestartCheckpointHdf5(
   // rank), not local emptiness: a zero-work RT rank writes the radiation
   // schema with empty record tables.
   const bool radiated = payload.persistent_state.simulation_state->radiation.initialized();
-  if (magnetized && radiated) {
-    throw std::invalid_argument(
-        "RT_RESTART_SCHEMA_MISMATCH: radiation-MHD states have no restart schema (refused at admission)");
-  }
+  // Pass 02 (R08): radiation-MHD states write cosmosim_restart_v28.
   if (radiated &&
       (!payload.persistent_state.simulation_state->pending_flux_registers.empty() ||
        !payload.persistent_state.simulation_state->amr_temporal_boundary_history.empty() ||
@@ -4090,8 +4135,7 @@ void writeRestartCheckpointHdf5(
         "RT_RESTART_SCHEMA_MISMATCH: a radiation checkpoint was requested at an unsafe boundary (only fully "
         "synchronized commit boundaries are admitted)");
   }
-  const RestartSchema& write_schema =
-      radiated ? radiationRestartSchema() : (magnetized ? mhdRestartSchema() : restartSchema());
+  const RestartSchema& write_schema = restartWriteSchemaFor(magnetized, radiated);
   if (magnetized &&
       (!payload.persistent_state.simulation_state->pending_flux_registers.empty() ||
        !payload.persistent_state.simulation_state->amr_temporal_boundary_history.empty() ||
@@ -4662,14 +4706,12 @@ RestartVerificationResult verifyRestartCheckpointHdf5(
         restartPayloadIsMagnetized(expected);
     const bool expected_radiated = expected.persistent_state.simulation_state != nullptr &&
         expected.persistent_state.simulation_state->radiation.initialized();
-    const RestartSchema& expected_schema = expected_radiated
-        ? radiationRestartSchema()
-        : (expected_magnetized ? mhdRestartSchema() : restartSchema());
+    const RestartSchema& expected_schema = restartWriteSchemaFor(expected_magnetized, expected_radiated);
     if (result.schema_name != expected_schema.name ||
         result.schema_version != expected_schema.version) {
       throw std::runtime_error(
-          "write-time restart verifier requires the current restart schema (v25 nonmagnetic, "
-          "v26 magnetized)");
+          "write-time restart verifier requires the run-wide restart schema (v25 neither, v26 magnetized, "
+          "v27 radiation, v28 radiation-MHD)");
     }
     validateRestartCheckpointSchema(file.get(), result.schema_version);
     const auto require_u32_attr = [&](hid_t loc, std::string_view key, std::uint32_t expected_value, std::string_view field) {
@@ -5145,6 +5187,8 @@ RestartReadResult readRestartCheckpointHdf5(
       schema_name == k_restart_schema_name_v26 && schema_version == k_restart_schema_v26;
   const bool radiation_v27_schema =
       schema_name == k_restart_schema_name_v27 && schema_version == k_restart_schema_v27;
+  const bool rmhd_v28_schema =
+      schema_name == k_restart_schema_name_v28 && schema_version == k_restart_schema_v28;
   const bool legacy_v14_schema =
       schema_name == k_restart_schema_name_v14 && schema_version == k_restart_schema_v14;
   const bool legacy_v15_schema =
@@ -5165,7 +5209,8 @@ RestartReadResult readRestartCheckpointHdf5(
       schema_name == k_restart_schema_name_v23 && schema_version == k_restart_schema_v23;
   const bool legacy_v24_schema =
       schema_name == k_restart_schema_name_v24 && schema_version == k_restart_schema_v24;
-  if ((!current_schema && !magnetized_v26_schema && !radiation_v27_schema && !legacy_v14_schema && !legacy_v15_schema &&
+  if ((!current_schema && !magnetized_v26_schema && !radiation_v27_schema && !rmhd_v28_schema && !legacy_v14_schema &&
+       !legacy_v15_schema &&
        !legacy_v16_schema &&
        !legacy_v17_schema && !legacy_v18_schema && !legacy_v19_schema && !legacy_v20_schema &&
        !legacy_v21_schema && !legacy_v23_schema && !legacy_v24_schema) ||
@@ -5232,10 +5277,11 @@ RestartReadResult readRestartCheckpointHdf5(
   result.integrator_state.last_first_hubble_drag_factor = readScalarF64Attribute(integrator_group.get(), "last_first_hubble_drag_factor");
   result.integrator_state.last_second_hubble_drag_factor = readScalarF64Attribute(integrator_group.get(), "last_second_hubble_drag_factor");
   result.integrator_state.step_index = readScalarU64Attribute(integrator_group.get(), "step_index");
-  if (schema_version == k_restart_schema_v27) {
+  const RestartSchemaCapabilities read_caps = restartSchemaCapabilities(schema_version);
+  if (read_caps.radiation) {
     result.state.radiation = readRadiationRestartGroup(file.get(), result.integrator_state.current_scale_factor);
   }
-  if (schema_version == k_restart_schema_v26) {
+  if (read_caps.mhd) {
     // Magnetic authority: fully validated into a fresh MagneticFaceSoa
     // (contract, units, offsets, counts, finiteness, per-patch divergence,
     // scale factor against the restored timeline). The table SHA-256 and the
@@ -5453,8 +5499,8 @@ RestartReadResult readRestartCheckpointHdf5(
           schema_version >= k_restart_schema_v24,
           schema_version >= k_restart_schema_v25,
           nullptr,
-          schema_version == k_restart_schema_v26,
-          schema_version == k_restart_schema_v27);
+          restartSchemaCapabilities(schema_version).mhd,
+          restartSchemaCapabilities(schema_version).radiation);
   if (computed_integrity.legacy_fnv1a != result.payload_hash ||
       hexU64(computed_integrity.legacy_fnv1a) != result.payload_hash_hex) {
     throw std::runtime_error("restart legacy payload integrity hash mismatch");
