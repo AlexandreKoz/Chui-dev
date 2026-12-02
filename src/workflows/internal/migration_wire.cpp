@@ -847,6 +847,12 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
   record.patch = readAmrPatchFields(in);
   const std::uint64_t gas_count = in.u64("amr_patch_gas_cell_count");
   if (gas_count > 100'000'000ULL) throw std::runtime_error("AMR patch migration wire has unreasonable gas-cell count");
+  // Pass 09 (M08-01): every gas record carries at least its owning-rank word
+  // and one 8-byte field, so the reservation below never exceeds what the
+  // admitted packet can actually hold.
+  if (gas_count > static_cast<std::uint64_t>(bytes.size() - in.offset()) / 12U) {
+    throw std::runtime_error("AMR patch migration wire gas-cell count exceeds the packet");
+  }
   record.gas_cell_records.reserve(core::checkedIntegralNarrow<std::size_t>(gas_count, "amr_patch_gas_cell_count"));
   for (std::uint64_t i = 0U; i < gas_count; ++i) {
     core::GasCellMigrationRecord gas_record;
@@ -903,21 +909,62 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
     m.cell_width_x_comoving = in.f64("magnetic_width_x");
     m.cell_width_y_comoving = in.f64("magnetic_width_y");
     m.cell_width_z_comoving = in.f64("magnetic_width_z");
+    // Pass 09 (M08-01): the magnetic record must describe EXACTLY the decoded
+    // gas patch (identity, level, 16-bit lattice dimensions, finite positive
+    // geometry) before any face lane is allocated.
+    if (m.patch_id != record.patch.patch_id || m.level != record.patch.level ||
+        m.geometry_generation == 0U) {
+      throw std::runtime_error("AMR patch migration wire magnetic identity does not match its gas patch");
+    }
+    if (m.nx == 0U || m.ny == 0U || m.nz == 0U || m.nx > 65535U || m.ny > 65535U || m.nz > 65535U ||
+        m.nx != record.patch.cell_dim_x || m.ny != record.patch.cell_dim_y || m.nz != record.patch.cell_dim_z) {
+      throw std::runtime_error("AMR patch migration wire magnetic dimensions do not match its gas patch");
+    }
+    for (const double v : {m.origin_x_comoving, m.origin_y_comoving, m.origin_z_comoving}) {
+      if (!std::isfinite(v)) throw std::runtime_error("AMR patch migration wire magnetic origin is not finite");
+    }
+    for (const double v : {m.cell_width_x_comoving, m.cell_width_y_comoving, m.cell_width_z_comoving}) {
+      if (!(v > 0.0) || !std::isfinite(v)) {
+        throw std::runtime_error("AMR patch migration wire magnetic cell width is invalid");
+      }
+    }
+    const auto nx = static_cast<std::uint64_t>(m.nx);
+    const auto ny = static_cast<std::uint64_t>(m.ny);
+    const auto nz = static_cast<std::uint64_t>(m.nz);
     const std::array<std::uint64_t, 3> expected{
-        (static_cast<std::uint64_t>(m.nx) + 1U) * m.ny * m.nz,
-        static_cast<std::uint64_t>(m.nx) * (m.ny + 1U) * m.nz,
-        static_cast<std::uint64_t>(m.nx) * m.ny * (m.nz + 1U)};
+        core::checkedMemoryBytesMultiply(core::checkedMemoryBytesMultiply(nx + 1U, ny, "magnetic faces"), nz,
+                                         "magnetic faces"),
+        core::checkedMemoryBytesMultiply(core::checkedMemoryBytesMultiply(nx, ny + 1U, "magnetic faces"), nz,
+                                         "magnetic faces"),
+        core::checkedMemoryBytesMultiply(core::checkedMemoryBytesMultiply(nx, ny, "magnetic faces"), nz + 1U,
+                                         "magnetic faces")};
+    // The whole magnetic payload (3 count words + all values) must be present
+    // in the remaining packet BEFORE the first lane is allocated, so the
+    // decoded capacity is bounded by the already admitted packet bytes.
+    const std::uint64_t needed = core::checkedMemoryBytesAdd(
+        3U * sizeof(std::uint64_t),
+        core::checkedMemoryBytesMultiply(
+            core::checkedMemoryBytesAdd(core::checkedMemoryBytesAdd(expected[0], expected[1], "magnetic faces"),
+                                        expected[2], "magnetic faces"),
+            sizeof(double), "magnetic face bytes"),
+        "magnetic payload bytes");
+    if (needed > static_cast<std::uint64_t>(bytes.size() - in.offset())) {
+      throw std::runtime_error("AMR patch migration wire magnetic payload is truncated");
+    }
     std::array<std::vector<double>*, 3> lanes{&record.magnetic_flux_x_comoving,
                                               &record.magnetic_flux_y_comoving,
                                               &record.magnetic_flux_z_comoving};
     for (std::size_t axis = 0; axis < 3U; ++axis) {
       const std::uint64_t count = in.u64("magnetic_face_count");
-      if (count != expected[axis] || count > 1'000'000'000ULL) {
+      if (count != expected[axis]) {
         throw std::runtime_error("AMR patch migration wire magnetic face count mismatch");
       }
       lanes[axis]->resize(core::checkedIntegralNarrow<std::size_t>(count, "magnetic_face_count"));
       for (double& v : *lanes[axis]) {
         v = in.f64("magnetic_face_flux");
+        if (!std::isfinite(v)) {
+          throw std::runtime_error("AMR patch migration wire magnetic face flux is not finite");
+        }
       }
     }
   }

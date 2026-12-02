@@ -346,9 +346,50 @@ void testStageConsistentCompositionWithFlowReversal() {
                         (o0 + o1)) < 1.0e-18);
 }
 
+// Pass 09 (M07-10), NOT RUN: strict conservation rejects a composition/gas
+// mass mismatch beyond round-off BEFORE mutation (no hidden normalization),
+// and an accepted strict commit ledgers per-element changes that sum to the
+// (zero) net transported mass.
+void testStrictConservationRejectsMismatchBeforeMutation() {
+  auto state = makeState();
+  const auto layout = ph::CompositionLayout::make({});
+  ph::enableGasComposition(state, layout, {});
+  using Side = ph::CompositionFluxAccumulator::ResolvedSide;
+  const std::uint32_t o_lane = layout.elementLane(ph::ChemicalElement::kO);
+  const double m0 = 3.0e-4;
+  const double o0 = state.gas_composition.value(o_lane, 0);
+  {
+    ph::CompositionFluxAccumulator flux(state);
+    flux.setStrictConservation(true);
+    flux.recordResolvedTransfer(Side{0U, 0U, true}, Side{1U, 0U, true}, m0);
+    flux.prepareDeferred(state);
+    // Hydro mass deliberately inconsistent with the composition transfer.
+    state.cells.mass_code[0] -= 2.0 * m0;
+    state.cells.mass_code[1] += 2.0 * m0;
+    bool rejected = false;
+    try {
+      flux.validatePrepared(state);
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    CHUI_REQUIRE(rejected);
+    CHUI_REQUIRE(state.gas_composition.value(o_lane, 0) == o0);  // nothing mutated
+    state.cells.mass_code[0] += m0;  // now consistent: net -m0 / +m0
+    state.cells.mass_code[1] -= m0;
+    flux.validatePrepared(state);
+    const ph::CompositionTransportCommitReport report = flux.commit(state);
+    CHUI_REQUIRE(report.max_relative_mismatch <= ph::k_composition_reconcile_tolerance);
+    CHUI_REQUIRE(report.positivity_clipped_values == 0U);
+    double net = 0.0;
+    for (const double change : flux.elementBudget()) net += change;
+    CHUI_REQUIRE(std::abs(net) <= 1.0e-15);
+  }
+}
+
 }  // namespace
 
 int main() {
+  testStrictConservationRejectsMismatchBeforeMutation();
   testPeriodicDonorCellCompositionAdvection();
   testImportedGhostRefuses();
   testFineFaceMirrorsOntoCoarseCell();

@@ -436,8 +436,48 @@ void testMagneticPatchMigrationCommit() {
   records[0].patch.owning_rank = 1U;
   for (auto& gas : records[0].gas_cell_records) gas.owning_rank = 1U;
   core::SimulationState destination;
+  // Pass 09 (M08-04): the run-wide identity is agreed collectively from the
+  // configuration and the run state (here: the source rank holds the field);
+  // the empty destination adopts it, never the payload's.
+  const core::AmrMagneticMigrationIdentity identity =
+      wi::agreeMagneticMigrationIdentity(source, frozen.config, mpi);
+  CHUI_REQUIRE(identity.specified && identity.enabled);
+  // Without the run-wide identity an inbound magnetic patch is refused.
+  {
+    core::AmrPatchMigrationCommit unspecified{};
+    unspecified.world_rank = 1;
+    unspecified.inbound_records = records;
+    core::SimulationState empty;
+    bool refused_unspecified = false;
+    try {
+      empty.commitAmrPatchMigration(unspecified);
+    } catch (const std::invalid_argument&) {
+      refused_unspecified = true;
+    }
+    CHUI_REQUIRE(refused_unspecified && empty.magnetic_faces.patches.empty());
+  }
+  // A disabled run refuses magnetic payloads; a provider mismatch is refused;
+  // a stale lattice generation is refused.
+  for (int variant = 0; variant < 3; ++variant) {
+    core::AmrPatchMigrationCommit bad{};
+    bad.world_rank = 1;
+    bad.magnetic_identity = identity;
+    bad.inbound_records = records;
+    if (variant == 0) bad.magnetic_identity.enabled = false;
+    if (variant == 1) bad.magnetic_identity.coefficient_table_sha256 = "different-provider";
+    if (variant == 2) bad.inbound_records[0].magnetic_record.geometry_generation ^= 0x10U;
+    core::SimulationState empty;
+    bool refused_variant = false;
+    try {
+      empty.commitAmrPatchMigration(bad);
+    } catch (const std::invalid_argument&) {
+      refused_variant = true;
+    }
+    CHUI_REQUIRE(refused_variant && empty.magnetic_faces.patches.empty());
+  }
   core::AmrPatchMigrationCommit inbound{};
   inbound.world_rank = 1;
+  inbound.magnetic_identity = identity;
   inbound.inbound_records = records;
   destination.commitAmrPatchMigration(inbound);
   CHUI_REQUIRE(destination.magnetic_faces.patches.size() == 1U);
@@ -449,6 +489,7 @@ void testMagneticPatchMigrationCommit() {
   // Source: the outbound patch's faces leave with it.
   core::AmrPatchMigrationCommit outbound{};
   outbound.world_rank = 0;
+  outbound.magnetic_identity = identity;
   outbound.outbound_local_patch_indices = {0U};
   source.commitAmrPatchMigration(outbound);
   CHUI_REQUIRE(source.magnetic_faces.patches.empty());
@@ -460,6 +501,7 @@ void testMagneticPatchMigrationCommit() {
   try {
     core::AmrPatchMigrationCommit bad{};
     bad.world_rank = 1;
+    bad.magnetic_identity = identity;
     bad.inbound_records = {bare};
     destination.commitAmrPatchMigration(bad);
   } catch (const std::invalid_argument&) {
@@ -538,6 +580,91 @@ void testCertifiedFaceFluxImportAndFaceFluxOutput() {
     }
     CHUI_REQUIRE(refused);
     CHUI_REQUIRE(state.magnetic_faces.empty());
+  }
+  // Pass 09 (M07-04/M07-05): fail-closed import fixtures. Each file is the
+  // good file with ONE corruption written directly through HDF5 (the writer
+  // itself refuses non-finite authority). Every import must be refused with
+  // NOTHING installed.
+  {
+    const auto poison = [&](const std::filesystem::path& target, const char* dataset_name,
+                            hsize_t index, auto value, hid_t memory_type) {
+      std::filesystem::copy_file(good, target, std::filesystem::copy_options::overwrite_existing);
+      const hid_t file = H5Fopen(target.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+      CHUI_REQUIRE(file >= 0);
+      const hid_t dataset = H5Dopen2(file, (std::string("/state/mhd/") + dataset_name).c_str(), H5P_DEFAULT);
+      CHUI_REQUIRE(dataset >= 0);
+      const hid_t file_space = H5Dget_space(dataset);
+      const hsize_t one = 1;
+      H5Sselect_hyperslab(file_space, H5S_SELECT_SET, &index, nullptr, &one, nullptr);
+      const hid_t memory_space = H5Screate_simple(1, &one, nullptr);
+      CHUI_REQUIRE(H5Dwrite(dataset, memory_type, memory_space, file_space, H5P_DEFAULT, &value) >= 0);
+      H5Sclose(memory_space);
+      H5Sclose(file_space);
+      H5Dclose(dataset);
+      H5Fclose(file);
+    };
+    const auto refused = [&](const std::filesystem::path& target) {
+      const core::FrozenConfig imported = seededConfig(
+          "initial_field_seed = imported_face_flux\ninitial_field_path = " + target.string());
+      core::SimulationState state = makeRoot();
+      wi::MhdRuntimeBridge bridge(imported.config, mpi, nullptr, core::UnitSystem{});
+      bool threw = false;
+      try {
+        bridge.ensureMagneticState(state, integrator, domain, true);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      return threw && state.magnetic_faces.empty();
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    int case_index = 0;
+    for (const char* lane : {"face_flux_x_comoving", "face_flux_y_comoving", "face_flux_z_comoving"}) {
+      for (const double poison_value : {nan, inf, -inf}) {
+        const std::filesystem::path target = dir / ("poison_" + std::to_string(case_index++) + ".hdf5");
+        poison(target, lane, 7U, poison_value, H5T_NATIVE_DOUBLE);
+        CHUI_REQUIRE(refused(target));  // NaN in every orientation, +-Inf
+      }
+    }
+    // Non-solenoidal: one interior x face perturbed.
+    {
+      const std::filesystem::path target = dir / "divergent.hdf5";
+      const double original = reference.magnetic_faces.face_flux_x_comoving[9];
+      poison(target, "face_flux_x_comoving", 9U, original + 1.0e-3, H5T_NATIVE_DOUBLE);
+      CHUI_REQUIRE(refused(target));
+    }
+    // Malformed offsets (terminal and interior), missing patch, duplicate id.
+    {
+      const std::filesystem::path target = dir / "bad_offset.hdf5";
+      poison(target, "face_offset_x", 1U, std::uint64_t{3}, H5T_NATIVE_UINT64);
+      CHUI_REQUIRE(refused(target));
+      const std::filesystem::path origin = dir / "bad_offset_origin.hdf5";
+      poison(origin, "face_offset_y", 0U, std::uint64_t{1}, H5T_NATIVE_UINT64);
+      CHUI_REQUIRE(refused(origin));
+      const std::filesystem::path missing = dir / "missing_patch.hdf5";
+      poison(missing, "patch_id", 0U, std::uint64_t{0xDEADBEEFULL}, H5T_NATIVE_UINT64);
+      CHUI_REQUIRE(refused(missing));
+      const std::filesystem::path stale = dir / "stale_generation.hdf5";
+      poison(stale, "geometry_generation", 0U, std::uint64_t{0x5ULL}, H5T_NATIVE_UINT64);
+      CHUI_REQUIRE(refused(stale));
+    }
+    // Locally solenoidal but incompatible with its (periodic) neighbour: a
+    // +delta circulation chain from the lower x plane through the y faces to
+    // the upper y plane keeps every cell solenoidal while the periodic shared
+    // faces disagree; the transactional acceptance must refuse it.
+    {
+      core::MagneticFaceSoa chained = reference.magnetic_faces;
+      const core::MagneticFacePatchRecord& r = chained.patches[0];
+      const mhd::MhdPatchGeometry g = mhd::magneticPatchGeometry(r);
+      const double delta = 1.0e-3;
+      chained.face_flux_x_comoving[r.flux_x_offset + g.faceIndexX(0, 0, 0)] += delta;
+      for (std::size_t j = 1; j <= g.ny; ++j) {
+        chained.face_flux_y_comoving[r.flux_y_offset + g.faceIndexY(0, j, 0)] += delta;
+      }
+      const std::filesystem::path target = dir / "incompatible.hdf5";
+      writeIcFile(target, chained, 1.0);
+      CHUI_REQUIRE(refused(target));
+    }
   }
   // /MHD/FaceFlux readback (optional v7 science output group).
   {

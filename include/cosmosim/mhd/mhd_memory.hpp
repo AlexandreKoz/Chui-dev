@@ -87,6 +87,9 @@ struct MhdResourceLimits {
   std::uint64_t host_nominal_bytes = 36ULL * 1024ULL * 1024ULL * 1024ULL;
   std::uint64_t gpu_device_target_bytes = 6ULL * 1024ULL * 1024ULL * 1024ULL;
   std::uint32_t active_batch_target_patches = 8U;
+  // Pass 09 (M07-07): co-resident MHD phase-resident images leased by another
+  // owner (bridge gas staging); counted in the MP02 live set only.
+  std::uint64_t external_phase_resident_bytes = 0U;
 };
 
 // MP02 check: MHD-owned phase-resident + scratch bytes per active real cell

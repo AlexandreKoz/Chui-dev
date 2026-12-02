@@ -1,4 +1,5 @@
 #include <cassert>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -374,9 +375,83 @@ void testRadiationWireV8EpochAndBounds() {
   assert(refuses(record, 8U));  // truncated last lane
 }
 
+// Pass 09 (M08-01), NOT RUN: governed magnetic face decoding. Dimensions must
+// match the decoded gas patch, products are checked, the complete magnetic
+// payload must be present BEFORE any lane is allocated, and every value must
+// be finite.
+void testMagneticWireBoundsAndIdentity() {
+  cosmosim::core::AmrPatchMigrationRecord record;
+  record.patch.patch_id = 91U;
+  record.patch.level = 2;
+  record.patch.cell_count = 2U;
+  record.patch.extent_x_comoving = 2.0;
+  record.patch.extent_y_comoving = 1.0;
+  record.patch.extent_z_comoving = 1.0;
+  record.patch.cell_dim_x = 2U;
+  record.patch.cell_dim_y = 1U;
+  record.patch.cell_dim_z = 1U;
+  record.has_magnetic_faces = true;
+  record.magnetic_coefficient_table_sha256 = "";
+  auto& m = record.magnetic_record;
+  m.patch_id = 91U;
+  m.level = 2;
+  m.geometry_generation = 0x9U;
+  m.nx = 2U;
+  m.ny = 1U;
+  m.nz = 1U;
+  m.cell_width_x_comoving = m.cell_width_y_comoving = m.cell_width_z_comoving = 1.0;
+  record.magnetic_flux_x_comoving = {0.5, 0.5, 0.5};
+  record.magnetic_flux_y_comoving = {0.0, 0.0, 0.0, 0.0};
+  record.magnetic_flux_z_comoving = {0.0, 0.0, 0.0, 0.0};
+  const auto decoded = wire::decodeAmrPatchMigrationRecord(wire::encodeAmrPatchMigrationRecord(record));
+  assert(decoded.has_magnetic_faces && decoded.magnetic_flux_x_comoving == record.magnetic_flux_x_comoving);
+  const auto refuses = [](const cosmosim::core::AmrPatchMigrationRecord& r, std::size_t truncate) {
+    auto bytes = wire::encodeAmrPatchMigrationRecord(r);
+    bytes.resize(bytes.size() - truncate);
+    try {
+      (void)wire::decodeAmrPatchMigrationRecord(bytes);
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
+  assert(refuses(record, 8U));  // truncated last value
+  auto wrong_id = record;
+  wrong_id.magnetic_record.patch_id = 92U;  // magnetic/gas identity mismatch
+  assert(refuses(wrong_id, 0U));
+  auto wrong_level = record;
+  wrong_level.magnetic_record.level = 3;
+  assert(refuses(wrong_level, 0U));
+  auto wrong_dims = record;
+  wrong_dims.magnetic_record.nx = 4U;  // plausible count would follow, but gas patch is 2 wide
+  assert(refuses(wrong_dims, 0U));
+  // Huge dimensions with a short packet: must be rejected by the remaining-
+  // bytes check (or the gas-descriptor match) before any allocation.
+  auto huge = record;
+  huge.patch.cell_dim_x = huge.patch.cell_dim_y = huge.patch.cell_dim_z = 65535U;
+  huge.magnetic_record.nx = huge.magnetic_record.ny = huge.magnetic_record.nz = 65535U;
+  assert(refuses(huge, 0U));
+  auto overflow = record;
+  overflow.magnetic_record.nx = 0xFFFFFFFFU;  // u32 overflow candidate
+  assert(refuses(overflow, 0U));
+  auto nan_value = record;
+  nan_value.magnetic_flux_y_comoving[2] = std::numeric_limits<double>::quiet_NaN();
+  assert(refuses(nan_value, 0U));
+  auto inf_value = record;
+  inf_value.magnetic_flux_z_comoving[0] = std::numeric_limits<double>::infinity();
+  assert(refuses(inf_value, 0U));
+  auto bad_width = record;
+  bad_width.magnetic_record.cell_width_y_comoving = 0.0;
+  assert(refuses(bad_width, 0U));
+  auto zero_generation = record;
+  zero_generation.magnetic_record.geometry_generation = 0U;
+  assert(refuses(zero_generation, 0U));
+}
+
 }  // namespace
 
 int main() {
+  testMagneticWireBoundsAndIdentity();
   testRadiationWireV8EpochAndBounds();
   testDarkMatterWireIsConditionalAndExplicit();
   testSpeciesPayloadRoundTrips();

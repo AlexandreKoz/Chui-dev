@@ -9,6 +9,7 @@
 #include "workflows/internal/amr_migration_payload.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
 #include "workflows/internal/migration_wire.hpp"
+#include "workflows/internal/mhd_runtime_bridge.hpp"
 #include "workflows/internal/runtime_decomposition_source_storage.hpp"
 
 #include <algorithm>
@@ -434,6 +435,18 @@ void compactStateToCurrentOwner(
       .gpu_occupancy = config.parallel.decomposition_gpu_occupancy_weight,
       .generic_work = config.parallel.decomposition_generic_work_weight,
   };
+  // Pass 09 (M07-11): MHD face/edge/non-ideal work joins the patch cost.
+  decomposition_config.mhd_work.enabled = config.mhd.enabled;
+  if (config.mhd.enabled && config.mhd.nonideal.enabled) {
+    double stages = 0.0;
+    if (config.mhd.nonideal.ohmic_enabled || config.mhd.nonideal.ambipolar_enabled) {
+      stages += 1.0 + static_cast<double>(std::max(config.mhd.nonideal.rkl_switch_ratio, 1));
+    }
+    if (config.mhd.nonideal.hall_enabled) {
+      stages += 2.0;
+    }
+    decomposition_config.mhd_work.nonideal_stage_factor = stages;
+  }
   return decomposition_config;
 }
 
@@ -629,6 +642,10 @@ void applyMemoryAwareDecompositionEnvelope(
         .generic_work_cost = static_cast<double>(state.patches.cell_count[patch_index]),
         .has_explicit_components = true,
     };
+    parallel::addMhdPatchWorkComponents(item.work_components, state.patches.cell_dim_x[patch_index],
+                                        state.patches.cell_dim_y[patch_index],
+                                        state.patches.cell_dim_z[patch_index],
+                                        makeWorkflowDecompositionConfig(config, 1).mhd_work);
     items.push_back(item);
   }
   parallel::applyRuntimeDecompositionFeedback(items, parallel::DecompositionRuntimeMeasurements{}, makeWorkflowFeedbackCoefficients(config));
@@ -2404,6 +2421,7 @@ struct CompactDmoMigrationCommitResult {
     try {
       source_storage.emplace(state, world_rank, active_particle_indices);
       source_view = source_storage->view();
+      source_view.mhd_work = makeWorkflowDecompositionConfig(config, mpi_context.worldSize()).mhd_work;
       for (std::size_t particle = 0; particle < source_view.particle_count; ++particle) {
         const std::uint32_t species = source_view.particleSpeciesTag(particle);
         if (species >= source_view.particle_memory_bytes_by_species.size()) {
@@ -2804,9 +2822,15 @@ struct CompactDmoMigrationCommitResult {
     }
   }
 
+  // Pass 09 (M08-04/M07-11): COLLECTIVE run-wide magnetic identity, agreed
+  // on every rank (zero-work ranks included) BEFORE any local commit; the
+  // commit never infers MHD enablement or provider identity from payloads.
+  const core::AmrMagneticMigrationIdentity magnetic_identity =
+      agreeMagneticMigrationIdentity(state, config, mpi_context);
   if (!outbound_patch_indices.empty() || !inbound_patch_records.empty()) {
     core::AmrPatchMigrationCommit patch_commit;
     patch_commit.world_rank = world_rank;
+    patch_commit.magnetic_identity = magnetic_identity;
     patch_commit.outbound_local_patch_indices = outbound_patch_indices;
     patch_commit.inbound_records = std::move(inbound_patch_records);
     state.commitAmrPatchMigration(patch_commit);
@@ -3174,6 +3198,9 @@ struct StartupDecompositionWeight {
       .generic_work_cost = static_cast<double>(state.patches.cell_count[patch_index]),
       .has_explicit_components = true,
   };
+  parallel::addMhdPatchWorkComponents(weight.work_components, state.patches.cell_dim_x[patch_index],
+                                      state.patches.cell_dim_y[patch_index],
+                                      state.patches.cell_dim_z[patch_index], decomposition_config.mhd_work);
   weight.weighted_load = parallel::weightedLoadFromExplicitComponents(
       weight.work_components, weight.kind, /*active_target_count_recent=*/0U,
       /*remote_tree_interactions_recent=*/0U, /*work_units=*/1.0, weight.memory_bytes,
@@ -3466,7 +3493,8 @@ MigrationBalanceRuntime::authoritativeTopDomainLeaves(
   std::exception_ptr preparation_failure;
   try {
     RuntimeDecompositionSourceStorage source_storage(state, world_rank, {});
-    const parallel::RuntimeDecompositionSourceView source = source_storage.view();
+    parallel::RuntimeDecompositionSourceView source = source_storage.view();
+    source.mhd_work = makeWorkflowDecompositionConfig(m_config, m_services.mpi_context.worldSize()).mhd_work;
     leaves = parallel::buildAuthoritativeTopDomainLeavesFromSource(
         source,
         makeWorkflowDecompositionConfig(m_config, m_services.mpi_context.worldSize()),

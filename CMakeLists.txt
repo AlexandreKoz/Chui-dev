@@ -1139,6 +1139,21 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_collective_regrid_transaction_mpi_np${chui_regrid_np}
         PROPERTIES LABELS "extended_physics;mpi;distributed;amr;integration")
     endforeach()
+    # Pass 09 (M07-03, NOT RUN): collective single-file /MHD/FaceFlux.
+    if(COSMOSIM_HDF5_PARALLEL)
+      add_executable(test_integration_mhd_face_flux_collective_mpi
+        tests/integration/test_mhd_face_flux_collective_mpi.cpp)
+      target_include_directories(test_integration_mhd_face_flux_collective_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+      target_link_libraries(test_integration_mhd_face_flux_collective_mpi PRIVATE cosmosim_all)
+      foreach(chui_face_np IN ITEMS 2 4)
+        add_test(
+          NAME integration_mhd_face_flux_collective_mpi_np${chui_face_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_face_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_mhd_face_flux_collective_mpi> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(integration_mhd_face_flux_collective_mpi_np${chui_face_np}
+          PROPERTIES LABELS "mhd;mpi;io;integration")
+      endforeach()
+    endif()
     # G2.2 octet-family co-location of migration plans (NOT RUN — USER-RESERVED).
     add_executable(test_integration_amr_family_colocation_mpi tests/integration/test_amr_family_colocation_mpi.cpp)
     target_include_directories(test_integration_amr_family_colocation_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -1317,11 +1332,17 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_mhd_uct_face_consistency PRIVATE cosmosim_mhd)
   add_test(NAME unit_mhd_uct_face_consistency COMMAND test_unit_mhd_uct_face_consistency)
 
+  # Pass 09 (NOT_RUN): composite constrained prolongation + normative divergence.
+  add_executable(test_unit_mhd_composite_prolongation
+    tests/unit/mhd/test_mhd_composite_prolongation.cpp)
+  target_link_libraries(test_unit_mhd_composite_prolongation PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_composite_prolongation COMMAND test_unit_mhd_composite_prolongation)
+
   # Pass 04 (M03-15): every MHD-specific test carries the `mhd` label so that
   # `ctest -L mhd` selects the complete MHD suite (plus unit/integration).
   foreach(cosmosim_mhd_test IN ITEMS
       unit_mhd_discrete_complex unit_mhd_riemann_reconstruction unit_mhd_memory_governance
-      unit_mhd_uct_face_consistency integration_mhd_ideal_reference
+      unit_mhd_uct_face_consistency unit_mhd_composite_prolongation integration_mhd_ideal_reference
       integration_mhd_nonideal_reference integration_mhd_amr_mpi_restarts)
     cosmosim_append_test_labels(${cosmosim_mhd_test} mhd)
   endforeach()

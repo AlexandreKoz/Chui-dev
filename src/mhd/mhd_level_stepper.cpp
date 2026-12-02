@@ -564,11 +564,55 @@ void MhdLevelStepper::planExchangeRounds() {
   const std::uint64_t overhead = exchangeRoundOverheadBytes();
   const std::uint64_t payload_budget =
       m_config.comm_budget_bytes > overhead ? m_config.comm_budget_bytes - overhead : 0U;
-  // (1) Local, fallible: list table, order validation and boundary proposals.
+  // Pass 09 (M07-06): GOVERNED planning workspace. A counting pass sizes the
+  // local proposals without allocating them; the proposal payload maximum is
+  // agreed collectively; the complete planning live set (local proposals,
+  // flat payload, one send copy per peer, the received payloads and the
+  // merged partition) is leased BEFORE the first proposal allocation and
+  // released when the plan is built.
   std::vector<std::pair<std::uint64_t, const std::vector<Item>*>> lists;
-  std::vector<std::vector<RoundKey>> proposals;
-  std::vector<std::uint64_t> local_max_item;
+  std::vector<std::uint64_t> proposal_counts;
   std::exception_ptr failure;
+  const auto walk = [&](std::size_t l, std::vector<RoundKey>* out, std::uint64_t* count,
+                        std::uint64_t* max_item) {
+    const auto& [key, list] = lists[l];
+    std::uint64_t round = 0U;
+    bool have_previous = false;
+    bool have_last = false;
+    RoundKey previous{};
+    RoundKey last{};
+    for (const Item& item : *list) {
+      const RoundKey item_key = roundKey(key, item);
+      if (have_previous && item_key < previous) {
+        throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                       makeContext("mhd_level_exchange",
+                                   "exchange list is not in its rank-invariant round order"));
+      }
+      previous = item_key;
+      have_previous = true;
+      if (!exchangeItemCrossesRank(item)) {
+        continue;
+      }
+      const std::uint64_t bytes = exchangeItemModelBytes(item);
+      if (max_item != nullptr) {
+        *max_item = std::max(*max_item, bytes);
+      }
+      if (round != 0U && round + bytes > payload_budget && (!have_last || last < item_key)) {
+        if (out != nullptr) {
+          out->push_back(item_key);
+        }
+        if (count != nullptr) {
+          ++*count;
+        }
+        last = item_key;
+        have_last = true;
+        round = 0U;
+      }
+      round += bytes;
+    }
+  };
+  std::vector<std::uint64_t> local_max_item;
+  std::uint64_t local_proposal_keys = 0U;
   try {
     injectFault("rounds.proposals");
     lists = {{1U, &m_halo_items},          {10U, &m_edge_cross_items},
@@ -579,34 +623,66 @@ void MhdLevelStepper::planExchangeRounds() {
       lists.emplace_back(11U | (static_cast<std::uint64_t>(slot + 1U) << 8U),
                          &m_edge_fine_items[slot]);
     }
-    proposals.resize(lists.size());
+    proposal_counts.assign(lists.size(), 0U);
     local_max_item.assign(lists.size(), 0U);
     for (std::size_t l = 0; l < lists.size(); ++l) {
-      const auto& [key, list] = lists[l];
-      std::uint64_t round = 0U;
-      bool have_previous = false;
-      RoundKey previous{};
-      for (const Item& item : *list) {
-        const RoundKey item_key = roundKey(key, item);
-        if (have_previous && item_key < previous) {
-          throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                         makeContext("mhd_level_exchange",
-                                     "exchange list is not in its rank-invariant round order"));
-        }
-        previous = item_key;
-        have_previous = true;
-        if (!exchangeItemCrossesRank(item)) {
-          continue;
-        }
-        const std::uint64_t bytes = exchangeItemModelBytes(item);
-        local_max_item[l] = std::max(local_max_item[l], bytes);
-        if (round != 0U && round + bytes > payload_budget &&
-            (proposals[l].empty() || proposals[l].back() < item_key)) {
-          proposals[l].push_back(item_key);
-          round = 0U;
-        }
-        round += bytes;
-      }
+      walk(l, nullptr, &proposal_counts[l], &local_max_item[l]);
+      local_proposal_keys += proposal_counts[l];
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  agree(failure, "exchange round planning (proposal count)");
+  const std::uint64_t list_words = 1U + static_cast<std::uint64_t>(lists.size());
+  const std::uint64_t local_payload =
+      (list_words + k_round_key_words * local_proposal_keys) * sizeof(std::uint64_t);
+  const std::uint64_t max_payload =
+      world > 1 ? m_transport->allreduceMaxUint64(local_payload) : local_payload;
+  core::MemoryReservation planning_reservation;
+  failure = nullptr;
+  try {
+    injectFault("rounds.admission");
+    const auto peers = static_cast<std::uint64_t>(world > 1 ? world - 1 : 0);
+    const std::uint64_t max_peer_keys = max_payload / k_round_key_bytes;
+    const std::uint64_t merged_keys = core::checkedMemoryBytesAdd(
+        local_proposal_keys, core::checkedMemoryBytesMultiply(peers, max_peer_keys, "round keys"),
+        "round keys");
+    std::uint64_t bytes = core::checkedMemoryBytesMultiply(local_proposal_keys, k_round_key_bytes,
+                                                           "round proposals");
+    bytes = core::checkedMemoryBytesAdd(bytes, local_payload, "round flat payload");
+    bytes = core::checkedMemoryBytesAdd(
+        bytes, core::checkedMemoryBytesMultiply(peers, local_payload, "round send"), "round send");
+    bytes = core::checkedMemoryBytesAdd(
+        bytes, core::checkedMemoryBytesMultiply(peers, max_payload, "round receive"), "round receive");
+    bytes = core::checkedMemoryBytesAdd(
+        bytes, core::checkedMemoryBytesMultiply(merged_keys, k_round_key_bytes, "round merge"),
+        "round merge");
+    if (world > 1 && core::checkedMemoryBytesMultiply(local_payload, static_cast<std::uint64_t>(world),
+                                                      "round staging") > m_config.comm_budget_bytes) {
+      MhdFailureContext context = makeContext(
+          "mhd_level_exchange",
+          "exchange round proposals exceed the per-rank communication budget (MP03)");
+      context.requested_bytes = local_payload * static_cast<std::uint64_t>(world);
+      context.safe_limit_bytes = m_config.comm_budget_bytes;
+      throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(context));
+    }
+    if (m_config.topology_governor != nullptr && bytes != 0U) {
+      planning_reservation = m_config.topology_governor->reserve(
+          core::MemoryClass::kCommunication, bytes, "mhd_level.exchange_round_planning");
+      planning_reservation.commit();
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  agree(failure, "exchange round planning (governed workspace admission)");
+  // (1) Local, fallible: proposals at their exact admitted size.
+  std::vector<std::vector<RoundKey>> proposals;
+  failure = nullptr;
+  try {
+    proposals.resize(lists.size());
+    for (std::size_t l = 0; l < lists.size(); ++l) {
+      proposals[l].reserve(static_cast<std::size_t>(proposal_counts[l]));
+      walk(l, &proposals[l], nullptr, nullptr);
     }
   } catch (...) {
     failure = std::current_exception();
@@ -631,13 +707,10 @@ void MhdLevelStepper::planExchangeRounds() {
       words += 1U + k_round_key_words * list.size();
     }
     const std::uint64_t payload = words * sizeof(std::uint64_t);
-    if (payload * static_cast<std::uint64_t>(world) > m_config.comm_budget_bytes) {
-      MhdFailureContext context = makeContext(
-          "mhd_level_exchange",
-          "exchange round proposals exceed the per-rank communication budget (MP03)");
-      context.requested_bytes = payload * static_cast<std::uint64_t>(world);
-      context.safe_limit_bytes = m_config.comm_budget_bytes;
-      throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(context));
+    if (payload != local_payload) {
+      throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                     makeContext("mhd_level_exchange",
+                                 "round proposal payload differs from its admitted size"));
     }
     std::vector<std::uint64_t> flat;
     flat.reserve(static_cast<std::size_t>(words));
@@ -700,6 +773,8 @@ void MhdLevelStepper::planExchangeRounds() {
           throw MhdError(MhdErrorCode::kMpiEpochMismatch,
                          makeContext("mhd_level_exchange", "corrupt round proposal count"));
         }
+        // Exact growth inside the admitted merge bound (no doubling slack).
+        proposals[l].reserve(proposals[l].size() + static_cast<std::size_t>(count));
         for (std::uint64_t k = 0; k < count; ++k) {
           RoundKey key{};
           for (std::uint64_t& value : key) {
@@ -832,11 +907,20 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
         m_send_value_counts[static_cast<std::size_t>(m_topo[item.dst].owner_rank)] +=
             itemValueCount(item);
       }
-      for (std::size_t rank = 0; rank < m_send_bytes.size(); ++rank) {
+      // Pass 09 (M07-06): release EVERY obsolete peer buffer before any new
+      // one is reserved, so old and new capacities of different peers never
+      // coexist during a round transition.
+      const auto need = [&](std::size_t rank) -> std::size_t {
         const std::uint64_t values = static_cast<int>(rank) == me ? 0U : m_send_value_counts[rank];
-        releaseThenReserveExact(
-            m_send_bytes[rank],
-            values == 0U ? 0U : static_cast<std::size_t>(k_header_bytes + values * sizeof(double)));
+        return values == 0U ? 0U : static_cast<std::size_t>(k_header_bytes + values * sizeof(double));
+      };
+      for (std::size_t rank = 0; rank < m_send_bytes.size(); ++rank) {
+        if (m_send_bytes[rank].capacity() != need(rank)) {
+          std::vector<std::uint8_t>().swap(m_send_bytes[rank]);
+        }
+      }
+      for (std::size_t rank = 0; rank < m_send_bytes.size(); ++rank) {
+        releaseThenReserveExact(m_send_bytes[rank], need(rank));
         m_peer_cursor[rank] = k_header_bytes;
         staged_send_bytes += m_send_bytes[rank].capacity();
       }
@@ -2538,8 +2622,8 @@ std::uint64_t MhdLevelStepper::ownedCapacityBytes() const noexcept {
 
 MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mode,
                                                const MhdResourceLimits& limits) const {
-  (void)limits;
   MhdLevelMemoryPlan plan{};
+  plan.external_phase_resident_bytes = limits.external_phase_resident_bytes;
   // Pass 05 (M05-01): retained capacity is monotonic (ensureAllocated never
   // frees a lane family once grown), so the plan covers the requested mode
   // AND every family already allocated by an earlier admitted mode.
@@ -2652,6 +2736,19 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
   }
   plan.batch_patches = static_cast<std::uint32_t>(m_slots.size());
   plan.batch_scratch_bytes = per_slot * m_slots.size() + max_exchange_item * sizeof(double);
+  // Pass 09 (M07-07): smallest batch (consecutive groups of m_slots.size()
+  // local patches, the batch order of the stage driver).
+  if (!m_slots.empty() && !m_local.empty()) {
+    std::uint64_t smallest = std::numeric_limits<std::uint64_t>::max();
+    for (std::size_t first = 0; first < m_local.size(); first += m_slots.size()) {
+      std::uint64_t cells = 0U;
+      for (std::size_t p = first; p < std::min(m_local.size(), first + m_slots.size()); ++p) {
+        cells += m_local[p].binding.geometry.cellCount();
+      }
+      smallest = std::min(smallest, cells);
+    }
+    plan.batch_active_cells = smallest;
+  }
   plan.topology_bytes = topologyCapacityBytes();
   // Communication (pass 05, M05-02): the retained + transient high water of
   // ONE exchange round on this rank under the round model of
@@ -2715,9 +2812,11 @@ void MhdLevelStepper::admitMemory(core::MemoryGovernor& governor, const MhdLevel
       if (rounds.max_item_bytes > comm_max) {
         MhdFailureContext failure = makeContext(
             "mhd_level_stepper",
-            "one exchanged item (a whole ghost slab / face plane / edge box) exceeds the "
-            "explicit communication maximum (MP03); value-range splitting of a single item is "
-            "not implemented - use smaller patches or the approved high-memory profile");
+            "one exchanged halo item (a ghost slab of at most 9 x ghost depth x patch face "
+            "values) exceeds the explicit communication maximum (MP03); reconciliation and "
+            "cross-level items are subdivided by value range (pass 09) but halo slabs keep "
+            "their import-buffer layout - use smaller patches or the approved high-memory "
+            "profile");
         failure.requested_bytes = rounds.max_item_bytes;
         failure.safe_limit_bytes = comm_max;
         (void)key;
@@ -2725,7 +2824,7 @@ void MhdLevelStepper::admitMemory(core::MemoryGovernor& governor, const MhdLevel
       }
     }
   }
-  const MhdLevelMemoryPlan plan = planMemory(mode, limits);
+  MhdLevelMemoryPlan plan = planMemory(mode, limits);
   if (plan.active_cells != 0U &&
       plan.bytesPerActiveCell() > static_cast<double>(limits.scratch_bytes_per_active_cell)) {
     std::ostringstream stream;
@@ -2763,10 +2862,47 @@ void MhdLevelStepper::admitMemory(core::MemoryGovernor& governor, const MhdLevel
   if (!keep_topology) {
     m_topology_reservation.release();
   }
-  MhdPatchMemoryEstimate aggregate{};
-  aggregate.rollback_image_bytes = plan.level_resident_bytes;
-  aggregate.primitive_cache_bytes = plan.batch_scratch_bytes;
-  m_admission = MhdMemoryAdmission(governor, aggregate, 1U, false, "mhd_level_stepper");
+  // Pass 09 (M07-07): deterministic batch shrinking under insufficient
+  // headroom. Before any workspace exists, a refused level+batch lease is
+  // retried with half the batch slots (8 -> 4 -> 2 -> 1); the scientific
+  // geometry and the numerical method are unchanged (batching only orders
+  // independent patch kernels). The MP02 per-cell measure is unaffected by
+  // the slot count, so a configuration refused by MP02 stays refused.
+  MhdLevelMemoryPlan admitted = plan;
+  for (;;) {
+    MhdPatchMemoryEstimate aggregate{};
+    aggregate.rollback_image_bytes = admitted.level_resident_bytes;
+    aggregate.primitive_cache_bytes = admitted.batch_scratch_bytes;
+    try {
+      m_admission = MhdMemoryAdmission(governor, aggregate, 1U, false, "mhd_level_stepper");
+      break;
+    } catch (const MhdError& error) {
+      if (error.code() != MhdErrorCode::kMemoryBudgetExceeded || m_slots.size() <= 1U ||
+          ownedCapacityBytes() != 0U) {
+        throw;
+      }
+    } catch (const core::MemoryAdmissionError&) {
+      if (m_slots.size() <= 1U || ownedCapacityBytes() != 0U) {
+        throw;
+      }
+    }
+    m_slots.resize(std::max<std::size_t>(1U, m_slots.size() / 2U));
+    admitted = planMemory(mode, limits);
+  }
+  // A smaller batch has fewer active cells per batch: re-prove MP02 on the
+  // admitted plan (never relax the cap after shrinking).
+  if (admitted.active_cells != 0U &&
+      admitted.bytesPerActiveCell() > static_cast<double>(limits.scratch_bytes_per_active_cell)) {
+    m_admission.release();
+    MhdFailureContext failure = makeContext(
+        "mhd_level_stepper",
+        "MHD phase+scratch per active cell of the headroom-shrunk batch exceeds the configured "
+        "cap (MP02); tile splitting of a single patch is not available in this source pass");
+    failure.requested_bytes = admitted.phasePlusScratchBytes();
+    failure.safe_limit_bytes = limits.scratch_bytes_per_active_cell * admitted.active_cells;
+    throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(failure));
+  }
+  plan = admitted;
   try {
     if (plan.topology_bytes != 0U && !keep_topology) {
       m_topology_reservation = governor.reserve(core::MemoryClass::kPhaseResident,

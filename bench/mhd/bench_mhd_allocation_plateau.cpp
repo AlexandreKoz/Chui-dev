@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -46,7 +47,26 @@ std::uint64_t procKiB(const char* path, const std::string& key) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  // Pass 09 (M07-08): qualified MP05/MP11 campaign semantics.
+  //   * The governor is constructed BEFORE the stepper (it must outlive every
+  //     retained lease the stepper holds) and has a FINITE hard limit
+  //     (default 42 GiB safe host ceiling, overridable by argv[1] in MiB).
+  //   * Exactly 100 ACCEPTED intervals are required; a rejected or incomplete
+  //     campaign exits non-zero.
+  //   * Warm-up: intervals [0, 10). Plateau: retained capacity, governor
+  //     committed bytes and (when available) RSS over [10, 100) may not grow
+  //     by more than 2% over their value at interval 10.
+  // Raw per-interval evidence is printed as JSON in every case.
+  constexpr int k_required_intervals = 100;
+  constexpr int k_warmup_intervals = 10;
+  constexpr double k_plateau_growth_limit = 0.02;
+  std::uint64_t limit_bytes = 42ULL * 1024ULL * 1024ULL * 1024ULL;
+  if (argc > 1) {
+    limit_bytes = std::stoull(argv[1]) * 1024ULL * 1024ULL;
+  }
+  cosmosim::core::MemoryGovernor governor(
+      cosmosim::core::MemoryGovernorPolicy{.hard_limit_bytes = limit_bytes});
   TestLevel level({64, 32, 32}, {32, 32, 32}, {1.0 / 64.0, 1.0 / 32.0, 1.0 / 32.0},
                   cosmosim::mhd::test::periodicDomain());
   level.initialize(
@@ -62,36 +82,84 @@ int main() {
   config.require_memory_admission = true;
   config.batch_patches = 1U;
   MhdLevelStepper stepper = level.makeStepper(MhdNumericsPolicy{}, config);
-  cosmosim::core::MemoryGovernor governor(cosmosim::core::MemoryGovernorPolicy{});
   stepper.admitMemory(governor, {});
   const MhdLevelMemoryPlan plan = stepper.planMemory({});
   std::ostringstream series;
   double time = 0.0;
-  for (int interval_index = 0; interval_index < 100; ++interval_index) {
+  int accepted = 0;
+  bool rejected = false;
+  std::uint64_t capacity_ref = 0U;
+  std::uint64_t committed_ref = 0U;
+  std::uint64_t rss_ref = 0U;
+  double max_capacity_growth = 0.0;
+  double max_committed_growth = 0.0;
+  double max_rss_growth = 0.0;
+  const auto growth = [](std::uint64_t value, std::uint64_t reference) {
+    return reference == 0U ? (value == 0U ? 0.0 : 1.0)
+                           : (static_cast<double>(value) - static_cast<double>(reference)) /
+            static_cast<double>(reference);
+  };
+  for (int interval_index = 0; interval_index < k_required_intervals; ++interval_index) {
     MhdStageContext interval = cosmosim::mhd::test::isolatedInterval(time, 1.0);
     interval.dt_code = 0.5 * stepper.estimateStableTimeStep(interval, {});
-    const MhdLevelAdvanceResult result = stepper.advance(interval, {});
+    MhdLevelAdvanceResult result{};
+    try {
+      result = stepper.advance(interval, {});
+    } catch (const std::exception& error) {
+      std::cerr << "interval " << interval_index << " threw: " << error.what() << "\n";
+      rejected = true;
+      break;
+    }
     const cosmosim::core::MemoryGovernorSnapshot snapshot = governor.snapshot();
     const std::uint64_t rss_kib = procKiB("/proc/self/status", "VmRSS:");
     const std::uint64_t pss_kib = procKiB("/proc/self/smaps_rollup", "Pss:");
+    const std::uint64_t capacity = stepper.ownedCapacityBytes();
     series << (interval_index == 0 ? "" : ",") << "{\"interval\":" << interval_index
            << ",\"accepted\":" << (result.accepted ? "true" : "false")
-           << ",\"retained_capacity_bytes\":" << stepper.ownedCapacityBytes()
+           << ",\"retained_capacity_bytes\":" << capacity
            << ",\"governor_committed_bytes\":" << snapshot.committed_bytes
            << ",\"governor_reserved_bytes\":" << snapshot.reserved_bytes
+           << ",\"governor_peak_committed_bytes\":" << snapshot.peak_committed_bytes
            << ",\"rss_kib\":" << rss_kib << ",\"pss_kib\":" << pss_kib
            << ",\"accounting_delta_bytes\":"
            << static_cast<long long>(rss_kib * 1024ULL) -
                   static_cast<long long>(snapshot.committed_bytes)
            << "}";
     if (!result.accepted) {
+      rejected = true;
       break;
+    }
+    ++accepted;
+    if (interval_index == k_warmup_intervals) {
+      capacity_ref = capacity;
+      committed_ref = snapshot.committed_bytes;
+      rss_ref = rss_kib;
+    } else if (interval_index > k_warmup_intervals) {
+      max_capacity_growth = std::max(max_capacity_growth, growth(capacity, capacity_ref));
+      max_committed_growth =
+          std::max(max_committed_growth, growth(snapshot.committed_bytes, committed_ref));
+      if (rss_ref != 0U) {
+        max_rss_growth = std::max(max_rss_growth, growth(rss_kib, rss_ref));
+      }
     }
     time += result.dt_accepted_code;
   }
-  std::cout << "{\"harness\":\"mhd_allocation_plateau_v1\",\"gate\":\"MP05/MP12\","
-            << "\"status\":\"measured_local_only\",\"plan_phase_plus_scratch_bytes\":"
-            << plan.phasePlusScratchBytes() << ",\"plan_bytes_per_active_cell\":"
-            << plan.bytesPerActiveCell() << ",\"series\":[" << series.str() << "]}\n";
-  return 0;
+  const bool complete = !rejected && accepted == k_required_intervals;
+  const bool plateau = max_capacity_growth <= k_plateau_growth_limit &&
+      max_committed_growth <= k_plateau_growth_limit && max_rss_growth <= k_plateau_growth_limit;
+  const bool qualified = complete && plateau;
+  std::cout << "{\"harness\":\"mhd_allocation_plateau_v2\",\"gate\":\"MP05/MP11/MP12\","
+            << "\"status\":\"" << (qualified ? "plateau_passed_local" : "FAILED") << "\","
+            << "\"hard_limit_bytes\":" << limit_bytes << ",\"accepted_intervals\":" << accepted
+            << ",\"required_intervals\":" << k_required_intervals
+            << ",\"warmup_intervals\":" << k_warmup_intervals
+            << ",\"max_capacity_growth\":" << max_capacity_growth
+            << ",\"max_committed_growth\":" << max_committed_growth
+            << ",\"max_rss_growth\":" << max_rss_growth
+            << ",\"plan_phase_plus_scratch_bytes\":" << plan.phasePlusScratchBytes()
+            << ",\"plan_bytes_per_active_cell\":" << plan.bytesPerActiveCell() << ",\"series\":["
+            << series.str() << "]}\n";
+  // The stepper (lease holder) is destroyed before the governor (reverse
+  // declaration order).
+  return qualified ? 0 : 1;
 }

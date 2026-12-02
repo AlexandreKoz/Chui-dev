@@ -1,4 +1,5 @@
 #include "cosmosim/workflows/output_restart_runtime.hpp"
+#include "workflows/internal/mhd_runtime_bridge.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
 #include "cosmosim/workflows/runtime_console_reporter.hpp"
@@ -572,6 +573,30 @@ bool maybeWriteOutputs(
             -state.magnetic_faces.divergence_max_normalized);
         snapshot_payload.mhd_magnetic_energy_comoving = services.mpi_context.allreduceSumDouble(
             io::mhdLocalMagneticEnergyComoving(state, integrator_state.current_scale_factor));
+        if (config.mhd.io.output_face_flux) {
+          // Pass 09 (M07-03): rank-agreed collective face-flux layout (every
+          // rank, zero-work ranks included) and run-wide provider identity.
+          const auto& mpi = services.mpi_context;
+          io::MhdFaceFluxCollectiveLayout layout{};
+          const std::uint64_t local_patches = state.magnetic_faces.patches.size();
+          const std::array<std::uint64_t, 3> local_faces{
+              state.magnetic_faces.face_flux_x_comoving.size(),
+              state.magnetic_faces.face_flux_y_comoving.size(),
+              state.magnetic_faces.face_flux_z_comoving.size()};
+          layout.global_patches = mpi.allreduceSumUint64(local_patches);
+          layout.patch_offset = mpi.exclusiveScanSumUint64(local_patches);
+          layout.max_local_patches = mpi.allreduceMaxUint64(local_patches);
+          for (std::size_t axis = 0; axis < 3U; ++axis) {
+            layout.global_faces[axis] = mpi.allreduceSumUint64(local_faces[axis]);
+            layout.face_offset[axis] = mpi.exclusiveScanSumUint64(local_faces[axis]);
+            layout.max_local_faces[axis] = mpi.allreduceMaxUint64(local_faces[axis]);
+          }
+          layout.terminal_owner = mpi.worldRank() == std::max(1, mpi.worldSize()) - 1;
+          layout.valid = true;
+          snapshot_payload.mhd_face_flux_layout = layout;
+          snapshot_payload.mhd_coefficient_table_sha256 =
+              agreeMagneticMigrationIdentity(state, config, mpi).coefficient_table_sha256;
+        }
       }
     }
     if (collective_single_file) {

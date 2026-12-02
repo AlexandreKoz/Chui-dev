@@ -597,6 +597,16 @@ Status: source-implemented in pass 02, UNVALIDATED (no build or run).
   attributes, `empty_rank` marker on ranks without leaves); additive and
   optional, absent by default, so v7 files without it are unchanged. Readable
   with `io::readMhdRestartGroup(..., "/MHD/FaceFlux")`.
+  Pass 09 (M07-03, additive, NOT_RUN): in a COLLECTIVE single-file v7
+  snapshot the group is written once by `io::writeMhdFaceFluxGroupCollective`
+  with GLOBAL extents (patch table of all ranks in rank order, flux lanes
+  concatenated in rank order), GLOBAL exclusive `face_offset_*` (terminal
+  entry = global lane length, written by the last rank), rank-agreed
+  attributes (run-wide provider SHA, global `divergence_max_norm`, epoch) and
+  the extra attribute `collective_single_file = 1`; no `empty_rank` marker.
+  The dataset names, types and offset semantics are those of the v26 group,
+  so the same reader applies. Each rank reads back its own hyperslabs before
+  the file is published. Sharded and serial layouts are unchanged.
 
 ## CHUI-RT-BH-AGN-REF-v1 (pass 01, UNVALIDATED)
 

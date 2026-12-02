@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <sstream>
+#include <string>
 
 namespace cosmosim::mhd {
 namespace {
@@ -374,10 +375,35 @@ MhdAmrSynchronizer::TransferResult MhdAmrSynchronizer::prolongFaceFluxes(
     std::array<MhdFaceFluxStorage, 8>& children,
     double divergence_tolerance,
     bool zero_slopes) {
-  TransferResult result{};
+  // Pass 09: a standalone (non-composite) prolongation is the constrained one
+  // with every plane reconstructed from its own data. With zero_slopes every
+  // face (interior and plane) uses the constant split.
+  MhdProlongationConstraints constraints{};
+  constraints.zero_interior_slopes = zero_slopes;
+  for (MhdProlongationPlaneConstraint& plane : constraints.planes) {
+    plane.mode = zero_slopes ? MhdProlongationFaceMode::kConstant
+                             : MhdProlongationFaceMode::kInPlaneSlopes;
+  }
+  TransferResult result = prolongFaceFluxesConstrained(parent_geometry, parent_phi_x, parent_phi_y,
+                                                       parent_phi_z, constraints, children,
+                                                       divergence_tolerance);
   result.used_zero_slope_fallback = zero_slopes;
+  return result;
+}
+
+MhdAmrSynchronizer::TransferResult MhdAmrSynchronizer::prolongFaceFluxesConstrained(
+    const MhdPatchGeometry& parent_geometry, std::span<const double> parent_phi_x,
+    std::span<const double> parent_phi_y, std::span<const double> parent_phi_z,
+    const MhdProlongationConstraints& constraints, std::array<MhdFaceFluxStorage, 8>& children,
+    double divergence_tolerance) {
+  TransferResult result{};
+  result.used_zero_slope_fallback = constraints.zero_interior_slopes;
   if (!parent_geometry.valid() || !evenExtents(parent_geometry)) {
     result.detail = "ratio-two prolongation requires a valid even-extent parent";
+    return result;
+  }
+  if (!(divergence_tolerance >= 0.0) || !std::isfinite(divergence_tolerance)) {
+    result.detail = "divergence tolerance must be finite and non-negative";
     return result;
   }
   if (parent_phi_x.size() != parent_geometry.faceCountX() ||
@@ -387,136 +413,185 @@ MhdAmrSynchronizer::TransferResult MhdAmrSynchronizer::prolongFaceFluxes(
     result.detail = "parent face lanes are mis-sized or non-finite";
     return result;
   }
-  const double parent_normalizer =
-      magneticDivergenceNormalizer(parent_geometry, parent_phi_x, parent_phi_y, parent_phi_z);
-  if (maxNormalizedFaceDivergence(parent_geometry, parent_phi_x, parent_phi_y, parent_phi_z,
-                                  parent_normalizer) > divergence_tolerance) {
-    result.detail = "parent field violates the discrete divergence contract";
-    return result;
-  }
-  std::array<MhdFaceFluxStorage, 8> staged{};
-  for (std::int32_t block = 0; block < 8; ++block) {
-    staged[static_cast<std::size_t>(block)].resize(childGeometry(parent_geometry, block));
-  }
   const std::array<std::size_t, 3> n{parent_geometry.nx, parent_geometry.ny, parent_geometry.nz};
   const std::array<std::size_t, 3> half{n[0] / 2U, n[1] / 2U, n[2] / 2U};
+  // Plane constraint shapes are validated before any write.
+  for (std::size_t plane = 0; plane < 6U; ++plane) {
+    const MhdProlongationPlaneConstraint& c = constraints.planes[plane];
+    if (c.mode != MhdProlongationFaceMode::kPrescribed && c.prescribed_mask.empty() &&
+        c.prescribed_flux.empty()) {
+      continue;
+    }
+    const std::size_t axis = plane / 2U;
+    const std::size_t faces = n[(axis + 1U) % 3U] * n[(axis + 2U) % 3U];
+    if (c.prescribed_mask.size() != faces || c.prescribed_flux.size() != 4U * faces ||
+        !allFinite(c.prescribed_flux)) {
+      result.detail = "prescribed plane constraint is mis-sized or non-finite";
+      return result;
+    }
+  }
+  double b_ref = constraints.b_ref;
+  if (!(b_ref >= 0.0)) {
+    b_ref = maxFaceDerivedField(parent_geometry, parent_phi_x, parent_phi_y, parent_phi_z);
+  }
+  if (!std::isfinite(b_ref)) {
+    result.detail = "non-finite divergence reference field";
+    return result;
+  }
+  {
+    MhdNormativeDivergence parent_check{};
+    accumulateNormativeDivergence(parent_geometry, parent_phi_x, parent_phi_y, parent_phi_z, b_ref,
+                                  parent_check);
+    if (!parent_check.within(divergence_tolerance)) {
+      result.detail = "parent field violates the discrete divergence contract";
+      return result;
+    }
+  }
+  for (std::int32_t block = 0; block < 8; ++block) {
+    const MhdPatchGeometry expected = childGeometry(parent_geometry, block);
+    MhdFaceFluxStorage& child = children[static_cast<std::size_t>(block)];
+    if (child.geometry().nx != expected.nx || child.geometry().ny != expected.ny ||
+        child.geometry().nz != expected.nz || child.fluxX().size() != expected.faceCountX() ||
+        child.fluxY().size() != expected.faceCountY() ||
+        child.fluxZ().size() != expected.faceCountZ() ||
+        child.geometry().origin_x_comoving != expected.origin_x_comoving ||
+        child.geometry().origin_y_comoving != expected.origin_y_comoving ||
+        child.geometry().origin_z_comoving != expected.origin_z_comoving) {
+      child.resize(expected);
+    }
+  }
+  const std::array<std::span<const double>, 3> lanes{parent_phi_x, parent_phi_y, parent_phi_z};
   const std::array<ParentFaceField, 3> parent{
-      ParentFaceField{&parent_geometry, parent_phi_x, 0U, zero_slopes},
-      ParentFaceField{&parent_geometry, parent_phi_y, 1U, zero_slopes},
-      ParentFaceField{&parent_geometry, parent_phi_z, 2U, zero_slopes}};
-
+      ParentFaceField{&parent_geometry, parent_phi_x, 0U, false},
+      ParentFaceField{&parent_geometry, parent_phi_y, 1U, false},
+      ParentFaceField{&parent_geometry, parent_phi_z, 2U, false}};
+  // Four fine subface fluxes [q1 + 2 q2] of the parent face with lattice
+  // coordinates `face` (face[d] = normal face index).
+  std::string failure;
+  const auto subfaces = [&](std::size_t d, const std::array<std::size_t, 3>& face) {
+    const std::size_t t1 = (d + 1U) % 3U;
+    const std::size_t t2 = (d + 2U) % 3U;
+    const double phi = lanes[d][faceIndex(parent_geometry, d, face[0], face[1], face[2])];
+    MhdProlongationFaceMode mode = constraints.zero_interior_slopes
+        ? MhdProlongationFaceMode::kConstant
+        : MhdProlongationFaceMode::kInPlaneSlopes;
+    const MhdProlongationPlaneConstraint* plane = nullptr;
+    if (face[d] == 0U || face[d] == n[d]) {
+      plane = &constraints.planes[2U * d + (face[d] == 0U ? 0U : 1U)];
+      mode = plane->mode;
+    }
+    std::array<double, 4> out{};
+    if (plane != nullptr && !plane->prescribed_mask.empty() &&
+        plane->prescribed_mask[face[t1] + n[t1] * face[t2]] != 0U) {
+      double sum = 0.0;
+      double magnitude = std::abs(phi);
+      for (std::size_t q = 0; q < 4U; ++q) {
+        const std::size_t f1 = 2U * face[t1] + (q & 1U);
+        const std::size_t f2 = 2U * face[t2] + (q >> 1U);
+        out[q] = plane->prescribed_flux[f1 + 2U * n[t1] * f2];
+        sum += out[q];
+        magnitude += std::abs(out[q]);
+      }
+      const double scale = std::max({magnitude, b_ref * faceArea(parent_geometry, d),
+                                     k_mhd_b_zero_regularization_fraction *
+                                         faceArea(parent_geometry, d)});
+      if (std::abs(sum - phi) > divergence_tolerance * scale && failure.empty()) {
+        std::ostringstream stream;
+        stream << "prescribed fine-face authority disagrees with the parent face (axis " << d
+               << ", |sum - parent| = " << std::abs(sum - phi) << ")";
+        failure = stream.str();
+      }
+      return out;
+    }
+    if (mode == MhdProlongationFaceMode::kConstant) {
+      out.fill(0.25 * phi);
+      return out;
+    }
+    const double s1 = parent[d].slope(face, t1);
+    const double s2 = parent[d].slope(face, t2);
+    const double quarter_area = 0.25 * faceArea(parent_geometry, d);
+    for (std::size_t q = 0; q < 4U; ++q) {
+      const double y1 = (q & 1U) != 0U ? 0.5 : -0.5;
+      const double y2 = (q >> 1U) != 0U ? 0.5 : -0.5;
+      out[q] = 0.25 * phi + quarter_area * (s1 * y1 + s2 * y2);
+    }
+    return out;
+  };
   for (std::size_t k = 0; k < n[2]; ++k) {
     for (std::size_t j = 0; j < n[1]; ++j) {
       for (std::size_t i = 0; i < n[0]; ++i) {
         const std::array<std::size_t, 3> cell{i, j, k};
-        // Polynomial coefficients per component (normal axis d, transverse
-        // axes t1 = d+1, t2 = d+2): mean +- normal coefficient, slopes.
-        std::array<double, 3> normal_coefficient{};   // a_x, b_y, c_z
-        std::array<double, 3> mean{};                 // (B+ + B-)/2
-        std::array<std::array<double, 3>, 3> slope_sum{};   // [d][t] = (S_t+ + S_t-)/2
-        std::array<std::array<double, 3>, 3> slope_diff{};  // [d][t] = (S_t+ - S_t-)/2
+        std::array<std::size_t, 3> block{};
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          block[axis] = cell[axis] / half[axis];
+        }
+        MhdFaceFluxStorage& child = children[block[0] + 2U * (block[1] + 2U * block[2])];
+        // F[d][side][q]
+        std::array<std::array<std::array<double, 4>, 2>, 3> boundary{};
         for (std::size_t d = 0; d < 3U; ++d) {
-          std::array<std::size_t, 3> lower = cell;
           std::array<std::size_t, 3> upper = cell;
           upper[d] += 1U;
-          const double b_minus = parent[d].value(lower);
-          const double b_plus = parent[d].value(upper);
-          mean[d] = 0.5 * (b_plus + b_minus);
-          normal_coefficient[d] = 0.5 * (b_plus - b_minus);
-          for (std::size_t t = 0; t < 3U; ++t) {
-            if (t == d) {
-              continue;
-            }
-            const double s_minus = parent[d].slope(lower, t);
-            const double s_plus = parent[d].slope(upper, t);
-            slope_sum[d][t] = 0.5 * (s_plus + s_minus);
-            slope_diff[d][t] = 0.5 * (s_plus - s_minus);
+          boundary[d][0] = subfaces(d, cell);
+          boundary[d][1] = subfaces(d, upper);
+        }
+        // Multilinear coefficients of P_d over the transverse signs.
+        std::array<double, 3> p1{};
+        std::array<double, 3> p2{};
+        std::array<double, 3> p12{};
+        for (std::size_t d = 0; d < 3U; ++d) {
+          for (std::size_t q = 0; q < 4U; ++q) {
+            const double s1 = (q & 1U) != 0U ? 1.0 : -1.0;
+            const double s2 = (q >> 1U) != 0U ? 1.0 : -1.0;
+            const double p = 0.5 * (boundary[d][1][q] - boundary[d][0][q]);
+            p1[d] += 0.25 * p * s1;
+            p2[d] += 0.25 * p * s2;
+            p12[d] += 0.25 * p * s1 * s2;
           }
         }
-        // Quadratic coefficients from the solenoidal constraints. With the
-        // normalized coordinates X_d = 2 x_d / Delta_d in [-1, 1] the
-        // X_d-linear part of div B in PHYSICAL coordinates is
-        //   (2/Delta_d)(2 a_dd) + (2/Delta_t1) b_{t1,d} + (2/Delta_t2) c_{t2,d},
-        // with b_{t1,d} = slope_diff[t1][d] (cross coefficient of component t1
-        // in X_t1 X_d). Pass 04 (M03-09): the aspect ratios are kept, so
-        //   a_dd = -(Delta_d / 2) (b_{t1,d} / Delta_t1 + c_{t2,d} / Delta_t2),
-        // which reduces to the cubic-cell form -(b + c)/2 when
-        // Delta_x = Delta_y = Delta_z. The pass-01/02 cubic form left an
-        // O(anisotropy x cross slope) divergence in rectangular cells (the
-        // transfer was then refused by the post-check below).
-        const std::array<double, 3> widths{parent_geometry.dx_comoving, parent_geometry.dy_comoving,
-                                           parent_geometry.dz_comoving};
-        std::array<double, 3> quadratic{};
         for (std::size_t d = 0; d < 3U; ++d) {
           const std::size_t t1 = (d + 1U) % 3U;
           const std::size_t t2 = (d + 2U) % 3U;
-          quadratic[d] = -0.5 * widths[d] *
-              (slope_diff[t1][d] / widths[t1] + slope_diff[t2][d] / widths[t2]);
-        }
-        // Write fine faces of this parent cell.
-        for (std::size_t d = 0; d < 3U; ++d) {
-          const std::size_t t1 = (d + 1U) % 3U;
-          const std::size_t t2 = (d + 2U) % 3U;
-          const double fine_area = 0.25 * faceArea(parent_geometry, d);
-          std::array<std::size_t, 3> block{};
-          for (std::size_t axis = 0; axis < 3U; ++axis) {
-            block[axis] = cell[axis] / half[axis];
-          }
-          const std::size_t child_index = block[0] + 2U * (block[1] + 2U * block[2]);
-          MhdFaceFluxStorage& child = staged[child_index];
+          const double q0 = -(p2[t1] + p1[t2]);
+          const double q1 = -0.5 * p12[t2];
+          const double q2 = -0.5 * p12[t1];
           std::span<double> values = lane(child, d);
-          for (int position = -1; position <= 1; ++position) {
-            for (int q2 = 0; q2 < 2; ++q2) {
-              for (int q1 = 0; q1 < 2; ++q1) {
-                const double y1 = q1 == 0 ? -0.5 : 0.5;
-                const double y2 = q2 == 0 ? -0.5 : 0.5;
-                double field_value = 0.0;
-                if (position == 0) {
-                  // Internal fine face: polynomial at X = 0.
-                  field_value = (mean[d] - quadratic[d]) + slope_sum[d][t1] * y1 +
-                      slope_sum[d][t2] * y2;
-                } else {
-                  // Fine subface of a parent face: face-local linear
-                  // reconstruction (identical from both adjacent cells and
-                  // summing exactly to the parent face over its quadrants).
-                  std::array<std::size_t, 3> face = cell;
-                  if (position == 1) {
-                    face[d] += 1U;
-                  }
-                  field_value = parent[d].value(face) + parent[d].slope(face, t1) * y1 +
-                      parent[d].slope(face, t2) * y2;
-                }
-                std::array<std::size_t, 3> c{};
-                c[d] = 2U * (cell[d] - block[d] * half[d]) + static_cast<std::size_t>(position + 1);
-                c[t1] = 2U * (cell[t1] - block[t1] * half[t1]) + static_cast<std::size_t>(q1);
-                c[t2] = 2U * (cell[t2] - block[t2] * half[t2]) + static_cast<std::size_t>(q2);
-                values[faceIndex(child.geometry(), d, c[0], c[1], c[2])] = field_value * fine_area;
-              }
-            }
+          for (std::size_t q = 0; q < 4U; ++q) {
+            const double s1 = (q & 1U) != 0U ? 1.0 : -1.0;
+            const double s2 = (q >> 1U) != 0U ? 1.0 : -1.0;
+            std::array<std::size_t, 3> c{};
+            c[t1] = 2U * (cell[t1] - block[t1] * half[t1]) + (q & 1U);
+            c[t2] = 2U * (cell[t2] - block[t2] * half[t2]) + (q >> 1U);
+            const std::size_t base = 2U * (cell[d] - block[d] * half[d]);
+            c[d] = base;
+            values[faceIndex(child.geometry(), d, c[0], c[1], c[2])] = boundary[d][0][q];
+            c[d] = base + 2U;
+            values[faceIndex(child.geometry(), d, c[0], c[1], c[2])] = boundary[d][1][q];
+            c[d] = base + 1U;
+            values[faceIndex(child.geometry(), d, c[0], c[1], c[2])] =
+                0.5 * (boundary[d][0][q] + boundary[d][1][q]) - (q0 + q1 * s1 + q2 * s2);
           }
         }
       }
     }
   }
-  for (std::size_t block = 0; block < 8U; ++block) {
-    const MhdFaceFluxStorage& child = staged[block];
-    const double normalizer = magneticDivergenceNormalizer(child.geometry(), child.fluxX(),
-                                                           child.fluxY(), child.fluxZ());
-    result.max_cell_divergence_residual = std::max(
-        result.max_cell_divergence_residual,
-        maxNormalizedFaceDivergence(child.geometry(), child.fluxX(), child.fluxY(), child.fluxZ(),
-                                    normalizer));
+  if (!failure.empty()) {
+    result.detail = std::move(failure);
+    return result;
   }
-  result.ok = result.max_cell_divergence_residual <= divergence_tolerance;
+  MhdNormativeDivergence check{};
+  for (std::size_t block = 0; block < 8U; ++block) {
+    const MhdFaceFluxStorage& child = children[block];
+    accumulateNormativeDivergence(child.geometry(), child.fluxX(), child.fluxY(), child.fluxZ(),
+                                  b_ref, check);
+  }
+  result.max_cell_divergence_residual = check.max_normalized;
+  result.ok = check.within(divergence_tolerance);
   if (!result.ok) {
     std::ostringstream stream;
     stream << "ratio-two prolongation exceeded the divergence tolerance (residual="
-           << result.max_cell_divergence_residual << ", tolerance=" << divergence_tolerance << ')';
+           << result.max_cell_divergence_residual << ", non-finite cells=" << check.nonfinite
+           << ", tolerance=" << divergence_tolerance << ')';
     result.detail = stream.str();
-    return result;
-  }
-  for (std::size_t block = 0; block < 8U; ++block) {
-    children[block] = std::move(staged[block]);
   }
   return result;
 }

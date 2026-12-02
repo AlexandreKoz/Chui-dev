@@ -258,13 +258,29 @@ struct MhdLevelMemoryPlan {
   // MhdLevelStepper::planMemory): fixed send + receive pools, wire-byte
   // staging and the bounded reduction buffers, all simultaneously live.
   std::uint64_t communication_pool_bytes = 0U;
+  // Pass 09 (M07-07): MHD phase-resident trial images owned OUTSIDE the
+  // stepper but co-resident with it (bridge gas staging, ...), supplied by
+  // their owner through MhdResourceLimits; part of the MP02 live set, never
+  // charged twice to the governor (their owner holds the lease).
+  std::uint64_t external_phase_resident_bytes = 0U;
+  // Pass 09 (M07-07): cells of the SMALLEST concurrently active batch (the
+  // denominator of the batch scratch: scratch is never diluted over cells
+  // that are not in the active batch).
+  std::uint64_t batch_active_cells = 0U;
   [[nodiscard]] std::uint64_t phasePlusScratchBytes() const noexcept {
-    return level_resident_bytes + batch_scratch_bytes;
+    return level_resident_bytes + external_phase_resident_bytes + batch_scratch_bytes;
   }
+  // MP02 measure: level-resident images (stepper + external) per local cell
+  // (every local cell is active in a synchronized interval) PLUS the batch
+  // scratch per cell of the active batch.
   [[nodiscard]] double bytesPerActiveCell() const noexcept {
-    return active_cells == 0U ? 0.0
-                              : static_cast<double>(phasePlusScratchBytes()) /
-            static_cast<double>(active_cells);
+    if (active_cells == 0U) {
+      return 0.0;
+    }
+    const double resident = static_cast<double>(level_resident_bytes + external_phase_resident_bytes) /
+        static_cast<double>(active_cells);
+    const std::uint64_t batch_cells = batch_active_cells == 0U ? active_cells : batch_active_cells;
+    return resident + static_cast<double>(batch_scratch_bytes) / static_cast<double>(batch_cells);
   }
 };
 

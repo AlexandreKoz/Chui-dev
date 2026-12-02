@@ -291,11 +291,22 @@ void ModuleSidecarRegistry::clear() noexcept {
 }
 
 void ModuleSidecarRegistry::erase(std::string_view module_name) {
-  m_sidecars.erase(std::string(module_name));
+  // Heterogeneous find + iterator erase: no temporary key allocation.
+  const auto it = m_sidecars.find(module_name);
+  if (it != m_sidecars.end()) {
+    m_sidecars.erase(it);
+  }
+}
+
+std::uint64_t moduleSidecarBlockOwnedBytes(const ModuleSidecarBlock& block) noexcept {
+  return static_cast<std::uint64_t>(sizeof(ModuleSidecarBlock)) +
+      static_cast<std::uint64_t>(block.module_name.capacity()) +
+      static_cast<std::uint64_t>(block.payload.capacity()) +
+      static_cast<std::uint64_t>(block.particle_id_by_row.capacity()) * sizeof(std::uint64_t);
 }
 
 const ModuleSidecarBlock* ModuleSidecarRegistry::find(std::string_view module_name) const {
-  const auto it = m_sidecars.find(std::string(module_name));
+  const auto it = m_sidecars.find(module_name);
   if (it == m_sidecars.end()) {
     return nullptr;
   }

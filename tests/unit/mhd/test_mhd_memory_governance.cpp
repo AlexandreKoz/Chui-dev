@@ -37,10 +37,10 @@ void testAdmissionRejectsBeforeMutation() {
   level.initialize([](std::array<double, 3>) { return GasPrimitive{}; }, {0.1, 0.0, 0.0}, {}, 1.0,
                    k_mhd_gamma_default);
   const double rho = level.cellValue(0, {3, 3, 3});
-  MhdLevelStepper stepper = level.makeStepper(MhdNumericsPolicy{});
   cosmosim::core::MemoryGovernorPolicy policy{};
   policy.hard_limit_bytes = 1024U * 1024U;  // far below one 16^3 workspace set
-  cosmosim::core::MemoryGovernor governor(policy);
+  cosmosim::core::MemoryGovernor governor(policy);  // pass 09: outlives the stepper
+  MhdLevelStepper stepper = level.makeStepper(MhdNumericsPolicy{});
   expectMemoryError([&]() { stepper.admitMemory(governor, {}); });
   CHUI_REQUIRE(!stepper.memoryAdmitted());
   CHUI_REQUIRE(governor.snapshot().reserved_bytes == 0U);
@@ -55,10 +55,10 @@ void testAdmittedCapacityAndModeGuard() {
                   cosmosim::mhd::test::periodicDomain());
   level.initialize([](std::array<double, 3>) { return GasPrimitive{}; }, {0.1, 0.0, 0.0}, {}, 1.0,
                    k_mhd_gamma_default);
-  MhdLevelStepper stepper = level.makeStepper(MhdNumericsPolicy{});
   cosmosim::core::MemoryGovernorPolicy policy{};
   policy.hard_limit_bytes = 512ULL * 1024ULL * 1024ULL;
-  cosmosim::core::MemoryGovernor governor(policy);
+  cosmosim::core::MemoryGovernor governor(policy);  // pass 09: outlives the stepper
+  MhdLevelStepper stepper = level.makeStepper(MhdNumericsPolicy{});
   MhdResourceLimits limits{};
   limits.scratch_bytes_per_active_cell = 600U;  // 16^3 PPM is ~484 B/cell
   stepper.admitMemory(governor, {}, limits);

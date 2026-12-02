@@ -95,6 +95,44 @@ class MhdEmfRegister {
   bool m_declared = false;
 };
 
+// Pass 09 (M07-01/F2): boundary authority of one parent-patch plane in a
+// COMPOSITE constrained prolongation. Plane index = 2 * axis + side
+// (side 0 = lower, 1 = upper).
+enum class MhdProlongationFaceMode : std::uint8_t {
+  // Face-local linear split from MC-limited in-plane slopes of the parent face
+  // field (slope zero at the patch edge). Deterministic from the plane data
+  // alone, so two same-level parents refining together that share the
+  // identical plane rectangle produce identical subfaces.
+  kInPlaneSlopes = 0,
+  // Piecewise-constant split Phi/4 (coordinated fallback).
+  kConstant = 1,
+  // Existing fine authority: subfaces of an already refined neighbour are
+  // prescribed per coarse face (mask) and never reconstructed.
+  kPrescribed = 2,
+};
+
+struct MhdProlongationPlaneConstraint {
+  MhdProlongationFaceMode mode = MhdProlongationFaceMode::kInPlaneSlopes;
+  // Prescribed fine authority (any mode; kPrescribed = mask present and the
+  // remaining faces split by in-plane slopes; kConstant = remaining faces
+  // split piecewise-constantly). A masked face is ALWAYS prescribed.
+  // Plane lattice (t1 = axis+1, t2 = axis+2 cyclic):
+  // prescribed_mask[a + n_t1 * b] != 0 marks coarse face (a, b) prescribed;
+  // prescribed_flux[(2a+q1) + 2 n_t1 (2b+q2)] is the fine subface flux.
+  // Faces without the mask bit use the in-plane slope split.
+  std::vector<std::uint8_t> prescribed_mask;
+  std::vector<double> prescribed_flux;
+};
+
+struct MhdProlongationConstraints {
+  std::array<MhdProlongationPlaneConstraint, 6> planes{};
+  // Fallback: parent faces INSIDE the patch use the constant split.
+  bool zero_interior_slopes = false;
+  // Run-wide B_ref of the normative divergence measure (REF G03); a negative
+  // value means "derive from the parent patch" (standalone use).
+  double b_ref = -1.0;
+};
+
 // Ratio-two AMR magnetic transfer and reflux-curl (sections 7.2-7.3).
 //
 // Child layout: a parent patch of (nx, ny, nz) cells (all even) is covered by
@@ -143,6 +181,36 @@ class MhdAmrSynchronizer {
                                           std::array<MhdFaceFluxStorage, 8>& children,
                                           double divergence_tolerance = 1.0e-12,
                                           bool zero_slopes = false);
+
+  // Pass 09 (M07-01, M07-02, F2): COMPOSITE constrained ratio-two
+  // prolongation (Toth & Roe 2002 in exact flux form).
+  //   1. The 24 fine boundary subfaces of every parent cell are fixed first:
+  //      faces inside the patch by the face-local limited split (or constant
+  //      when zero_interior_slopes), faces on the six patch planes by the
+  //      plane constraint (prescribed fine authority, in-plane slopes or
+  //      constant). Prescribed subfaces must sum to the parent face within the
+  //      divergence tolerance, otherwise the transfer fails.
+  //   2. The 12 interior fine faces solve the 8 fine-cell flux balances. With
+  //      s_x,s_y,s_z = +-1 the fine-cell signs, P_d = (F_d+ - F_d-)/2 and
+  //      Q_d = (F_d+ + F_d-)/2 - u_d expanded in the multilinear basis of the
+  //      two transverse signs, the balances are (indices cyclic)
+  //        q0_d = -(p2_{d+1} + p1_{d+2}),
+  //        q1_d + q2_{d+1} = -p12_{d+2},   q12_x + q12_y + q12_z = 0,
+  //      plus p0_x + p0_y + p0_z = 0 (parent cell divergence). The five free
+  //      circulation modes are fixed by the symmetric minimum-norm choice
+  //      q1_d = q2_{d+1} = -p12_{d+2}/2, q12_d = 0 (Toth & Roe's choice). For
+  //      face-linear boundary data p12 = 0 and the result reduces EXACTLY to
+  //      the Balsara (2001) solenoidal polynomial used before pass 09; in flux
+  //      form the aspect ratio never enters, so anisotropic cells are exact.
+  //   3. Streaming normative divergence check of every fine cell (no
+  //      cell-sized scratch). Children are written IN PLACE (resized only when
+  //      their geometry differs): on failure their content is unspecified, so
+  //      callers pass candidate scratch, never authoritative storage.
+  static TransferResult prolongFaceFluxesConstrained(
+      const MhdPatchGeometry& parent_geometry, std::span<const double> parent_phi_x,
+      std::span<const double> parent_phi_y, std::span<const double> parent_phi_z,
+      const MhdProlongationConstraints& constraints,
+      std::array<MhdFaceFluxStorage, 8>& children, double divergence_tolerance = 1.0e-12);
 
   // Transactional gas + magnetic prolongation. Gas mass, momentum and metals
   // are copied piecewise-constant (exactly conservative). Total energy is

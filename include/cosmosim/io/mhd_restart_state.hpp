@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -86,7 +87,38 @@ void writeMhdRestartGroup(std::int64_t hdf5_file,
 // discrete divergence <= tolerance). Throws std::runtime_error with the prefix
 // MHD_RESTART_SCHEMA_MISMATCH; the caller swaps the result into
 // SimulationState only after every other restart group has also validated.
-[[nodiscard]] core::MagneticFaceSoa readMhdRestartGroup(std::int64_t hdf5_file,
+[[nodiscard]] // Pass 09 (M07-03): rank-agreed layout of ONE shared collective single-file
+// face-flux group (computed by the caller with exclusive scans and global
+// reductions on every rank, zero-work ranks included).
+struct MhdFaceFluxCollectiveLayout {
+  bool valid = false;
+  std::uint64_t global_patches = 0U;
+  std::uint64_t patch_offset = 0U;                 // exclusive scan of local patch counts
+  std::array<std::uint64_t, 3> global_faces{};     // per axis
+  std::array<std::uint64_t, 3> face_offset{};      // exclusive scan per axis
+  std::uint64_t max_local_patches = 0U;            // uniform collective-call counts
+  std::array<std::uint64_t, 3> max_local_faces{};
+  bool terminal_owner = false;                     // exactly one rank (the last)
+};
+
+// Collective single-file writer of the optional /MHD/FaceFlux group
+// (Parallel HDF5, MPI-IO collective transfers). Every rank calls it with the
+// SAME metadata (run-wide provider SHA, global divergence, epoch) and the
+// SAME global extents: datasets are created once with global shapes, each
+// rank writes the disjoint hyperslab [patch_offset, patch_offset + local) of
+// the patch table and [face_offset, face_offset + local) of each flux lane;
+// face_offset_* hold GLOBAL exclusive offsets (local offset + face_offset)
+// and the terminal entry is written by the single terminal owner. Writes are
+// issued in <= 8 MiB pieces with a rank-uniform call count (empty ranks
+// select none). Each rank then reads its own hyperslabs back and compares
+// them bitwise before returning (bounded readback). Without MPI-enabled
+// Parallel HDF5 it throws before touching the file.
+void writeMhdFaceFluxGroupCollective(std::int64_t hdf5_file, const core::MagneticFaceSoa& faces,
+                                     const MhdRestartGroupMetadata& metadata,
+                                     const MhdFaceFluxCollectiveLayout& layout,
+                                     std::string_view group_path = "/MHD/FaceFlux");
+
+core::MagneticFaceSoa readMhdRestartGroup(std::int64_t hdf5_file,
                                                         const MhdRestartExpectation& expected,
                                                         MhdRestartGroupMetadata* metadata_out,
                                                         std::string_view group_path = "/state/mhd");
@@ -105,6 +137,11 @@ void writeMhdRestartGroup(std::int64_t hdf5_file,
 // caller's (MhdRuntimeBridge) responsibility.
 inline constexpr std::string_view k_mhd_face_flux_ic_contract = "chui_mhd_face_flux_ic_v1";
 
+// Pass 09 (M07-04): METADATA-ONLY probe. Opens the group, validates the
+// contract/units attributes and the extent, rank and element type of every
+// table and flux dataset WITHOUT reading any array: patch_count is the
+// patch_id extent, total_faces the sum of the three flux extents. Nothing
+// proportional to the table is allocated.
 struct MhdFaceFluxIcProbe {
   std::uint64_t patch_count = 0U;
   std::uint64_t total_faces = 0U;
@@ -113,10 +150,35 @@ struct MhdFaceFluxIcProbe {
 
 [[nodiscard]] MhdFaceFluxIcProbe probeMhdFaceFluxInitialConditions(const std::string& path);
 
-// Records of `wanted_patch_ids` (any order, unique) in that order; a wanted id
-// absent from the file throws. `expected` pins contract, provider SHA, a_init.
+// Expected identity and geometry of one wanted leaf (from the live gas
+// hierarchy), validated against the table row BEFORE its lanes are sized.
+struct MhdIcExpectedPatch {
+  std::uint64_t patch_id = 0U;
+  std::uint64_t geometry_generation = 0U;
+  std::int32_t level = 0;
+  std::array<std::uint32_t, 3> cells{};
+  std::array<double, 3> origin_comoving{};
+  std::array<double, 3> width_comoving{};
+};
+
+// Pass 09 (M07-04/M07-05): bounded, fail-closed selective reader.
+//  * patch_id is scanned in <= k_mhd_restart_chunk_bytes hyperslabs against
+//    the sorted wanted ids (no O(P) table, no O(P) index); a wanted id found
+//    twice (duplicate) or not at all (missing) throws;
+//  * only the selected rows of the eight metadata datasets are read (row
+//    hyperslabs); offsets[0] == 0, offsets[r+1] - offsets[r] == face count of
+//    the row's dims, and offsets[P] == flux extent are checked (together with
+//    the caller's collective coverage check sum(wanted) == patch_count every
+//    row of the table is verified by exactly one rank);
+//  * level, dims, origin, widths and generation must equal the expectation
+//    before any face lane is sized; lanes are sized exactly once;
+//  * every face value is checked finite while streamed (8 MiB hyperslabs);
+//  * the NORMATIVE per-cell divergence (REF G03) uses `reference_field`
+//    (run-wide B_ref; < 0 = per patch) and expected.divergence_tolerance.
+// `table_patch_count` receives the table extent for the coverage proof.
 [[nodiscard]] core::MagneticFaceSoa readMhdFaceFluxInitialConditions(
     const std::string& path, const MhdRestartExpectation& expected,
-    std::span<const std::uint64_t> wanted_patch_ids);
+    std::span<const MhdIcExpectedPatch> wanted, double reference_field,
+    std::uint64_t* table_patch_count);
 
 }  // namespace cosmosim::io

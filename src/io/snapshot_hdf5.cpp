@@ -1382,8 +1382,24 @@ void writeScienceSnapshotHdf5(
       face_metadata.divergence_max_norm = state.magnetic_faces.divergence_max_normalized;
       face_metadata.scale_factor = a_snapshot;
       face_metadata.allow_empty_rank = true;
-      io::writeMhdRestartGroup(static_cast<std::int64_t>(file.get()), state.magnetic_faces,
-                               face_metadata, "/MHD/FaceFlux");
+      if (payload.collective_single_file) {
+        // Pass 09 (M07-03): ONE shared group with global extents, disjoint
+        // rank hyperslabs, global offsets and rank-agreed attributes; the
+        // rank-local restart codec is never used on a shared file.
+        if (!payload.mhd_face_flux_layout.valid) {
+          throw std::runtime_error(
+              "collective /MHD/FaceFlux output requires the rank-agreed face-flux layout");
+        }
+        face_metadata.coefficient_table_sha256 = payload.mhd_coefficient_table_sha256;
+        face_metadata.divergence_max_norm = payload.mhd_divergence_max_norm;
+        face_metadata.allow_empty_rank = false;
+        io::writeMhdFaceFluxGroupCollective(static_cast<std::int64_t>(file.get()),
+                                            state.magnetic_faces, face_metadata,
+                                            payload.mhd_face_flux_layout, "/MHD/FaceFlux");
+      } else {
+        io::writeMhdRestartGroup(static_cast<std::int64_t>(file.get()), state.magnetic_faces,
+                                 face_metadata, "/MHD/FaceFlux");
+      }
     }
   }
   // Continuation (F04): radiation science export. Every RT-enabled science
