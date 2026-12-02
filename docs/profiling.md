@@ -587,3 +587,19 @@ nothing here is a measured throughput, roofline or frontier.
   RSS-minus-governor accounting delta per interval as JSON. Not executed.
 * Still missing: per-peer MPI wait time, per-phase/per-class HWM breakdown
   inside an interval, OpenMP thread-count determinism audit.
+
+## CHUI-RT-BH-AGN-REF-v1 + RMHD corrective pass 02 (source only; NOT RUN, no measurements)
+
+* Driver `bench/bench_rmhd_source_exchange.cpp` (`bench_rmhd_source_exchange [n]`): AGN radiation source
+  planning+filling versus kernel radius (prints exact planned recipients and deposit bytes = recipients × groups ×
+  `sizeof(RadiationSourceDeposit)`), and the grey exchange on magnetized gas (cell updates/s, Newton iterations, RT
+  interval workspace bytes next to face-flux bytes). Later ladder: 32³/64³/128³ desktop, 2/4/8-rank strong/weak
+  scaling with clustered sources and an empty rank (execution campaign).
+* New counters in reports: `AgnInjectionReport::{held_overlap, held_unresolved, replay_skipped,
+  max_unresolved_mass_fraction, max_jet_effective_velocity_code, jet_mass_injected_code}`,
+  `RtBhAgnEpochReport::{agn_sources, agn_receipts, thermodynamic_refreshed_rows, rmhd_magnetic_energy_comoving}`,
+  `RadiationIntervalReport::emitted_physical_comoving_energy`.
+* Scale laws (source-derived, not measured): deposits = Σ_sources positive-weight recipient cells × positive groups;
+  RT interval workspace = `radiationIntervalWorkspaceBytes` (now 9 doubles/group scratch + per-record volume table);
+  RMHD joint peak = RT canonical 32 G N + MHD face flux 8 (N_fx+N_fy+N_fz) + RT interval workspace + MHD persistent
+  stepper leases, all admitted by the one MemoryGovernor (`chui_rmhd_integration_specification_v01.md` §11).

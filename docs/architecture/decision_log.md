@@ -1442,3 +1442,35 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
 - Reproducibility impact: RT photochemistry and CR kernel results change (bug fixes); grey RT and
   non-RT runs unchanged except reordering-free arithmetic of the low-storage PD-ARS identity
   (round-off level differences possible).
+
+## 2026-12-02 — CHUI RT/BH/AGN + RMHD corrective pass 02 (source only, NOT RUN)
+
+- D-p02-1 (A01): legacy-only BH keys dumped only for the legacy engine (reference decks round-trip; legacy bytes unchanged).
+- D-p02-2 (A02): one radiation–matter capability matrix (`rtMatterCouplingCapability`); constant opacity grey-only;
+  runtime coupling derived from it.
+- D-p02-3 (A03/A04): BH merger retirement is an authoritative population event (StepContext sink, collective
+  exactly-once expected-ID shard update, retired-ID lineage block keeps IDs occupied); seeds born at the committed epoch.
+- D-p02-4 (A07/A09): source events use immutable quotes and owner-side donor images; receipts after the collective RT
+  commit; replay cursors persist in `chui_bh_engine_v1` schema 2. `SourceTransactionBatch` gains independent donor
+  closure, element/angular-momentum checks and a no-allocation commit.
+- D-p02-5 (A05/A06/A11/A14): AGN channels staged thermal→kick→jet→wind with the kick–jet cross term; at most one
+  momentum-carrying source per cell and interval (interval-rotated hash priority); mass-loaded releases boosted with the
+  post-kick BH velocity (budget E_rest + P²/2M'); explicit jet models; coarsest-width adequacy feeding the regrid's
+  forced-refinement path. Reproducibility: AGN trajectories change (bug fixes).
+- D-p02-6 (A08/D05): RSLA donor credit (ĉ/c); accepted-path stage-weighted boundary ledger; invariant gate before the
+  commit vote.
+- D-p02-7 (R02): RT gas work lanes carry the total-energy increment; thermal recovery `ρu₀ + ΔE − (p₀·Δp+|Δp|²/2)/ρ`.
+  Round-off-level trajectory change for grey RT; avoids cancellation for cold high-Mach gas.
+- D-p02-8 (R01/R08/R09): combined RMHD profile `rt_rmhd_coupling=ideal_reference` (normative extension
+  `chui_rmhd_integration_specification_v01.md`; standalone MHD spec untouched); restart `cosmosim_restart_v28`;
+  capability-table schema dispatch.
+- Dependency directions: `physics/black_hole/bh_lifecycle` (physics → core only); radiation sources use the physics
+  support exchange (pre-existing radiation → physics dependency); workflows bridge → mhd adapter (workflows already
+  link mhd). No core dependency inversion.
+- Public interface changes (`include/cosmosim/**`): `radiation_sources.hpp` (buildAgnRadiationSources replaced by
+  plan/fill/receipt; stellar routing), `radiation_stellar_sources.hpp` (buildStellarRadiationSources replaced by
+  buildStellarEmissionRequests; integratedPhotons), `source_transaction.hpp` (DonorImage, donorImageCloses, providers,
+  touchedRows), `bh_engine_state.hpp` (schema 2), `bh_lifecycle.hpp` (new), `bh_neighborhood.hpp` (32 parameter slots,
+  4 rounds), `agn_injection.hpp` (report fields), `config_rt_bh_agn.hpp` (3 enums, capability matrix),
+  `time_integration.hpp` (`retired_particle_ids`), `io/restart_checkpoint.hpp` (v28 API), `source_runtime.hpp`
+  (`agnRefinementRequestPoints`). Migration notes: `chui_rt_bh_agn_compatibility_amendment_v02.md`.

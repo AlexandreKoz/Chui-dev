@@ -1308,3 +1308,15 @@ per-finding ledger (M07-01..13, M08-01..04). Still open after pass 09:
   numerical-dissipation vs Joule-heating budget split.
 * P1 — M07-13 BP02/03/06-09 harnesses, per-phase HWM, MPI wait / imbalance telemetry.
 * P1 — post-migration magnetic shared-face acceptance inside a migration rollback.
+
+### RT/BH/AGN + RMHD corrective pass 02 (2026-12-02, source only, NOT_RUN)
+
+Per-ID dispositions: `docs/architecture/chui_rt_bh_agn_implementation_pass02_status.md`. Still open after pass 02
+(selected; full list in the ledger):
+* Photoionization admission (N03 joint recombination stage) — FAIL_CLOSED; stellar RT therefore unreachable.
+* Distributed halo seeding, cross-rank mergers and DF backgrounds — FAIL_CLOSED for >1 rank.
+* Strang-symmetric MHD↔RT coupling and combined recursive subcycling — not implemented (first-order split).
+* AGN magnetic CT injection (R07), resolved nozzle, P1 spin/disk/BZ/binary production paths, ray/VET runtime
+  backends, hard X-ray/dust coupling, GPU RT backend — not implemented / refused.
+* New BH science-snapshot fields and v28 HDF5 round-trip/corruption tests — not authored.
+* RT topology global metadata discovery O(global patches) per rank (D04) — scalability gate.

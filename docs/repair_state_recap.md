@@ -2713,3 +2713,8 @@ real-MPI stepper test, governed admission / fault-injection / R-UCT test
 source and the MP05 plateau harness. Still fail-closed: dynamic regrid and
 migration, Part-2 sources, observables, linear-response neutrinos, imported
 face-flux IC. Details: `docs/architecture/chui_mhd_implementation_pass05_status.md`.
+
+RT/BH/AGN + RMHD corrective pass 02 (2026-12-02, base 7696146, branch claude/upbeat-newton-d2usix; source only,
+NOT compiled, NOT run): A01/A02/A03/A04/A05/A06/A07/A08/A09/A10/A11/A14/A15 and D01/D02/D03/D04/D05/D06 repaired at
+source level; combined ideal RMHD reference profile with restart v28 and joint regrid acceptance; see
+`docs/architecture/chui_rt_bh_agn_implementation_pass02_status.md` for dispositions and remaining gaps.

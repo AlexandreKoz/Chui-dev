@@ -681,3 +681,25 @@ no dataset changed. Observables publication (A05-10): `<stem>_observables_owner.
 (`config_hash = ...`) claims an output directory for one run configuration; members, the
 generation directory, the manifest and the output directory are fsynced before the manifest
 switch on POSIX (power-loss durable); elsewhere the guarantee is process-crash recovery only.
+
+## CHUI-RT-BH-AGN-REF-v1 + RMHD corrective pass 02 (source only, NOT RUN)
+
+* **Restart `cosmosim_restart_v28`** (new, R08) = v25 layout + `/state/mhd` (byte-identical to the v26 group) +
+  `/state/radiation` (byte-identical to the v27 group, radiation group schema 1). Written only for the combined
+  radiation–MHD profile (`physics.rt_rmhd_coupling = ideal_reference`): run-wide magnetic schema selection AND an
+  initialized radiation identity. The canonical payload digest includes both groups (the existing independent MHD and
+  radiation digest terms). v25/v26/v27 layouts, digests and selection rules are unchanged. Reader/verifier dispatch
+  uses the capability table (`restartSchemaHasMhd`: v26, v28; `restartSchemaHasRadiation`: v27, v28) instead of
+  exact-version tests; a group present in a schema without that capability, or missing from a schema with it, is
+  refused (`MHD_RESTART_SCHEMA_MISMATCH` / `RT_RESTART_SCHEMA_MISMATCH`).
+* **`chui_bh_engine_v1` module schema 2** (particle-indexed, stride `sizeof(BlackHoleEngineRecord)`): schema-1 rows
+  plus appended `birth_time_code`, `birth_scale_factor`, `cumulative_rt_delivered_energy_code`,
+  `radiation_emission_cursor`, `mechanical_event_cursor`, `schema2_reserved` (cursor = 1 + last committed interval;
+  0 = none). Schema-1 blocks (stride `k_bh_engine_record_v1_bytes`) are read and zero-extended; the store writes
+  schema 2. No schema-1 field changed offset or meaning.
+* **`chui_bh_retired_ids_v1`** (new, whole-block module sidecar, schema 1): sorted unique uint64 particle IDs retired
+  by BH mergers on this rank (lineage; never reused by the ID registry). Persisted by the existing module-block
+  checkpoint path.
+* Science snapshots: `/Radiation/Moments` (chui_rt_science_moments_v1) and the MHD science fields are written
+  independently and coexist in combined runs; neither is restart authority. New BH science fields (pending/receipted
+  energies, cursors, birth epoch, lineage) are NOT exported in pass 02 (gap N05, ledger).

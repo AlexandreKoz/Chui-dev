@@ -1058,3 +1058,35 @@ Ledger: `docs/architecture/chui_extended_physics_corrective_pass04_state.md`.
 | `unit_neutrino_methods` | restore refusals (zero amplitude, NaN ratio, decreasing a/s, negative multiplier, identity mismatch, missing initial row) leave live state unchanged; schema-2 round trip | A02-02 |
 | `unit_extended_physics_config` | `observables.max_product_mib` refusal; neutrino hook + focused zoom refusal | A01-02, A01-08 |
 | `unit_cosmic_ray_transport` | bin realizability, exact out-of-range slope reconstruction, spectral two-moment per-bin conservation, momentum-dependent diffusion ordering, momentum remap ledger and drift preservation, 32 GiB canonical arithmetic | A01-12 |
+
+## CHUI-RT-BH-AGN-REF-v1 + RMHD corrective pass 02 (sources written, NOT RUN)
+
+New registered sources: `unit_rt_bh_agn_pass02` (labels `rt_bh_agn unit`), `unit_rmhd_integration`
+(labels `rmhd rt_bh_agn unit`); updated `unit_rt_bh_agn_config` (A11 jet models). Benchmark driver
+`bench_rmhd_source_exchange` (no performance claim). Decks: `configs/rmhd/*.param.txt`.
+
+Future commands (execution campaign only; verify preset names first):
+
+```bash
+cmake --preset cpu-only-debug
+cmake --build --preset build-cpu-debug
+ctest --preset test-cpu-debug -L rt_bh_agn --output-on-failure
+ctest --preset test-cpu-debug -L rmhd --output-on-failure
+cmake --preset hdf5-debug
+cmake --build --preset build-hdf5-debug
+ctest --preset test-hdf5-debug -L rt_bh_agn --output-on-failure
+cmake --preset mpi-hdf5-fftw-debug
+cmake --build --preset build-mpi-hdf5-fftw-debug
+ctest --preset test-mpi-hdf5-fftw-debug -L rt_bh_agn --output-on-failure
+```
+
+Acceptance discriminators (exact invariants at fp64 unless stated): A01 normalized parse→dump→reload identity per
+model; A02 no transparent ionizing/constant pairing; A07 pending budget unchanged until receipt, deposit integral ==
+quoted energy (1e-12), replay quotes nothing; A08 moment credit == (ĉ/c) × physical emission; D05 boundary ledger ==
+actual energy loss (1e-12, pass 01 gave 2×); D06 width change detected; A09 overdraw/stale/replay/element refusals
+leave state unchanged; N03 knot-exact photon integral; R02 cold high-Mach (K/U ~ 4.5e8) thermal positivity and
+`E_gas + (c/ĉ)E_rad` closure ≤ 1e-9 with face flux bit-identical; R03 zero-radiation identity and radiation-pressure
+momentum closure ≤ 1e-9. The 1e-9 interval gate is provisional (master §8: ≤ 1e-9 cumulative ledger), fixed before
+execution. Not yet authored (ledger rows): radiative MHD shock with radiation feedback, radiation-modified
+magnetosonic wave with analytic dispersion, 2/4-rank deposition equivalence, joint regrid/restart v28 HDF5 round trip
+and corruption cases, AGN overlap/recoil integration fixtures. No validation claim is made.
