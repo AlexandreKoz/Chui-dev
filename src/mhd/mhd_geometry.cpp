@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <sstream>
 
 namespace cosmosim::mhd {
@@ -141,16 +142,132 @@ double maxNormalizedFaceDivergence(const MhdPatchGeometry& geometry,
                                    std::span<const double> phi_y,
                                    std::span<const double> phi_z,
                                    double normalizer) {
-  const std::vector<double> divergence =
-      faceFluxDivergence(geometry, phi_x, phi_y, phi_z);
+  constexpr double k_inf = std::numeric_limits<double>::infinity();
+  if (phi_x.size() != geometry.faceCountX() || phi_y.size() != geometry.faceCountY() ||
+      phi_z.size() != geometry.faceCountZ()) {
+    return k_inf;
+  }
   double max_abs = 0.0;
-  for (const double value : divergence) {
-    max_abs = std::max(max_abs, std::abs(value));
+  for (std::size_t k = 0; k < geometry.nz; ++k) {
+    for (std::size_t j = 0; j < geometry.ny; ++j) {
+      for (std::size_t i = 0; i < geometry.nx; ++i) {
+        const double value = (phi_x[geometry.faceIndexX(i + 1U, j, k)] -
+                              phi_x[geometry.faceIndexX(i, j, k)]) +
+            (phi_y[geometry.faceIndexY(i, j + 1U, k)] - phi_y[geometry.faceIndexY(i, j, k)]) +
+            (phi_z[geometry.faceIndexZ(i, j, k + 1U)] - phi_z[geometry.faceIndexZ(i, j, k)]);
+        if (!std::isfinite(value)) {
+          return k_inf;  // NaN/Inf never passes a tolerance comparison
+        }
+        max_abs = std::max(max_abs, std::abs(value));
+      }
+    }
   }
   if (!(normalizer > 0.0) || !std::isfinite(normalizer)) {
-    return max_abs > 0.0 ? std::numeric_limits<double>::infinity() : 0.0;
+    return max_abs > 0.0 || !std::isfinite(normalizer) ? k_inf : 0.0;
   }
   return max_abs / normalizer;
+}
+
+void MhdNormativeDivergence::merge(const MhdNormativeDivergence& other) noexcept {
+  max_normalized = (std::isnan(other.max_normalized) || std::isnan(max_normalized))
+      ? std::numeric_limits<double>::infinity()
+      : std::max(max_normalized, other.max_normalized);
+  sum_squared_normalized += other.sum_squared_normalized;
+  cells += other.cells;
+  nonfinite += other.nonfinite;
+  b_ref = std::max(b_ref, other.b_ref);
+}
+
+double MhdNormativeDivergence::rms() const noexcept {
+  if (nonfinite != 0U) {
+    return std::numeric_limits<double>::infinity();
+  }
+  return cells == 0U ? 0.0 : std::sqrt(sum_squared_normalized / static_cast<double>(cells));
+}
+
+double maxFaceDerivedField(const MhdPatchGeometry& geometry, std::span<const double> phi_x,
+                           std::span<const double> phi_y, std::span<const double> phi_z) noexcept {
+  constexpr double k_inf = std::numeric_limits<double>::infinity();
+  if (phi_x.size() != geometry.faceCountX() || phi_y.size() != geometry.faceCountY() ||
+      phi_z.size() != geometry.faceCountZ()) {
+    return k_inf;
+  }
+  double maximum = 0.0;
+  const std::array<std::span<const double>, 3> lanes{phi_x, phi_y, phi_z};
+  const std::array<double, 3> areas{geometry.faceAreaX(), geometry.faceAreaY(),
+                                    geometry.faceAreaZ()};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    if (!(areas[axis] > 0.0) || !std::isfinite(areas[axis])) {
+      return k_inf;
+    }
+    for (const double value : lanes[axis]) {
+      if (!std::isfinite(value)) {
+        return k_inf;
+      }
+      maximum = std::max(maximum, std::abs(value) / areas[axis]);
+    }
+  }
+  return maximum;
+}
+
+double normativeCellDivergence(const std::array<double, 6>& oriented_faces, double area_ref,
+                               double b_ref) noexcept {
+  constexpr double k_inf = std::numeric_limits<double>::infinity();
+  double net = 0.0;
+  double magnitude = 0.0;
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const double lower = oriented_faces[2U * axis];
+    const double upper = oriented_faces[2U * axis + 1U];
+    if (!std::isfinite(lower) || !std::isfinite(upper)) {
+      return k_inf;
+    }
+    net += upper - lower;
+    magnitude += std::abs(lower) + std::abs(upper);
+  }
+  if (!std::isfinite(net) || !std::isfinite(magnitude) || !(area_ref > 0.0) ||
+      !std::isfinite(area_ref) || !(b_ref >= 0.0) || !std::isfinite(b_ref)) {
+    return k_inf;
+  }
+  const double denominator =
+      std::max({magnitude, b_ref * area_ref, k_mhd_b_zero_regularization_fraction * area_ref});
+  return std::abs(net) / denominator;
+}
+
+void accumulateNormativeDivergence(const MhdPatchGeometry& geometry,
+                                   std::span<const double> phi_x,
+                                   std::span<const double> phi_y,
+                                   std::span<const double> phi_z,
+                                   double b_ref,
+                                   MhdNormativeDivergence& out) noexcept {
+  constexpr double k_inf = std::numeric_limits<double>::infinity();
+  out.b_ref = std::max(out.b_ref, std::isfinite(b_ref) ? b_ref : k_inf);
+  if (phi_x.size() != geometry.faceCountX() || phi_y.size() != geometry.faceCountY() ||
+      phi_z.size() != geometry.faceCountZ()) {
+    out.nonfinite += 1U;
+    out.max_normalized = k_inf;
+    return;
+  }
+  const double area_ref =
+      std::max({geometry.faceAreaX(), geometry.faceAreaY(), geometry.faceAreaZ()});
+  for (std::size_t k = 0; k < geometry.nz; ++k) {
+    for (std::size_t j = 0; j < geometry.ny; ++j) {
+      for (std::size_t i = 0; i < geometry.nx; ++i) {
+        const std::array<double, 6> faces{
+            phi_x[geometry.faceIndexX(i, j, k)], phi_x[geometry.faceIndexX(i + 1U, j, k)],
+            phi_y[geometry.faceIndexY(i, j, k)], phi_y[geometry.faceIndexY(i, j + 1U, k)],
+            phi_z[geometry.faceIndexZ(i, j, k)], phi_z[geometry.faceIndexZ(i, j, k + 1U)]};
+        const double measure = normativeCellDivergence(faces, area_ref, b_ref);
+        out.cells += 1U;
+        if (!std::isfinite(measure)) {
+          out.nonfinite += 1U;
+          out.max_normalized = k_inf;
+          continue;
+        }
+        out.max_normalized = std::max(out.max_normalized, measure);
+        out.sum_squared_normalized += measure * measure;
+      }
+    }
+  }
 }
 
 double faceFluxMagnitudeSum(std::span<const double> phi_x,

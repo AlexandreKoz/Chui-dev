@@ -31,6 +31,7 @@
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/core/units.hpp"
+#include "cosmosim/mhd/mhd_amr.hpp"
 #include "cosmosim/mhd/mhd_level_stepper.hpp"
 #include "cosmosim/mhd/mhd_runtime_adapter.hpp"
 #include "cosmosim/mhd/mhd_transport.hpp"
@@ -44,6 +45,21 @@ struct MhdDomainSpec {
   std::array<double, 3> extent_comoving{};
   core::BoundaryCondition boundary = core::BoundaryCondition::kPeriodic;
 };
+
+// Pass 09 (M07-11): the ONE lattice identity of a magnetic face record
+// (level, integer lattice origin, cells), shared by the directory, regrid,
+// IC import and migration acceptance.
+[[nodiscard]] std::uint64_t magneticLatticeGeneration(
+    std::int32_t level, const std::array<std::int64_t, 3>& origin_cell,
+    const std::array<std::int64_t, 3>& cells) noexcept;
+
+// Pass 09 (M08-04): COLLECTIVE run-wide magnetic migration identity from the
+// configuration (enablement, tolerance) and the run-wide agreed state
+// (provider SHA agreed among ranks holding magnetic patches and delivered to
+// zero-work ranks, run-wide B_ref, lattice origin). Every rank calls it.
+[[nodiscard]] core::AmrMagneticMigrationIdentity agreeMagneticMigrationIdentity(
+    const core::SimulationState& state, const core::SimulationConfig& config,
+    const parallel::MpiContext& mpi);
 
 // MhdHaloTransport on top of the existing bounded MPI byte all-to-all and the
 // MpiContext reductions (no second MPI layer).
@@ -193,6 +209,19 @@ class MhdRuntimeBridge {
       core::SimulationState& state, const amr::ProductionAmrRegridPlan& plan,
       const amr::ProductionAmrRegridIdWindow& window, const amr::ProductionAmrHydroOptions& options,
       double scale_factor);
+  // Pass 09 (M07-01/M07-05): COLLECTIVE acceptance of a magnetized regrid
+  // candidate, called from the collective regrid transaction's accept() on
+  // every rank BEFORE the pre-image is released: rebinds the candidate
+  // hierarchy (global directory, topology, owner plans), proves strict
+  // shared-face / coarse-face consistency (MhdLevelStepper::
+  // validateCanonicalConsistency) and the NORMATIVE run-wide divergence
+  // measure (REF G03 normalizer, finite checks, max + RMS). Any failure on
+  // any rank throws on every rank, so the transaction restores the pre-image.
+  void acceptMagnetizedRegrid(core::SimulationState& state, const MhdDomainSpec& domain);
+  // Pass 09: run-wide B_ref (max face-derived |Phi_f|/A_f) of the bound or
+  // current magnetic state. COLLECTIVE.
+  [[nodiscard]] double runWideReferenceField(const core::SimulationState& state);
+
   // Remote leaves of the bound global directory as AMR descriptors (2:1
   // balance input of the regrid planner on magnetized runs).
   [[nodiscard]] std::vector<amr::PatchDescriptor> remoteLeafDescriptors() const;
@@ -232,6 +261,36 @@ class MhdRuntimeBridge {
   // every local preparation is agreed before each exchange). Admitted before
   // allocation; the lease lives as long as the cache.
   void resolveCompositionNeighbours(const core::SimulationState& state);
+  // Pass 09 (M07-01): one refine operation of the composite constrained
+  // magnetic transfer plan (built collectively BEFORE any mutation).
+  struct CompositeRefineEntry {
+    std::size_t operation = 0U;
+    std::uint64_t parent_id = 0U;
+    std::int32_t level = 0;
+    std::array<std::int64_t, 3> origin_cell{};
+    mhd::MhdPatchGeometry geometry{};
+    mhd::MhdProlongationConstraints constraints{};
+    // Same-level neighbour refining in the SAME plan across each plane with
+    // the identical plane rectangle (partner), or with a different rectangle
+    // (forced constant split on both sides, a symmetric rule).
+    std::array<std::uint64_t, 6> partner_id{};
+    std::array<std::int32_t, 6> partner_owner{};
+    std::array<std::uint8_t, 6> partner_plane{};
+    std::array<bool, 6> has_partner{};
+    std::array<bool, 6> forced_constant{};
+    std::array<bool, 6> demoted{};  // coordinated fallback agreed with the partner
+    bool fallback = false;           // ladder level 1 (zero interior slopes)
+    bool dirty = true;
+  };
+  [[nodiscard]] std::vector<CompositeRefineEntry> planCompositeRefinement(
+      const core::SimulationState& state, const amr::ProductionAmrRegridPlan& plan,
+      double scale_factor, double b_ref, std::array<mhd::MhdFaceFluxStorage, 8>& children,
+      std::vector<double>& delta_m);
+  [[nodiscard]] bool evaluateCompositeRefinement(const core::SimulationState& state,
+                                                 const CompositeRefineEntry& entry, bool fallback,
+                                                 double scale_factor, double b_ref,
+                                                 std::array<mhd::MhdFaceFluxStorage, 8>& children,
+                                                 std::vector<double>& delta_m);
   struct RemoteCellIdentity {
     std::uint64_t patch_id = 0U;
     std::uint64_t cell = 0U;  // linear index inside the remote leaf
@@ -257,6 +316,10 @@ class MhdRuntimeBridge {
   std::vector<mhd::MhdRemotePatchDescriptor> m_remote;
   std::unique_ptr<mhd::MhdLevelStepper> m_stepper;
   std::uint64_t m_fingerprint = 0U;
+  // Pass 09: domain of the last bind (regrid planning rebinds a stale
+  // hierarchy collectively before reading the directory).
+  MhdDomainSpec m_bound_domain{};
+  bool m_has_bound_domain = false;
   // Global wire epoch = digest(canonical global directory) (+) collectively
   // committed rebuild generation (pass 04, M03-01).
   std::uint64_t m_hierarchy_epoch = 0U;

@@ -14,8 +14,6 @@ namespace cosmosim::workflows::internal {
 void RegridPreImage::capture(const core::SimulationState& state, core::MemoryGovernor* governor) {
   if (governor != nullptr) {
     const std::uint64_t bytes = core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state));
-    m_state_baseline_before = bytes;
-    m_process_baseline_before = governor->snapshot().baseline_owned_bytes;
     m_reservation = governor->reserve(core::MemoryClass::kPhaseResident, bytes, "hydro.amr_regrid.collective_preimage");
     m_reservation.commit();
   }
@@ -31,7 +29,7 @@ void RegridPreImage::capture(const core::SimulationState& state, core::MemoryGov
   m_armed = true;
 }
 
-void RegridPreImage::restore(core::SimulationState& state, core::MemoryGovernor* governor) {
+void RegridPreImage::restoreLanes(core::SimulationState& state) {
   if (!m_armed) return;
   state.cells = std::move(m_cells);
   state.gas_cells = std::move(m_gas_cells);
@@ -44,36 +42,52 @@ void RegridPreImage::restore(core::SimulationState& state, core::MemoryGovernor*
   state.radiation = std::move(m_radiation);
   state.bumpCellIndexGeneration();
   m_armed = false;
-  if (governor != nullptr && m_reservation.valid()) {
-    // Reconcile the ACTUAL retained capacity of the restored lanes (copied
-    // vectors need not keep the original capacities).
-    const std::uint64_t restored = core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state));
-    std::uint64_t baseline = m_process_baseline_before;
-    if (restored >= m_state_baseline_before) {
-      baseline = core::checkedMemoryBytesAdd(baseline, restored - m_state_baseline_before, "regrid rollback baseline");
-    } else {
-      baseline -= std::min(baseline, m_state_baseline_before - restored);
-    }
-    m_reservation.release();
-    governor->setBaselineOwnedBytes(baseline);
-  }
 }
 
 void RegridPreImage::release() noexcept {
-  *this = RegridPreImage{};
+  // Lanes first (members after the lease), then the lease.
+  m_cells = core::CellSoa{};
+  m_gas_cells = core::GasCellSidecar{};
+  m_gas_cell_identity = core::GasCellIdentityMap{};
+  m_patches = core::PatchSoa{};
+  m_magnetic_faces = core::MagneticFaceSoa{};
+  m_gas_composition = core::GasCompositionSidecar{};
+  m_pending_flux_registers = core::PendingFluxRegisterStore{};
+  m_amr_temporal_boundary_history = core::AmrTemporalBoundaryHistoryStore{};
+  m_radiation = core::RadiationMomentSoa{};
+  m_armed = false;
+  m_reservation.release();
+}
+
+std::uint64_t ControllerSidecarSnapshot::liveOwnedBytes(const core::SimulationState& state,
+                                                        const std::vector<std::string>& names) noexcept {
+  std::uint64_t bytes = 0U;
+  for (const std::string& name : names) {
+    if (const core::ModuleSidecarBlock* block = state.sidecars.find(name); block != nullptr) {
+      // Exactly the quantity collectSimulationMemoryReport accounts for a
+      // module block (payload + particle-id rows), so the published delta
+      // reconciles the baseline against the same measure.
+      bytes += static_cast<std::uint64_t>(block->payload.capacity()) +
+          static_cast<std::uint64_t>(block->particle_id_by_row.capacity()) * sizeof(std::uint64_t);
+    }
+  }
+  return bytes;
 }
 
 void ControllerSidecarSnapshot::capture(const core::SimulationState& state, const std::vector<std::string>& names,
                                         core::MemoryGovernor* governor) {
-  std::uint64_t bytes = 0U;
+  // Full retained capacity of the copies, measured before anything is copied.
+  std::uint64_t bytes = core::checkedMemoryBytesAdd(
+      0U, static_cast<std::uint64_t>(names.size()) *
+              sizeof(std::pair<std::string, std::optional<core::ModuleSidecarBlock>>),
+      "controller snapshot");
   for (const std::string& name : names) {
-    const core::ModuleSidecarBlock* block = state.sidecars.find(name);
-    bytes = core::checkedMemoryBytesAdd(
-        bytes, core::checkedMemoryBytesAdd(name.size() + sizeof(core::ModuleSidecarBlock),
-                                           block != nullptr ? block->payload.size() : 0U, "controller snapshot"),
-        "controller snapshot");
+    bytes = core::checkedMemoryBytesAdd(bytes, name.capacity() + 1U, "controller snapshot");
+    if (const core::ModuleSidecarBlock* block = state.sidecars.find(name); block != nullptr) {
+      bytes = core::checkedMemoryBytesAdd(bytes, core::moduleSidecarBlockOwnedBytes(*block), "controller snapshot");
+    }
   }
-  if (governor != nullptr && bytes > 0U) {
+  if (governor != nullptr && !names.empty()) {
     m_reservation = governor->reserve(core::MemoryClass::kPhaseResident, bytes, "hydro.amr_regrid.controller_snapshot");
     m_reservation.commit();
   }
@@ -95,11 +109,38 @@ void ControllerSidecarSnapshot::restore(core::SimulationState& state) {
   m_blocks.clear();
 }
 
+void ControllerSidecarSnapshot::release() noexcept {
+  m_blocks.clear();
+  m_blocks.shrink_to_fit();
+  m_reservation.release();
+}
+
 namespace {
+
+struct TransactionBaseline {
+  bool measured = false;
+  std::uint64_t state_before = 0U;
+  std::uint64_t process_before = 0U;
+};
+
+// Pass 09 (M08-02): the single, final baseline reconciliation after EVERY
+// authoritative component was restored on this rank.
+void reconcileRestoredBaseline(const core::SimulationState& state, core::MemoryGovernor* governor,
+                               const TransactionBaseline& before) {
+  if (governor == nullptr || !before.measured) return;
+  const std::uint64_t restored = core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state));
+  std::uint64_t baseline = before.process_before;
+  if (restored >= before.state_before) {
+    baseline = core::checkedMemoryBytesAdd(baseline, restored - before.state_before, "regrid rollback baseline");
+  } else {
+    baseline -= std::min(baseline, before.state_before - restored);
+  }
+  governor->setBaselineOwnedBytes(baseline);
+}
 
 void collectiveStage(core::SimulationState& state, const parallel::MpiContext& mpi, core::MemoryGovernor* governor,
                      RegridPreImage& preimage, ControllerSidecarSnapshot& controllers,
-                     const std::function<void()>& stage,
+                     const TransactionBaseline& before, const std::function<void()>& stage,
                      const std::function<void()>& after_restore, const char* phase) {
   std::exception_ptr failure;
   try {
@@ -110,8 +151,11 @@ void collectiveStage(core::SimulationState& state, const parallel::MpiContext& m
   if (mpi.allreduceMaxUint64(failure != nullptr ? 1U : 0U) != 0U) {
     std::exception_ptr restore_failure;
     try {
-      preimage.restore(state, governor);
+      preimage.restoreLanes(state);
       controllers.restore(state);  // every rank, also without local operations
+      reconcileRestoredBaseline(state, governor, before);
+      preimage.releaseLease();
+      controllers.release();
       if (after_restore) after_restore();
     } catch (...) {
       restore_failure = std::current_exception();
@@ -133,8 +177,16 @@ void runCollectiveRegridTransaction(core::SimulationState& state, const parallel
                                     const CollectiveRegridHooks& hooks) {
   RegridPreImage preimage;
   ControllerSidecarSnapshot controllers;
+  TransactionBaseline before;
+  std::uint64_t controllers_before = 0U;
   std::exception_ptr failure;
   try {
+    if (governor != nullptr) {
+      before.state_before = core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state));
+      before.process_before = governor->snapshot().baseline_owned_bytes;
+      before.measured = true;
+    }
+    controllers_before = ControllerSidecarSnapshot::liveOwnedBytes(state, hooks.controller_sidecars);
     // Any local operation needs a pre-image: even a single operation can be
     // rejected by a peer rank or by the final tiling proof (A04-08).
     if (has_local_operations) preimage.capture(state, governor);
@@ -143,11 +195,25 @@ void runCollectiveRegridTransaction(core::SimulationState& state, const parallel
     failure = std::current_exception();
   }
   mpi.rethrowCollectivePreparationFailure(failure, "automatic AMR regrid pre-image admission");
-  collectiveStage(state, mpi, governor, preimage, controllers, hooks.apply, hooks.after_restore,
+  collectiveStage(state, mpi, governor, preimage, controllers, before, hooks.apply, hooks.after_restore,
                   "automatic AMR regrid application");
-  collectiveStage(state, mpi, governor, preimage, controllers, hooks.accept, hooks.after_restore,
+  collectiveStage(state, mpi, governor, preimage, controllers, before, hooks.accept, hooks.after_restore,
                   "automatic AMR regrid acceptance (tiling proof + controller state)");
-  preimage.release();  // accepted on every rank
+  // Accepted on every rank: hand the published controller capacity change to
+  // the baseline (other owners reconciled their own lanes at commit), then
+  // release the copies before their leases.
+  if (governor != nullptr) {
+    const std::uint64_t controllers_after = ControllerSidecarSnapshot::liveOwnedBytes(state, hooks.controller_sidecars);
+    const std::uint64_t baseline = governor->snapshot().baseline_owned_bytes;
+    if (controllers_after >= controllers_before) {
+      governor->setBaselineOwnedBytes(core::checkedMemoryBytesAdd(
+          baseline, controllers_after - controllers_before, "controller sidecar publication"));
+    } else {
+      governor->setBaselineOwnedBytes(baseline - std::min(baseline, controllers_before - controllers_after));
+    }
+  }
+  preimage.release();
+  controllers.release();
 }
 
 }  // namespace cosmosim::workflows::internal

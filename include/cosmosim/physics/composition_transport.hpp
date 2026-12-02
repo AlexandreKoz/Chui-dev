@@ -63,10 +63,23 @@ namespace cosmosim::physics {
 // donor-cell CFL contract, checked exactly in validatePrepared and refused
 // collectively before any commit (no clamp, no partial publication).
 // ---------------------------------------------------------------------------
+// Pass 09 (M07-10): relative composition/gas mass mismatch admitted as a
+// round-off correction at a final (stage-B) commit. Anything larger is a
+// transport defect or an unbudgeted floor and is REJECTED by
+// validatePrepared() before mutation (never hidden by normalization).
+inline constexpr double k_composition_reconcile_tolerance = 1.0e-10;
+// Negative transported values above -1e-12 x cell mass are clipped to zero
+// and ACCOUNTED; anything more negative is rejected by validatePrepared().
+inline constexpr double k_composition_clip_tolerance = 1.0e-12;
+
 struct CompositionTransportCommitReport {
   double max_relative_mismatch = 0.0;   // before reconciliation
   double reconciled_mass_code = 0.0;    // signed mass added to match hydro
-  std::uint64_t reconciled_rows = 0U;   // rows with mismatch > 1e-10
+  std::uint64_t reconciled_rows = 0U;   // rows with mismatch > 1e-10 (always 0 after pass 09)
+  // Pass 09 (M07-10): explicit positivity ledger (mass removed by clipping
+  // round-off negatives to zero; counted per value).
+  double positivity_clipped_mass_code = 0.0;
+  std::uint64_t positivity_clipped_values = 0U;
 };
 
 class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
@@ -155,6 +168,17 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   // sign of EACH stage's accepted face mass flux (flow reversal between stages
   // is represented, never collapsed into a net transfer).
   void setIntermediateCommit(bool intermediate) noexcept { m_intermediate = intermediate; }
+  // Pass 09 (M07-10): strict conservation (reject mismatch beyond round-off
+  // before mutation; reconcile only the round-off band). Enabled by the MHD
+  // stage-resolved composition owner; the legacy hydro path keeps its
+  // ledgered floor reconciliation unchanged.
+  void setStrictConservation(bool strict) noexcept { m_strict = strict; }
+  // Pass 09 (M07-10): per-element (then per-dust-lane) mass change of the
+  // last commit including the reconciliation and positivity corrections
+  // (sized by validatePrepared, filled without allocation by commit).
+  [[nodiscard]] std::span<const double> elementBudget() const noexcept {
+    return {m_element_change.data(), m_element_change.size()};
+  }
   // Delta applied by the last intermediate commit (lanes x rows, row-major
   // by lane), valid until the next prepare.
   [[nodiscard]] std::span<const double> retainedDelta() const noexcept { return m_retained; }
@@ -200,6 +224,8 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   std::size_t m_remote_lanes = 0U;
   std::vector<RemoteCorrection> m_outbound;
   bool m_intermediate = false;
+  bool m_strict = false;
+  std::vector<double> m_element_change;
   std::vector<double> m_retained;
 };
 

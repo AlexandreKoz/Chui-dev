@@ -9,6 +9,8 @@
 #include <string_view>
 #include <vector>
 
+#include "cosmosim/io/mhd_restart_state.hpp"
+
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/provenance.hpp"
 #include "cosmosim/core/simulation_state.hpp"
@@ -121,6 +123,11 @@ struct SnapshotWritePayload {
   double mhd_divergence_max_norm = 0.0;
   double mhd_magnetic_energy_comoving = 0.0;
   double mhd_scale_factor = 1.0;
+  // Pass 09 (M07-03): rank-agreed layout + run-wide provider identity of the
+  // optional collective /MHD/FaceFlux group (required when the collective
+  // single-file writer emits it; computed collectively by the caller).
+  io::MhdFaceFluxCollectiveLayout mhd_face_flux_layout{};
+  std::string mhd_coefficient_table_sha256;
 };
 
 // CHUI-MHD amendment R6: magnetized science output schema (v6 + derived

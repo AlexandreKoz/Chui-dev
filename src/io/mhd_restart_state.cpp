@@ -345,6 +345,204 @@ void writeMhdRestartGroup(std::int64_t hdf5_file, const core::MagneticFaceSoa& f
 #endif
 }
 
+#if COSMOSIM_ENABLE_HDF5 && COSMOSIM_ENABLE_MPI && COSMOSIM_HDF5_PARALLEL
+namespace {
+
+// Rank-uniform collective hyperslab writes (and own-hyperslab readback) of a
+// [rows x columns] dataset: `pieces` = ceil(max_local_rows / rows_per_piece)
+// calls on EVERY rank; a rank without rows in a piece selects none.
+template <typename T>
+void collectiveRows(hid_t dataset, std::uint64_t global_row_begin, std::uint64_t local_rows,
+                    std::uint64_t columns, const T* data, std::uint64_t max_local_rows, bool readback) {
+  const std::uint64_t row_bytes = columns * sizeof(T);
+  const std::uint64_t per_piece = std::max<std::uint64_t>(1U, k_mhd_restart_chunk_bytes / row_bytes);
+  const std::uint64_t pieces = (max_local_rows + per_piece - 1U) / per_piece;
+  Handle transfer(H5Pcreate(H5P_DATASET_XFER), H5Pclose);
+  if (!transfer.valid() || H5Pset_dxpl_mpio(transfer.get(), H5FD_MPIO_COLLECTIVE) < 0) {
+    fail("cannot configure collective MPI-IO transfer");
+  }
+  const int rank = columns == 1U ? 1 : 2;
+  std::vector<T> check;
+  bool mismatch = false;
+  for (std::uint64_t piece = 0; piece < pieces; ++piece) {
+    const std::uint64_t begin = piece * per_piece;
+    const std::uint64_t count = begin < local_rows ? std::min(per_piece, local_rows - begin) : 0U;
+    Handle file_space(H5Dget_space(dataset), H5Sclose);
+    const std::array<hsize_t, 2> start{static_cast<hsize_t>(global_row_begin + begin), 0};
+    const std::array<hsize_t, 2> extent{static_cast<hsize_t>(std::max<std::uint64_t>(count, 1U)),
+                                        static_cast<hsize_t>(columns)};
+    Handle memory_space(H5Screate_simple(rank, extent.data(), nullptr), H5Sclose);
+    if (count == 0U) {
+      H5Sselect_none(file_space.get());
+      H5Sselect_none(memory_space.get());
+    } else if (H5Sselect_hyperslab(file_space.get(), H5S_SELECT_SET, start.data(), nullptr,
+                                   extent.data(), nullptr) < 0) {
+      fail("cannot select a collective face-flux hyperslab");
+    }
+    // An empty selection still enters the collective call; give it a valid
+    // (unused) buffer address even for an empty local lane.
+    static const T k_empty_buffer{};
+    const T* source = (count == 0U || data == nullptr) ? &k_empty_buffer : data + begin * columns;
+    if (!readback) {
+      if (H5Dwrite(dataset, nativeType<T>(), memory_space.get(), file_space.get(), transfer.get(),
+                   source) < 0) {
+        fail("collective face-flux write failed");
+      }
+      continue;
+    }
+    check.assign(static_cast<std::size_t>(std::max<std::uint64_t>(count, 1U) * columns), T{});
+    if (H5Dread(dataset, nativeType<T>(), memory_space.get(), file_space.get(), transfer.get(),
+                check.data()) < 0) {
+      fail("collective face-flux readback failed");
+    }
+    if (count != 0U && std::memcmp(check.data(), source, static_cast<std::size_t>(count * row_bytes)) != 0) {
+      mismatch = true;
+    }
+  }
+  if (mismatch) {
+    fail("collective face-flux readback disagrees with the written authority");
+  }
+}
+
+[[nodiscard]] Handle createGlobalDataset(hid_t group, const char* name, hid_t type, std::uint64_t rows,
+                                         std::uint64_t columns) {
+  const std::array<hsize_t, 2> dims{static_cast<hsize_t>(rows), static_cast<hsize_t>(columns)};
+  Handle space(H5Screate_simple(columns == 1U ? 1 : 2, dims.data(), nullptr), H5Sclose);
+  Handle dataset(H5Dcreate2(group, name, type, space.get(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT),
+                 H5Dclose);
+  if (!space.valid() || !dataset.valid()) {
+    fail(std::string("cannot create collective dataset ") + name);
+  }
+  return dataset;
+}
+
+}  // namespace
+#endif
+
+void writeMhdFaceFluxGroupCollective(std::int64_t hdf5_file, const core::MagneticFaceSoa& faces,
+                                     const MhdRestartGroupMetadata& metadata,
+                                     const MhdFaceFluxCollectiveLayout& layout,
+                                     std::string_view group_path) {
+#if !(COSMOSIM_ENABLE_HDF5 && COSMOSIM_ENABLE_MPI && COSMOSIM_HDF5_PARALLEL)
+  (void)hdf5_file;
+  (void)faces;
+  (void)metadata;
+  (void)layout;
+  (void)group_path;
+  fail("collective /MHD/FaceFlux output requires MPI-enabled Parallel HDF5");
+#else
+  // Local validation (the caller agrees failures BEFORE this collective).
+  if (!layout.valid || !faces.isConsistent() ||
+      layout.patch_offset + faces.patches.size() > layout.global_patches) {
+    fail("collective face-flux layout is invalid or inconsistent with the local state");
+  }
+  const std::array<const core::AlignedVector<double>*, 3> lanes{
+      &faces.face_flux_x_comoving, &faces.face_flux_y_comoving, &faces.face_flux_z_comoving};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    if (layout.face_offset[axis] + lanes[axis]->size() > layout.global_faces[axis] ||
+        !std::all_of(lanes[axis]->begin(), lanes[axis]->end(), [](double v) { return std::isfinite(v); })) {
+      fail("collective face-flux lane exceeds its global extent or is not finite");
+    }
+  }
+  const hid_t file = static_cast<hid_t>(hdf5_file);
+  const std::string path(group_path);
+  const std::size_t slash = path.find_last_of('/');
+  if (path.empty() || path.front() != '/' || slash == std::string::npos || slash + 1U >= path.size()) {
+    fail("invalid magnetic face-flux group path " + path);
+  }
+  const std::string parent = slash == 0U ? std::string("/") : path.substr(0, slash);
+  if (parent != "/" && H5Lexists(file, parent.c_str(), H5P_DEFAULT) <= 0) {
+    Handle created(H5Gcreate2(file, parent.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT), H5Gclose);
+    if (!created.valid()) fail("cannot create " + parent);
+  }
+  Handle group(H5Gcreate2(file, path.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT), H5Gclose);
+  if (!group.valid()) fail("cannot create " + path);
+  // Rank-agreed attributes only (no rank-local divergence, no empty_rank).
+  writeScalarAttribute<std::uint32_t>(group.get(), "schema_version", k_mhd_restart_group_schema_version);
+  writeStringAttribute(group.get(), "reference_contract", metadata.reference_contract);
+  writeStringAttribute(group.get(), "coefficient_table_sha256", metadata.coefficient_table_sha256);
+  writeStringAttribute(group.get(), "magnetic_units", std::string(k_mhd_restart_magnetic_units));
+  writeStringAttribute(group.get(), "face_flux_contract", faces.contract);
+  writeScalarAttribute<double>(group.get(), "divergence_max_norm", metadata.divergence_max_norm);
+  writeScalarAttribute<double>(group.get(), "scale_factor", metadata.scale_factor);
+  writeScalarAttribute<std::uint32_t>(group.get(), "collective_single_file", 1U);
+  // Bounded metadata staging: one 8 MiB-bounded row block at a time would
+  // need per-row conversion; the patch table of THIS rank is O(local leaves)
+  // and is staged once (local, admitted by the output governor).
+  const std::uint64_t local = faces.patches.size();
+  std::vector<std::uint64_t> ids(local);
+  std::vector<std::uint64_t> generations(local);
+  std::vector<std::uint8_t> levels(local);
+  std::vector<std::uint32_t> dims(3U * local);
+  std::vector<double> origins(3U * local);
+  std::vector<double> widths(3U * local);
+  std::array<std::vector<std::uint64_t>, 3> offsets{};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    offsets[axis].assign(local + (layout.terminal_owner ? 1U : 0U), 0U);
+  }
+  for (std::size_t r = 0; r < local; ++r) {
+    const core::MagneticFacePatchRecord& record = faces.patches[r];
+    if (record.level < 0 || record.level > 255) fail("refinement level outside the uint8 schema range");
+    ids[r] = record.patch_id;
+    generations[r] = record.geometry_generation;
+    levels[r] = static_cast<std::uint8_t>(record.level);
+    dims[3U * r] = record.nx;
+    dims[3U * r + 1U] = record.ny;
+    dims[3U * r + 2U] = record.nz;
+    origins[3U * r] = record.origin_x_comoving;
+    origins[3U * r + 1U] = record.origin_y_comoving;
+    origins[3U * r + 2U] = record.origin_z_comoving;
+    widths[3U * r] = record.cell_width_x_comoving;
+    widths[3U * r + 1U] = record.cell_width_y_comoving;
+    widths[3U * r + 2U] = record.cell_width_z_comoving;
+    offsets[0][r] = layout.face_offset[0] + record.flux_x_offset;  // GLOBAL exclusive offsets
+    offsets[1][r] = layout.face_offset[1] + record.flux_y_offset;
+    offsets[2][r] = layout.face_offset[2] + record.flux_z_offset;
+  }
+  if (layout.terminal_owner) {
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      if (layout.face_offset[axis] + lanes[axis]->size() != layout.global_faces[axis] ||
+          layout.patch_offset + local != layout.global_patches) {
+        fail("terminal-offset owner does not end the global face-flux layout");
+      }
+      offsets[axis][local] = layout.global_faces[axis];
+    }
+  }
+  const std::uint64_t P = layout.global_patches;
+  Handle d_ids = createGlobalDataset(group.get(), "patch_id", H5T_NATIVE_UINT64, P, 1U);
+  Handle d_gen = createGlobalDataset(group.get(), "geometry_generation", H5T_NATIVE_UINT64, P, 1U);
+  Handle d_lvl = createGlobalDataset(group.get(), "refinement_level", H5T_NATIVE_UINT8, P, 1U);
+  Handle d_dims = createGlobalDataset(group.get(), "face_dims_xyz", H5T_NATIVE_UINT32, P, 3U);
+  Handle d_org = createGlobalDataset(group.get(), "patch_origin_comoving", H5T_NATIVE_DOUBLE, P, 3U);
+  Handle d_wid = createGlobalDataset(group.get(), "cell_width_comoving", H5T_NATIVE_DOUBLE, P, 3U);
+  const std::array<const char*, 3> offset_names{"face_offset_x", "face_offset_y", "face_offset_z"};
+  const std::array<const char*, 3> flux_names{"face_flux_x_comoving", "face_flux_y_comoving",
+                                              "face_flux_z_comoving"};
+  std::array<Handle, 3> d_off{createGlobalDataset(group.get(), offset_names[0], H5T_NATIVE_UINT64, P + 1U, 1U),
+                              createGlobalDataset(group.get(), offset_names[1], H5T_NATIVE_UINT64, P + 1U, 1U),
+                              createGlobalDataset(group.get(), offset_names[2], H5T_NATIVE_UINT64, P + 1U, 1U)};
+  std::array<Handle, 3> d_flux{
+      createGlobalDataset(group.get(), flux_names[0], H5T_NATIVE_DOUBLE, layout.global_faces[0], 1U),
+      createGlobalDataset(group.get(), flux_names[1], H5T_NATIVE_DOUBLE, layout.global_faces[1], 1U),
+      createGlobalDataset(group.get(), flux_names[2], H5T_NATIVE_DOUBLE, layout.global_faces[2], 1U)};
+  for (const bool readback : {false, true}) {
+    const std::uint64_t m = layout.max_local_patches;
+    collectiveRows<std::uint64_t>(d_ids.get(), layout.patch_offset, local, 1U, ids.data(), m, readback);
+    collectiveRows<std::uint64_t>(d_gen.get(), layout.patch_offset, local, 1U, generations.data(), m, readback);
+    collectiveRows<std::uint8_t>(d_lvl.get(), layout.patch_offset, local, 1U, levels.data(), m, readback);
+    collectiveRows<std::uint32_t>(d_dims.get(), layout.patch_offset, local, 3U, dims.data(), m, readback);
+    collectiveRows<double>(d_org.get(), layout.patch_offset, local, 3U, origins.data(), m, readback);
+    collectiveRows<double>(d_wid.get(), layout.patch_offset, local, 3U, widths.data(), m, readback);
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      collectiveRows<std::uint64_t>(d_off[axis].get(), layout.patch_offset, offsets[axis].size(), 1U,
+                                    offsets[axis].data(), m + 1U, readback);
+      collectiveRows<double>(d_flux[axis].get(), layout.face_offset[axis], lanes[axis]->size(), 1U,
+                             lanes[axis]->data(), layout.max_local_faces[axis], readback);
+    }
+  }
+#endif
+}
+
 core::MagneticFaceSoa readMhdRestartGroup(std::int64_t hdf5_file,
                                           const MhdRestartExpectation& expected,
                                           MhdRestartGroupMetadata* metadata_out,
@@ -547,16 +745,6 @@ core::MagneticFaceSoa readMhdRestartGroup(std::int64_t hdf5_file,
 #if COSMOSIM_ENABLE_HDF5
 namespace {
 
-struct IcTable {
-  std::vector<std::uint64_t> ids;
-  std::vector<std::uint64_t> generations;
-  std::vector<std::uint8_t> levels;
-  std::vector<std::uint32_t> dims;
-  std::vector<double> origins;
-  std::vector<double> widths;
-  std::array<std::vector<std::uint64_t>, 3> offsets;
-  std::uint64_t count = 0U;
-};
 
 [[nodiscard]] Handle openIcGroup(hid_t file, MhdRestartGroupMetadata& metadata) {
   Handle root(H5Gopen2(file, "/", H5P_DEFAULT), H5Gclose);
@@ -590,52 +778,83 @@ struct IcTable {
   return group;
 }
 
-[[nodiscard]] IcTable readIcTable(hid_t group) {
-  IcTable table{};
-  {
-    Handle dataset(H5Dopen2(group, "patch_id", H5P_DEFAULT), H5Dclose);
-    if (!dataset.valid()) {
-      fail("magnetic IC lacks /state/mhd/patch_id");
-    }
-    Handle space(H5Dget_space(dataset.get()), H5Sclose);
-    hsize_t dims = 0;
-    if (H5Sget_simple_extent_ndims(space.get()) != 1) {
-      fail("magnetic IC patch_id must be one-dimensional");
-    }
-    H5Sget_simple_extent_dims(space.get(), &dims, nullptr);
-    table.count = dims;
+// Pass 09 (M07-04): shape/type of a 1-D or 2-D dataset WITHOUT reading it.
+template <typename T>
+void requireDatasetShape(hid_t group, const char* name, std::uint64_t rows, std::uint64_t columns) {
+  if (H5Lexists(group, name, H5P_DEFAULT) <= 0) {
+    fail(std::string("magnetic IC lacks /state/mhd/") + name);
   }
-  if (table.count == 0U || table.count > k_mhd_restart_max_patches_per_rank) {
+  Handle dataset(H5Dopen2(group, name, H5P_DEFAULT), H5Dclose);
+  Handle space(H5Dget_space(dataset.get()), H5Sclose);
+  const int rank = H5Sget_simple_extent_ndims(space.get());
+  std::array<hsize_t, 2> dims{0, 1};
+  if (rank < 1 || rank > 2) {
+    fail(std::string("magnetic IC dataset ") + name + " has an unsupported rank");
+  }
+  H5Sget_simple_extent_dims(space.get(), dims.data(), nullptr);
+  const std::uint64_t found_columns = rank == 1 ? 1U : dims[1];
+  if (dims[0] != rows || found_columns != columns) {
+    fail(std::string("magnetic IC dataset ") + name + " has a shape inconsistent with the patch table");
+  }
+  Handle type(H5Dget_type(dataset.get()), H5Tclose);
+  if (H5Tget_size(type.get()) != sizeof(T) || H5Tget_class(type.get()) != H5Tget_class(nativeType<T>())) {
+    fail(std::string("magnetic IC dataset ") + name + " has the wrong element type");
+  }
+}
+
+[[nodiscard]] std::uint64_t datasetExtent1d(hid_t group, const char* name) {
+  if (H5Lexists(group, name, H5P_DEFAULT) <= 0) {
+    fail(std::string("magnetic IC lacks /state/mhd/") + name);
+  }
+  Handle dataset(H5Dopen2(group, name, H5P_DEFAULT), H5Dclose);
+  Handle space(H5Dget_space(dataset.get()), H5Sclose);
+  if (H5Sget_simple_extent_ndims(space.get()) != 1) {
+    fail(std::string("magnetic IC dataset ") + name + " must be one-dimensional");
+  }
+  hsize_t dims = 0;
+  H5Sget_simple_extent_dims(space.get(), &dims, nullptr);
+  return dims;
+}
+
+// Rows [row, row + rows) x columns of a dataset into `out` (small, caller sized).
+template <typename T>
+void readRowsInto(hid_t group, const char* name, std::uint64_t row, std::uint64_t rows,
+                  std::uint64_t columns, T* out) {
+  Handle dataset(H5Dopen2(group, name, H5P_DEFAULT), H5Dclose);
+  if (!dataset.valid()) {
+    fail(std::string("magnetic IC lacks /state/mhd/") + name);
+  }
+  const int rank = columns == 1U ? 1 : 2;
+  const std::array<hsize_t, 2> start{static_cast<hsize_t>(row), 0};
+  const std::array<hsize_t, 2> extent{static_cast<hsize_t>(rows), static_cast<hsize_t>(columns)};
+  Handle file_space(H5Dget_space(dataset.get()), H5Sclose);
+  if (H5Sselect_hyperslab(file_space.get(), H5S_SELECT_SET, start.data(), nullptr, extent.data(),
+                          nullptr) < 0) {
+    fail(std::string("cannot select magnetic IC rows of ") + name);
+  }
+  Handle memory_space(H5Screate_simple(rank, extent.data(), nullptr), H5Sclose);
+  if (H5Dread(dataset.get(), nativeType<T>(), memory_space.get(), file_space.get(), H5P_DEFAULT,
+              out) < 0) {
+    fail(std::string("cannot read magnetic IC rows of ") + name + " (truncated or corrupt)");
+  }
+}
+
+// Table extent + every structural dataset validated without reading arrays.
+[[nodiscard]] std::uint64_t validateIcTableShapes(hid_t group) {
+  const std::uint64_t count = datasetExtent1d(group, "patch_id");
+  if (count == 0U || count > k_mhd_restart_max_patches_per_rank) {
     fail("magnetic IC patch table is empty or exceeds the bounded table size");
   }
-  table.ids = readDataset<std::uint64_t>(group, "patch_id", table.count, 1U);
-  table.generations = readDataset<std::uint64_t>(group, "geometry_generation", table.count, 1U);
-  table.levels = readDataset<std::uint8_t>(group, "refinement_level", table.count, 1U);
-  table.dims = readDataset<std::uint32_t>(group, "face_dims_xyz", table.count, 3U);
-  table.origins = readDataset<double>(group, "patch_origin_comoving", table.count, 3U);
-  table.widths = readDataset<double>(group, "cell_width_comoving", table.count, 3U);
-  table.offsets[0] = readDataset<std::uint64_t>(group, "face_offset_x", table.count + 1U, 1U);
-  table.offsets[1] = readDataset<std::uint64_t>(group, "face_offset_y", table.count + 1U, 1U);
-  table.offsets[2] = readDataset<std::uint64_t>(group, "face_offset_z", table.count + 1U, 1U);
-  for (std::size_t axis = 0; axis < 3U; ++axis) {
-    if (table.offsets[axis][0] != 0U) {
-      fail("magnetic IC face offsets must start at zero");
-    }
+  requireDatasetShape<std::uint64_t>(group, "patch_id", count, 1U);
+  requireDatasetShape<std::uint64_t>(group, "geometry_generation", count, 1U);
+  requireDatasetShape<std::uint8_t>(group, "refinement_level", count, 1U);
+  requireDatasetShape<std::uint32_t>(group, "face_dims_xyz", count, 3U);
+  requireDatasetShape<double>(group, "patch_origin_comoving", count, 3U);
+  requireDatasetShape<double>(group, "cell_width_comoving", count, 3U);
+  for (const char* name : {"face_offset_x", "face_offset_y", "face_offset_z"}) {
+    requireDatasetShape<std::uint64_t>(group, name, checkedAdd(count, 1U), 1U);
   }
-  for (std::uint64_t r = 0; r < table.count; ++r) {
-    const std::uint64_t nx = table.dims[3U * r];
-    const std::uint64_t ny = table.dims[3U * r + 1U];
-    const std::uint64_t nz = table.dims[3U * r + 2U];
-    const std::array<std::uint64_t, 3> counts{checkedMul(checkedMul(nx + 1U, ny), nz),
-                                              checkedMul(checkedMul(nx, ny + 1U), nz),
-                                              checkedMul(checkedMul(nx, ny), nz + 1U)};
-    for (std::size_t axis = 0; axis < 3U; ++axis) {
-      if (table.offsets[axis][r + 1U] != checkedAdd(table.offsets[axis][r], counts[axis])) {
-        fail("magnetic IC face offsets are not a monotone exclusive prefix sum");
-      }
-    }
-  }
-  return table;
+  return count;
 }
 
 void readFluxRangeInto(hid_t group, const char* name, std::uint64_t total, std::uint64_t first,
@@ -685,10 +904,9 @@ MhdFaceFluxIcProbe probeMhdFaceFluxInitialConditions(const std::string& path) {
   }
   MhdFaceFluxIcProbe probe{};
   Handle group = openIcGroup(file.get(), probe.metadata);
-  const IcTable table = readIcTable(group.get());
-  probe.patch_count = table.count;
-  for (std::size_t axis = 0; axis < 3U; ++axis) {
-    probe.total_faces = checkedAdd(probe.total_faces, table.offsets[axis][table.count]);
+  probe.patch_count = validateIcTableShapes(group.get());
+  for (const char* name : {"face_flux_x_comoving", "face_flux_y_comoving", "face_flux_z_comoving"}) {
+    probe.total_faces = checkedAdd(probe.total_faces, datasetExtent1d(group.get(), name));
   }
   return probe;
 #endif
@@ -696,11 +914,15 @@ MhdFaceFluxIcProbe probeMhdFaceFluxInitialConditions(const std::string& path) {
 
 core::MagneticFaceSoa readMhdFaceFluxInitialConditions(const std::string& path,
                                                        const MhdRestartExpectation& expected,
-                                                       std::span<const std::uint64_t> wanted_patch_ids) {
+                                                       std::span<const MhdIcExpectedPatch> wanted,
+                                                       double reference_field,
+                                                       std::uint64_t* table_patch_count) {
 #if !COSMOSIM_ENABLE_HDF5
   (void)path;
   (void)expected;
-  (void)wanted_patch_ids;
+  (void)wanted;
+  (void)reference_field;
+  (void)table_patch_count;
   fail("magnetic face-flux IC import requires COSMOSIM_ENABLE_HDF5=ON");
 #else
   Handle file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
@@ -715,79 +937,169 @@ core::MagneticFaceSoa readMhdFaceFluxInitialConditions(const std::string& path,
   if (metadata.coefficient_table_sha256 != expected.coefficient_table_sha256) {
     fail("magnetic IC coefficient table SHA-256 mismatch");
   }
-  if (!(metadata.scale_factor > 0.0) ||
+  if (!(metadata.scale_factor > 0.0) || !std::isfinite(metadata.scale_factor) ||
       std::abs(metadata.scale_factor - expected.scale_factor) >
           expected.scale_factor_relative_tolerance * expected.scale_factor) {
     fail("magnetic IC scale factor does not match the initial cosmological epoch");
   }
-  const IcTable table = readIcTable(group.get());
-  std::vector<std::pair<std::uint64_t, std::size_t>> index;
-  index.reserve(static_cast<std::size_t>(table.count));
-  for (std::size_t r = 0; r < table.count; ++r) {
-    index.emplace_back(table.ids[r], r);
+  if (!(expected.divergence_tolerance >= 0.0) || !std::isfinite(expected.divergence_tolerance)) {
+    fail("magnetic IC divergence tolerance is invalid");
   }
-  std::sort(index.begin(), index.end());
-  for (std::size_t r = 1; r < index.size(); ++r) {
-    if (index[r].first == index[r - 1U].first) {
-      fail("duplicate patch_id in the magnetic IC");
+  const std::uint64_t count = validateIcTableShapes(group.get());
+  if (table_patch_count != nullptr) {
+    *table_patch_count = count;
+  }
+  // Sorted wanted ids (local leaves: O(local), not O(P)).
+  std::vector<std::pair<std::uint64_t, std::size_t>> order;
+  order.reserve(wanted.size());
+  for (std::size_t w = 0; w < wanted.size(); ++w) {
+    order.emplace_back(wanted[w].patch_id, w);
+  }
+  std::sort(order.begin(), order.end());
+  for (std::size_t w = 1; w < order.size(); ++w) {
+    if (order[w].first == order[w - 1U].first) {
+      fail("duplicate wanted leaf id in the magnetic IC request");
+    }
+  }
+  constexpr std::uint64_t k_unset = std::numeric_limits<std::uint64_t>::max();
+  std::vector<std::uint64_t> row_of(wanted.size(), k_unset);
+  {
+    // Bounded scan of patch_id (<= 8 MiB staging, reused).
+    const std::uint64_t chunk = std::max<std::uint64_t>(1U, k_mhd_restart_chunk_bytes / sizeof(std::uint64_t));
+    std::vector<std::uint64_t> staging(static_cast<std::size_t>(std::min(chunk, count)));
+    for (std::uint64_t begin = 0; begin < count; begin += chunk) {
+      const std::uint64_t n = std::min(chunk, count - begin);
+      readRowsInto<std::uint64_t>(group.get(), "patch_id", begin, n, 1U, staging.data());
+      for (std::uint64_t r = 0; r < n; ++r) {
+        const auto found = std::lower_bound(order.begin(), order.end(),
+                                            std::pair<std::uint64_t, std::size_t>{staging[r], 0U});
+        if (found == order.end() || found->first != staging[r]) {
+          continue;
+        }
+        if (row_of[found->second] != k_unset) {
+          fail("duplicate patch_id " + std::to_string(staging[r]) + " in the magnetic IC");
+        }
+        row_of[found->second] = begin + r;
+      }
+    }
+  }
+  std::uint64_t offset_origin = 0U;
+  readRowsInto<std::uint64_t>(group.get(), "face_offset_x", 0U, 1U, 1U, &offset_origin);
+  std::array<std::uint64_t, 3> terminal{};
+  readRowsInto<std::uint64_t>(group.get(), "face_offset_x", count, 1U, 1U, &terminal[0]);
+  readRowsInto<std::uint64_t>(group.get(), "face_offset_y", count, 1U, 1U, &terminal[1]);
+  readRowsInto<std::uint64_t>(group.get(), "face_offset_z", count, 1U, 1U, &terminal[2]);
+  std::array<std::uint64_t, 3> origin_y_z{};
+  readRowsInto<std::uint64_t>(group.get(), "face_offset_y", 0U, 1U, 1U, &origin_y_z[1]);
+  readRowsInto<std::uint64_t>(group.get(), "face_offset_z", 0U, 1U, 1U, &origin_y_z[2]);
+  if (offset_origin != 0U || origin_y_z[1] != 0U || origin_y_z[2] != 0U) {
+    fail("magnetic IC face offsets must start at zero");
+  }
+  const std::array<const char*, 3> names{"face_flux_x_comoving", "face_flux_y_comoving",
+                                         "face_flux_z_comoving"};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    if (datasetExtent1d(group.get(), names[axis]) != terminal[axis]) {
+      fail("magnetic IC terminal face offset disagrees with the flux dataset extent");
     }
   }
   core::MagneticFaceSoa faces{};
   faces.coefficient_table_sha256 = metadata.coefficient_table_sha256;
-  faces.patches.reserve(wanted_patch_ids.size());
+  faces.patches.reserve(wanted.size());
   std::array<std::uint64_t, 3> total{};
-  std::vector<std::size_t> rows;
-  rows.reserve(wanted_patch_ids.size());
-  for (const std::uint64_t id : wanted_patch_ids) {
-    const auto found = std::lower_bound(index.begin(), index.end(),
-                                        std::pair<std::uint64_t, std::size_t>{id, 0U});
-    if (found == index.end() || found->first != id) {
-      fail("magnetic IC does not provide leaf patch " + std::to_string(id));
+  std::vector<std::array<std::uint64_t, 3>> first(wanted.size());
+  for (std::size_t w = 0; w < wanted.size(); ++w) {
+    if (row_of[w] == k_unset) {
+      fail("magnetic IC does not provide leaf patch " + std::to_string(wanted[w].patch_id));
     }
-    const std::size_t r = found->second;
-    rows.push_back(r);
+    const std::uint64_t r = row_of[w];
     core::MagneticFacePatchRecord record{};
-    record.patch_id = id;
-    record.geometry_generation = table.generations[r];
-    record.level = table.levels[r];
-    record.nx = table.dims[3U * r];
-    record.ny = table.dims[3U * r + 1U];
-    record.nz = table.dims[3U * r + 2U];
-    record.origin_x_comoving = table.origins[3U * r];
-    record.origin_y_comoving = table.origins[3U * r + 1U];
-    record.origin_z_comoving = table.origins[3U * r + 2U];
-    record.cell_width_x_comoving = table.widths[3U * r];
-    record.cell_width_y_comoving = table.widths[3U * r + 1U];
-    record.cell_width_z_comoving = table.widths[3U * r + 2U];
+    std::uint8_t level = 0U;
+    std::array<std::uint32_t, 3> dims{};
+    std::array<double, 3> origin{};
+    std::array<double, 3> width{};
+    std::array<std::array<std::uint64_t, 2>, 3> offsets{};
+    readRowsInto<std::uint64_t>(group.get(), "geometry_generation", r, 1U, 1U, &record.geometry_generation);
+    readRowsInto<std::uint8_t>(group.get(), "refinement_level", r, 1U, 1U, &level);
+    readRowsInto<std::uint32_t>(group.get(), "face_dims_xyz", r, 1U, 3U, dims.data());
+    readRowsInto<double>(group.get(), "patch_origin_comoving", r, 1U, 3U, origin.data());
+    readRowsInto<double>(group.get(), "cell_width_comoving", r, 1U, 3U, width.data());
+    readRowsInto<std::uint64_t>(group.get(), "face_offset_x", r, 2U, 1U, offsets[0].data());
+    readRowsInto<std::uint64_t>(group.get(), "face_offset_y", r, 2U, 1U, offsets[1].data());
+    readRowsInto<std::uint64_t>(group.get(), "face_offset_z", r, 2U, 1U, offsets[2].data());
+    const MhdIcExpectedPatch& e = wanted[w];
+    // Geometry/identity BEFORE any lane is sized.
+    bool matches = static_cast<std::int32_t>(level) == e.level && dims == e.cells &&
+        record.geometry_generation == e.geometry_generation && record.geometry_generation != 0U;
+    for (std::size_t axis = 0; axis < 3U && matches; ++axis) {
+      matches = std::isfinite(origin[axis]) && std::isfinite(width[axis]) && width[axis] > 0.0 &&
+          std::abs(width[axis] - e.width_comoving[axis]) <= 1.0e-12 * e.width_comoving[axis] &&
+          std::abs(origin[axis] - e.origin_comoving[axis]) <= 1.0e-9 * e.width_comoving[axis];
+    }
+    if (!matches || dims[0] == 0U || dims[1] == 0U || dims[2] == 0U) {
+      fail("magnetic IC patch " + std::to_string(e.patch_id) +
+           " disagrees with the live leaf (level, dims, widths, origin or lattice generation)");
+    }
+    const std::uint64_t nx = dims[0];
+    const std::uint64_t ny = dims[1];
+    const std::uint64_t nz = dims[2];
+    const std::array<std::uint64_t, 3> counts{checkedMul(checkedMul(nx + 1U, ny), nz),
+                                              checkedMul(checkedMul(nx, ny + 1U), nz),
+                                              checkedMul(checkedMul(nx, ny), nz + 1U)};
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      if (offsets[axis][1] < offsets[axis][0] || offsets[axis][1] - offsets[axis][0] != counts[axis] ||
+          offsets[axis][1] > terminal[axis]) {
+        fail("magnetic IC face offsets are not an exclusive prefix sum of the row dims");
+      }
+      first[w][axis] = offsets[axis][0];
+    }
+    record.patch_id = e.patch_id;
+    record.level = e.level;
+    record.nx = dims[0];
+    record.ny = dims[1];
+    record.nz = dims[2];
+    record.origin_x_comoving = origin[0];
+    record.origin_y_comoving = origin[1];
+    record.origin_z_comoving = origin[2];
+    record.cell_width_x_comoving = width[0];
+    record.cell_width_y_comoving = width[1];
+    record.cell_width_z_comoving = width[2];
     record.flux_x_offset = total[0];
     record.flux_y_offset = total[1];
     record.flux_z_offset = total[2];
     for (std::size_t axis = 0; axis < 3U; ++axis) {
-      total[axis] = checkedAdd(total[axis], table.offsets[axis][r + 1U] - table.offsets[axis][r]);
+      total[axis] = checkedAdd(total[axis], counts[axis]);
     }
     faces.patches.push_back(record);
   }
+  // Lanes sized exactly once, from validated geometry.
   faces.face_flux_x_comoving.resize(static_cast<std::size_t>(total[0]));
   faces.face_flux_y_comoving.resize(static_cast<std::size_t>(total[1]));
   faces.face_flux_z_comoving.resize(static_cast<std::size_t>(total[2]));
-  const std::array<const char*, 3> names{"face_flux_x_comoving", "face_flux_y_comoving",
-                                         "face_flux_z_comoving"};
-  for (std::size_t w = 0; w < rows.size(); ++w) {
-    const std::size_t r = rows[w];
+  for (std::size_t w = 0; w < faces.patches.size(); ++w) {
     const core::MagneticFacePatchRecord& record = faces.patches[w];
     const std::array<double*, 3> destination{
         faces.face_flux_x_comoving.data() + record.flux_x_offset,
         faces.face_flux_y_comoving.data() + record.flux_y_offset,
         faces.face_flux_z_comoving.data() + record.flux_z_offset};
+    const std::array<std::uint64_t, 3> counts{
+        (static_cast<std::uint64_t>(record.nx) + 1U) * record.ny * record.nz,
+        static_cast<std::uint64_t>(record.nx) * (record.ny + 1U) * record.nz,
+        static_cast<std::uint64_t>(record.nx) * record.ny * (record.nz + 1U)};
     for (std::size_t axis = 0; axis < 3U; ++axis) {
-      readFluxRangeInto(group.get(), names[axis], table.offsets[axis][table.count],
-                        table.offsets[axis][r],
-                        table.offsets[axis][r + 1U] - table.offsets[axis][r], destination[axis]);
+      readFluxRangeInto(group.get(), names[axis], terminal[axis], first[w][axis], counts[axis],
+                        destination[axis]);
+      for (std::uint64_t v = 0; v < counts[axis]; ++v) {
+        if (!std::isfinite(destination[axis][v])) {
+          fail("non-finite face flux (axis " + std::to_string(axis) + ") in magnetic IC patch " +
+               std::to_string(record.patch_id));
+        }
+      }
     }
   }
   if (!faces.isConsistent()) {
     fail("imported magnetic IC layout is inconsistent");
   }
+  // Normative per-cell divergence (REF G03).
   for (const core::MagneticFacePatchRecord& record : faces.patches) {
     const std::uint64_t nx = record.nx;
     const std::uint64_t ny = record.ny;
@@ -795,25 +1107,32 @@ core::MagneticFaceSoa readMhdFaceFluxInitialConditions(const std::string& path,
     const double* px = faces.face_flux_x_comoving.data() + record.flux_x_offset;
     const double* py = faces.face_flux_y_comoving.data() + record.flux_y_offset;
     const double* pz = faces.face_flux_z_comoving.data() + record.flux_z_offset;
-    double maximum = 0.0;
-    for (std::uint64_t i = 0; i < (nx + 1U) * ny * nz; ++i) maximum = std::max(maximum, std::abs(px[i]));
-    for (std::uint64_t i = 0; i < nx * (ny + 1U) * nz; ++i) maximum = std::max(maximum, std::abs(py[i]));
-    for (std::uint64_t i = 0; i < nx * ny * (nz + 1U); ++i) maximum = std::max(maximum, std::abs(pz[i]));
-    if (!std::isfinite(maximum)) {
-      fail("non-finite face flux in the magnetic IC");
+    const std::array<double, 3> area{record.cell_width_y_comoving * record.cell_width_z_comoving,
+                                     record.cell_width_x_comoving * record.cell_width_z_comoving,
+                                     record.cell_width_x_comoving * record.cell_width_y_comoving};
+    const double area_ref = std::max({area[0], area[1], area[2]});
+    double b_ref = reference_field;
+    if (!(b_ref >= 0.0)) {
+      b_ref = 0.0;
+      for (std::uint64_t i = 0; i < (nx + 1U) * ny * nz; ++i) b_ref = std::max(b_ref, std::abs(px[i]) / area[0]);
+      for (std::uint64_t i = 0; i < nx * (ny + 1U) * nz; ++i) b_ref = std::max(b_ref, std::abs(py[i]) / area[1]);
+      for (std::uint64_t i = 0; i < nx * ny * (nz + 1U); ++i) b_ref = std::max(b_ref, std::abs(pz[i]) / area[2]);
     }
-    const double area = std::max({record.cell_width_y_comoving * record.cell_width_z_comoving,
-                                  record.cell_width_x_comoving * record.cell_width_z_comoving,
-                                  record.cell_width_x_comoving * record.cell_width_y_comoving});
-    const double normalizer = std::max(maximum, 1.0e-30 * area);
+    if (!std::isfinite(b_ref)) {
+      fail("magnetic IC reference field is not finite");
+    }
     for (std::uint64_t k = 0; k < nz; ++k) {
       for (std::uint64_t j = 0; j < ny; ++j) {
         for (std::uint64_t i = 0; i < nx; ++i) {
-          const double value = px[i + 1U + (nx + 1U) * (j + ny * k)] - px[i + (nx + 1U) * (j + ny * k)] +
-              py[i + nx * (j + 1U + (ny + 1U) * k)] - py[i + nx * (j + (ny + 1U) * k)] +
-              pz[i + nx * (j + ny * (k + 1U))] - pz[i + nx * (j + ny * k)];
-          if (std::abs(value) / normalizer > expected.divergence_tolerance) {
-            fail("magnetic IC violates the discrete divergence contract (patch " +
+          const std::array<double, 6> f{px[i + (nx + 1U) * (j + ny * k)], px[i + 1U + (nx + 1U) * (j + ny * k)],
+                                        py[i + nx * (j + (ny + 1U) * k)], py[i + nx * (j + 1U + (ny + 1U) * k)],
+                                        pz[i + nx * (j + ny * k)], pz[i + nx * (j + ny * (k + 1U))]};
+          const double net = (f[1] - f[0]) + (f[3] - f[2]) + (f[5] - f[4]);
+          double magnitude = 0.0;
+          for (const double v : f) magnitude += std::abs(v);
+          const double measure = std::abs(net) / std::max({magnitude, b_ref * area_ref, 1.0e-30 * area_ref});
+          if (!std::isfinite(measure) || !(measure <= expected.divergence_tolerance)) {
+            fail("magnetic IC violates the normative discrete divergence contract (patch " +
                  std::to_string(record.patch_id) + ")");
           }
         }

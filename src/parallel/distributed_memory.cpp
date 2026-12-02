@@ -1753,6 +1753,9 @@ void validateRuntimeDecompositionSource(const RuntimeDecompositionSourceView& so
           source.patch_cell_dim_z[patch_index]);
   components.generic_work_cost = static_cast<double>(cell_count);
   components.has_explicit_components = true;
+  addMhdPatchWorkComponents(components, source.patch_cell_dim_x[patch_index],
+                            source.patch_cell_dim_y[patch_index],
+                            source.patch_cell_dim_z[patch_index], source.mhd_work);
   return components;
 }
 
@@ -4458,5 +4461,26 @@ RuntimeRebalancePlan buildCompactDistributedRuntimeRebalancePlan(
 #endif
 }
 
+
+
+void addMhdPatchWorkComponents(DecompositionWorkComponents& components, std::uint32_t nx,
+                               std::uint32_t ny, std::uint32_t nz,
+                               const DecompositionMhdWorkModel& model) noexcept {
+  if (!model.enabled) {
+    return;
+  }
+  const double x = nx;
+  const double y = ny;
+  const double z = nz;
+  const double cells = x * y * z;
+  const double faces = (x + 1.0) * y * z + x * (y + 1.0) * z + x * y * (z + 1.0);
+  const double edges = x * (y + 1.0) * (z + 1.0) + (x + 1.0) * y * (z + 1.0) + (x + 1.0) * (y + 1.0) * z;
+  const double boundary_faces = 2.0 * (x * y + x * z + y * z);
+  components.amr_patch_cost += cells * (std::max(0.0, model.ideal_cell_factor) +
+                                        std::max(0.0, model.nonideal_stage_factor));
+  components.memory_pressure_cost += (faces + edges) * static_cast<double>(sizeof(double));
+  components.communication_cost += boundary_faces * std::max(0.0, model.face_comm_factor);
+  components.generic_work_cost += faces;
+}
 
 }  // namespace cosmosim::parallel

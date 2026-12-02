@@ -1287,6 +1287,58 @@ void MhdLevelStepper::finalizeItemLists() {
   for (std::vector<Item>* list : {&m_face_self_items, &m_edge_self_items, &m_record_self_items}) {
     std::sort(list->begin(), list->end(), self_order);
   }
+  // Pass 09 (M07-06, PERF 18): bounded value-range subdivision of oversized
+  // reconciliation / cross-level items. Each value of these items is an
+  // independent box element (face, edge or record) packed and applied over
+  // the item's own dst_box, so slicing dst_box (outermost axis first) yields
+  // self-consistent pieces with unchanged values; the rank-invariant order
+  // key (dst, kind, axis, ~src, src_offset, dst_box.lo) stays strictly
+  // increasing across pieces, so round boundaries may fall between them.
+  const std::uint64_t piece_limit =
+      std::max<std::uint64_t>(std::uint64_t{1} << 16U, m_config.comm_budget_bytes / 8U);
+  const auto split = [&](std::vector<Item>& list) {
+    bool needed = false;
+    for (const Item& item : list) {
+      needed = needed || exchangeItemModelBytes(item) > piece_limit;
+    }
+    if (!needed) {
+      return;
+    }
+    std::vector<Item> out;
+    out.reserve(list.size());
+    for (const Item& item : list) {
+      std::vector<Item> pending{item};
+      for (int axis = 2; axis >= 0; --axis) {
+        std::vector<Item> next;
+        for (const Item& piece : pending) {
+          const std::int64_t extent = piece.dst_box.hi[axis] - piece.dst_box.lo[axis];
+          const std::uint64_t bytes = exchangeItemModelBytes(piece);
+          if (bytes <= piece_limit || extent <= 1) {
+            next.push_back(piece);
+            continue;
+          }
+          const std::uint64_t per_slab = std::max<std::uint64_t>(1U, bytes / static_cast<std::uint64_t>(extent));
+          const auto slabs = static_cast<std::int64_t>(std::max<std::uint64_t>(1U, piece_limit / per_slab));
+          for (std::int64_t lo = piece.dst_box.lo[axis]; lo < piece.dst_box.hi[axis]; lo += slabs) {
+            Item cut = piece;
+            cut.dst_box.lo[axis] = lo;
+            cut.dst_box.hi[axis] = std::min(piece.dst_box.hi[axis], lo + slabs);
+            next.push_back(cut);
+          }
+        }
+        pending.swap(next);
+      }
+      out.insert(out.end(), pending.begin(), pending.end());
+    }
+    list.swap(out);
+  };
+  for (std::vector<Item>* list : {&m_face_cross_items, &m_edge_cross_items, &m_record_cross_items,
+                                  &m_face_fine_items, &m_record_fine_items}) {
+    split(*list);
+  }
+  for (std::vector<Item>& list : m_edge_fine_items) {
+    split(list);
+  }
   for (std::vector<Item>* list : {&m_face_cross_items, &m_edge_cross_items, &m_record_cross_items,
                                   &m_face_fine_items, &m_record_fine_items}) {
     std::sort(list->begin(), list->end(), order);

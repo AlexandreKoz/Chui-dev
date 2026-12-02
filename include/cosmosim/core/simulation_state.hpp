@@ -13,6 +13,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <functional>
 #include <vector>
 
 #include "cosmosim/core/checked_arithmetic.hpp"
@@ -589,8 +590,22 @@ class ModuleSidecarRegistry {
   [[nodiscard]] std::vector<const ModuleSidecarBlock*> blocksSortedByName() const;
 
  private:
-  std::unordered_map<std::string, ModuleSidecarBlock> m_sidecars;
+  // Pass 09 (M08-02): transparent hashing so find/erase never construct a
+  // temporary std::string (no allocation before a transactional lease).
+  struct TransparentStringHash {
+    using is_transparent = void;
+    [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+      return std::hash<std::string_view>{}(value);
+    }
+  };
+  std::unordered_map<std::string, ModuleSidecarBlock, TransparentStringHash, std::equal_to<>>
+      m_sidecars;
 };
+
+// Pass 09 (M08-02): retained heap capacity of one sidecar block (strings,
+// payload, particle-id rows) plus its object size; the quantity a
+// transactional snapshot of the block must lease.
+[[nodiscard]] std::uint64_t moduleSidecarBlockOwnedBytes(const ModuleSidecarBlock& block) noexcept;
 
 struct ParticleTransferPacket {
   // Species-specific transfer packet for MPI or host-device staging.
@@ -925,8 +940,34 @@ struct AmrPatchMigrationRecord {
   std::vector<double> radiation_flux_z_comoving;
 };
 
+// Pass 09 (M08-04/M07-11): RUN-WIDE magnetic identity of a patch migration.
+// Physics enablement and provider identity are never inferred from local
+// magnetic-array occupancy or from inbound payloads: an enabled MHD run with
+// zero local patches is still magnetized, and a rank receiving its first
+// magnetized patch adopts the AGREED provider identity, not the payload's.
+struct AmrMagneticMigrationIdentity {
+  // False: the caller supplied no identity; any magnetic content (local or
+  // inbound) is then refused instead of inferred.
+  bool specified = false;
+  bool enabled = false;
+  // Run-wide agreed coefficient-provider table SHA ("" = constant provider).
+  std::string coefficient_table_sha256;
+  // Normative divergence acceptance (REF G03): tolerance and run-wide B_ref
+  // (max face-derived |Phi_f|/A_f over every rank); b_ref < 0 = per patch.
+  double divergence_tolerance = 1.0e-12;
+  double reference_field = -1.0;
+  // Comoving origin of the integer AMR lattice and the generator of the
+  // expected geometry generation (level, lattice origin cell, cells): the
+  // inbound record's generation must equal the RECOMPUTED lattice identity.
+  std::array<double, 3> lattice_origin_comoving{};
+  std::function<std::uint64_t(std::int32_t, const std::array<std::int64_t, 3>&,
+                              const std::array<std::int64_t, 3>&)>
+      lattice_generation;
+};
+
 struct AmrPatchMigrationCommit {
   int world_rank = 0;
+  AmrMagneticMigrationIdentity magnetic_identity{};
   std::uint64_t expected_gas_cell_identity_generation = 0;
   std::uint64_t expected_ghost_hydro_epoch = 0;
   std::vector<std::uint32_t> outbound_local_patch_indices;

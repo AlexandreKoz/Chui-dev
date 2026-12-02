@@ -2323,24 +2323,84 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
   // records bitwise, outbound records removed, inbound records appended -
   // validated BEFORE the commit point below.
   MagneticFaceSoa rebuilt_magnetic{};
-  const bool magnetized = !magnetic_faces.empty() ||
+  // Pass 09 (M08-04): run-wide identity, never local occupancy / payload.
+  const AmrMagneticMigrationIdentity& identity = commit.magnetic_identity;
+  const bool any_inbound_magnetic =
       std::any_of(commit.inbound_records.begin(), commit.inbound_records.end(),
                   [](const AmrPatchMigrationRecord& r) { return r.has_magnetic_faces; });
+  // Without a run-wide identity only removal-type commits (no inbound
+  // patches, e.g. stale-ghost compaction) are admitted: they keep the local
+  // magnetic layout minus removed records and never adopt anything.
+  if (!identity.specified && !commit.inbound_records.empty() &&
+      (!magnetic_faces.empty() || any_inbound_magnetic)) {
+    throw std::invalid_argument(
+        "commitAmrPatchMigration: inbound patches of a magnetized run require the run-wide magnetic "
+        "migration identity");
+  }
+  const bool removal_only_magnetized = !identity.specified && !magnetic_faces.empty();
+  const bool magnetized = (identity.specified && identity.enabled) || removal_only_magnetized;
+  if (identity.specified && !identity.enabled && (!magnetic_faces.empty() || any_inbound_magnetic)) {
+    throw std::invalid_argument(
+        "commitAmrPatchMigration: magnetic payload or state in a run whose MHD module is disabled");
+  }
   if (magnetized) {
+    if (!removal_only_magnetized &&
+        (!(identity.divergence_tolerance >= 0.0) || !std::isfinite(identity.divergence_tolerance) ||
+         !std::isfinite(identity.reference_field) || !identity.lattice_generation)) {
+      throw std::invalid_argument("commitAmrPatchMigration: incomplete run-wide magnetic identity");
+    }
+    if (!removal_only_magnetized && !magnetic_faces.empty() &&
+        magnetic_faces.coefficient_table_sha256 != identity.coefficient_table_sha256) {
+      throw std::invalid_argument(
+          "commitAmrPatchMigration: local magnetic state disagrees with the run-wide provider identity");
+    }
     rebuilt_magnetic.contract = magnetic_faces.contract;
-    rebuilt_magnetic.coefficient_table_sha256 = magnetic_faces.coefficient_table_sha256;
+    rebuilt_magnetic.coefficient_table_sha256 =
+        removal_only_magnetized ? magnetic_faces.coefficient_table_sha256 : identity.coefficient_table_sha256;
     rebuilt_magnetic.divergence_max_normalized = magnetic_faces.divergence_max_normalized;
     for (const AmrPatchMigrationRecord& inbound : commit.inbound_records) {
-      if (!inbound.has_magnetic_faces) {
+      if (inbound.patch.cell_count == 0U) {
         continue;
       }
-      if (magnetic_faces.empty() && rebuilt_magnetic.coefficient_table_sha256.empty()) {
-        rebuilt_magnetic.coefficient_table_sha256 = inbound.magnetic_coefficient_table_sha256;
-      } else if (inbound.magnetic_coefficient_table_sha256 != rebuilt_magnetic.coefficient_table_sha256) {
+      if (!inbound.has_magnetic_faces) {
+        throw std::invalid_argument(
+            "commitAmrPatchMigration: inbound patch of a magnetized run carries no magnetic payload");
+      }
+      if (inbound.magnetic_coefficient_table_sha256 != identity.coefficient_table_sha256) {
         throw std::invalid_argument(
             "commitAmrPatchMigration: inbound magnetic patch was produced with a different "
             "coefficient provider table");
       }
+    }
+    // Exact replacement capacity, reserved once (no growth by insert while
+    // old, new, inbound and pre-image layouts coexist).
+    {
+      std::size_t fx_total = 0U;
+      std::size_t fy_total = 0U;
+      std::size_t fz_total = 0U;
+      std::size_t records = 0U;
+      std::unordered_set<std::uint64_t> outbound;
+      for (std::uint32_t patch_index = 0; patch_index < remove_patch.size(); ++patch_index) {
+        if (remove_patch[patch_index] != 0U) outbound.insert(patches.patch_id[patch_index]);
+      }
+      for (const MagneticFacePatchRecord& r : magnetic_faces.patches) {
+        if (outbound.contains(r.patch_id)) continue;
+        fx_total += static_cast<std::size_t>((r.nx + 1ULL) * r.ny * r.nz);
+        fy_total += static_cast<std::size_t>(r.nx * (r.ny + 1ULL) * r.nz);
+        fz_total += static_cast<std::size_t>(r.nx * r.ny * (r.nz + 1ULL));
+        ++records;
+      }
+      for (const AmrPatchMigrationRecord& inbound : commit.inbound_records) {
+        if (inbound.patch.cell_count == 0U || !inbound.has_magnetic_faces) continue;
+        fx_total += inbound.magnetic_flux_x_comoving.size();
+        fy_total += inbound.magnetic_flux_y_comoving.size();
+        fz_total += inbound.magnetic_flux_z_comoving.size();
+        ++records;
+      }
+      rebuilt_magnetic.face_flux_x_comoving.reserve(fx_total);
+      rebuilt_magnetic.face_flux_y_comoving.reserve(fy_total);
+      rebuilt_magnetic.face_flux_z_comoving.reserve(fz_total);
+      rebuilt_magnetic.patches.reserve(records);
     }
     std::unordered_set<std::uint64_t> removed_ids;
     for (std::uint32_t patch_index = 0; patch_index < remove_patch.size(); ++patch_index) {
@@ -2374,10 +2434,6 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
       if (inbound.patch.cell_count == 0U) {
         continue;
       }
-      if (!inbound.has_magnetic_faces) {
-        throw std::invalid_argument(
-            "commitAmrPatchMigration: unmagnetized inbound patch into a magnetized state");
-      }
       const MagneticFacePatchRecord& r = inbound.magnetic_record;
       if (r.patch_id != inbound.patch.patch_id || r.nx != inbound.patch.cell_dim_x ||
           r.ny != inbound.patch.cell_dim_y || r.nz != inbound.patch.cell_dim_z ||
@@ -2402,12 +2458,22 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
       // violates it). Inter-patch face continuity is re-proved by the next
       // collective bind (shared-face reconciliation) before any update.
       {
+        // Pass 09 (M07-11): tolerances scale with the lattice spacing (no
+        // absolute floor of 1, which would accept a whole cell of offset on
+        // small comoving patches).
+        const double min_width =
+            std::min({r.cell_width_x_comoving, r.cell_width_y_comoving, r.cell_width_z_comoving});
+        const auto close_origin = [min_width](double a, double b) {
+          return std::abs(a - b) <= 1.0e-9 * min_width;
+        };
         const auto close = [](double a, double b) {
-          return std::abs(a - b) <= 1.0e-12 * std::max({1.0, std::abs(a), std::abs(b)});
+          return std::abs(a - b) <= 1.0e-12 * std::max(std::abs(a), std::abs(b));
         };
         const auto& pf = inbound.patch;
-        if (r.level != pf.level || r.geometry_generation == 0U || !close(r.origin_x_comoving, pf.origin_x_comoving) ||
-            !close(r.origin_y_comoving, pf.origin_y_comoving) || !close(r.origin_z_comoving, pf.origin_z_comoving) ||
+        if (r.level != pf.level || r.geometry_generation == 0U || !(min_width > 0.0) ||
+            !close_origin(r.origin_x_comoving, pf.origin_x_comoving) ||
+            !close_origin(r.origin_y_comoving, pf.origin_y_comoving) ||
+            !close_origin(r.origin_z_comoving, pf.origin_z_comoving) ||
             !close(r.cell_width_x_comoving * r.nx, pf.extent_x_comoving) ||
             !close(r.cell_width_y_comoving * r.ny, pf.extent_y_comoving) ||
             !close(r.cell_width_z_comoving * r.nz, pf.extent_z_comoving) || !(r.cell_width_x_comoving > 0.0) ||
@@ -2416,25 +2482,58 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
               "commitAmrPatchMigration: inbound magnetic record level/origin/width/generation disagree with the "
               "patch descriptor");
         }
+        // Pass 09 (M07-11): RECOMPUTED lattice identity (level, integer
+        // origin cell, cells) instead of "non-zero generation".
+        std::array<std::int64_t, 3> origin_cell{};
+        const std::array<double, 3> origin{r.origin_x_comoving, r.origin_y_comoving, r.origin_z_comoving};
+        const std::array<double, 3> width{r.cell_width_x_comoving, r.cell_width_y_comoving, r.cell_width_z_comoving};
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          const double lattice = (origin[axis] - identity.lattice_origin_comoving[axis]) / width[axis];
+          const double rounded = std::nearbyint(lattice);
+          if (!std::isfinite(lattice) || std::abs(lattice - rounded) > 1.0e-6 || std::abs(rounded) > 9.0e15) {
+            throw std::invalid_argument("commitAmrPatchMigration: inbound magnetic origin is off the AMR lattice");
+          }
+          origin_cell[axis] = static_cast<std::int64_t>(rounded);
+        }
+        const std::array<std::int64_t, 3> cells{static_cast<std::int64_t>(r.nx), static_cast<std::int64_t>(r.ny),
+                                                static_cast<std::int64_t>(r.nz)};
+        if (r.geometry_generation != identity.lattice_generation(r.level, origin_cell, cells)) {
+          throw std::invalid_argument(
+              "commitAmrPatchMigration: inbound magnetic geometry generation disagrees with its lattice identity");
+        }
+        // Normative per-cell divergence (REF G03) with the run-wide B_ref and
+        // the run tolerance (fail closed on any non-finite term).
         const std::size_t nx = r.nx;
         const std::size_t ny = r.ny;
         const std::size_t nz = r.nz;
         const auto& fx = inbound.magnetic_flux_x_comoving;
         const auto& fy = inbound.magnetic_flux_y_comoving;
         const auto& fz = inbound.magnetic_flux_z_comoving;
-        double scale = 0.0;
-        for (const auto* lane : {&fx, &fy, &fz}) {
-          for (const double v : *lane) scale = std::max(scale, std::abs(v));
+        const std::array<double, 3> area{width[1] * width[2], width[0] * width[2], width[0] * width[1]};
+        const double area_ref = std::max({area[0], area[1], area[2]});
+        double b_ref = identity.reference_field;
+        if (!(b_ref >= 0.0)) {
+          b_ref = 0.0;
+          for (std::size_t axis = 0; axis < 3U; ++axis) {
+            for (const double v : axis == 0U ? fx : (axis == 1U ? fy : fz)) {
+              b_ref = std::max(b_ref, std::abs(v) / area[axis]);
+            }
+          }
         }
         for (std::size_t k = 0; k < nz; ++k) {
           for (std::size_t j = 0; j < ny; ++j) {
             for (std::size_t i = 0; i < nx; ++i) {
-              const double div = fx[(i + 1U) + (nx + 1U) * (j + ny * k)] - fx[i + (nx + 1U) * (j + ny * k)] +
-                                 fy[i + nx * ((j + 1U) + (ny + 1U) * k)] - fy[i + nx * (j + (ny + 1U) * k)] +
-                                 fz[i + nx * (j + ny * (k + 1U))] - fz[i + nx * (j + ny * k)];
-              if (std::abs(div) > 1.0e-10 * std::max(scale, std::numeric_limits<double>::min())) {
+              const std::array<double, 6> f{fx[i + (nx + 1U) * (j + ny * k)], fx[(i + 1U) + (nx + 1U) * (j + ny * k)],
+                                            fy[i + nx * (j + (ny + 1U) * k)], fy[i + nx * ((j + 1U) + (ny + 1U) * k)],
+                                            fz[i + nx * (j + ny * k)], fz[i + nx * (j + ny * (k + 1U))]};
+              const double net = (f[1] - f[0]) + (f[3] - f[2]) + (f[5] - f[4]);
+              const double magnitude = std::abs(f[0]) + std::abs(f[1]) + std::abs(f[2]) + std::abs(f[3]) +
+                  std::abs(f[4]) + std::abs(f[5]);
+              const double denominator = std::max({magnitude, b_ref * area_ref, 1.0e-30 * area_ref});
+              const double measure = std::abs(net) / denominator;
+              if (!std::isfinite(measure) || !(measure <= identity.divergence_tolerance)) {
                 throw std::invalid_argument(
-                    "commitAmrPatchMigration: inbound magnetic faces are not solenoidal inside the patch");
+                    "commitAmrPatchMigration: inbound magnetic faces violate the normative divergence contract");
               }
             }
           }

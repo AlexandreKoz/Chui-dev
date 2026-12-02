@@ -318,10 +318,36 @@ void CompositionFluxAccumulator::validatePrepared(const core::SimulationState& s
     for (std::size_t row = 0; row < rows; ++row) {
       const double updated = sidecar.value(l, row) + m_delta[l * rows + row];
       const double scale = std::max(state.cells.mass_code[row], 1.0e-300);
-      if (updated < -1.0e-12 * scale || !std::isfinite(updated)) {
+      if (updated < -k_composition_clip_tolerance * scale || !std::isfinite(updated)) {
         throw std::runtime_error(
             "composition transport produced a negative/non-finite lane " + std::to_string(l) +
             " at row " + std::to_string(row) + "; hydro CFL/positivity contract violated");
+      }
+    }
+  }
+  // Pass 09 (M07-10): STRICT conservation check before any mutation. At a
+  // final commit the transported element + dust mass of every row must agree
+  // with the accepted hydro cell mass to round-off; a larger mismatch is a
+  // transport/stage inconsistency or an unbudgeted floor and is rejected
+  // here instead of being normalized away in commit().
+  const auto& d = sidecar.descriptor();
+  m_element_change.assign(static_cast<std::size_t>(d.element_lane_count + d.dust_lane_count), 0.0);
+  if (!m_intermediate && m_strict) {
+    for (std::size_t row = 0; row < rows; ++row) {
+      double comp = 0.0;
+      const auto add = [&](std::size_t lane) {
+        comp += std::max(sidecar.value(lane, row) + m_delta[lane * rows + row], 0.0);
+      };
+      for (std::uint32_t l = 0; l < d.element_lane_count; ++l) add(d.element_lane_begin + l);
+      for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) add(d.dust_lane_begin + l);
+      const double mass = state.cells.mass_code[row];
+      if (!(comp > 0.0) || !(mass > 0.0)) continue;
+      const double rel = std::abs(comp - mass) / mass;
+      if (!(rel <= k_composition_reconcile_tolerance)) {
+        throw std::runtime_error(
+            "composition transport: element+dust mass of row " + std::to_string(row) +
+            " disagrees with the accepted gas mass beyond round-off (relative " + std::to_string(rel) +
+            "); stage mass fluxes are inconsistent or a floor was not budgeted");
       }
     }
   }
@@ -396,6 +422,17 @@ CompositionTransportCommitReport CompositionFluxAccumulator::commit(core::Simula
       if (needs_explicit) sidecar.activateSparseRow(row);
     }
   }
+  const auto budget_slot = [&](std::size_t lane) -> double* {
+    if (lane >= d.element_lane_begin && lane < d.element_lane_begin + d.element_lane_count &&
+        lane - d.element_lane_begin < m_element_change.size()) {
+      return &m_element_change[lane - d.element_lane_begin];
+    }
+    if (lane >= d.dust_lane_begin && lane < d.dust_lane_begin + d.dust_lane_count &&
+        d.element_lane_count + (lane - d.dust_lane_begin) < m_element_change.size()) {
+      return &m_element_change[d.element_lane_count + (lane - d.dust_lane_begin)];
+    }
+    return nullptr;
+  };
   for (std::size_t l = 0; l < sidecar.laneCount(); ++l) {
     for (std::size_t row = 0; row < rows; ++row) {
       // A still-implicit sparse row was proven above to equal its updated
@@ -404,8 +441,19 @@ CompositionTransportCommitReport CompositionFluxAccumulator::commit(core::Simula
       if (!sidecar.laneStoredDensely(l) && !sidecar.hasExplicitSparseRow(row)) {
         continue;
       }
-      sidecar.setValue(l, row,
-                       std::max(sidecar.value(l, row) + m_delta[l * rows + row], 0.0));
+      const double before = sidecar.value(l, row);
+      const double updated = before + m_delta[l * rows + row];
+      // Pass 09 (M07-10): round-off negatives (bounded by validatePrepared)
+      // are clipped and LEDGERED, never silently dropped.
+      if (updated < 0.0) {
+        report.positivity_clipped_mass_code += -updated;
+        ++report.positivity_clipped_values;
+      }
+      const double stored = std::max(updated, 0.0);
+      sidecar.setValue(l, row, stored);
+      if (double* slot = budget_slot(l); slot != nullptr) {
+        *slot += stored - before;
+      }
     }
   }
   if (m_intermediate) {
@@ -428,11 +476,27 @@ CompositionTransportCommitReport CompositionFluxAccumulator::commit(core::Simula
     if (!(comp > 0.0) || !(mass > 0.0)) continue;
     const double rel = std::abs(comp - mass) / mass;
     report.max_relative_mismatch = std::max(report.max_relative_mismatch, rel);
-    if (rel > 0.0) {
+    // Pass 09 (M07-10): only the round-off band admitted by validatePrepared
+    // is reconciled (with the row's own composition, ledgered per element);
+    // a larger mismatch was rejected before this noexcept commit.
+    if (rel > 0.0 && (rel <= k_composition_reconcile_tolerance || !m_strict)) {
       const double factor = mass / comp;
+      for (std::uint32_t l = 0; l < d.element_lane_count; ++l) {
+        if (l < m_element_change.size()) {
+          m_element_change[l] += sidecar.value(d.element_lane_begin + l, row) * (factor - 1.0);
+        }
+      }
+      for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) {
+        const std::size_t slot = d.element_lane_count + l;
+        if (slot < m_element_change.size()) {
+          m_element_change[slot] += sidecar.value(d.dust_lane_begin + l, row) * (factor - 1.0);
+        }
+      }
       sidecar.scaleRow(row, factor);
       report.reconciled_mass_code += mass - comp;
-      if (rel > 1.0e-10) ++report.reconciled_rows;
+      if (rel > k_composition_reconcile_tolerance) ++report.reconciled_rows;  // legacy ledger
+    } else if (rel > k_composition_reconcile_tolerance) {
+      ++report.reconciled_rows;  // strict: unreachable after a successful validatePrepared
     }
   }
   m_delta.clear();

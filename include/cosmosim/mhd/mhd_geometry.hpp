@@ -111,12 +111,60 @@ struct MhdCellFieldCache {
     std::span<const double> phi_z);
 
 // Maximum |D(Phi)| over cells divided by `normalizer` (see mhd_validation).
+// Pass 09 (M07-05/M07-12): streaming (no cell-sized allocation) and fail
+// closed: any non-finite face flux, divergence term or normalizer yields
+// +infinity, so `result > tolerance` rejects (NaN never compares false).
 [[nodiscard]] double maxNormalizedFaceDivergence(
     const MhdPatchGeometry& geometry,
     std::span<const double> phi_x,
     std::span<const double> phi_y,
     std::span<const double> phi_z,
     double normalizer);
+
+// Pass 09 (M07-12 / REF G03): the NORMATIVE per-cell divergence measure
+//   d_i = |sum_oriented Phi| / max( sum_six |Phi|, B_ref * A_ref,i, eps_scale,i )
+// with A_ref,i the largest face area of cell i, eps_scale,i = 1e-30 * B_unit
+// (= 1 in code units) * A_ref,i and B_ref the run-wide maximum face-derived
+// field |Phi_f| / A_f (maxFaceDerivedField reduced over every patch and rank).
+// Streaming and allocation-free; mergeable across patches and (by
+// max/sum/sum reductions) across MPI ranks. A non-finite face or term is
+// COUNTED and forces max_normalized = +infinity (fail closed).
+struct MhdNormativeDivergence {
+  double max_normalized = 0.0;
+  double sum_squared_normalized = 0.0;
+  std::uint64_t cells = 0U;
+  std::uint64_t nonfinite = 0U;
+  double b_ref = 0.0;
+
+  void merge(const MhdNormativeDivergence& other) noexcept;
+  [[nodiscard]] double rms() const noexcept;
+  [[nodiscard]] bool finite() const noexcept { return nonfinite == 0U; }
+  // True only for a finite field whose maximum lies within tolerance.
+  [[nodiscard]] bool within(double tolerance) const noexcept {
+    return finite() && max_normalized <= tolerance;
+  }
+};
+
+// Run-wide B_ref contribution of one patch: max_f |Phi_f| / A_f; +infinity if
+// any face flux is non-finite or a lane is mis-sized.
+[[nodiscard]] double maxFaceDerivedField(const MhdPatchGeometry& geometry,
+                                         std::span<const double> phi_x,
+                                         std::span<const double> phi_y,
+                                         std::span<const double> phi_z) noexcept;
+
+// Accumulate the normative measure of every cell of one patch into `out`
+// using the supplied run-wide b_ref (must be finite and >= 0).
+void accumulateNormativeDivergence(const MhdPatchGeometry& geometry,
+                                   std::span<const double> phi_x,
+                                   std::span<const double> phi_y,
+                                   std::span<const double> phi_z,
+                                   double b_ref,
+                                   MhdNormativeDivergence& out) noexcept;
+
+// Per-cell normative measure for six oriented face fluxes (lower/upper per
+// axis) and the cell's largest face area; +infinity on non-finite input.
+[[nodiscard]] double normativeCellDivergence(const std::array<double, 6>& oriented_faces,
+                                             double area_ref, double b_ref) noexcept;
 
 // Sum of |Phi| over all faces, used as one divergence normalizer candidate.
 [[nodiscard]] double faceFluxMagnitudeSum(std::span<const double> phi_x,

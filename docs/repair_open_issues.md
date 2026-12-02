@@ -1296,3 +1296,15 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass05_status.md`.
   optional output and v7 readback gate open; per-peer MPI waits open.
 * P1 (guarded) — MHD + `linear_response` neutrinos refused until a combined
   injected-retry run validates the journal.
+
+### MHD corrective pass 09 (2026-12-02, source only, NOT_RUN)
+
+See `docs/architecture/chui_mhd_implementation_pass09_status.md` for the
+per-finding ledger (M07-01..13, M08-01..04). Still open after pass 09:
+* P1 — M07-09 cell-local mean molecular weight for temperature-dependent table
+  coefficients with active composition (guard retained).
+* P1 — M07-07 single-patch tile splitting (over-budget patches are refused).
+* P1 — M07-12 R-UCT multidimensional energy/fallback derivation and the Hall
+  numerical-dissipation vs Joule-heating budget split.
+* P1 — M07-13 BP02/03/06-09 harnesses, per-phase HWM, MPI wait / imbalance telemetry.
+* P1 — post-migration magnetic shared-face acceptance inside a migration rollback.

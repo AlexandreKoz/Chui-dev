@@ -1182,6 +1182,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
               mhd_composition =
                   m_mhd->buildCompositionTransfers(context.state, mhd_remote_cell_owner, stage);
               mhd_composition->setIntermediateCommit(stage == 0U);
+              // Pass 09 (M07-10): strict stage-B conservation (no hidden
+              // normalization of a transport/stage mass inconsistency).
+              mhd_composition->setStrictConservation(true);
               if (mhd_composition->ownedCapacityBytes() > stage_bytes) {
                 throw std::runtime_error(
                     "MHD composition transfer buffers exceed their admitted bound");
@@ -5680,21 +5683,21 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     if (patch_window == 0U && cell_window == 0U) {
       // Persist rejected/no-op decisions as well: otherwise the controller's
       // hysteresis and resource history would only advance when topology did.
-      core::MemoryReservation v02_state_reservation;
-      failure = nullptr;
-      try {
-        if (joint_v02 && m_memory_governor != nullptr) {
-          v02_state_reservation = m_memory_governor->reserve(
-              core::MemoryClass::kPhaseResident, 4096U,
-              "hydro.amr_regrid.v02_controller_state");
-          v02_state_reservation.commit();
-        }
-        persist_v02_regrid_state(context.state);
-      } catch (...) {
-        failure = std::current_exception();
+      // Pass 09 (M08-03): transactional on EVERY rank. The controller block is
+      // snapshotted (leased) everywhere, the candidate is published inside
+      // accept(), and a publication failure on ANY rank restores (or erases)
+      // the block on every rank and reconciles the baseline before rethrow,
+      // so no rank keeps an advanced controller state after a collective
+      // failure. The published capacity change is reconciled on success.
+      if (joint_v02) {
+        internal::runCollectiveRegridTransaction(
+            context.state, m_mpi_context, m_memory_governor, /*has_local_operations=*/false,
+            internal::CollectiveRegridHooks{
+                .apply = {},
+                .accept = [&]() { persist_v02_regrid_state(context.state); },
+                .after_restore = {},
+                .controller_sidecars = {std::string(core::k_v02_control_module)}});
       }
-      m_mpi_context.rethrowCollectivePreparationFailure(
-          failure, "automatic AMR V02 no-op state publication");
       return;
     }
     amr::ProductionAmrRegridIdWindow window;
@@ -5739,6 +5742,11 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
                   // controller state (validates before it writes).
                   (void)globalAmrHierarchyDomain(
                       context.state, amr_options, "production AMR leaf-tiling proof (after automatic regrid)");
+                  // Pass 09 (M07-01): composite magnetic acceptance BEFORE
+                  // publication (shared-face authority + normative divergence).
+                  if (m_mhd != nullptr) {
+                    m_mhd->acceptMagnetizedRegrid(context.state, magnetizedDomain(context.state));
+                  }
                   persist_v02_regrid_state(context.state);
                 },
             .after_restore =

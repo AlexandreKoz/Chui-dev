@@ -38,14 +38,21 @@
 
 namespace cosmosim::workflows::internal {
 
+// Pass 09 (M08-02): the pre-image only restores lanes; the governor
+// baseline is reconciled ONCE, by the transaction, after every authoritative
+// component (lanes AND controller sidecars) has been restored, on every rank.
+// Member order: the lease is declared FIRST so it is destroyed LAST, after
+// the copied lanes it covers have been released.
 class RegridPreImage {
  public:
   void capture(const core::SimulationState& state, core::MemoryGovernor* governor);
-  void restore(core::SimulationState& state, core::MemoryGovernor* governor);
+  void restoreLanes(core::SimulationState& state);
+  void releaseLease() noexcept { m_reservation.release(); }
   void release() noexcept;
   [[nodiscard]] bool armed() const noexcept { return m_armed; }
 
  private:
+  core::MemoryReservation m_reservation;
   bool m_armed = false;
   core::CellSoa m_cells;
   core::GasCellSidecar m_gas_cells;
@@ -56,9 +63,6 @@ class RegridPreImage {
   core::PendingFluxRegisterStore m_pending_flux_registers;
   core::AmrTemporalBoundaryHistoryStore m_amr_temporal_boundary_history;
   core::RadiationMomentSoa m_radiation;  // continuation F03
-  std::uint64_t m_process_baseline_before = 0U;
-  std::uint64_t m_state_baseline_before = 0U;
-  core::MemoryReservation m_reservation;
 };
 
 struct CollectiveRegridHooks {
@@ -69,19 +73,36 @@ struct CollectiveRegridHooks {
   std::vector<std::string> controller_sidecars;
 };
 
-// All-rank snapshot of named controller sidecar blocks (A05-09).
+// All-rank snapshot of named controller sidecar blocks (A05-09). Pass 09
+// (M08-02): the lease covers the full retained capacity of the copies (names,
+// payload, particle-id rows, the pair vector) and is taken BEFORE any copy;
+// lookups never allocate (transparent registry hashing). The lease is
+// declared first so it outlives the copied blocks.
 class ControllerSidecarSnapshot {
  public:
   void capture(const core::SimulationState& state, const std::vector<std::string>& names,
                core::MemoryGovernor* governor);
   void restore(core::SimulationState& state);
+  void release() noexcept;
+  // Report-accounted bytes (payload + particle-id rows, as
+  // collectSimulationMemoryReport) of the named LIVE blocks; absent = 0.
+  [[nodiscard]] static std::uint64_t liveOwnedBytes(const core::SimulationState& state,
+                                                    const std::vector<std::string>& names) noexcept;
 
  private:
-  std::vector<std::pair<std::string, std::optional<core::ModuleSidecarBlock>>> m_blocks;
   core::MemoryReservation m_reservation;
+  std::vector<std::pair<std::string, std::optional<core::ModuleSidecarBlock>>> m_blocks;
 };
 
 // Returns normally only when every rank applied and accepted the plan.
+// Pass 09 (M08-02/M08-03): every rank measures its state before the
+// transaction; a rejection restores lanes, then controller sidecars, then
+// reconciles the governor baseline from the MEASURED restored state on every
+// rank (also ranks without local operations), and only then releases the
+// leases. An accepted transaction reconciles the controller sidecar capacity
+// change it published. With has_local_operations == false on every rank the
+// same unit is the transactional controller-only publication (all-no-op
+// regrid): apply may be empty and accept publishes the controller state.
 void runCollectiveRegridTransaction(core::SimulationState& state, const parallel::MpiContext& mpi,
                                     core::MemoryGovernor* governor, bool has_local_operations,
                                     const CollectiveRegridHooks& hooks);

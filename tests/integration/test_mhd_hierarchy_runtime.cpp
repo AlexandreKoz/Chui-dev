@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <atomic>
 #include <barrier>
 #include <cmath>
@@ -472,10 +473,11 @@ void testMemoryRefusalBeforeAllocation() {
   h.initialize(smoothProfile, {0.1, 0.0, 0.0}, {});
   MhdLevelStepperConfig config{};
   config.require_memory_admission = true;
-  MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, config);
+  // Pass 09 (M07-08): the governor outlives every lease holder.
   cosmosim::core::MemoryGovernorPolicy policy{};
   policy.hard_limit_bytes = 4096U;
   cosmosim::core::MemoryGovernor governor(policy);
+  MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, config);
   bool refused = false;
   try {
     stepper.admitMemory(governor, {});
@@ -817,6 +819,9 @@ void runGovernedAdmission(const GovernedCase& c) {
   MhdLevelStepperConfig config{};
   config.require_memory_admission = true;
   config.batch_patches = c.batch_patches;
+  // Pass 09 (M07-08): governor storage precedes the stepper (lease holder);
+  // the finite limit depends on the stepper's plan, so it is emplaced later.
+  std::optional<cosmosim::core::MemoryGovernor> governor_storage;
   MhdLevelStepper stepper(policy, h.domain(), h.bindings(0), {}, config);
   const cosmosim::core::UnitSystem units = cgsTestUnits();
   cosmosim::mhd::ConstantMhdCoefficientProvider provider(c.ohmic ? 1.0e-3 : 0.0,
@@ -845,7 +850,7 @@ void runGovernedAdmission(const GovernedCase& c) {
   const std::uint64_t required = plan.phasePlusScratchBytes() + plan.topology_bytes;
   cosmosim::core::MemoryGovernorPolicy governor_policy{};
   governor_policy.hard_limit_bytes = required + 4096U;
-  cosmosim::core::MemoryGovernor governor(governor_policy);
+  cosmosim::core::MemoryGovernor& governor = governor_storage.emplace(governor_policy);
   const std::uint64_t committed_before = governor.snapshot().committed_bytes +
       governor.snapshot().reserved_bytes;
   stepper.admitMemory(governor, options);
@@ -903,11 +908,12 @@ void testGovernedLevelAdmissionTightRefusal() {
   MhdLevelStepperConfig config{};
   config.require_memory_admission = true;
   config.batch_patches = 1U;
+  std::optional<cosmosim::core::MemoryGovernor> governor_storage;  // outlives the stepper
   MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, config);
   const cosmosim::mhd::MhdLevelMemoryPlan plan = stepper.planMemory({});
   cosmosim::core::MemoryGovernorPolicy policy{};
   policy.hard_limit_bytes = plan.phasePlusScratchBytes() + plan.topology_bytes - 1U;
-  cosmosim::core::MemoryGovernor governor(policy);
+  cosmosim::core::MemoryGovernor& governor = governor_storage.emplace(policy);
   bool refused = false;
   try {
     stepper.admitMemory(governor, {});
@@ -922,9 +928,9 @@ void testGovernedLevelAdmissionTightRefusal() {
 
   Hierarchy small = makeRow({16, 16, 16}, 1);
   small.initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
+  cosmosim::core::MemoryGovernor unlimited(cosmosim::core::MemoryGovernorPolicy{});
   MhdLevelStepper over(MhdNumericsPolicy{}, small.domain(), small.bindings(0), {}, config);
   CHUI_REQUIRE(over.planMemory({}).bytesPerActiveCell() > 512.0);
-  cosmosim::core::MemoryGovernor unlimited(cosmosim::core::MemoryGovernorPolicy{});
   refused = false;
   try {
     over.admitMemory(unlimited, {});
@@ -1086,9 +1092,9 @@ DistributedRun runDistributed(Hierarchy& h, int world, double dt, int steps,
     config.comm_budget_bytes = comm_budget_bytes;
     config.require_memory_admission = governed;
     config.batch_patches = 2U;
+    cosmosim::core::MemoryGovernor governor(cosmosim::core::MemoryGovernorPolicy{});
     MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(rank), h.remote(rank),
                             config);
-    cosmosim::core::MemoryGovernor governor(cosmosim::core::MemoryGovernorPolicy{});
     cosmosim::mhd::MhdResourceLimits limits{};
     limits.scratch_bytes_per_active_cell = 1U << 20U;  // MP02 is not under test here
     if (governed) {
@@ -1221,9 +1227,9 @@ void testOneRankPreparationFailureAgreed() {
               }
             };
           }
+          cosmosim::core::MemoryGovernor governor(cosmosim::core::MemoryGovernorPolicy{});
           MhdLevelStepper stepper(MhdNumericsPolicy{}, split.domain(), split.bindings(rank),
                                   split.remote(rank), config);
-          cosmosim::core::MemoryGovernor governor(cosmosim::core::MemoryGovernorPolicy{});
           cosmosim::mhd::MhdResourceLimits limits{};
           limits.scratch_bytes_per_active_cell = 1U << 20U;
           try {

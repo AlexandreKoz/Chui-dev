@@ -59,6 +59,25 @@ struct DecompositionWorkComponents {
   [[nodiscard]] double rawTotal() const noexcept;
 };
 
+// Pass 09 (M07-11, REF 14.3 / PERF 8.3): deterministic MHD work model of an
+// AMR patch, added to the explicit work components when MHD is enabled.
+// Per cell: ideal HLLD + UCT + CT stage work relative to the hydro cell cost,
+// plus one unit per non-ideal sub-stage (RKL2 diffusion stages at the
+// configured switch ratio, two Hall SSPRK2 substeps). Per shared boundary
+// face: three face-flux lanes and the edge EMF exchange. Memory: three face
+// lanes + three edge lanes per patch (f64). Measured runtime feedback
+// (applyRuntimeDecompositionFeedback) corrects the model when available.
+struct DecompositionMhdWorkModel {
+  bool enabled = false;
+  double ideal_cell_factor = 2.0;
+  double nonideal_stage_factor = 0.0;
+  double face_comm_factor = 1.5;
+};
+
+void addMhdPatchWorkComponents(DecompositionWorkComponents& components, std::uint32_t nx,
+                               std::uint32_t ny, std::uint32_t nz,
+                               const DecompositionMhdWorkModel& model) noexcept;
+
 struct DecompositionWeightCoefficients {
   double particle_count = 1.0;
   double gas_cell = 1.0;
@@ -124,6 +143,8 @@ static_assert(sizeof(CompactRuntimeDecompositionRecord) <= 64U,
 
 struct RuntimeDecompositionSourceView {
   int world_rank = 0;
+  // Pass 09 (M07-11): MHD patch work model (disabled for unmagnetized runs).
+  DecompositionMhdWorkModel mhd_work{};
   std::size_t particle_count = 0U;
   std::size_t patch_count = 0U;
   std::span<const std::uint64_t> particle_ids{};
@@ -290,6 +311,7 @@ makeCompactRuntimeDecompositionRecords(
 
 struct DecompositionConfig {
   int world_size = 1;
+  DecompositionMhdWorkModel mhd_work{};
   double domain_x_min_comov = 0.0;
   double domain_x_max_comov = 1.0;
   double domain_y_min_comov = 0.0;
