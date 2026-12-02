@@ -79,6 +79,10 @@ struct AgnInjectionReport {
   double max_energy_closure_residual = 0.0;
   double max_lobe_imbalance = 0.0;
   std::vector<std::uint32_t> touched_gas_rows;
+  // Pass 02 (A10): committed rows with their pre-commit specific internal
+  // energy, for the single thermodynamic refresh contract before any
+  // dependent stage (RT) reads temperature/pressure caches.
+  std::vector<SourceTouchedRow> thermodynamic_touches;
   std::vector<AgnRefinementRequest> refinement_requests;
   bool gas_mutated = false;
 };

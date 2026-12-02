@@ -1,4 +1,5 @@
 #include "cosmosim/workflows/source_runtime.hpp"
+#include "cosmosim/physics/black_hole/bh_lifecycle.hpp"
 
 #include <algorithm>
 #include <array>
@@ -528,7 +529,19 @@ class DistributedParticleIdRegistry final : public physics::ParticleIdPrecommit 
         throw std::logic_error("particle-ID precommit result still has a live consumer");
       }
     });
-    if (!m_initialized) initializeOccupiedShard(state.particle_sidecar.particle_id);
+    if (!m_initialized) {
+      // Pass 02 (A03): retired (merged) IDs stay occupied forever: the shard
+      // is built from live IDs plus this rank's retired-ID lineage ledger.
+      const std::vector<std::uint64_t> retired = physics::retiredParticleIds(state);
+      if (retired.empty()) {
+        initializeOccupiedShard(state.particle_sidecar.particle_id);
+      } else {
+        std::vector<std::uint64_t> occupied(state.particle_sidecar.particle_id.begin(),
+                                            state.particle_sidecar.particle_id.end());
+        occupied.insert(occupied.end(), retired.begin(), retired.end());
+        initializeOccupiedShard(occupied);
+      }
+    }
     validateBirthKeysDistributed(birth_keys);
 
     struct LocalCandidate {
@@ -2676,6 +2689,23 @@ class SourceRuntimeImpl final : public SourceRuntime {
       bridge_inputs.owned_leaf_mask = m_owned_leaf_mask;
       bridge_inputs.particle_scheduler = context.particle_scheduler;
       bridge_inputs.id_precommit = &m_particle_id_registry;
+      // Pass 02 (A10): the same refresh policy as the post-bridge refresh,
+      // evaluated at the source epoch, so BH/AGN mutations are reflected in
+      // the thermodynamic caches before the RT interval reads them.
+      std::unique_ptr<physics::EffectiveIsmThermodynamicClosure> bridge_closure;
+      if (m_effective_eos_table != nullptr) {
+        bridge_closure = std::make_unique<physics::EffectiveIsmThermodynamicClosure>(m_effective_eos_table);
+      }
+      const hydro::GasThermodynamicRefreshPolicy bridge_refresh_policy{
+          .adiabatic_index = 5.0 / 3.0,
+          .density_floor_code = m_hydro_density_floor_code,
+          .pressure_floor_code = m_hydro_pressure_floor_code,
+          .scale_factor = source_evaluation_scale_factor,
+          .redshift = std::max(0.0, 1.0 / source_evaluation_scale_factor - 1.0),
+          .closure = bridge_closure.get(),
+          .temperature_k_per_internal_energy_code =
+              hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code)};
+      bridge_inputs.thermodynamic_refresh = &bridge_refresh_policy;
       internal::RtBhAgnEpochReport bridge_report = m_rt_bh_agn->executeDiscreteEpoch(context.state, bridge_inputs);
       rt_bh_agn_gas_mutated = bridge_report.gas_mutated;
       rt_bh_agn_touched_rows = std::move(bridge_report.touched_gas_rows);
@@ -2685,6 +2715,18 @@ class SourceRuntimeImpl final : public SourceRuntime {
       if (!bridge_report.removed_particle_ids.empty() || bridge_report.particle_mass_mutated) {
         internal::synchronizeParentParticleCompatibilityMirrors(
             context.state, m_world_rank, "SourceRuntime reference BH engine / AGN");
+      }
+      // Pass 02 (A03): merger retirements are authoritative population
+      // events, forwarded to the workflow ownership ledger (exactly once).
+      if (!bridge_report.removed_particle_ids.empty()) {
+        if (context.retired_particle_ids == nullptr) {
+          throw std::runtime_error(
+              "SourceRuntime: a BH merger retired particle IDs but the step context has no retirement sink "
+              "(the expected-ID ownership ledger would keep nonexistent particles)");
+        }
+        context.retired_particle_ids->insert(context.retired_particle_ids->end(),
+                                             bridge_report.removed_particle_ids.begin(),
+                                             bridge_report.removed_particle_ids.end());
       }
     }
     if (black_hole_report.counters.gas_mass_removed_code > 0.0 || rt_bh_agn_gas_mutated) {

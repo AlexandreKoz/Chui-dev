@@ -41,6 +41,7 @@ struct BlackHoleEngineParameters {
   double alpha_bondi = 1.0;
   double proton_mass_si = k_proton_mass_si;
   double thomson_cross_section_si = k_thomson_cross_section_si;
+  double duty_cycle_active_eddington_ratio = 0.01;  // pass 02 (A15): physics.bh_duty_cycle_active_edd_ratio_threshold
   double viscous_time_code = 0.0;          // proper code time
   double kernel_radius_min_proper_code = 0.0;
   double kernel_radius_max_proper_code = 0.0;

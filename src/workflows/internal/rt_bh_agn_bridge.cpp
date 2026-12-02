@@ -13,6 +13,7 @@
 #include "cosmosim/physics/black_hole/bh_seed_provider.hpp"
 #include "cosmosim/physics/star_formation.hpp"
 #include "cosmosim/radiation/radiation_sources.hpp"
+#include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
 
 namespace cosmosim::workflows::internal {
 namespace {
@@ -224,10 +225,17 @@ RtBhAgnSourceBridge::RtBhAgnSourceBridge(const core::SimulationConfig& config, c
     rs.transport.mpi = &mpi;  // F01 distributed halo/reflux (single rank: no-op)
     rs.transport.domain_extent_comoving = box;
     rs.transport.c_hat_code = rs.coupling.c_hat_code;
-    if (p.rt.opacity_model == core::RtOpacityModelConfig::kConstantReference && rs.spectrum.grey) {
-      rs.coupling_model = radiation::RadiationCouplingModel::kGreyThermalReference;
-    } else if (p.rt.opacity_model == core::RtOpacityModelConfig::kPhotoionization) {
-      rs.coupling_model = radiation::RadiationCouplingModel::kPhotoionization;
+    // Pass 02 (A02): the runtime coupling is DERIVED from the validated
+    // capability matrix (no fallthrough to kNone: every admitted RT run is
+    // coupled; an unsupported pairing throws here as well as at admission).
+    switch (core::rtMatterCouplingCapability(p.rt)) {
+      case core::RtMatterCouplingCapability::kGreyThermalReference:
+        if (!rs.spectrum.grey) throw std::logic_error("RT bridge: grey coupling selected for a non-grey spectrum");
+        rs.coupling_model = radiation::RadiationCouplingModel::kGreyThermalReference;
+        break;
+      case core::RtMatterCouplingCapability::kPhotoionization:
+        rs.coupling_model = radiation::RadiationCouplingModel::kPhotoionization;
+        break;
     }
     m_radiation.emplace(std::move(rs));
   }
@@ -335,6 +343,7 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
       physics::BhSeedingParameters sp;
       sp.halo_mass_threshold_code = m_config.physics.bh_seed_halo_mass_threshold_code;
       sp.seed_mass_code = m_config.physics.bh_seed_mass_code;
+      sp.event_scale_factor = in.scale_factor_end;  // A04: the committed epoch
       physics::LocalParticleIdRegistry local_registry;
       physics::ParticleIdPrecommit& ids = in.id_precommit != nullptr ? *in.id_precommit : local_registry;
       const physics::BhSeedingReport seeds =
@@ -360,92 +369,167 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
     report.particle_mass_mutated = true;
     merge_rows(report.agn.touched_gas_rows);
   }
+  // Pass 02 (A10): rows whose specific internal energy the AGN commit changed
+  // are refreshed through the single refresh contract (temperature rescaled
+  // with u_new/u_before at fixed composition) before RT reads T/u.
+  if (in.thermodynamic_refresh != nullptr && m_radiation.has_value() && !report.agn.thermodynamic_touches.empty()) {
+    std::vector<hydro::GasThermodynamicTouch> touches;
+    touches.reserve(report.agn.thermodynamic_touches.size());
+    for (const physics::SourceTouchedRow& t : report.agn.thermodynamic_touches) {
+      touches.push_back(hydro::GasThermodynamicTouch{.cell_row = t.row,
+                                                     .internal_energy_before_code = t.internal_energy_before_code});
+    }
+    const hydro::GasThermodynamicRefreshReport refreshed =
+        hydro::refreshGasThermodynamics(state, touches, *in.thermodynamic_refresh);
+    report.thermodynamic_refreshed_rows = refreshed.refreshed_cells;
+  }
   if (m_radiation.has_value()) {
     const std::uint32_t rank = static_cast<std::uint32_t>(m_mpi.worldRank());
-    // A05-07: allocation keys on the RT identity, not on local emptiness: a
-    // zero-work rank is initialized once (metadata, zero records) and keeps
-    // that identity when it later receives or loses patches.
-    if (!state.radiation.initialized()) {
-      // Corrective pass 04 (A01-10): the canonical persistent moments are
-      // admitted before allocation and handed to the process baseline.
-      core::MemoryReservation state_reservation;
-      std::uint64_t baseline_before = 0U;
-      if (m_governor != nullptr) {
-        std::uint64_t cells = 0U;
-        for (std::size_t patch = 0; patch < state.patches.size(); ++patch) {
-          cells = core::checkedMemoryBytesAdd(cells, state.patches.cell_count[patch], "RT cells");
-        }
-        const std::uint64_t values = core::checkedMemoryBytesMultiply(
-            cells, m_radiation->settings().spectrum.groupCount(), "RT values");
-        const std::uint64_t bytes = core::checkedMemoryBytesAdd(
-            core::checkedMemoryBytesMultiply(values, 4U * sizeof(double), "RT moments"),
-            core::checkedMemoryBytesMultiply(state.patches.size(), sizeof(core::RadiationPatchRecord), "RT records"),
-            "RT canonical state");
-        baseline_before = m_governor->snapshot().baseline_owned_bytes;
-        state_reservation = m_governor->reserve(core::MemoryClass::kCanonicalPersistent, bytes,
-                                                "radiation.canonical_moments");
-        state_reservation.commit();
+    const bool distributed = m_mpi.isEnabled() && m_mpi.worldSize() > 1;
+    // Pass 02 (D02): collective PREPARE. Every rank-local step that can fail
+    // (first allocation, record identity, SED/table consistency, governor
+    // reservations, provider evaluation) runs inside a local try block whose
+    // verdict is agreed by ALL ranks before the next collective; a local
+    // failure therefore never strands a peer inside a collective, and no
+    // donor (BH pending budget) is mutated before the RT commit succeeded.
+    const auto agree = [&](const std::string& local_error, const char* phase) {
+      const bool ok = local_error.empty();
+      const bool all = distributed ? m_mpi.allreduceMaxUint64(ok ? 0U : 1U) == 0U : ok;
+      if (!all) {
+        throw std::runtime_error(std::string("RT/BH/AGN collective ") + phase + " refused on " +
+                                 (ok ? std::string("a peer rank") : "this rank: " + local_error) +
+                                 " (no radiation donor or moment state was mutated)");
       }
-      radiation::allocateRadiationState(state, m_radiation->settings().spectrum, m_config.physics.rt.c_fraction,
-                                        in.scale_factor_begin, rank);
-      if (state_reservation.valid()) {
-        const std::uint64_t owned = core::checkedMemoryBytesAdd(
-            core::checkedMemoryBytesMultiply(
-                static_cast<std::uint64_t>(state.radiation.energy_density_comoving.capacity()) +
-                    state.radiation.flux_x_comoving.capacity() + state.radiation.flux_y_comoving.capacity() +
-                    state.radiation.flux_z_comoving.capacity(),
-                sizeof(double), "RT moments"),
-            core::checkedMemoryBytesMultiply(state.radiation.patches.capacity(), sizeof(core::RadiationPatchRecord),
-                                             "RT records"),
-            "RT canonical state");
-        state_reservation.reconcileBaselineOwnedAndRelease(
-            core::checkedMemoryBytesAdd(baseline_before, owned, "RT baseline"));
-      }
-    }
-    state.radiation.speed_of_light_code = m_radiation->settings().coupling.c_code;  // A05-08 cone mirror
-    std::string reason;
-    if (!radiation::radiationRecordsMatchPatches(state, rank, &reason)) {
-      throw std::runtime_error("RT records no longer match the leaf patch tiling: " + reason +
-                               " (regrid/migration of radiation moments is not implemented; FAIL_CLOSED)");
-    }
+    };
+    std::string local_error;
     radiation::RadiationIntervalInputs rin;
-    rin.dt_proper_code = dt_proper;
-    rin.scale_factor_begin = in.scale_factor_begin;
-    rin.scale_factor_end = in.scale_factor_end;
-    rin.hubble_begin_code = in.hubble_begin_si * m_units.timeSiPerCode();
-    rin.hubble_end_code = in.hubble_end_si * m_units.timeSiPerCode();
-    rin.interval_index = in.interval_index;
-    rin.frame_end = frame;
-    // A01-10: the deposit list is bounded by (BH + star particles) x groups;
-    // reserve it before it grows.
+    try {
+      // A05-07: allocation keys on the RT identity, not on local emptiness: a
+      // zero-work rank is initialized once (metadata, zero records) and keeps
+      // that identity when it later receives or loses patches.
+      if (!state.radiation.initialized()) {
+        // Corrective pass 04 (A01-10): the canonical persistent moments are
+        // admitted before allocation and handed to the process baseline.
+        core::MemoryReservation state_reservation;
+        std::uint64_t baseline_before = 0U;
+        if (m_governor != nullptr) {
+          std::uint64_t cells = 0U;
+          for (std::size_t patch = 0; patch < state.patches.size(); ++patch) {
+            cells = core::checkedMemoryBytesAdd(cells, state.patches.cell_count[patch], "RT cells");
+          }
+          const std::uint64_t values = core::checkedMemoryBytesMultiply(
+              cells, m_radiation->settings().spectrum.groupCount(), "RT values");
+          const std::uint64_t bytes = core::checkedMemoryBytesAdd(
+              core::checkedMemoryBytesMultiply(values, 4U * sizeof(double), "RT moments"),
+              core::checkedMemoryBytesMultiply(state.patches.size(), sizeof(core::RadiationPatchRecord), "RT records"),
+              "RT canonical state");
+          baseline_before = m_governor->snapshot().baseline_owned_bytes;
+          state_reservation = m_governor->reserve(core::MemoryClass::kCanonicalPersistent, bytes,
+                                                  "radiation.canonical_moments");
+          state_reservation.commit();
+        }
+        radiation::allocateRadiationState(state, m_radiation->settings().spectrum, m_config.physics.rt.c_fraction,
+                                          in.scale_factor_begin, rank);
+        if (state_reservation.valid()) {
+          const std::uint64_t owned = core::checkedMemoryBytesAdd(
+              core::checkedMemoryBytesMultiply(
+                  static_cast<std::uint64_t>(state.radiation.energy_density_comoving.capacity()) +
+                      state.radiation.flux_x_comoving.capacity() + state.radiation.flux_y_comoving.capacity() +
+                      state.radiation.flux_z_comoving.capacity(),
+                  sizeof(double), "RT moments"),
+              core::checkedMemoryBytesMultiply(state.radiation.patches.capacity(),
+                                               sizeof(core::RadiationPatchRecord), "RT records"),
+              "RT canonical state");
+          state_reservation.reconcileBaselineOwnedAndRelease(
+              core::checkedMemoryBytesAdd(baseline_before, owned, "RT baseline"));
+        }
+      }
+      state.radiation.speed_of_light_code = m_radiation->settings().coupling.c_code;  // A05-08 cone mirror
+      std::string reason;
+      if (!radiation::radiationRecordsMatchPatches(state, rank, &reason)) {
+        throw std::runtime_error("RT records no longer match the leaf patch tiling: " + reason +
+                                 " (geometry identity incl. widths/generation; remap must run at the regrid "
+                                 "transaction)");
+      }
+      if (state.radiation.spectral_definition_sha256 != m_radiation->settings().spectrum.sha256) {
+        throw std::runtime_error("stored spectral definition hash differs from the configured RT spectrum");
+      }
+      rin.dt_proper_code = dt_proper;
+      rin.scale_factor_begin = in.scale_factor_begin;
+      rin.scale_factor_end = in.scale_factor_end;
+      rin.hubble_begin_code = in.hubble_begin_si * m_units.timeSiPerCode();
+      rin.hubble_end_code = in.hubble_end_si * m_units.timeSiPerCode();
+      rin.interval_index = in.interval_index;
+      rin.frame_end = frame;
+    } catch (const std::exception& e) {
+      local_error = e.what();
+    }
+    agree(local_error, "RT preparation");
+
+    // Source planning: collective routing rounds (every rank, every round).
+    radiation::AgnRadiationSourcePlan agn_plan;
+    radiation::StellarRoutingPlan stellar_plan;
+    if (m_config.physics.rt.agn_sources) {
+      agn_plan = radiation::planAgnRadiationSources(state, m_agn_group_fractions, frame, m_box, in.interval_index,
+                                                    *exchange);
+    }
+    if (m_stellar_table != nullptr) {
+      std::vector<radiation::StellarEmissionRequest> requests;
+      local_error.clear();
+      try {
+        radiation::StellarSourceInputs sin;
+        sin.background = m_background.get();
+        sin.units = m_units;
+        sin.scale_factor_begin = in.scale_factor_begin;
+        sin.scale_factor_end = in.scale_factor_end;
+        sin.dt_proper_code = dt_proper;
+        report.stellar_sources = radiation::buildStellarEmissionRequests(
+            state, *m_stellar_table, m_radiation->settings().spectrum, sin, requests);
+      } catch (const std::exception& e) {
+        local_error = e.what();
+        requests.clear();
+      }
+      agree(local_error, "stellar emission evaluation");
+      stellar_plan = radiation::planStellarRadiationSources(state, std::move(requests), m_box, *exchange);
+      const std::uint64_t outside = distributed ? m_mpi.allreduceSumUint64(stellar_plan.outside_domain)
+                                                : stellar_plan.outside_domain;
+      if (outside != 0U) {
+        throw std::runtime_error("RT stellar sources: " + std::to_string(outside) +
+                                 " star(s) lie in no radiation leaf on any rank (outside the gas domain); refused");
+      }
+    }
+    // D01: exact deposit capacity (recipient cells x positive groups, plus
+    // located stars x groups) admitted before the list grows.
     core::MemoryReservation deposit_reservation;
-    {
-      const std::uint64_t emitters = static_cast<std::uint64_t>(state.black_holes.particle_index.size()) +
-                                     state.star_particles.particle_index.size();
-      const std::uint64_t bound = core::checkedMemoryBytesMultiply(
-          core::checkedMemoryBytesMultiply(emitters, m_radiation->settings().spectrum.groupCount(), "RT deposits"),
-          sizeof(radiation::RadiationSourceDeposit), "RT deposit bytes");
-      if (m_governor != nullptr && bound > 0U) {
-        deposit_reservation = m_governor->reserve(core::MemoryClass::kPhaseResident, bound,
+    local_error.clear();
+    try {
+      const std::uint64_t count = core::checkedMemoryBytesAdd(agn_plan.local_deposit_count,
+                                                              stellar_plan.local_deposit_count, "RT deposits");
+      const std::uint64_t bytes =
+          core::checkedMemoryBytesMultiply(count, sizeof(radiation::RadiationSourceDeposit), "RT deposit bytes");
+      if (m_governor != nullptr && bytes > 0U) {
+        deposit_reservation = m_governor->reserve(core::MemoryClass::kPhaseResident, bytes,
                                                   "radiation.source_deposits");
         deposit_reservation.commit();
       }
-      rin.sources.reserve(static_cast<std::size_t>(bound / sizeof(radiation::RadiationSourceDeposit)));
+      rin.sources.reserve(static_cast<std::size_t>(count));
+    } catch (const std::exception& e) {
+      local_error = e.what();
     }
+    agree(local_error, "RT source deposit reservation");
     if (m_config.physics.rt.agn_sources) {
-      (void)radiation::buildAgnRadiationSources(state, m_agn_group_fractions, frame, m_box, dt_proper, rin.sources);
+      report.agn_sources = radiation::fillAgnRadiationSources(state, agn_plan, m_agn_group_fractions, frame, m_box,
+                                                              dt_proper, *exchange, rin.sources);
     }
     if (m_stellar_table != nullptr) {
-      radiation::StellarSourceInputs sin;
-      sin.background = m_background.get();
-      sin.units = m_units;
-      sin.scale_factor_begin = in.scale_factor_begin;
-      sin.scale_factor_end = in.scale_factor_end;
-      sin.dt_proper_code = dt_proper;
-      report.stellar_sources = radiation::buildStellarRadiationSources(
-          state, *m_stellar_table, m_radiation->settings().spectrum, sin, frame, m_box, rin.sources);
+      radiation::fillStellarRadiationSources(state, stellar_plan, frame, m_box, dt_proper, *exchange, rin.sources);
     }
+    // RT interval: collective prepare/commit inside the runtime. A throw here
+    // leaves every BH pending budget, event ID and cursor untouched (A07).
     report.radiation = m_radiation->advanceInterval(state, rin);
+    // A07: receipts only after the RT commit succeeded on every rank (the
+    // runtime's commit vote is unanimous). Debits exactly the quoted energy.
+    report.agn_receipts = radiation::commitAgnRadiationReceipts(state, agn_plan);
     // Pass 04 v03 (A05-01): the photochemistry exchange of this interval was
     // applied to the composition lanes inside the RT commit (photons and
     // ionizations from the same numbers); no rate cache is published and the

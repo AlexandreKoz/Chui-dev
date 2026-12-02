@@ -422,6 +422,12 @@ struct StepContext {
   // source mutations. The workflow ownership ledger consumes these IDs before
   // any subsequent decomposition or migration validation.
   std::vector<std::uint64_t>* newly_created_particle_ids = nullptr;
+  // Pass 02 (A03): per-step append-only sink for authoritative numeric IDs
+  // RETIRED by legal source mutations (BH mergers). The TimeCoordinator
+  // removes each exactly once from the distributed expected-ID ledger
+  // (collective; the expected-ID shard holding an ID need not be the rank
+  // that retired it). Retired IDs are never reused.
+  std::vector<std::uint64_t>* retired_particle_ids = nullptr;
   CosmologicalStepFactors timeline_step;
   StepBoundaryState boundary;
   PmRefreshDirective pm_refresh_directive;

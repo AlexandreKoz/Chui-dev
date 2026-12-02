@@ -148,4 +148,14 @@ inline constexpr std::array<RtBhAgnChoice<AgnRadiationCouplingConfig>, 3>
         {"local_empirical", AgnRadiationCouplingConfig::kLocalEmpirical},
     }};
 
+// Pass 02 (R09 / A11).
+inline constexpr std::array<RtBhAgnChoice<RtRmhdCouplingConfig>, 2> k_rt_rmhd_coupling_config_names{{
+    {"none", RtRmhdCouplingConfig::kNone},
+    {"ideal_reference", RtRmhdCouplingConfig::kIdealReference},
+}};
+inline constexpr std::array<RtBhAgnChoice<AgnJetModelConfig>, 2> k_agn_jet_model_config_names{{
+    {"momentum_entrainment", AgnJetModelConfig::kMomentumEntrainment},
+    {"mass_loaded_disk", AgnJetModelConfig::kMassLoadedDisk},
+}};
+
 }  // namespace cosmosim::core::internal

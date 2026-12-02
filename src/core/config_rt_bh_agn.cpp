@@ -78,6 +78,36 @@ std::string agnRadiationCouplingConfigToString(AgnRadiationCouplingConfig v) {
                                          "AgnRadiationCouplingConfig");
 }
 
+std::string rtRmhdCouplingConfigToString(RtRmhdCouplingConfig v) {
+  return internal::rtBhAgnChoiceToString(v, internal::k_rt_rmhd_coupling_config_names, "RtRmhdCouplingConfig");
+}
+std::string agnJetModelConfigToString(AgnJetModelConfig v) {
+  return internal::rtBhAgnChoiceToString(v, internal::k_agn_jet_model_config_names, "AgnJetModelConfig");
+}
+
+RtMatterCouplingCapability rtMatterCouplingCapability(const RadiationTransportConfig& rt) {
+  const bool grey = rt.spectral_profile == RtSpectralProfileConfig::kGrey;
+  switch (rt.opacity_model) {
+    case RtOpacityModelConfig::kConstantReference:
+      if (!grey) {
+        throw ConfigError(
+            "physics.rt_opacity_model=constant_reference is a GREY thermal coupling only; with "
+            "physics.rt_spectral_profile=" + rtSpectralProfileConfigToString(rt.spectral_profile) +
+            " no constant-opacity multigroup coupling exists and the radiation would stream through transparent "
+            "gas (pass 02 A02: refused; select rt_spectral_profile=grey or rt_opacity_model=photoionization)");
+      }
+      return RtMatterCouplingCapability::kGreyThermalReference;
+    case RtOpacityModelConfig::kPhotoionization:
+      if (grey) {
+        throw ConfigError(
+            "physics.rt_opacity_model=photoionization needs ionizing groups; physics.rt_spectral_profile=grey has "
+            "no photoionization cross sections");
+      }
+      return RtMatterCouplingCapability::kPhotoionization;
+  }
+  throw ConfigError("physics.rt_opacity_model: unknown value");
+}
+
 namespace internal {
 namespace {
 
@@ -92,6 +122,48 @@ void require(bool condition, const std::string& message) {
 [[nodiscard]] bool networkThermochemistry(const PhysicsConfig& p) {
   return p.thermochemistry_backend == ThermochemistryBackendMode::kFixedHybrid ||
       p.thermochemistry_backend == ThermochemistryBackendMode::kFixedDetailed;
+}
+
+// Pass 02 (R09): joint RT + MHD admission matrix. The standalone CHUI-MHD
+// model excludes radiation; the combined nonrelativistic RMHD profile of
+// docs/architecture/chui_rmhd_integration_specification_v01.md is admitted
+// ONLY as an explicitly named, unqualified reference profile, and only for
+// the combinations whose operator order, energy reconciliation, persistence
+// (restart v28) and joint memory admission are implemented. Every other
+// cross-product is refused with its specific reason; a simultaneous enable
+// flag is never mistaken for RMHD.
+void validateRadiationMhdCombination(const SimulationConfig& config) {
+  const RadiationTransportConfig& rt = config.physics.rt;
+  if (!config.mhd.enabled) {
+    require(rt.rmhd_coupling == RtRmhdCouplingConfig::kNone,
+            "physics.rt_rmhd_coupling=" + rtRmhdCouplingConfigToString(rt.rmhd_coupling) +
+                " requires mhd.enabled=true (inert key otherwise)");
+    return;
+  }
+  require(rt.rmhd_coupling != RtRmhdCouplingConfig::kNone,
+          "physics.rt_enabled=true with mhd.enabled=true requires an explicit combined profile: set "
+          "physics.rt_rmhd_coupling=ideal_reference (nonrelativistic ideal RMHD reference profile, NOT qualified) "
+          "or disable one of the two models; simultaneous enable flags are not an RMHD model");
+  require(rt.allow_reference_models,
+          "physics.rt_rmhd_coupling=ideal_reference is an unqualified REFERENCE profile; set "
+          "physics.rt_allow_reference_models=true to admit it for qualification work");
+  require(!config.mhd.nonideal.enabled,
+          "physics.rt_rmhd_coupling=ideal_reference with mhd.nonideal.enabled=true: the non-ideal coefficient "
+          "provider is not evaluated at the RT exchange stage temperature/ionization and its Joule heating is not "
+          "reconciled with the radiation thermal ledger (FAIL_CLOSED, see chui_rmhd_integration_specification_v01 "
+          "section 9)");
+  require(!config.mhd.amr.distributed_subcycling,
+          "physics.rt_rmhd_coupling=ideal_reference requires mhd.amr.distributed_subcycling=false: combined "
+          "recursive subcycling has no RT temporal ghosts/flux registers (synchronized AMR is the mandatory first "
+          "combined path)");
+  require(rt.integrator == RtIntegratorConfig::kImexPdArs,
+          "physics.rt_rmhd_coupling=ideal_reference requires physics.rt_integrator=imex_pd_ars (the explicit "
+          "comparator is not part of the combined profile)");
+  require(!config.physics.agn.magnetic_injection,
+          "physics.agn_magnetic_injection remains refused with RMHD (R07 CT-authority wiring is FAIL_CLOSED)");
+  // Spectral/opacity rows: grey constant_reference (full c or isolated RSLA)
+  // is the combined baseline; ionizing RMHD inherits the photoionization
+  // production gate (still refused above, independently of MHD).
 }
 
 void validateRadiation(const SimulationConfig& config) {
@@ -149,6 +221,13 @@ void validateRadiation(const SimulationConfig& config) {
   require(rt.newton_max_iterations >= 1U && rt.newton_max_iterations <= 1000U,
           "physics.rt_newton_max_iterations must lie in [1, 1000]");
   require(rt.max_retries <= 8U, "physics.rt_max_retries must lie in [0, 8]");
+  // Pass 02 (A02): one capability matrix decides the matter coupling; the
+  // runtime selection is DERIVED from it (rtMatterCouplingCapability), never
+  // from a second switch. constant_reference is a GREY coupling only: a
+  // non-grey constant-opacity coupling does not exist, so ionizing3 with
+  // constant_reference is refused instead of silently transporting radiation
+  // through transparent gas.
+  (void)rtMatterCouplingCapability(rt);
   if (rt.opacity_model == RtOpacityModelConfig::kConstantReference) {
     require(!config.physics.enable_cooling,
             "physics.rt_opacity_model=constant_reference couples gas and radiation through LTE emission/absorption "
@@ -245,10 +324,7 @@ void validateRadiation(const SimulationConfig& config) {
   require(config.numerics.amr_time_stepping == AmrTimeSteppingConfigMode::kSynchronized,
           "physics.rt_enabled=true requires numerics.amr_time_stepping=synchronized (level-synchronous RT; no "
           "falsely supported asynchronous mode)");
-  require(!config.mhd.enabled,
-          "physics.rt_enabled=true with mhd.enabled=true: radiation-MHD coupling (radiation pressure on "
-          "magnetized gas, Lorentz-Heaviside energy reconciliation) is outside the MHD reference scope and not "
-          "qualified in pass 01 (FAIL_CLOSED)");
+  validateRadiationMhdCombination(config);
 }
 
 void validateBlackHoleEngine(const SimulationConfig& config) {
@@ -261,6 +337,16 @@ void validateBlackHoleEngine(const SimulationConfig& config) {
     return;
   }
   require(p.enable_black_hole_agn, "physics.bh_engine_model=reference_v1 requires physics.enable_black_hole_agn=true");
+  // Pass 02 (A15): legacy BH keys that the reference engine does not read
+  // are refused when they differ from their registry defaults (the default
+  // values are what the normalized text carries, so the dump still reparses).
+  require(p.bh_seed_max_per_cell == 1,
+          "physics.bh_seed_max_per_cell is a legacy_host_cell seeding key; the reference halo provider places at "
+          "most one seed per eligible halo per event (BH companion 3.1) and would ignore it");
+  require(p.bh_newton_g_si == 6.67430e-11 && p.bh_speed_of_light_si == 2.99792458e8,
+          "physics.bh_newton_g_si / physics.bh_speed_of_light_si are legacy_host_cell constants; the reference "
+          "engine uses the core physical constants through ProperFrameContext (a non-default value would be "
+          "inert)");
   require(bh.supply_model != BhSupplyModelConfig::kResolvedFlux,
           "physics.bh_supply_model=resolved_flux is a P1 closure: implemented, NOT qualified; admission refused");
   require(finitePositive(bh.kernel_radius_min_kpc_phys) && finitePositive(bh.kernel_radius_max_kpc_phys) &&
@@ -313,6 +399,18 @@ void validateBlackHoleEngine(const SimulationConfig& config) {
   if (bh.merger_model == BhMergerModelConfig::kBoundPair) {
     require(finitePositive(bh.merger_radius_softening_factor),
             "physics.bh_merger_radius_softening_factor must be > 0");
+    // Pass 02: pairs split by a rank boundary are not evaluated (rank-local
+    // candidate set): the merger outcome would depend on the decomposition.
+    require(config.parallel.mpi_ranks_expected <= 1,
+            "physics.bh_merger_model=bound_pair evaluates rank-local candidate pairs only; with "
+            "parallel.mpi_ranks_expected > 1 the merger set would depend on the decomposition (distributed pair "
+            "arbitration is NOT_IMPLEMENTED; FAIL_CLOSED)");
+  }
+  if (bh.dynamics_model == BhDynamicsModelConfig::kUnresolvedChandrasekhar) {
+    require(config.parallel.mpi_ranks_expected <= 1,
+            "physics.bh_dynamics_model=unresolved_chandrasekhar samples the DM/stellar background from LOCAL "
+            "particles only; with parallel.mpi_ranks_expected > 1 the friction would depend on the decomposition "
+            "(distributed background statistics NOT_IMPLEMENTED; FAIL_CLOSED)");
   }
   if (bh.seed_model == BhSeedModelConfig::kHaloFofSerial) {
     require(config.parallel.mpi_ranks_expected <= 1,
@@ -370,11 +468,33 @@ void validateAgn(const SimulationConfig& config) {
             "physics.agn_wind_velocity_km_s exceeds the declared nonrelativistic domain (rejected, never capped)");
   }
   if (agn.jet_efficiency > 0.0) {
-    require(finitePositive(agn.jet_velocity_km_s), "a jet channel requires physics.agn_jet_velocity_km_s > 0");
-    require(agn.jet_velocity_km_s <= agn.max_velocity_c_fraction * c_km_s,
-            "physics.agn_jet_velocity_km_s exceeds the declared nonrelativistic domain (rejected, never capped)");
     require(agn.jet_half_opening_deg > 0.0 && agn.jet_half_opening_deg < 90.0,
             "physics.agn_jet_half_opening_deg must lie in (0, 90)");
+    // Pass 02 (A11): mutually coherent jet models (no inert velocity).
+    switch (agn.jet_model) {
+      case AgnJetModelConfig::kMomentumEntrainment:
+        require(agn.jet_velocity_km_s == 0.0,
+                "physics.agn_jet_model=momentum_entrainment is energy-constrained: the outflow speed is derived "
+                "from the jet budget and the entrained lobe mass, so physics.agn_jet_velocity_km_s would be inert. "
+                "Remove it (migration: pass-01 decks that set it) or select physics.agn_jet_model=mass_loaded_disk");
+        break;
+      case AgnJetModelConfig::kMassLoadedDisk:
+        require(finitePositive(agn.jet_velocity_km_s),
+                "physics.agn_jet_model=mass_loaded_disk requires physics.agn_jet_velocity_km_s > 0");
+        require(agn.jet_velocity_km_s <= agn.max_velocity_c_fraction * c_km_s,
+                "physics.agn_jet_velocity_km_s exceeds the declared nonrelativistic domain (rejected, never capped)");
+        require(agn.wind_efficiency == 0.0,
+                "physics.agn_jet_model=mass_loaded_disk loads the jet with the disk-wind reservoir mass; the wide-"
+                "angle wind channel would draw on the same mass (set physics.agn_wind_efficiency=0: exclusive "
+                "allocation, no double-spent mass)");
+        require(p.bh_engine.disk_wind_loading > 0.0,
+                "physics.agn_jet_model=mass_loaded_disk requires a mass origin: physics.bh_disk_wind_loading > 0");
+        break;
+    }
+  } else {
+    require(agn.jet_velocity_km_s == 0.0, "physics.agn_jet_velocity_km_s requires physics.agn_jet_efficiency > 0");
+    require(agn.jet_model == AgnJetModelConfig::kMomentumEntrainment,
+            "physics.agn_jet_model requires physics.agn_jet_efficiency > 0 (inert key otherwise)");
   }
   switch (agn.radiation_coupling) {
     case AgnRadiationCouplingConfig::kNone:

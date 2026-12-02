@@ -33,7 +33,9 @@
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_spectrum.hpp"
+#include "cosmosim/radiation/radiation_sources.hpp"
 #include "cosmosim/radiation/radiation_stellar_sources.hpp"
+#include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
 
 namespace cosmosim::core {
 class HierarchicalTimeBinScheduler;
@@ -81,6 +83,10 @@ struct RtBhAgnEpochInputs {
   std::span<const std::uint8_t> owned_leaf_mask;
   core::HierarchicalTimeBinScheduler* particle_scheduler = nullptr;
   physics::ParticleIdPrecommit* id_precommit = nullptr;
+  // Pass 02 (A10): the run's single thermodynamic refresh policy; when set,
+  // rows mutated by BH/AGN are refreshed from authoritative state BEFORE the
+  // RT interval reads temperature caches (touched rows only).
+  const hydro::GasThermodynamicRefreshPolicy* thermodynamic_refresh = nullptr;
 };
 
 struct RtBhAgnEpochReport {
@@ -93,6 +99,9 @@ struct RtBhAgnEpochReport {
   physics::AgnInjectionReport agn{};
   radiation::RadiationIntervalReport radiation{};
   radiation::StellarRadiationSourceReport stellar_sources{};  // F02 emission ledger
+  radiation::AgnRadiationSourceReport agn_sources{};          // pass 02: quoted AGN emission
+  radiation::AgnRadiationReceiptReport agn_receipts{};        // pass 02: receipted (debited) AGN emission
+  std::uint64_t thermodynamic_refreshed_rows = 0U;            // pass 02 (A10)
   std::uint64_t seeded = 0U;
 };
 

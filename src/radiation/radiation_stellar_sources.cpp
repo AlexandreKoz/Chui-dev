@@ -15,6 +15,7 @@
 #include "core/internal/sha256.hpp"
 #include "cosmosim/core/constants.hpp"
 #include "cosmosim/lightcone/ray_geometry.hpp"
+#include "cosmosim/radiation/radiation_sources.hpp"
 
 namespace cosmosim::radiation {
 namespace {
@@ -109,6 +110,27 @@ double StellarLuminosityTable::integratedEnergy(std::size_t g, double age0, doub
     sum += 0.5 * (nodes[i + 1U] - nodes[i]) * (luminosity(g, nodes[i], z) + luminosity(g, nodes[i + 1U], z));
   }
   return sum * core::constants::k_seconds_per_megayear * 1.0e-6;  // yr -> s: erg per Msun
+}
+
+double StellarLuminosityTable::integratedPhotons(std::size_t g, double age0, double age1, double z) const {
+  if (!(age1 >= age0)) throw std::invalid_argument("stellar emission interval must have age1 >= age0");
+  if (age1 == age0) return 0.0;
+  // Same union-of-knots trapezoid as integratedEnergy: exact for the
+  // piecewise-linear interpolant, including intervals crossing interior
+  // knots (the pass-01 endpoint trapezoid was not). No node vector is
+  // allocated: the knots inside (age0, age1) are visited in order.
+  double sum = 0.0;
+  double prev_age = age0;
+  double prev_rate = photonRate(g, age0, z);
+  const auto first = std::upper_bound(age_yr.begin(), age_yr.end(), age0);
+  for (auto it = first; it != age_yr.end() && *it < age1; ++it) {
+    const double rate = photonRate(g, *it, z);
+    sum += 0.5 * (*it - prev_age) * (prev_rate + rate);
+    prev_age = *it;
+    prev_rate = rate;
+  }
+  sum += 0.5 * (age1 - prev_age) * (prev_rate + photonRate(g, age1, z));
+  return sum * core::constants::k_seconds_per_megayear * 1.0e-6;  // yr -> s: photons per Msun
 }
 
 StellarLuminosityTable parseStellarLuminosityTable(const std::string& bytes, const std::string& origin) {
@@ -218,51 +240,21 @@ void requireMatchingGroupEdges(const StellarLuminosityTable& table, const Radiat
   }
 }
 
-StellarRadiationSourceReport buildStellarRadiationSources(const core::SimulationState& state,
+StellarRadiationSourceReport buildStellarEmissionRequests(const core::SimulationState& state,
                                                           const StellarLuminosityTable& table,
                                                           const RadiationSpectralDefinition& definition,
                                                           const StellarSourceInputs& in,
-                                                          const physics::ProperFrameContext& frame,
-                                                          const physics::PeriodicBox& box,
-                                                          std::vector<RadiationSourceDeposit>& deposits) {
+                                                          std::vector<StellarEmissionRequest>& requests) {
   StellarRadiationSourceReport report;
   if (in.background == nullptr) throw std::invalid_argument("stellar sources need the cosmology background authority");
   if (!(in.dt_proper_code > 0.0)) return report;
   requireMatchingGroupEdges(table, definition);
-  const core::RadiationMomentSoa& rad = state.radiation;
-  if (rad.patches.empty() || rad.group_count != table.groupCount()) {
-    throw std::runtime_error("stellar sources: radiation records are absent or have a different group count");
+  if (state.radiation.group_count != table.groupCount()) {
+    throw std::runtime_error("stellar sources: radiation state has a different group count than the SSP table");
   }
-  // Bucket-indexed leaf locator over the radiation records (record-local rows).
-  std::vector<lightcone::LeafPatch> leaves;
-  leaves.reserve(rad.patches.size());
-  for (std::uint32_t r = 0; r < rad.patches.size(); ++r) {
-    const core::RadiationPatchRecord& rr = rad.patches[r];
-    lightcone::LeafPatch leaf;
-    leaf.patch_id = rr.patch_id;
-    leaf.level = rr.level;
-    leaf.origin = {rr.origin_x_comoving, rr.origin_y_comoving, rr.origin_z_comoving};
-    leaf.extent = {rr.cell_width_x_comoving * rr.nx, rr.cell_width_y_comoving * rr.ny, rr.cell_width_z_comoving * rr.nz};
-    leaf.dims = {rr.nx, rr.ny, rr.nz};
-    leaf.first_cell = 0U;
-    leaves.push_back(leaf);
-  }
-  std::array<double, 3> domain_lo{1e300, 1e300, 1e300};
-  std::array<double, 3> domain_hi{-1e300, -1e300, -1e300};
-  for (const auto& leaf : leaves) {
-    for (std::size_t a = 0; a < 3U; ++a) {
-      domain_lo[a] = std::min(domain_lo[a], leaf.origin[a]);
-      domain_hi[a] = std::max(domain_hi[a], leaf.origin[a] + leaf.extent[a]);
-    }
-  }
-  const lightcone::LeafGeometry locator(std::move(leaves), domain_lo,
-                                        {domain_hi[0] - domain_lo[0], domain_hi[1] - domain_lo[1],
-                                         domain_hi[2] - domain_lo[2]},
-                                        lightcone::RayBoundary::kOpen);
   const double erg_to_code = 1.0e-7 / (in.units.mass_si_per_code * in.units.velocity_si_per_code *
                                        in.units.velocity_si_per_code);
   const double msun_per_code_mass = in.units.mass_si_per_code / core::constants::k_solar_mass_si;
-  const double a4 = std::pow(in.scale_factor_end, 4);
   const double year_s = core::constants::k_seconds_per_megayear * 1.0e-6;
   const std::size_t ng = table.groupCount();
   for (std::size_t s = 0; s < state.star_particles.particle_index.size(); ++s) {
@@ -282,28 +274,27 @@ StellarRadiationSourceReport buildStellarRadiationSources(const core::Simulation
     }
     const double mass_msun = state.star_particles.birth_mass_code[s] * msun_per_code_mass;
     const std::uint32_t p = state.star_particles.particle_index[s];
-    const std::array<double, 3> x = box.wrap({state.particles.position_x_comoving[p], state.particles.position_y_comoving[p],
-                                              state.particles.position_z_comoving[p]});
-    lightcone::LeafCellRef ref;
-    if (!locator.locate(x, ref)) {
-      throw std::runtime_error("stellar source outside every radiation record (records must tile the gas domain)");
-    }
-    const core::RadiationPatchRecord& rr = rad.patches[ref.leaf];
-    const double v_phys = frame.properVolume(rr.cell_width_x_comoving * rr.cell_width_y_comoving * rr.cell_width_z_comoving);
-    ++report.sources;
+    StellarEmissionRequest request;
+    request.star_row = static_cast<std::uint32_t>(s);
+    request.position_stored = {state.particles.position_x_comoving[p], state.particles.position_y_comoving[p],
+                               state.particles.position_z_comoving[p]};
+    request.group_energy_code.assign(ng, 0.0);
+    bool any = false;
     for (std::size_t g = 0; g < ng; ++g) {
       const double energy_erg = mass_msun * table.integratedEnergy(g, age0, age1, z);
       if (!(energy_erg > 0.0)) continue;
       const double energy_code = energy_erg * erg_to_code;
-      const double rate_phys = energy_code / in.dt_proper_code / v_phys;
-      deposits.push_back(RadiationSourceDeposit{ref.leaf, ref.cell_row, static_cast<std::uint32_t>(g), rate_phys * a4});
+      request.group_energy_code[g] = energy_code;
+      any = true;
       report.emitted_energy_code += energy_code;
       const double mean_photon_erg = definition.groups[g].mean_photon_energy_ev * k_ev_erg;
       report.transported_photon_equivalent += energy_erg / mean_photon_erg;
-      // Diagnostic photon integral of the table (trapezoid at the interval ends).
-      report.table_photons += 0.5 * (age1 - age0) * year_s * mass_msun *
-                              (table.photonRate(g, age0, z) + table.photonRate(g, age1, z));
+      // Pass 02 (N03): knot-exact photon integral (same quadrature as energy).
+      report.table_photons += mass_msun * table.integratedPhotons(g, age0, age1, z);
     }
+    if (!any) continue;
+    ++report.sources;
+    requests.push_back(std::move(request));
   }
   return report;
 }

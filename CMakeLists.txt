@@ -599,6 +599,7 @@ add_library(cosmosim_physics STATIC
   src/physics/source_interval.cpp
   src/physics/source_transaction.cpp
   src/physics/black_hole/bh_engine_state.cpp
+  src/physics/black_hole/bh_lifecycle.cpp
   src/physics/black_hole/bh_supply.cpp
   src/physics/black_hole/bh_disk.cpp
   src/physics/black_hole/bh_budget.cpp

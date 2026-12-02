@@ -28,6 +28,26 @@
 // sink policy is recorded by the caller).
 //
 // Diagnostics use the actually committed increments, never requested ones.
+//
+// Pass 02 (A09) — independent donor authorization:
+//  * A plan may declare a DonorImage: the donor's reservoir totals before and
+//    after the event, computed by the donor OWNER from its own state (BH
+//    engine record, pending budget, disk), never as the negative of the gas
+//    delta. validate() checks after - before == source_increment component by
+//    component (mass, momentum, energy, elements, angular momentum when
+//    declared), that no declared non-negative reservoir is overdrawn, and the
+//    donor owner version against an optional version provider (stale plans).
+//  * Replay protection across batches/restarts: an optional cursor provider
+//    returns the last COMMITTED interval of (source, channel); plans at or
+//    before it are rejected (exactly-once event semantics; cursors persist in
+//    the donor's restart truth, e.g. chui_bh_engine_v1 schema 2).
+//  * Element closure is checked like mass; angular momentum when the plan
+//    sets check_angular_momentum. Negative element increments are only legal
+//    through withdrawal_fraction (lane-derived), never as free debits.
+//  * Every container used by commit() is sized in prepare(): commit performs
+//    no allocation after authorization (no-fail commit), and records the
+//    pre-commit specific internal energy of each touched row so dependent
+//    thermodynamic caches can be refreshed by the single refresh contract.
 
 #include <array>
 #include <compare>
@@ -97,6 +117,19 @@ struct GasCellIncrement {
   double withdrawal_fraction = 0.0;
 };
 
+// Donor reservoir totals (same units as ConservedIncrement) before/after the
+// event, evaluated independently by the donor owner.
+struct DonorImage {
+  bool declared = false;
+  std::uint64_t owner_version = 0U;  // donor version at planning (e.g. BH record event_sequence)
+  ConservedIncrement before{};
+  ConservedIncrement after{};
+  // Reservoir components that must stay >= 0 after the event (overdraw).
+  bool nonnegative_mass = true;
+  bool nonnegative_energy = true;
+  bool nonnegative_elements = true;
+};
+
 enum class TransactionPhase : std::uint8_t {
   kPlanned = 0,
   kPrepared = 1,
@@ -119,6 +152,9 @@ struct SourceTransactionPlan {
   // Explicitly declared external budget (e.g. AGN energy drawn from the BH
   // engine ledger, radiation energy absorbed). Zero for closed transfers.
   ConservedIncrement external_increment{};
+  // Pass 02 (A09): independent donor image and closure options.
+  DonorImage donor{};
+  bool check_angular_momentum = false;
   // Tolerances (relative to the transferred magnitude, with absolute floors).
   double relative_tolerance = 1.0e-12;
   std::uint64_t reserved_scratch_bytes = 0U;
@@ -139,10 +175,34 @@ struct SourceTransactionReport {
   double max_relative_closure_residual = 0.0;
 };
 
+// Pass 02 (A09): independent donor check shared by single-rank batches and
+// owner-side distributed checks (AGN owner gate, RT emission receipts).
+// Returns false when after - before != received_by_source (relative residual
+// > tolerance, all components incl. elements and angular momentum) or a
+// declared non-negative reservoir is overdrawn.
+[[nodiscard]] bool donorImageCloses(const DonorImage& donor, const ConservedIncrement& received_by_source,
+                                    double relative_tolerance, double* residual = nullptr,
+                                    std::string* failure = nullptr);
+
+// Pre-commit thermodynamic input of a touched row (A10 / A09 no-fail commit).
+struct SourceTouchedRow {
+  std::uint32_t row = 0U;
+  double internal_energy_before_code = 0.0;
+};
+
+// Optional authorities consulted by prepare() (pure reads).
+using SourceReplayCursorProvider =
+    std::function<bool(std::uint64_t source_id, SourceChannel channel, std::uint64_t& last_committed_interval)>;
+using SourceDonorVersionProvider = std::function<bool(std::uint64_t source_id, std::uint64_t& current_version)>;
+
 // Deterministic batch of plans sharing one legal mutation epoch.
 class SourceTransactionBatch {
  public:
   explicit SourceTransactionBatch(TransactionFloors floors = {});
+
+  // Pass 02 (A09): replay cursor and donor version authorities (optional).
+  void setReplayCursorProvider(SourceReplayCursorProvider provider) { m_cursor = std::move(provider); }
+  void setDonorVersionProvider(SourceDonorVersionProvider provider) { m_version = std::move(provider); }
 
   void add(SourceTransactionPlan plan);
   [[nodiscard]] std::size_t size() const noexcept { return m_plans.size(); }
@@ -159,6 +219,9 @@ class SourceTransactionBatch {
   std::vector<std::uint32_t> commit(core::SimulationState& state);
 
   [[nodiscard]] const SourceTransactionReport& report() const noexcept { return m_report; }
+  // Rows touched by the last commit with their pre-commit specific internal
+  // energy (sorted by row; storage sized in prepare()).
+  [[nodiscard]] std::span<const SourceTouchedRow> touchedRows() const noexcept { return m_touched_rows; }
 
  private:
   struct RowAggregate {
@@ -170,8 +233,12 @@ class SourceTransactionBatch {
   void reject(std::string reason);
 
   TransactionFloors m_floors;
+  SourceReplayCursorProvider m_cursor;
+  SourceDonorVersionProvider m_version;
   std::vector<SourceTransactionPlan> m_plans;
   std::vector<RowAggregate> m_rows;
+  std::vector<std::uint32_t> m_touched;          // sized in prepare()
+  std::vector<SourceTouchedRow> m_touched_rows;  // sized in prepare()
   TransactionPhase m_phase = TransactionPhase::kPlanned;
   SourceTransactionReport m_report;
 };

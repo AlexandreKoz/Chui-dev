@@ -50,6 +50,52 @@
 namespace cosmosim::workflows {
 namespace {
 
+// Pass 02 (A03): apply population retirements to the distributed expected-ID
+// ledger exactly once. The expected-ID lane is a rank shard (the final
+// identity is the allreduce over shards), and the shard holding a retired ID
+// need not be the rank whose merger retired it. Protocol (every rank, every
+// step, identical collective sequence; zero-work ranks pass an empty list):
+//   1. allreduce the local retirement count (0 -> return; one collective);
+//   2. bounded allgather of the retired IDs (merger events per step are few;
+//      the payload is O(retired), never O(particles));
+//   3. every rank erases the retired IDs present in its shard;
+//   4. allreduce of the erase count must equal the global retirement count
+//      (each ID present in exactly one shard; duplicates are refused).
+void applyRetiredParticleIdsToExpectedShard(const parallel::MpiContext& mpi,
+                                            std::vector<std::uint64_t>& expected_shard,
+                                            std::vector<std::uint64_t>& retired_local) {
+  const std::uint64_t global_retired = mpi.allreduceSumUint64(static_cast<std::uint64_t>(retired_local.size()));
+  if (global_retired == 0U) return;
+  std::vector<std::uint8_t> bytes(retired_local.size() * sizeof(std::uint64_t));
+  if (!bytes.empty()) std::memcpy(bytes.data(), retired_local.data(), bytes.size());
+  const std::vector<std::uint8_t> all_bytes = mpi.allgatherBytesBounded(bytes);
+  if (all_bytes.size() % sizeof(std::uint64_t) != 0U ||
+      all_bytes.size() / sizeof(std::uint64_t) != global_retired) {
+    throw std::runtime_error("population retirement: gathered retired-ID payload has the wrong size");
+  }
+  std::vector<std::uint64_t> all(global_retired);
+  std::memcpy(all.data(), all_bytes.data(), all_bytes.size());
+  std::sort(all.begin(), all.end());
+  const bool duplicate = std::adjacent_find(all.begin(), all.end()) != all.end();
+  std::uint64_t erased = 0U;
+  if (!duplicate) {
+    const auto first_removed = std::remove_if(expected_shard.begin(), expected_shard.end(), [&](std::uint64_t id) {
+      return std::binary_search(all.begin(), all.end(), id);
+    });
+    erased = static_cast<std::uint64_t>(std::distance(first_removed, expected_shard.end()));
+    expected_shard.erase(first_removed, expected_shard.end());
+  }
+  const std::uint64_t global_erased = mpi.allreduceSumUint64(erased);
+  const std::uint64_t any_duplicate = mpi.allreduceMaxUint64(duplicate ? 1U : 0U);
+  if (any_duplicate != 0U || global_erased != global_retired) {
+    throw std::runtime_error(
+        "population retirement is not exactly-once: retired=" + std::to_string(global_retired) +
+        ", erased from expected-ID shards=" + std::to_string(global_erased) +
+        (any_duplicate != 0U ? " (duplicate retirement event)" : ""));
+  }
+  retired_local.clear();
+}
+
 // Rollback-store accounting constants belong at namespace scope: C++20 local
 // classes cannot declare static data members.
 constexpr std::uint64_t k_multirate_scheduler_row_bytes =
@@ -1451,6 +1497,7 @@ void TimeCoordinator::runRungZeroSegment(
         global_active_particle_count == global_particle_count &&
         global_active_cell_count == global_cell_count;
     m_newly_created_particle_ids.clear();
+    m_retired_particle_ids.clear();
     if (global_step_max_retries == 0U) {
       executeSingleStep(
           state, integrator_state, active_set, cosmology_background, &workspace, &mode_policy, &profiler,
@@ -1530,6 +1577,11 @@ void TimeCoordinator::runRungZeroSegment(
         expected_global_particle_ids.end(),
         m_newly_created_particle_ids.begin(),
         m_newly_created_particle_ids.end());
+    // Pass 02 (A03): retirements are applied to the expected-ID ledger exactly
+    // once, collectively (every rank calls this every step; zero-work ranks
+    // contribute an empty list).
+    applyRetiredParticleIdsToExpectedShard(
+        m_services.mpi_context, expected_global_particle_ids, m_retired_particle_ids);
     if (resume_dt_after_step > 0.0) {
       integrator_state.dt_time_code = resume_dt_after_step;
     }
@@ -3241,6 +3293,7 @@ void TimeCoordinator::dispatchStage(
   context.particle_scheduler = &m_time_state.m_particle_scheduler;
   context.gas_cell_scheduler = &m_time_state.m_gas_cell_scheduler;
   context.newly_created_particle_ids = &m_newly_created_particle_ids;
+  context.retired_particle_ids = &m_retired_particle_ids;
   const std::string stage_name =
       "stage." + std::string(core::integrationStageName(context.stage));
   COSMOSIM_PROFILE_SCOPE(context.profiler_session, stage_name);

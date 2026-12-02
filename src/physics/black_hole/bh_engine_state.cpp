@@ -12,12 +12,21 @@ namespace cosmosim::physics {
 
 static_assert(std::is_trivially_copyable_v<BlackHoleEngineRecord>,
               "BlackHoleEngineRecord bytes are the persistent chui_bh_engine_v1 schema");
+static_assert(std::is_standard_layout_v<BlackHoleEngineRecord>, "offsetof-based schema-1 stride requires standard layout");
+static_assert(k_bh_engine_record_v1_bytes % alignof(double) == 0U && k_bh_engine_record_v1_bytes < sizeof(BlackHoleEngineRecord),
+              "schema-2 fields must be strictly appended to the schema-1 row");
 
 BlackHoleEngineStore::BlackHoleEngineStore(const core::SimulationState& state) {
   const core::ModuleSidecarBlock* block = state.sidecars.find(k_bh_engine_module);
   if (block == nullptr) return;
-  if (!block->particle_indexed || block->schema_version != k_bh_engine_schema ||
-      block->row_stride_bytes != sizeof(BlackHoleEngineRecord)) {
+  // Pass 02: schema 2 (current) or schema 1 (zero-extended on load; the
+  // appended cursors/birth epoch start at "none"). Any other schema/stride
+  // pair is refused (foreign bytes are never reinterpreted).
+  const bool current = block->schema_version == k_bh_engine_schema &&
+      block->row_stride_bytes == sizeof(BlackHoleEngineRecord);
+  const bool schema_v1 = block->schema_version == k_bh_engine_schema_v1 &&
+      block->row_stride_bytes == k_bh_engine_record_v1_bytes;
+  if (!block->particle_indexed || !(current || schema_v1)) {
     throw std::runtime_error("chui_bh_engine_v1 sidecar has an incompatible schema/stride");
   }
   std::vector<std::pair<std::uint64_t, std::size_t>> order;
@@ -32,7 +41,7 @@ BlackHoleEngineStore::BlackHoleEngineStore(const core::SimulationState& state) {
     }
     BlackHoleEngineRecord record{};
     const auto bytes = block->rowPayload(order[i].second);
-    std::memcpy(&record, bytes.data(), sizeof(record));
+    std::memcpy(&record, bytes.data(), current ? sizeof(record) : k_bh_engine_record_v1_bytes);
     m_ids.push_back(order[i].first);
     m_records.push_back(record);
   }

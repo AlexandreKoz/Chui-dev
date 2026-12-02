@@ -71,6 +71,12 @@ struct RadiationRuntimeSettings {
 
 // Time-integrated source deposit: comoving energy-density rate added to one
 // record cell and group over the whole interval (isotropic: no net flux).
+// Pass 02 (A08): `comoving_energy_rate` is the PHYSICAL emission rate of the
+// donor (a^4 x proper energy per proper volume per proper time). The runtime
+// converts it once into the radiation-moment credit of the selected time
+// evolution: x (c_hat / c) under the mixed-frame RSLA of RT companion 6, so
+// the closed-source invariant E_gas + (c/c_hat) sum E_g gains exactly the
+// donor's physical energy (identity at full c).
 struct RadiationSourceDeposit {
   std::uint32_t record = 0U;
   std::uint32_t cell = 0U;
@@ -95,12 +101,20 @@ struct RadiationIntervalReport {
   std::uint64_t newton_iterations = 0U;
   std::uint64_t first_order_fallbacks = 0U;
   std::uint64_t hll_fallback_faces = 0U;
-  double emitted_comoving_energy = 0.0;
+  double emitted_comoving_energy = 0.0;           // radiation-moment credit (x c_hat/c), accepted weights
+  double emitted_physical_comoving_energy = 0.0;  // donor physical energy (pass 02 A08; equal at full c)
+  // Accepted-path boundary ledger (pass 02 D05): PD-ARS h/2 (B0 + B1), the
+  // explicit comparator h B0, the first-order fallback h B_f. Rejected and
+  // discarded stages never contribute.
   double boundary_outflow_comoving_energy = 0.0;
   double redshift_leaked_comoving_energy = 0.0;
   double gas_energy_exchange_code = 0.0;          // proper energy given to gas (sum)
   double radiation_energy_change_comoving = 0.0;  // sum E_comov V_comov change
   double rsla_invariant_residual = 0.0;           // |d(E_gas + (c/c_hat) E_rad) - sources + outflow| / scale
+  // Pass 02 (A08): gate applied BEFORE the collective commit vote whenever
+  // the residual is defined (isolated frames, grey exchange). Provisional,
+  // fixed before qualification (master 8: <= 1e-9 cumulative ledger).
+  static constexpr double k_rsla_invariant_gate = 1.0e-9;
   std::vector<std::uint32_t> touched_gas_rows;
   // Pass 04 v03 (A05-01..03): photochemistry exchange of the accepted
   // interval, applied to the composition lanes by this commit (no rate cache).

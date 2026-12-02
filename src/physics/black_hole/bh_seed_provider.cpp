@@ -120,9 +120,16 @@ BhSeedingReport applyHaloSeeding(core::SimulationState& state, std::span<const B
                                  {state.cells.center_x_comoving[row], state.cells.center_y_comoving[row],
                                   state.cells.center_z_comoving[row]}});
   }
+  if (!(parameters.event_scale_factor > 0.0) || !std::isfinite(parameters.event_scale_factor) ||
+      !std::isfinite(event_time_code)) {
+    throw std::invalid_argument("applyHaloSeeding: the seeding epoch (time, scale factor) must be finite and a > 0");
+  }
   if (!batch.prepare(state) || !batch.validate() || !batch.authorize(true)) {
     throw std::runtime_error("applyHaloSeeding: seed conversion rejected: " + batch.report().failure);
   }
+  // Pass 02 (A04/A09): population growth (the fallible capacity step) is
+  // prepared BEFORE the donor gas is committed, so a growth failure leaves
+  // the donor unchanged.
   registry.preparePopulationGrowth(state, unique.size(), core::ParticleSpecies::kBlackHole);
   report.touched_gas_rows = batch.commit(state);
   BlackHoleEngineStore store(state);
@@ -144,6 +151,9 @@ BhSeedingReport applyHaloSeeding(core::SimulationState& state, std::span<const B
     state.particle_sidecar.species_tag[p] = static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole);
     state.particle_sidecar.particle_flags[p] = 0U;
     state.particle_sidecar.owning_rank[p] = unique[i].candidate->owner_rank;
+    // A04: born at the committed epoch (no drift from t = 0, no double drift).
+    state.particle_sidecar.last_drift_time_code[p] = event_time_code;
+    state.particle_sidecar.last_drift_scale_factor[p] = parameters.event_scale_factor;
     const std::size_t b = state.black_holes.size();
     state.black_holes.resize(b + 1U);
     state.black_holes.particle_index[b] = static_cast<std::uint32_t>(p);
@@ -166,6 +176,8 @@ BhSeedingReport applyHaloSeeding(core::SimulationState& state, std::span<const B
     rec.seed_halo_key = unique[i].candidate->halo_key;
     rec.source_time_code = event_time_code;
     rec.interval_index = interval_index;
+    rec.birth_time_code = event_time_code;
+    rec.birth_scale_factor = parameters.event_scale_factor;
     store.put(ids[i], rec);
     ++report.seeded;
     report.seeded_mass_code += transfers[i].mass;

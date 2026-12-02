@@ -57,6 +57,13 @@ enum class RtUvbPolicyConfig : std::uint8_t {
   kBackgroundPlusLocalSources = 1,  // UVB in chemistry, RT carries local sources only
 };
 
+// Pass 02 (R09): combined radiation--MHD coupling profile. `none` keeps the
+// standalone RT and MHD models mutually exclusive (refused together);
+// `ideal_reference` selects the nonrelativistic ideal RMHD reference profile
+// of docs/architecture/chui_rmhd_integration_specification_v01.md (explicitly
+// unqualified; requires physics.rt_allow_reference_models=true).
+enum class RtRmhdCouplingConfig : std::uint8_t { kNone = 0, kIdealReference = 1 };
+
 struct RadiationTransportConfig {
   bool enabled = false;
   RtTransportConfig transport = RtTransportConfig::kM1;
@@ -90,6 +97,7 @@ struct RadiationTransportConfig {
   double source_blackbody_temperature_k = 1.0e5;
   double source_power_law_index = 1.5;  // L_nu ~ nu^-index
   RtUvbPolicyConfig uvb_policy = RtUvbPolicyConfig::kRejectOverlap;
+  RtRmhdCouplingConfig rmhd_coupling = RtRmhdCouplingConfig::kNone;  // pass 02 (R09)
   bool operator==(const RadiationTransportConfig&) const = default;
 };
 
@@ -150,6 +158,15 @@ enum class AgnRadiationCouplingConfig : std::uint8_t {
   kLocalEmpirical = 2,   // named no-RT local coupling of a declared fraction
 };
 
+// Pass 02 (A11): coherent jet model choice.
+//  * momentum_entrainment: energy-constrained bipolar momentum injection into
+//    ambient (entrained) gas; the outflow speed is DERIVED from the budget and
+//    the supporting mass, so physics.agn_jet_velocity_km_s must stay 0.
+//  * mass_loaded_disk: velocity-constrained mass-loaded jet; the jet mass is
+//    the disk-wind reservoir (exclusive allocation: requires
+//    physics.agn_wind_efficiency = 0), m_j = 2 E_j / v_j^2 per release.
+enum class AgnJetModelConfig : std::uint8_t { kMomentumEntrainment = 0, kMassLoadedDisk = 1 };
+
 struct AgnFeedbackConfig {
   AgnFeedbackModelConfig model = AgnFeedbackModelConfig::kLegacyThermalHost;
   AgnThermalModeConfig thermal_mode = AgnThermalModeConfig::kContinuous;
@@ -161,6 +178,7 @@ struct AgnFeedbackConfig {
   double jet_efficiency = 0.0;         // bipolar volumetric jet
   double jet_velocity_km_s = 0.0;
   double jet_half_opening_deg = 15.0;
+  AgnJetModelConfig jet_model = AgnJetModelConfig::kMomentumEntrainment;  // pass 02 (A11)
   double max_velocity_c_fraction = 0.1;  // declared nonrelativistic domain
   AgnRadiationCouplingConfig radiation_coupling = AgnRadiationCouplingConfig::kNone;
   double local_empirical_fraction = 0.0;
@@ -193,5 +211,18 @@ struct AgnFeedbackConfig {
 [[nodiscard]] std::string agnFeedbackModelConfigToString(AgnFeedbackModelConfig value);
 [[nodiscard]] std::string agnThermalModeConfigToString(AgnThermalModeConfig value);
 [[nodiscard]] std::string agnRadiationCouplingConfigToString(AgnRadiationCouplingConfig value);
+[[nodiscard]] std::string rtRmhdCouplingConfigToString(RtRmhdCouplingConfig value);
+
+// Pass 02 (A02): the single radiation--matter coupling capability matrix.
+// Every admitted RT run couples to matter through exactly one of these; there
+// is no implicit transparent mode. Throws ConfigError for unsupported
+// spectrum/opacity pairings. Runtime construction derives its coupling model
+// from this function (never from a separate switch).
+enum class RtMatterCouplingCapability : std::uint8_t {
+  kGreyThermalReference = 1,  // grey + constant_reference (REFERENCE ONLY)
+  kPhotoionization = 2,       // ionizing groups + chemistry absorbers (production gate separate)
+};
+[[nodiscard]] RtMatterCouplingCapability rtMatterCouplingCapability(const RadiationTransportConfig& rt);
+[[nodiscard]] std::string agnJetModelConfigToString(AgnJetModelConfig value);
 
 }  // namespace cosmosim::core

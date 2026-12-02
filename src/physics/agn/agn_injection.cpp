@@ -510,6 +510,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     if (batch.size() > 0U) {
       if (!batch.authorize(true)) throw std::logic_error("AGN injection authorization failed after unanimous vote");
       report.touched_gas_rows = batch.commit(state);
+      report.thermodynamic_touches.assign(batch.touchedRows().begin(), batch.touchedRows().end());
       report.gas_mutated = !report.touched_gas_rows.empty();
     }
     commit_replies = exchange.returnReplies(local);

@@ -1896,6 +1896,7 @@ struct ConfigKeySpec {
       {"physics.rt_source_blackbody_temperature_k", "1.0e5"},
       {"physics.rt_source_power_law_index", "1.5"},
       {"physics.rt_uvb_policy", "reject_overlap"},
+      {"physics.rt_rmhd_coupling", "none"},
       {"physics.bh_engine_model", "legacy_host_cell"},
       {"physics.bh_supply_model", "bondi_torque"},
       {"physics.bh_angular_suppression_c_visc", "0.0"},
@@ -1932,6 +1933,7 @@ struct ConfigKeySpec {
       {"physics.agn_jet_efficiency", "0.0"},
       {"physics.agn_jet_velocity_km_s", "0.0"},
       {"physics.agn_jet_half_opening_deg", "15.0"},
+      {"physics.agn_jet_model", "momentum_entrainment"},
       {"physics.agn_max_velocity_c_fraction", "0.1"},
       {"physics.agn_radiation_coupling", "none"},
       {"physics.agn_local_empirical_fraction", "0.0"},
@@ -4158,9 +4160,16 @@ class NormalizedConfigStream {
   stream << "bh_use_eddington_cap = " << (frozen.config.physics.bh_use_eddington_cap ? "true" : "false")
          << '\n';
   stream << "bh_epsilon_r = " << frozen.config.physics.bh_epsilon_r << '\n';
-  stream << "bh_epsilon_f = " << frozen.config.physics.bh_epsilon_f << '\n';
-  stream << "bh_feedback_coupling_efficiency = "
-         << frozen.config.physics.bh_feedback_coupling_efficiency << '\n';
+  // Pass 02 (A01): bh_epsilon_f / bh_feedback_coupling_efficiency are
+  // legacy_host_cell-only keys; the parser rejects their PRESENCE when the
+  // reference engine is selected, so they are dumped only for the legacy
+  // engine. Legacy and disabled decks keep byte-identical normalized text and
+  // config hash; reference_v1 decks now reparse their own normalized text.
+  if (frozen.config.physics.bh_engine.model == BhEngineModelConfig::kLegacyHostCell) {
+    stream << "bh_epsilon_f = " << frozen.config.physics.bh_epsilon_f << '\n';
+    stream << "bh_feedback_coupling_efficiency = "
+           << frozen.config.physics.bh_feedback_coupling_efficiency << '\n';
+  }
   stream << "bh_duty_cycle_active_edd_ratio_threshold = "
          << frozen.config.physics.bh_duty_cycle_active_edd_ratio_threshold << '\n';
   stream << "bh_proton_mass_si = " << frozen.config.physics.bh_proton_mass_si << '\n';
@@ -4206,6 +4215,11 @@ class NormalizedConfigStream {
     stream << "rt_source_blackbody_temperature_k = " << frozen.config.physics.rt.source_blackbody_temperature_k << '\n';
     stream << "rt_source_power_law_index = " << frozen.config.physics.rt.source_power_law_index << '\n';
     stream << "rt_uvb_policy = " << rtUvbPolicyConfigToString(frozen.config.physics.rt.uvb_policy) << '\n';
+    // Pass 02 (R09): emitted only for the combined RMHD profile, so RT decks
+    // that do not select it keep their normalized text and config hash.
+    if (frozen.config.physics.rt.rmhd_coupling != RtRmhdCouplingConfig::kNone) {
+      stream << "rt_rmhd_coupling = " << rtRmhdCouplingConfigToString(frozen.config.physics.rt.rmhd_coupling) << '\n';
+    }
   }
   if (frozen.config.physics.bh_engine.model != BhEngineModelConfig::kLegacyHostCell) {
     stream << "bh_engine_model = " << bhEngineModelConfigToString(frozen.config.physics.bh_engine.model) << '\n';
@@ -4245,6 +4259,10 @@ class NormalizedConfigStream {
     stream << "agn_wind_velocity_km_s = " << frozen.config.physics.agn.wind_velocity_km_s << '\n';
     stream << "agn_jet_efficiency = " << frozen.config.physics.agn.jet_efficiency << '\n';
     stream << "agn_jet_velocity_km_s = " << frozen.config.physics.agn.jet_velocity_km_s << '\n';
+    // Pass 02 (A11): the jet model is emitted whenever a jet channel exists.
+    if (frozen.config.physics.agn.jet_efficiency > 0.0) {
+      stream << "agn_jet_model = " << agnJetModelConfigToString(frozen.config.physics.agn.jet_model) << '\n';
+    }
     stream << "agn_jet_half_opening_deg = " << frozen.config.physics.agn.jet_half_opening_deg << '\n';
     stream << "agn_max_velocity_c_fraction = " << frozen.config.physics.agn.max_velocity_c_fraction << '\n';
     stream << "agn_radiation_coupling = " << agnRadiationCouplingConfigToString(frozen.config.physics.agn.radiation_coupling) << '\n';
@@ -5804,6 +5822,7 @@ class NormalizedConfigStream {
   frozen.config.physics.rt.source_blackbody_temperature_k = parseFloating(requireString(entries, consumed, "physics.rt_source_blackbody_temperature_k", defaultFor("physics.rt_source_blackbody_temperature_k")), "physics.rt_source_blackbody_temperature_k");
   frozen.config.physics.rt.source_power_law_index = parseFloating(requireString(entries, consumed, "physics.rt_source_power_law_index", defaultFor("physics.rt_source_power_law_index")), "physics.rt_source_power_law_index");
   frozen.config.physics.rt.uvb_policy = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.rt_uvb_policy", defaultFor("physics.rt_uvb_policy")), "physics.rt_uvb_policy", internal::k_rt_uvb_policy_config_names);
+  frozen.config.physics.rt.rmhd_coupling = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.rt_rmhd_coupling", defaultFor("physics.rt_rmhd_coupling")), "physics.rt_rmhd_coupling", internal::k_rt_rmhd_coupling_config_names);
   frozen.config.physics.bh_engine.model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.bh_engine_model", defaultFor("physics.bh_engine_model")), "physics.bh_engine_model", internal::k_bh_engine_model_config_names);
   frozen.config.physics.bh_engine.supply_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.bh_supply_model", defaultFor("physics.bh_supply_model")), "physics.bh_supply_model", internal::k_bh_supply_model_config_names);
   frozen.config.physics.bh_engine.angular_suppression_c_visc = parseFloating(requireString(entries, consumed, "physics.bh_angular_suppression_c_visc", defaultFor("physics.bh_angular_suppression_c_visc")), "physics.bh_angular_suppression_c_visc");
@@ -5840,6 +5859,7 @@ class NormalizedConfigStream {
   frozen.config.physics.agn.jet_efficiency = parseFloating(requireString(entries, consumed, "physics.agn_jet_efficiency", defaultFor("physics.agn_jet_efficiency")), "physics.agn_jet_efficiency");
   frozen.config.physics.agn.jet_velocity_km_s = parseFloating(requireString(entries, consumed, "physics.agn_jet_velocity_km_s", defaultFor("physics.agn_jet_velocity_km_s")), "physics.agn_jet_velocity_km_s");
   frozen.config.physics.agn.jet_half_opening_deg = parseFloating(requireString(entries, consumed, "physics.agn_jet_half_opening_deg", defaultFor("physics.agn_jet_half_opening_deg")), "physics.agn_jet_half_opening_deg");
+  frozen.config.physics.agn.jet_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.agn_jet_model", defaultFor("physics.agn_jet_model")), "physics.agn_jet_model", internal::k_agn_jet_model_config_names);
   frozen.config.physics.agn.max_velocity_c_fraction = parseFloating(requireString(entries, consumed, "physics.agn_max_velocity_c_fraction", defaultFor("physics.agn_max_velocity_c_fraction")), "physics.agn_max_velocity_c_fraction");
   frozen.config.physics.agn.radiation_coupling = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.agn_radiation_coupling", defaultFor("physics.agn_radiation_coupling")), "physics.agn_radiation_coupling", internal::k_agn_radiation_coupling_config_names);
   frozen.config.physics.agn.local_empirical_fraction = parseFloating(requireString(entries, consumed, "physics.agn_local_empirical_fraction", defaultFor("physics.agn_local_empirical_fraction")), "physics.agn_local_empirical_fraction");

@@ -61,6 +61,10 @@ struct StellarLuminosityTable {
   [[nodiscard]] double photonRate(std::size_t group, double age_yr, double metallicity) const;
   // Exact integral of the age-interpolant over [age0, age1] (erg per Msun).
   [[nodiscard]] double integratedEnergy(std::size_t group, double age0_yr, double age1_yr, double metallicity) const;
+  // Pass 02 (N03): exact integral of the photon-rate interpolant over
+  // [age0, age1] with the SAME interior-knot quadrature as integratedEnergy
+  // (photons per Msun); replaces the endpoint trapezoid diagnostic.
+  [[nodiscard]] double integratedPhotons(std::size_t group, double age0_yr, double age1_yr, double metallicity) const;
 };
 
 [[nodiscard]] StellarLuminosityTable parseStellarLuminosityTable(const std::string& bytes, const std::string& origin);
@@ -71,7 +75,7 @@ void requireMatchingGroupEdges(const StellarLuminosityTable& table, const Radiat
 struct StellarRadiationSourceReport {
   std::uint64_t sources = 0U;
   double emitted_energy_code = 0.0;
-  double table_photons = 0.0;          // sum of the table Q integrals (diagnostic)
+  double table_photons = 0.0;          // sum of the table Q integrals (knot-exact, pass 02 N03)
   double transported_photon_equivalent = 0.0;  // sum E_g / <h nu>_g of the RT definition
 };
 
@@ -83,10 +87,18 @@ struct StellarSourceInputs {
   double dt_proper_code = 0.0;
 };
 
-[[nodiscard]] StellarRadiationSourceReport buildStellarRadiationSources(
+struct StellarEmissionRequest;  // radiation_sources.hpp
+
+// Pass 02 (D02/D03): pure owner-local evaluation of every local star's
+// integrated physical group energies over the interval (formation boundary
+// included: a star born inside the interval emits from its formation age 0;
+// ages from the cosmology background, never from step counts). Deposition
+// is routed separately to the owner of the containing leaf
+// (planStellarRadiationSources / fillStellarRadiationSources). A rank with no
+// stars and/or no radiation records returns an empty set (no throw).
+[[nodiscard]] StellarRadiationSourceReport buildStellarEmissionRequests(
     const core::SimulationState& state, const StellarLuminosityTable& table,
     const RadiationSpectralDefinition& definition, const StellarSourceInputs& inputs,
-    const physics::ProperFrameContext& frame, const physics::PeriodicBox& box,
-    std::vector<RadiationSourceDeposit>& deposits);
+    std::vector<StellarEmissionRequest>& requests);
 
 }  // namespace cosmosim::radiation

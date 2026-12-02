@@ -384,9 +384,16 @@ bool radiationRecordsMatchPatches(const core::SimulationState& state, std::uint3
       return false;
     }
     const core::RadiationPatchRecord& got = state.radiation.patches[found->second];
+    // Pass 02 (D06/A13): the complete geometric identity (incl. cell widths
+    // and the mesh geometry generation), not only id/dims/level/origin: a
+    // same-ID record whose widths or generation changed must be remapped.
     if (expected.patch_id != got.patch_id || expected.nx != got.nx || expected.ny != got.ny || expected.nz != got.nz ||
         expected.level != got.level || expected.origin_x_comoving != got.origin_x_comoving ||
-        expected.origin_y_comoving != got.origin_y_comoving || expected.origin_z_comoving != got.origin_z_comoving) {
+        expected.origin_y_comoving != got.origin_y_comoving || expected.origin_z_comoving != got.origin_z_comoving ||
+        expected.cell_width_x_comoving != got.cell_width_x_comoving ||
+        expected.cell_width_y_comoving != got.cell_width_y_comoving ||
+        expected.cell_width_z_comoving != got.cell_width_z_comoving ||
+        expected.geometry_generation != got.geometry_generation) {
       if (reason != nullptr) *reason = "radiation record does not match leaf patch " + std::to_string(expected.patch_id);
       return false;
     }
@@ -440,7 +447,8 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
   core::MemoryReservation workspace_reservation;
   std::vector<std::size_t> cell_base;
   std::vector<std::pair<std::size_t, double>> source_terms;  // (value index, comoving energy rate)
-  double emitted_rate_volume = 0.0;                          // sum rate x comoving cell volume
+  double emitted_rate_volume = 0.0;                          // sum moment-credit rate x comoving cell volume
+  double emitted_physical_rate_volume = 0.0;                 // sum donor physical rate x comoving cell volume
   GasConst gas_const;
   GasVar gas;
   GasVar gas_stage;
@@ -490,10 +498,12 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
       if (d.cell >= nc || !(d.comoving_energy_rate >= 0.0) || !std::isfinite(d.comoving_energy_rate)) {
         throw std::out_of_range("RadiationRuntime: bad source cell");
       }
-      source_terms.emplace_back(r.value_offset + static_cast<std::size_t>(d.group) * nc + d.cell,
-                                d.comoving_energy_rate);
-      emitted_rate_volume +=
-          d.comoving_energy_rate * r.cell_width_x_comoving * r.cell_width_y_comoving * r.cell_width_z_comoving;
+      // Pass 02 (A08): physical donor emission -> RSLA moment credit (c_hat/c).
+      const double credit = d.comoving_energy_rate * (ch / c);
+      source_terms.emplace_back(r.value_offset + static_cast<std::size_t>(d.group) * nc + d.cell, credit);
+      const double vol = r.cell_width_x_comoving * r.cell_width_y_comoving * r.cell_width_z_comoving;
+      emitted_rate_volume += credit * vol;
+      emitted_physical_rate_volume += d.comoving_energy_rate * vol;
     }
     u.resize(nvalues);
     for (std::size_t i = 0; i < nvalues; ++i) {
@@ -708,7 +718,12 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     if (distributed) h = mpi->allreduceMinDouble(h);
     const double frac1 = (t + h) / total;
     const double a1 = in.scale_factor_begin + frac1 * (in.scale_factor_end - in.scale_factor_begin);
-    RadiationStageDiagnostics diag;
+    // Pass 02 (D05): one diagnostic record per transport evaluation; only the
+    // accepted path's records are integrated, with that path's weights.
+    RadiationStageDiagnostics diag;   // T(U^n)
+    RadiationStageDiagnostics diag1;  // T(U*) (PD-ARS second stage)
+    RadiationStageDiagnostics fdiag;  // first-order fallback T_f(U^n)
+    enum class AcceptedPath { kPdArs, kExplicit, kFallback } path = AcceptedPath::kPdArs;
     bool ok = rateWithSources(u, 1.0 / a0, false, rate, diag);
     for (std::size_t i = 0; i < nvalues; ++i) {
       ustar.e[i] = u.e[i] + h * rate.e[i];
@@ -720,10 +735,11 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     tally = PhotoTally{};
     ok = agree(ok);
     if (ok && m_settings.config.integrator == core::RtIntegratorConfig::kExplicitReference) {
+      path = AcceptedPath::kExplicit;
       ok = solveLocal(ustar, gas_stage, h, a1);
     } else if (ok) {
       ok = agree(solveLocal(ustar, gas_stage, h, a1));
-      if (ok) ok = agree(rateWithSources(ustar, 1.0 / a1, false, rate, diag));
+      if (ok) ok = agree(rateWithSources(ustar, 1.0 / a1, false, rate, diag1));
       if (ok) {
         for (std::size_t i = 0; i < nvalues; ++i) {
           ustar.e[i] = 0.5 * (u.e[i] + ustar.e[i]) + 0.5 * h * rate.e[i];
@@ -744,7 +760,7 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
       ++report.first_order_fallbacks;
       if (coupled) gas_stage.assignFrom(gas);
       tally = PhotoTally{};
-      RadiationStageDiagnostics fdiag;
+      path = AcceptedPath::kFallback;
       ok = agree(rateWithSources(u, 1.0 / a0, true, rate, fdiag));
       if (ok) {
         for (std::size_t i = 0; i < nvalues; ++i) {
@@ -802,11 +818,25 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
       report.redshift_leaked_comoving_energy += ledger.leaked_comoving_energy;
     }
     report.emitted_comoving_energy += emitted_rate_volume * h;
+    report.emitted_physical_comoving_energy += emitted_physical_rate_volume * h;
     report.photo_ionization_energy_erg += tally.ionization_erg;
     report.photo_representation_energy_erg += tally.representation_erg;
     report.photo_pressure_work_erg += tally.pressure_work_erg;
-    report.boundary_outflow_comoving_energy += diag.boundary_energy_outflow_code * h;
-    report.hll_fallback_faces += diag.hll_fallback_faces;
+    switch (path) {
+      case AcceptedPath::kPdArs:
+        report.boundary_outflow_comoving_energy +=
+            0.5 * h * (diag.boundary_energy_outflow_code + diag1.boundary_energy_outflow_code);
+        report.hll_fallback_faces += diag.hll_fallback_faces + diag1.hll_fallback_faces;
+        break;
+      case AcceptedPath::kExplicit:
+        report.boundary_outflow_comoving_energy += h * diag.boundary_energy_outflow_code;
+        report.hll_fallback_faces += diag.hll_fallback_faces;
+        break;
+      case AcceptedPath::kFallback:
+        report.boundary_outflow_comoving_energy += h * fdiag.boundary_energy_outflow_code;
+        report.hll_fallback_faces += fdiag.hll_fallback_faces;
+        break;
+    }
     std::swap(u, ustar);  // accept: no copy
     if (coupled) std::swap(gas, gas_stage);
     t += h;
@@ -858,6 +888,9 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
     if (coupled) {
       gas_deltas.reserve(cell_base.back());
       if (photo) transfers.reserve(cell_base.back());
+      // Pass 02 (D04): the report's touched-row list is sized BEFORE the
+      // collective commit vote; the commit itself allocates nothing.
+      report.touched_gas_rows.reserve(cell_base.back());
       double gas_energy_initial = 0.0;
       double gas_energy_final = 0.0;
       const double length_cm3 = std::pow(m_settings.coupling.length_cm_per_code, 3.0);
@@ -950,6 +983,12 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
         const double scale = std::max({std::abs(report.gas_energy_exchange_code),
                                        (c / ch) * vol_scale * std::abs(e_after) + 1.0e-300});
         report.rsla_invariant_residual = std::abs(invariant_change) / scale;
+        // Pass 02 (A08/D05): independent residual gate before the commit vote.
+        if (!(report.rsla_invariant_residual <= RadiationIntervalReport::k_rsla_invariant_gate)) {
+          throw std::runtime_error("RadiationRuntime: the closed-source invariant E_gas + (c/c_hat) E_rad does not "
+                                   "close against emission and the accepted boundary ledger (residual " +
+                                   std::to_string(report.rsla_invariant_residual) + ")");
+        }
       }
       if (photo) {
         report.photon_event_residual = std::abs(report.photo_events_count - report.photons_absorbed_count) /
@@ -976,7 +1015,6 @@ RadiationIntervalReport RadiationRuntime::advanceInterval(core::SimulationState&
   }
   rad.scale_factor = in.scale_factor_end;
   if (!gas_deltas.empty()) {
-    report.touched_gas_rows.reserve(gas_deltas.size());
     for (const GasDelta& d : gas_deltas) {
       const std::uint32_t row = d.row;
       const double m = state.cells.mass_code[row];
@@ -1025,9 +1063,15 @@ std::uint64_t radiationIntervalWorkspaceBytes(std::size_t nvalues, std::size_t n
       "RT sources");
   bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(ncells + 1U, sizeof(std::size_t), "RT offsets"),
                                 "RT offsets");
-  bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(6U * static_cast<std::uint64_t>(groups),
+  // Pass 02 (D04): the live per-group scratch is 6 doubles (group_scratch)
+  // plus one 3-vector (flux_scratch) = 9 doubles per group, and the per-record
+  // comoving cell-volume table (one double per record, bounded by the hydro
+  // patch count).
+  bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(9U * static_cast<std::uint64_t>(groups),
                                                                   sizeof(double), "RT group scratch"),
                                 "RT group scratch");
+  bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(hydro_patches, sizeof(double), "RT record volumes"),
+                                "RT record volumes");
   if (model != RadiationCouplingModel::kNone) {
     const bool photo = model == RadiationCouplingModel::kPhotoionization;
     // GasConst: row + density (+ T/u for grey); GasVar x2: 4 lanes (+ 8 photochemistry lanes).
