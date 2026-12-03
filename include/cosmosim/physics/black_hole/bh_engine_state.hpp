@@ -47,6 +47,12 @@ enum BhEngineFlag : std::uint32_t {
   kBhFlagPendingFeedbackHeld = 1U << 6U,  // feedback held (no support / dilution / velocity domain)
   kBhFlagSeededByHalo = 1U << 7U,
   kBhFlagMergedRemnant = 1U << 8U,
+  // Pass 03 (P1 spin/state runtime; previously reserved-zero bits, so no
+  // schema change: schema-2 rows written by pass 02 carry 0 here).
+  kBhFlagCounterAlignedDisk = 1U << 9U,   // King criterion selected the retrograde ISCO
+  kBhFlagSlimState = 1U << 10U,           // thin_slim_madau2014 radiated below the thin value
+  kBhFlagBindingLimited = 1U << 11U,      // mechanical channels limited by the ISCO binding energy
+  kBhFlagNrRemnant = 1U << 12U,           // BR2009/BMR2012 remnant applied at the last merger
 };
 
 // Trivially copyable, fixed-layout row (bytes are the persistent schema).

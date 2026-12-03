@@ -732,6 +732,13 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
           sres.saturation_angular_momentum_code[0] * sres.saturation_angular_momentum_code[0] +
           sres.saturation_angular_momentum_code[1] * sres.saturation_angular_momentum_code[1] +
           sres.saturation_angular_momentum_code[2] * sres.saturation_angular_momentum_code[2]);
+      rec.flags &= ~(kBhFlagCounterAlignedDisk | kBhFlagSlimState | kBhFlagBindingLimited);
+      if (sres.counter_aligned) rec.flags |= kBhFlagCounterAlignedDisk;
+      if (spin_in.slim_state && sres.radiated_energy_code < (1.0 - 1.0e-12) * (rec.horizon_mass_code + inner - sres.mass_code) * c2 -
+                                                                sres.mechanical_energy_code - sres.bz_energy_code + 1.0e-300) {
+        rec.flags |= kBhFlagSlimState;
+      }
+      if (sres.binding_limited) rec.flags |= kBhFlagBindingLimited;
       if (sres.counter_aligned) ++report.spin_counter_aligned;
       if (sres.slim_fit_clamped) ++report.spin_slim_fit_clamped;
       if (sres.binding_limited) ++report.spin_binding_limited;
@@ -1042,6 +1049,7 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
             merged.horizon_mass_code = rem.mass_code;
             merged.spin_angular_momentum_code = rem.spin_angular_momentum_code;
             merged.cumulative_mass_defect_code += rem.radiated_energy_code / c2;
+            merged.flags |= kBhFlagNrRemnant;
             report.merger_radiated_energy_code += rem.radiated_energy_code;
             ++report.nr_remnants;
           }

@@ -53,6 +53,13 @@ struct RadiationRuntimeSettings {
   // copies are reserved (kPhaseResident) BEFORE allocation and released at
   // the end of advanceInterval (radiationIntervalWorkspaceBytes). Not owned.
   core::MemoryGovernor* governor = nullptr;
+  // Pass 03: joint photoionization + radiative recombination stage
+  // (PhotochemistryCell::joint_recombination). Default OFF. Admission keeps
+  // physics.rt_opacity_model=photoionization FAIL_CLOSED: the species-
+  // evolving thermochemistry backend would recombine the same species a
+  // second time until it excludes them for RT-coupled cells (not
+  // implemented). Available to the reference API and tests.
+  bool joint_recombination = false;
 };
 
 // Pass 04 v03 (M01/M02) live allocation formula of

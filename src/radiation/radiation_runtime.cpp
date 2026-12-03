@@ -759,6 +759,22 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         cell.density_code = rho;
         cell.momentum_code = {gw.px[k], gw.py[k], gw.pz[k]};
         for (std::size_t a = 0; a < 3; ++a) cell.absorber_cm3[a] = gw.absorber[a][k] / a3;
+        if (m_settings.joint_recombination) {
+          // Totals and temperature of the opening composition (read-only);
+          // nuclei are conserved by the stage, so the opening totals hold.
+          const std::uint32_t row = gas_const.row[k];
+          const double mass = physics::compositionGasMass(state.gas_composition, row);
+          const double rho_cgs = rho * m_settings.coupling.density_cgs_per_code;
+          auto number = [&](physics::ChemicalSpecies sp) {
+            const double lane = state.gas_composition.value(layout->speciesLane(static_cast<std::size_t>(sp)), row);
+            return lane / mass * rho_cgs / (physics::chemicalSpeciesInfo(sp).mass_amu * k_amu_g);
+          };
+          cell.joint_recombination = true;
+          cell.hydrogen_total_cm3 = number(physics::ChemicalSpecies::kHI) + number(physics::ChemicalSpecies::kHII);
+          cell.helium_total_cm3 = number(physics::ChemicalSpecies::kHeI) + number(physics::ChemicalSpecies::kHeII) +
+              number(physics::ChemicalSpecies::kHeIII);
+          cell.temperature_k = state.gas_cells.temperature_code[row];
+        }
         const PhotochemistryResult res = solvePhotochemistryImplicit(cell, m_settings.spectrum, sc_e, sc_g, alpha,
                                                                      m_settings.coupling, sc_work);
         report.newton_iterations += res.iterations;
@@ -1065,7 +1081,13 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           const double d_he1 = hei0 - hei1;
           const double d_he2 = heii0 + d_he1 - heii1;
           const double tol = 1.0e-12 * mass;
-          if (!(hi1 >= 0.0 && hei1 >= 0.0 && heii1 >= 0.0) || d_h < -tol || d_he1 < -tol || d_he2 < -tol ||
+          // Pass 03: with joint recombination the net transfer may be a
+          // recombination (negative d); product lanes must stay >= 0.
+          const bool joint = m_settings.joint_recombination;
+          const bool sign_ok = joint
+              ? (lane(physics::ChemicalSpecies::kHII) + d_h >= -tol && lane(physics::ChemicalSpecies::kHeIII) + d_he2 >= -tol)
+              : !(d_h < -tol || d_he1 < -tol || d_he2 < -tol);
+          if (!(hi1 >= 0.0 && hei1 >= 0.0 && heii1 >= 0.0) || !sign_ok ||
               !std::isfinite(d_h + d_he1 + d_he2)) {
             throw std::runtime_error("RadiationRuntime: photochemistry transfer is not a non-negative ionization "
                                      "at row " + std::to_string(row));
