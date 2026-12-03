@@ -92,6 +92,11 @@ struct AgnRefinementRequest {
   double required_cell_width_proper = 0.0;  // injection diameter / N_j
   double current_cell_width_proper = 0.0;   // pass 02: COARSEST recipient width
   double unresolved_mass_fraction = 0.0;    // pass 02: kernel-weighted mass in cells wider than required
+  // Pass 03 (E06): typed request fields (stored-coordinate widths for the
+  // regrid lattice cover, origin interval for chronology/diagnostics).
+  std::uint64_t interval_index = 0U;
+  double required_cell_width_stored = 0.0;
+  double coarsest_cell_width_stored = 0.0;
 };
 
 struct AgnInjectionReport {

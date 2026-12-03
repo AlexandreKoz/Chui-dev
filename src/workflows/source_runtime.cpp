@@ -1248,10 +1248,6 @@ class SourceRuntimeImpl final : public SourceRuntime {
     }
   }
 
-  [[nodiscard]] std::span<const std::array<double, 4>> agnRefinementRequestPoints() const override {
-    return m_agn_refinement_points;
-  }
-
   [[nodiscard]] bool fillAmrCoolingTimes(
       core::StepContext& context, std::span<double> cooling_time_code) override {
     if (m_thermochemistry == nullptr) return false;
@@ -2720,12 +2716,9 @@ class SourceRuntimeImpl final : public SourceRuntime {
       bridge_inputs.thermodynamic_refresh = &bridge_refresh_policy;
       internal::RtBhAgnEpochReport bridge_report = m_rt_bh_agn->executeDiscreteEpoch(context.state, bridge_inputs);
       rt_bh_agn_gas_mutated = bridge_report.gas_mutated;
-      // A14: keep the committed AGN adequacy requests for the regrid planner.
-      m_agn_refinement_points.clear();
-      for (const physics::AgnRefinementRequest& request : bridge_report.agn.refinement_requests) {
-        m_agn_refinement_points.push_back({request.position_stored[0], request.position_stored[1],
-                                           request.position_stored[2], request.support_radius_stored});
-      }
+      // Pass 03 (E06/E07): the committed AGN adequacy requests live in the
+      // persistent chui_agn_refinement_queue_v1 sidecar (published inside
+      // the AGN transaction); the regrid planner reads them from the state.
       rt_bh_agn_touched_rows = std::move(bridge_report.touched_gas_rows);
       black_hole_report.seeded_particle_ids.insert(black_hole_report.seeded_particle_ids.end(),
                                                    bridge_report.seeded_particle_ids.begin(),
@@ -5641,7 +5634,6 @@ class SourceRuntimeImpl final : public SourceRuntime {
   // every new model is disabled: zero cost, legacy behaviour unchanged).
   std::unique_ptr<internal::RtBhAgnSourceBridge> m_rt_bh_agn;
   // Pass 02 (A14): last committed AGN adequacy requests (x, y, z, radius).
-  std::vector<std::array<double, 4>> m_agn_refinement_points;
   [[nodiscard]] static std::array<double, 3> boxExtentForRtBhAgnBridge(const core::SimulationConfig& config) {
     return {config.cosmology.box_size_x_mpc_comoving, config.cosmology.box_size_y_mpc_comoving,
             config.cosmology.box_size_z_mpc_comoving};

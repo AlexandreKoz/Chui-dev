@@ -12,6 +12,7 @@
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
 #include "cosmosim/physics/black_hole/bh_supply.hpp"
+#include "cosmosim/physics/agn/agn_refinement_queue.hpp"
 #include "cosmosim/physics/source_transaction.hpp"
 
 namespace cosmosim::physics {
@@ -500,8 +501,11 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
       const double unresolved_fraction = st[kSumWeightMass] > 0.0 ? st[kUnresolvedMass] / st[kSumWeightMass] : 0.0;
       report.max_unresolved_mass_fraction = std::max(report.max_unresolved_mass_fraction, unresolved_fraction);
       if (coarsest > required) {
-        report.refinement_requests.push_back(AgnRefinementRequest{s.id, s.position, q.support_radius_stored, required,
-                                                                  coarsest, unresolved_fraction});
+        AgnRefinementRequest request{s.id, s.position, q.support_radius_stored, required, coarsest, unresolved_fraction};
+        request.interval_index = ctx.interval_index;
+        request.required_cell_width_stored = ctx.frame.storedLength(required);
+        request.coarsest_cell_width_stored = ctx.frame.storedLength(coarsest);
+        report.refinement_requests.push_back(request);
         ++report.unresolved_injection;
         if (m_config.unresolved_policy == core::AgnUnresolvedPolicyConfig::kHoldUntilResolved) {
           r.flags |= kBhFlagPendingFeedbackHeld;
@@ -706,6 +710,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   std::vector<double> m_new_by_source(sources.size(), 0.0);
   std::vector<BlackHoleEngineRecord> staged(sources.size());
   core::ModuleSidecarRegistry::PreparedBlock prepared_sidecar;
+  core::ModuleSidecarRegistry::PreparedBlock prepared_queue;
   try {
     for (std::size_t i = 0; i < sources.size() && local_ok; ++i) {
       const Pending& s = sources[i];
@@ -807,6 +812,13 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     }
     if (local_ok) {
       prepared_sidecar = state.sidecars.prepare(store.buildBlock(state));
+      // Pass 03 (E06/E07): the refinement queue is part of the AGN postimage
+      // (replaced by every evaluation, restored by rollback, persisted).
+      if (m_config.refinement_enabled) {
+        std::sort(report.refinement_requests.begin(), report.refinement_requests.end(),
+                  [](const AgnRefinementRequest& a, const AgnRefinementRequest& b) { return a.bh_id < b.bh_id; });
+        prepared_queue = state.sidecars.prepare(buildAgnRefinementQueueBlock(report.refinement_requests));
+      }
       report.thermodynamic_touches.reserve(batch.size() > 0U ? state.gas_cells.size() : 0U);
     }
   } catch (const std::exception& e) {
@@ -841,6 +853,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     report.jet_mass_injected_code += s.jet_mass;
   }
   if (prepared_sidecar.valid()) state.sidecars.publish(prepared_sidecar);
+  if (prepared_queue.valid()) state.sidecars.publish(prepared_queue);
   if (!sources.empty()) state.notifyParticleMassMutation();
   return report;
 }
