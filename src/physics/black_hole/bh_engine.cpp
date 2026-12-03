@@ -895,9 +895,9 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
   }
   // ONE vote for gas withdrawal + owner postimage + sidecar (E03).
   if (!exchange.allAgree(withdrawal_ok && owner_ok)) {
-    std::string why = !withdrawal_failure.empty() ? withdrawal_failure : owner_failure;
-    throw BhCollectiveFailure("BH withdrawal/owner transaction rejected collectively (no state mutated)" +
-                              (why.empty() ? std::string() : ": " + why));
+    const bool local_failure = !(withdrawal_ok && owner_ok);
+    const std::string why = !withdrawal_failure.empty() ? withdrawal_failure : owner_failure;
+    throw BhCollectiveFailure("bh.withdrawal.owner_vote", local_failure, why);
   }
   // Publication: mechanical application of the agreed postimage.
   if (withdrawal_batch.size() > 0U) {
