@@ -1537,7 +1537,7 @@ if(COSMOSIM_ENABLE_TESTS)
   endforeach()
 
   foreach(cosmosim_rt_bh_agn_unit IN ITEMS rt_bh_agn_config source_transaction bh_agn_numerics radiation_core
-                                       rt_photochemistry_runtime rt_bh_agn_pass02)
+                                       rt_photochemistry_runtime rt_bh_agn_pass02 rt_bh_agn_pass03)
     add_executable(test_unit_${cosmosim_rt_bh_agn_unit} tests/unit/test_${cosmosim_rt_bh_agn_unit}.cpp)
     target_link_libraries(test_unit_${cosmosim_rt_bh_agn_unit} PRIVATE cosmosim_all)
     add_test(NAME unit_${cosmosim_rt_bh_agn_unit} COMMAND test_unit_${cosmosim_rt_bh_agn_unit})
