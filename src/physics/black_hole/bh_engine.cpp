@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
@@ -218,11 +220,14 @@ std::vector<BhSupportReply> evaluateKernelStatistics(const core::SimulationState
 }
 
 // Withdrawal: joint limitation of overlapping requests per row, one plan per
-// routed query, local prepare/validate, collective vote, commit.
-std::vector<BhSupportReply> evaluateWithdrawal(core::SimulationState& state, const BhIntervalContext& ctx,
+// routed query, local prepare/validate. Pass 03 (E03): the batch is only
+// PREPARED here; the collective vote is joint with the owner postimage
+// (records, particle state, sidecar block) and the commit happens in the
+// publication phase of advanceInterval.
+std::vector<BhSupportReply> evaluateWithdrawal(const core::SimulationState& state, const BhIntervalContext& ctx,
                                                const PeriodicBox& box, std::span<const BhSupportQuery> routed,
-                                               BhSupportExchange& exchange, const TransactionFloors& floors,
-                                               BhEngineIntervalReport& report) {
+                                               BhSupportExchange& exchange, SourceTransactionBatch& batch,
+                                               bool& ok, std::string& failure) {
   const std::uint32_t rank = exchange.worldRank();
   std::vector<BhSupportReply> replies(routed.size());
   for (std::size_t i = 0; i < routed.size(); ++i) {
@@ -280,7 +285,6 @@ std::vector<BhSupportReply> evaluateWithdrawal(core::SimulationState& state, con
     i = j;
   }
   // Plans (one per routed query).
-  SourceTransactionBatch batch(floors);
   std::vector<SourceTransactionPlan> plans(routed.size());
   const bool composition = state.gas_composition.enabled();
   std::optional<CompositionLayout> layout;
@@ -341,24 +345,11 @@ std::vector<BhSupportReply> evaluateWithdrawal(core::SimulationState& state, con
     replies[qi].transferred = plans[qi].source_increment;  // positive: received by the BH
     if (!plans[qi].cells.empty()) batch.add(std::move(plans[qi]));
   }
-  bool ok = true;
-  std::string failure;
+  ok = true;
+  failure.clear();
   if (batch.size() > 0U) {
     ok = batch.prepare(state) && batch.validate();
     if (!ok) failure = batch.report().failure;
-  }
-  const bool agreed = exchange.allAgree(ok);
-  if (!agreed) {
-    throw std::runtime_error("BH withdrawal transaction rejected collectively (no state mutated)" +
-                             (failure.empty() ? std::string() : ": " + failure));
-  }
-  if (batch.size() > 0U) {
-    if (!batch.authorize(true)) throw std::logic_error("BH withdrawal authorization failed after a unanimous vote");
-    const std::vector<std::uint32_t> touched = batch.commit(state);
-    report.touched_gas_rows.insert(report.touched_gas_rows.end(), touched.begin(), touched.end());
-    report.gas_mutated = report.gas_mutated || !touched.empty();
-    report.max_transaction_residual =
-        std::max(report.max_transaction_residual, batch.report().max_relative_closure_residual);
   }
   return replies;
 }
@@ -465,8 +456,11 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
   std::vector<BhRadiusBinSums> bins(bhs.size());
   {
     const auto routed = exchange.routeQueries(queries);
-    const auto replies = exchange.returnReplies(evaluateRadiusBins(state, ctx, P.box, routed, rank));
-    mergeReplies(bhs, replies, BhSupportRound::kRadiusBins, &bins);
+    const auto local = collectiveStage(exchange, "bh.radius.evaluate",
+                                       [&] { return evaluateRadiusBins(state, ctx, P.box, routed, rank); });
+    const auto replies = exchange.returnReplies(local);
+    collectiveStage(exchange, "bh.radius.reduce",
+                    [&] { mergeReplies(bhs, replies, BhSupportRound::kRadiusBins, &bins); });
   }
   // Round 2: kernel statistics at the selected radius.
   for (std::size_t i = 0; i < bhs.size(); ++i) {
@@ -480,8 +474,12 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
   }
   {
     const auto routed = exchange.routeQueries(queries);
-    const auto replies = exchange.returnReplies(evaluateKernelStatistics(state, ctx, P.box, routed, rank, false));
-    mergeReplies(bhs, replies, BhSupportRound::kKernelStatistics, nullptr);
+    const auto local = collectiveStage(exchange, "bh.kernel.evaluate", [&] {
+      return evaluateKernelStatistics(state, ctx, P.box, routed, rank, false);
+    });
+    const auto replies = exchange.returnReplies(local);
+    collectiveStage(exchange, "bh.kernel.reduce",
+                    [&] { mergeReplies(bhs, replies, BhSupportRound::kKernelStatistics, nullptr); });
   }
   // Round 3: counter-rotating masses about the measured baryonic axis.
   if (use_torque) {
@@ -495,8 +493,12 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
       }
     }
     const auto routed = exchange.routeQueries(queries);
-    const auto replies = exchange.returnReplies(evaluateKernelStatistics(state, ctx, P.box, routed, rank, true));
-    mergeReplies(bhs, replies, BhSupportRound::kCounterRotation, nullptr);
+    const auto local = collectiveStage(exchange, "bh.counter_rotation.evaluate", [&] {
+      return evaluateKernelStatistics(state, ctx, P.box, routed, rank, true);
+    });
+    const auto replies = exchange.returnReplies(local);
+    collectiveStage(exchange, "bh.counter_rotation.reduce",
+                    [&] { mergeReplies(bhs, replies, BhSupportRound::kCounterRotation, nullptr); });
   }
   // Supply estimate and requested masses.
   for (std::size_t i = 0; i < bhs.size(); ++i) {
@@ -549,18 +551,58 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     q.parameters[k_param_max_fraction] = P.max_withdrawal_fraction;
     q.parameters[k_param_mass_floor] = P.mass_floor_code;
   }
-  // Round 4: withdrawal transaction (prepare -> vote -> commit).
+  // Round 4: withdrawal transaction. Pass 03 (E03): PREPARE only. The gas
+  // batch, the owner postimage below (records, particle velocity/mass, BH
+  // lane mirrors, dynamical-friction reactions) and the replacement sidecar
+  // block are staged; ONE collective vote authorizes all of them; nothing in
+  // `state` is mutated before that vote.
+  const TransactionFloors floors{P.mass_floor_code, P.specific_internal_energy_floor_code};
+  SourceTransactionBatch withdrawal_batch(floors);
+  bool withdrawal_ok = true;
+  std::string withdrawal_failure;
   {
-    const TransactionFloors floors{P.mass_floor_code, P.specific_internal_energy_floor_code};
     const auto routed = exchange.routeQueries(queries);
-    const auto replies = exchange.returnReplies(evaluateWithdrawal(state, ctx, P.box, routed, exchange, floors, report));
-    mergeReplies(bhs, replies, BhSupportRound::kWithdrawal, nullptr);
+    const auto local = collectiveStage(exchange, "bh.withdrawal.plan", [&] {
+      return evaluateWithdrawal(state, ctx, P.box, routed, exchange, withdrawal_batch, withdrawal_ok,
+                                withdrawal_failure);
+    });
+    const auto replies = exchange.returnReplies(local);
+    collectiveStage(exchange, "bh.withdrawal.reduce",
+                    [&] { mergeReplies(bhs, replies, BhSupportRound::kWithdrawal, nullptr); });
   }
+  // Staged particle/lane postimage (applied only after the vote).
+  std::unordered_map<std::uint32_t, Vec3> velocity_overlay;
+  std::unordered_map<std::uint32_t, double> mass_overlay;
+  auto stagedVelocity = [&](std::size_t row) {
+    const auto it = velocity_overlay.find(static_cast<std::uint32_t>(row));
+    return it != velocity_overlay.end() ? it->second : particleVelocity(state, row);
+  };
+  auto stagedMass = [&](std::size_t row) {
+    const auto it = mass_overlay.find(static_cast<std::uint32_t>(row));
+    return it != mass_overlay.end() ? it->second : state.particles.mass_code[row];
+  };
+  struct BhLaneStage {
+    double subgrid_mass = 0.0;
+    double accretion_rate = 0.0;
+    double eddington_ratio = 0.0;
+    double feedback_energy = 0.0;
+    double cumulative_accreted = 0.0;
+    double cumulative_feedback = 0.0;
+    double duty_total = 0.0;
+    double duty_active = 0.0;
+  };
+  std::vector<BhLaneStage> lanes(bhs.size());
+  bool owner_ok = true;
+  std::string owner_failure;
+  core::ModuleSidecarRegistry::PreparedBlock prepared_sidecar;
+  try {
   // Owner update: disk, horizon ledger, budgets, particle mass/momentum.
   const BhMassLedger ledger = M.mass_ledger == core::BhMassLedgerConfig::kRelativisticDefect
       ? BhMassLedger::kRelativisticDefect
       : BhMassLedger::kLegacyNewtonian;
-  for (LocalBh& bh : bhs) {
+  for (std::size_t bi_owner = 0; bi_owner < bhs.size(); ++bi_owner) {
+    LocalBh& bh = bhs[bi_owner];
+    BhLaneStage& lane = lanes[bi_owner];
     BlackHoleEngineRecord& rec = bh.record;
     const double requested = bh.request_hot + bh.request_cold;
     const double withdrawn = bh.withdrawn.mass_code;
@@ -703,25 +745,25 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     const double ke_before = 0.5 * m_old * dot(bh.velocity, bh.velocity) + bh.withdrawn_kinetic;
     const double ke_after = 0.5 * m_capture * dot(v_new, v_new);
     rec.cumulative_capture_dissipation_code += ke_before - ke_after;  // >= 0: inelastic capture
-    state.particles.velocity_x_peculiar[p] = v_new[0];
-    state.particles.velocity_y_peculiar[p] = v_new[1];
-    state.particles.velocity_z_peculiar[p] = v_new[2];
-    state.particles.mass_code[p] = rec.dynamicalMassCode();
-    state.black_holes.subgrid_mass_code[bh.bh_row] = rec.horizon_mass_code;
-    state.black_holes.accretion_rate_code[bh.bh_row] = inner / dt;
-    state.black_holes.eddington_ratio[bh.bh_row] = total.rate_eddington_reference_ratio;
-    state.black_holes.feedback_energy_code[bh.bh_row] = mechanical + total.radiative_energy_code;
-    state.black_holes.cumulative_accreted_mass_code[bh.bh_row] += inner;
-    state.black_holes.cumulative_feedback_energy_code[bh.bh_row] += mechanical + total.radiative_energy_code;
+    velocity_overlay[static_cast<std::uint32_t>(p)] = v_new;
+    mass_overlay[static_cast<std::uint32_t>(p)] = rec.dynamicalMassCode();
+    lane.subgrid_mass = rec.horizon_mass_code;
+    lane.accretion_rate = inner / dt;
+    lane.eddington_ratio = total.rate_eddington_reference_ratio;
+    lane.feedback_energy = mechanical + total.radiative_energy_code;
+    lane.cumulative_accreted = state.black_holes.cumulative_accreted_mass_code[bh.bh_row] + inner;
+    lane.cumulative_feedback =
+        state.black_holes.cumulative_feedback_energy_code[bh.bh_row] + mechanical + total.radiative_energy_code;
     // Pass 02 (A15): time-weighted duty cycle. The interval counts as ACTIVE
     // when the accepted inner-engine rate relative to the reference Eddington
     // rate reaches physics.bh_duty_cycle_active_edd_ratio_threshold (the same
     // key and meaning as the legacy model; no longer inert for reference_v1).
     {
       const double interval_code = ctx.time_end_code - ctx.time_begin_code;
-      state.black_holes.duty_cycle_total_time_code[bh.bh_row] += interval_code;
+      lane.duty_total = state.black_holes.duty_cycle_total_time_code[bh.bh_row] + interval_code;
+      lane.duty_active = state.black_holes.duty_cycle_active_time_code[bh.bh_row];
       if (total.rate_eddington_reference_ratio >= P.duty_cycle_active_eddington_ratio) {
-        state.black_holes.duty_cycle_active_time_code[bh.bh_row] += interval_code;
+        lane.duty_active += interval_code;
       }
     }
     report.particle_mass_mutated = true;
@@ -788,8 +830,8 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
         Vec3 mom{};
         for (std::size_t i = 0; i < k; ++i) {
           const std::uint32_t p = samples[i].row;
-          const double m = state.particles.mass_code[p];
-          const Vec3 v = particleVelocity(state, p);
+          const double m = stagedMass(p);
+          const Vec3 v = stagedVelocity(p);
           mass += m;
           for (std::size_t a = 0; a < 3; ++a) mom[a] += m * v[a];
           used.push_back(p);
@@ -800,9 +842,9 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
         double s2 = 0.0;
         for (std::size_t i = 0; i < k; ++i) {
           const std::uint32_t p = samples[i].row;
-          const Vec3 v = particleVelocity(state, p);
+          const Vec3 v = stagedVelocity(p);
           const Vec3 dv{v[0] - bg.bulk_velocity[0], v[1] - bg.bulk_velocity[1], v[2] - bg.bulk_velocity[2]};
-          s2 += state.particles.mass_code[p] * dot(dv, dv);
+          s2 += stagedMass(p) * dot(dv, dv);
         }
         bg.sigma_1d = std::sqrt(s2 / (3.0 * mass));
         bg.density_proper = mass / (4.0 / 3.0 * core::constants::k_pi * r_k * r_k * r_k);
@@ -820,10 +862,10 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
       const BhFrictionResult fr = integrateDynamicalFriction(bh.velocity, dm, st, fin, dt);
       if (!fr.applied || used.empty()) continue;
       const std::size_t p = bh.particle_row;
-      const double m_bh = state.particles.mass_code[p];
+      const double m_bh = stagedMass(p);
       const Vec3 dp{m_bh * fr.velocity_change[0], m_bh * fr.velocity_change[1], m_bh * fr.velocity_change[2]};
       double m_bg = 0.0;
-      for (const std::uint32_t q : used) m_bg += state.particles.mass_code[q];
+      for (const std::uint32_t q : used) m_bg += stagedMass(q);
       if (!(m_bg > 0.0)) continue;
       double dke = 0.5 * m_bh * (dot(Vec3{bh.velocity[0] + fr.velocity_change[0], bh.velocity[1] + fr.velocity_change[1],
                                           bh.velocity[2] + fr.velocity_change[2]},
@@ -832,17 +874,13 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
                                  dot(bh.velocity, bh.velocity));
       const Vec3 dv_bg{-dp[0] / m_bg, -dp[1] / m_bg, -dp[2] / m_bg};
       for (const std::uint32_t q : used) {
-        const Vec3 v = particleVelocity(state, q);
+        const Vec3 v = stagedVelocity(q);
         const Vec3 v2{v[0] + dv_bg[0], v[1] + dv_bg[1], v[2] + dv_bg[2]};
-        dke += 0.5 * state.particles.mass_code[q] * (dot(v2, v2) - dot(v, v));
-        state.particles.velocity_x_peculiar[q] = v2[0];
-        state.particles.velocity_y_peculiar[q] = v2[1];
-        state.particles.velocity_z_peculiar[q] = v2[2];
+        dke += 0.5 * stagedMass(q) * (dot(v2, v2) - dot(v, v));
+        velocity_overlay[q] = v2;
       }
       for (std::size_t a = 0; a < 3; ++a) bh.velocity[a] += fr.velocity_change[a];
-      state.particles.velocity_x_peculiar[p] = bh.velocity[0];
-      state.particles.velocity_y_peculiar[p] = bh.velocity[1];
-      state.particles.velocity_z_peculiar[p] = bh.velocity[2];
+      velocity_overlay[static_cast<std::uint32_t>(p)] = bh.velocity;
       bh.record.cumulative_df_reservoir_energy_code += -dke;  // dissipated into the unresolved background
       report.df_reservoir_energy_code += -dke;
       ++report.df_applied;
@@ -850,9 +888,50 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
   }
 
   for (const LocalBh& bh : bhs) store.put(bh.id, bh.record);
+  prepared_sidecar = state.sidecars.prepare(store.buildBlock(state));
+  } catch (const std::exception& e) {
+    owner_ok = false;
+    owner_failure = e.what();
+  }
+  // ONE vote for gas withdrawal + owner postimage + sidecar (E03).
+  if (!exchange.allAgree(withdrawal_ok && owner_ok)) {
+    std::string why = !withdrawal_failure.empty() ? withdrawal_failure : owner_failure;
+    throw BhCollectiveFailure("BH withdrawal/owner transaction rejected collectively (no state mutated)" +
+                              (why.empty() ? std::string() : ": " + why));
+  }
+  // Publication: mechanical application of the agreed postimage.
+  if (withdrawal_batch.size() > 0U) {
+    if (!withdrawal_batch.authorize(true)) std::terminate();  // contract violation after a unanimous vote
+    const std::vector<std::uint32_t> touched = withdrawal_batch.commit(state);
+    report.touched_gas_rows.insert(report.touched_gas_rows.end(), touched.begin(), touched.end());
+    report.gas_mutated = report.gas_mutated || !touched.empty();
+    report.max_transaction_residual =
+        std::max(report.max_transaction_residual, withdrawal_batch.report().max_relative_closure_residual);
+  }
+  for (const auto& [row, v] : velocity_overlay) {
+    state.particles.velocity_x_peculiar[row] = v[0];
+    state.particles.velocity_y_peculiar[row] = v[1];
+    state.particles.velocity_z_peculiar[row] = v[2];
+  }
+  for (const auto& [row, m] : mass_overlay) state.particles.mass_code[row] = m;
+  for (std::size_t i = 0; i < bhs.size(); ++i) {
+    const std::uint32_t b = bhs[i].bh_row;
+    const BhLaneStage& lane = lanes[i];
+    state.black_holes.subgrid_mass_code[b] = lane.subgrid_mass;
+    state.black_holes.accretion_rate_code[b] = lane.accretion_rate;
+    state.black_holes.eddington_ratio[b] = lane.eddington_ratio;
+    state.black_holes.feedback_energy_code[b] = lane.feedback_energy;
+    state.black_holes.cumulative_accreted_mass_code[b] = lane.cumulative_accreted;
+    state.black_holes.cumulative_feedback_energy_code[b] = lane.cumulative_feedback;
+    state.black_holes.duty_cycle_total_time_code[b] = lane.duty_total;
+    state.black_holes.duty_cycle_active_time_code[b] = lane.duty_active;
+  }
+  state.sidecars.publish(prepared_sidecar);
 
   // Bound-pair mergers among local BHs (cross-rank pairs are not evaluated
   // in pass 01; recorded gap).
+  core::ModuleSidecarRegistry::PreparedBlock merger_sidecar;
+  bool merger_prepared = false;
   if (M.merger_model == core::BhMergerModelConfig::kBoundPair && bhs.size() > 1U) {
     std::vector<BhMergerCandidate> cand;
     cand.reserve(bhs.size());
@@ -905,6 +984,14 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
       std::vector<std::uint64_t> ids_before(state.particle_sidecar.particle_id.begin(),
                                             state.particle_sidecar.particle_id.end());
       std::sort(outbound.begin(), outbound.end());
+      // Pass 03 (E03): the merged sidecar is prepared (fallible) before the
+      // particle removal and published after it. commitParticleMigration
+      // itself is the residual fallible step of the merger transaction
+      // (recorded in the status ledger, E03 PARTIAL for mergers).
+      std::vector<std::uint64_t> retired_sorted = report.removed_particle_ids;
+      std::sort(retired_sorted.begin(), retired_sorted.end());
+      merger_sidecar = state.sidecars.prepare(store.buildBlock(state, {}, retired_sorted));
+      merger_prepared = true;
       core::ParticleMigrationCommit commit;
       commit.world_rank = static_cast<int>(rank);
       commit.outbound_local_indices = outbound;
@@ -917,7 +1004,7 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
       }
     }
   }
-  store.store(state);
+  if (merger_prepared) state.sidecars.publish(merger_sidecar);
   // Pass 02 (A03): mergers retire the absorbed IDs as population events; the
   // lineage ledger keeps them occupied in the ID registry (never reused) and
   // the workflow removes them from the expected-ID ledger exactly once.
