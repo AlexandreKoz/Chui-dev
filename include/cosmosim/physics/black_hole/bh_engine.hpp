@@ -51,6 +51,12 @@ struct BlackHoleEngineParameters {
   double bh_softening_stored_code = 0.0;   // BH gravitational softening (stored/comoving)
   PeriodicBox box{};
   std::uint32_t max_disk_substeps = 4096U;
+  // Pass 03 (P1): spin / accretion-state / spin-powered jet runtime inputs.
+  double msun_per_mass_code = 0.0;
+  double myr_per_time_code = 0.0;
+  bool bz_jet = false;
+  double bz_phi = 0.0;     // 47 * physics.agn_jet_mad_flux_fraction
+  double bz_kappa = 0.053;
 };
 
 struct BhIntervalContext {
@@ -87,6 +93,15 @@ struct BhEngineIntervalReport {
   std::vector<std::uint64_t> removed_particle_ids;
   bool gas_mutated = false;
   bool particle_mass_mutated = false;
+  // Pass 03 (P1): spin runtime diagnostics.
+  std::uint64_t spin_counter_aligned = 0U;
+  std::uint64_t spin_slim_fit_clamped = 0U;
+  std::uint64_t spin_binding_limited = 0U;
+  std::uint64_t spin_substeps_capped = 0U;
+  double bz_jet_energy_code = 0.0;
+  double spin_saturation_angular_momentum_code = 0.0;
+  std::uint64_t nr_remnants = 0U;
+  double merger_radiated_energy_code = 0.0;
 };
 
 class BlackHoleEngine {

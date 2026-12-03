@@ -425,12 +425,44 @@ void validateBlackHoleEngine(const SimulationConfig& config) {
   require(p.bh_enable_seeding == (bh.seed_model != BhSeedModelConfig::kNone),
           "compatibility mapping: with the reference engine physics.bh_enable_seeding must agree with "
           "physics.bh_seed_model (true <-> a seed provider is selected)");
-  require(bh.spin_model == BhSpinModelConfig::kNone,
-          "physics.bh_spin_model=kerr_thin_disk is a P1 model: Kerr ISCO/vector-J source exists but published warp "
-          "alignment coefficients are not pinned and nothing is qualified; admission refused");
-  require(bh.accretion_state_model == BhAccretionStateModelConfig::kNone,
-          "physics.bh_accretion_state_model=thick_thin_slim requires a versioned published efficiency/photon-"
-          "trapping model that is not pinned (no invented efficiency fits); admission refused");
+  // Pass 03 (P1-BH02/03): spin and thin/slim state evolution are admitted
+  // as UNQUALIFIED opt-in models with verified coefficient provenance
+  // (docs/architecture/chui_rt_bh_agn_coefficient_provenance_pass03_v01.md).
+  const bool p1_selected = bh.spin_model != BhSpinModelConfig::kNone ||
+      bh.accretion_state_model != BhAccretionStateModelConfig::kNone;
+  if (p1_selected) {
+    require(bh.allow_unqualified_p1_models,
+            "physics.bh_spin_model / physics.bh_accretion_state_model select UNQUALIFIED P1 models; set "
+            "physics.bh_allow_unqualified_p1_models=true to acknowledge (nothing is qualified)");
+  }
+  if (bh.spin_model == BhSpinModelConfig::kKerrThinDisk) {
+    require(bh.disk_model == BhDiskModelConfig::kScalarReservoir,
+            "physics.bh_spin_model=kerr_thin_disk requires physics.bh_disk_model=scalar_reservoir (the disk "
+            "angular momentum vector J_d is the alignment partner)");
+    require(bh.mass_ledger == BhMassLedgerConfig::kRelativisticDefect,
+            "physics.bh_spin_model=kerr_thin_disk requires physics.bh_mass_ledger=relativistic_defect (the horizon "
+            "gains E_isco dm0; a Newtonian ledger would double count)");
+    require(finitePositive(bh.spin_warp_xi) && bh.spin_warp_xi <= 10.0,
+            "physics.bh_spin_warp_xi must lie in (0, 10] (Cenci et al. 2021 use 0.7)");
+    require(finitePositive(bh.spin_disk_alpha) && bh.spin_disk_alpha < 1.0,
+            "physics.bh_spin_disk_alpha must lie in (0, 1)");
+  } else {
+    require(bh.spin_warp_xi == 0.7 && bh.spin_disk_alpha == 0.1,
+            "physics.bh_spin_warp_xi / physics.bh_spin_disk_alpha require physics.bh_spin_model=kerr_thin_disk");
+  }
+  require(bh.accretion_state_model != BhAccretionStateModelConfig::kThickThinSlim,
+          "physics.bh_accretion_state_model=thick_thin_slim requires a versioned published thick-regime (ADAF) "
+          "efficiency model that is not pinned (no invented efficiency fits); admission refused. "
+          "thin_slim_madau2014 (thin + slim only) is available");
+  if (bh.accretion_state_model == BhAccretionStateModelConfig::kThinSlimMadau2014) {
+    require(bh.spin_model == BhSpinModelConfig::kKerrThinDisk,
+            "physics.bh_accretion_state_model=thin_slim_madau2014 needs the spin-dependent fit inputs: requires "
+            "physics.bh_spin_model=kerr_thin_disk");
+  }
+  if (!p1_selected) {
+    require(!bh.allow_unqualified_p1_models,
+            "physics.bh_allow_unqualified_p1_models=true without a P1 model is inert");
+  }
 }
 
 void validateAgn(const SimulationConfig& config) {
@@ -495,10 +527,33 @@ void validateAgn(const SimulationConfig& config) {
                 "physics.agn_jet_model=mass_loaded_disk requires a mass origin: physics.bh_disk_wind_loading > 0");
         break;
     }
+      case AgnJetModelConfig::kSpinBlandfordZnajek:
+        require(false,
+                "physics.agn_jet_model=spin_bz extracts the jet energy from the BH spin; physics.agn_jet_efficiency "
+                "must be 0 (no dm0 c^2 fraction is added on top)");
+        break;
+    }
+  } else if (agn.jet_model == AgnJetModelConfig::kSpinBlandfordZnajek) {
+    // Pass 03 (P1-AGN03): spin-powered BZ jet.
+    require(p.bh_engine.spin_model == BhSpinModelConfig::kKerrThinDisk,
+            "physics.agn_jet_model=spin_bz requires physics.bh_spin_model=kerr_thin_disk");
+    require(finitePositive(agn.jet_mad_flux_fraction) && agn.jet_mad_flux_fraction <= 1.0,
+            "physics.agn_jet_model=spin_bz requires physics.agn_jet_mad_flux_fraction in (0, 1] (phi_BH = 47 f)");
+    require(finitePositive(agn.jet_bz_kappa) && agn.jet_bz_kappa <= 0.06,
+            "physics.agn_jet_bz_kappa must lie in (0, 0.06] (TNM2011: 0.053 split monopole, 0.044 parabolic)");
+    require(agn.jet_half_opening_deg > 0.0 && agn.jet_half_opening_deg < 90.0,
+            "physics.agn_jet_half_opening_deg must lie in (0, 90)");
+    require(agn.jet_velocity_km_s == 0.0,
+            "physics.agn_jet_model=spin_bz is energy-constrained (momentum entrainment of the extracted power); "
+            "physics.agn_jet_velocity_km_s would be inert");
   } else {
     require(agn.jet_velocity_km_s == 0.0, "physics.agn_jet_velocity_km_s requires physics.agn_jet_efficiency > 0");
     require(agn.jet_model == AgnJetModelConfig::kMomentumEntrainment,
             "physics.agn_jet_model requires physics.agn_jet_efficiency > 0 (inert key otherwise)");
+  }
+  if (agn.jet_model != AgnJetModelConfig::kSpinBlandfordZnajek) {
+    require(agn.jet_mad_flux_fraction == 0.0 && agn.jet_bz_kappa == 0.053,
+            "physics.agn_jet_mad_flux_fraction / physics.agn_jet_bz_kappa require physics.agn_jet_model=spin_bz");
   }
   switch (agn.radiation_coupling) {
     case AgnRadiationCouplingConfig::kNone:

@@ -1923,6 +1923,9 @@ struct ConfigKeySpec {
       {"physics.bh_seed_cadence_steps", "1"},
       {"physics.bh_spin_model", "none"},
       {"physics.bh_accretion_state_model", "none"},
+      {"physics.bh_allow_unqualified_p1_models", "false"},
+      {"physics.bh_spin_warp_xi", "0.7"},
+      {"physics.bh_spin_disk_alpha", "0.1"},
       {"physics.agn_feedback_model", "legacy_thermal_host"},
       {"physics.agn_thermal_mode", "continuous"},
       {"physics.agn_thermal_efficiency", "0.0"},
@@ -1934,6 +1937,8 @@ struct ConfigKeySpec {
       {"physics.agn_jet_velocity_km_s", "0.0"},
       {"physics.agn_jet_half_opening_deg", "15.0"},
       {"physics.agn_jet_model", "momentum_entrainment"},
+      {"physics.agn_jet_mad_flux_fraction", "0.0"},
+      {"physics.agn_jet_bz_kappa", "0.053"},
       {"physics.agn_unresolved_policy", "inject_unresolved_volumetric"},
       {"physics.agn_max_velocity_c_fraction", "0.1"},
       {"physics.agn_radiation_coupling", "none"},
@@ -4249,6 +4254,13 @@ class NormalizedConfigStream {
     stream << "bh_seed_cadence_steps = " << frozen.config.physics.bh_engine.seed_cadence_steps << '\n';
     stream << "bh_spin_model = " << bhSpinModelConfigToString(frozen.config.physics.bh_engine.spin_model) << '\n';
     stream << "bh_accretion_state_model = " << bhAccretionStateModelConfigToString(frozen.config.physics.bh_engine.accretion_state_model) << '\n';
+    // Pass 03: P1 keys are emitted only when a P1 model is selected (existing
+    // normalized dumps, and their provenance hashes, are unchanged).
+    if (frozen.config.physics.bh_engine.allow_unqualified_p1_models) {
+      stream << "bh_allow_unqualified_p1_models = true\n";
+      stream << "bh_spin_warp_xi = " << frozen.config.physics.bh_engine.spin_warp_xi << '\n';
+      stream << "bh_spin_disk_alpha = " << frozen.config.physics.bh_engine.spin_disk_alpha << '\n';
+    }
   }
   if (frozen.config.physics.agn.model != AgnFeedbackModelConfig::kLegacyThermalHost) {
     stream << "agn_feedback_model = " << agnFeedbackModelConfigToString(frozen.config.physics.agn.model) << '\n';
@@ -4263,6 +4275,11 @@ class NormalizedConfigStream {
     // Pass 02 (A11): the jet model is emitted whenever a jet channel exists.
     if (frozen.config.physics.agn.jet_efficiency > 0.0) {
       stream << "agn_jet_model = " << agnJetModelConfigToString(frozen.config.physics.agn.jet_model) << '\n';
+    }
+    if (frozen.config.physics.agn.jet_model == AgnJetModelConfig::kSpinBlandfordZnajek) {
+      stream << "agn_jet_model = spin_bz\n";
+      stream << "agn_jet_mad_flux_fraction = " << frozen.config.physics.agn.jet_mad_flux_fraction << '\n';
+      stream << "agn_jet_bz_kappa = " << frozen.config.physics.agn.jet_bz_kappa << '\n';
     }
     stream << "agn_jet_half_opening_deg = " << frozen.config.physics.agn.jet_half_opening_deg << '\n';
     stream << "agn_max_velocity_c_fraction = " << frozen.config.physics.agn.max_velocity_c_fraction << '\n';
@@ -5853,6 +5870,9 @@ class NormalizedConfigStream {
   frozen.config.physics.bh_engine.seed_cadence_steps = parseNumber<std::uint32_t>(requireString(entries, consumed, "physics.bh_seed_cadence_steps", defaultFor("physics.bh_seed_cadence_steps")), "physics.bh_seed_cadence_steps");
   frozen.config.physics.bh_engine.spin_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.bh_spin_model", defaultFor("physics.bh_spin_model")), "physics.bh_spin_model", internal::k_bh_spin_model_config_names);
   frozen.config.physics.bh_engine.accretion_state_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.bh_accretion_state_model", defaultFor("physics.bh_accretion_state_model")), "physics.bh_accretion_state_model", internal::k_bh_accretion_state_model_config_names);
+  frozen.config.physics.bh_engine.allow_unqualified_p1_models = parseBool(requireString(entries, consumed, "physics.bh_allow_unqualified_p1_models", defaultFor("physics.bh_allow_unqualified_p1_models")), "physics.bh_allow_unqualified_p1_models");
+  frozen.config.physics.bh_engine.spin_warp_xi = parseFloating(requireString(entries, consumed, "physics.bh_spin_warp_xi", defaultFor("physics.bh_spin_warp_xi")), "physics.bh_spin_warp_xi");
+  frozen.config.physics.bh_engine.spin_disk_alpha = parseFloating(requireString(entries, consumed, "physics.bh_spin_disk_alpha", defaultFor("physics.bh_spin_disk_alpha")), "physics.bh_spin_disk_alpha");
   frozen.config.physics.agn.model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.agn_feedback_model", defaultFor("physics.agn_feedback_model")), "physics.agn_feedback_model", internal::k_agn_feedback_model_config_names);
   frozen.config.physics.agn.thermal_mode = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.agn_thermal_mode", defaultFor("physics.agn_thermal_mode")), "physics.agn_thermal_mode", internal::k_agn_thermal_mode_config_names);
   frozen.config.physics.agn.thermal_efficiency = parseFloating(requireString(entries, consumed, "physics.agn_thermal_efficiency", defaultFor("physics.agn_thermal_efficiency")), "physics.agn_thermal_efficiency");
@@ -5865,6 +5885,8 @@ class NormalizedConfigStream {
   frozen.config.physics.agn.jet_half_opening_deg = parseFloating(requireString(entries, consumed, "physics.agn_jet_half_opening_deg", defaultFor("physics.agn_jet_half_opening_deg")), "physics.agn_jet_half_opening_deg");
   frozen.config.physics.agn.unresolved_policy = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.agn_unresolved_policy", defaultFor("physics.agn_unresolved_policy")), "physics.agn_unresolved_policy", internal::k_agn_unresolved_policy_config_names);
   frozen.config.physics.agn.jet_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.agn_jet_model", defaultFor("physics.agn_jet_model")), "physics.agn_jet_model", internal::k_agn_jet_model_config_names);
+  frozen.config.physics.agn.jet_mad_flux_fraction = parseFloating(requireString(entries, consumed, "physics.agn_jet_mad_flux_fraction", defaultFor("physics.agn_jet_mad_flux_fraction")), "physics.agn_jet_mad_flux_fraction");
+  frozen.config.physics.agn.jet_bz_kappa = parseFloating(requireString(entries, consumed, "physics.agn_jet_bz_kappa", defaultFor("physics.agn_jet_bz_kappa")), "physics.agn_jet_bz_kappa");
   frozen.config.physics.agn.max_velocity_c_fraction = parseFloating(requireString(entries, consumed, "physics.agn_max_velocity_c_fraction", defaultFor("physics.agn_max_velocity_c_fraction")), "physics.agn_max_velocity_c_fraction");
   frozen.config.physics.agn.radiation_coupling = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.agn_radiation_coupling", defaultFor("physics.agn_radiation_coupling")), "physics.agn_radiation_coupling", internal::k_agn_radiation_coupling_config_names);
   frozen.config.physics.agn.local_empirical_fraction = parseFloating(requireString(entries, consumed, "physics.agn_local_empirical_fraction", defaultFor("physics.agn_local_empirical_fraction")), "physics.agn_local_empirical_fraction");

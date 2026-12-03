@@ -117,7 +117,11 @@ enum class BhDynamicsModelConfig : std::uint8_t { kNone = 0, kUnresolvedChandras
 enum class BhMergerModelConfig : std::uint8_t { kNone = 0, kBoundPair = 1 };
 enum class BhSeedModelConfig : std::uint8_t { kNone = 0, kHaloFofSerial = 1 };
 enum class BhSpinModelConfig : std::uint8_t { kNone = 0, kKerrThinDisk = 1 };  // P1: rejected
-enum class BhAccretionStateModelConfig : std::uint8_t { kNone = 0, kThickThinSlim = 1 };  // P1: rejected
+// kThickThinSlim stays refused (no pinned published thick-regime efficiency).
+// Pass 03: kThinSlimMadau2014 is the admitted (unqualified, opt-in) thin +
+// slim regime model: luminosity from the Madau, Haardt & Dotti (2014) fit
+// (arXiv:1402.6995 eq. 3), bounded by the thin-disk binding energy.
+enum class BhAccretionStateModelConfig : std::uint8_t { kNone = 0, kThickThinSlim = 1, kThinSlimMadau2014 = 2 };
 
 struct BlackHoleEngineConfig {
   BhEngineModelConfig model = BhEngineModelConfig::kLegacyHostCell;
@@ -146,6 +150,11 @@ struct BlackHoleEngineConfig {
   std::uint32_t seed_cadence_steps = 1U;
   BhSpinModelConfig spin_model = BhSpinModelConfig::kNone;
   BhAccretionStateModelConfig accretion_state_model = BhAccretionStateModelConfig::kNone;
+  // Pass 03 (P1-BH02/03/04): explicit opt-in for unqualified P1 BH models
+  // (spin evolution, thin/slim states, spin-powered jets, NR remnant fits).
+  bool allow_unqualified_p1_models = false;
+  double spin_warp_xi = 0.7;      // Cenci et al. 2021 xi (nu2/nu1 = xi / (2 alpha^2))
+  double spin_disk_alpha = 0.1;   // Shakura-Sunyaev alpha of the warped disk
   bool operator==(const BlackHoleEngineConfig&) const = default;
 };
 
@@ -174,7 +183,12 @@ enum class AgnUnresolvedPolicyConfig : std::uint8_t { kInjectUnresolvedVolumetri
 //  * mass_loaded_disk: velocity-constrained mass-loaded jet; the jet mass is
 //    the disk-wind reservoir (exclusive allocation: requires
 //    physics.agn_wind_efficiency = 0), m_j = 2 E_j / v_j^2 per release.
-enum class AgnJetModelConfig : std::uint8_t { kMomentumEntrainment = 0, kMassLoadedDisk = 1 };
+//  * spin_bz (pass 03, P1-AGN03): spin-powered Blandford-Znajek jet. The jet
+//    energy is EXTRACTED from the BH rotational energy (Tchekhovskoy et al.
+//    2011 eq. 1 with Phi = f_MAD * 47 * (Mdot r_g^2 c)^1/2), not a fraction of
+//    dm0 c^2: physics.agn_jet_efficiency must stay 0. Injected like
+//    momentum_entrainment. Requires physics.bh_spin_model=kerr_thin_disk.
+enum class AgnJetModelConfig : std::uint8_t { kMomentumEntrainment = 0, kMassLoadedDisk = 1, kSpinBlandfordZnajek = 2 };
 
 struct AgnFeedbackConfig {
   AgnFeedbackModelConfig model = AgnFeedbackModelConfig::kLegacyThermalHost;
@@ -188,6 +202,8 @@ struct AgnFeedbackConfig {
   double jet_velocity_km_s = 0.0;
   double jet_half_opening_deg = 15.0;
   AgnJetModelConfig jet_model = AgnJetModelConfig::kMomentumEntrainment;  // pass 02 (A11)
+  double jet_mad_flux_fraction = 0.0;  // pass 03: phi_BH / 47 for spin_bz, in (0, 1]
+  double jet_bz_kappa = 0.053;         // pass 03: TNM2011 geometry factor (0.053 split monopole, 0.044 parabolic)
   double max_velocity_c_fraction = 0.1;  // declared nonrelativistic domain
   AgnRadiationCouplingConfig radiation_coupling = AgnRadiationCouplingConfig::kNone;
   double local_empirical_fraction = 0.0;
