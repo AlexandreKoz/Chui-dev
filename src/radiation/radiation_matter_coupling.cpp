@@ -16,8 +16,9 @@ struct GreyEval {
   double r_e = 0.0;
   double r_t = 0.0;
   Vec3 flux{};
-  Vec3 momentum{};
-  double total_energy = 0.0;
+  Vec3 momentum_change{};         // alpha G   (direct increment, E04)
+  double total_energy_change = 0.0;  // alpha c G0
+  double internal_energy_change = 0.0;  // rho du = dEtot - (p0.dp/rho + |dp|^2/(2 rho))
   double specific_energy = 0.0;
   bool valid = true;
 };
@@ -40,7 +41,7 @@ RadiationLocalResult solveGreyThermalImplicit(RadiationMatterCell& cell, double&
   const double e0 = e_rad;
   const Vec3 f0{g_rad[0] * c / ch, g_rad[1] * c / ch, g_rad[2] * c / ch};
   const Vec3 p0{rho * v[0], rho * v[1], rho * v[2]};
-  const double etot0 = rho * (cell.specific_internal_energy + 0.5 * dot(v, v));
+  const double u0 = cell.specific_internal_energy;
   const double tpu = cell.temperature_per_specific_energy;
   // Frozen Eddington tensor D = P/E of the right-hand-side state.
   std::array<double, 9> d{};
@@ -54,19 +55,35 @@ RadiationLocalResult solveGreyThermalImplicit(RadiationMatterCell& cell, double&
     const double at4 = a_rad * t * t * t * t;
     const Vec3 dv{d[0] * v[0] + d[1] * v[1] + d[2] * v[2], d[3] * v[0] + d[4] * v[1] + d[5] * v[2],
                   d[6] * v[0] + d[7] * v[1] + d[8] * v[2]};
+    // Mixed-frame grey four-force to O(v/c) (He, Wibking & Krumholz 2024,
+    // arXiv:2407.18304 eqs 5-6; Mihalas & Auer 2001):
+    //   G0 = kP (E - aT^4) + (kF - 2 kP) v.F / c^2
+    //   G  = kF F / c - kP aT^4 v / c - kF (v.P) / c - (kF - kP) v E / c
+    // Pass 03 (E04): the last term previously read  - kF v E / c  (an extra
+    // - kP v E / c transcription error, see the coefficient provenance
+    // ledger); it is (kF - kP) in both G and the implicit flux update.
     const double denom = 1.0 + alpha * ch * kf;
     for (int i = 0; i < 3; ++i) {
-      ev.flux[i] = (f0[i] + alpha * ch * (kp * at4 * v[i] + kf * (v[i] * e + e * dv[i]))) / denom;
+      ev.flux[i] = (f0[i] + alpha * ch * (kp * at4 * v[i] + kf * e * dv[i] + (kf - kp) * v[i] * e)) / denom;
     }
     const double g0 = kp * (e - at4) + (kf - 2.0 * kp) * dot(v, ev.flux) / (c * c);
     Vec3 gm{};
-    for (int i = 0; i < 3; ++i) gm[i] = kf * ev.flux[i] / c - kp * at4 * v[i] / c - kf * (v[i] * e + e * dv[i]) / c;
-    for (int i = 0; i < 3; ++i) ev.momentum[i] = p0[i] + alpha * gm[i];
-    ev.total_energy = etot0 + alpha * c * g0;
-    ev.specific_energy = (ev.total_energy - dot(ev.momentum, ev.momentum) / (2.0 * rho)) / rho;
+    for (int i = 0; i < 3; ++i) {
+      gm[i] = kf * ev.flux[i] / c - kp * at4 * v[i] / c - kf * e * dv[i] / c - (kf - kp) * v[i] * e / c;
+    }
+    // Pass 03 (E04): direct increments. The thermal update never forms
+    // (Etot0 + dE) - |p0 + dp|^2 / (2 rho), which cancels catastrophically
+    // when the kinetic energy dominates; it uses
+    //   rho du = dE - (p0 . dp / rho + |dp|^2 / (2 rho)).
+    for (int i = 0; i < 3; ++i) ev.momentum_change[i] = alpha * gm[i];
+    ev.total_energy_change = alpha * c * g0;
+    ev.internal_energy_change = ev.total_energy_change -
+        (dot(p0, ev.momentum_change) / rho + dot(ev.momentum_change, ev.momentum_change) / (2.0 * rho));
+    ev.specific_energy = u0 + ev.internal_energy_change / rho;
     ev.r_e = e - e0 + alpha * ch * g0;
     ev.r_t = t - ev.specific_energy * tpu;
-    ev.valid = std::isfinite(ev.r_e) && std::isfinite(ev.r_t) && std::isfinite(ev.total_energy);
+    ev.valid = std::isfinite(ev.r_e) && std::isfinite(ev.r_t) && std::isfinite(ev.total_energy_change) &&
+        std::isfinite(ev.internal_energy_change);
     return ev;
   };
   double t = cell.specific_internal_energy * tpu;
@@ -120,12 +137,14 @@ RadiationLocalResult solveGreyThermalImplicit(RadiationMatterCell& cell, double&
     return out;
   }
   out.converged = true;
-  out.gas_energy_change = cur.total_energy - etot0;
-  for (int i = 0; i < 3; ++i) out.gas_momentum_change[i] = cur.momentum[i] - p0[i];
+  out.gas_energy_change = cur.total_energy_change;
+  out.gas_internal_energy_change = cur.internal_energy_change;
+  out.gas_momentum_change = cur.momentum_change;
+  out.radiation_energy_change = e - e0;
   e_rad = e;
   for (int i = 0; i < 3; ++i) g_rad[i] = cur.flux[i] * ch / c;
   cell.specific_internal_energy = cur.specific_energy;
-  for (int i = 0; i < 3; ++i) cell.velocity[i] = cur.momentum[i] / rho;
+  for (int i = 0; i < 3; ++i) cell.velocity[i] = v[i] + cur.momentum_change[i] / rho;
   return out;
 }
 

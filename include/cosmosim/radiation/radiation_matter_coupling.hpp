@@ -67,8 +67,12 @@ struct RadiationLocalResult {
   bool converged = true;
   std::uint32_t iterations = 0U;
   double residual = 0.0;
-  double gas_energy_change = 0.0;           // proper code energy density (thermal + kinetic)
-  std::array<double, 3> gas_momentum_change{};  // proper code momentum density
+  double gas_energy_change = 0.0;           // proper code energy density (thermal + kinetic) = alpha c G0
+  std::array<double, 3> gas_momentum_change{};  // proper code momentum density = alpha G
+  // Pass 03 (E04): direct increments (never differences of large totals).
+  // rho du = gas_energy_change - (p0 . dp / rho + |dp|^2 / (2 rho)).
+  double gas_internal_energy_change = 0.0;
+  double radiation_energy_change = 0.0;     // E_end - E_rhs (proper code energy density)
 };
 
 // One cell, all groups: E[g], G[g] (proper code energy density and reduced
