@@ -1545,6 +1545,7 @@ if(COSMOSIM_ENABLE_TESTS)
   # Corrective pass 02 (R10): combined radiation-MHD sources (NOT_RUN).
   add_executable(test_unit_rmhd_integration tests/unit/test_rmhd_integration.cpp)
   target_link_libraries(test_unit_rmhd_integration PRIVATE cosmosim_all)
+  target_compile_definitions(test_unit_rmhd_integration PRIVATE COSMOSIM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   add_test(NAME unit_rmhd_integration COMMAND test_unit_rmhd_integration)
   cosmosim_append_test_labels(unit_rmhd_integration rmhd rt_bh_agn unit)
 
