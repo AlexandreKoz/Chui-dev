@@ -1233,3 +1233,21 @@ Decks: `configs/rmhd/grey_rmhd_reference.param.txt`, `configs/rmhd/grey_rmhd_rsl
 `configs/rmhd/isolated_cluster_agn_rmhd_proposed.param.txt`, `configs/rmhd/cosmological_zoom_grey_rmhd_proposed.param.txt`
 (NOT RUN; required datasets named in each header). `configs/rt_bh_agn/isolated_cluster_reference_bh_agn.param.txt`
 migrated (A11 jet model; AGN refinement disabled because the deck has no automatic regrid).
+
+
+## Corrective pass 03 keys (RT/BH/AGN P1; NOT_RUN, NOT_QUALIFIED)
+
+| Key | Default | Meaning / rules |
+|---|---|---|
+| `physics.bh_allow_unqualified_p1_models` | `false` | Explicit opt-in required by `bh_spin_model=kerr_thin_disk` and `bh_accretion_state_model=thin_slim_madau2014`. Refused as an inert key when no P1 model is selected |
+| `physics.bh_spin_model` | `none` | `kerr_thin_disk` is now admissible: vector disk J, King alignment, Lense–Thirring torque (Cenci et al. 2021), Thorne cap. Requires the opt-in, `bh_disk_model=scalar_reservoir` and `bh_mass_ledger=relativistic_defect` |
+| `physics.bh_spin_warp_xi` | `0.7` | Cenci et al. 2021 ξ, in (0, 10]. Only with `kerr_thin_disk` |
+| `physics.bh_spin_disk_alpha` | `0.1` | Warped-disk α, in (0, 1). Only with `kerr_thin_disk` |
+| `physics.bh_accretion_state_model` | `none` | New `thin_slim_madau2014` (Madau, Haardt & Dotti 2014 eq. 3, bounded by the thin binding energy). Requires `kerr_thin_disk`. `thick_thin_slim` stays refused |
+| `physics.agn_jet_model` | `momentum_entrainment` | New `spin_bz`: Blandford–Znajek power (Tchekhovskoy et al. 2011) extracted from the BH spin. Requires `kerr_thin_disk`, `agn_jet_efficiency=0` and `agn_jet_velocity_km_s=0` |
+| `physics.agn_jet_mad_flux_fraction` | `0.0` | φ_BH/47, in (0, 1]. Only with `spin_bz` |
+| `physics.agn_jet_bz_kappa` | `0.053` | TNM2011 geometry factor, in (0, 0.06]. Only with `spin_bz` |
+
+The new keys are written to the normalized dump only when selected, so
+existing dumps are unchanged. Coefficient provenance:
+`docs/architecture/chui_rt_bh_agn_coefficient_provenance_pass03_v01.md`.

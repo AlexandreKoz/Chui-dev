@@ -891,3 +891,18 @@ streaming verifier expects v26 for magnetized payloads.
 * Reproducibility impact: reference-engine/AGN/RT trajectories change versus pass 01 where the pass-01 behaviour was
   a defect (A05 cross term, A06 recoil frame, A07 debit timing, A08 RSLA source credit, A10 temperature refresh, R02
   thermal recovery round-off, overlap deferral). Disabled models and legacy engines are unchanged.
+
+
+## Corrective pass 03
+
+* The AGN refinement queue (`chui_agn_refinement_queue_v1`) is restart
+  state, persisted through the module-sidecar machinery. A restarted run
+  regrids from the same requests as the uninterrupted run. Whole-step
+  rollback restores it with SimulationState.
+* RT reverse admission. With `physics.rt_enabled=true`, uniform absence of
+  `/state/radiation` on every rank (v25/v26 files) is the authorized fresh RT
+  initialization: zero moments are allocated at the first RT interval. A
+  rank set in which some files carry `/state/radiation` and others do not is
+  refused collectively (`RT_RESTART_SCHEMA_MISMATCH`).
+* No restart schema version changed. Spin and disk vectors were already in
+  BH sidecar schema 2.

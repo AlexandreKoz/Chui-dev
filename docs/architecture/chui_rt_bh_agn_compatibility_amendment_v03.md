@@ -26,7 +26,7 @@ The new lines appear only when the opt-in or `spin_bz` is selected.
   9–12 (counter-aligned disk, slim state, binding-limited, NR remnant) were
   reserved-zero before. Pass-02 rows read them as 0.
 * New `chui_agn_refinement_queue_v1` (schema 1, run-persistent,
-  non-particle-indexed, fixed 104-byte rows `AgnRefinementQueueRecord`). It
+  non-particle-indexed, fixed 96-byte rows `AgnRefinementQueueRecord`). It
   is absent in runs without AGN refinement. Readers refuse any other
   schema or size.
 

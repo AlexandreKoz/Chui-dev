@@ -2718,3 +2718,13 @@ RT/BH/AGN + RMHD corrective pass 02 (2026-12-02, base 7696146, branch claude/upb
 NOT compiled, NOT run): A01/A02/A03/A04/A05/A06/A07/A08/A09/A10/A11/A14/A15 and D01/D02/D03/D04/D05/D06 repaired at
 source level; combined ideal RMHD reference profile with restart v28 and joint regrid acceptance; see
 `docs/architecture/chui_rt_bh_agn_implementation_pass02_status.md` for dispositions and remaining gaps.
+
+
+## Corrective pass 03 (RT/BH/AGN/RMHD) — state
+
+Source-only campaign on `claude/fervent-dirac-bunpej` (base `95e3c4b`).
+Closed in source: E01, E02, E04, E05, E06, E07. Partial: E03, E08, E09.
+Pass 03 also fixed a grey drag-term transcription error and an undeclared
+identifier in BH seeding, and added runtime Kerr spin, thin/slim, BZ jet and
+NR remnant paths behind an opt-in. Nothing was compiled or run. Ledger:
+`docs/architecture/chui_rt_bh_agn_implementation_pass03_status.md`.

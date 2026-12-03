@@ -762,3 +762,12 @@ drag-free gravity term (`first/second_source_kick_factor_code`).
 | Thermodynamic caches before RT | `refreshGasThermodynamics` (single contract) | — | AGN-touched rows refreshed (u_before rescaling) before the RT interval; all touched rows after the epoch |
 | AGN refinement requests | `SourceRuntimeImpl::m_agn_refinement_points` (non-persistent, regenerated each AGN evaluation) | predictive refinement points (all-gathered) | Replaced at every committed AGN evaluation; consumed by the production regrid |
 | Radiation record identity | `RadiationMomentSoa::patches` (full geometry incl. widths, generation) | — | Verified at every RT interval and in the joint regrid accept hook (`verifyRadiationState`) |
+
+
+## Corrective pass 03 authority additions
+
+| Runtime fact | Authority | Mutated by | Restart / rollback |
+|---|---|---|---|
+| AGN refinement requests | `chui_agn_refinement_queue_v1` sidecar (SimulationState) | `AgnFeedbackInjector::apply` inside the AGN transaction (prepared before the vote) | Persisted / restored with the state |
+| BH spin J_bh and disk J_d vectors | `chui_bh_engine_v1` schema-2 fields | `BlackHoleEngine` owner transaction (spin interval, LT reaction), NR remnant at mergers | Persisted / restored |
+| RT interval candidate | `RadiationIntervalCandidate` (transient) | `prepareInterval` only; canonical moments written by `publishInterval` after the vote | Never persisted (discarded on refusal) |

@@ -1090,3 +1090,20 @@ momentum closure ≤ 1e-9. The 1e-9 interval gate is provisional (master §8: �
 execution. Not yet authored (ledger rows): radiative MHD shock with radiation feedback, radiation-modified
 magnetosonic wave with analytic dispersion, 2/4-rank deposition equivalence, joint regrid/restart v28 HDF5 round trip
 and corruption cases, AGN overlap/recoil integration fixtures. No validation claim is made.
+
+
+## Corrective pass 03 verification inventory (authored, NOT_RUN)
+
+* `unit_rt_bh_agn_pass03` (labels `rt_bh_agn`, `unit`): sidecar
+  prepare/publish, collective-stage fault injection, staged BH population,
+  Madau slim fit, spin-up / counter-aligned spin-down, alignment-torque |J|
+  conservation and reaction, BZ area theorem, BR2009/BMR2012 equal-mass
+  remnant, refinement queue round trip and lattice coverage.
+* `unit_rmhd_integration` (labels `rmhd`, `rt_bh_agn`, `unit`): repaired
+  fixture (c ≫ v, three face arrays, exchange-scaled energy checks,
+  increment identities, equilibrium drag 4/3, positive admission).
+* Still required (not authored): 1/2/4-rank RT/AGN fault-injection runs,
+  magnetosonic wave and radiative shock, v28 round trip and corruption,
+  joint regrid/migration, refinement-queue restart equivalence,
+  spin-evolution convergence against analytic thin-disk spin-up, slim-disk
+  luminosity curve, BZ efficiency vs TNM2011 η(a).

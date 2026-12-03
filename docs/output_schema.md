@@ -703,3 +703,18 @@ switch on POSIX (power-loss durable); elsewhere the guarantee is process-crash r
 * Science snapshots: `/Radiation/Moments` (chui_rt_science_moments_v1) and the MHD science fields are written
   independently and coexist in combined runs; neither is restart authority. New BH science fields (pending/receipted
   energies, cursors, birth epoch, lineage) are NOT exported in pass 02 (gap N05, ledger).
+
+
+## Corrective pass 03 module-sidecar additions
+
+* `chui_agn_refinement_queue_v1` (schema 1, run-persistent, not
+  particle-indexed). The payload is N × 96-byte `AgnRefinementQueueRecord`
+  rows: bh_id u64, interval_index u64, position_stored f64[3],
+  support_radius_stored, required_cell_width_stored,
+  coarsest_cell_width_stored, required_cell_width_proper,
+  coarsest_cell_width_proper, unresolved_mass_fraction (f64 each) and a
+  reserved u64. Written only when `physics.agn_refinement_enabled=true`.
+  Each AGN evaluation replaces it.
+* `chui_bh_engine_v1` stays at schema 2. Flag bits 9–12 are now used
+  (counter-aligned disk, slim state, binding-limited, NR remnant); they were
+  zero before.

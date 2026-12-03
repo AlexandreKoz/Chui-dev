@@ -603,3 +603,16 @@ nothing here is a measured throughput, roofline or frontier.
   RT interval workspace = `radiationIntervalWorkspaceBytes` (now 9 doubles/group scratch + per-record volume table);
   RMHD joint peak = RT canonical 32 G N + MHD face flux 8 (N_fx+N_fy+N_fz) + RT interval workspace + MHD persistent
   stepper leases, all admitted by the one MemoryGovernor (`chui_rmhd_integration_specification_v01.md` §11).
+
+
+## Corrective pass 03 cost notes (source estimates, not measured)
+
+* Each guarded collective stage adds one boolean allreduce (`allAgree`).
+  An RT+BH+AGN epoch adds about 20 such votes. `bhCollectiveStageCounter()`
+  counts them.
+* The global RT ledger adds one bounded rank-ordered allgather of a few
+  doubles per interval.
+* Spin evolution: per BH per interval, substeps ≤ min(max_substeps,
+  max(dm0/(ε M), Δt/(0.1 τ_gm))). BZ extraction substeps are internal.
+* AGN refinement: ≤ 4096 lattice points per request are all-gathered with
+  the predictive points.
