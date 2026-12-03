@@ -84,7 +84,14 @@ struct RadiationStageDiagnostics {
   std::uint64_t hll_fallback_faces = 0U;
   std::uint64_t first_order_stage_fallbacks = 0U;
   std::uint64_t inadmissible_cells = 0U;
-  double boundary_energy_outflow_code = 0.0;  // integral of E-flux leaving the domain (comoving units * dt)
+  // Rate of comoving energy (E V_comov per unit time) leaving through PHYSICAL
+  // boundaries (outflow, reflecting walls); rank and AMR interfaces are not
+  // boundaries. Pass 03 (E01): includes the 1/a divergence factor of the
+  // evolved equation, so dE_total/dt = sources - outflow exactly.
+  double boundary_energy_outflow_code = 0.0;
+  // Pass 03 (E01): same for the evolved reduced flux G = F c_hat/c (vector
+  // momentum ledger; a reflecting wall carries the radiation-pressure flux).
+  std::array<double, 3> boundary_flux_outflow_code{};
   // v03 (A05-05/08): halo payload or reflux contribution rejected (malformed,
   // non-finite, duplicate or missing); the rate is not formed.
   bool exchange_rejected = false;

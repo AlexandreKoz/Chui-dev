@@ -1084,8 +1084,13 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
               if (face == 0 || face == static_cast<std::int64_t>(dim(r, a))) {
                 const auto& gs = m_topology.ghost(ri, a, side, 0, iu, iv);
                 if (gs.kind == Kind::kOutflow || gs.kind == Kind::kReflecting) {
-                  const double area = width(r, ua) * width(r, va);
-                  diag.boundary_energy_outflow_code += (side == 1 ? f[0] : -f[0]) * area;
+                  // Pass 03 (E01): the divergence applied below is
+                  // (inv_a / width) f, so the volume-integrated loss rate is
+                  // inv_a f area (the former ledger omitted inv_a).
+                  const double area = width(r, ua) * width(r, va) * inv_a;
+                  const double sgn = side == 1 ? 1.0 : -1.0;
+                  diag.boundary_energy_outflow_code += sgn * f[0] * area;
+                  for (int q = 0; q < 3; ++q) diag.boundary_flux_outflow_code[q] += sgn * f[q + 1] * area;
                 }
               }
               auto apply = [&](std::int64_t cell_along, double sign) {

@@ -41,20 +41,54 @@ bool bhCellHalfWidthStored(const core::SimulationState& state, std::uint32_t row
   return false;
 }
 
+namespace {
+// Process-wide test hook (never armed in production runs).
+std::optional<BhCollectiveFaultInjection>& faultInjectionSlot() {
+  static std::optional<BhCollectiveFaultInjection> slot;
+  return slot;
+}
+std::uint64_t& stageCounterSlot() noexcept {
+  static std::uint64_t counter = 0U;
+  return counter;
+}
+}  // namespace
+
+void setBhCollectiveFaultInjectionForTesting(std::optional<BhCollectiveFaultInjection> injection) {
+  faultInjectionSlot() = std::move(injection);
+}
+
+void bhMaybeInjectCollectiveFault(std::string_view phase, std::uint32_t rank) {
+  std::optional<BhCollectiveFaultInjection>& slot = faultInjectionSlot();
+  if (!slot.has_value() || slot->remaining == 0U || slot->phase != phase) return;
+  if (slot->rank >= 0 && static_cast<std::uint32_t>(slot->rank) != rank) return;
+  --slot->remaining;
+  throw std::runtime_error("injected rank-local failure at collective stage '" + std::string(phase) + "'");
+}
+
+std::uint64_t bhCollectiveStageCounter() noexcept { return stageCounterSlot(); }
+void resetBhCollectiveStageCounterForTesting() noexcept { stageCounterSlot() = 0U; }
+void bhCountCollectiveStage() noexcept { ++stageCounterSlot(); }
+
 std::vector<BhSupportQuery> LocalBhSupportExchange::routeQueries(std::span<const BhSupportQuery> q) {
-  std::vector<BhSupportQuery> out(q.begin(), q.end());
-  std::sort(out.begin(), out.end(), [](const BhSupportQuery& a, const BhSupportQuery& b) {
-    return std::tie(a.origin_rank, a.query_index) < std::tie(b.origin_rank, b.query_index);
+  // Same guarded phase names as the MPI exchange so serial fault-injection
+  // tests exercise the identical protocol points.
+  return collectiveStage(*this, "support.route.decode", [&] {
+    std::vector<BhSupportQuery> out(q.begin(), q.end());
+    std::sort(out.begin(), out.end(), [](const BhSupportQuery& a, const BhSupportQuery& b) {
+      return std::tie(a.origin_rank, a.query_index) < std::tie(b.origin_rank, b.query_index);
+    });
+    return out;
   });
-  return out;
 }
 
 std::vector<BhSupportReply> LocalBhSupportExchange::returnReplies(std::span<const BhSupportReply> r) {
-  std::vector<BhSupportReply> out(r.begin(), r.end());
-  std::sort(out.begin(), out.end(), [](const BhSupportReply& a, const BhSupportReply& b) {
-    return std::tie(a.query_index, a.responder_rank) < std::tie(b.query_index, b.responder_rank);
+  return collectiveStage(*this, "support.reply.decode", [&] {
+    std::vector<BhSupportReply> out(r.begin(), r.end());
+    std::sort(out.begin(), out.end(), [](const BhSupportReply& a, const BhSupportReply& b) {
+      return std::tie(a.query_index, a.responder_rank) < std::tie(b.query_index, b.responder_rank);
+    });
+    return out;
   });
-  return out;
 }
 
 BhProximityFilter::BhProximityFilter(std::span<const BhSupportQuery> queries, const PeriodicBox& box)

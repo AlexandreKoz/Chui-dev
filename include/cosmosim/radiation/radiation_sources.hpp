@@ -105,6 +105,20 @@ struct AgnRadiationReceiptReport {
                                                                physics::BhSupportExchange& exchange,
                                                                std::vector<RadiationSourceDeposit>& deposits);
 // Owner-local; call ONLY after the RT interval committed collectively.
+// Pass 03 (E03): two-phase donor receipt. prepare is LOCAL, reads only, and
+// performs every fallible step (record lookup, stale owner version, replay
+// cursor, donor closure, sidecar serialization, bucket reservation); it must
+// run BEFORE the joint RT+donor commit vote. publish is noexcept and must run
+// in the same publication phase as RadiationRuntime::publishInterval, with
+// no other sidecar mutation in between. commitAgnRadiationReceipts is the
+// non-atomic convenience composition kept for serial unit tests only.
+struct AgnRadiationReceiptStage {
+  AgnRadiationReceiptReport report;
+  core::ModuleSidecarRegistry::PreparedBlock sidecar;
+};
+[[nodiscard]] AgnRadiationReceiptStage prepareAgnRadiationReceipts(core::SimulationState& state,
+                                                                   const AgnRadiationSourcePlan& plan);
+void publishAgnRadiationReceipts(core::SimulationState& state, AgnRadiationReceiptStage& stage) noexcept;
 [[nodiscard]] AgnRadiationReceiptReport commitAgnRadiationReceipts(core::SimulationState& state,
                                                                    const AgnRadiationSourcePlan& plan);
 

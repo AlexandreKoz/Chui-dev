@@ -106,7 +106,9 @@ std::size_t BlackHoleEngineStore::adoptLegacyBlackHoles(const core::SimulationSt
   return adopted;
 }
 
-void BlackHoleEngineStore::store(core::SimulationState& state) const {
+core::ModuleSidecarBlock BlackHoleEngineStore::buildBlock(const core::SimulationState& state,
+                                                          const std::vector<std::uint64_t>& extra_live_ids,
+                                                          const std::vector<std::uint64_t>& retired_ids) const {
   core::ModuleSidecarBlock block;
   block.module_name = k_bh_engine_module;
   block.schema_version = k_bh_engine_schema;
@@ -115,12 +117,19 @@ void BlackHoleEngineStore::store(core::SimulationState& state) const {
   block.requirement.kind = core::ModuleSidecarRequirementKind::kSpeciesMask;
   block.requirement.species_mask = 1U << static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole);
   std::vector<std::uint64_t> live;
-  live.reserve(state.black_holes.size());
+  live.reserve(state.black_holes.size() + extra_live_ids.size());
   for (std::size_t b = 0; b < state.black_holes.size(); ++b) {
     const std::uint32_t p = state.black_holes.particle_index[b];
-    if (p < state.particle_sidecar.particle_id.size()) live.push_back(state.particle_sidecar.particle_id[p]);
+    if (p >= state.particle_sidecar.particle_id.size()) continue;
+    const std::uint64_t id = state.particle_sidecar.particle_id[p];
+    if (std::binary_search(retired_ids.begin(), retired_ids.end(), id)) continue;
+    live.push_back(id);
   }
+  live.insert(live.end(), extra_live_ids.begin(), extra_live_ids.end());
   std::sort(live.begin(), live.end());
+  if (std::adjacent_find(live.begin(), live.end()) != live.end()) {
+    throw std::runtime_error("BlackHoleEngineStore: duplicated live BH particle id in the staged population");
+  }
   for (const std::uint64_t id : live) {
     if (!has(id)) {
       throw std::runtime_error("BlackHoleEngineStore: a live BH has no chui_bh_engine_v1 record");
@@ -134,7 +143,11 @@ void BlackHoleEngineStore::store(core::SimulationState& state) const {
     const auto* bytes = reinterpret_cast<const std::byte*>(&m_records[i]);
     block.payload.insert(block.payload.end(), bytes, bytes + sizeof(BlackHoleEngineRecord));
   }
-  state.sidecars.upsert(std::move(block));
+  return block;
+}
+
+void BlackHoleEngineStore::store(core::SimulationState& state) const {
+  state.sidecars.upsert(buildBlock(state));
 }
 
 }  // namespace cosmosim::physics

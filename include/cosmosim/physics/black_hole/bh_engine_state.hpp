@@ -24,6 +24,7 @@
 
 namespace cosmosim::core {
 class SimulationState;
+struct ModuleSidecarBlock;
 }
 
 namespace cosmosim::physics {
@@ -152,6 +153,17 @@ class BlackHoleEngineStore {
   // Replace the module sidecar. Rows of particles that no longer exist
   // locally are dropped; a live BH row without a record is refused.
   void store(core::SimulationState& state) const;
+  // Pass 03 (E03): the fallible half of store(): builds and validates the
+  // replacement block (live-row filtering, payload serialization) WITHOUT
+  // touching `state`. Transactions call
+  //   auto prepared = state.sidecars.prepare(store.buildBlock(state, extra));
+  // before their collective vote and state.sidecars.publish(prepared)
+  // (noexcept) in the publication phase. `extra_live_ids` (sorted) are BH
+  // particles that will exist at publication but are not yet in the
+  // particle tables (seeding stages its new particles alongside).
+  [[nodiscard]] core::ModuleSidecarBlock buildBlock(const core::SimulationState& state,
+                                                    const std::vector<std::uint64_t>& extra_live_ids = {},
+                                                    const std::vector<std::uint64_t>& retired_ids = {}) const;
   [[nodiscard]] std::size_t size() const noexcept { return m_ids.size(); }
   [[nodiscard]] const std::vector<std::uint64_t>& ids() const noexcept { return m_ids; }
 
