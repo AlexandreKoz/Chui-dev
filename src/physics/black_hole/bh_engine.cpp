@@ -734,9 +734,8 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
           sres.saturation_angular_momentum_code[2] * sres.saturation_angular_momentum_code[2]);
       rec.flags &= ~(kBhFlagCounterAlignedDisk | kBhFlagSlimState | kBhFlagBindingLimited);
       if (sres.counter_aligned) rec.flags |= kBhFlagCounterAlignedDisk;
-      if (spin_in.slim_state && sres.radiated_energy_code < (1.0 - 1.0e-12) * (rec.horizon_mass_code + inner - sres.mass_code) * c2 -
-                                                                sres.mechanical_energy_code - sres.bz_energy_code + 1.0e-300) {
-        rec.flags |= kBhFlagSlimState;
+      if (spin_in.slim_state && sres.advected_energy_code > 1.0e-12 * sres.binding_energy_code) {
+        rec.flags |= kBhFlagSlimState;  // photon trapping advected part of the binding energy
       }
       if (sres.binding_limited) rec.flags |= kBhFlagBindingLimited;
       if (sres.counter_aligned) ++report.spin_counter_aligned;

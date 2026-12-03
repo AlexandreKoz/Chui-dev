@@ -143,6 +143,8 @@ struct BhSpinIntervalResult {
   double radiated_energy_code = 0.0;
   double mechanical_energy_code = 0.0;                // after binding limitation
   double requested_mechanical_energy_code = 0.0;
+  double binding_energy_code = 0.0;                   // sum (1 - E_isco) dm0 c^2 (thin-disk value)
+  double advected_energy_code = 0.0;                  // binding - radiated - mechanical (photon trapping)
   double bz_energy_code = 0.0;
   std::array<double, 3> bz_angular_momentum_code{};   // carried away by the jet
   std::array<double, 3> saturation_angular_momentum_code{};

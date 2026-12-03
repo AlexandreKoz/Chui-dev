@@ -281,6 +281,8 @@ BhSpinIntervalResult evolveBhSpinInterval(const BhSpinIntervalInputs& in) {
     out.radiated_energy_code += radiated;
     out.mechanical_energy_code += mech;
     out.requested_mechanical_energy_code += requested_mech;
+    out.binding_energy_code += binding;
+    out.advected_energy_code += binding - radiated - mech;
     out.mass_code = m + dm0 - (radiated + mech) / c2;
     // Accretion angular momentum (Fiacconi et al. 2018 eq. 8).
     if (dm0 > 0.0 && (jn > 0.0 || jdn > 0.0)) {
