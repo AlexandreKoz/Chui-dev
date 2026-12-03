@@ -4,10 +4,9 @@
 // thin-disk accretion, joint mass/angular-momentum evolution and
 // Blandford-Znajek-informed spin extraction.
 //
-// STATUS: P1 source implementation. Production admission refuses
-// physics.bh_spin_model != none (no qualification; published warp/alignment
-// coefficients not pinned). Available to the explicitly named reference API
-// and tests only.
+// STATUS: P1 runtime implementation (pass 03). Admitted only with
+// physics.bh_allow_unqualified_p1_models=true; NOT QUALIFIED. Coefficient
+// provenance: docs/architecture/chui_rt_bh_agn_coefficient_provenance_pass03_v01.md.
 //
 // Kerr ISCO (Bardeen, Press & Teukolsky 1972), signed a relative to the disk
 // angular momentum (a < 0 counter-aligned), r in GM/c^2:
@@ -89,5 +88,104 @@ struct BlandfordZnajekResult {
 };
 
 [[nodiscard]] BlandfordZnajekResult extractBlandfordZnajek(const BlandfordZnajekInputs& inputs);
+
+// ---------------------------------------------------------------------------
+// Pass 03 (P1-BH02/BH03/AGN03): runtime spin / accretion-state interval.
+//
+// Unknowns per substep h (uniform inner rate mdot = dm0/dt):
+//   a = c |J| / (G M^2), j = J/|J| (j = j_d when J = 0)
+//   alignment (King et al. 2005 via Cenci et al. 2021 eq. 12):
+//       s = +1 if j.j_d >= -|J_d| / (2 |J|), else -1 (counter-aligned ISCO)
+//   accretion (Fiacconi et al. 2018 eq. 8):  dJ = s |l_isco(s a)| (G M/c) dm0 j
+//   binding energy available: B = (1 - E_isco(s a)) dm0 c^2
+//   mechanical channels: E_mech = min(f_mech dm0 c^2, B) (flag binding_limited)
+//   radiation: thin  E_rad = B - E_mech
+//              slim  E_rad = min(L_E A[0.985/(mE/m + B') + 0.015/(mE/m + C)] h,
+//                            B - E_mech)
+//                    (Madau et al. 2014 eq. 3; mdot_E = 16 L_E/c^2; inputs
+//                    clamped to the fit domain 1e-3 <= m/mE <= 500,
+//                    0 <= a <= 0.998, and flagged when clamped)
+//   the trapped remainder B - E_mech - E_rad is advected through the
+//   horizon: dM = dm0 - (E_rad + E_mech)/c^2
+//   Lense-Thirring alignment (Cenci et al. 2021 eqs. 8-9, |J| conserving):
+//     dJ = -(|J| h / tau_gm)[sin(pi/7)(j x j_d) + cos(pi/7) j x (j x j_d)],
+//     tau_gm = 0.17 Myr xi^-5/7 alpha^58/35 M6^-2/35 (mdot c^2/L_E)^-32/35 a^5/7
+//     (f_Edd/eta = mdot c^2 / L_E); the disk receives -dJ (torque reaction)
+//   spin cap |a| <= 0.998 (Thorne 1974); excess J is a named saturation term
+//   BZ (optional): Phi = phi_BH (mdot r_g^2 c)^1/2, extractBlandfordZnajek
+//     over h (energy and J leave with the jet; area theorem checked).
+struct BhSpinIntervalInputs {
+  double mass_code = 0.0;
+  std::array<double, 3> spin_angular_momentum_code{};
+  std::array<double, 3> disk_angular_momentum_code{};
+  double inner_mass_code = 0.0;  // dm0 over the interval
+  double dt_code = 0.0;
+  double newton_g_code = 0.0;
+  double speed_of_light_code = 0.0;
+  double eddington_luminosity_per_mass_code = 0.0;  // L_E / M (code)
+  double msun_per_mass_code = 0.0;
+  double myr_per_time_code = 0.0;
+  double warp_xi = 0.7;
+  double disk_alpha = 0.1;
+  bool slim_state = false;
+  double mechanical_fraction = 0.0;  // sum of mechanical dm0 c^2 fractions
+  bool bz_jet = false;
+  double bz_phi = 0.0;               // phi_BH (dimensionless, MAD ~ 47)
+  double bz_kappa = 0.053;
+  double max_relative_mass_step = 1.0e-3;
+  double max_alignment_step = 0.1;   // h / tau_gm per substep
+  std::uint32_t max_substeps = 100000U;
+};
+
+struct BhSpinIntervalResult {
+  double mass_code = 0.0;
+  std::array<double, 3> spin_angular_momentum_code{};
+  std::array<double, 3> disk_torque_reaction_code{};  // add to J_d (= -sum dJ_LT)
+  double radiated_energy_code = 0.0;
+  double mechanical_energy_code = 0.0;                // after binding limitation
+  double requested_mechanical_energy_code = 0.0;
+  double binding_energy_code = 0.0;                   // sum (1 - E_isco) dm0 c^2 (thin-disk value)
+  double advected_energy_code = 0.0;                  // binding - radiated - mechanical (photon trapping)
+  double bz_energy_code = 0.0;
+  std::array<double, 3> bz_angular_momentum_code{};   // carried away by the jet
+  std::array<double, 3> saturation_angular_momentum_code{};
+  double final_signed_spin = 0.0;                     // s a at the end
+  std::uint32_t substeps = 0U;
+  bool counter_aligned = false;
+  bool slim_fit_clamped = false;
+  bool binding_limited = false;
+  bool substeps_capped = false;
+  bool area_theorem_satisfied = true;
+};
+
+[[nodiscard]] double madau2014SlimLuminosityRatio(double mdot_over_mdot_edd, double spin, bool* clamped = nullptr);
+[[nodiscard]] double cenci2021AlignmentTimeMyr(double xi, double alpha, double mass_msun, double mdot_c2_over_ledd,
+                                               double spin);
+[[nodiscard]] BhSpinIntervalResult evolveBhSpinInterval(const BhSpinIntervalInputs& inputs);
+
+// Pass 03 (P1-BH04): numerical-relativity remnant of a BH binary.
+//  * Final spin: Barausse & Rezzolla 2009 (arXiv:0904.2577) eqs. 1-3, 5,
+//    10-11 (vector form; direction along L + S1 + S2 ... per eq. 11 the
+//    remnant J is parallel to J(r_isco) = L_isco + S1 + S2).
+//  * Radiated energy: Barausse, Morozova & Rezzolla 2012 (arXiv:1206.3803)
+//    eq. 18 with p0 = 0.04827, p1 = 0.01707 (erratum NOT checked; gated).
+//  * Recoil: NOT implemented (CLZM 2007 xi not fixed by the primary text).
+struct BhRemnantInputs {
+  double mass1_code = 0.0;  // m1 >= m2 enforced by the caller ordering
+  double mass2_code = 0.0;
+  std::array<double, 3> spin1_code{};  // angular momenta (code)
+  std::array<double, 3> spin2_code{};
+  std::array<double, 3> orbital_axis{};  // unit L direction (relative orbit)
+  double newton_g_code = 0.0;
+  double speed_of_light_code = 0.0;
+};
+struct BhRemnantResult {
+  double mass_code = 0.0;  // m1 + m2 - E_rad/c^2
+  std::array<double, 3> spin_angular_momentum_code{};
+  double radiated_energy_code = 0.0;
+  double final_spin = 0.0;
+  bool valid = true;
+};
+[[nodiscard]] BhRemnantResult barausseRezzollaRemnant(const BhRemnantInputs& inputs);
 
 }  // namespace cosmosim::physics

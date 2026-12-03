@@ -4,6 +4,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "cosmosim/physics/chemical_network.hpp"
 #include "cosmosim/radiation/radiation_closure.hpp"
 
 namespace cosmosim::radiation {
@@ -16,8 +17,9 @@ struct GreyEval {
   double r_e = 0.0;
   double r_t = 0.0;
   Vec3 flux{};
-  Vec3 momentum{};
-  double total_energy = 0.0;
+  Vec3 momentum_change{};         // alpha G   (direct increment, E04)
+  double total_energy_change = 0.0;  // alpha c G0
+  double internal_energy_change = 0.0;  // rho du = dEtot - (p0.dp/rho + |dp|^2/(2 rho))
   double specific_energy = 0.0;
   bool valid = true;
 };
@@ -40,7 +42,7 @@ RadiationLocalResult solveGreyThermalImplicit(RadiationMatterCell& cell, double&
   const double e0 = e_rad;
   const Vec3 f0{g_rad[0] * c / ch, g_rad[1] * c / ch, g_rad[2] * c / ch};
   const Vec3 p0{rho * v[0], rho * v[1], rho * v[2]};
-  const double etot0 = rho * (cell.specific_internal_energy + 0.5 * dot(v, v));
+  const double u0 = cell.specific_internal_energy;
   const double tpu = cell.temperature_per_specific_energy;
   // Frozen Eddington tensor D = P/E of the right-hand-side state.
   std::array<double, 9> d{};
@@ -54,19 +56,35 @@ RadiationLocalResult solveGreyThermalImplicit(RadiationMatterCell& cell, double&
     const double at4 = a_rad * t * t * t * t;
     const Vec3 dv{d[0] * v[0] + d[1] * v[1] + d[2] * v[2], d[3] * v[0] + d[4] * v[1] + d[5] * v[2],
                   d[6] * v[0] + d[7] * v[1] + d[8] * v[2]};
+    // Mixed-frame grey four-force to O(v/c) (He, Wibking & Krumholz 2024,
+    // arXiv:2407.18304 eqs 5-6; Mihalas & Auer 2001):
+    //   G0 = kP (E - aT^4) + (kF - 2 kP) v.F / c^2
+    //   G  = kF F / c - kP aT^4 v / c - kF (v.P) / c - (kF - kP) v E / c
+    // Pass 03 (E04): the last term previously read  - kF v E / c  (an extra
+    // - kP v E / c transcription error, see the coefficient provenance
+    // ledger); it is (kF - kP) in both G and the implicit flux update.
     const double denom = 1.0 + alpha * ch * kf;
     for (int i = 0; i < 3; ++i) {
-      ev.flux[i] = (f0[i] + alpha * ch * (kp * at4 * v[i] + kf * (v[i] * e + e * dv[i]))) / denom;
+      ev.flux[i] = (f0[i] + alpha * ch * (kp * at4 * v[i] + kf * e * dv[i] + (kf - kp) * v[i] * e)) / denom;
     }
     const double g0 = kp * (e - at4) + (kf - 2.0 * kp) * dot(v, ev.flux) / (c * c);
     Vec3 gm{};
-    for (int i = 0; i < 3; ++i) gm[i] = kf * ev.flux[i] / c - kp * at4 * v[i] / c - kf * (v[i] * e + e * dv[i]) / c;
-    for (int i = 0; i < 3; ++i) ev.momentum[i] = p0[i] + alpha * gm[i];
-    ev.total_energy = etot0 + alpha * c * g0;
-    ev.specific_energy = (ev.total_energy - dot(ev.momentum, ev.momentum) / (2.0 * rho)) / rho;
+    for (int i = 0; i < 3; ++i) {
+      gm[i] = kf * ev.flux[i] / c - kp * at4 * v[i] / c - kf * e * dv[i] / c - (kf - kp) * v[i] * e / c;
+    }
+    // Pass 03 (E04): direct increments. The thermal update never forms
+    // (Etot0 + dE) - |p0 + dp|^2 / (2 rho), which cancels catastrophically
+    // when the kinetic energy dominates; it uses
+    //   rho du = dE - (p0 . dp / rho + |dp|^2 / (2 rho)).
+    for (int i = 0; i < 3; ++i) ev.momentum_change[i] = alpha * gm[i];
+    ev.total_energy_change = alpha * c * g0;
+    ev.internal_energy_change = ev.total_energy_change -
+        (dot(p0, ev.momentum_change) / rho + dot(ev.momentum_change, ev.momentum_change) / (2.0 * rho));
+    ev.specific_energy = u0 + ev.internal_energy_change / rho;
     ev.r_e = e - e0 + alpha * ch * g0;
     ev.r_t = t - ev.specific_energy * tpu;
-    ev.valid = std::isfinite(ev.r_e) && std::isfinite(ev.r_t) && std::isfinite(ev.total_energy);
+    ev.valid = std::isfinite(ev.r_e) && std::isfinite(ev.r_t) && std::isfinite(ev.total_energy_change) &&
+        std::isfinite(ev.internal_energy_change);
     return ev;
   };
   double t = cell.specific_internal_energy * tpu;
@@ -120,12 +138,14 @@ RadiationLocalResult solveGreyThermalImplicit(RadiationMatterCell& cell, double&
     return out;
   }
   out.converged = true;
-  out.gas_energy_change = cur.total_energy - etot0;
-  for (int i = 0; i < 3; ++i) out.gas_momentum_change[i] = cur.momentum[i] - p0[i];
+  out.gas_energy_change = cur.total_energy_change;
+  out.gas_internal_energy_change = cur.internal_energy_change;
+  out.gas_momentum_change = cur.momentum_change;
+  out.radiation_energy_change = e - e0;
   e_rad = e;
   for (int i = 0; i < 3; ++i) g_rad[i] = cur.flux[i] * ch / c;
   cell.specific_internal_energy = cur.specific_energy;
-  for (int i = 0; i < 3; ++i) cell.velocity[i] = cur.momentum[i] / rho;
+  for (int i = 0; i < 3; ++i) cell.velocity[i] = v[i] + cur.momentum_change[i] / rho;
   return out;
 }
 
@@ -136,9 +156,28 @@ constexpr std::array<double, k_radiation_absorber_count> k_absorber_threshold_ev
 
 // Stage residual F(x) of the coupled backward-Euler system (see header) and
 // the photon densities N'(x). Returns false on a non-finite evaluation.
+struct RecombinationTerms {
+  bool enabled = false;
+  double h_s = 0.0;      // stage weight [s]
+  double n_h = 0.0;      // total H nuclei [cm^-3]
+  double n_he = 0.0;     // total He nuclei [cm^-3]
+  double a_hii = 0.0;    // [cm^3 s^-1]
+  double a_heii = 0.0;   // radiative + dielectronic
+  double a_heiii = 0.0;
+  // Recombination numbers (per cm^3 over the stage) at state x.
+  [[nodiscard]] std::array<double, 3> at(const std::array<double, 3>& x) const noexcept {
+    if (!enabled) return {0.0, 0.0, 0.0};
+    const double hii = std::max(n_h - x[0], 0.0);
+    const double heiii = std::max(n_he - x[1] - x[2], 0.0);
+    const double ne = hii + x[2] + 2.0 * heiii;
+    return {h_s * a_hii * ne * hii, h_s * a_heii * ne * x[2], h_s * a_heiii * ne * heiii};
+  }
+};
+
 bool photochemistryResidual(const RadiationSpectralDefinition& sp, std::span<const double> n_rhs,
                             const std::array<double, 3>& b, const std::array<double, 3>& x, double coeff,
-                            std::array<double, 3>& gamma, std::array<double, 3>& f) {
+                            std::array<double, 3>& gamma, std::array<double, 3>& f,
+                            const RecombinationTerms& rec = {}) {
   gamma = {0.0, 0.0, 0.0};
   for (std::size_t g = 0; g < sp.groupCount(); ++g) {
     double tau = 0.0;
@@ -146,9 +185,10 @@ bool photochemistryResidual(const RadiationSpectralDefinition& sp, std::span<con
     const double n_new = n_rhs[g] / (1.0 + tau);
     for (std::size_t a = 0; a < 3; ++a) gamma[a] += coeff * sp.groups[g].sigma_number_cm2[a] * n_new;
   }
-  f[0] = x[0] * (1.0 + gamma[0]) - b[0];
-  f[1] = x[1] * (1.0 + gamma[1]) - b[1];
-  f[2] = x[2] * (1.0 + gamma[2]) - (b[2] + gamma[1] * x[1]);
+  const std::array<double, 3> r = rec.at(x);
+  f[0] = x[0] * (1.0 + gamma[0]) - b[0] - r[0];
+  f[1] = x[1] * (1.0 + gamma[1]) - b[1] - r[1];
+  f[2] = x[2] * (1.0 + gamma[2]) - (b[2] + gamma[1] * x[1]) - r[2] + r[1];
   return std::isfinite(f[0]) && std::isfinite(f[1]) && std::isfinite(f[2]);
 }
 
@@ -205,12 +245,28 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     if (!(v >= 0.0) || !std::isfinite(v)) throw std::invalid_argument("solvePhotochemistryImplicit: invalid absorber");
   }
   const double coeff = alpha * k.c_hat_code * k.length_cm_per_code;
-  const std::array<double, 3> upper{b[0], b[1], b[2] + b[1]};
+  RecombinationTerms rec;
+  if (cell.joint_recombination) {
+    if (!(cell.temperature_k > 0.0) || !(cell.hydrogen_total_cm3 >= b[0]) || !(cell.helium_total_cm3 >= b[1] + b[2]) ||
+        !std::isfinite(cell.hydrogen_total_cm3 + cell.helium_total_cm3 + cell.temperature_k)) {
+      throw std::invalid_argument("solvePhotochemistryImplicit: invalid joint-recombination totals/temperature");
+    }
+    rec.enabled = true;
+    rec.h_s = alpha * k.time_s_per_code;
+    rec.n_h = cell.hydrogen_total_cm3;
+    rec.n_he = cell.helium_total_cm3;
+    rec.a_hii = physics::rates::recombinationHII(cell.temperature_k);
+    rec.a_heii = physics::rates::recombinationHeII(cell.temperature_k) + physics::rates::dielectronicHeII(cell.temperature_k);
+    rec.a_heiii = physics::rates::recombinationHeIII(cell.temperature_k);
+  }
+  const std::array<double, 3> upper = rec.enabled
+      ? std::array<double, 3>{rec.n_h, rec.n_he, rec.n_he}
+      : std::array<double, 3>{b[0], b[1], b[2] + b[1]};
   const double scale = std::max({b[0] + b[1] + b[2], 1.0e-300});
   std::array<double, 3> x = b;
   std::array<double, 3> gamma{};
   std::array<double, 3> f{};
-  if (!photochemistryResidual(sp, n_rhs, b, x, coeff, gamma, f)) return out;
+  if (!photochemistryResidual(sp, n_rhs, b, x, coeff, gamma, f, rec)) return out;
   auto norm = [&](const std::array<double, 3>& v) {
     return std::max({std::abs(v[0]), std::abs(v[1]), std::abs(v[2])}) / scale;
   };
@@ -226,7 +282,7 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
       xp[j] += hstep;
       std::array<double, 3> gp{};
       std::array<double, 3> fp{};
-      if (!photochemistryResidual(sp, n_rhs, b, xp, coeff, gp, fp)) return out;
+      if (!photochemistryResidual(sp, n_rhs, b, xp, coeff, gp, fp, rec)) return out;
       for (std::size_t i = 0; i < 3; ++i) jac[i][j] = (fp[i] - f[i]) / hstep;
     }
     std::array<double, 3> step{-f[0], -f[1], -f[2]};
@@ -238,7 +294,7 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
       for (std::size_t i = 0; i < 3; ++i) xt[i] = std::clamp(x[i] + lambda * step[i], 0.0, upper[i]);
       std::array<double, 3> gt{};
       std::array<double, 3> ft{};
-      if (photochemistryResidual(sp, n_rhs, b, xt, coeff, gt, ft) && norm(ft) < res) {
+      if (photochemistryResidual(sp, n_rhs, b, xt, coeff, gt, ft, rec) && norm(ft) < res) {
         x = xt;
         gamma = gt;
         f = ft;
@@ -261,10 +317,14 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     const double n_new = n_rhs[g] / (1.0 + tau);
     for (std::size_t a = 0; a < 3; ++a) sink[a] += coeff * sp.groups[g].sigma_number_cm2[a] * x[a] * n_new;
   }
+  // Recombinations at the final state (exactly once, same numbers on the
+  // gas side; joint mode only). They add to the atoms available to the
+  // photon sinks of this stage.
+  const std::array<double, 3> recomb = rec.at(x);
   std::array<double, 3> cap{1.0, 1.0, 1.0};
-  if (sink[0] > b[0]) cap[0] = b[0] / sink[0];
-  if (sink[1] > b[1]) cap[1] = b[1] / sink[1];
-  const double heii_available = b[2] + cap[1] * sink[1];
+  if (sink[0] > b[0] + recomb[0]) cap[0] = (b[0] + recomb[0]) / sink[0];
+  if (sink[1] > b[1] + recomb[1]) cap[1] = (b[1] + recomb[1]) / sink[1];
+  const double heii_available = b[2] + cap[1] * sink[1] + recomb[2] - recomb[1];
   if (sink[2] > heii_available) cap[2] = heii_available / sink[2];
   for (std::size_t a = 0; a < 3; ++a) {
     if (cap[a] < 1.0) ++out.capped_absorbers;
@@ -298,9 +358,13 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     }
     out.photons_absorbed_cm3 += removed_g;
   }
-  cell.absorber_cm3[0] = b[0] - out.events_cm3[0];
-  cell.absorber_cm3[1] = b[1] - out.events_cm3[1];
-  cell.absorber_cm3[2] = b[2] + out.events_cm3[1] - out.events_cm3[2];
+  cell.absorber_cm3[0] = b[0] - out.events_cm3[0] + recomb[0];
+  cell.absorber_cm3[1] = b[1] - out.events_cm3[1] + recomb[1];
+  cell.absorber_cm3[2] = b[2] + out.events_cm3[1] - out.events_cm3[2] + recomb[2] - recomb[1];
+  out.recombinations_cm3 = recomb;
+  out.recombination_emission_erg_cm3 = (recomb[0] * k_absorber_threshold_ev[0] + recomb[1] * k_absorber_threshold_ev[1] +
+                                        recomb[2] * k_absorber_threshold_ev[2]) * k_ev_erg;
+  out.ionization_energy_erg_cm3 -= out.recombination_emission_erg_cm3;
   for (std::size_t a = 0; a < 3; ++a) {
     // Round-off of the cap (relative 1e-15) only; never a silent floor.
     if (cell.absorber_cm3[a] < 0.0) {

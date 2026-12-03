@@ -610,6 +610,7 @@ add_library(cosmosim_physics STATIC
   src/physics/black_hole/bh_engine.cpp
   src/physics/black_hole/bh_seed_provider.cpp
   src/physics/agn/agn_injection.cpp
+  src/physics/agn/agn_refinement_queue.cpp
   src/physics/agn/agn_magnetic.cpp)
 add_library(cosmosim_io STATIC
   src/io/internal/io_contract.cpp
@@ -1536,7 +1537,7 @@ if(COSMOSIM_ENABLE_TESTS)
   endforeach()
 
   foreach(cosmosim_rt_bh_agn_unit IN ITEMS rt_bh_agn_config source_transaction bh_agn_numerics radiation_core
-                                       rt_photochemistry_runtime rt_bh_agn_pass02)
+                                       rt_photochemistry_runtime rt_bh_agn_pass02 rt_bh_agn_pass03)
     add_executable(test_unit_${cosmosim_rt_bh_agn_unit} tests/unit/test_${cosmosim_rt_bh_agn_unit}.cpp)
     target_link_libraries(test_unit_${cosmosim_rt_bh_agn_unit} PRIVATE cosmosim_all)
     add_test(NAME unit_${cosmosim_rt_bh_agn_unit} COMMAND test_unit_${cosmosim_rt_bh_agn_unit})
@@ -1545,6 +1546,7 @@ if(COSMOSIM_ENABLE_TESTS)
   # Corrective pass 02 (R10): combined radiation-MHD sources (NOT_RUN).
   add_executable(test_unit_rmhd_integration tests/unit/test_rmhd_integration.cpp)
   target_link_libraries(test_unit_rmhd_integration PRIVATE cosmosim_all)
+  target_compile_definitions(test_unit_rmhd_integration PRIVATE COSMOSIM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   add_test(NAME unit_rmhd_integration COMMAND test_unit_rmhd_integration)
   cosmosim_append_test_labels(unit_rmhd_integration rmhd rt_bh_agn unit)
 

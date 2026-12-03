@@ -24,6 +24,7 @@
 // momentum through SourceTransactionBatch, channel kRtMatterExchange) are
 // staged together and applied only after the whole interval succeeded.
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -52,6 +53,13 @@ struct RadiationRuntimeSettings {
   // copies are reserved (kPhaseResident) BEFORE allocation and released at
   // the end of advanceInterval (radiationIntervalWorkspaceBytes). Not owned.
   core::MemoryGovernor* governor = nullptr;
+  // Pass 03: joint photoionization + radiative recombination stage
+  // (PhotochemistryCell::joint_recombination). Default OFF. Admission keeps
+  // physics.rt_opacity_model=photoionization FAIL_CLOSED: the species-
+  // evolving thermochemistry backend would recombine the same species a
+  // second time until it excludes them for RT-coupled cells (not
+  // implemented). Available to the reference API and tests.
+  bool joint_recombination = false;
 };
 
 // Pass 04 v03 (M01/M02) live allocation formula of
@@ -129,11 +137,76 @@ struct RadiationIntervalReport {
   double photo_pressure_work_erg = 0.0;     // impulse kinetic energy (part of photoheating)
   std::uint64_t capped_absorber_solves = 0U;
   std::uint64_t photo_species_rows = 0U;
+  // ---------------------------------------------------------------- pass 03
+  // E01: GLOBAL signed ledger of the accepted interval. Every rank forms its
+  // local signed increments (sum over its own leaf cells of per-cell
+  // increments, compensated summation; never a difference of totals) and the
+  // physical-boundary/source terms of the accepted path; the vector is then
+  // all-gathered and summed in rank order (deterministic, identical on every
+  // rank, independent of the reduction tree). Internal MPI and AMR interface
+  // fluxes cancel in the global sums because they are neither sources nor
+  // boundary terms. The invariants are those of the evolved mixed-frame RSLA
+  // equations (identity at full c):
+  //   energy:   E_gas + (c/c_hat) sum_g E_g        (proper volume)
+  //   momentum: p_gas + sum_g F_g/(c c_hat) = p_gas + sum_g G_g / c_hat^2
+  // with G = F c_hat / c the evolved flux. The donor physical energy Q
+  // enters the moment state as (c_hat/c) Q, so the energy invariant gains Q.
+  double global_gas_energy_exchange_code = 0.0;        // sum dE_gas (proper code energy)
+  double global_radiation_energy_change_comoving = 0.0;
+  double global_emitted_comoving_energy = 0.0;          // moment credit, accepted weights
+  double global_boundary_outflow_comoving_energy = 0.0;
+  std::array<double, 3> global_gas_momentum_exchange_code{};
+  std::array<double, 3> global_radiation_flux_change_comoving{};   // sum dG V_comov
+  std::array<double, 3> global_boundary_flux_outflow_comoving{};
+  std::array<double, 3> boundary_flux_outflow_comoving{};          // local, accepted weights
+  double global_energy_invariant_residual = 0.0;   // |change| / scale (isolated frames)
+  double global_momentum_invariant_residual = 0.0;
+  bool global_ledger_gated = false;                 // the isolated closed-source gate was applied
+  double global_photo_events_count = 0.0;
+  double global_photons_absorbed_count = 0.0;
+  static constexpr double k_momentum_invariant_gate = 1.0e-9;
+};
+
+// Pass 03 (E03): a fully validated, globally agreed but UNPUBLISHED interval.
+// prepareInterval() is COLLECTIVE and never mutates canonical state; the
+// candidate holds the accepted moments, the staged matter increments and
+// composition transfers, and the governor lease of the workspace. Publishing
+// is noexcept (copies into pre-sized canonical lanes, applies pre-validated
+// increments into existing rows, no allocation). A caller that couples the RT
+// commit to another owner (AGN donor receipts) prepares that owner's
+// postimage, votes once collectively, and then publishes both.
+struct RadiationIntervalCandidate {
+  RadiationIntervalReport report;
+  std::vector<double> e, gx, gy, gz;  // accepted state: e comoving, g = evolved flux G (x c/c_hat at publish)
+  struct GasDelta {
+    std::uint32_t row = 0U;
+    double energy = 0.0;
+    std::array<double, 3> momentum{};
+  };
+  struct SpeciesTransfer {
+    std::uint32_t row = 0U;
+    std::array<double, 5> lane_value{};  // HI, HII, HeI, HeII, HeIII (code mass)
+  };
+  std::vector<GasDelta> gas_deltas;
+  std::vector<SpeciesTransfer> transfers;
+  std::array<std::size_t, 5> species_lane{};
+  double flux_scale = 1.0;            // c / c_hat
+  double scale_factor_end = 1.0;
+  std::size_t canonical_values = 0U;  // canonical lane size the candidate was prepared against
+  std::uint64_t radiation_geometry_digest = 0U;
+  core::MemoryReservation workspace;
+  bool ready = false;
 };
 
 // Allocate zero (vacuum) moments on the owned leaf patches of `state`.
 void allocateRadiationState(core::SimulationState& state, const RadiationSpectralDefinition& spectrum,
                             double c_hat_over_c, double scale_factor, std::uint32_t world_rank);
+// Pass 03 (E02): the fallible half of allocateRadiationState (no mutation);
+// callers publish the result by move after their collective agreement.
+[[nodiscard]] core::RadiationMomentSoa buildRadiationState(const core::SimulationState& state,
+                                                           const RadiationSpectralDefinition& spectrum,
+                                                           double c_hat_over_c, double scale_factor,
+                                                           std::uint32_t world_rank);
 // Verify the radiation records still match the leaf patch tiling (epoch).
 // Continuation (F03): conservative (exact volume-average) remap of the M1
 // moments onto the current owned leaf tiling after a production regrid;
@@ -158,8 +231,17 @@ class RadiationRuntime {
  public:
   explicit RadiationRuntime(RadiationRuntimeSettings settings);
   [[nodiscard]] const RadiationRuntimeSettings& settings() const noexcept { return m_settings; }
+  // prepare + publish (RT-only callers; the RT commit is atomic by itself).
   [[nodiscard]] RadiationIntervalReport advanceInterval(core::SimulationState& state,
                                                         const RadiationIntervalInputs& inputs) const;
+  // Pass 03 (E03): COLLECTIVE, no canonical mutation. Throws on every rank
+  // (agreed) when the interval cannot be accepted.
+  [[nodiscard]] RadiationIntervalCandidate prepareInterval(const core::SimulationState& state,
+                                                           const RadiationIntervalInputs& inputs) const;
+  // LOCAL, noexcept. Applies a ready candidate (its report, including the
+  // sorted touched rows, was completed at prepare); terminates on a contract
+  // violation (candidate prepared against another canonical layout).
+  static void publishInterval(core::SimulationState& state, RadiationIntervalCandidate& candidate) noexcept;
   void setMemoryGovernor(core::MemoryGovernor* governor) noexcept { m_settings.governor = governor; }
 
  private:

@@ -122,13 +122,12 @@ class SourceRuntime {
   [[nodiscard]] virtual bool fillAmrCoolingTimes(
       core::StepContext&, std::span<double>) { return false; }
 
-  // Pass 02 (A14): AGN injection-adequacy refinement requests of the last
-  // committed AGN evaluation on THIS rank, as (x, y, z, support radius) in
-  // stored comoving coordinates. The production regrid forces refinement of
-  // the host patches of the support centre and its six axis extremes
-  // (all-gathered with the predictive points, so the owner of every host
-  // patch acts). Requests persist until the next AGN evaluation replaces them.
-  [[nodiscard]] virtual std::span<const std::array<double, 4>> agnRefinementRequestPoints() const { return {}; }
+  // Pass 03 (E06/E07) migration note: the pass-02 virtual
+  // agnRefinementRequestPoints() (x, y, z, radius tuples held in a runtime
+  // member that was neither rolled back nor persisted) is REMOVED. AGN
+  // refinement requests are typed records in the run-persistent module
+  // sidecar chui_agn_refinement_queue_v1 (physics/agn/agn_refinement_queue.hpp),
+  // read by the regrid planner through physics::loadAgnRefinementQueue(state).
 
   // G1.6 whole-step transaction: persistent source-controller state that
   // lives OUTSIDE SimulationState (model clamp/diagnostic counters, the

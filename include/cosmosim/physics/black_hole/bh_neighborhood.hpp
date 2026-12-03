@@ -19,8 +19,15 @@
 
 #include <array>
 #include <cstdint>
+#include <exception>
+#include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "cosmosim/physics/black_hole/bh_supply.hpp"
@@ -85,7 +92,10 @@ struct BhSupportReply {
   std::uint64_t rows = 0U;
 };
 
-// Collective owner-target exchange.
+// Collective owner-target exchange. Pass 03 (E02): routeQueries and
+// returnReplies are COLLECTIVE and internally guarded (pack -> agree ->
+// all-to-all -> decode -> agree); they either return on every rank or throw
+// BhCollectiveFailure on every rank.
 class BhSupportExchange {
  public:
   virtual ~BhSupportExchange() = default;
@@ -101,6 +111,61 @@ class BhSupportExchange {
   [[nodiscard]] virtual std::uint32_t worldRank() const noexcept = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Pass 03 (E02): collective failure protocol of the support rounds.
+//
+// Contract. Every function that enters a collective is COLLECTIVE: all ranks
+// call it in the same order with the same phase sequence, including ranks
+// with zero queries. Rank-local work between two collectives (allocation,
+// packing, decoding, bounds/identity checks, provider evaluation) runs inside
+// collectiveStage(): its exception is caught locally, the verdict is agreed
+// (unanimous AND) BEFORE the next collective, and on any failure EVERY rank
+// throws BhCollectiveFailure at the same protocol point. No rank therefore
+// ever enters a collective that a peer has abandoned, and no caller may enter
+// a further collective after a local early return. MPI communicator errors
+// themselves follow the existing unrecoverable-failure policy (no rank-loss
+// recovery is promised). A stage failure before publication leaves every
+// live state untouched because stages only read canonical state.
+class BhCollectiveFailure : public std::runtime_error {
+ public:
+  BhCollectiveFailure(std::string phase, bool local, const std::string& detail)
+      : std::runtime_error("collective stage '" + phase + "' failed " +
+                           (local ? "on this rank: " + detail : std::string("on a peer rank")) +
+                           " (agreed by all ranks; no state was published)"),
+        m_phase(std::move(phase)),
+        m_local(local) {}
+  [[nodiscard]] const std::string& phase() const noexcept { return m_phase; }
+  [[nodiscard]] bool local() const noexcept { return m_local; }
+
+ private:
+  std::string m_phase;
+  bool m_local = false;
+};
+
+// Test-only rank-local fault injection: when armed, the stage whose phase
+// name equals `phase` throws on `rank` (or on every rank when rank < 0)
+// inside its guarded region. `remaining` limits the number of injections.
+struct BhCollectiveFaultInjection {
+  std::string phase;
+  std::int64_t rank = -1;
+  std::uint64_t remaining = 1U;
+};
+void setBhCollectiveFaultInjectionForTesting(std::optional<BhCollectiveFaultInjection> injection);
+// Throws std::runtime_error("injected ...") when the armed injection matches.
+void bhMaybeInjectCollectiveFault(std::string_view phase, std::uint32_t rank);
+// Number of collective stages executed by this process since the last reset
+// (tests compare it across ranks to prove identical round schedules).
+[[nodiscard]] std::uint64_t bhCollectiveStageCounter() noexcept;
+void resetBhCollectiveStageCounterForTesting() noexcept;
+void bhCountCollectiveStage() noexcept;
+
+class BhSupportExchange;
+
+// Run rank-local `fn` under the protocol above; returns its result on all
+// ranks when every rank succeeded, otherwise throws on all ranks.
+template <typename Fn>
+auto collectiveStage(BhSupportExchange& exchange, std::string_view phase, Fn&& fn);
+
 // Serial identity exchange (single rank).
 class LocalBhSupportExchange final : public BhSupportExchange {
  public:
@@ -109,6 +174,44 @@ class LocalBhSupportExchange final : public BhSupportExchange {
   [[nodiscard]] bool allAgree(bool local_ok) override { return local_ok; }
   [[nodiscard]] std::uint32_t worldRank() const noexcept override { return 0U; }
 };
+
+template <typename Fn>
+auto collectiveStage(BhSupportExchange& exchange, std::string_view phase, Fn&& fn) {
+  using Result = std::invoke_result_t<Fn&>;
+  bhCountCollectiveStage();
+  std::string local_error;
+  if constexpr (std::is_void_v<Result>) {
+    try {
+      bhMaybeInjectCollectiveFault(phase, exchange.worldRank());
+      fn();
+    } catch (const std::exception& e) {
+      local_error = e.what();
+      if (local_error.empty()) local_error = "unspecified exception";
+    } catch (...) {
+      local_error = "non-standard exception";
+    }
+    if (!exchange.allAgree(local_error.empty())) {
+      throw BhCollectiveFailure(std::string(phase), !local_error.empty(), local_error);
+    }
+  } else {
+    std::optional<Result> result;
+    try {
+      bhMaybeInjectCollectiveFault(phase, exchange.worldRank());
+      result.emplace(fn());
+    } catch (const std::exception& e) {
+      local_error = e.what();
+      if (local_error.empty()) local_error = "unspecified exception";
+      result.reset();
+    } catch (...) {
+      local_error = "non-standard exception";
+      result.reset();
+    }
+    if (!exchange.allAgree(local_error.empty())) {
+      throw BhCollectiveFailure(std::string(phase), !local_error.empty(), local_error);
+    }
+    return std::move(*result);
+  }
+}
 
 // Bounded spatial bucket lookup of query spheres (stored coordinates).
 class BhProximityFilter {

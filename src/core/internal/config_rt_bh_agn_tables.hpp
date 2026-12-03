@@ -128,10 +128,11 @@ inline constexpr std::array<RtBhAgnChoice<BhSpinModelConfig>, 2> k_bh_spin_model
     {"none", BhSpinModelConfig::kNone},
     {"kerr_thin_disk", BhSpinModelConfig::kKerrThinDisk},
 }};
-inline constexpr std::array<RtBhAgnChoice<BhAccretionStateModelConfig>, 2>
+inline constexpr std::array<RtBhAgnChoice<BhAccretionStateModelConfig>, 3>
     k_bh_accretion_state_model_config_names{{
         {"none", BhAccretionStateModelConfig::kNone},
         {"thick_thin_slim", BhAccretionStateModelConfig::kThickThinSlim},
+        {"thin_slim_madau2014", BhAccretionStateModelConfig::kThinSlimMadau2014},
     }};
 inline constexpr std::array<RtBhAgnChoice<AgnFeedbackModelConfig>, 2> k_agn_feedback_model_config_names{{
     {"legacy_thermal_host", AgnFeedbackModelConfig::kLegacyThermalHost},
@@ -153,9 +154,10 @@ inline constexpr std::array<RtBhAgnChoice<RtRmhdCouplingConfig>, 2> k_rt_rmhd_co
     {"none", RtRmhdCouplingConfig::kNone},
     {"ideal_reference", RtRmhdCouplingConfig::kIdealReference},
 }};
-inline constexpr std::array<RtBhAgnChoice<AgnJetModelConfig>, 2> k_agn_jet_model_config_names{{
+inline constexpr std::array<RtBhAgnChoice<AgnJetModelConfig>, 3> k_agn_jet_model_config_names{{
     {"momentum_entrainment", AgnJetModelConfig::kMomentumEntrainment},
     {"mass_loaded_disk", AgnJetModelConfig::kMassLoadedDisk},
+    {"spin_bz", AgnJetModelConfig::kSpinBlandfordZnajek},
 }};
 
 inline constexpr std::array<RtBhAgnChoice<AgnUnresolvedPolicyConfig>, 2> k_agn_unresolved_policy_config_names{{

@@ -67,8 +67,12 @@ struct RadiationLocalResult {
   bool converged = true;
   std::uint32_t iterations = 0U;
   double residual = 0.0;
-  double gas_energy_change = 0.0;           // proper code energy density (thermal + kinetic)
-  std::array<double, 3> gas_momentum_change{};  // proper code momentum density
+  double gas_energy_change = 0.0;           // proper code energy density (thermal + kinetic) = alpha c G0
+  std::array<double, 3> gas_momentum_change{};  // proper code momentum density = alpha G
+  // Pass 03 (E04): direct increments (never differences of large totals).
+  // rho du = gas_energy_change - (p0 . dp / rho + |dp|^2 / (2 rho)).
+  double gas_internal_energy_change = 0.0;
+  double radiation_energy_change = 0.0;     // E_end - E_rhs (proper code energy density)
 };
 
 // One cell, all groups: E[g], G[g] (proper code energy density and reduced
@@ -118,6 +122,23 @@ struct PhotochemistryCell {
   std::array<double, k_radiation_absorber_count> absorber_cm3{};  // in: rhs, out: stage end (proper)
   double density_code = 0.0;                                      // proper code mass density
   std::array<double, 3> momentum_code{};                          // proper code momentum density (in/out)
+  // Pass 03 (RT-P0 joint recombination; OPTIONAL, default off). When
+  // joint_recombination is true the backward-Euler stage also contains the
+  // radiative recombinations (case A, KWH96 Table 2 rates of the chemistry
+  // authority, frozen at the stage temperature):
+  //   x_HI   (1 + G_HI)   = n_HI^rhs   + h aHII   n_e (n_H - x_HI)
+  //   x_HeI  (1 + G_HeI)  = n_HeI^rhs  + h aHeII  n_e x_HeII
+  //   x_HeII (1 + G_HeII) = n_HeII^rhs + G_HeI x_HeI + h aHeIII n_e x_HeIII
+  //                         - h aHeII n_e x_HeII
+  //   n_e = (n_H - x_HI) + x_HeII + 2 x_HeIII,  x_HeIII = n_He - x_HeI - x_HeII
+  // (h: stage weight in seconds; aHeII includes dielectronic recombination).
+  // The recombined ionization energy leaves as (optically thin, case A)
+  // recombination radiation: recombination_emission_erg_cm3. The thermal
+  // recombination COOLING stays with the thermochemistry owner.
+  bool joint_recombination = false;
+  double hydrogen_total_cm3 = 0.0;
+  double helium_total_cm3 = 0.0;
+  double temperature_k = 0.0;
 };
 
 struct PhotochemistryResult {
@@ -132,6 +153,9 @@ struct PhotochemistryResult {
   double pressure_work_erg_cm3 = 0.0;                             // kinetic energy of the impulse
   std::array<double, 3> gas_momentum_change{};                    // proper code momentum density
   std::uint32_t capped_absorbers = 0U;                            // availability caps applied
+  // Pass 03 (joint recombination; zero unless enabled).
+  std::array<double, k_radiation_absorber_count> recombinations_cm3{};  // into HI, HeI, HeII
+  double recombination_emission_erg_cm3 = 0.0;
 };
 
 // e_rad / g_rad: proper code energy density and reduced flux per group,

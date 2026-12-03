@@ -24,6 +24,7 @@
 
 namespace cosmosim::core {
 class SimulationState;
+struct ModuleSidecarBlock;
 }
 
 namespace cosmosim::physics {
@@ -46,6 +47,12 @@ enum BhEngineFlag : std::uint32_t {
   kBhFlagPendingFeedbackHeld = 1U << 6U,  // feedback held (no support / dilution / velocity domain)
   kBhFlagSeededByHalo = 1U << 7U,
   kBhFlagMergedRemnant = 1U << 8U,
+  // Pass 03 (P1 spin/state runtime; previously reserved-zero bits, so no
+  // schema change: schema-2 rows written by pass 02 carry 0 here).
+  kBhFlagCounterAlignedDisk = 1U << 9U,   // King criterion selected the retrograde ISCO
+  kBhFlagSlimState = 1U << 10U,           // thin_slim_madau2014 radiated below the thin value
+  kBhFlagBindingLimited = 1U << 11U,      // mechanical channels limited by the ISCO binding energy
+  kBhFlagNrRemnant = 1U << 12U,           // BR2009/BMR2012 remnant applied at the last merger
 };
 
 // Trivially copyable, fixed-layout row (bytes are the persistent schema).
@@ -152,6 +159,17 @@ class BlackHoleEngineStore {
   // Replace the module sidecar. Rows of particles that no longer exist
   // locally are dropped; a live BH row without a record is refused.
   void store(core::SimulationState& state) const;
+  // Pass 03 (E03): the fallible half of store(): builds and validates the
+  // replacement block (live-row filtering, payload serialization) WITHOUT
+  // touching `state`. Transactions call
+  //   auto prepared = state.sidecars.prepare(store.buildBlock(state, extra));
+  // before their collective vote and state.sidecars.publish(prepared)
+  // (noexcept) in the publication phase. `extra_live_ids` (sorted) are BH
+  // particles that will exist at publication but are not yet in the
+  // particle tables (seeding stages its new particles alongside).
+  [[nodiscard]] core::ModuleSidecarBlock buildBlock(const core::SimulationState& state,
+                                                    const std::vector<std::uint64_t>& extra_live_ids = {},
+                                                    const std::vector<std::uint64_t>& retired_ids = {}) const;
   [[nodiscard]] std::size_t size() const noexcept { return m_ids.size(); }
   [[nodiscard]] const std::vector<std::uint64_t>& ids() const noexcept { return m_ids; }
 

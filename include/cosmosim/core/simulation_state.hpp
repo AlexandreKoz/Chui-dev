@@ -578,6 +578,17 @@ struct ModuleParticleSidecarPayload {
 };
 
 class ModuleSidecarRegistry {
+ private:
+  // Pass 09 (M08-02): transparent hashing so find/erase never construct a
+  // temporary std::string (no allocation before a transactional lease).
+  struct TransparentStringHash {
+    using is_transparent = void;
+    [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+      return std::hash<std::string_view>{}(value);
+    }
+  };
+  using BlockMap = std::unordered_map<std::string, ModuleSidecarBlock, TransparentStringHash, std::equal_to<>>;
+
  public:
   // Insert or replace sidecar payload for a module.
   void upsert(ModuleSidecarBlock block);
@@ -589,17 +600,38 @@ class ModuleSidecarRegistry {
   [[nodiscard]] std::size_t size() const noexcept;
   [[nodiscard]] std::vector<const ModuleSidecarBlock*> blocksSortedByName() const;
 
- private:
-  // Pass 09 (M08-02): transparent hashing so find/erase never construct a
-  // temporary std::string (no allocation before a transactional lease).
-  struct TransparentStringHash {
-    using is_transparent = void;
-    [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
-      return std::hash<std::string_view>{}(value);
-    }
+  // Pass 03 (E03): two-phase publication of one module block. prepare()
+  // performs EVERY fallible step (validation, bucket-table reservation and,
+  // for a module not yet present, construction of the map node) without
+  // changing any visible block; publish() installs the staged block with no
+  // allocation, validation or throw (swap into the existing slot, or
+  // node-handle insertion into the pre-reserved bucket table). A prepared
+  // block must be published or discarded before any other mutation of this
+  // registry (insertion between the two would invalidate the reservation);
+  // publish() verifies the binding and the slot state with noexcept checks
+  // and terminates on a contract violation instead of publishing partially.
+  class PreparedBlock {
+   public:
+    PreparedBlock() = default;
+    PreparedBlock(PreparedBlock&&) noexcept = default;
+    PreparedBlock& operator=(PreparedBlock&&) noexcept = default;
+    PreparedBlock(const PreparedBlock&) = delete;
+    PreparedBlock& operator=(const PreparedBlock&) = delete;
+    [[nodiscard]] bool valid() const noexcept { return m_owner != nullptr; }
+
+   private:
+    friend class ModuleSidecarRegistry;
+    const ModuleSidecarRegistry* m_owner = nullptr;
+    bool m_existing = false;
+    std::size_t m_size_at_prepare = 0U;
+    ModuleSidecarBlock m_block;   // existing module: swapped into the slot
+    BlockMap::node_type m_node;   // new module: inserted as a node
   };
-  std::unordered_map<std::string, ModuleSidecarBlock, TransparentStringHash, std::equal_to<>>
-      m_sidecars;
+  [[nodiscard]] PreparedBlock prepare(ModuleSidecarBlock block);
+  void publish(PreparedBlock& prepared) noexcept;
+
+ private:
+  BlockMap m_sidecars;
 };
 
 // Pass 09 (M08-02): retained heap capacity of one sidecar block (strings,

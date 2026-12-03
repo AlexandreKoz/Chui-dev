@@ -1,6 +1,7 @@
 #include "cosmosim/core/simulation_state.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -284,6 +285,45 @@ void validateModuleSidecarBlock(const ModuleSidecarBlock& block) {
 void ModuleSidecarRegistry::upsert(ModuleSidecarBlock block) {
   validateModuleSidecarBlock(block);
   m_sidecars[block.module_name] = std::move(block);
+}
+
+ModuleSidecarRegistry::PreparedBlock ModuleSidecarRegistry::prepare(ModuleSidecarBlock block) {
+  validateModuleSidecarBlock(block);
+  PreparedBlock prepared;
+  prepared.m_owner = this;
+  const auto it = m_sidecars.find(std::string_view(block.module_name));
+  if (it != m_sidecars.end()) {
+    prepared.m_existing = true;
+    prepared.m_block = std::move(block);
+  } else {
+    // Reserve the bucket table for one more element (may rehash: this is the
+    // only point that can reallocate the table, and it happens BEFORE any
+    // visible block changes; rehash keeps every element and its address).
+    m_sidecars.reserve(m_sidecars.size() + 1U);
+    BlockMap scratch;
+    scratch.emplace(block.module_name, std::move(block));
+    prepared.m_node = scratch.extract(scratch.begin());
+  }
+  prepared.m_size_at_prepare = m_sidecars.size();
+  return prepared;
+}
+
+void ModuleSidecarRegistry::publish(PreparedBlock& prepared) noexcept {
+  if (prepared.m_owner != this || prepared.m_size_at_prepare != m_sidecars.size()) std::terminate();
+  if (prepared.m_existing) {
+    const auto it = m_sidecars.find(std::string_view(prepared.m_block.module_name));
+    if (it == m_sidecars.end()) std::terminate();
+    using std::swap;
+    swap(it->second, prepared.m_block);  // member-wise noexcept swaps (strings, vectors, PODs)
+  } else {
+    if (prepared.m_node.empty() || m_sidecars.find(std::string_view(prepared.m_node.key())) != m_sidecars.end()) {
+      std::terminate();
+    }
+    // Bucket count was reserved for size()+1: node insertion cannot rehash
+    // and allocates nothing (the node owns its storage).
+    (void)m_sidecars.insert(std::move(prepared.m_node));
+  }
+  prepared.m_owner = nullptr;
 }
 
 void ModuleSidecarRegistry::clear() noexcept {

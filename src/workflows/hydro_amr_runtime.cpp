@@ -34,6 +34,7 @@
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/core/retained_capacity_transaction.hpp"
 #include "cosmosim/core/units.hpp"
+#include "cosmosim/physics/agn/agn_refinement_queue.hpp"
 #include "cosmosim/physics/cooling_heating.hpp"
 #include "cosmosim/physics/stellar_population.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
@@ -5267,15 +5268,19 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       if (predictive_enabled) {
         // Local current/drifted event positions: one or two per star,
         // admitted before allocation (no hidden growth in the loop below).
-        const std::span<const std::array<double, 4>> agn_requests =
-            agn_refinement ? m_source_runtime->agnRefinementRequestPoints()
-                           : std::span<const std::array<double, 4>>{};
+        // Pass 03 (E06/E07): typed requests from the persistent queue (the
+        // single authority, restored by rollback and restart), expanded to a
+        // bounded lattice cover of each support.
+        const std::vector<physics::AgnRefinementRequest> agn_requests =
+            agn_refinement ? physics::loadAgnRefinementQueue(context.state)
+                           : std::vector<physics::AgnRefinementRequest>{};
         const std::size_t maximum_points = core::checkedSizeAdd(
             (predictive_age > 0.0 || lookahead_years > 0.0)
                 ? core::checkedSizeMultiply(context.state.star_particles.size(), lookahead_years > 0.0 ? 2U : 1U,
                                             "predictive refinement local position capacity")
                 : std::size_t{0},
-            core::checkedSizeMultiply(agn_requests.size(), 7U, "AGN refinement request points"),
+            core::checkedSizeMultiply(agn_requests.size(), physics::k_agn_refinement_max_points_per_request,
+                                      "AGN refinement request points"),
             "predictive refinement local position capacity");
         if (m_memory_governor != nullptr && maximum_points > 0U) {
           predictive_local_reservation = m_memory_governor->reserve(
@@ -5313,22 +5318,15 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         const double drift_scale = m_config.units.coordinate_frame == core::CoordinateFrame::kComoving
             ? 1.0 / a : 1.0;
         const double lookahead_code = lookahead_years * k_year_s / m_units.timeSiPerCode();
-        // A14: support centre plus its six axis extremes (stored comoving,
-        // periodic wrap). Repeated regrids refine the support progressively
-        // until the coarsest recipient satisfies the adequacy criterion.
-        for (const std::array<double, 4>& request : agn_requests) {
-          const double radius = request[3];
-          const std::array<std::array<double, 3>, 7> offsets{{{0.0, 0.0, 0.0},
-                                                              {radius, 0.0, 0.0},
-                                                              {-radius, 0.0, 0.0},
-                                                              {0.0, radius, 0.0},
-                                                              {0.0, -radius, 0.0},
-                                                              {0.0, 0.0, radius},
-                                                              {0.0, 0.0, -radius}}};
-          for (const auto& offset : offsets) {
-            PredictiveRefinementPoint point{.x_comoving = request[0] + offset[0],
-                                            .y_comoving = request[1] + offset[1],
-                                            .z_comoving = request[2] + offset[2]};
+        // Pass 03 (E06): lattice cover of every request support (stored
+        // comoving, periodic wrap); see agn_refinement_queue.hpp for the
+        // coverage argument. The pass-02 seven-point heuristic is retired.
+        for (const physics::AgnRefinementRequest& request : agn_requests) {
+          const physics::AgnRefinementLattice lattice =
+              physics::agnRefinementLatticeCover(request, physics::k_agn_refinement_max_points_per_request);
+          if (lattice.budget_limited) ++m_agn_refinement_budget_limited;
+          for (const auto& lp : lattice.points_stored) {
+            PredictiveRefinementPoint point{.x_comoving = lp[0], .y_comoving = lp[1], .z_comoving = lp[2]};
             double* coordinates[3] = {&point.x_comoving, &point.y_comoving, &point.z_comoving};
             bool inside = true;
             for (std::size_t c = 0; c < 3U; ++c) {
@@ -6144,6 +6142,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   std::uint64_t m_last_geometry_proof_patches = 0U;
   std::uint64_t m_last_geometry_proof_residual_points = 0U;
   std::uint64_t m_geometry_proof_count = 0U;
+  std::uint64_t m_agn_refinement_budget_limited = 0U;  // pass 03 (E06): lattice covers clipped by the point budget
   core::UnitSystem m_units;
   std::uint32_t m_current_world_rank = 0;
   double m_temperature_k_per_internal_energy_code = 0.0;

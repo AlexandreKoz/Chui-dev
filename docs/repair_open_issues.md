@@ -1320,3 +1320,19 @@ Per-ID dispositions: `docs/architecture/chui_rt_bh_agn_implementation_pass02_sta
   backends, hard X-ray/dust coupling, GPU RT backend — not implemented / refused.
 * New BH science-snapshot fields and v28 HDF5 round-trip/corruption tests — not authored.
 * RT topology global metadata discovery O(global patches) per rank (D04) — scalability gate.
+
+
+## Corrective pass 03 open issues (RT/BH/AGN/RMHD)
+
+* Compile and run everything authored in passes 02–03 (no execution
+  evidence exists).
+* E08 routing memory governance; E09 mandatory donor API for all
+  production plans.
+* R04 symmetric RT–MHD split (needs a pre-transport RT stage).
+* Photoionization admission: the chemistry backend must exclude
+  RT-coupled recombination before `joint_recombination` can be admitted.
+* Distributed BH seeding, DF and mergers (FAIL_CLOSED for > 1 rank).
+* P1 not implemented: binaries, recoil (ξ), thick state, magnetic CT jets,
+  nozzle, rays, VET, MC, hard/dust, GPU.
+* Provenance re-checks: Cenci 2021 eq. 8 vector placement, BR2009 eq. 10
+  text, BMR2012 erratum, Peters 1964, BPT 1972, HQ11.

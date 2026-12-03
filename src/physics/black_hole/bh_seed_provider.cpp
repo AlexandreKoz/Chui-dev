@@ -120,7 +120,7 @@ BhSeedingReport applyHaloSeeding(core::SimulationState& state, std::span<const B
                                  {state.cells.center_x_comoving[row], state.cells.center_y_comoving[row],
                                   state.cells.center_z_comoving[row]}});
   }
-  if (!(parameters.event_scale_factor > 0.0) || !std::isfinite(parameters.event_scale_factor) ||
+  if (!(par.event_scale_factor > 0.0) || !std::isfinite(par.event_scale_factor) ||
       !std::isfinite(event_time_code)) {
     throw std::invalid_argument("applyHaloSeeding: the seeding epoch (time, scale factor) must be finite and a > 0");
   }
@@ -131,13 +131,40 @@ BhSeedingReport applyHaloSeeding(core::SimulationState& state, std::span<const B
   // prepared BEFORE the donor gas is committed, so a growth failure leaves
   // the donor unchanged.
   registry.preparePopulationGrowth(state, unique.size(), core::ParticleSpecies::kBlackHole);
-  report.touched_gas_rows = batch.commit(state);
+  // Pass 03 (E03): every remaining fallible step -- index-range checks, the
+  // BH engine records of the new particles and the serialized replacement
+  // sidecar block -- is staged BEFORE the donor gas is committed. The
+  // sidecar is prepared against the post-seeding live population
+  // (extra_live_ids = the precommitted IDs); after the gas commit only
+  // particle-table appends (capacity reserved by preparePopulationGrowth)
+  // and the noexcept sidecar publication remain.
+  if (state.particles.size() + unique.size() >= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+    throw std::overflow_error("applyHaloSeeding: local particle count exceeds the uint32 sidecar index");
+  }
   BlackHoleEngineStore store(state);
   for (std::size_t i = 0; i < unique.size(); ++i) {
+    if (store.has(ids[i])) throw std::runtime_error("applyHaloSeeding: precommitted ID already owns a BH record");
+    BlackHoleEngineRecord rec{};
+    rec.horizon_mass_code = transfers[i].mass;
+    // The seed converts gas rest mass into the BH; the donor's thermal and
+    // kinetic energy is not carried by a collisionless particle beyond its
+    // momentum: thermal energy goes to the named captured-energy ledger.
+    rec.cumulative_captured_gas_energy_code = transfers[i].thermal;
+    rec.flags = kBhFlagInitialized | kBhFlagSeededByHalo;
+    rec.seed_halo_key = unique[i].candidate->halo_key;
+    rec.source_time_code = event_time_code;
+    rec.interval_index = interval_index;
+    rec.birth_time_code = event_time_code;
+    rec.birth_scale_factor = par.event_scale_factor;
+    store.put(ids[i], rec);
+  }
+  std::vector<std::uint64_t> new_ids(ids.begin(), ids.end());
+  std::sort(new_ids.begin(), new_ids.end());
+  core::ModuleSidecarRegistry::PreparedBlock prepared_sidecar = state.sidecars.prepare(store.buildBlock(state, new_ids));
+  report.seeded_particle_ids.reserve(unique.size());
+  report.touched_gas_rows = batch.commit(state);
+  for (std::size_t i = 0; i < unique.size(); ++i) {
     const std::size_t p = state.particles.size();
-    if (p >= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
-      throw std::overflow_error("applyHaloSeeding: local particle count exceeds the uint32 sidecar index");
-    }
     state.resizeParticles(p + 1U);
     state.particles.position_x_comoving[p] = transfers[i].position[0];
     state.particles.position_y_comoving[p] = transfers[i].position[1];
@@ -153,7 +180,7 @@ BhSeedingReport applyHaloSeeding(core::SimulationState& state, std::span<const B
     state.particle_sidecar.owning_rank[p] = unique[i].candidate->owner_rank;
     // A04: born at the committed epoch (no drift from t = 0, no double drift).
     state.particle_sidecar.last_drift_time_code[p] = event_time_code;
-    state.particle_sidecar.last_drift_scale_factor[p] = parameters.event_scale_factor;
+    state.particle_sidecar.last_drift_scale_factor[p] = par.event_scale_factor;
     const std::size_t b = state.black_holes.size();
     state.black_holes.resize(b + 1U);
     state.black_holes.particle_index[b] = static_cast<std::uint32_t>(p);
@@ -166,19 +193,6 @@ BhSeedingReport applyHaloSeeding(core::SimulationState& state, std::span<const B
     state.black_holes.cumulative_feedback_energy_code[b] = 0.0;
     state.black_holes.duty_cycle_active_time_code[b] = 0.0;
     state.black_holes.duty_cycle_total_time_code[b] = 0.0;
-    BlackHoleEngineRecord rec{};
-    rec.horizon_mass_code = transfers[i].mass;
-    // The seed converts gas rest mass into the BH; the donor's thermal and
-    // kinetic energy is not carried by a collisionless particle beyond its
-    // momentum: thermal energy goes to the named captured-energy ledger.
-    rec.cumulative_captured_gas_energy_code = transfers[i].thermal;
-    rec.flags = kBhFlagInitialized | kBhFlagSeededByHalo;
-    rec.seed_halo_key = unique[i].candidate->halo_key;
-    rec.source_time_code = event_time_code;
-    rec.interval_index = interval_index;
-    rec.birth_time_code = event_time_code;
-    rec.birth_scale_factor = parameters.event_scale_factor;
-    store.put(ids[i], rec);
     ++report.seeded;
     report.seeded_mass_code += transfers[i].mass;
     report.seeded_particle_ids.push_back(ids[i]);
@@ -186,7 +200,7 @@ BhSeedingReport applyHaloSeeding(core::SimulationState& state, std::span<const B
   state.notifyParticleMassMutation();
   state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kBlackHole)] += report.seeded;
   state.rebuildSpeciesIndex();
-  store.store(state);
+  state.sidecars.publish(prepared_sidecar);
   // The gravity-source generation is advanced once, collectively, by the
   // workflow at the end of the discrete source epoch (communicator-consistent).
   return report;

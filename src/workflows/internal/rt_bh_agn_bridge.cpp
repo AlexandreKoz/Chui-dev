@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -42,41 +43,48 @@ std::vector<T> decodeRecords(const std::vector<std::uint8_t>& bytes) {
 MpiBhSupportExchange::MpiBhSupportExchange(const parallel::MpiContext& mpi, const core::SimulationState& state,
                                            std::span<const std::uint8_t> mask, const physics::PeriodicBox& box)
     : m_mpi(mpi), m_box(box) {
-  std::array<double, 7> local{std::numeric_limits<double>::max(), std::numeric_limits<double>::max(),
-                              std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
-                              -std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(), 0.0};
-  const physics::BhOwnedLeafView leaves{mask};
-  for (std::size_t row = 0; row < state.cells.size(); ++row) {
-    if (!leaves.owned(row)) continue;
-    std::array<double, 3> hw{};
-    if (!physics::bhCellHalfWidthStored(state, static_cast<std::uint32_t>(row), hw)) continue;
-    const double x[3] = {state.cells.center_x_comoving[row], state.cells.center_y_comoving[row],
-                         state.cells.center_z_comoving[row]};
-    for (int a = 0; a < 3; ++a) {
-      local[a] = std::min(local[a], x[a] - hw[a]);
-      local[3 + a] = std::max(local[3 + a], x[a] + hw[a]);
+  // Pass 03 (E02): local box evaluation and decoding are guarded stages.
+  const std::vector<std::uint8_t> bytes = physics::collectiveStage(*this, "support.boxes.local", [&] {
+    std::array<double, 7> local{std::numeric_limits<double>::max(), std::numeric_limits<double>::max(),
+                                std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+                                -std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(), 0.0};
+    const physics::BhOwnedLeafView leaves{mask};
+    for (std::size_t row = 0; row < state.cells.size(); ++row) {
+      if (!leaves.owned(row)) continue;
+      std::array<double, 3> hw{};
+      if (!physics::bhCellHalfWidthStored(state, static_cast<std::uint32_t>(row), hw)) continue;
+      const double x[3] = {state.cells.center_x_comoving[row], state.cells.center_y_comoving[row],
+                           state.cells.center_z_comoving[row]};
+      for (int a = 0; a < 3; ++a) {
+        local[a] = std::min(local[a], x[a] - hw[a]);
+        local[3 + a] = std::max(local[3 + a], x[a] + hw[a]);
+      }
+      local[6] = 1.0;
     }
-    local[6] = 1.0;
-  }
-  // Stars contribute to the torque decomposition: include them in the box.
-  for (std::size_t s = 0; s < state.star_particles.size(); ++s) {
-    const std::uint32_t p = state.star_particles.particle_index[s];
-    if (p >= state.particles.size()) continue;
-    const double x[3] = {state.particles.position_x_comoving[p], state.particles.position_y_comoving[p],
-                         state.particles.position_z_comoving[p]};
-    for (int a = 0; a < 3; ++a) {
-      local[a] = std::min(local[a], x[a]);
-      local[3 + a] = std::max(local[3 + a], x[a]);
+    // Stars contribute to the torque decomposition: include them in the box.
+    for (std::size_t s = 0; s < state.star_particles.size(); ++s) {
+      const std::uint32_t p = state.star_particles.particle_index[s];
+      if (p >= state.particles.size()) continue;
+      const double x[3] = {state.particles.position_x_comoving[p], state.particles.position_y_comoving[p],
+                           state.particles.position_z_comoving[p]};
+      for (int a = 0; a < 3; ++a) {
+        local[a] = std::min(local[a], x[a]);
+        local[3 + a] = std::max(local[3 + a], x[a]);
+      }
+      local[6] = 1.0;
     }
-    local[6] = 1.0;
-  }
-  std::vector<std::uint8_t> bytes;
-  appendRecord(bytes, local);
+    std::vector<std::uint8_t> out;
+    appendRecord(out, local);
+    return out;
+  });
   const std::vector<std::uint8_t> all = m_mpi.allgatherBytesBounded(bytes);
-  m_rank_boxes = decodeRecords<std::array<double, 7>>(all);
-  if (m_rank_boxes.size() != static_cast<std::size_t>(m_mpi.worldSize())) {
-    throw std::runtime_error("BH support exchange: rank box allgather size mismatch");
-  }
+  m_rank_boxes = physics::collectiveStage(*this, "support.boxes.decode", [&] {
+    auto boxes = decodeRecords<std::array<double, 7>>(all);
+    if (boxes.size() != static_cast<std::size_t>(m_mpi.worldSize())) {
+      throw std::runtime_error("BH support exchange: rank box allgather size mismatch");
+    }
+    return boxes;
+  });
 }
 
 bool MpiBhSupportExchange::sphereIntersectsRank(const physics::BhSupportQuery& q, int rank) const {
@@ -99,44 +107,85 @@ bool MpiBhSupportExchange::sphereIntersectsRank(const physics::BhSupportQuery& q
 }
 
 std::vector<physics::BhSupportQuery> MpiBhSupportExchange::routeQueries(std::span<const physics::BhSupportQuery> q) {
+  // Pass 03 (E02): pack -> agree -> bounded all-to-all (itself count-agreed)
+  // -> decode -> agree. A local failure in packing or decoding is agreed by
+  // every rank before the next collective; no rank is stranded.
   const int world = m_mpi.worldSize();
-  std::vector<std::vector<std::uint8_t>> send(static_cast<std::size_t>(world));
-  for (const physics::BhSupportQuery& query : q) {
-    for (int r = 0; r < world; ++r) {
-      if (sphereIntersectsRank(query, r)) appendRecord(send[static_cast<std::size_t>(r)], query);
+  std::vector<std::vector<std::uint8_t>> send = physics::collectiveStage(*this, "support.route.pack", [&] {
+    std::vector<std::vector<std::uint8_t>> out(static_cast<std::size_t>(world));
+    for (const physics::BhSupportQuery& query : q) {
+      for (int r = 0; r < world; ++r) {
+        if (sphereIntersectsRank(query, r)) appendRecord(out[static_cast<std::size_t>(r)], query);
+      }
     }
-  }
+    return out;
+  });
   const auto received = parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
-  m_last_routed.clear();
-  for (const auto& bytes : received) {
-    const auto records = decodeRecords<physics::BhSupportQuery>(bytes);
-    m_last_routed.insert(m_last_routed.end(), records.begin(), records.end());
-  }
-  std::sort(m_last_routed.begin(), m_last_routed.end(), [](const auto& a, const auto& b) {
-    return std::tie(a.origin_rank, a.query_index) < std::tie(b.origin_rank, b.query_index);
+  send.clear();
+  send.shrink_to_fit();  // release the packed copies before decoding (E08 peak)
+  m_last_routed = physics::collectiveStage(*this, "support.route.decode", [&] {
+    std::size_t total = 0U;
+    for (const auto& bytes : received) {
+      if (bytes.size() % sizeof(physics::BhSupportQuery) != 0U) {
+        throw std::runtime_error("BH support exchange: truncated query payload");
+      }
+      total += bytes.size() / sizeof(physics::BhSupportQuery);
+    }
+    std::vector<physics::BhSupportQuery> routed;
+    routed.reserve(total);
+    for (const auto& bytes : received) {
+      const std::size_t n = bytes.size() / sizeof(physics::BhSupportQuery);
+      const std::size_t first = routed.size();
+      routed.resize(first + n);
+      if (n > 0U) std::memcpy(routed.data() + first, bytes.data(), bytes.size());
+    }
+    std::sort(routed.begin(), routed.end(), [](const auto& a, const auto& b) {
+      return std::tie(a.origin_rank, a.query_index) < std::tie(b.origin_rank, b.query_index);
+    });
+    for (const auto& query : routed) {
+      if (query.origin_rank >= static_cast<std::uint32_t>(world)) {
+        throw std::runtime_error("BH support exchange: routed query with an invalid origin rank");
+      }
+    }
+    return routed;
   });
   return m_last_routed;
 }
 
 std::vector<physics::BhSupportReply> MpiBhSupportExchange::returnReplies(std::span<const physics::BhSupportReply> r) {
-  if (r.size() != m_last_routed.size()) {
-    throw std::logic_error("BH support exchange: reply count differs from the routed query count");
-  }
-  std::vector<std::vector<std::uint8_t>> send(static_cast<std::size_t>(m_mpi.worldSize()));
-  for (std::size_t i = 0; i < r.size(); ++i) {
-    appendRecord(send[m_last_routed[i].origin_rank], r[i]);
-  }
-  const auto received = parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
-  std::vector<physics::BhSupportReply> out;
-  for (const auto& bytes : received) {
-    const auto records = decodeRecords<physics::BhSupportReply>(bytes);
-    out.insert(out.end(), records.begin(), records.end());
-  }
-  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
-    return std::tie(a.query_index, a.responder_rank) < std::tie(b.query_index, b.responder_rank);
+  std::vector<std::vector<std::uint8_t>> send = physics::collectiveStage(*this, "support.reply.pack", [&] {
+    if (r.size() != m_last_routed.size()) {
+      throw std::logic_error("BH support exchange: reply count differs from the routed query count");
+    }
+    std::vector<std::vector<std::uint8_t>> out(static_cast<std::size_t>(m_mpi.worldSize()));
+    for (std::size_t i = 0; i < r.size(); ++i) appendRecord(out[m_last_routed[i].origin_rank], r[i]);
+    return out;
   });
+  const auto received = parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
+  send.clear();
+  send.shrink_to_fit();
   m_last_routed.clear();
-  return out;
+  return physics::collectiveStage(*this, "support.reply.decode", [&] {
+    std::size_t total = 0U;
+    for (const auto& bytes : received) {
+      if (bytes.size() % sizeof(physics::BhSupportReply) != 0U) {
+        throw std::runtime_error("BH support exchange: truncated reply payload");
+      }
+      total += bytes.size() / sizeof(physics::BhSupportReply);
+    }
+    std::vector<physics::BhSupportReply> out;
+    out.reserve(total);
+    for (const auto& bytes : received) {
+      const std::size_t n = bytes.size() / sizeof(physics::BhSupportReply);
+      const std::size_t first = out.size();
+      out.resize(first + n);
+      if (n > 0U) std::memcpy(out.data() + first, bytes.data(), bytes.size());
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+      return std::tie(a.query_index, a.responder_rank) < std::tie(b.query_index, b.responder_rank);
+    });
+    return out;
+  });
 }
 
 bool MpiBhSupportExchange::allAgree(bool local_ok) { return m_mpi.allreduceMinUint64(local_ok ? 1U : 0U) == 1U; }
@@ -391,16 +440,24 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
   // Pass 02 (A10): rows whose specific internal energy the AGN commit changed
   // are refreshed through the single refresh contract (temperature rescaled
   // with u_new/u_before at fixed composition) before RT reads T/u.
-  if (in.thermodynamic_refresh != nullptr && m_radiation.has_value() && !report.agn.thermodynamic_touches.empty()) {
-    std::vector<hydro::GasThermodynamicTouch> touches;
-    touches.reserve(report.agn.thermodynamic_touches.size());
-    for (const physics::SourceTouchedRow& t : report.agn.thermodynamic_touches) {
-      touches.push_back(hydro::GasThermodynamicTouch{.cell_row = t.row,
-                                                     .internal_energy_before_code = t.internal_energy_before_code});
-    }
-    const hydro::GasThermodynamicRefreshReport refreshed =
-        hydro::refreshGasThermodynamics(state, touches, *in.thermodynamic_refresh);
-    report.thermodynamic_refreshed_rows = refreshed.refreshed_cells;
+  // Pass 03 (E02): the refresh is rank-local but is followed by collective
+  // RT rounds, so its verdict is agreed by every rank (including ranks with
+  // no touched rows) before the next collective. It refreshes derived
+  // caches of an already committed AGN epoch; a failure is fatal on all
+  // ranks (recover from the last checkpoint), never a stranded collective.
+  if (in.thermodynamic_refresh != nullptr && m_radiation.has_value()) {
+    physics::collectiveStage(*exchange, "rt.pre_refresh", [&] {
+      if (report.agn.thermodynamic_touches.empty()) return;
+      std::vector<hydro::GasThermodynamicTouch> touches;
+      touches.reserve(report.agn.thermodynamic_touches.size());
+      for (const physics::SourceTouchedRow& t : report.agn.thermodynamic_touches) {
+        touches.push_back(hydro::GasThermodynamicTouch{.cell_row = t.row,
+                                                       .internal_energy_before_code = t.internal_energy_before_code});
+      }
+      const hydro::GasThermodynamicRefreshReport refreshed =
+          hydro::refreshGasThermodynamics(state, touches, *in.thermodynamic_refresh);
+      report.thermodynamic_refreshed_rows = refreshed.refreshed_cells;
+    });
   }
   if (m_radiation.has_value()) {
     const std::uint32_t rank = static_cast<std::uint32_t>(m_mpi.worldRank());
@@ -422,6 +479,9 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
     };
     std::string local_error;
     radiation::RadiationIntervalInputs rin;
+    std::optional<core::RadiationMomentSoa> staged_radiation;  // E02: published by move after agreement
+    core::MemoryReservation staged_radiation_reservation;
+    std::uint64_t staged_baseline_before = 0U;
     try {
       // A05-07: allocation keys on the RT identity, not on local emptiness: a
       // zero-work rank is initialized once (metadata, zero records) and keeps
@@ -429,8 +489,8 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
       if (!state.radiation.initialized()) {
         // Corrective pass 04 (A01-10): the canonical persistent moments are
         // admitted before allocation and handed to the process baseline.
-        core::MemoryReservation state_reservation;
-        std::uint64_t baseline_before = 0U;
+        // Pass 03 (E02): built into a STAGED object; state.radiation is only
+        // assigned (noexcept move) after every rank agreed.
         if (m_governor != nullptr) {
           std::uint64_t cells = 0U;
           for (std::size_t patch = 0; patch < state.patches.size(); ++patch) {
@@ -442,36 +502,32 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
               core::checkedMemoryBytesMultiply(values, 4U * sizeof(double), "RT moments"),
               core::checkedMemoryBytesMultiply(state.patches.size(), sizeof(core::RadiationPatchRecord), "RT records"),
               "RT canonical state");
-          baseline_before = m_governor->snapshot().baseline_owned_bytes;
-          state_reservation = m_governor->reserve(core::MemoryClass::kCanonicalPersistent, bytes,
-                                                  "radiation.canonical_moments");
-          state_reservation.commit();
+          staged_baseline_before = m_governor->snapshot().baseline_owned_bytes;
+          staged_radiation_reservation = m_governor->reserve(core::MemoryClass::kCanonicalPersistent, bytes,
+                                                             "radiation.canonical_moments");
+          staged_radiation_reservation.commit();
         }
-        radiation::allocateRadiationState(state, m_radiation->settings().spectrum, m_config.physics.rt.c_fraction,
-                                          in.scale_factor_begin, rank);
-        if (state_reservation.valid()) {
-          const std::uint64_t owned = core::checkedMemoryBytesAdd(
-              core::checkedMemoryBytesMultiply(
-                  static_cast<std::uint64_t>(state.radiation.energy_density_comoving.capacity()) +
-                      state.radiation.flux_x_comoving.capacity() + state.radiation.flux_y_comoving.capacity() +
-                      state.radiation.flux_z_comoving.capacity(),
-                  sizeof(double), "RT moments"),
-              core::checkedMemoryBytesMultiply(state.radiation.patches.capacity(),
-                                               sizeof(core::RadiationPatchRecord), "RT records"),
-              "RT canonical state");
-          state_reservation.reconcileBaselineOwnedAndRelease(
-              core::checkedMemoryBytesAdd(baseline_before, owned, "RT baseline"));
+        staged_radiation = radiation::buildRadiationState(state, m_radiation->settings().spectrum,
+                                                          m_config.physics.rt.c_fraction, in.scale_factor_begin, rank);
+        staged_radiation->speed_of_light_code = m_radiation->settings().coupling.c_code;  // A05-08 cone mirror
+        if (staged_radiation->spectral_definition_sha256 != m_radiation->settings().spectrum.sha256) {
+          throw std::runtime_error("staged spectral definition hash differs from the configured RT spectrum");
         }
-      }
-      state.radiation.speed_of_light_code = m_radiation->settings().coupling.c_code;  // A05-08 cone mirror
-      std::string reason;
-      if (!radiation::radiationRecordsMatchPatches(state, rank, &reason)) {
-        throw std::runtime_error("RT records no longer match the leaf patch tiling: " + reason +
-                                 " (geometry identity incl. widths/generation; remap must run at the regrid "
-                                 "transaction)");
-      }
-      if (state.radiation.spectral_definition_sha256 != m_radiation->settings().spectrum.sha256) {
-        throw std::runtime_error("stored spectral definition hash differs from the configured RT spectrum");
+      } else {
+        std::string reason;
+        if (!radiation::radiationRecordsMatchPatches(state, rank, &reason)) {
+          throw std::runtime_error("RT records no longer match the leaf patch tiling: " + reason +
+                                   " (geometry identity incl. widths/generation; remap must run at the regrid "
+                                   "transaction)");
+        }
+        if (state.radiation.spectral_definition_sha256 != m_radiation->settings().spectrum.sha256) {
+          throw std::runtime_error("stored spectral definition hash differs from the configured RT spectrum");
+        }
+        if (state.radiation.speed_of_light_code != 0.0 &&
+            state.radiation.speed_of_light_code != m_radiation->settings().coupling.c_code) {
+          throw std::runtime_error("stored RT speed of light mirror differs from the configured c (refused; "
+                                   "never silently re-scaled)");
+        }
       }
       rin.dt_proper_code = dt_proper;
       rin.scale_factor_begin = in.scale_factor_begin;
@@ -484,6 +540,26 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
       local_error = e.what();
     }
     agree(local_error, "RT preparation");
+    // Derived cone-mirror refresh (A05-08) after authorization only.
+    if (state.radiation.initialized()) state.radiation.speed_of_light_code = m_radiation->settings().coupling.c_code;
+    if (staged_radiation.has_value()) {
+      // Authorized fresh initialization (vacuum moments), published by move.
+      state.radiation = std::move(*staged_radiation);
+      staged_radiation.reset();
+      if (staged_radiation_reservation.valid()) {
+        const std::uint64_t owned = core::checkedMemoryBytesAdd(
+            core::checkedMemoryBytesMultiply(
+                static_cast<std::uint64_t>(state.radiation.energy_density_comoving.capacity()) +
+                    state.radiation.flux_x_comoving.capacity() + state.radiation.flux_y_comoving.capacity() +
+                    state.radiation.flux_z_comoving.capacity(),
+                sizeof(double), "RT moments"),
+            core::checkedMemoryBytesMultiply(state.radiation.patches.capacity(), sizeof(core::RadiationPatchRecord),
+                                             "RT records"),
+            "RT canonical state");
+        staged_radiation_reservation.reconcileBaselineOwnedAndRelease(
+            core::checkedMemoryBytesAdd(staged_baseline_before, owned, "RT baseline"));
+      }
+    }
 
     // Source planning: collective routing rounds (every rank, every round).
     radiation::AgnRadiationSourcePlan agn_plan;
@@ -555,10 +631,32 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
         magnetic_energy_before += mhd::patchMagneticEnergy(state.magnetic_faces, i, in.scale_factor_end);
       }
     }
-    // RT interval: collective prepare/commit inside the runtime. A throw here
-    // leaves every BH pending budget, event ID and cursor untouched (A07).
-    report.radiation = m_radiation->advanceInterval(state, rin);
+    // Pass 03 (E03): JOINT two-sided transaction. (1) The RT interval is
+    // prepared collectively and returned as an unpublished candidate (its
+    // global ledger already agreed); (2) the donor postimage (BH pending
+    // budgets, cursors, event sequence, serialized sidecar, reserved bucket)
+    // is prepared locally; (3) ONE collective vote authorizes both; (4) both
+    // are published by noexcept operations with no allocation, validation or
+    // collective in between. A failure at (1)-(3) on any rank leaves gas,
+    // radiation, composition, BH budgets, cursors and event IDs unchanged on
+    // every rank (no double emission on retry: the quote cursor is unchanged).
+    radiation::RadiationIntervalCandidate rt_candidate = m_radiation->prepareInterval(state, rin);
+    radiation::AgnRadiationReceiptStage receipt_stage;
+    local_error.clear();
+    try {
+      physics::bhMaybeInjectCollectiveFault("rt.receipt.prepare", rank);
+      receipt_stage = radiation::prepareAgnRadiationReceipts(state, agn_plan);
+    } catch (const std::exception& e) {
+      local_error = e.what();
+    }
+    agree(local_error, "RT + AGN donor receipt authorization");
+    radiation::RadiationRuntime::publishInterval(state, rt_candidate);
+    radiation::publishAgnRadiationReceipts(state, receipt_stage);
+    report.radiation = std::move(rt_candidate.report);
+    report.agn_receipts = receipt_stage.report;
     if (rmhd) {
+      // Post-publication invariant (fatal logic assertion, not a fallible
+      // step of the transaction): publication never writes magnetic lanes.
       double magnetic_energy_after = 0.0;
       for (std::size_t i = 0; i < state.magnetic_faces.patches.size(); ++i) {
         magnetic_energy_after += mhd::patchMagneticEnergy(state.magnetic_faces, i, in.scale_factor_end);
@@ -569,9 +667,6 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
       }
       report.rmhd_magnetic_energy_comoving = magnetic_energy_after;
     }
-    // A07: receipts only after the RT commit succeeded on every rank (the
-    // runtime's commit vote is unanimous). Debits exactly the quoted energy.
-    report.agn_receipts = radiation::commitAgnRadiationReceipts(state, agn_plan);
     // Pass 04 v03 (A05-01): the photochemistry exchange of this interval was
     // applied to the composition lanes inside the RT commit (photons and
     // ionizations from the same numbers); no rate cache is published and the

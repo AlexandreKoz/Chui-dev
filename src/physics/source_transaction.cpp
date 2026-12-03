@@ -268,6 +268,28 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
       return false;
     }
   }
+  // Pass 03 (E03): commit() writes composition through addValue/scaleRow; a
+  // SPARSE lane could activate a sparse row (allocation) after authorization.
+  // Every composition lane a committed row can touch must therefore be stored
+  // densely; otherwise the batch is refused here, before the vote.
+  if (state.gas_composition.enabled()) {
+    bool composition_touched = false;
+    for (const RowAggregate& r : m_rows) {
+      if (r.retained_fraction < 1.0 || r.delta.metal_mass_code != 0.0) composition_touched = true;
+      for (std::size_t e = 0; e < k_chemical_element_count; ++e) {
+        if (r.delta.element_mass_code[e] != 0.0) composition_touched = true;
+      }
+    }
+    if (composition_touched) {
+      for (std::size_t lane = 0; lane < state.gas_composition.laneCount(); ++lane) {
+        if (!state.gas_composition.laneStoredDensely(lane)) {
+          reject("composition lane " + std::to_string(lane) +
+                 " is sparse: an atomic (no-allocation) source commit requires dense composition lanes");
+          return false;
+        }
+      }
+    }
+  }
   // No-fail commit (A09): every container commit() writes is sized here.
   m_touched.clear();
   m_touched.reserve(m_rows.size());

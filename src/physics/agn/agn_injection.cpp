@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <exception>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -11,6 +12,7 @@
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
 #include "cosmosim/physics/black_hole/bh_supply.hpp"
+#include "cosmosim/physics/agn/agn_refinement_queue.hpp"
 #include "cosmosim/physics/source_transaction.hpp"
 
 namespace cosmosim::physics {
@@ -456,16 +458,21 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   };
 
   {
+    // Pass 03 (E02): rank-local evaluation and reduction are agreed stages.
     const auto routed = exchange.routeQueries(queries);
-    const auto replies = exchange.returnReplies(evaluate(routed, false, nullptr));
-    std::vector<std::uint8_t> seen(sources.size(), 0U);
-    for (const BhSupportReply& r : replies) {
-      if (r.query_index >= sources.size() || sources[r.query_index].id != r.bh_id) {
-        throw std::runtime_error("AgnFeedbackInjector: statistics reply does not match its query");
+    const auto local_replies =
+        collectiveStage(exchange, "agn.stats.evaluate", [&] { return evaluate(routed, false, nullptr); });
+    const auto replies = exchange.returnReplies(local_replies);
+    collectiveStage(exchange, "agn.stats.reduce", [&] {
+      std::vector<std::uint8_t> seen(sources.size(), 0U);
+      for (const BhSupportReply& r : replies) {
+        if (r.query_index >= sources.size() || sources[r.query_index].id != r.bh_id) {
+          throw std::runtime_error("AgnFeedbackInjector: statistics reply does not match its query");
+        }
+        mergeStats(sources[r.query_index].stats, r.accumulators, seen[r.query_index] == 0U);
+        seen[r.query_index] = 1U;
       }
-      mergeStats(sources[r.query_index].stats, r.accumulators, seen[r.query_index] == 0U);
-      seen[r.query_index] = 1U;
-    }
+    });
   }
 
   // Owner: channel amplitudes, staged in the fixed order thermal -> kick ->
@@ -494,8 +501,11 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
       const double unresolved_fraction = st[kSumWeightMass] > 0.0 ? st[kUnresolvedMass] / st[kSumWeightMass] : 0.0;
       report.max_unresolved_mass_fraction = std::max(report.max_unresolved_mass_fraction, unresolved_fraction);
       if (coarsest > required) {
-        report.refinement_requests.push_back(AgnRefinementRequest{s.id, s.position, q.support_radius_stored, required,
-                                                                  coarsest, unresolved_fraction});
+        AgnRefinementRequest request{s.id, s.position, q.support_radius_stored, required, coarsest, unresolved_fraction};
+        request.interval_index = ctx.interval_index;
+        request.required_cell_width_stored = ctx.frame.storedLength(required);
+        request.coarsest_cell_width_stored = ctx.frame.storedLength(coarsest);
+        report.refinement_requests.push_back(request);
         ++report.unresolved_injection;
         if (m_config.unresolved_policy == core::AgnUnresolvedPolicyConfig::kHoldUntilResolved) {
           r.flags |= kBhFlagPendingFeedbackHeld;
@@ -658,18 +668,23 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   std::string failure;
   {
     const auto routed = exchange.routeQueries(queries);
-    std::vector<BhSupportReply> local = evaluate(routed, true, &batch);
-    if (batch.size() > 0U) {
-      local_ok = batch.prepare(state) && batch.validate();
-      if (!local_ok) failure = batch.report().failure;
-    }
+    std::vector<BhSupportReply> local = collectiveStage(exchange, "agn.commit.plan", [&] {
+      std::vector<BhSupportReply> out = evaluate(routed, true, &batch);
+      if (batch.size() > 0U) {
+        local_ok = batch.prepare(state) && batch.validate();
+        if (!local_ok) failure = batch.report().failure;
+      }
+      return out;
+    });
     commit_replies = exchange.returnReplies(local);
   }
   std::vector<ConservedIncrement> gas_by_source(sources.size());
   std::vector<std::array<double, 4>> shares(sources.size(), {0.0, 0.0, 0.0, 0.0});
   for (const BhSupportReply& r : commit_replies) {
     if (r.query_index >= sources.size() || sources[r.query_index].id != r.bh_id) {
-      throw std::runtime_error("AgnFeedbackInjector: commit reply does not match its query");
+      local_ok = false;  // agreed below (E02): never a rank-local throw before the vote
+      failure = "AgnFeedbackInjector: commit reply does not match its query";
+      continue;
     }
     gas_by_source[r.query_index] += r.transferred;
     shares[r.query_index][0] += r.accumulators[kThermalShare];
@@ -677,97 +692,168 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     shares[r.query_index][2] += r.accumulators[kJetShare];
     shares[r.query_index][3] += r.accumulators[kWindShare];
   }
-  // Owner closure gate (A05/A09): planned gas energy + predicted BH kinetic
-  // change == released budget; BH mass stays positive; no budget overdrawn.
+  // Owner closure gate (A05/A09) and staged owner POSTIMAGE (pass 03
+  // E03/E09). The owner independently authorizes, from its own record and
+  // the globally summed recipient increments of each event:
+  //  * energy: planned gas energy + BH kinetic change == released budget;
+  //  * mass: released wind/jet mass <= pending reservoir, BH mass > 0;
+  //  * elements and metals: gas element increments == the proportional debit
+  //    of the pending element reservoir (no free metals, no negative lanes);
+  //  * momentum: BH momentum change == -(gas momentum increment) exactly
+  //    (v_new is solved from it), so total momentum closes;
+  //  * exactly-once: mechanical cursor older than this interval and owner
+  //    version unchanged since the quote (stale/replayed event refused).
+  // The complete owner postimage (records, particle mass/velocity, serialized
+  // sidecar with reserved bucket) is built here, BEFORE the vote; after the
+  // vote only noexcept assignments and the no-allocation batch commit run.
   std::vector<Vec3> v_new_by_source(sources.size());
-  for (std::size_t i = 0; i < sources.size() && local_ok; ++i) {
-    const Pending& s = sources[i];
-    const BlackHoleEngineRecord& r = s.record;
-    const ConservedIncrement& gas = gas_by_source[i];
-    const double m_old = state.particles.mass_code[s.particle_row];
-    const double m_new = m_old - gas.mass_code;
-    if (!(m_new > 0.0)) {
-      local_ok = false;
-      failure = "AGN release would make a BH dynamical mass non-positive";
-      break;
-    }
-    const Vec3 v_new{(m_old * s.velocity[0] - gas.momentum_code[0]) / m_new,
-                     (m_old * s.velocity[1] - gas.momentum_code[1]) / m_new,
-                     (m_old * s.velocity[2] - gas.momentum_code[2]) / m_new};
-    v_new_by_source[i] = v_new;
-    const double dk_bh = 0.5 * m_new * dot(v_new, v_new) - 0.5 * m_old * dot(s.velocity, s.velocity);
-    const double released = s.thermal_q + s.kick_q + s.jet_q + s.wind_q;
-    const bool overdraw = s.thermal_q > r.pending_thermal_energy_code * (1.0 + 1.0e-12) ||
-        s.kick_q > r.pending_kick_energy_code * (1.0 + 1.0e-12) ||
-        s.jet_q > r.pending_jet_energy_code * (1.0 + 1.0e-12) ||
-        s.wind_q > r.pending_wind_energy_code * (1.0 + 1.0e-12) ||
-        s.wind_mass + s.jet_mass > r.pending_wind_mass_code * (1.0 + 1.0e-12);
-    if (overdraw) {
-      local_ok = false;
-      failure = "AGN release overdraws a pending budget of BH " + std::to_string(s.id);
-      break;
-    }
-    if (released > 0.0) {
-      const double residual = std::abs(gas.total_energy_code + dk_bh - released) / released;
-      report.max_energy_closure_residual = std::max(report.max_energy_closure_residual, residual);
-      if (!(residual <= 1.0e-10)) {
+  std::vector<double> m_new_by_source(sources.size(), 0.0);
+  std::vector<BlackHoleEngineRecord> staged(sources.size());
+  core::ModuleSidecarRegistry::PreparedBlock prepared_sidecar;
+  core::ModuleSidecarRegistry::PreparedBlock prepared_queue;
+  try {
+    for (std::size_t i = 0; i < sources.size() && local_ok; ++i) {
+      const Pending& s = sources[i];
+      const BlackHoleEngineRecord& r = s.record;
+      const ConservedIncrement& gas = gas_by_source[i];
+      const double m_old = state.particles.mass_code[s.particle_row];
+      const double m_new = m_old - gas.mass_code;
+      if (!(m_new > 0.0)) {
         local_ok = false;
-        failure = "AGN energy closure fails before commit for BH " + std::to_string(s.id) + " (residual " +
-                  std::to_string(residual) + ")";
+        failure = "AGN release would make a BH dynamical mass non-positive";
         break;
       }
+      const Vec3 v_new{(m_old * s.velocity[0] - gas.momentum_code[0]) / m_new,
+                       (m_old * s.velocity[1] - gas.momentum_code[1]) / m_new,
+                       (m_old * s.velocity[2] - gas.momentum_code[2]) / m_new};
+      v_new_by_source[i] = v_new;
+      m_new_by_source[i] = m_new;
+      const double dk_bh = 0.5 * m_new * dot(v_new, v_new) - 0.5 * m_old * dot(s.velocity, s.velocity);
+      const double released = s.thermal_q + s.kick_q + s.jet_q + s.wind_q;
+      const double mass_released = s.wind_mass + s.jet_mass;
+      const bool overdraw = s.thermal_q > r.pending_thermal_energy_code * (1.0 + 1.0e-12) ||
+          s.kick_q > r.pending_kick_energy_code * (1.0 + 1.0e-12) ||
+          s.jet_q > r.pending_jet_energy_code * (1.0 + 1.0e-12) ||
+          s.wind_q > r.pending_wind_energy_code * (1.0 + 1.0e-12) ||
+          mass_released > r.pending_wind_mass_code * (1.0 + 1.0e-12);
+      if (overdraw) {
+        local_ok = false;
+        failure = "AGN release overdraws a pending budget of BH " + std::to_string(s.id);
+        break;
+      }
+      if (released > 0.0) {
+        const double residual = std::abs(gas.total_energy_code + dk_bh - released) / released;
+        report.max_energy_closure_residual = std::max(report.max_energy_closure_residual, residual);
+        if (!(residual <= 1.0e-10)) {
+          local_ok = false;
+          failure = "AGN energy closure fails before commit for BH " + std::to_string(s.id) + " (residual " +
+                    std::to_string(residual) + ")";
+          break;
+        }
+        std::uint64_t last = 0U;
+        if (bhEventCursorInterval(r.mechanical_event_cursor, last) && last >= ctx.interval_index) {
+          local_ok = false;
+          failure = "AGN mechanical event of BH " + std::to_string(s.id) + " replays an already committed interval";
+          break;
+        }
+      }
+      // Independent mass closure: the gas mass gained equals the reservoir debit.
+      const double mass_scale = std::max({std::abs(mass_released), std::abs(gas.mass_code), 1.0e-300});
+      if (std::abs(gas.mass_code - mass_released) > 1.0e-10 * mass_scale) {
+        local_ok = false;
+        failure = "AGN mass closure fails for BH " + std::to_string(s.id);
+        break;
+      }
+      // Independent element/metal closure (E09): proportional debit only.
+      const double frac = r.pending_wind_mass_code > 0.0 ? std::min(mass_released / r.pending_wind_mass_code, 1.0)
+                                                         : 0.0;
+      for (std::size_t el = 0; el < k_chemical_element_count && local_ok; ++el) {
+        const double debit = frac * r.pending_wind_element_mass_code[el];
+        const double scale = std::max({std::abs(debit), std::abs(gas.element_mass_code[el]), 1.0e-300});
+        if (gas.element_mass_code[el] < -1.0e-14 * scale || std::abs(gas.element_mass_code[el] - debit) > 1.0e-10 * scale) {
+          local_ok = false;
+          failure = "AGN element closure fails for BH " + std::to_string(s.id) + " (element lane " +
+                    std::to_string(el) + ")";
+        }
+      }
+      if (!local_ok) break;
+      {
+        const double debit = frac * r.pending_wind_metal_mass_code;
+        const double scale = std::max({std::abs(debit), std::abs(gas.metal_mass_code), 1.0e-300});
+        if (std::abs(gas.metal_mass_code - debit) > 1.0e-10 * scale) {
+          local_ok = false;
+          failure = "AGN metal closure fails for BH " + std::to_string(s.id);
+          break;
+        }
+      }
+      // Staged owner postimage.
+      BlackHoleEngineRecord post = r;
+      if (s.thermal_q > 0.0) post.pending_thermal_energy_code = std::max(post.pending_thermal_energy_code - s.thermal_q, 0.0);
+      if (s.kick_q > 0.0) post.pending_kick_energy_code = 0.0;
+      if (s.jet_q > 0.0) post.pending_jet_energy_code = std::max(post.pending_jet_energy_code - s.jet_q, 0.0);
+      if (mass_released > 0.0) {
+        for (std::size_t el = 0; el < k_chemical_element_count; ++el) post.pending_wind_element_mass_code[el] *= (1.0 - frac);
+        post.pending_wind_metal_mass_code *= (1.0 - frac);
+        post.pending_wind_mass_code = std::max(post.pending_wind_mass_code - mass_released, 0.0);
+        if (s.wind_mass > 0.0) post.pending_wind_energy_code = std::max(post.pending_wind_energy_code - s.wind_q, 0.0);
+      }
+      post.cumulative_deposited_energy_code += gas.total_energy_code + dk_bh;
+      if (released > 0.0) {
+        post.mechanical_event_cursor = bhEventCursorFor(ctx.interval_index);
+        ++post.event_sequence;
+      }
+      if (std::abs(post.dynamicalMassCode() - m_new) > 1.0e-10 * std::max(m_new, 1.0e-300)) {
+        local_ok = false;
+        failure = "AGN staged owner postimage: dynamical mass and particle mass disagree for BH " + std::to_string(s.id);
+        break;
+      }
+      staged[i] = post;
+      store.put(s.id, post);
     }
+    if (local_ok) {
+      prepared_sidecar = state.sidecars.prepare(store.buildBlock(state));
+      // Pass 03 (E06/E07): the refinement queue is part of the AGN postimage
+      // (replaced by every evaluation, restored by rollback, persisted).
+      if (m_config.refinement_enabled) {
+        std::sort(report.refinement_requests.begin(), report.refinement_requests.end(),
+                  [](const AgnRefinementRequest& a, const AgnRefinementRequest& b) { return a.bh_id < b.bh_id; });
+        prepared_queue = state.sidecars.prepare(buildAgnRefinementQueueBlock(report.refinement_requests));
+      }
+      report.thermodynamic_touches.reserve(batch.size() > 0U ? state.gas_cells.size() : 0U);
+    }
+  } catch (const std::exception& e) {
+    local_ok = false;
+    failure = std::string("AGN owner postimage preparation failed: ") + e.what();
   }
   if (!exchange.allAgree(local_ok)) {
     throw std::runtime_error("AGN injection transaction rejected collectively (no state mutated)" +
                              (failure.empty() ? std::string() : ": " + failure));
   }
+  // ---------------- publication: no allocation, no validation, no collective
   if (batch.size() > 0U) {
-    if (!batch.authorize(true)) throw std::logic_error("AGN injection authorization failed after unanimous vote");
+    if (!batch.authorize(true)) std::terminate();  // phase contract only (prepared+validated above)
     report.touched_gas_rows = batch.commit(state);
-    report.thermodynamic_touches.assign(batch.touchedRows().begin(), batch.touchedRows().end());
+    const auto touched = batch.touchedRows();
+    report.thermodynamic_touches.assign(touched.begin(), touched.end());  // capacity reserved before the vote
     report.gas_mutated = !report.touched_gas_rows.empty();
   }
   for (std::size_t i = 0; i < sources.size(); ++i) {
-    Pending& s = sources[i];
-    BlackHoleEngineRecord& r = s.record;
-    const ConservedIncrement& gas = gas_by_source[i];
+    const Pending& s = sources[i];
     const std::size_t p = s.particle_row;
-    const double m_old = state.particles.mass_code[p];
-    const double m_new = m_old - gas.mass_code;
     const Vec3& v_new = v_new_by_source[i];
-    const double dk_bh = 0.5 * m_new * dot(v_new, v_new) - 0.5 * m_old * dot(s.velocity, s.velocity);
     state.particles.velocity_x_peculiar[p] = v_new[0];
     state.particles.velocity_y_peculiar[p] = v_new[1];
     state.particles.velocity_z_peculiar[p] = v_new[2];
-    // Budget debits use the released amounts (validated above).
-    const double released = s.thermal_q + s.kick_q + s.jet_q + s.wind_q;
-    if (s.thermal_q > 0.0) r.pending_thermal_energy_code = std::max(r.pending_thermal_energy_code - s.thermal_q, 0.0);
-    if (s.kick_q > 0.0) r.pending_kick_energy_code = 0.0;
-    if (s.jet_q > 0.0) r.pending_jet_energy_code = std::max(r.pending_jet_energy_code - s.jet_q, 0.0);
-    const double mass_released = s.wind_mass + s.jet_mass;
-    if (mass_released > 0.0) {
-      const double frac = std::min(mass_released / r.pending_wind_mass_code, 1.0);
-      for (std::size_t el = 0; el < k_chemical_element_count; ++el) r.pending_wind_element_mass_code[el] *= (1.0 - frac);
-      r.pending_wind_metal_mass_code *= (1.0 - frac);
-      r.pending_wind_mass_code = std::max(r.pending_wind_mass_code - mass_released, 0.0);
-      if (s.wind_mass > 0.0) r.pending_wind_energy_code = std::max(r.pending_wind_energy_code - s.wind_q, 0.0);
-    }
-    r.cumulative_deposited_energy_code += gas.total_energy_code + dk_bh;
-    if (released > 0.0) {
-      r.mechanical_event_cursor = bhEventCursorFor(ctx.interval_index);
-      ++r.event_sequence;
-    }
+    state.particles.mass_code[p] = staged[i].dynamicalMassCode();
     report.thermal_injected_code += shares[i][0];
     report.kinetic_budget_injected_code += s.kick_q;
     report.jet_budget_injected_code += s.jet_q;
     report.wind_budget_injected_code += s.wind_q;
     report.wind_mass_injected_code += s.wind_mass;
     report.jet_mass_injected_code += s.jet_mass;
-    state.particles.mass_code[p] = r.dynamicalMassCode();
-    store.put(s.id, r);
   }
-  store.store(state);
+  if (prepared_sidecar.valid()) state.sidecars.publish(prepared_sidecar);
+  if (prepared_queue.valid()) state.sidecars.publish(prepared_queue);
   if (!sources.empty()) state.notifyParticleMassMutation();
   return report;
 }

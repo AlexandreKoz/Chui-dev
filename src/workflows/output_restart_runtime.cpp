@@ -1094,6 +1094,23 @@ void validateRestartResumeTopologyOrThrowImpl(
       throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: a checkpoint with /state/radiation (cosmosim_restart_v27/"
                                "v28) cannot be resumed with physics.rt_enabled=false");
     }
+    // Pass 03 (R08 reverse admission): an RT-enabled resume distinguishes
+    //  * uniform absence of /state/radiation on EVERY rank (v25/v26 files):
+    //    authorized fresh RT initialization (the bridge allocates zero
+    //    moments at the first RT interval; documented in
+    //    docs/restart_checkpointing.md), from
+    //  * a rank set where SOME ranks carry /state/radiation and others do
+    //    not: a missing RT rank record (corruption or mixed-schema files),
+    //    refused collectively before any state is adopted.
+    if (config.physics.rt.enabled && mpi_context.isEnabled() && mpi_context.worldSize() > 1) {
+      const std::uint64_t has_rt = io::restartSchemaHasRadiation(restart.diagnostics.restart_schema_version) ? 1U : 0U;
+      const std::uint64_t any_rt = mpi_context.allreduceMaxUint64(has_rt);
+      const std::uint64_t any_missing = mpi_context.allreduceMaxUint64(1U - has_rt);
+      if (any_rt != 0U && any_missing != 0U) {
+        throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: some rank files carry /state/radiation and others do "
+                                 "not (missing RT rank record or mixed restart schemas); refused on every rank");
+      }
+    }
     const std::uint64_t local_mismatch = expected_v26 != read_v26 ? 1U : 0U;
     const std::uint64_t mismatch = mpi_context.isEnabled() && mpi_context.worldSize() > 1
         ? mpi_context.allreduceMaxUint64(local_mismatch)

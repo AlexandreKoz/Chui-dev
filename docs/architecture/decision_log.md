@@ -1474,3 +1474,26 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
   4 rounds), `agn_injection.hpp` (report fields), `config_rt_bh_agn.hpp` (3 enums, capability matrix),
   `time_integration.hpp` (`retired_particle_ids`), `io/restart_checkpoint.hpp` (v28 API), `source_runtime.hpp`
   (`agnRefinementRequestPoints`). Migration notes: `chui_rt_bh_agn_compatibility_amendment_v02.md`.
+
+
+## Corrective pass 03 (RT/BH/AGN/RMHD)
+
+* Decision: two-phase prepare/publish for every shared-state mutation of the
+  BH/AGN/RT epoch, with one unanimous vote per transaction. Publication is
+  mechanical and allocation-free (`ModuleSidecarRegistry::PreparedBlock`,
+  `RadiationIntervalCandidate`).
+* Decision: guarded collective stages (`collectiveStage`) for every
+  rank-local computation between collectives; symmetric
+  `BhCollectiveFailure`.
+* Decision: AGN refinement requests become run-persistent SimulationState
+  (sidecar) instead of a runtime member, which closes rollback and restart
+  ownership.
+* Decision: P1 BH models (spin, thin/slim, BZ jet, NR remnant) are admitted
+  only with the explicit `physics.bh_allow_unqualified_p1_models` opt-in;
+  thick state, recoil and binaries stay refused.
+* No dependency-boundary exception: `radiation` → `physics::rates`
+  (chemical_network) is an existing physics-layer dependency used by the
+  optional joint-recombination stage.
+* Public interface changes and migration notes:
+  `chui_rt_bh_agn_compatibility_amendment_v03.md` (removal of
+  `SourceRuntime::agnRefinementRequestPoints`).
