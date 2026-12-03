@@ -97,15 +97,16 @@ struct BlandfordZnajekResult {
 //   alignment (King et al. 2005 via Cenci et al. 2021 eq. 12):
 //       s = +1 if j.j_d >= -|J_d| / (2 |J|), else -1 (counter-aligned ISCO)
 //   accretion (Fiacconi et al. 2018 eq. 8):  dJ = s |l_isco(s a)| (G M/c) dm0 j
-//   binding energy available: (1 - E_isco(s a)) dm0 c^2
-//   luminosity: thin  L = (1 - E_isco) mdot c^2
-//               slim  L = min(L_E A[0.985/(mE/m + B) + 0.015/(mE/m + C)], thin)
-//                     (Madau et al. 2014 eq. 3; mdot_E = 16 L_E/c^2; inputs
-//                     clamped to the fit domain 1e-3 <= m/mE <= 500,
-//                     0 <= a <= 0.998, and flagged when clamped)
-//   mechanical channels: f_mech dm0 c^2, limited to the binding energy left
-//     after radiation (flag binding_limited); the trapped remainder is
-//     advected: dM = dm0 - (E_rad + E_mech)/c^2
+//   binding energy available: B = (1 - E_isco(s a)) dm0 c^2
+//   mechanical channels: E_mech = min(f_mech dm0 c^2, B) (flag binding_limited)
+//   radiation: thin  E_rad = B - E_mech
+//              slim  E_rad = min(L_E A[0.985/(mE/m + B') + 0.015/(mE/m + C)] h,
+//                            B - E_mech)
+//                    (Madau et al. 2014 eq. 3; mdot_E = 16 L_E/c^2; inputs
+//                    clamped to the fit domain 1e-3 <= m/mE <= 500,
+//                    0 <= a <= 0.998, and flagged when clamped)
+//   the trapped remainder B - E_mech - E_rad is advected through the
+//   horizon: dM = dm0 - (E_rad + E_mech)/c^2
 //   Lense-Thirring alignment (Cenci et al. 2021 eqs. 8-9, |J| conserving):
 //     dJ = -(|J| h / tau_gm)[sin(pi/7)(j x j_d) + cos(pi/7) j x (j x j_d)],
 //     tau_gm = 0.17 Myr xi^-5/7 alpha^58/35 M6^-2/35 (mdot c^2/L_E)^-32/35 a^5/7

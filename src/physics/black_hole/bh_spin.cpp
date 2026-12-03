@@ -263,20 +263,24 @@ BhSpinIntervalResult evolveBhSpinInterval(const BhSpinIntervalInputs& in) {
     const double l_isco = std::abs(kerrIscoSpecificAngularMomentum(signed_a));
     // Energy partition of this substep.
     const double binding = (1.0 - e_isco) * dm0 * c2;
-    double radiated = binding;
+    // Mechanical channels draw on the ISCO binding energy first (they are
+    // fractions of dm0 c^2 by configuration); the radiated part is the thin
+    // remainder, or the slim-fit luminosity bounded by that remainder (the
+    // difference is advected through the horizon: photon trapping).
+    const double requested_mech = in.mechanical_fraction * dm0 * c2;
+    double mech = requested_mech;
+    if (mech > binding) {
+      mech = binding;
+      out.binding_limited = true;
+    }
+    double radiated = binding - mech;
     if (in.slim_state) {
       const double l_edd = in.eddington_luminosity_per_mass_code * m;
       const double mdot_edd = 16.0 * l_edd / c2;
       bool clamped = false;
       const double ratio = madau2014SlimLuminosityRatio(mdot / mdot_edd, signed_a, &clamped);
       out.slim_fit_clamped = out.slim_fit_clamped || clamped;
-      radiated = std::min(ratio * l_edd * h, binding);
-    }
-    const double requested_mech = in.mechanical_fraction * dm0 * c2;
-    double mech = requested_mech;
-    if (radiated + mech > binding) {
-      mech = std::max(binding - radiated, 0.0);
-      out.binding_limited = true;
+      radiated = std::min(ratio * l_edd * h, binding - mech);
     }
     out.radiated_energy_code += radiated;
     out.mechanical_energy_code += mech;
