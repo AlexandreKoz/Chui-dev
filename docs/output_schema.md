@@ -607,6 +607,21 @@ Status: source-implemented in pass 02, UNVALIDATED (no build or run).
   The dataset names, types and offset semantics are those of the v26 group,
   so the same reader applies. Each rank reads back its own hyperslabs before
   the file is published. Sharded and serial layouts are unchanged.
+  Pass 11 (M10-03/M10-04/M10-08, value semantics only, NO layout change, schema
+  versions unchanged: checkpoint v26 / legacy v25, science snapshot v7 / legacy
+  v6): (a) in a collective single file the `/Header` attribute
+  `CoefficientTableSha256` carries the run-agreed provider identity (identical
+  to the `/MHD/FaceFlux` group attribute); per-rank files keep the member value;
+  (b) `DivergenceMaxNorm`, the group attribute `divergence_max_norm` and the
+  restart attribute of the same name now hold the REF G03 NORMATIVE global
+  maximum `|sum oriented Phi| / max(sum |Phi|, B_ref A_ref, eps A_ref)` of the
+  last accepted interval (rank-agreed) instead of the stepper's patch-maximum
+  guard. Because the normative denominator is never smaller, the new value is
+  less than or equal to the value earlier source versions wrote for the same
+  state; readers that only compare against the tolerance are unaffected.
+  (c) The collective writer agrees every metadata/data operation across ranks
+  and stages metadata row-wise through 2 x 4 MiB reusable buffers; a rejected
+  write never reaches the `.complete` publication.
 
 ## CHUI-RT-BH-AGN-REF-v1 (pass 01, UNVALIDATED)
 

@@ -2728,3 +2728,13 @@ Pass 03 also fixed a grey drag-term transcription error and an undeclared
 identifier in BH seeding, and added runtime Kerr spin, thin/slim, BZ jet and
 NR remnant paths behind an opt-in. Nothing was compiled or run. Ledger:
 `docs/architecture/chui_rt_bh_agn_implementation_pass03_status.md`.
+
+## MHD corrective pass 11 (2026-12-05, source only, NOT_RUN / NOT_QUALIFIED)
+
+Shared governed/streaming bounded all-to-all; two-phase governor baseline publication;
+all-plan regrid admission with lease ownership; collective seams in the composite planner,
+joint radiation acceptance and migration identity; full live-set MP03 check with retained-plan
+lease; per-operation agreed collective `/MHD/FaceFlux` writer with 8 MiB bounded staging and
+agreed header SHA; REF G03 normative divergence published and persisted every accepted
+interval; strict composition validation of zero-mass rows; plateau harness 10 + 100 intervals.
+See `docs/architecture/chui_mhd_implementation_pass11_status.md` (section G for blockers).

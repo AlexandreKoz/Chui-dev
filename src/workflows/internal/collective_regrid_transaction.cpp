@@ -197,20 +197,33 @@ void runCollectiveRegridTransaction(core::SimulationState& state, const parallel
   mpi.rethrowCollectivePreparationFailure(failure, "automatic AMR regrid pre-image admission");
   collectiveStage(state, mpi, governor, preimage, controllers, before, hooks.apply, hooks.after_restore,
                   "automatic AMR regrid application");
-  collectiveStage(state, mpi, governor, preimage, controllers, before, hooks.accept, hooks.after_restore,
-                  "automatic AMR regrid acceptance (tiling proof + controller state)");
-  // Accepted on every rank: hand the published controller capacity change to
-  // the baseline (other owners reconciled their own lanes at commit), then
-  // release the copies before their leases.
-  if (governor != nullptr) {
-    const std::uint64_t controllers_after = ControllerSidecarSnapshot::liveOwnedBytes(state, hooks.controller_sidecars);
-    const std::uint64_t baseline = governor->snapshot().baseline_owned_bytes;
-    if (controllers_after >= controllers_before) {
-      governor->setBaselineOwnedBytes(core::checkedMemoryBytesAdd(
-          baseline, controllers_after - controllers_before, "controller sidecar publication"));
-    } else {
-      governor->setBaselineOwnedBytes(baseline - std::min(baseline, controllers_before - controllers_after));
+  // Pass 11 (M10-09): the final controller-capacity baseline is computed
+  // and VALIDATED (all checked arithmetic) INSIDE the collectively agreed
+  // acceptance stage, after accept() published the controller state. Only
+  // the no-throw publication runs after global acceptance.
+  std::uint64_t prepared_baseline = 0U;
+  bool baseline_prepared = false;
+  const std::function<void()> accept_and_prepare = [&]() {
+    if (hooks.accept) hooks.accept();
+    if (governor != nullptr) {
+      const std::uint64_t controllers_after =
+          ControllerSidecarSnapshot::liveOwnedBytes(state, hooks.controller_sidecars);
+      const std::uint64_t baseline = governor->snapshot().baseline_owned_bytes;
+      prepared_baseline = controllers_after >= controllers_before
+          ? core::checkedMemoryBytesAdd(baseline, controllers_after - controllers_before,
+                                        "controller sidecar publication")
+          : baseline - std::min(baseline, controllers_before - controllers_after);
+      governor->validateBaselineOwnedBytes(prepared_baseline);
+      baseline_prepared = true;
     }
+  };
+  collectiveStage(state, mpi, governor, preimage, controllers, before, accept_and_prepare, hooks.after_restore,
+                  "automatic AMR regrid acceptance (tiling proof + controller state + final accounting)");
+  // Accepted on every rank: no-throw publication, then release the copies
+  // (whose leases only decrease committed bytes, so the validated value
+  // cannot overflow).
+  if (governor != nullptr && baseline_prepared) {
+    governor->publishValidatedBaselineOwnedBytes(prepared_baseline);
   }
   preimage.release();
   controllers.release();

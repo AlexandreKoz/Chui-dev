@@ -228,8 +228,18 @@ double normativeCellDivergence(const std::array<double, 6>& oriented_faces, doub
       !std::isfinite(area_ref) || !(b_ref >= 0.0) || !std::isfinite(b_ref)) {
     return k_inf;
   }
-  const double denominator =
-      std::max({magnitude, b_ref * area_ref, k_mhd_b_zero_regularization_fraction * area_ref});
+  // Pass 11 (M10-08): an overflowing reference scale is an invalid
+  // denominator (it would silently drive the measure to zero); it is
+  // reported as non-finite instead.
+  const double reference_scale = b_ref * area_ref;
+  const double floor_scale = k_mhd_b_zero_regularization_fraction * area_ref;
+  if (!std::isfinite(reference_scale) || !std::isfinite(floor_scale)) {
+    return k_inf;
+  }
+  const double denominator = std::max({magnitude, reference_scale, floor_scale});
+  if (!(denominator > 0.0) || !std::isfinite(denominator)) {
+    return k_inf;
+  }
   return std::abs(net) / denominator;
 }
 

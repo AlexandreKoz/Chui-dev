@@ -1361,8 +1361,13 @@ void writeScienceSnapshotHdf5(
         : mhd.nonideal.coefficient_provider == core::MhdCoefficientProviderConfigMode::kTable
             ? "table"
             : "constant");
+    // Pass 11 (M10-04): a SHARED (collective single-file) header carries the
+    // run-agreed provider identity, never the rank-local value (an empty
+    // rank's local SHA may differ); per-rank files keep the member identity.
     writeScalarStringAttribute(header_group.get(), "CoefficientTableSha256",
-                               state.magnetic_faces.coefficient_table_sha256);
+                               payload.collective_single_file
+                                   ? payload.mhd_coefficient_table_sha256
+                                   : state.magnetic_faces.coefficient_table_sha256);
     writeScalarStringAttribute(header_group.get(), "DiffusivityConvention",
                                "eta_phys_cgs_converted_once_eta_comoving_eq_eta_phys_over_a2");
     writeScalarStringAttribute(diagnostics.get(), "DiagnosticsScope",
@@ -1395,7 +1400,8 @@ void writeScienceSnapshotHdf5(
         face_metadata.allow_empty_rank = false;
         io::writeMhdFaceFluxGroupCollective(static_cast<std::int64_t>(file.get()),
                                             state.magnetic_faces, face_metadata,
-                                            payload.mhd_face_flux_layout, "/MHD/FaceFlux");
+                                            payload.mhd_face_flux_layout, "/MHD/FaceFlux",
+                                            payload.memory_governor);
       } else {
         io::writeMhdRestartGroup(static_cast<std::int64_t>(file.get()), state.magnetic_faces,
                                  face_metadata, "/MHD/FaceFlux");

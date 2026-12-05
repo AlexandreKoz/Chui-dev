@@ -204,9 +204,45 @@ void testExactCapacityAccounting() {
   CHUI_REQUIRE(stepper.ownedCapacityBytes() == estimate.phasePlusScratchBytes());
 }
 
+// Pass 11 (M10-08): REF G03 normative per-cell measure, independent checks.
+//  * r = |net| / max(sum|Phi|, B_ref A_ref, eps A_ref) on a hand-computed cell;
+//  * a divergence-free cell gives exactly 0;
+//  * an overflowing reference scale (B_ref A_ref = inf) is NOT allowed to
+//    drive r to zero: it is reported non-finite;
+//  * the normative measure never exceeds the patch-max guard measure when
+//    B_ref is the run-wide face-derived field (denominator ordering).
+void testNormativeDivergenceDefinitionAndOverflow() {
+  const std::array<double, 6> balanced{1.0, 1.0, 0.5, 0.5, -2.0, -2.0};
+  CHUI_REQUIRE(normativeCellDivergence(balanced, 1.0, 1.0) == 0.0);
+  // net = (2-1) + (0-0) + (0-0) = 1, sum|Phi| = 3, B_ref A_ref = 4 -> r = 1/4.
+  const std::array<double, 6> leaking{1.0, 2.0, 0.0, 0.0, 0.0, 0.0};
+  CHUI_REQUIRE(std::abs(normativeCellDivergence(leaking, 2.0, 2.0) - 0.25) <= 1.0e-15);
+  // sum|Phi| dominates: B_ref A_ref = 0.5 < 3 -> r = 1/3.
+  CHUI_REQUIRE(std::abs(normativeCellDivergence(leaking, 0.5, 1.0) - 1.0 / 3.0) <= 1.0e-15);
+  const double huge = std::numeric_limits<double>::max();
+  CHUI_REQUIRE(!std::isfinite(normativeCellDivergence(leaking, huge, huge)));
+  CHUI_REQUIRE(!std::isfinite(normativeCellDivergence(leaking, 1.0, std::numeric_limits<double>::infinity())));
+
+  const MhdPatchGeometry geometry = rectangular(3, 3, 3);
+  MhdFaceFluxStorage faces(geometry);
+  faces.setFaceFluxX(1, 1, 1, 1.0e-3);
+  const double guard_normalizer =
+      magneticDivergenceNormalizer(geometry, faces.fluxX(), faces.fluxY(), faces.fluxZ());
+  const double guard =
+      maxNormalizedFaceDivergence(geometry, faces.fluxX(), faces.fluxY(), faces.fluxZ(), guard_normalizer);
+  const double b_ref = maxFaceDerivedField(geometry, faces.fluxX(), faces.fluxY(), faces.fluxZ());
+  MhdNormativeDivergence normative{};
+  accumulateNormativeDivergence(geometry, faces.fluxX(), faces.fluxY(), faces.fluxZ(), b_ref, normative);
+  CHUI_REQUIRE(normative.finite());
+  CHUI_REQUIRE(normative.cells == geometry.cellCount());
+  CHUI_REQUIRE(normative.max_normalized > 0.0);
+  CHUI_REQUIRE(normative.max_normalized <= guard * (1.0 + 1.0e-14));
+}
+
 }  // namespace
 
 int main() {
+  testNormativeDivergenceDefinitionAndOverflow();
   testDiscreteComplexRectangular();
   testCtOrientationSigns();
   testSeedsAreDivergenceFree();

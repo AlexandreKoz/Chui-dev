@@ -657,12 +657,21 @@ void MhdLevelStepper::planExchangeRounds() {
     bytes = core::checkedMemoryBytesAdd(
         bytes, core::checkedMemoryBytesMultiply(merged_keys, k_round_key_bytes, "round merge"),
         "round merge");
-    if (world > 1 && core::checkedMemoryBytesMultiply(local_payload, static_cast<std::uint64_t>(world),
-                                                      "round staging") > m_config.comm_budget_bytes) {
+    // Pass 11 (M10-05): the MP03 check is applied to the COMPLETE
+    // simultaneously live planning set (proposals + flat payload + every
+    // outgoing copy + every incoming copy + merge growth) plus the
+    // transport's own round staging and the communication bytes this
+    // stepper already holds (retained rounds of a previous plan, wire
+    // staging), not to local_payload * world.
+    const std::uint64_t live_set = core::checkedMemoryBytesAdd(
+        core::checkedMemoryBytesAdd(bytes, m_config.transport_staging_bytes, "round live set"),
+        communicationCapacityBytes(), "round live set");
+    if (world > 1 && live_set > m_config.comm_budget_bytes) {
       MhdFailureContext context = makeContext(
           "mhd_level_exchange",
-          "exchange round proposals exceed the per-rank communication budget (MP03)");
-      context.requested_bytes = local_payload * static_cast<std::uint64_t>(world);
+          "exchange round planning live set (proposals, flat payload, all send and receive "
+          "copies, merge, transport staging) exceeds the per-rank communication budget (MP03)");
+      context.requested_bytes = live_set;
       context.safe_limit_bytes = m_config.comm_budget_bytes;
       throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(context));
     }
@@ -817,7 +826,31 @@ void MhdLevelStepper::planExchangeRounds() {
   } catch (...) {
     failure = std::current_exception();
   }
-  agree(failure, "exchange round planning (union)");
+  // Pass 11 (M10-05): lease handoff for the retained plan. The retained
+  // lease is taken while planning_reservation is still held (transient
+  // over-count, never a gap) and before the plan is published.
+  core::MemoryReservation retained_reservation;
+  if (failure == nullptr) {
+    try {
+      std::uint64_t retained = core::checkedMemoryBytesMultiply(
+          planned.capacity(), sizeof(std::pair<std::uint64_t, ExchangeRounds>), "retained rounds");
+      for (const auto& [key, rounds] : planned) {
+        (void)key;
+        retained = core::checkedMemoryBytesAdd(
+            retained, core::checkedMemoryBytesMultiply(rounds.boundaries.capacity(), sizeof(RoundKey),
+                                                       "retained rounds"),
+            "retained rounds");
+      }
+      if (m_config.topology_governor != nullptr && retained != 0U) {
+        retained_reservation = m_config.topology_governor->reserve(
+            core::MemoryClass::kCommunication, retained, "mhd_level.exchange_rounds_retained");
+        retained_reservation.commit();
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+  }
+  agree(failure, "exchange round planning (union + retained-plan admission)");
   // Rank-invariant irreducible-item bound for the collective MP03 refusal.
   const std::uint64_t global_max_item = m_transport->allreduceMaxUint64(local_max_item_all);
   for (auto& [key, rounds] : planned) {
@@ -825,6 +858,7 @@ void MhdLevelStepper::planExchangeRounds() {
     rounds.max_item_bytes = global_max_item + overhead;
   }
   m_exchange_rounds = std::move(planned);
+  m_retained_rounds_reservation = std::move(retained_reservation);  // old plan's lease released after
   m_exchange_rounds_ready = true;
 }
 
@@ -2910,9 +2944,17 @@ void MhdLevelStepper::admitMemory(core::MemoryGovernor& governor, const MhdLevel
       // Topology metadata already exists (built at construction).
       m_topology_reservation.commit();
     }
-    if (plan.communication_bytes != 0U) {
+    // Pass 11 (M10-05): retained round boundaries are already governed by
+    // m_retained_rounds_reservation (same governor); they stay in
+    // plan.communication_bytes for MP03 reporting but are not charged twice.
+    const std::uint64_t retained_governed =
+        m_config.topology_governor == &governor ? m_retained_rounds_reservation.bytes() : 0U;
+    const std::uint64_t comm_charge = plan.communication_bytes > retained_governed
+        ? plan.communication_bytes - retained_governed
+        : 0U;
+    if (comm_charge != 0U) {
       m_comm_reservation = governor.reserve(core::MemoryClass::kCommunication,
-                                            plan.communication_bytes, "mhd_level_stepper.comm");
+                                            comm_charge, "mhd_level_stepper.comm");
     }
   } catch (const core::MemoryAdmissionError& error) {
     m_admission.release();
