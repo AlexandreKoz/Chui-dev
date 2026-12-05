@@ -706,6 +706,34 @@ void MemoryGovernor::setBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) {
   m_peak_accounted_bytes = std::max(m_peak_accounted_bytes, prospective);
 }
 
+void MemoryGovernor::validateBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) const {
+  std::lock_guard lock(m_mutex);
+  std::uint64_t prospective = baseline_owned_bytes;
+  prospective = checkedMemoryBytesAdd(
+      prospective, m_policy.external_runtime_reserve_bytes,
+      "MemoryGovernor baseline external runtime reserve");
+  prospective = checkedMemoryBytesAdd(
+      prospective, m_policy.planned_overlap_reserve_bytes,
+      "MemoryGovernor baseline planned overlap reserve");
+  prospective = checkedMemoryBytesAdd(
+      prospective, m_committed_bytes, "MemoryGovernor baseline committed bytes");
+  (void)checkedMemoryBytesAdd(
+      prospective, m_reserved_bytes, "MemoryGovernor baseline reserved bytes");
+}
+
+void MemoryGovernor::publishValidatedBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) noexcept {
+  std::lock_guard lock(m_mutex);
+  constexpr std::uint64_t k_max = std::numeric_limits<std::uint64_t>::max();
+  const auto sat = [](std::uint64_t a, std::uint64_t b) { return a > k_max - b ? k_max : a + b; };
+  std::uint64_t prospective = sat(baseline_owned_bytes, m_policy.external_runtime_reserve_bytes);
+  prospective = sat(prospective, m_policy.planned_overlap_reserve_bytes);
+  prospective = sat(prospective, m_committed_bytes);
+  prospective = sat(prospective, m_reserved_bytes);
+  adjustNodePoolForBaselineLocked(m_baseline_owned_bytes, baseline_owned_bytes);
+  m_baseline_owned_bytes = baseline_owned_bytes;
+  m_peak_accounted_bytes = std::max(m_peak_accounted_bytes, prospective);
+}
+
 void MemoryGovernor::adjustNodePoolForBaselineLocked(
     std::uint64_t old_baseline, std::uint64_t new_baseline) noexcept {
   if (m_node_pool == nullptr) {

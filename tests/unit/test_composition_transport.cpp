@@ -13,6 +13,7 @@
 //    face mirrors exactly its own transfer onto the coarse cell (reflux).
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -386,10 +387,83 @@ void testStrictConservationRejectsMismatchBeforeMutation() {
   }
 }
 
+// Pass 11 (M10-06): the strict validator classifies EVERY row; the zero-mass
+// escape of pass 09 is gone. Independent acceptance criteria:
+//   positive gas mass + zero tracked composition -> rejected,
+//   zero gas mass + positive tracked composition -> rejected,
+//   negative or non-finite gas mass               -> rejected,
+//   zero gas mass + zero tracked composition      -> admitted,
+// and a rejection never mutates the composition sidecar.
+void zeroTrackedRow(cosmosim::core::SimulationState& state, std::size_t row) {
+  const auto& d = state.gas_composition.descriptor();
+  for (std::uint32_t l = 0; l < d.element_lane_count; ++l) {
+    state.gas_composition.setValue(d.element_lane_begin + l, row, 0.0);
+  }
+  for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) {
+    state.gas_composition.setValue(d.dust_lane_begin + l, row, 0.0);
+  }
+}
+
+bool strictRejects(cosmosim::core::SimulationState& state) {
+  ph::CompositionFluxAccumulator flux(state);
+  flux.setStrictConservation(true);
+  flux.prepareDeferred(state);
+  try {
+    flux.validatePrepared(state);
+  } catch (const std::runtime_error&) {
+    return true;
+  }
+  return false;
+}
+
+void testStrictConservationClassifiesZeroMassRows() {
+  const auto layout = ph::CompositionLayout::make({});
+  {  // positive gas mass, zero tracked composition
+    auto state = makeState();
+    ph::enableGasComposition(state, layout, {});
+    zeroTrackedRow(state, 2U);
+    const double before = state.gas_composition.value(layout.elementLane(ph::ChemicalElement::kO), 1U);
+    CHUI_REQUIRE(strictRejects(state));
+    CHUI_REQUIRE(state.gas_composition.value(layout.elementLane(ph::ChemicalElement::kO), 1U) == before);
+  }
+  {  // zero gas mass, positive tracked composition
+    auto state = makeState();
+    ph::enableGasComposition(state, layout, {});
+    state.cells.mass_code[3] = 0.0;
+    CHUI_REQUIRE(strictRejects(state));
+  }
+  {  // negative gas mass
+    auto state = makeState();
+    ph::enableGasComposition(state, layout, {});
+    state.cells.mass_code[1] = -1.0e-6;
+    CHUI_REQUIRE(strictRejects(state));
+  }
+  {  // non-finite gas mass
+    auto state = makeState();
+    ph::enableGasComposition(state, layout, {});
+    state.cells.mass_code[0] = std::numeric_limits<double>::quiet_NaN();
+    CHUI_REQUIRE(strictRejects(state));
+  }
+  {  // exactly evacuated row (zero / zero) is admitted and commits unchanged
+    auto state = makeState();
+    ph::enableGasComposition(state, layout, {});
+    zeroTrackedRow(state, 3U);
+    state.cells.mass_code[3] = 0.0;
+    ph::CompositionFluxAccumulator flux(state);
+    flux.setStrictConservation(true);
+    flux.prepareDeferred(state);
+    flux.validatePrepared(state);
+    const ph::CompositionTransportCommitReport report = flux.commit(state);
+    CHUI_REQUIRE(report.reconciled_mass_code == 0.0);
+    CHUI_REQUIRE(state.gas_composition.value(layout.elementLane(ph::ChemicalElement::kO), 3U) == 0.0);
+  }
+}
+
 }  // namespace
 
 int main() {
   testStrictConservationRejectsMismatchBeforeMutation();
+  testStrictConservationClassifiesZeroMassRows();
   testPeriodicDonorCellCompositionAdvection();
   testImportedGhostRefuses();
   testFineFaceMirrorsOntoCoarseCell();

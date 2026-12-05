@@ -149,6 +149,12 @@ struct MhdLevelStepperConfig {
   // transport's per-peer count/layout metadata of one round (see
   // exchangeRoundModelBytes), not only the logical payload.
   std::uint64_t comm_budget_bytes = k_mhd_default_comm_budget_bytes_per_rank;
+  // Pass 11 (M10-05): bytes the injected transport keeps live in addition to
+  // the logical payloads it is handed and returns (bounded all-to-all send +
+  // receive round buffers and per-peer layout). The production bridge sets
+  // it from parallel::mpiTransportRoundLimitBytes(); it enters every MP03
+  // live-set check of this stepper.
+  std::uint64_t transport_staging_bytes = 0U;
   // Pass 05 (M05-03): TEST-ONLY fault injection. When set, it is invoked with
   // the name of every fallible local preparation seam that precedes a
   // collective ("rounds.proposals", "rounds.staging", "rounds.union",
@@ -731,6 +737,12 @@ class MhdLevelStepper {
   std::vector<std::uint64_t> m_peer_cursor;        // per peer, one round
   std::uint64_t m_comm_peak_bytes = 0U;            // telemetry high water
   std::uint64_t m_phase_counter = 0U;
+  // Pass 11 (M10-05): governs the RETAINED round plan (boundary keys + the
+  // list table) from the moment it is built inside planExchangeRounds (while
+  // the planning lease is still held: no accounting gap) for the whole
+  // lifetime of m_exchange_rounds. Declared first so it is destroyed after
+  // the container it covers. admitMemory() does not charge these bytes again.
+  core::MemoryReservation m_retained_rounds_reservation{};
   std::vector<std::pair<std::uint64_t, ExchangeRounds>> m_exchange_rounds;  // by list key
   bool m_exchange_rounds_ready = false;
   std::uint64_t m_exchange_round_count = 0U;  // telemetry: rounds executed

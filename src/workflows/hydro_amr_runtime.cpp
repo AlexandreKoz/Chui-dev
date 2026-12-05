@@ -1,6 +1,7 @@
 #include "cosmosim/workflows/hydro_amr_runtime.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -1264,6 +1265,21 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         counters.addCount("mhd_hlle_fallback_faces_attempted",
                           last.ideal_attempted.hlle_fallback_faces);
         counters.setCount("mhd_hierarchy_generation", m_mhd->hierarchyGeneration());
+        // Pass 11 (M10-08): REF G03 normative accepted-state divergence
+        // (rank-agreed). Doubles are exported as IEEE-754 bit patterns so the
+        // integer registry carries them exactly; consumers decode with
+        // bit_cast<double>.
+        counters.setCount("mhd_divergence_normative_cells", telemetry.divergence_cells);
+        counters.setCount("mhd_divergence_normative_nonfinite_cells",
+                          telemetry.divergence_nonfinite_cells);
+        counters.setCount("mhd_divergence_normative_max_bits",
+                          std::bit_cast<std::uint64_t>(telemetry.divergence_max_normalized));
+        counters.setCount("mhd_divergence_normative_rms_bits",
+                          std::bit_cast<std::uint64_t>(telemetry.divergence_rms_normalized));
+        counters.setCount("mhd_divergence_normative_run_max_bits",
+                          std::bit_cast<std::uint64_t>(telemetry.divergence_run_max_normalized));
+        counters.setCount("mhd_divergence_local_guard_max_bits",
+                          std::bit_cast<std::uint64_t>(telemetry.local_guard_divergence_max));
       }
       // Pass 06 (M03-07): dynamic magnetized AMR at the synchronized hierarchy
       // boundary of the ACCEPTED interval (after the gas store and the
@@ -5791,10 +5807,23 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
                   // realizability); collective verdict so every rank rolls
                   // back the joint gas+magnetic+radiation pre-image together.
                   {
+                    // Pass 11 (M10-02): the local verification may itself throw
+                    // (allocation, invalid layout); that failure is folded into
+                    // the SAME agreed verdict so no rank leaves the collective
+                    // sequence before its peers reach the allreduce.
                     std::string radiation_reason;
-                    const bool radiation_ok = radiation::verifyRadiationState(
-                        context.state, static_cast<std::uint32_t>(std::max(m_mpi_context.worldRank(), 0)),
-                        &radiation_reason);
+                    bool radiation_ok = false;
+                    try {
+                      radiation_ok = radiation::verifyRadiationState(
+                          context.state, static_cast<std::uint32_t>(std::max(m_mpi_context.worldRank(), 0)),
+                          &radiation_reason);
+                    } catch (...) {
+                      radiation_ok = false;  // reason text is best-effort only
+                      try {
+                        radiation_reason = "local exception during radiation verification";
+                      } catch (...) {
+                      }
+                    }
                     if (m_mpi_context.allreduceMaxUint64(radiation_ok ? 0U : 1U) != 0U) {
                       throw std::runtime_error("joint regrid: radiation acceptance failed" +
                                                (radiation_ok ? std::string(" on a peer rank")

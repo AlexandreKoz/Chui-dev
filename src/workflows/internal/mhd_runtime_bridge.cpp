@@ -142,12 +142,20 @@ core::AmrMagneticMigrationIdentity agreeMagneticMigrationIdentity(
       mpi.allreduceMaxUint64(holds ? static_cast<std::uint64_t>(world - me) : 0U);
   if (any_holder != 0U) {
     const int source = world - static_cast<int>(lowest_holder_key);
-    std::vector<std::vector<std::uint8_t>> send(static_cast<std::size_t>(world));
-    if (me == source && local_sha.size() <= 128U) {
-      for (int r = 0; r < world; ++r) {
-        if (r != me) send[static_cast<std::size_t>(r)].assign(local_sha.begin(), local_sha.end());
+    // Pass 11 (M10-02): local staging is agreed before the exchange.
+    std::vector<std::vector<std::uint8_t>> send;
+    std::exception_ptr staging_failure;
+    try {
+      send.resize(static_cast<std::size_t>(world));
+      if (me == source && local_sha.size() <= 128U) {
+        for (int r = 0; r < world; ++r) {
+          if (r != me) send[static_cast<std::size_t>(r)].assign(local_sha.begin(), local_sha.end());
+        }
       }
+    } catch (...) {
+      staging_failure = std::current_exception();
     }
+    mpi.rethrowCollectivePreparationFailure(staging_failure, "MHD migration identity staging");
     if (world > 1) {
       const auto received = parallel::exchangeBoundedAlltoallBytes(mpi, send);
       identity.coefficient_table_sha256 =
@@ -169,6 +177,8 @@ core::AmrMagneticMigrationIdentity agreeMagneticMigrationIdentity(
   std::array<double, 3> origin{std::numeric_limits<double>::infinity(),
                                std::numeric_limits<double>::infinity(),
                                std::numeric_limits<double>::infinity()};
+  std::exception_ptr scan_failure;
+  try {
   for (std::size_t r = 0; r < state.magnetic_faces.patches.size(); ++r) {
     const core::MagneticFacePatchRecord& rec = state.magnetic_faces.patches[r];
     const mhd::MhdPatchGeometry g = mhd::magneticPatchGeometry(rec);
@@ -187,6 +197,12 @@ core::AmrMagneticMigrationIdentity agreeMagneticMigrationIdentity(
     origin[1] = std::min(origin[1], state.patches.origin_y_comoving[p]);
     origin[2] = std::min(origin[2], state.patches.origin_z_comoving[p]);
   }
+  } catch (...) {
+    scan_failure = std::current_exception();
+  }
+  // Pass 11 (M10-02): a local geometry/lane failure is agreed before the
+  // reference-field reductions.
+  mpi.rethrowCollectivePreparationFailure(scan_failure, "MHD migration identity field scan");
   identity.reference_field = -mpi.allreduceMinDouble(-b_ref);
   for (std::size_t axis = 0; axis < 3U; ++axis) {
     identity.lattice_origin_comoving[axis] = mpi.allreduceMinDouble(origin[axis]);
@@ -1190,6 +1206,14 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     stepper_config.hierarchy_epoch = m_hierarchy_epoch;
     stepper_config.topology_governor = m_governor;
     stepper_config.comm_budget_bytes = m_config.mhd.performance.mhd_comm_budget_mib_per_rank * k_mib;
+    // Pass 11 (M10-05): the bounded all-to-all keeps one send and one receive
+    // round buffer (each <= the round limit) plus per-peer layout live.
+    stepper_config.transport_staging_bytes = core::checkedMemoryBytesAdd(
+        core::checkedMemoryBytesMultiply(parallel::mpiTransportRoundLimitBytes(), 2U,
+                                         "MHD transport staging"),
+        core::checkedMemoryBytesMultiply(static_cast<std::uint64_t>(std::max(m_transport.size(), 1)),
+                                         2U * sizeof(int) + sizeof(std::size_t), "MHD transport layout"),
+        "MHD transport staging");
     m_stepper = std::make_unique<mhd::MhdLevelStepper>(m_policy, m_level_domain, std::move(bindings),
                                                        m_remote, stepper_config);
   } catch (...) {
@@ -1380,6 +1404,21 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
     m_telemetry.last_boundary_mass_out_comoving = boundary[0];
     m_telemetry.last_boundary_energy_out_comoving = boundary[1] + boundary[2];
   }
+  // Pass 11 (M10-08): REF G03 normative accepted-state divergence, computed
+  // collectively on the candidate faces BEFORE the gas store. Because
+  // B_ref A_ref >= max_run |Phi| >= the patch maximum used by the stepper's
+  // local guard, r_normative <= r_guard cell by cell; enforcing the SAME
+  // tolerance here therefore cannot reject an interval the guard accepted
+  // except for non-finite/overflowing states, which are rejected on every
+  // rank before any gas lane is published.
+  const mhd::MhdNormativeDivergence normative = globalNormativeDivergence(state);
+  if (!normative.within(m_policy.divergence_tolerance)) {
+    std::ostringstream stream;
+    stream << "accepted MHD interval violates the normative divergence contract (max "
+           << normative.max_normalized << ", non-finite cells " << normative.nonfinite
+           << ", tolerance " << m_policy.divergence_tolerance << ", B_ref " << normative.b_ref << ")";
+    fail("divergence", stream.str());  // identical verdict on every rank (reduced inputs)
+  }
   std::exception_ptr failure;
   try {
     hydro::GasThermodynamicRefreshPolicy policy{};
@@ -1401,7 +1440,9 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
         (void)hydro::refreshGasThermodynamicCell(state, row, policy);
       }
     }
-    state.magnetic_faces.divergence_max_normalized = m_last.divergence_max_normalized;
+    // Pass 11 (M10-08): the persisted/published accepted-state divergence is
+    // the REF-normative global maximum (rank-agreed), not the patch-local guard.
+    state.magnetic_faces.divergence_max_normalized = normative.max_normalized;
   } catch (...) {
     failure = std::current_exception();
   }
@@ -1416,7 +1457,14 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
   m_telemetry.ghost_prolongation_slope_fallbacks += m_last.ghost_prolongation_slope_fallbacks;
   m_telemetry.scratch_capacity_bytes = m_last.scratch_capacity_bytes;
   m_telemetry.staging_capacity_bytes = ownedCapacityBytes() - m_last.scratch_capacity_bytes;
-  m_telemetry.divergence_max_normalized = m_last.divergence_max_normalized;
+  m_telemetry.divergence_max_normalized = normative.max_normalized;
+  m_telemetry.divergence_rms_normalized = normative.rms();
+  m_telemetry.divergence_cells = normative.cells;
+  m_telemetry.divergence_nonfinite_cells = normative.nonfinite;
+  m_telemetry.divergence_reference_field = normative.b_ref;
+  m_telemetry.divergence_run_max_normalized =
+      std::max(m_telemetry.divergence_run_max_normalized, normative.max_normalized);
+  m_telemetry.local_guard_divergence_max = m_last.divergence_max_normalized;
   m_telemetry.last_dt_accepted_code = m_last.dt_accepted_code;
   m_telemetry.last_magnetic_energy = m_last.budget_end.energy_magnetic;
   m_telemetry.last_total_energy = m_last.budget_end.energy_total;
@@ -1960,6 +2008,38 @@ void appendDouble(std::vector<std::uint8_t>& bytes, double value) {
 
 }  // namespace
 
+mhd::MhdNormativeDivergence MhdRuntimeBridge::globalNormativeDivergence(
+    const core::SimulationState& state) {
+  const double b_ref = runWideReferenceField(state);  // collective, finite or throws everywhere
+  mhd::MhdNormativeDivergence local{};
+  std::exception_ptr failure;
+  try {
+    for (std::size_t r = 0; r < state.magnetic_faces.patches.size(); ++r) {
+      const mhd::MhdPatchGeometry g = mhd::magneticPatchGeometry(state.magnetic_faces.patches[r]);
+      mhd::accumulateNormativeDivergence(g, recordLane(state.magnetic_faces, r, 0U),
+                                         recordLane(state.magnetic_faces, r, 1U),
+                                         recordLane(state.magnetic_faces, r, 2U), b_ref, local);
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD normative divergence accumulation");
+  mhd::MhdNormativeDivergence global = local;
+  global.b_ref = b_ref;
+  if (m_transport.size() > 1) {
+    const double local_max =
+        local.finite() ? local.max_normalized : std::numeric_limits<double>::infinity();
+    global.max_normalized = -m_mpi.allreduceMinDouble(-local_max);
+    global.sum_squared_normalized = m_mpi.allreduceSumDouble(local.sum_squared_normalized);
+    global.cells = m_mpi.allreduceSumUint64(local.cells);
+    global.nonfinite = m_mpi.allreduceSumUint64(local.nonfinite);
+  }
+  if (global.nonfinite != 0U) {
+    global.max_normalized = std::numeric_limits<double>::infinity();
+  }
+  return global;
+}
+
 double MhdRuntimeBridge::runWideReferenceField(const core::SimulationState& state) {
   double local = 0.0;
   std::exception_ptr failure;
@@ -2061,13 +2141,26 @@ bool MhdRuntimeBridge::evaluateCompositeRefinement(
   return true;
 }
 
-std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompositeRefinement(
+std::uint64_t MhdRuntimeBridge::commCapBytes() const noexcept {
+  const std::uint64_t mib = m_config.mhd.performance.mhd_comm_budget_mib_per_rank;
+  // Validated at configuration time (nonzero, <= the PERF maximum); the
+  // saturation only protects the noexcept contract.
+  return mib > std::numeric_limits<std::uint64_t>::max() / k_mib
+      ? std::numeric_limits<std::uint64_t>::max()
+      : mib * k_mib;
+}
+
+MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
     const core::SimulationState& state, const amr::ProductionAmrRegridPlan& plan,
     double scale_factor, double b_ref, std::array<mhd::MhdFaceFluxStorage, 8>& children,
     std::vector<double>& delta_m) {
   const int world = m_transport.size();
   const int me = m_transport.rank();
-  std::vector<CompositeRefineEntry> entries;
+  CompositeRefinePlan result;
+  std::vector<CompositeRefineEntry>& entries = result.entries;
+  // Pass 11 (M10-01): request-side staging lease (pending lists + request
+  // words + framed copy); lives until the request payloads are released.
+  core::MemoryReservation request_lease;
   std::vector<CompositeLeaf> leaves;
   // Requests of remote fine-face authority, in send order per owner rank.
   struct PendingFine {
@@ -2076,8 +2169,11 @@ std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompos
     CompositeLeaf leaf{};
     PlaneContact contact{};
   };
-  std::vector<std::vector<PendingFine>> pending(static_cast<std::size_t>(std::max(world, 1)));
-  std::vector<std::vector<std::uint8_t>> send(static_cast<std::size_t>(std::max(world, 1)));
+  // Pass 11 (M10-02): the per-peer containers are sized INSIDE the agreed
+  // preparation block below (a local allocation failure is agreed before the
+  // first internal collective instead of stranding peers in it).
+  std::vector<std::vector<PendingFine>> pending;
+  std::vector<std::vector<std::uint8_t>> send;
   std::vector<std::vector<std::uint8_t>> coverage;  // per entry*6+plane: subfaces per coarse face
   std::exception_ptr failure;
   const auto copyFine = [&](CompositeRefineEntry& entry, std::size_t plane, const PlaneContact& c,
@@ -2117,6 +2213,38 @@ std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompos
     }
   };
   try {
+    std::size_t refine_count = 0U;
+    for (const amr::ProductionAmrRegridOperation& op : plan.operations) {
+      refine_count += op.kind == amr::AmrRegridOperationKind::kRefine ? 1U : 0U;
+    }
+    // Pass 11 (M10-01): metadata admitted BEFORE the tables are allocated.
+    {
+      const std::uint64_t leaf_count =
+          core::checkedMemoryBytesAdd(m_patches.size(), m_remote.size(), "regrid leaf table");
+      const std::uint64_t peers = static_cast<std::uint64_t>(std::max(world, 1));
+      std::uint64_t bytes = checkedBytesMultiply(leaf_count, sizeof(CompositeLeaf), "regrid leaves");
+      bytes = core::checkedMemoryBytesAdd(
+          bytes, checkedBytesMultiply(refine_count, sizeof(CompositeRefineEntry), "regrid entries"),
+          "regrid plan metadata");
+      bytes = core::checkedMemoryBytesAdd(
+          bytes, checkedBytesMultiply(6U * refine_count, sizeof(std::vector<std::uint8_t>), "regrid coverage"),
+          "regrid plan metadata");
+      bytes = core::checkedMemoryBytesAdd(
+          bytes, checkedBytesMultiply(refine_count, sizeof(std::uint64_t), "regrid refine index"),
+          "regrid plan metadata");
+      bytes = core::checkedMemoryBytesAdd(
+          bytes, checkedBytesMultiply(peers, 3U * sizeof(std::vector<std::uint8_t>), "regrid peer tables"),
+          "regrid plan metadata");
+      result.metadata_bytes = bytes;
+      if (m_governor != nullptr && bytes != 0U) {
+        result.metadata_lease = m_governor->reserve(core::MemoryClass::kPhaseResident, bytes,
+                                                    "mhd_runtime.regrid_plan_metadata");
+        result.metadata_lease.commit();
+      }
+    }
+    pending.resize(static_cast<std::size_t>(std::max(world, 1)));
+    send.resize(static_cast<std::size_t>(std::max(world, 1)));
+    leaves.reserve(m_patches.size() + m_remote.size());
     for (std::size_t index = 0; index < m_patches.size(); ++index) {
       const LocalPatch& p = m_patches[index];
       leaves.push_back({p.patch_id, p.level, p.origin_cell,
@@ -2127,10 +2255,6 @@ std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompos
     }
     for (const mhd::MhdRemotePatchDescriptor& r : m_remote) {
       leaves.push_back({r.patch_id, r.level, r.origin_cell, r.cells, r.owner_rank, k_no_local});
-    }
-    std::size_t refine_count = 0U;
-    for (const amr::ProductionAmrRegridOperation& op : plan.operations) {
-      refine_count += op.kind == amr::AmrRegridOperationKind::kRefine ? 1U : 0U;
     }
     entries.reserve(refine_count);
     coverage.resize(6U * refine_count);
@@ -2164,6 +2288,64 @@ std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompos
       local_refining.push_back(e.parent_id);
     }
     std::sort(local_refining.begin(), local_refining.end());
+    // Pass 11 (M10-01): exact ALL-PLAN admission of the retained constraint
+    // set and the request staging, computed by a non-allocating pass over the
+    // same (entry, plane, leaf) contacts the allocating pass visits:
+    //   constraint bytes = sum over constrained (entry, plane) of
+    //                      n1*n2*(1 mask + 4*8 prescribed fluxes + 1 coverage)
+    //   request bytes    = 2 * (56 B words + sizeof(PendingFine)) per remote
+    //                      finer contact + 2 * 8 B per remote same-level notice
+    // (factor 2: the framed copy coexists with the unframed words).
+    {
+      std::uint64_t constraint_bytes = 0U;
+      std::uint64_t request_bytes = 0U;
+      for (const CompositeRefineEntry& entry : entries) {
+        const CompositeLeaf parent{entry.parent_id, entry.level, entry.origin_cell,
+                                   {static_cast<std::int64_t>(entry.geometry.nx),
+                                    static_cast<std::int64_t>(entry.geometry.ny),
+                                    static_cast<std::int64_t>(entry.geometry.nz)},
+                                   me, k_no_local};
+        for (std::size_t plane = 0; plane < 6U; ++plane) {
+          bool finer = false;
+          for (const CompositeLeaf& x : leaves) {
+            if (!planeContact(parent, plane, x, m_level_domain).touches) continue;
+            if (x.level == entry.level) {
+              if (x.local == k_no_local) {
+                request_bytes = core::checkedMemoryBytesAdd(request_bytes, 16U, "regrid notices");
+              }
+              continue;
+            }
+            finer = true;
+            if (x.local == k_no_local) {
+              request_bytes = core::checkedMemoryBytesAdd(
+                  request_bytes, 2U * (56U + sizeof(PendingFine)), "regrid requests");
+            }
+          }
+          if (finer) {
+            const std::size_t d = plane / 2U;
+            const std::uint64_t n[3] = {entry.geometry.nx, entry.geometry.ny, entry.geometry.nz};
+            const std::uint64_t faces = checkedBytesMultiply(n[(d + 1U) % 3U], n[(d + 2U) % 3U],
+                                                             "regrid plane faces");
+            constraint_bytes = core::checkedMemoryBytesAdd(
+                constraint_bytes, checkedBytesMultiply(faces, 1U + 4U * sizeof(double) + 1U,
+                                                       "regrid plane constraint"),
+                "regrid all-plan constraints");
+          }
+        }
+      }
+      result.constraint_bytes = constraint_bytes;
+      if (m_governor != nullptr && constraint_bytes != 0U) {
+        result.constraint_lease = m_governor->reserve(core::MemoryClass::kPhaseResident,
+                                                      constraint_bytes,
+                                                      "mhd_runtime.regrid_plan_constraints");
+        result.constraint_lease.commit();
+      }
+      if (m_governor != nullptr && request_bytes != 0U) {
+        request_lease = m_governor->reserve(core::MemoryClass::kCommunication, request_bytes,
+                                            "mhd_runtime.regrid_authority_requests");
+        request_lease.commit();
+      }
+    }
     std::vector<std::vector<std::uint64_t>> notify(static_cast<std::size_t>(std::max(world, 1)));
     for (std::size_t e = 0; e < entries.size(); ++e) {
       CompositeRefineEntry& entry = entries[e];
@@ -2247,11 +2429,23 @@ std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompos
   std::vector<std::uint64_t> remote_refining;
   if (world > 1) {
     send[static_cast<std::size_t>(me)].clear();
-    const std::vector<std::vector<std::uint8_t>> inbound =
-        parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
-    std::vector<std::vector<std::uint8_t>> replies(static_cast<std::size_t>(world));
+    const parallel::GovernedAlltoallOptions exchange_options{
+        .governor = m_governor,
+        .communication_cap_bytes = commCapBytes(),
+        .coexisting_bytes = 0U,
+        .owner = "mhd_runtime.regrid_authority_exchange"};
+    // Pass 11 (M10-01): the inbound lease is held by `inbound` itself and is
+    // released only after the inbound payloads are destroyed.
+    parallel::GovernedAlltoallResult inbound_exchange =
+        parallel::exchangeGovernedAlltoallBytes(m_mpi, send, exchange_options);
+    const std::vector<std::vector<std::uint8_t>>& inbound = inbound_exchange.payloads;
+    std::vector<std::vector<std::uint8_t>> replies;
+    // Pass 11 (M10-01): the reply lease covers `replies` for their whole
+    // capacity lifetime (through the reply exchange), not only the try scope.
+    core::MemoryReservation reply_reservation;
     failure = nullptr;
     try {
+      replies.resize(static_cast<std::size_t>(world));
       std::uint64_t reply_bytes = 0U;
       for (std::size_t rank = 0; rank < inbound.size(); ++rank) {
         const std::vector<std::uint8_t>& bytes = inbound[rank];
@@ -2282,7 +2476,6 @@ std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompos
               "regrid reply");
         }
       }
-      core::MemoryReservation reply_reservation;
       if (m_governor != nullptr && reply_bytes != 0U) {
         reply_reservation = m_governor->reserve(core::MemoryClass::kCommunication,
                                                 reply_bytes, "mhd_runtime.regrid_authority_reply");
@@ -2336,9 +2529,16 @@ std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompos
     }
     m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composite regrid authority replies");
     send.clear();
-    const std::vector<std::vector<std::uint8_t>> answered =
-        parallel::exchangeBoundedAlltoallBytes(m_mpi, replies);
+    send.shrink_to_fit();
+    pending.shrink_to_fit();
+    parallel::GovernedAlltoallOptions reply_options = exchange_options;
+    reply_options.coexisting_bytes = inbound_exchange.lease.bytes();
+    parallel::GovernedAlltoallResult answered_exchange =
+        parallel::exchangeGovernedAlltoallBytes(m_mpi, replies, reply_options);
+    const std::vector<std::vector<std::uint8_t>>& answered = answered_exchange.payloads;
     replies.clear();
+    replies.shrink_to_fit();
+    reply_reservation.release();  // after the reply payloads are destroyed
     failure = nullptr;
     try {
       std::vector<std::size_t> cursor(static_cast<std::size_t>(world), 0U);
@@ -2427,10 +2627,11 @@ std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompos
       world > 1 ? m_mpi.allreduceSumUint64(entries.size()) : entries.size();
   const std::uint64_t iteration_cap = 6U * global_entries + 2U;
   for (std::uint64_t iteration = 0;; ++iteration) {
-    std::vector<std::vector<std::uint8_t>> notices(static_cast<std::size_t>(std::max(world, 1)));
+    std::vector<std::vector<std::uint8_t>> notices;
     std::uint64_t changed = 0U;
     failure = nullptr;
     try {
+      notices.resize(static_cast<std::size_t>(std::max(world, 1)));  // M10-02: inside the seam
       if (iteration > iteration_cap) {
         fail("regrid", "composite regrid fallback agreement did not converge");
       }
@@ -2487,8 +2688,13 @@ std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompos
     m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composite regrid fallback agreement");
     if (world > 1) {
       notices[static_cast<std::size_t>(me)].clear();
-      const std::vector<std::vector<std::uint8_t>> received =
-          parallel::exchangeBoundedAlltoallBytes(m_mpi, notices);
+      const parallel::GovernedAlltoallResult notice_exchange = parallel::exchangeGovernedAlltoallBytes(
+          m_mpi, notices,
+          parallel::GovernedAlltoallOptions{.governor = m_governor,
+                                            .communication_cap_bytes = commCapBytes(),
+                                            .coexisting_bytes = 0U,
+                                            .owner = "mhd_runtime.regrid_demotion_notices"});
+      const std::vector<std::vector<std::uint8_t>>& received = notice_exchange.payloads;
       failure = nullptr;
       try {
         for (std::size_t rank = 0; rank < received.size(); ++rank) {
@@ -2522,7 +2728,7 @@ std::vector<MhdRuntimeBridge::CompositeRefineEntry> MhdRuntimeBridge::planCompos
       break;
     }
   }
-  return entries;
+  return result;
 }
 
 void MhdRuntimeBridge::acceptMagnetizedRegrid(core::SimulationState& state,
@@ -2663,8 +2869,11 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
     failure = std::current_exception();
   }
   m_mpi.rethrowCollectivePreparationFailure(failure, "magnetized regrid energy scratch");
-  std::vector<CompositeRefineEntry> entries =
+  // Pass 11 (M10-01): the plan owns its all-plan leases; they live exactly
+  // as long as the retained entries (through every commit below).
+  CompositeRefinePlan composite =
       planCompositeRefinement(state, plan, scale_factor, b_ref, children, delta_m);
+  std::vector<CompositeRefineEntry>& entries = composite.entries;
   if (plan.operations.empty()) {
     return summary;
   }

@@ -32,6 +32,7 @@
 #include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/mhd/mhd_amr.hpp"
+#include "cosmosim/mhd/mhd_geometry.hpp"
 #include "cosmosim/mhd/mhd_level_stepper.hpp"
 #include "cosmosim/mhd/mhd_runtime_adapter.hpp"
 #include "cosmosim/mhd/mhd_transport.hpp"
@@ -95,7 +96,20 @@ struct MhdRuntimeTelemetry {
   std::uint64_t ghost_prolongation_slope_fallbacks = 0U;
   std::uint64_t scratch_capacity_bytes = 0U;
   std::uint64_t staging_capacity_bytes = 0U;
+  // Pass 11 (M10-08): REF G03 NORMATIVE accepted-state divergence of the
+  // last accepted interval (rank-agreed): per cell
+  //   r = |sum oriented Phi| / max(sum |Phi|, B_ref A_ref, eps A_ref),
+  // B_ref = run-wide max_f |Phi_f|/A_f, A_ref = max face area of the cell's
+  // patch. divergence_max_normalized IS this normative maximum.
   double divergence_max_normalized = 0.0;
+  double divergence_rms_normalized = 0.0;
+  std::uint64_t divergence_cells = 0U;
+  std::uint64_t divergence_nonfinite_cells = 0U;
+  double divergence_reference_field = 0.0;
+  double divergence_run_max_normalized = 0.0;  // max over all accepted intervals
+  // The stepper's stricter patch-local guard (|net| / patch max |Phi|),
+  // labelled separately; NOT evidence of G03.
+  double local_guard_divergence_max = 0.0;
   double last_dt_accepted_code = 0.0;
   double last_magnetic_energy = 0.0;
   double last_total_energy = 0.0;
@@ -221,6 +235,11 @@ class MhdRuntimeBridge {
   // Pass 09: run-wide B_ref (max face-derived |Phi_f|/A_f) of the bound or
   // current magnetic state. COLLECTIVE.
   [[nodiscard]] double runWideReferenceField(const core::SimulationState& state);
+  // Pass 11 (M10-08): COLLECTIVE REF G03 measure of the current magnetic
+  // state (run-wide B_ref, per-cell normative ratio, global max / RMS /
+  // valid-cell count / non-finite count). Every rank, zero-work included.
+  [[nodiscard]] mhd::MhdNormativeDivergence globalNormativeDivergence(
+      const core::SimulationState& state);
 
   // Remote leaves of the bound global directory as AMR descriptors (2:1
   // balance input of the regrid planner on magnetized runs).
@@ -282,7 +301,25 @@ class MhdRuntimeBridge {
     bool fallback = false;           // ladder level 1 (zero interior slopes)
     bool dirty = true;
   };
-  [[nodiscard]] std::vector<CompositeRefineEntry> planCompositeRefinement(
+  // Pass 11 (M10-01): the retained all-plan constraint set travels with
+  // its governing leases. Leases are declared first so they are destroyed
+  // after the entries they cover. metadata_lease covers the leaf table,
+  // entry table, coverage table and refine-id index; constraint_lease covers
+  // every retained per-plane prescribed mask, four prescribed fine fluxes per
+  // coarse face and the per-face coverage counters, summed over ALL entries
+  // and ALL constrained planes (not a per-operation maximum).
+  // Pass 11 (M10-01/M10-05): the configured per-rank MHD communication
+  // envelope (PERF MP03, default 64 MiB) applied to every bridge-owned
+  // collective exchange (regrid authority, replies, demotion notices).
+  [[nodiscard]] std::uint64_t commCapBytes() const noexcept;
+  struct CompositeRefinePlan {
+    core::MemoryReservation metadata_lease;
+    core::MemoryReservation constraint_lease;
+    std::vector<CompositeRefineEntry> entries;
+    std::uint64_t metadata_bytes = 0U;
+    std::uint64_t constraint_bytes = 0U;
+  };
+  [[nodiscard]] CompositeRefinePlan planCompositeRefinement(
       const core::SimulationState& state, const amr::ProductionAmrRegridPlan& plan,
       double scale_factor, double b_ref, std::array<mhd::MhdFaceFluxStorage, 8>& children,
       std::vector<double>& delta_m);

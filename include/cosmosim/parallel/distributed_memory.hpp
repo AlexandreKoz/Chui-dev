@@ -6,14 +6,17 @@
 #include <cstdint>
 #include <iosfwd>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "cosmosim/core/checked_arithmetic.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/parallel/distributed_mesh.hpp"
 
@@ -675,6 +678,63 @@ struct BoundedMpiTransferPlan {
 [[nodiscard]] std::vector<std::vector<std::uint8_t>> exchangeBoundedAlltoallBytes(
     const MpiContext& mpi_context,
     const std::vector<std::vector<std::uint8_t>>& send_payloads);
+
+// Pass 11 (M10-01/M10-05, PERF MP03/MP06): GOVERNED bounded all-to-all.
+//
+// Every rank enters. After the 64-bit count exchange each rank computes,
+// with checked arithmetic, the complete simultaneously-live communication
+// set of the exchange:
+//   L = sum(send logical) + sum(recv logical) + max send round + max recv
+//       round + 3 * world * sizeof(int) round layout + coexisting_bytes,
+// rejects L > communication_cap_bytes (when nonzero), and admits the
+// receive side (recv logical + both round buffers) against the governor
+// (MemoryClass::kCommunication) BEFORE any payload allocation. The verdict
+// is agreed collectively, so an admission failure on one rank rejects the
+// exchange on every rank before the payload rounds. The returned lease
+// covers the returned payloads and is declared first in the result, so it
+// is released only after the payloads are destroyed (no lifetime gap).
+// send_payloads are owned (and must already be governed) by the caller;
+// their size enters L and is reported, but is not re-reserved here.
+struct GovernedAlltoallOptions {
+  core::MemoryGovernor* governor = nullptr;
+  // 0 = no explicit communication cap (governor admission only).
+  std::uint64_t communication_cap_bytes = 0U;
+  // Communication bytes the caller holds live across this exchange beyond
+  // send_payloads (retained plans, other directions); enters L.
+  std::uint64_t coexisting_bytes = 0U;
+  std::string_view owner = "parallel.governed_alltoall";
+};
+
+struct GovernedAlltoallResult {
+  core::MemoryReservation lease;  // declared first: destroyed last
+  std::vector<std::vector<std::uint8_t>> payloads;
+  std::uint64_t live_set_bytes = 0U;  // L as defined above
+};
+
+[[nodiscard]] GovernedAlltoallResult exchangeGovernedAlltoallBytes(
+    const MpiContext& mpi_context,
+    const std::vector<std::vector<std::uint8_t>>& send_payloads,
+    const GovernedAlltoallOptions& options);
+
+// Pass 11 (M10-05): STREAMING bounded all-to-all. Identical collective
+// sequence to the governed exchange, but no full logical receive is
+// materialised: each received round fragment is handed to
+// consumer(source_rank, logical_offset, fragment) in deterministic
+// (round, rank) order, so resident receive memory is bounded by one round
+// buffer. L = sum(send logical) + max send round + max recv round + layout +
+// coexisting_bytes. A consumer exception is captured locally; the rank keeps
+// executing the remaining rounds (discarding data) so every rank finishes
+// the same collective sequence, and the failure is then agreed and rethrown
+// on every rank.
+using AlltoallFragmentConsumer =
+    std::function<void(std::size_t source_rank, std::size_t logical_offset,
+                       std::span<const std::uint8_t> fragment)>;
+
+std::uint64_t exchangeStreamingAlltoallBytes(
+    const MpiContext& mpi_context,
+    const std::vector<std::vector<std::uint8_t>>& send_payloads,
+    const GovernedAlltoallOptions& options,
+    const AlltoallFragmentConsumer& consumer);
 
 
 enum class LocalIndexResidency : std::uint8_t {

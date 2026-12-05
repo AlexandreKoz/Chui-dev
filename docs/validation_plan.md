@@ -1107,3 +1107,16 @@ and corruption cases, AGN overlap/recoil integration fixtures. No validation cla
   joint regrid/migration, refinement-queue restart equivalence,
   spin-evolution convergence against analytic thin-disk spin-up, slim-disk
   luminosity curve, BZ efficiency vs TNM2011 η(a).
+
+### MHD corrective pass 11 (source only, NOT_RUN)
+
+* G03: the accepted-interval divergence evidence is now the REF normative measure
+  (`MhdRuntimeTelemetry::divergence_{max,rms}_normalized`, cell and non-finite counts;
+  counters `mhd_divergence_normative_*`). The stepper's patch-maximum measure is the separately
+  labelled `local_guard_divergence_max` and is not G03 evidence.
+* New fixtures (registered, not run): normative definition/overflow/ordering
+  (`test_mhd_discrete_complex`), strict composition zero-mass classes
+  (`test_composition_transport`), two-phase baseline (`test_memory_governor`), governed and
+  streaming all-to-all on 1/2/4 ranks (`integration_governed_alltoall_mpi_np*`).
+* MP05: `bench_mhd_allocation_plateau` = 10 warm-up + 100 measured accepted intervals,
+  high-water comparison, positive limit and external reserve required.

@@ -255,6 +255,17 @@ class MemoryGovernor final {
   // commitments. Callers must exclude MemoryEntry ranges flagged as governed
   // commitments, otherwise the same byte range would be double-counted.
   void setBaselineOwnedBytes(std::uint64_t baseline_owned_bytes);
+  // Pass 11 (M10-09): two-phase baseline publication for collective
+  // transactions. validateBaselineOwnedBytes performs every checked
+  // computation setBaselineOwnedBytes would perform (and throws on overflow)
+  // WITHOUT mutating the governor; it is called inside a collectively agreed
+  // stage. publishValidatedBaselineOwnedBytes is the no-throw commit used
+  // after global acceptance: it performs the same update with saturating
+  // high-water arithmetic. Committed/reserved bytes may only DECREASE between
+  // the two calls (lease releases), so a validated value cannot overflow at
+  // publication.
+  void validateBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) const;
+  void publishValidatedBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) noexcept;
 
   [[nodiscard]] MemoryGovernorSnapshot snapshot() const;
   [[nodiscard]] const MemoryGovernorPolicy& policy() const noexcept;

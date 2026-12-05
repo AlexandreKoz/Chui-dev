@@ -585,6 +585,18 @@ nothing here is a measured throughput, roofline or frontier.
 * `bench_mhd_allocation_plateau` (MP05/MP12): 100 governed intervals emitting
   retained capacity, governor committed/reserved bytes, `VmRSS`, `Pss` and the
   RSS-minus-governor accounting delta per interval as JSON. Not executed.
+  Pass 11 (M10-07): the harness now runs 10 documented warm-up intervals
+  followed by exactly 100 accepted MEASURED intervals (110 in total), compares
+  the high-water of retained capacity, governor peak accounted/reserved bytes
+  and process `VmHWM` over the measured window against the end-of-warm-up
+  reference (2% limit), rejects a zero/invalid hard limit (`argv[1]` MiB) and a
+  zero external-runtime reserve (`argv[2]` MiB, default 512), reports
+  unavailable `/proc` values as `null`, and exits non-zero unless the plateau
+  holds. Not executed; a local pass is not MP05/MP11 qualification.
+* Pass 11 (M10-08) counters: `mhd_divergence_normative_cells`,
+  `mhd_divergence_normative_nonfinite_cells` and the IEEE-754 bit patterns
+  `mhd_divergence_normative_{max,rms,run_max}_bits` and
+  `mhd_divergence_local_guard_max_bits` (decode with `bit_cast<double>`).
 * Still missing: per-peer MPI wait time, per-phase/per-class HWM breakdown
   inside an interval, OpenMP thread-count determinism audit.
 

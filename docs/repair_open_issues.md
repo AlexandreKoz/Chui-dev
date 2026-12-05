@@ -1336,3 +1336,12 @@ Per-ID dispositions: `docs/architecture/chui_rt_bh_agn_implementation_pass02_sta
   nozzle, rays, VET, MC, hard/dust, GPU.
 * Provenance re-checks: Cenci 2021 eq. 8 vector placement, BR2009 eq. 10
   text, BMR2012 erratum, Peters 1964, BPT 1972, HQ11.
+
+### MHD corrective pass 11 (2026-12-05, source only, NOT_RUN)
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass11_status.md`. Implemented (unvalidated):
+M10-01, M10-02 (audited seams), M10-03, M10-04, M10-06, M10-07, M10-08, M10-09; M10-05 partial.
+Still open: M07-09 cell-local mu (table + composition still refused), M07-07 tile execution,
+halo-slab fragmentation, M07-11 migration prepublication transaction, F1/F2/F3 derivations,
+production 2/4-rank fault fixtures, BP02/03/06-09 and G/I/N campaign source, full MP12
+telemetry. Pre-existing outside MHD scope: non-MHD collective snapshot writer seams.

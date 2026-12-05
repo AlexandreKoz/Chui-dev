@@ -333,22 +333,49 @@ void CompositionFluxAccumulator::validatePrepared(const core::SimulationState& s
   const auto& d = sidecar.descriptor();
   m_element_change.assign(static_cast<std::size_t>(d.element_lane_count + d.dust_lane_count), 0.0);
   if (!m_intermediate && m_strict) {
+    // Pass 11 (M10-06): EVERY row is classified; no row is skipped. The
+    // admissible states are
+    //   mass finite >= 0 and comp finite >= 0, and
+    //   zero/zero (an evacuated row carrying no tracked mass), or
+    //   |comp - mass| <= tol * max(comp, mass) for positive rows.
+    // zero/positive and positive/zero have relative discrepancy 1 under the
+    // symmetric normalisation and are therefore rejected: no physical
+    // composition exists to scale a floor-created mass with, and tracked
+    // mass in a massless row cannot be reconciled without fabricating
+    // composition or destroying elements. Accumulated positivity clipping is
+    // bounded by the same round-off tolerance over the whole local row set.
+    double clipped_total = 0.0;
+    double mass_total = 0.0;
     for (std::size_t row = 0; row < rows; ++row) {
       double comp = 0.0;
       const auto add = [&](std::size_t lane) {
-        comp += std::max(sidecar.value(lane, row) + m_delta[lane * rows + row], 0.0);
+        const double v = sidecar.value(lane, row) + m_delta[lane * rows + row];
+        if (v < 0.0) clipped_total += -v;
+        comp += std::max(v, 0.0);
       };
       for (std::uint32_t l = 0; l < d.element_lane_count; ++l) add(d.element_lane_begin + l);
       for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) add(d.dust_lane_begin + l);
       const double mass = state.cells.mass_code[row];
-      if (!(comp > 0.0) || !(mass > 0.0)) continue;
-      const double rel = std::abs(comp - mass) / mass;
+      if (!std::isfinite(mass) || mass < 0.0 || !std::isfinite(comp)) {
+        throw std::runtime_error(
+            "composition transport: row " + std::to_string(row) +
+            " has a negative/non-finite accepted gas mass or tracked composition (strict)");
+      }
+      mass_total += mass;
+      if (mass == 0.0 && comp == 0.0) continue;  // evacuated row, exactly consistent
+      const double rel = std::abs(comp - mass) / std::max(comp, mass);
       if (!(rel <= k_composition_reconcile_tolerance)) {
         throw std::runtime_error(
             "composition transport: element+dust mass of row " + std::to_string(row) +
             " disagrees with the accepted gas mass beyond round-off (relative " + std::to_string(rel) +
+            (mass == 0.0 ? ", zero gas mass with positive tracked mass"
+                         : (comp == 0.0 ? ", positive gas mass with zero tracked composition" : "")) +
             "); stage mass fluxes are inconsistent or a floor was not budgeted");
       }
+    }
+    if (!(clipped_total <= k_composition_reconcile_tolerance * std::max(mass_total, 1.0e-300))) {
+      throw std::runtime_error(
+          "composition transport: accumulated positivity clipping exceeds the round-off budget (strict)");
     }
   }
   m_prepared = true;
@@ -473,6 +500,11 @@ CompositionTransportCommitReport CompositionFluxAccumulator::commit(core::Simula
     for (std::uint32_t l = 0; l < d.element_lane_count; ++l) comp += sidecar.value(d.element_lane_begin + l, row);
     for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) comp += sidecar.value(d.dust_lane_begin + l, row);
     const double mass = state.cells.mass_code[row];
+    // Pass 11 (M10-06): in strict mode validatePrepared() admitted only
+    // zero/zero or positive/positive rows within round-off, so this skip is
+    // exactly the zero/zero case. Legacy (non-strict) mode retains the
+    // historical behaviour for pathological rows and is not admitted by the
+    // MHD reference profile.
     if (!(comp > 0.0) || !(mass > 0.0)) continue;
     const double rel = std::abs(comp - mass) / mass;
     report.max_relative_mismatch = std::max(report.max_relative_mismatch, rel);

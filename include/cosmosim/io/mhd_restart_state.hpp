@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 
 namespace cosmosim::io {
@@ -113,10 +114,22 @@ struct MhdFaceFluxCollectiveLayout {
 // select none). Each rank then reads its own hyperslabs back and compares
 // them bitwise before returning (bounded readback). Without MPI-enabled
 // Parallel HDF5 it throws before touching the file.
+//
+// Pass 11 (M10-03/M10-04): every collective metadata and data operation is
+// preceded/followed by an agreed verdict (no rank enters the next collective
+// after a local failure on any rank; every rank throws). Patch metadata is
+// converted row-wise into ONE reusable stage buffer and verified through ONE
+// reusable readback buffer, each k_mhd_restart_chunk_bytes / 2, so the owned
+// extra staging is mhdFaceFluxCollectiveStagingBytes() (8 MiB) independent of
+// the local patch count. When staging_governor is non-null the staging is
+// admitted (MemoryClass::kCommunication) before allocation. Source-compatible
+// extension: the governor parameter defaults to nullptr.
 void writeMhdFaceFluxGroupCollective(std::int64_t hdf5_file, const core::MagneticFaceSoa& faces,
                                      const MhdRestartGroupMetadata& metadata,
                                      const MhdFaceFluxCollectiveLayout& layout,
-                                     std::string_view group_path = "/MHD/FaceFlux");
+                                     std::string_view group_path = "/MHD/FaceFlux",
+                                     core::MemoryGovernor* staging_governor = nullptr);
+[[nodiscard]] std::uint64_t mhdFaceFluxCollectiveStagingBytes() noexcept;
 
 core::MagneticFaceSoa readMhdRestartGroup(std::int64_t hdf5_file,
                                                         const MhdRestartExpectation& expected,

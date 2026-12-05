@@ -175,19 +175,76 @@ std::size_t mpiTransportRoundLimitBytes() {
   return k_default_mpi_transport_round_bytes;
 }
 
-std::vector<std::vector<std::uint8_t>> exchangeBoundedAlltoallBytes(
+namespace {
+
+// Pass 11 (M10-01/M10-05): one collective implementation behind the legacy,
+// governed and streaming bounded all-to-all entry points. Every rank executes
+// the identical collective sequence:
+//   [agree local pre-count] -> MPI_Alltoall(counts) -> [agree sizing +
+//   cap + admission + allocation] -> allreduce(round count) -> rounds.
+// Local fallible work only occurs inside the agreed preparation blocks; the
+// streaming consumer's failures are deferred to a final agreement.
+enum class AlltoallSinkMode : std::uint8_t { kFull = 0, kStreaming = 1 };
+
+std::uint64_t checkedLayoutBytes(std::size_t world) {
+  return core::checkedMemoryBytesAdd(
+      core::checkedMemoryBytesMultiply(static_cast<std::uint64_t>(world), 2U * sizeof(int),
+                                       "bounded all-to-all layout"),
+      core::checkedMemoryBytesMultiply(static_cast<std::uint64_t>(world), sizeof(std::size_t),
+                                       "bounded all-to-all layout"),
+      "bounded all-to-all layout");
+}
+
+std::uint64_t boundedAlltoallImpl(
     const MpiContext& mpi_context,
-    const std::vector<std::vector<std::uint8_t>>& send_payloads) {
+    const std::vector<std::vector<std::uint8_t>>& send_payloads,
+    const GovernedAlltoallOptions* options,
+    AlltoallSinkMode mode,
+    std::vector<std::vector<std::uint8_t>>* full_payloads,
+    core::MemoryReservation* lease,
+    const AlltoallFragmentConsumer* consumer) {
   const int world_size = mpi_context.worldSize();
   if (world_size <= 0) {
     throw std::invalid_argument("bounded byte all-to-all requires positive world size");
   }
+  const auto admit = [&](std::uint64_t send_total, std::uint64_t receive_resident,
+                         std::uint64_t round_bytes) -> std::uint64_t {
+    std::uint64_t live = core::checkedMemoryBytesAdd(send_total, receive_resident,
+                                                     "bounded all-to-all live set");
+    live = core::checkedMemoryBytesAdd(live, round_bytes, "bounded all-to-all live set");
+    if (options == nullptr) return live;
+    live = core::checkedMemoryBytesAdd(live, options->coexisting_bytes,
+                                       "bounded all-to-all live set");
+    if (options->communication_cap_bytes != 0U && live > options->communication_cap_bytes) {
+      throw core::MemoryAdmissionError(
+          "bounded all-to-all communication live set " + std::to_string(live) +
+          " bytes exceeds the communication cap " +
+          std::to_string(options->communication_cap_bytes) + " bytes (" +
+          std::string(options->owner) + ")");
+    }
+    const std::uint64_t reserved = core::checkedMemoryBytesAdd(
+        receive_resident, round_bytes, "bounded all-to-all reservation");
+    if (options->governor != nullptr && lease != nullptr && reserved != 0U) {
+      *lease = options->governor->reserve(core::MemoryClass::kCommunication, reserved,
+                                          options->owner);
+      lease->commit();
+    }
+    return live;
+  };
   if (!mpi_context.isEnabled()) {
     if (world_size != 1 || send_payloads.size() != 1U) {
       throw std::runtime_error(
           "bounded byte all-to-all requires MPI when world size exceeds one");
     }
-    return {send_payloads.front()};
+    const std::uint64_t self = send_payloads.front().size();
+    const std::uint64_t live =
+        admit(self, mode == AlltoallSinkMode::kFull ? self : 0U, 0U);
+    if (mode == AlltoallSinkMode::kFull) {
+      full_payloads->assign(1U, send_payloads.front());
+    } else if (consumer != nullptr && *consumer && self != 0U) {
+      (*consumer)(0U, 0U, std::span<const std::uint8_t>(send_payloads.front()));
+    }
+    return live;
   }
 #if defined(COSMOSIM_ENABLE_MPI) && COSMOSIM_ENABLE_MPI
   std::vector<std::uint64_t> send_counts64;
@@ -219,19 +276,25 @@ std::vector<std::vector<std::uint8_t>> exchangeBoundedAlltoallBytes(
 
   BoundedMpiTransferPlan send_plan;
   BoundedMpiTransferPlan recv_plan;
-  std::vector<std::vector<std::uint8_t>> recv_payloads;
   std::vector<std::uint8_t> send_round_buffer;
   std::vector<std::uint8_t> recv_round_buffer;
   BoundedMpiRoundLayout zero_round;
+  std::uint64_t live_set = 0U;
   local_failure = nullptr;
   try {
     std::vector<std::size_t> send_counts(send_counts64.size(), 0U);
     std::vector<std::size_t> recv_counts(recv_counts64.size(), 0U);
+    std::uint64_t send_total = 0U;
+    std::uint64_t recv_total = 0U;
     for (std::size_t rank = 0; rank < send_counts.size(); ++rank) {
       send_counts[rank] = core::checkedIntegralNarrow<std::size_t>(
           send_counts64[rank], "bounded byte all-to-all logical send count");
       recv_counts[rank] = core::checkedIntegralNarrow<std::size_t>(
           recv_counts64[rank], "bounded byte all-to-all logical receive count");
+      send_total = core::checkedMemoryBytesAdd(send_total, send_counts64[rank],
+                                               "bounded all-to-all send total");
+      recv_total = core::checkedMemoryBytesAdd(recv_total, recv_counts64[rank],
+                                               "bounded all-to-all receive total");
     }
     const std::size_t round_limit = mpiTransportRoundLimitBytes();
     send_plan = planBoundedMpiTransferRounds(
@@ -242,11 +305,6 @@ std::vector<std::vector<std::uint8_t>> exchangeBoundedAlltoallBytes(
         recv_counts,
         static_cast<std::size_t>(std::numeric_limits<int>::max()),
         round_limit);
-
-    recv_payloads.resize(static_cast<std::size_t>(world_size));
-    for (std::size_t rank = 0; rank < recv_payloads.size(); ++rank) {
-      recv_payloads[rank].resize(recv_counts[rank]);
-    }
     std::size_t maximum_send_round = 0U;
     for (const auto& round : send_plan.rounds) {
       maximum_send_round = std::max(maximum_send_round, round.round_count);
@@ -254,6 +312,19 @@ std::vector<std::vector<std::uint8_t>> exchangeBoundedAlltoallBytes(
     std::size_t maximum_recv_round = 0U;
     for (const auto& round : recv_plan.rounds) {
       maximum_recv_round = std::max(maximum_recv_round, round.round_count);
+    }
+    const std::uint64_t round_bytes = core::checkedMemoryBytesAdd(
+        core::checkedMemoryBytesAdd(maximum_send_round, maximum_recv_round,
+                                    "bounded all-to-all round buffers"),
+        checkedLayoutBytes(static_cast<std::size_t>(world_size)),
+        "bounded all-to-all round buffers");
+    // Admission (cap + governor) BEFORE any payload allocation.
+    live_set = admit(send_total, mode == AlltoallSinkMode::kFull ? recv_total : 0U, round_bytes);
+    if (mode == AlltoallSinkMode::kFull) {
+      full_payloads->assign(static_cast<std::size_t>(world_size), {});
+      for (std::size_t rank = 0; rank < full_payloads->size(); ++rank) {
+        (*full_payloads)[rank].resize(recv_counts[rank]);
+      }
     }
     send_round_buffer.resize(maximum_send_round);
     recv_round_buffer.resize(maximum_recv_round);
@@ -271,6 +342,7 @@ std::vector<std::vector<std::uint8_t>> exchangeBoundedAlltoallBytes(
       std::max(send_plan.rounds.size(), recv_plan.rounds.size()));
   const std::uint64_t global_round_count =
       mpi_context.allreduceMaxUint64(local_round_count);
+  std::exception_ptr consumer_failure;
   for (std::uint64_t round_index = 0U; round_index < global_round_count;
        ++round_index) {
     const BoundedMpiRoundLayout& send_round =
@@ -306,18 +378,68 @@ std::vector<std::vector<std::uint8_t>> exchangeBoundedAlltoallBytes(
       if (count == 0U) {
         continue;
       }
-      std::memcpy(
-          recv_payloads[peer].data() + recv_round.logical_offsets[peer],
-          recv_round_buffer.data() +
-              static_cast<std::size_t>(recv_round.displacements[peer]),
-          count);
+      const std::uint8_t* fragment =
+          recv_round_buffer.data() + static_cast<std::size_t>(recv_round.displacements[peer]);
+      if (mode == AlltoallSinkMode::kFull) {
+        std::memcpy((*full_payloads)[peer].data() + recv_round.logical_offsets[peer], fragment,
+                    count);
+      } else if (consumer_failure == nullptr && consumer != nullptr && *consumer) {
+        try {
+          (*consumer)(peer, recv_round.logical_offsets[peer],
+                      std::span<const std::uint8_t>(fragment, count));
+        } catch (...) {
+          consumer_failure = std::current_exception();  // keep the collective sequence
+        }
+      }
     }
   }
-  return recv_payloads;
+  if (mode == AlltoallSinkMode::kStreaming) {
+    mpi_context.rethrowCollectivePreparationFailure(
+        consumer_failure, "bounded byte all-to-all streaming consumption");
+  }
+  return live_set;
 #else
+  (void)options;
+  (void)mode;
+  (void)full_payloads;
+  (void)lease;
+  (void)consumer;
+  (void)admit;
   throw std::runtime_error(
       "bounded byte all-to-all requires an MPI-enabled build");
 #endif
+}
+
+}  // namespace
+
+std::vector<std::vector<std::uint8_t>> exchangeBoundedAlltoallBytes(
+    const MpiContext& mpi_context,
+    const std::vector<std::vector<std::uint8_t>>& send_payloads) {
+  std::vector<std::vector<std::uint8_t>> payloads;
+  (void)boundedAlltoallImpl(mpi_context, send_payloads, nullptr, AlltoallSinkMode::kFull,
+                            &payloads, nullptr, nullptr);
+  return payloads;
+}
+
+GovernedAlltoallResult exchangeGovernedAlltoallBytes(
+    const MpiContext& mpi_context,
+    const std::vector<std::vector<std::uint8_t>>& send_payloads,
+    const GovernedAlltoallOptions& options) {
+  GovernedAlltoallResult result;
+  result.live_set_bytes = boundedAlltoallImpl(mpi_context, send_payloads, &options,
+                                              AlltoallSinkMode::kFull, &result.payloads,
+                                              &result.lease, nullptr);
+  return result;
+}
+
+std::uint64_t exchangeStreamingAlltoallBytes(
+    const MpiContext& mpi_context,
+    const std::vector<std::vector<std::uint8_t>>& send_payloads,
+    const GovernedAlltoallOptions& options,
+    const AlltoallFragmentConsumer& consumer) {
+  core::MemoryReservation lease;  // round buffers only; released on return
+  return boundedAlltoallImpl(mpi_context, send_payloads, &options, AlltoallSinkMode::kStreaming,
+                             nullptr, &lease, &consumer);
 }
 
 std::vector<DecompositionItem> gatherDecompositionItemsAcrossRanks(

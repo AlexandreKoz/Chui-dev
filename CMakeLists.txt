@@ -1197,6 +1197,20 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_mhd_level_stepper_mpi_${cosmosim_mhd_mpi_ranks}_rank
         PROPERTIES LABELS "mhd;mpi;integration")
     endforeach()
+    # Pass 11 (M10-01/M10-05): governed + streaming bounded all-to-all
+    # (cap, asymmetric headroom, agreed consumer failure, zero-work rank).
+    # SOURCE ONLY - NOT RUN.
+    add_executable(test_integration_governed_alltoall_mpi
+      tests/integration/test_governed_alltoall_mpi.cpp)
+    target_link_libraries(test_integration_governed_alltoall_mpi PRIVATE cosmosim_parallel cosmosim_core)
+    foreach(chui_alltoall_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_governed_alltoall_mpi_np${chui_alltoall_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_alltoall_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_governed_alltoall_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_governed_alltoall_mpi_np${chui_alltoall_np}
+        PROPERTIES LABELS "mhd;mpi;integration")
+    endforeach()
     # C04 MPI shadow fixture (source only): 2- and 4-rank decompositions.
     add_executable(test_integration_hydro_shadow_c04_mpi tests/integration/test_hydro_shadow_c04_mpi.cpp)
     target_link_libraries(test_integration_hydro_shadow_c04_mpi PRIVATE cosmosim_all)

@@ -472,6 +472,36 @@ void testConcurrentControlPlaneReservations() {
 
 }  // namespace
 
+// Pass 11 (M10-09): two-phase baseline publication. validate never mutates
+// and throws on overflow; publish after validation is no-throw and yields the
+// same accounting as setBaselineOwnedBytes.
+void testValidatedBaselinePublicationIsTwoPhase() {
+  MemoryGovernor governor(MemoryGovernorPolicy{
+      .hard_limit_bytes = 1U << 20U,
+      .external_runtime_reserve_bytes = 128U,
+  });
+  governor.setBaselineOwnedBytes(1000U);
+  auto lease = governor.reserve(MemoryClass::kPhaseResident, 2048U, "unit.two_phase");
+  lease.commit();
+  governor.validateBaselineOwnedBytes(4000U);
+  assert(governor.snapshot().baseline_owned_bytes == 1000U);  // validation did not mutate
+  bool overflow_rejected = false;
+  try {
+    governor.validateBaselineOwnedBytes(std::numeric_limits<std::uint64_t>::max() - 64U);
+  } catch (const std::exception&) {
+    overflow_rejected = true;
+  }
+  assert(overflow_rejected);
+  assert(governor.snapshot().baseline_owned_bytes == 1000U);
+  static_assert(noexcept(governor.publishValidatedBaselineOwnedBytes(0U)));
+  lease.release();  // committed bytes may only decrease between the phases
+  governor.publishValidatedBaselineOwnedBytes(4000U);
+  const auto after = governor.snapshot();
+  assert(after.baseline_owned_bytes == 4000U);
+  assert(after.accounted_bytes == 4128U);
+  assert(after.peak_accounted_bytes >= after.accounted_bytes);
+}
+
 int main() {
   testUnlimitedBudgetAccounting();
   testAdmissionBoundariesAndZeroByteReservation();
@@ -487,5 +517,6 @@ int main() {
   testRetainedWorkspaceBatchSizing();
   testGovernedScratchArena();
   testConcurrentControlPlaneReservations();
+  testValidatedBaselinePublicationIsTwoPhase();
   return 0;
 }

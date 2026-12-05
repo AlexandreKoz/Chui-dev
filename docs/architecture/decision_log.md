@@ -1497,3 +1497,31 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
 * Public interface changes and migration notes:
   `chui_rt_bh_agn_compatibility_amendment_v03.md` (removal of
   `SourceRuntime::agnRefinementRequestPoints`).
+
+
+## MHD corrective pass 11 (2026-12-05, source only, NOT_RUN)
+
+* Decision: one collective implementation behind the bounded all-to-all
+  (`boundedAlltoallImpl`) with three entry points: legacy full receive,
+  GOVERNED full receive (`exchangeGovernedAlltoallBytes`: checked live-set
+  cap + governor admission agreed before payload allocation; the lease is
+  returned with the payloads and outlives them) and STREAMING
+  (`exchangeStreamingAlltoallBytes`: fragment consumer, no full logical
+  receive; consumer failures agreed after the identical round sequence).
+  `cosmosim/parallel/distributed_memory.hpp` now includes
+  `cosmosim/core/memory_governor.hpp` (parallel -> core, the permitted
+  direction; no boundary exception).
+* Decision: two-phase governor baseline publication
+  (`validateBaselineOwnedBytes` inside the agreed acceptance stage,
+  `publishValidatedBaselineOwnedBytes` noexcept after global acceptance).
+* Decision: the persisted MHD divergence diagnostic is the REF G03 normative
+  measure; the stepper's patch-maximum measure is retained only as a
+  separately labelled local guard.
+* Decision: every collective HDF5 operation of `/MHD/FaceFlux` is preceded by
+  local preparation inside an agreed step (`agreedStep`).
+* Public interface changes (source compatible): new free functions and types
+  in `parallel/distributed_memory.hpp`; `MemoryGovernor` gains two methods;
+  `writeMhdFaceFluxGroupCollective` gains a defaulted governor parameter and
+  `mhdFaceFluxCollectiveStagingBytes()`; `MhdLevelStepperConfig` gains
+  `transport_staging_bytes` (default 0 = previous behaviour). Migration notes:
+  `chui_mhd_implementation_pass11_status.md` section F.
