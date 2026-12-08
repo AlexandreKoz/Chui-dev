@@ -23,8 +23,11 @@ jobs:
       - name: Repository hygiene checks
         run: bash ./scripts/ci/check_repo_hygiene.sh
 
+  # Campaign II WP10: no build or test job depends on hygiene any more. A
+  # hygiene failure (a stray file, a doc check) used to cancel every build and
+  # test job, hiding all compile and runtime signal. Hygiene remains its own
+  # required job.
   core_strict_warnings:
-    needs: hygiene
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +46,6 @@ jobs:
           cmake --build build/core-strict --target cosmosim_core --parallel 2
 
   io_strict_warnings:
-    needs: hygiene
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -70,7 +72,6 @@ jobs:
           cmake --build build/io-strict-${{ matrix.compiler }} --target cosmosim_io --parallel 2
 
   windows_io_transactional:
-    needs: hygiene
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +87,6 @@ jobs:
         run: ctest --test-dir build/windows-io -C Debug -R "^unit_transactional_file$" --output-on-failure
 
   build_test_matrix:
-    needs: hygiene
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -96,7 +96,10 @@ jobs:
             build_preset: build-cpu-debug
             test_preset: test-cpu-debug
             test_regex: "-"
-            apt_packages: "g++ cmake ninja-build"
+            # Campaign II WP12: the full suite includes the Python snapshot
+            # tools (numpy, h5py) and the source-package check (rsync); without
+            # them those tests skip or fail on the environment, not the code.
+            apt_packages: "g++ cmake ninja-build rsync python3-numpy python3-h5py"
             run_bench: "1"
           - configure_preset: hdf5-debug
             build_preset: build-hdf5-debug
@@ -157,6 +160,7 @@ jobs:
           cp validation/artifacts/tree_only_scaling_np1.csv ci_artifacts/${{ matrix.configure_preset }}/validation_artifacts/tree_only_scaling_np1.csv
           cp validation/artifacts/tree_only_scaling_np2.csv ci_artifacts/${{ matrix.configure_preset }}/validation_artifacts/tree_only_scaling_np2.csv
       - name: Upload preset artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ci-${{ matrix.configure_preset }}
@@ -166,7 +170,9 @@ jobs:
     # Optimized code paths and the MPI + serial-HDF5 compatibility surface are
     # compiled nowhere else in CI; build them in full so a translation unit that
     # only Debug or only Parallel-HDF5 exercises cannot regress unseen.
-    needs: hygiene
+    # Campaign II WP10: HDF5 Release is built and tested, the serial-HDF5 MPI
+    # tree runs its mpi AND hdf5 tests (it was build-only), and Release test
+    # targets are checked to keep their assertions (-UNDEBUG).
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -175,6 +181,9 @@ jobs:
           - configure_preset: cpu-only-release
             build_dir: build/cpu-only-release
             apt_packages: "g++ cmake ninja-build"
+          - configure_preset: hdf5-release
+            build_dir: build/hdf5-release
+            apt_packages: "g++ cmake ninja-build pkg-config libhdf5-dev"
           - configure_preset: mpi-serial-hdf5-fftw-debug
             build_dir: build/mpi-serial-hdf5-fftw-debug
             apt_packages: "g++ cmake ninja-build pkg-config libopenmpi-dev openmpi-bin libhdf5-dev libhdf5-openmpi-dev libfftw3-dev libfftw3-mpi-dev"
@@ -190,9 +199,30 @@ jobs:
           cmake --fresh --preset ${{ matrix.configure_preset }} 2>&1 | tee ci_artifacts/${{ matrix.configure_preset }}/configure.log
           cmake --build ${{ matrix.build_dir }} --parallel 2 2>&1 | tee ci_artifacts/${{ matrix.configure_preset }}/build.log
           test "${PIPESTATUS[0]}" -eq 0
+      - name: Check test assertions survive Release (-UNDEBUG on every test_ target)
+        if: matrix.configure_preset != 'mpi-serial-hdf5-fftw-debug'
+        run: |
+          python3 - "${{ matrix.build_dir }}/compile_commands.json" <<'PY'
+          import json, sys
+          entries = json.load(open(sys.argv[1]))
+          tests = [e for e in entries if "CMakeFiles/test_" in e.get("output", e["command"])]
+          missing = [e["file"] for e in tests if "-UNDEBUG" not in e["command"]]
+          if not tests or missing:
+              print(f"test translation units without -UNDEBUG: {missing or 'no test TUs found'}")
+              sys.exit(1)
+          print(f"{len(tests)} test translation units keep assertions under NDEBUG")
+          PY
       - name: Run release unit tests
-        if: matrix.configure_preset == 'cpu-only-release'
+        if: matrix.configure_preset == 'cpu-only-release' || matrix.configure_preset == 'hdf5-release'
         run: ctest --test-dir ${{ matrix.build_dir }} -L unit --output-on-failure --timeout 300 --output-junit "$PWD/ci_artifacts/${{ matrix.configure_preset }}/ctest-unit.xml"
+      - name: Run release HDF5 tests
+        if: matrix.configure_preset == 'hdf5-release'
+        run: ctest --test-dir ${{ matrix.build_dir }} -L hdf5 --output-on-failure --timeout 600 --output-junit "$PWD/ci_artifacts/${{ matrix.configure_preset }}/ctest-hdf5.xml"
+      - name: Run MPI + serial-HDF5 runtime tests
+        if: matrix.configure_preset == 'mpi-serial-hdf5-fftw-debug'
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
+        run: ctest --test-dir ${{ matrix.build_dir }} -L mpi -L hdf5 --output-on-failure --timeout 600 --output-junit "$PWD/ci_artifacts/${{ matrix.configure_preset }}/ctest-mpi-hdf5.xml"
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -204,7 +234,6 @@ jobs:
     # AddressSanitizer + UndefinedBehaviorSanitizer (asan-debug preset) over the
     # unit-test label. ThreadSanitizer needs an OpenMP runtime built with TSan
     # support and is not run here; see docs/build_instructions.md.
-    needs: hygiene
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -229,7 +258,6 @@ jobs:
           path: ci_artifacts/asan-debug
 
   infrastructure_gates:
-    needs: hygiene
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -240,6 +268,7 @@ jobs:
       - name: Run infrastructure gate bundle
         run: bash ./scripts/ci/enforce_infra_gates.sh ci_artifacts/infrastructure_gates
       - name: Upload infrastructure gate report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ci-infrastructure-gates
@@ -255,6 +284,7 @@ jobs:
       - name: Run reproducibility gate
         run: bash ./scripts/ci/run_reproducibility_gate.sh ci_artifacts/reproducibility_gate
       - name: Upload reproducibility report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ci-reproducibility-gate
@@ -278,6 +308,7 @@ jobs:
           mkdir -p ci_artifacts
           ctest --preset test-mpi-release -R "^(unit_parallel_distributed_memory|integration_parallel_two_rank_restart)$" --output-on-failure --timeout 300 --output-junit ci_artifacts/ctest-mpi-release.xml
       - name: Upload MPI artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ci-mpi-release

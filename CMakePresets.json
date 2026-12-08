@@ -134,6 +134,17 @@
       }
     },
     {
+      "name": "hdf5-release",
+      "inherits": [
+        "cpu-only-release"
+      ],
+      "displayName": "HDF5 Release",
+      "description": "Optimized snapshot/restart/IC paths (Campaign II WP10: HDF5 Release was compiled nowhere in CI).",
+      "cacheVariables": {
+        "COSMOSIM_ENABLE_HDF5": "ON"
+      }
+    },
+    {
       "name": "asan-debug",
       "inherits": [
         "base"
@@ -265,6 +276,10 @@
       "configurePreset": "cpu-only-release"
     },
     {
+      "name": "build-hdf5-release",
+      "configurePreset": "hdf5-release"
+    },
+    {
       "name": "build-hdf5-debug",
       "configurePreset": "hdf5-debug"
     },
@@ -346,6 +361,13 @@
     {
       "name": "test-hdf5-debug",
       "configurePreset": "hdf5-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-hdf5-release",
+      "configurePreset": "hdf5-release",
       "output": {
         "outputOnFailure": true
       }
