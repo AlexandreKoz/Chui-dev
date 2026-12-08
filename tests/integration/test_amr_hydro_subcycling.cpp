@@ -4,6 +4,7 @@
 #include <optional>
 #include <vector>
 
+#include "../support/amr_test_domain.hpp"
 #include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/hydro/hydro_core_solver.hpp"
 #include "cosmosim/hydro/hydro_riemann.hpp"
@@ -99,6 +100,7 @@ void testTwoLevelSubcyclingAdvancesFineTwice() {
   options.density_floor = 1.0e-12;
   options.pressure_floor = 1.0e-12;
   options.refinement_ratio = 2;
+  cosmosim::tests::declareAmrHierarchyDomain(state, options);
   const auto diagnostics = cosmosim::amr::advanceProductionAmrHydroSubcycled(
       state,
       {},
