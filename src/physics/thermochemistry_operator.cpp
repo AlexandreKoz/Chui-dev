@@ -468,10 +468,20 @@ ThermochemistryRowResult ThermochemistryOperator::advanceRow(const core::Simulat
     // cap, so the selected set is independent of row order and MPI
     // decomposition; rows cut by the cap are counted (cap_truncated).
     std::array<char, 48> key_text{};
-    char* key_end = std::to_chars(key_text.data(), key_text.data() + key_text.size(),
-                                  state.gas_cells.gas_cell_id[row]).ptr;
+    char* const key_last = key_text.data() + key_text.size();
+    const std::to_chars_result id_chars =
+        std::to_chars(key_text.data(), key_last, state.gas_cells.gas_cell_id[row]);
+    if (id_chars.ec != std::errc{} || id_chars.ptr == key_last) {
+      throw std::logic_error("thermochemistry shadow sample key buffer overflow");
+    }
+    char* key_end = id_chars.ptr;
     *key_end++ = ':';
-    key_end = std::to_chars(key_end, key_text.data() + key_text.size(), interval.accepted_step_index).ptr;
+    const std::to_chars_result step_chars =
+        std::to_chars(key_end, key_last, interval.accepted_step_index);
+    if (step_chars.ec != std::errc{}) {
+      throw std::logic_error("thermochemistry shadow sample key buffer overflow");
+    }
+    key_end = step_chars.ptr;
     const std::uint64_t key = core::fnv1a64(
         std::string_view(key_text.data(), static_cast<std::size_t>(key_end - key_text.data())));
     const double u01 = static_cast<double>(key >> 11U) * (1.0 / 9007199254740992.0);

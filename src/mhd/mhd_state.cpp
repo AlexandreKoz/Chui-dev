@@ -10,7 +10,7 @@ namespace cosmosim::mhd {
 namespace {
 
 // Rounded-up byte size for `count` doubles in a 64-byte aligned allocation.
-std::size_t alignedBytesFor(std::size_t count) noexcept {
+std::size_t alignedBytesFor(std::size_t count) {
   if (count == 0U) {
     return 0U;
   }

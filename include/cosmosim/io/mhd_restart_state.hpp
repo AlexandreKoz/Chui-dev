@@ -82,13 +82,7 @@ void writeMhdRestartGroup(std::int64_t hdf5_file,
                           const MhdRestartGroupMetadata& metadata,
                           std::string_view group_path = "/state/mhd");
 
-// Read and FULLY validate /state/mhd into a fresh MagneticFaceSoa (version,
-// contract, units, table SHA, scale factor, shapes, offsets P+1 monotone from
-// 0, checked counts, finite values, unique patch ids, recomputed per-patch
-// discrete divergence <= tolerance). Throws std::runtime_error with the prefix
-// MHD_RESTART_SCHEMA_MISMATCH; the caller swaps the result into
-// SimulationState only after every other restart group has also validated.
-[[nodiscard]] // Pass 09 (M07-03): rank-agreed layout of ONE shared collective single-file
+// Pass 09 (M07-03): rank-agreed layout of ONE shared collective single-file
 // face-flux group (computed by the caller with exclusive scans and global
 // reductions on every rank, zero-work ranks included).
 struct MhdFaceFluxCollectiveLayout {
@@ -131,7 +125,13 @@ void writeMhdFaceFluxGroupCollective(std::int64_t hdf5_file, const core::Magneti
                                      core::MemoryGovernor* staging_governor = nullptr);
 [[nodiscard]] std::uint64_t mhdFaceFluxCollectiveStagingBytes() noexcept;
 
-core::MagneticFaceSoa readMhdRestartGroup(std::int64_t hdf5_file,
+// Read and FULLY validate /state/mhd into a fresh MagneticFaceSoa (version,
+// contract, units, table SHA, scale factor, shapes, offsets P+1 monotone from
+// 0, checked counts, finite values, unique patch ids, recomputed per-patch
+// discrete divergence <= tolerance). Throws std::runtime_error with the prefix
+// MHD_RESTART_SCHEMA_MISMATCH; the caller swaps the result into
+// SimulationState only after every other restart group has also validated.
+[[nodiscard]] core::MagneticFaceSoa readMhdRestartGroup(std::int64_t hdf5_file,
                                                         const MhdRestartExpectation& expected,
                                                         MhdRestartGroupMetadata* metadata_out,
                                                         std::string_view group_path = "/state/mhd");
