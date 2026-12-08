@@ -1,4 +1,5 @@
 #include "io/internal/ic_distributed_audit.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #include <algorithm>
 #include <chrono>

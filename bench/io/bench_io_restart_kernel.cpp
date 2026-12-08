@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "bench/reporting/bench_report.hpp"
+#include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/provenance.hpp"
 #include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"

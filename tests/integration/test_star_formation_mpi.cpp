@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cosmosim/core/provenance.hpp"
+#include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"

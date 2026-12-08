@@ -1,4 +1,5 @@
 #include "cosmosim/workflows/hydro_amr_runtime.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #include <algorithm>
 #include <bit>

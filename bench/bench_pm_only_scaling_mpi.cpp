@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "cosmosim/gravity/pm_solver.hpp"
+#include "cosmosim/core/build_config.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 
 #if COSMOSIM_ENABLE_MPI

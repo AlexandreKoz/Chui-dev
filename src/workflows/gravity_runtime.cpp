@@ -1,4 +1,5 @@
 #include "cosmosim/workflows/gravity_runtime.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #include <algorithm>
 #include <array>

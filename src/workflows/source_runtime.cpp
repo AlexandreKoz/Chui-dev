@@ -1,4 +1,5 @@
 #include "cosmosim/workflows/source_runtime.hpp"
+#include "cosmosim/core/build_config.hpp"
 #include "cosmosim/physics/black_hole/bh_lifecycle.hpp"
 
 #include <algorithm>

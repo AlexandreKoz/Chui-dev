@@ -1,4 +1,5 @@
 #include "io/internal/ic_reader_session.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #if COSMOSIM_ENABLE_HDF5
 #include <array>

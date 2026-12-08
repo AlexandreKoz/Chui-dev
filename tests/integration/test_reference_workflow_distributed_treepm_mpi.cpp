@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "cosmosim/cosmosim.hpp"
+#include "cosmosim/core/build_config.hpp"
 #include "cosmosim/workflows/runtime_module_registry.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"

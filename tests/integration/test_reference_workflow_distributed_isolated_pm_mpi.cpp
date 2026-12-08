@@ -5,6 +5,7 @@
 #include <string>
 
 #include "cosmosim/cosmosim.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #if COSMOSIM_ENABLE_MPI
 #include <mpi.h>
