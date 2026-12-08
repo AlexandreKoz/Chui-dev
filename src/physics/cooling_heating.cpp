@@ -265,6 +265,17 @@ CoolingIntegrationResult CoolingSourceIntegrator::integrateSpecificInternalEnerg
       const double g = e - e0 - h * f;
       const double dg = 1.0 - h * dfde;
       if (!std::isfinite(f) || !std::isfinite(dg)) return false;
+      // Bound-constrained root: the physical solution is max(root, floor).
+      // At the floor with g >= 0 and g increasing, the unconstrained root lies
+      // at or below the floor, so the converged answer IS the floor. Without
+      // this, a cell sitting on the floor under net cooling is clamped back
+      // every iteration, never meets the step tolerance, and the interval is
+      // rejected until the attempt budget is exhausted. The caller counts the
+      // result as a floor activation.
+      if (e <= m_energy_floor_code && g >= 0.0 && dg > 0.0) {
+        e = m_energy_floor_code;
+        return true;
+      }
       double step = (dg != 0.0) ? -g / dg : -g;
       // Keep the iterate above the physical floor (damping, not clipping of
       // the converged answer).
