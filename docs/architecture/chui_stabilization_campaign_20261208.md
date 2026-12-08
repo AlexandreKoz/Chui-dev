@@ -154,7 +154,40 @@ zip rename, and three `.param.txt` decks (`[numerics]` window deconvolution).
 
 ## 8. Build matrix and test results
 
-PENDING (results not yet final).
+Builds: GCC 13.3, Ninja, 4 cores. "Warnings" counts unique warning sites before
+`d61ee3a`; after it, only the GCC false positive remains (Release builds).
+OpenMP is enabled (`feature_openmp=true`) in every configuration below, so the
+OpenMP build is covered by each of them.
+
+| Configuration | Configure | Build | Unique warning sites | Tests |
+|---|---|---|---|---|
+| cpu-only-debug | OK | OK (380 steps incremental at head) | 7 → 0 | 190 pass / 46 not passing of 236 (incl. 3 SKIP) |
+| hdf5-debug | OK | OK | 7 → 0 | covered by the HDF5 Release and MPI+HDF5 runs; not rerun at head |
+| cpu-only-release | OK | OK | 9 → 1 (false positive) | not run separately (CI job added) |
+| HDF5 Release (no preset) | OK | OK, 791/791 | 9 → 1 | 207 pass / 46 not passing of 253 |
+| mpi-hdf5-fftw-debug (Parallel HDF5, FFTW-MPI, OpenMPI 3.1) | OK | OK | 7 → 0 | **337 pass / 91 not passing of 428** (before this round: 326/99) |
+| mpi-serial-hdf5-fftw-debug (serial HDF5 via `h5cc`) | OK, `feature_hdf5_parallel=false` | @@SERIALBUILD@@ | — | not run |
+| asan-debug (ASan+UBSan) | OK | OK | 0 | unit label: 113 pass / 26 fail of 139 (all shared with cpu-only-debug) |
+| cuda-*, mpi-cuda-* | not possible (no CUDA toolkit) | — | — | Unverified |
+
+**M4: MPI runtime by rank count** (mpi-hdf5-fftw-debug, single host,
+oversubscribed, bounded CTest timeouts of 120–600 s, every job terminated):
+
+| Ranks | Representative passing tests | Notes |
+|---|---|---|
+| 1 | serial suite under the MPI build; release smoke decks via `mpiexec -n 1` | smoke datasets bitwise reproducible |
+| 2 | `integration_reference_workflow_distributed_treepm_mpi_two_rank` (fixed), `integration_runtime_app_mpi_treepm_smoke_two_rank`, `integration_chui_launcher_mpi_runtime_two_rank`, `validation_phase2_mpi_gravity_two_rank` | the TreePM desynchronization (`d6abaae`) was the dominant 2-rank failure |
+| 3 | `validation_phase2_mpi_gravity_three_rank` (fixed) | IC-reader 3-rank tests: counter +1 (section 13) |
+| 4 | `validation_phase2_mpi_gravity_four_rank` (fixed) | IC-reader 4-rank tests: counter +1 |
+| 8 | `integration_tree_pm_coupling_periodic_mpi_eight_rank`, `integration_pm_slab_halo_exchange_mpi_eight_rank`, `integration_snapshot_set_mpi_8_rank`, `integration_distributed_ic_reader_{type_policy,scaling}_mpi_8_rank` | `validation_phase2_mpi_gravity_eight_rank` fails: gas-cell payload with `preserve_gas_cell_state` |
+
+Rank equivalence: `integration_tree_pm_coupling_periodic_mpi_{two,three,four,eight}_rank` and the gravity validation at 2, 3 and 4 ranks pass their built-in
+cross-rank-count acceptance checks. `integration_star_formation_one_vs_two_rank_equivalence`
+fails before stepping (leaf-tiling contract), so 1-vs-2-rank star-formation
+equivalence is **Unverified**.
+
+Before the campaign: 0 tests runnable in any configuration (no build).
+
 
 ## 9. Machine-readable artifacts
 
@@ -180,7 +213,24 @@ The apparent 33–45 warnings per build are **9 unique sites**, repeated across 
 
 ## 11. Sanitizers
 
-PENDING (results not yet final).
+`asan-debug` preset (`-fsanitize=address,undefined`, benchmarks off). It compiled
+and linked with 0 failures. The unit label (139 tests) was run with
+`ASAN_OPTIONS=detect_leaks=1:abort_on_error=1` and
+`UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`.
+
+- AddressSanitizer: **one finding.** `unit_memory_governor` requested
+  `0xffffffffffffffff` bytes because `GovernedScratchArena` compared against
+  `SIZE_MAX`, a bound that never fires on LP64. Fixed in `9c5cd00` by rejecting
+  sizes above `PTRDIFF_MAX` with `std::length_error`; the test now passes under ASan.
+- UndefinedBehaviorSanitizer: **0 runtime errors** across all unit tests.
+- LeakSanitizer: **0 leak reports.** It ran inside ASan (`detect_leaks=1`), so this
+  is not a separate configuration.
+- The other unit-test failures under ASan are the same as in cpu-only-debug.
+  None is sanitizer-specific: 112/139 passed before the fix, 113/139 after.
+- Not run: ASan/UBSan over the integration and validation labels (time),
+  ThreadSanitizer (needs a TSan-instrumented libgomp; it must not be combined with
+  ASan), and sanitizers on the MPI build.
+
 
 ## 12. Scientific smoke tests
 
