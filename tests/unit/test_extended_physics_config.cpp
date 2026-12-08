@@ -49,7 +49,7 @@ void testDecks() {
 
 // EXT-I02-T02 / V00: disabled sections and refusals.
 void testRefusals() {
-  const std::string base = "mode.mode = isolated_galaxy\n";
+  const std::string base = "mode.mode = isolated_galaxy\nnumerics.treepm_enable_window_deconvolution = false\n";
   const auto legacy = c::loadFrozenConfigFromString(base, "legacy");
   for (const char* section : {"[neutrinos]", "[cosmic_rays]", "[observables]", "[instruments]"}) {
     CHUI_REQUIRE(legacy.normalized_text.find(section) == std::string::npos);

@@ -20,3 +20,8 @@ rt_constant_absorption_cm2_g = 0.4
 rt_constant_scattering_cm2_g = 0.0
 rt_allow_reference_models = true
 rt_boundary = outflow
+
+[numerics]
+# Isolated/open gravity has no periodic assignment window (docs/configuration.md,
+# "Migration note (isolated/open window deconvolution)").
+treepm_enable_window_deconvolution = false
