@@ -39,8 +39,11 @@ class GovernedScratchArena final {
 
  private:
   [[nodiscard]] static std::unique_ptr<std::byte[]> allocate(std::uint64_t bytes) {
-    if (bytes > std::numeric_limits<std::size_t>::max()) {
-      throw std::length_error("governed scratch exceeds size_t capacity");
+    // No object may exceed PTRDIFF_MAX bytes. Rejecting here keeps the failure
+    // a catchable std::length_error on every allocator (on LP64 the old size_t
+    // bound equalled UINT64_MAX and never fired, deferring to operator new[]).
+    if (bytes > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+      throw std::length_error("governed scratch exceeds the maximum object size");
     }
     if (bytes == 0U) return {};
     return std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(bytes));
