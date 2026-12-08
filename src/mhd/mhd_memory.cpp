@@ -1,5 +1,7 @@
 #include "cosmosim/mhd/mhd_memory.hpp"
 
+#include "mhd/internal/mhd_nonideal_slot_layout.hpp"
+
 #include <algorithm>
 #include <initializer_list>
 #include <limits>
@@ -91,25 +93,59 @@ MhdPatchMemoryEstimate estimatePatchMemory(const MhdMemoryRequest& request) {
     return bytes;
   };
   using Layout = MhdStageWorkspaceLayout;
+  // Campaign II WP06: a standalone patch is modelled exactly as the
+  // production level stepper allocates ONE patch with its OWN batch slot
+  // (MhdLevelStepper::planMemory, the MP02 authority): the three non-ideal
+  // coefficient lanes are folded into their donor face-signal lanes, the
+  // stage-0 gas image is energy-only (non-ideal) or aliased to the rollback
+  // image (ideal), and the RKL2 L(Y_0) EMF is lent from the slot's signal
+  // lanes. The previous model (pre-pass-05/06 lanes) over-charged non-ideal
+  // RKL2 patches by ~36 B/cell at 32^3 and disagreed with the authority.
+  std::array<std::size_t, internal::k_nonideal_slot_lanes> nonideal_counts{};
+  MhdStageWorkspaceLayout signal_layout = layout;
+  if (request.nonideal) {
+    nonideal_counts = internal::nonIdealSlotCounts(geometry);
+    internal::foldCoefficientLanesIntoSignals(signal_layout, nonideal_counts);
+  }
+  const auto signal_bytes = [&](std::size_t begin, std::size_t count) {
+    std::uint64_t bytes = 0U;
+    for (std::size_t index = begin; index < begin + count; ++index) {
+      bytes = checkedSum(bytes,
+                         signal_layout.counts[index] == 0U ? 0U : lane(signal_layout.counts[index]));
+    }
+    return bytes;
+  };
   estimate.primitive_cache_bytes = layout_bytes(Layout::k_primitive_begin, Layout::k_primitive_lanes);
   estimate.staggered_cache_bytes = layout_bytes(Layout::k_staggered_begin, Layout::k_staggered_lanes);
-  estimate.face_signal_bytes = layout_bytes(Layout::k_signal_begin, Layout::k_signal_lanes);
+  estimate.face_signal_bytes = signal_bytes(Layout::k_signal_begin, Layout::k_signal_lanes);
   estimate.boundary_flux_bytes = layout_bytes(Layout::k_boundary_begin, Layout::k_boundary_lanes);
   estimate.stage_emf_bytes = layout_bytes(Layout::k_emf_begin, Layout::k_emf_lanes);
+  // Rollback: gas (6 lanes) + face image.
   estimate.rollback_image_bytes = MhdGasStateSoa::k_lane_count * lane(cells) + face_lanes();
-  estimate.stage0_image_bytes = MhdGasStateSoa::k_lane_count * lane(cells) + face_lanes();
+  // Stage 0: face image + stage increment gas image (the stage-0 gas image
+  // itself aliases the rollback image in ideal mode) + the stage-0 energy
+  // lane when a non-ideal operator is admitted.
+  estimate.stage0_image_bytes = MhdGasStateSoa::k_lane_count * lane(cells) + face_lanes() +
+      (request.nonideal ? lane(cells) : 0U);
   if (request.nonideal) {
-    std::uint64_t bytes = 3U * lane(checkedProduct({n[0] + 2U, n[1] + 2U, n[2] + 2U}));
+    // Rate lane, boundary energy records (level-resident), and the slot's
+    // boundary-energy lanes (coefficient lanes already folded above).
+    std::uint64_t bytes = lane(cells);
     for (std::size_t axis = 0; axis < 3U; ++axis) {
       bytes += 2U * lane(checkedProduct({n[(axis + 1U) % 3U], n[(axis + 2U) % 3U]}));
     }
+    for (const std::size_t count : nonideal_counts) {
+      bytes += count == 0U ? 0U : lane(count);
+    }
     if (request.super_stepping) {
-      bytes += face_lanes() + 2U * lane(cells) + edge_storage();
+      // RKL2 face image + two cell lanes; L(Y_0) EMF lent from the slot.
+      bytes += face_lanes() + 2U * lane(cells);
     }
     estimate.nonideal_bytes = bytes;
   }
   if (request.edge_integrals) {
-    estimate.edge_integral_bytes = 3U * edge_storage();
+    estimate.edge_integral_bytes =
+        (request.nonideal && request.super_stepping ? 3U : 2U) * edge_storage();
   }
   return estimate;
 }

@@ -729,7 +729,15 @@ void testBoundedExchangeRoundsMatchUnsplit() {
   std::array<std::uint64_t, 2> chunked_rounds{};
   std::array<std::uint64_t, 2> chunked_phases{};
   runTwoRanks(unsplit, dt, 2, 0U, &unsplit_rounds);
-  runTwoRanks(chunked, dt, 2, /*comm_budget_bytes=*/4096U, &chunked_rounds, &chunked_phases);
+  // Campaign II WP06: pass 11/13 extended the MP03 check to the complete
+  // round-PLANNING live set (proposals, flat payload, parsers, merge). With
+  // the pass-04 budget of 4096 B that set alone is 12752 B on this fixture, so
+  // the stepper correctly refuses before any round is formed. 8192 B is the
+  // smallest power of two that admits planning here (fewer, larger rounds
+  // shrink the proposal set) while still splitting every phase heavily
+  // (measured: 112 chunked rounds vs 40 unsplit over 40 phases); the
+  // round-split assertions below are unchanged.
+  runTwoRanks(chunked, dt, 2, /*comm_budget_bytes=*/8192U, &chunked_rounds, &chunked_phases);
   CHUI_REQUIRE(maxDifference(unsplit.snapshot(), chunked.snapshot()) == 0.0);
   CHUI_REQUIRE(chunked_rounds[0] == chunked_rounds[1]);
   CHUI_REQUIRE(unsplit_rounds[0] == unsplit_rounds[1]);
@@ -794,6 +802,9 @@ struct GovernedCase {
   bool hall = false;
   bool ohmic = false;
   std::uint32_t batch_patches = 1U;
+  // Campaign II WP06: the shape's honest plan exceeds the 512 B/cell MP02 cap;
+  // admission must refuse it (under an unlimited governor) before allocating.
+  bool expect_mp02_refusal = false;
 };
 
 cosmosim::core::UnitSystem cgsTestUnits() {
@@ -915,6 +926,24 @@ void runGovernedAdmission(const GovernedCase& c) {
                    expectedResidentBytes(c.cells, nonideal, c.ohmic,
                                          static_cast<std::uint32_t>(c.patches_along_x) <=
                                              c.batch_patches));
+  if (c.expect_mp02_refusal) {
+    CHUI_REQUIRE(plan.bytesPerActiveCell() > 512.0);
+    cosmosim::core::MemoryGovernor& unlimited =
+        governor_storage.emplace(cosmosim::core::MemoryGovernorPolicy{});
+    bool refused = false;
+    try {
+      stepper.admitMemory(unlimited, options);
+    } catch (const MhdError& error) {
+      refused = error.code() == MhdErrorCode::kMemoryBudgetExceeded &&
+          std::string(error.what()).find("MP02") != std::string::npos;
+    }
+    CHUI_REQUIRE(refused);
+    CHUI_REQUIRE(stepper.ownedCapacityBytes() == 0U);
+    CHUI_REQUIRE(unlimited.snapshot().committed_bytes == 0U);
+    CHUI_REQUIRE(unlimited.snapshot().reserved_bytes == 0U);
+    CHUI_REQUIRE(maxDifference(before, h.snapshot()) == 0.0);
+    return;
+  }
   CHUI_REQUIRE(plan.bytesPerActiveCell() <= 512.0);  // MP02 cap, not raised
   const std::uint64_t required = plan.phasePlusScratchBytes() + plan.topology_bytes;
   cosmosim::core::MemoryGovernorPolicy governor_policy{};
@@ -956,13 +985,22 @@ void testGovernedLevelAdmissionPositive() {
   // Pass 06: SINGLE-patch 32^3 PPM Ohmic RKL2 reference admission (formula
   // 504.3 B/cell: stage-0 energy-only image, L(Y0) EMF in the slot).
   runGovernedAdmission({{32, 32, 32}, 1, MhdReconstructionMode::kPpm, false, true, 1U});
-  // 32^3 PLM Ohmic (RKL2 super-stepping lanes) on two patches sharing one
-  // slot (multi-patch batch).
-  runGovernedAdmission({{32, 32, 32}, 2, MhdReconstructionMode::kPlmMc, false, true, 1U});
+  // Campaign II WP06: two PLM Ohmic RKL2 patches sharing ONE slot. With fewer
+  // slots than patches the L(Y_0) EMF cannot be lent from the slots (pass 06),
+  // so every patch carries level-resident edge lanes: at 32^3 the honest plan
+  // is 520.75 B/cell and MP02 refuses it (this pass-06 source-only fixture was
+  // never executed before WP06). The shared-slot path is exercised at
+  // 64 x 32 x 32 per patch (503.2 B/cell); the 32^3 shape is a refusal case.
+  runGovernedAdmission({{64, 32, 32}, 2, MhdReconstructionMode::kPlmMc, false, true, 1U});
+  runGovernedAdmission({{32, 32, 32}, 2, MhdReconstructionMode::kPlmMc, false, true, 1U, true});
   // Rectangular 64 x 32 x 16 PPM ideal: 457.6 B/cell.
   runGovernedAdmission({{64, 32, 16}, 1, MhdReconstructionMode::kPpm, false, false, 1U});
-  // Multibatch: four 16^3 PPM patches in two slots.
-  runGovernedAdmission({{16, 16, 16}, 4, MhdReconstructionMode::kPpm, false, false, 2U});
+  // Multibatch: four 32^3 PPM patches in two slots. Campaign II WP06: the
+  // former 16^3 multibatch shape plans 568.6 B/cell; like the single 16^3
+  // PPM patch refused in testGovernedLevelAdmissionTightRefusal (548 B/cell),
+  // it exceeds MP02, so it is kept as a refusal case.
+  runGovernedAdmission({{32, 32, 32}, 4, MhdReconstructionMode::kPpm, false, false, 2U});
+  runGovernedAdmission({{16, 16, 16}, 4, MhdReconstructionMode::kPpm, false, false, 2U, true});
 }
 
 // Tight budget: one byte short of the honest requirement refuses BEFORE any
