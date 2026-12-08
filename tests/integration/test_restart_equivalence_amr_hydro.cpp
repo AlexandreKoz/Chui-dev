@@ -14,6 +14,7 @@
 #include "cosmosim/hydro/hydro_riemann.hpp"
 #include "restart_equivalence_harness.hpp"
 #include "restart_equivalence_scenarios.hpp"
+#include "../support/amr_test_domain.hpp"
 
 namespace {
 
@@ -165,11 +166,14 @@ void applyProductionAmrHydroStep(cosmosim::tests::RestartEquivalenceStepContext&
       .hubble_rate_code = 0.0};
   const cosmosim::hydro::HydroSourceContext source_context{.update = update};
   const std::vector<std::uint32_t> active_rows{0, 1, 2, 3};
-  const cosmosim::amr::ProductionAmrHydroOptions options{
+  cosmosim::amr::ProductionAmrHydroOptions options{
       .physical_boundary_kind = cosmosim::hydro::HydroBoundaryKind::kOpen,
       .adiabatic_index = k_gamma,
       .density_floor = 1.0e-12,
       .pressure_floor = 1.0e-12};
+  // Production passes the reduced hierarchy bounding box; since P1-55-02 open
+  // deep-stencil ghosts need a declared domain wall (see amr_test_domain.hpp).
+  cosmosim::tests::declareAmrHierarchyDomain(context.state, options);
 
   const auto diagnostics = cosmosim::amr::advanceProductionAmrHydro(
       context.state,
