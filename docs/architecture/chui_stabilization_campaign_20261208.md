@@ -1,0 +1,258 @@
+# CHUÍ emergency integration and build-recovery campaign — 2026-12-08
+
+Branch `claude/eloquent-ride-sv41yv`, baseline `4b98262` (merge of PR #158).
+
+> **Draft.** Sections marked PENDING are completed when the MPI Debug and HDF5
+> Release suites and the ASan run finish.
+Session mode: **Repair**. Toolchain: GCC 13.3, CMake 3.28, Ninja; OpenMPI 3.1,
+HDF5 1.10.10 (serial and OpenMPI-parallel packages), FFTW 3 (+MPI), 4 cores.
+Unlike the recent "static, NOT RUN" passes, every result below was compiled and
+executed in this environment. Raw machine-readable artifacts (CTest JUnit XML,
+build logs, warning inventory) are listed in section 9.
+
+Status vocabulary: *Implemented* (source exists) · *Build verified* (compiles
+and links) · *Component verified* (unit tests ran and passed) · *Integration
+verified* (integration tests ran and passed) · *Scientifically validated*
+(benchmark meets predefined acceptance criteria) · *Unverified*.
+
+## 1. Executive summary
+
+- At `4b98262` **no configuration compiled.** 10 compile-defect clusters (B1–B10)
+  and 1 MPI include-order cluster (M1) broke CPU, HDF5 and MPI builds alike.
+- All are repaired. CPU-only Debug, HDF5 Debug, CPU-only Release, HDF5 Release
+  and MPI + Parallel-HDF5 + FFTW Debug are **Build verified** at the campaign head.
+- CPU Debug tests went from not runnable to **190/236 pass** (46 fail, 3 of them skips
+  counted separately in section 8). The MPI Debug suite rose from 326/428 to the
+  figure in section 8.
+- Root cause of the breakage: the CI hygiene job, which every build/test job
+  `needs:`, had been red on two tracked files. All downstream jobs were therefore
+  skipped, so merges never ran a compiler. That is fixed (`78d8915`), and CI now also
+  builds Release and the serial-HDF5 MPI surface and runs ASan/UBSan (`fd24258`).
+- An MPI correctness defect was found and fixed: rank-local early returns
+  before collective failure votes in TreePM desynchronized the collective
+  sequence (`d6abaae`). That is the root of the `MPI_ERR_TRUNCATE`
+  and `pm_sync_stage` consensus failures.
+- No test, assertion, tolerance or physics module was disabled or weakened. One
+  test (MHD lifecycle) now reports SKIP in non-HDF5 builds, because production
+  refuses MHD there by contract.
+
+## 2. Initial repository state
+
+`cmake --build` failed in every preset. Representative first errors:
+`mhd_state.hpp` `unique_ptr::operator[]`; `config_rt_bh_agn.cpp` "case label not
+within a switch"; `config.cpp` `NormalizedConfigStream` → `std::ostream&`;
+`simulation_state_species.cpp` `AlignedVector` vs `std::vector`; `span::at`;
+missing `k_chemistry_tag_*`, `PhysicsConfig`, `floors`, `m_config`; stale test
+sources; MPI tests that evaluated `COSMOSIM_ENABLE_MPI` before including
+`build_config.hpp` (skipping `<mpi.h>` while calling `MPI_Init`).
+
+## 3. Root-cause analysis
+
+1. **Gate failure, not one bad patch.** `scripts/ci/check_repo_hygiene.sh` rejected
+   `docs/research/shai_hulud/…_2026-11-16(1).zip` (unsafe filename) and
+   `configs/extended_physics/synthetic_eight_station_layout.txt` (not a `.param.txt`).
+   The job therefore failed, and `build_test_matrix`, `infrastructure_gates`,
+   `core_strict_warnings` etc. never ran. Several large source passes were also
+   explicitly "static, NOT RUN" (`docs/repair_state_recap.md`), and 14 commits
+   dated 2026-11-04 carried `[skip ci]`. Among them are both sides of the
+   adaptive-chemistry conflict in section 13.
+2. **Partial API migrations.** Examples: the 64-byte `AlignedVector` storage
+   migration and the `MhdDoubleArray` aligned owner; `NormalizedConfigStream`
+   replacing `std::ostream`; `PhysicsConfig` routing for BH floors. Consumers and
+   tests were not all migrated.
+3. **Merge damage**, e.g. a stray `}` closing a `switch`, or a struct inserted
+   between `[[nodiscard]]` and its function.
+4. **Feature-macro contract undefined.** Generated `build_config.hpp` is the only
+   definition site, but nothing required including it before `#if COSMOSIM_*`.
+   Eight TUs silently compiled the disabled branch, including
+   `src/core/cuda_runtime.cpp`, which would always report "no CUDA".
+5. **Rank-local control flow ahead of collectives** in TreePM (section 6).
+
+## 4. Defect inventory
+
+| ID | Defect | Class | New/known | Fix |
+|---|---|---|---|---|
+| B1 | `MhdDoubleArray::operator[]` on `unique_ptr`; `resize()` recursed infinitely | production | new | `659cb65` |
+| B2 | stray `}` ended the AGN jet `switch` | production (merge damage) | new | `be12c7d` |
+| B3 | `NormalizedConfigStream` passed as `std::ostream&` | production (partial migration) | new | `be12c7d` |
+| B4 | `AlignedVector` vs `std::vector` lambda; `span::at`; missing includes/decls; `floors`; `m_config` | production | new | `4e16a5c` |
+| B5 | stale tests/bench (escapes, APIs, constants) | obsolete test interface | new | `dbfb7b6` |
+| M1 | 27 TUs tested feature macros before `build_config.hpp` (8 compiled the wrong branch) | production + test | new | `6f397f3` + check script |
+| M2 | `mpi-serial-hdf5-fftw-debug` silently selected Parallel HDF5 | build configuration | new | `f9877da` |
+| B6 | isolated-gravity decks/tests missing `treepm_enable_window_deconvolution=false` | obsolete test interface | new | `05dbadb` |
+| B7 | implicit cooling rejected a floor-bounded root | production | new | `a65496b` |
+| B8 | AMR ghost source set omitted descriptor-named donor patches | production | new | `5e664ef` |
+| B9 | standalone AMR tests never declared the hierarchy domain (P1-55-02) | test infrastructure | new | `c933764`, `ee135bd` |
+| B10 | parallel-HDF5 consumers lacked MPI usage requirements (`mpi.h` not found); Voigt test literal | build / test | new | `2950682` |
+| S1 | Chabrier IMF integrated across the 1 M☉ kink with one Simpson rule | numerical | new | `70c089e` |
+| S2 | stage-dispatch test predated the Strang source split | obsolete test interface | new | `39eac81` |
+| S3 | cosmic-time inverse lost precision via `exp(ln a0 + x)` | numerical | new | `d08d227` |
+| CI1 | hygiene gate red → all CI build/test jobs skipped | CI | new | `78d8915` |
+| P1 | TreePM refit and scratch admission skipped collectives on rank-local predicates | production (MPI) | new | `d6abaae` |
+| W1–W4 | `[[nodiscard]]` lost by merge, `noexcept` throw → terminate, unchecked `to_chars`, unused `[[nodiscard]]` result | production | new | `d61ee3a` |
+| T1 | MHD lifecycle test failed instead of SKIP in non-HDF5 builds | test infrastructure | new | `2fc8ede` |
+
+## 5. Files modified and justification
+
+See `git show --stat <commit>` for each commit in section 17. Every change is the
+minimum needed for the defect in its row of section 4. Production files touched:
+`include/cosmosim/mhd/mhd_state.hpp`, `src/mhd/mhd_state.cpp`,
+`src/core/config_rt_bh_agn.cpp`, `src/core/config.cpp`,
+`src/core/internal/normalized_config_stream.hpp` (new; class moved, not
+changed), `src/core/internal/config_extended_physics*.{hpp,cpp}`,
+`src/core/simulation_state_species.cpp`, `src/hydro/hydro_shadow_reference.cpp`,
+`src/physics/baryon_composition.cpp`,
+`include/cosmosim/physics/black_hole/bh_engine.hpp`,
+`src/physics/black_hole/bh_engine.cpp`, `src/workflows/internal/rt_bh_agn_bridge.hpp`,
+`src/workflows/source_runtime.cpp`, 27 feature-macro include sites,
+`src/physics/cooling_heating.cpp`, `src/amr/amr_hydro_orchestrator.cpp`,
+`src/physics/stellar_population.cpp`, `src/core/cosmology.cpp`,
+`src/workflows/gravity_runtime.cpp`, `include/cosmosim/io/mhd_restart_state.hpp`,
+`src/core/gas_composition_sidecar.cpp`, `src/physics/thermochemistry_operator.cpp`,
+`CMakeLists.txt`, `CMakePresets.json`. Data/governance:
+`resources/instruments/synthetic_eight_station_layout.txt` (moved), the dossier
+zip rename, and three `.param.txt` decks (`[numerics]` window deconvolution).
+
+## 6. Architectural and numerical implications
+
+- **Physics semantics unchanged except** in these numerical corrections:
+  - S1: the IMF normalization and the number/mass integrals change by ~1e-5 relative.
+  - S3: the cosmic-time inverse is now accurate to round-off.
+  - B7: the implicit cooling step now accepts a floor-bounded root that it
+    previously refused. This is the bound-constrained solution of the same
+    backward-Euler equation.
+  - B8: ghost cells sourced from donor patches named by descriptors are now filled
+    from those patches, which is the documented fill contract.
+  Each correction is backed by its test.
+- **P1 (MPI).** One 8-byte `MPI_Allreduce` now precedes each of two TreePM
+  phases on multi-rank runs. Non-MPI and single-rank paths make identical
+  decisions. Leaf bounds and scratch contents are unchanged, so results are
+  bitwise identical wherever the old code did not desynchronize.
+  Reproducibility: no change to deterministic ordering.
+- **Feature-macro contract** (new, enforced by
+  `scripts/ci/check_feature_macro_includes.py` via the hygiene script): every file
+  that tests `COSMOSIM_ENABLE_*`, `COSMOSIM_HAVE_*` or `COSMOSIM_HDF5_PARALLEL` must
+  `#include "cosmosim/core/build_config.hpp"` directly, before the test.
+- **Build option** `COSMOSIM_SELECT_SERIAL_HDF5` (CMake only, not a simulation
+  config key) is documented in `docs/build_instructions.md`. Production MPI
+  presets are unchanged.
+- No snapshot, restart or provenance schema change. No `.param.txt` key added or
+  renamed. The three reference decks and the HI-cube deck changed values only:
+  an explicit `[numerics]` flag that their validated semantics already required,
+  and a data path.
+
+## 7. Before/after compilation
+
+| Configuration | Before (`4b98262`) | After (campaign head) |
+|---|---|---|
+| cpu-only-debug | FAIL (B1–B5) | Build verified |
+| hdf5-debug | FAIL | Build verified |
+| cpu-only-release | FAIL | Build verified |
+| HDF5 Release (`cpu-only-release` + `-DCOSMOSIM_ENABLE_HDF5=ON`; no preset exists) | FAIL | Build verified (791/791) |
+| mpi-hdf5-fftw-debug | FAIL (+ M1, B10) | Build verified |
+| mpi-serial-hdf5-fftw-debug | FAIL; also selected Parallel HDF5 | configure verified with serial HDF5 (`h5cc`, `feature_hdf5_parallel=false`); full build: see section 8 |
+
+## 8. Build matrix and test results
+
+PENDING (results not yet final).
+
+## 9. Machine-readable artifacts
+
+Session scratch (not committed; regenerate with the listed commands):
+`ctest-cpu-head.xml` (`ctest --output-junit`, cpu-only-debug),
+`ctest-mpi-head.xml` (mpi-hdf5-fftw-debug), `ctest-hdf5-release.xml`,
+`warning-inventory.json` (unique warning sites per build log),
+`cpu-head-failures.json` (first failure signature per test), plus build logs.
+In CI, the same artifacts are uploaded by `build_test_matrix`,
+`release_and_serial_hdf5_builds` and `sanitizers`.
+
+## 10. Compiler warnings
+
+The apparent 33–45 warnings per build are **9 unique sites**, repeated across translation units.
+
+| Site | Flag | Disposition |
+|---|---|---|
+| `include/cosmosim/io/mhd_restart_state.hpp:94` | `-Wattributes` | **defect**: `[[nodiscard]]` stranded by merge; fixed `d61ee3a` |
+| `src/core/gas_composition_sidecar.cpp:200,207,226,238,260` | `-Wunused-result` | bounds check called for its throw; made explicit `(void)`; `d61ee3a` |
+| `src/mhd/mhd_state.cpp:19` | `-Wterminate` | **defect**: throw inside `noexcept` → `std::terminate`; fixed `d61ee3a` |
+| `src/physics/thermochemistry_operator.cpp:473` (Release) | `-Wstringop-overflow` | **latent defect**: unchecked `to_chars`; fixed `d61ee3a` |
+| `src/radiation/radiation_causal_transport.cpp:126` via `stl_algobase.h:437` (Release) | `-Wstringop-overflow` | GCC 13 false positive on `vector<byte>::insert`; no change |
+
+## 11. Sanitizers
+
+PENDING (results not yet final).
+
+## 12. Scientific smoke tests
+
+Harness `build/mpi-hdf5-fftw-debug/cosmosim_harness` (FFTW + Parallel HDF5), 1 rank:
+
+| Deck | Result |
+|---|---|
+| `configs/release/release_smoke_isolated_galaxy.param.txt` | completed, 1 step, snapshot committed |
+| `configs/release/release_smoke_cosmo_cube.param.txt` | completed, 4 steps, a: 1 → 1.0407, 4 snapshots + 4 restarts |
+| `configs/release/release_smoke_zoom_in.param.txt` | completed, 4 steps |
+| `configs/minimal_cosmosim.param.txt`, `configs/chui_firstlight_32_smoke.param.txt` | refused: IC files not in repository (environmental) |
+| any deck with `cpu-only-debug` harness | correctly refused: production TreePM requires FFTW (fail-closed) |
+| release decks at `-n 2` | correctly refused: `parallel.mpi_ranks_expected=1` |
+
+Reproducibility: `release_smoke_cosmo_cube` was run twice. `h5diff` reports **zero
+differences in every physics dataset** of `snapshot_004.hdf5` and
+`restart_004.hdf5`. Only `/Provenance/timestamp_utc` and the restart
+payload-integrity hashes that cover the provenance record differ.
+Status: Integration verified (serial smoke). **Not** Scientifically validated:
+no acceptance criteria were evaluated.
+
+## 13. Remaining failures and blockers
+
+PENDING (results not yet final).
+
+## 14. CI improvements
+
+- `78d8915`: hygiene gate green again, so the gated build and test jobs run.
+- `6f397f3`: feature-macro include check inside the hygiene gate.
+- `fd24258`: new `release_and_serial_hdf5_builds` job (full `cpu-only-release` build
+  plus its unit label; full `mpi-serial-hdf5-fftw-debug` build) and a
+  `sanitizers` job (`asan-debug`, unit label, `halt_on_error`). Both upload logs
+  and JUnit as artifacts.
+- Existing jobs kept: `build_test_matrix` (CPU full suite; HDF5/PM/MPI selected
+  sets), `infrastructure_gates`, `reproducibility_gate`, nightly `optional_mpi_smoke`.
+- These jobs will be **red** until the failures in section 13 are resolved. That is
+  intended: a build that compiles but fails tests must not report green.
+
+**Requires a repository administrator (not changed here):**
+1. Branch protection or a ruleset on `main` requiring the status checks
+   `hygiene`, `build_test_matrix (cpu-only-debug, …)`,
+   `release_and_serial_hdf5_builds (cpu-only-release, …)` and `sanitizers`.
+   While the hygiene job was red its dependants showed "skipped", and a skipped
+   required check must not be treated as passing.
+2. "Require branches to be up to date before merging", so the gate runs on
+   the merge result.
+3. Optionally, a merge queue, so that tree merges like PR #158 are gated on the
+   combined result.
+
+## 15. Unverified configurations and capabilities
+
+- **CUDA** (`cuda-*`, `mpi-cuda-*`): no CUDA toolkit or GPU here. Unverified.
+- `mpi-release`, `mpi-hdf5-fftw-release`, `*-native`, `*-lto`: PENDING (results not yet final).
+- `python-debug` and Python tests: numpy and h5py are not installed. The 2 Python tests SKIP. Unverified.
+- ThreadSanitizer: not run (needs a TSan-instrumented OpenMP runtime). Unverified.
+- Multi-node MPI: only single-host, oversubscribed runs of 1–8 ranks were made.
+- All physics modules exercised only by failing tests (section 13) remain
+  **Implemented** or **Build verified**, not Component verified.
+  Nothing here is *Scientifically validated*.
+
+## 16. Recommended follow-up
+
+1. Owner decision: AMR leaf-tiling contract vs covered-coarse hierarchies.
+   This affects 8 star-formation/effective-ISM tests (`749ef80` exact-cover proof).
+2. AMR ghost-coverage and `scaleRow` regrid failures (subcycling,
+   synchronization stress, production regrid, c04 workflow).
+3. MHD memory-budget cap (MP02) vs test fixtures (4 tests).
+4. The "static, NOT RUN" extended-physics passes: triage each numerical assertion
+   failure in section 13 against its pass ledger.
+5. Add an HDF5 Release preset, if HDF5 Release is meant to be a supported
+   configuration.
+
+## 17. Commits
+
+PENDING (results not yet final).
