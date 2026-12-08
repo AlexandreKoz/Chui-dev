@@ -29,7 +29,9 @@ void testVoigt() {
   for (double a : {0.25, 0.5, 1.0, 2.0, 4.0}) {
     CHUI_REQUIRE(closeRel(s::voigtH(a, 0.0), std::exp(a * a) * std::erfc(a), 1.0e-12));
   }
-  CHUI_REQUIRE(s::voigtH(0.0, 1.3) == std::exp(-1.69));
+  // a = 0 is the pure Doppler core exp(-x^2), evaluated exactly (same expression:
+  // the literal -1.69 differs from -(1.3 * 1.3) by one ulp).
+  CHUI_REQUIRE(s::voigtH(0.0, 1.3) == std::exp(-(1.3 * 1.3)));
   for (double a : {1.0e-4, 1.0e-2, 0.1, 1.0, 5.0}) {
     for (double x = -40.0; x <= 40.0; x += 0.73) {
       const double h = s::voigtH(a, x);

@@ -859,6 +859,14 @@ if(COSMOSIM_ENABLE_HDF5)
     target_include_directories(cosmosim_mhd PRIVATE ${HDF5_INCLUDE_DIRS})
     target_link_libraries(cosmosim_mhd PRIVATE ${HDF5_LIBRARIES})
   endif()
+  # A parallel HDF5 build's H5public.h includes <mpi.h>, so every translation
+  # unit that includes <hdf5.h> needs MPI's usage requirements, not only the
+  # targets that call MPI themselves (cosmosim_mhd reads HDF5 tables but makes
+  # no MPI calls).
+  if(COSMOSIM_HDF5_PARALLEL AND TARGET MPI::MPI_CXX)
+    target_link_libraries(cosmosim_io PUBLIC MPI::MPI_CXX)
+    target_link_libraries(cosmosim_mhd PRIVATE MPI::MPI_CXX)
+  endif()
 endif()
 
 if(COSMOSIM_ENABLE_FFTW)
