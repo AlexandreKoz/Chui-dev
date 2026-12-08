@@ -1,3 +1,21 @@
+## Stabilization campaign II — 2026-12-08 (BUILT AND RUN)
+
+The remaining failures are classified in
+`docs/architecture/chui_stabilization_campaign_ii_20261208.md`, §9 (inventory) and §18 (open defects).
+Resolved since campaign I: the owner decisions (A: leaf tiling; B: adaptive chemistry requires detailed storage), AMR ghost coverage, MHD MP02 estimator vs fixtures, IC collective constants, Voigt accuracy, Python/rsync test environment, CI gating.
+
+- P0 OWNER DECISION: box-size unit contract. `cosmology.box_size_*` is stored in Mpc but 143 sites in 27 files use it as a code length; this blocks 7 MPI SF/AMR tests.
+- MHD:
+  - magnetised-shock IC (`integration_mhd_hierarchy_runtime:1474`);
+  - Hall dispersion (`integration_mhd_nonideal_reference:224`);
+  - `/MHD/FaceFlux` absent from the face-flux collective restart;
+  - periodic UCT face-flux mismatch.
+- `GasCompositionSidecar::scaleRow` factors outside [0, 1] after regrid; non-positive masses in shadow C04 snapshots.
+- 14 extended-physics numerical assertions (never executed before campaign I).
+- TreePM hierarchical workflow, eight-rank phase-2 gravity migration policy, runtime-app MPI snapshot/restart smokes.
+- Unverified: CUDA, ThreadSanitizer, multi-node MPI, the CI changes on GitHub runners.
+- ADMIN: require the hygiene, build/test, release and sanitizer checks on `main`.
+
 ## Emergency integration campaign — 2026-12-08 (BUILT AND RUN)
 
 The remaining test failures after the build recovery are classified one by one
