@@ -143,8 +143,8 @@ void require(bool condition, const std::string& message) {
          std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
 }
 
-template <typename T>
-void writeList(std::ostream& stream, const std::vector<T>& values) {
+template <typename Stream, typename T>
+void writeList(Stream& stream, const std::vector<T>& values) {
   for (std::size_t i = 0; i < values.size(); ++i) {
     if (i != 0U) stream << ", ";
     stream << values[i];
@@ -276,7 +276,7 @@ void parseExtendedPhysicsConfig(const ExtendedKeyLookup& lookup, SimulationConfi
   parseExtendedPhysicsSectionsAfterNeutrinos(lookup, config);
 }
 
-void appendCosmologyRadiationNormalizedText(std::ostream& stream, const CosmologyConfig& cosmology) {
+void appendCosmologyRadiationNormalizedText(NormalizedConfigStream& stream, const CosmologyConfig& cosmology) {
   const RadiationSpeciesConfig& species = cosmology.radiation_species;
   if (!species.enabled) return;
   stream << "radiation_background = photons_neutrinos\n";
@@ -292,7 +292,7 @@ void appendCosmologyRadiationNormalizedText(std::ostream& stream, const Cosmolog
   }
 }
 
-void appendExtendedPhysicsNormalizedText(std::ostream& stream, const ExtendedPhysicsConfig& extended) {
+void appendExtendedPhysicsNormalizedText(NormalizedConfigStream& stream, const ExtendedPhysicsConfig& extended) {
   const NeutrinoPerturbationConfig& nu = extended.neutrinos;
   if (nu.method != NeutrinoMethodConfig::kNone) {
     stream << "\n[neutrinos]\n";

@@ -1,5 +1,6 @@
 #include "cosmosim/core/config.hpp"
 #include "core/internal/config_extended_physics.hpp"
+#include "core/internal/normalized_config_stream.hpp"
 #include "core/internal/config_rt_bh_agn_tables.hpp"
 #include "core/internal/config_rt_bh_agn_validation.hpp"
 
@@ -3745,34 +3746,8 @@ void validateConfig(const SimulationConfig& config) {
 }
 
 
-[[nodiscard]] std::string roundTripDoubleToString(double value) {
-  char buffer[64]{};
-  const auto result = std::to_chars(
-      std::begin(buffer), std::end(buffer), value, std::chars_format::general);
-  if (result.ec != std::errc{}) {
-    throw ConfigError("failed to serialize normalized floating-point value");
-  }
-  return std::string(buffer, result.ptr);
-}
-
-class NormalizedConfigStream {
- public:
-  NormalizedConfigStream& operator<<(double value) {
-    m_stream << roundTripDoubleToString(value);
-    return *this;
-  }
-
-  template <typename T>
-  NormalizedConfigStream& operator<<(const T& value) {
-    m_stream << value;
-    return *this;
-  }
-
-  [[nodiscard]] std::string str() const { return m_stream.str(); }
-
- private:
-  std::ostringstream m_stream;
-};
+using internal::NormalizedConfigStream;
+using internal::roundTripDoubleToString;
 
 [[nodiscard]] std::string buildNormalizedText(const FrozenConfig& frozen) {
   NormalizedConfigStream stream;
