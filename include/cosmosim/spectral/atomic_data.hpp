@@ -12,7 +12,8 @@
 //
 // Voigt profile: H(a, x) = Re w(x + i a), w the Faddeeva function, evaluated
 // by Weideman's rational expansion (SIAM J. Numer. Anal. 31, 1497, 1994;
-// recalled lead) with N = 32 terms, coefficients computed at start-up by a
+// recalled lead) with N = 40 terms (Campaign II WP08; N = 32 missed the
+// 1e-9 relative + 1e-14 absolute contract), coefficients computed at start-up by a
 // direct DFT (no transcribed coefficient table). H is normalized such that
 // int H(a,x) dx = sqrt(pi). A direct-quadrature reference
 // (voigtHQuadrature) is provided as an independent comparator.
@@ -54,7 +55,7 @@ struct AtomicLine {
 [[nodiscard]] double dopplerWidthHz(const AtomicLine& line, double temperature_k, double turbulent_b_m_s = 0.0);
 [[nodiscard]] double naturalDampingParameter(const AtomicLine& line, double doppler_width_hz);
 
-// Faddeeva w(z) for Im z >= 0 (Weideman N = 32).
+// Faddeeva w(z) for Im z >= 0 (Weideman N = 40).
 [[nodiscard]] std::complex<double> faddeeva(std::complex<double> z);
 // Voigt-Hjerting H(a, x) = Re w(x + i a), a >= 0; a = 0 returns exp(-x^2).
 [[nodiscard]] double voigtH(double a, double x);
