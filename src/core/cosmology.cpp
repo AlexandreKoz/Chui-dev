@@ -420,8 +420,12 @@ double LambdaCdmBackground::scaleFactorAfterCosmicTimeSi(
   }
   // f(x) = t(a_begin -> a_begin e^x) - elapsed, strictly increasing in x.
   const double ln_begin = std::log(scale_factor_begin);
+  // a(x) = a_begin e^x. Evaluated as a product, not exp(ln_begin + x): for a
+  // short interval x ~ 1e-6 the sum ln_begin + x discards ~1e-15 of x, which
+  // becomes a ~1e-9 relative error in the elapsed time of the returned a.
+  const auto scaleAt = [scale_factor_begin](double x) { return scale_factor_begin * std::exp(x); };
   const auto residual = [&](double x) {
-    return cosmicTimeIntervalSi(scale_factor_begin, std::exp(ln_begin + x)) - elapsed_time_si;
+    return cosmicTimeIntervalSi(scale_factor_begin, scaleAt(x)) - elapsed_time_si;
   };
   // Initial guess from the local Hubble rate: dx ~ H(a_begin) dt.
   double hi = std::max(hubbleSi(scale_factor_begin) * elapsed_time_si, 1.0e-12);
@@ -445,7 +449,7 @@ double LambdaCdmBackground::scaleFactorAfterCosmicTimeSi(
   for (int iteration = 0; iteration < 200; ++iteration) {
     const double f = residual(x);
     if (std::abs(f) <= time_tolerance || (hi - lo) <= 1.0e-15 * std::max(1.0, std::abs(x))) {
-      return std::exp(ln_begin + x);
+      return scaleAt(x);
     }
     if (f < 0.0) {
       lo = x;
@@ -453,7 +457,7 @@ double LambdaCdmBackground::scaleFactorAfterCosmicTimeSi(
       hi = x;
     }
     // Newton in ln a: d f / d x = 1 / H(a(x)).
-    const double newton = x - f * hubbleSi(std::exp(ln_begin + x));
+    const double newton = x - f * hubbleSi(scaleAt(x));
     x = (newton > lo && newton < hi && std::isfinite(newton)) ? newton : 0.5 * (lo + hi);
   }
   throw std::runtime_error("scaleFactorAfterCosmicTimeSi did not converge");
