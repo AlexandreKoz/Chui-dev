@@ -12,6 +12,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <string>
 #include <vector>
 
 #include "cosmosim/core/simulation_state.hpp"
@@ -171,14 +173,50 @@ void testSuccessCommitsAllTogether() {
 // reach, the hot dense (rapidly cooling) row is promoted and flagged as a
 // cooling-time trigger; with ratio 0 nothing is promoted. The decision is a
 // pure function of the state (no mutation), so rollback/restart replay it.
+//
+// Stabilization II (WP04 / Decision B): adaptive fidelity promotes rows to
+// the detailed network, so it requires detailed-capable storage
+// (kDetailedCarbonOxygen) and the fixed_detailed backend. The former fixture
+// (hybrid-light storage, fixed_hybrid backend) violated that contract and is
+// now an explicit rejection case (testAdaptiveRequiresDetailedCapability).
+physics::CompositionLayout detailedLayout() {
+  return physics::CompositionLayout::make({.network = physics::CompositionNetworkKind::kDetailedCarbonOxygen,
+                                           .dust = physics::CompositionDustKind::kTwoReservoirV1,
+                                           .sgs_energy = true});
+}
+
+physics::ThermochemistryOperatorConfig adaptiveDetailedConfig() {
+  physics::ThermochemistryOperatorConfig op_config;
+  op_config.solver.backend = physics::ThermochemistryBackend::kFixedDetailed;
+  op_config.units = units();
+  op_config.solver.allow_unqualified_rates = true;
+  op_config.adaptive.enabled = true;
+  return op_config;
+}
+
+// The hot row is placed in its physically consistent ionized state (H+, He++
+// carry the same mass fractions as the default neutral HI, HeI): a fully
+// neutral row has no free electrons, every electron-impact loss of the
+// primordial hybrid network is then exactly zero (n_e = 0) and its cooling
+// time is +inf, so the former neutral 1e9 K fixture could never be "rapidly
+// cooling" under the row's own (hybrid) fidelity model.
+void ionizeRow(core::SimulationState& state, const physics::CompositionLayout& layout, std::uint32_t row) {
+  using S = physics::ChemicalSpecies;
+  const auto lane = [&](S s) { return layout.speciesLane(static_cast<std::size_t>(s)); };
+  auto& c = state.gas_composition;
+  c.setValue(lane(S::kHII), row, c.value(lane(S::kHII), row) + c.value(lane(S::kHI), row));
+  c.setValue(lane(S::kHI), row, 0.0);
+  c.setValue(lane(S::kHeIII), row, c.value(lane(S::kHeIII), row) + c.value(lane(S::kHeI), row));
+  c.setValue(lane(S::kHeI), row, 0.0);
+}
+
 void testCoolingTimePromotion() {
-  const auto layout = physics::CompositionLayout::make({.network = physics::CompositionNetworkKind::kHybridLight,
-                                                        .dust = physics::CompositionDustKind::kTwoReservoirV1,
-                                                        .sgs_energy = true});
+  const auto layout = detailedLayout();
   auto state = makeState(layout);
+  ionizeRow(state, layout, 2U);
   for (std::size_t r = 0; r < 3; ++r) state.gas_composition.chemistry_model_tag[r] = physics::k_chemistry_tag_hybrid;
   physics::ThermochemistryOperatorConfig op_config;
-  op_config.solver.backend = physics::ThermochemistryBackend::kFixedHybrid;
+  op_config.solver.backend = physics::ThermochemistryBackend::kFixedDetailed;
   op_config.units = units();
   op_config.solver.allow_unqualified_rates = true;
   op_config.adaptive.enabled = true;
@@ -204,9 +242,121 @@ void testCoolingTimePromotion() {
   assert(bitIdentical(before.lanes, after.lanes) && before.tags == after.tags);
 }
 
+template <typename F>
+bool rejectsWith(F&& make, const char* needle) {
+  try {
+    make();
+  } catch (const std::exception& error) {
+    return std::string(error.what()).find(needle) != std::string::npos;
+  }
+  return false;
+}
+
+// Decision B: every combination without detailed capability is refused at
+// operator construction (before any state is touched).
+void testAdaptiveRequiresDetailedCapability() {
+  const auto hybrid_layout = physics::CompositionLayout::make({.network = physics::CompositionNetworkKind::kHybridLight,
+                                                               .dust = physics::CompositionDustKind::kTwoReservoirV1,
+                                                               .sgs_energy = true});
+  // Hybrid-only storage + hybrid backend + adaptive (the legacy fixture).
+  {
+    auto config = adaptiveDetailedConfig();
+    config.solver.backend = physics::ThermochemistryBackend::kFixedHybrid;
+    assert(rejectsWith([&] { const physics::ThermochemistryOperator op(config, hybrid_layout); },
+                       "adaptive chemistry fidelity requires the fixed_detailed backend"));
+  }
+  // Detailed storage but hybrid backend.
+  {
+    auto config = adaptiveDetailedConfig();
+    config.solver.backend = physics::ThermochemistryBackend::kFixedHybrid;
+    assert(rejectsWith([&] { const physics::ThermochemistryOperator op(config, detailedLayout()); },
+                       "adaptive chemistry fidelity requires the fixed_detailed backend"));
+  }
+  // Detailed backend but hybrid-only storage: not enough species lanes.
+  {
+    const auto config = adaptiveDetailedConfig();
+    assert(rejectsWith([&] { const physics::ThermochemistryOperator op(config, hybrid_layout); },
+                       "fewer species lanes"));
+  }
+  // The admitted combination constructs.
+  const physics::ThermochemistryOperator admitted(adaptiveDetailedConfig(), detailedLayout());
+  (void)admitted;
+}
+
+// Adaptive + detailed failure injection: one stiff row exhausts a one-substep
+// budget after the fidelity decisions were staged. Every lane, tag (including
+// staged promotions/demotions), dwell counter and the committed diagnostics
+// must be bit-identical to the step start; the stage must be reusable.
+void testAdaptiveRejectionRollback() {
+  const auto layout = detailedLayout();
+  auto state = makeState(layout);
+  for (std::size_t r = 0; r < 3; ++r) state.gas_composition.chemistry_model_tag[r] = physics::k_chemistry_tag_hybrid;
+  auto op_config = adaptiveDetailedConfig();
+  op_config.adaptive.cooling_time_ratio = 1.0;  // the hot row is promoted
+  op_config.solver.max_substeps = 1U;           // failure injection
+  const physics::ThermochemistryOperator chemistry(op_config, layout);
+  const physics::SourceInterval interval{.physical_seconds = 3.15576e15, .evaluation_scale_factor = 1.0,
+                                         .accepted_step_index = 9U};
+  // Precondition: the stage has at least one fidelity change to stage (so a
+  // leak of staged tags would be observable).
+  bool staged_change = false;
+  for (std::uint32_t r = 0; r < 3; ++r) {
+    staged_change = staged_change ||
+        chemistry.decideChemistryFidelity(state, interval, r).tag != state.gas_composition.chemistry_model_tag[r];
+  }
+  assert(staged_change);
+  physics::BaryonicSourceStage stage(chemistry, stageConfig());
+  const Snapshot before = snapshot(state);
+  core::StageTransaction transaction("test.baryonic_stage.adaptive", nullptr);
+  assert(!transaction.prepare([&] { stage.prepare(state, interval, {}); }));
+  assert(!transaction.validate(true, core::StageRejectionKind::kNone, {}));
+  assert(transaction.outcome().rejection == core::StageRejectionKind::kNumericalRetry);
+  stage.discard();
+  const Snapshot after = snapshot(state);
+  assert(bitIdentical(before.gas, after.gas));
+  assert(bitIdentical(before.lanes, after.lanes));
+  assert(before.tags == after.tags);  // no staged promotion leaked
+  assert(bitIdentical(before.meta, after.meta));
+  assert(stage.lastCommittedReport().chemistry.cells == 0U);
+  assert(!stage.prepared());
+}
+
+// Adaptive + detailed success: gas + dust element mass is conserved, every
+// row carries a valid fidelity tag and the staged decisions match the pure
+// decision function evaluated on the step-start state (replayable).
+void testAdaptiveSuccessInvariants() {
+  const auto layout = detailedLayout();
+  auto state = makeState(layout);
+  state.gas_cells.internal_energy_code[2] = 0.01;
+  for (std::size_t r = 0; r < 3; ++r) state.gas_composition.chemistry_model_tag[r] = physics::k_chemistry_tag_hybrid;
+  const auto op_config = adaptiveDetailedConfig();
+  const physics::ThermochemistryOperator chemistry(op_config, layout);
+  const physics::SourceInterval interval{.physical_seconds = 3.15576e12, .evaluation_scale_factor = 1.0};
+  std::vector<std::uint8_t> expected_tags;
+  for (std::uint32_t r = 0; r < 3; ++r) expected_tags.push_back(chemistry.decideChemistryFidelity(state, interval, r).tag);
+  double element_before = 0.0;
+  for (std::size_t r = 0; r < 3; ++r) element_before += physics::compositionGasMass(state.gas_composition, r);
+  physics::BaryonicSourceStage stage(chemistry, stageConfig());
+  core::StageTransaction transaction("test.baryonic_stage.adaptive", nullptr);
+  assert(transaction.prepare([&] { stage.prepare(state, interval, {}); }));
+  assert(transaction.validate(true, core::StageRejectionKind::kNone, {}));
+  (void)transaction.commit([&] { (void)stage.commit(state); });
+  double element_after = 0.0;
+  for (std::size_t r = 0; r < 3; ++r) {
+    element_after += physics::compositionGasMass(state.gas_composition, r);
+    const std::uint8_t tag = state.gas_composition.chemistry_model_tag[r];
+    assert(tag == physics::k_chemistry_tag_hybrid || tag == physics::k_chemistry_tag_detailed);
+    assert(tag == expected_tags[r]);
+  }
+  assert(std::abs(element_after - element_before) < 1.0e-14 * element_before);
+}
+
 }  // namespace
 
 int main() {
+  testAdaptiveRequiresDetailedCapability();
+  testAdaptiveRejectionRollback();
+  testAdaptiveSuccessInvariants();
   testCoolingTimePromotion();
   testRejectionPreservesEverything();
   testSuccessCommitsAllTogether();
