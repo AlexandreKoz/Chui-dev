@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 
 namespace cosmosim::core {
@@ -39,10 +40,10 @@ class GovernedScratchArena final {
 
  private:
   [[nodiscard]] static std::unique_ptr<std::byte[]> allocate(std::uint64_t bytes) {
-    // No object may exceed PTRDIFF_MAX bytes. Rejecting here keeps the failure
-    // a catchable std::length_error on every allocator (on LP64 the old size_t
-    // bound equalled UINT64_MAX and never fired, deferring to operator new[]).
-    if (bytes > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+    // Shared maximum-object-size rule (core/checked_arithmetic.hpp): reject
+    // before allocating, so the failure is a catchable std::length_error on
+    // every allocator.
+    if (bytes > static_cast<std::uint64_t>(k_max_object_size_bytes)) {
       throw std::length_error("governed scratch exceeds the maximum object size");
     }
     if (bytes == 0U) return {};

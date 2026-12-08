@@ -62,7 +62,17 @@ int main() {
     return stream.str();
   };
 
-  auto makeDecoupledGasCellState = [](const std::array<std::uint32_t, 3>& row_to_physical) {
+  // Stabilization II (Decision A): the AMR hydro geometry assurance requires
+  // the populated leaves to tile the periodic box exactly (a periodic sub-box
+  // has no defined wrap). The former fixture seeded one 3x1x1 patch spanning
+  // [0, 0.3] x [0, 0.1]^2 inside the configured 50^3 box and was rejected
+  // before the first step. The patch now tiles the configured box (cells
+  // box/3 x box x box); particle and cell positions keep their relative
+  // layout. The comparison is unchanged: canonical vs shuffled dense rows,
+  // keyed by stable gas_cell_id.
+  auto makeDecoupledGasCellState = [](const std::array<std::uint32_t, 3>& row_to_physical,
+                                      const std::array<double, 3>& box) {
+    const double cell_width_x = box[0] / 3.0;
     cosmosim::core::SimulationState state;
     state.resizeParticles(2);
     state.resizeCells(3);
@@ -75,9 +85,9 @@ int main() {
         static_cast<std::uint32_t>(cosmosim::core::ParticleSpecies::kDarkMatter)};
     state.particle_sidecar.owning_rank = {0U, 0U};
     state.particle_sidecar.particle_flags = {0U, 0U};
-    state.particles.position_x_comoving = {0.15, 0.45};
-    state.particles.position_y_comoving = {0.05, 0.05};
-    state.particles.position_z_comoving = {0.05, 0.05};
+    state.particles.position_x_comoving = {1.5 * cell_width_x, 2.5 * cell_width_x};
+    state.particles.position_y_comoving = {0.5 * box[1], 0.5 * box[1]};
+    state.particles.position_z_comoving = {0.5 * box[2], 0.5 * box[2]};
     state.particles.velocity_x_peculiar = {0.0, 0.0};
     state.particles.velocity_y_peculiar = {0.0, 0.0};
     state.particles.velocity_z_peculiar = {0.0, 0.0};
@@ -96,9 +106,9 @@ int main() {
     state.patches.origin_x_comoving[0] = 0.0;
     state.patches.origin_y_comoving[0] = 0.0;
     state.patches.origin_z_comoving[0] = 0.0;
-    state.patches.extent_x_comoving[0] = 0.3;
-    state.patches.extent_y_comoving[0] = 0.1;
-    state.patches.extent_z_comoving[0] = 0.1;
+    state.patches.extent_x_comoving[0] = box[0];
+    state.patches.extent_y_comoving[0] = box[1];
+    state.patches.extent_z_comoving[0] = box[2];
     state.patches.cell_dim_x[0] = 3U;
     state.patches.cell_dim_y[0] = 1U;
     state.patches.cell_dim_z[0] = 1U;
@@ -123,9 +133,9 @@ int main() {
       const std::uint32_t physical = row_to_physical[row];
       assert(physical < physical_cells.size());
       const CellSeed& seed = physical_cells[physical];
-      state.cells.center_x_comoving[row] = 0.05 + 0.1 * static_cast<double>(physical);
-      state.cells.center_y_comoving[row] = 0.05;
-      state.cells.center_z_comoving[row] = 0.05;
+      state.cells.center_x_comoving[row] = (0.5 + static_cast<double>(physical)) * cell_width_x;
+      state.cells.center_y_comoving[row] = 0.5 * box[1];
+      state.cells.center_z_comoving[row] = 0.5 * box[2];
       state.cells.mass_code[row] = 1.0;
       state.cells.time_bin[row] = 0U;
       state.cells.patch_index[row] = 0U;
@@ -688,8 +698,16 @@ int main() {
   const std::string original_endpoint = "time_end_code = 0.0102";
   const std::size_t endpoint_pos = endpoint_config.find(original_endpoint);
   assert(endpoint_pos != std::string::npos);
+  // Stabilization II (WP02): the endpoint must fall inside the SECOND step
+  // the scheduler actually takes, not inside 2 x dt_time_code. Since afd75fd
+  // the authoritative scheduler applies the physical limiters before the
+  // caller's dt cap: step 0 is bounded by cosmology_expansion
+  // (dt = 1.48368e-4) and step 1 by gas_cell_hydro_cfl (dt = 4.61904e-5), so
+  // two steps end at 0.0101946 and the former 0.01025 endpoint was
+  // unreachable (the fixture assumed unconstrained 0.0002 steps). 0.01017
+  // lies inside step 1 (0.0101484, 0.0101946), so step 1 is clipped to it.
   endpoint_config.replace(
-      endpoint_pos, original_endpoint.size(), "time_end_code = 0.01025");
+      endpoint_pos, original_endpoint.size(), "time_end_code = 0.01017");
   const cosmosim::core::FrozenConfig endpoint_frozen =
       cosmosim::core::loadFrozenConfigFromString(
           endpoint_config, "test_reference_workflow_endpoint_clip");
@@ -701,8 +719,8 @@ int main() {
               .dt_time_code = 0.0002,
               .write_outputs = false});
   assert(endpoint_report.completed_steps == 2U);
-  assert(std::abs(endpoint_report.final_time_code - 0.01025) < 1.0e-15);
-  assert(endpoint_report.final_time_code <= 0.01025);
+  assert(std::abs(endpoint_report.final_time_code - 0.01017) < 1.0e-15);
+  assert(endpoint_report.final_time_code <= 0.01017);
   const std::string endpoint_events_text =
       readFile(endpoint_report.operational_report_json_path);
   assert(endpoint_events_text.find("\"event_kind\": \"time.endpoint_clip\"") !=
@@ -755,14 +773,18 @@ int main() {
       "time_end_code = 0.0104");
   const std::size_t time_cadence_steps = time_cadence_config.find("max_global_steps = 2");
   assert(time_cadence_steps != std::string::npos);
-  // The fixture's adaptive gravity CFL dt (~1.49e-4) sits below the option cap
-  // (2.0e-4), so the timeline phases below a cap-bound design: output-event
-  // clips land at steps 2 and 4, and the 0.0104 endpoint is reached by an
-  // endpoint clip on step 5. The step budget must cover that fifth step.
+  // Stabilization II (WP02 follow-up): the step budget must cover the steps
+  // the scheduler actually takes. The former budget of 5 assumed cap-bound
+  // ~1.49e-4 steps, but since afd75fd the physical limiters precede the
+  // option cap: step 0 is cosmology_expansion-bound (1.48368e-4) and every
+  // later step gas_cell_hydro_cfl-bound (4.62e-5 falling to 3.69e-5), with
+  // output-event clips at 0.01015 and 0.0103. Measured: 0.0104 is reached in
+  // 10 steps (5 steps stopped at 0.0102733). The budget is 12 so the endpoint,
+  // not the budget, ends the run; every cadence assertion below is unchanged.
   time_cadence_config.replace(
       time_cadence_steps,
       std::string("max_global_steps = 2").size(),
-      "max_global_steps = 5");
+      "max_global_steps = 12");
   const auto time_cadence_frozen = cosmosim::core::loadFrozenConfigFromString(
       time_cadence_config, "test_reference_workflow_time_cadence");
   cosmosim::workflows::ReferenceWorkflowRunner time_cadence_runner(time_cadence_frozen);
@@ -841,10 +863,14 @@ int main() {
       cosmosim::core::loadFrozenConfigFromString(
           h2_identity_config, "test_reference_workflow_h2_decoupled_gas_cells");
 
+  const std::array<double, 3> h2_box{
+      h2_identity_frozen.config.cosmology.box_size_x_mpc_comoving,
+      h2_identity_frozen.config.cosmology.box_size_y_mpc_comoving,
+      h2_identity_frozen.config.cosmology.box_size_z_mpc_comoving};
   const cosmosim::core::SimulationState canonical_h2_state =
-      makeDecoupledGasCellState({0U, 1U, 2U});
+      makeDecoupledGasCellState({0U, 1U, 2U}, h2_box);
   const cosmosim::core::SimulationState shuffled_h2_state =
-      makeDecoupledGasCellState({2U, 0U, 1U});
+      makeDecoupledGasCellState({2U, 0U, 1U}, h2_box);
 
   cosmosim::workflows::ReferenceWorkflowRunner h2_identity_runner(h2_identity_frozen);
   const auto canonical_h2_report = h2_identity_runner.run(

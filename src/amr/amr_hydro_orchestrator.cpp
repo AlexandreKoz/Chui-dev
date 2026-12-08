@@ -339,6 +339,44 @@ constexpr double k_geometry_tol = 1.0e-10;
   return false;
 }
 
+// Stabilization II (WP03): a coarse ghost cell adjacent to finer leaves is
+// filled by conservative RESTRICTION of every fine cell inside its volume. A
+// layer-l ghost spans l coarse widths beyond the face, i.e. r * l fine cells
+// (r = refinement ratio), so fine donors need not touch the target: with
+// r = 2 and one layer, half of the donors sit one fine cell away from the
+// face. The face/edge predicates above and the single donor named by the
+// ghost descriptor therefore miss part of the restriction stencil, and
+// fillAmrHydroGhostCells rejects the (valid) hierarchy as incomplete. This
+// predicate admits every strictly finer patch whose box overlaps, with
+// positive volume, the target box widened by `ghost_layers` target cells on
+// every axis (periodic images included). It only selects read-only ghost
+// SOURCES; it never creates faces or flux registers. Over-selection in the
+// corner regions is bounded by the halo volume and is admitted by the same
+// memory reservation as every other source.
+[[nodiscard]] bool fineRestrictionDonorOverlapsHalo(
+    const PatchDescriptor& target,
+    const PatchDescriptor& candidate,
+    std::uint8_t ghost_layers,
+    const internal::AmrPeriodicFrame& frame) {
+  if (candidate.level <= target.level || ghost_layers == 0U) return false;
+  const auto widths = cellWidths(target);
+  for (int axis = 0; axis < 3; ++axis) {
+    const double margin = static_cast<double>(ghost_layers) * widths[static_cast<std::size_t>(axis)];
+    const double a0 = target.origin_comov[axis] - margin;
+    const double a1 = target.origin_comov[axis] + target.extent_comov[axis] + margin;
+    const double b0 = candidate.origin_comov[axis];
+    const double b1 = b0 + candidate.extent_comov[axis];
+    bool overlap = intervalsOverlap(a0, a1, b0, b1);
+    if (!overlap && frame.axisPeriodic(static_cast<std::size_t>(axis))) {
+      const double length = frame.extent_comoving[static_cast<std::size_t>(axis)];
+      overlap = intervalsOverlap(a0, a1, b0 + length, b1 + length) ||
+          intervalsOverlap(a0, a1, b0 - length, b1 - length);
+    }
+    if (!overlap) return false;
+  }
+  return true;
+}
+
 // Periodic AMR topology (CHUI Part 3 Checkpoint A; box convention [0, L)
 // per axis, the same as core::canonicalPeriodicPosition and the TreePM
 // domain). A patch that spans the box along an axis wraps in-patch (the
@@ -2796,6 +2834,11 @@ struct AmrSynchronizedSweepWorkspace {
             geometries[patch_index].patch, geometries[source_index].patch,
             edge_stencil_depth, periodic_frame);
       }
+      if (!touches) {
+        touches = fineRestrictionDonorOverlapsHalo(
+            geometries[patch_index].patch, geometries[source_index].patch,
+            ghost_layers, periodic_frame);
+      }
       return touches;
     };
     std::size_t source_count = 0U;
@@ -4956,6 +4999,9 @@ HydroShadowEndpointDiagnostics completeHydroShadowEndpointGhosts(
         }
         if (!touches && edge_stencil_depth != 0U) {
           touches = edgeStencilSourceTouches(*target_it, candidate, edge_stencil_depth, periodic_frame);
+        }
+        if (!touches) {
+          touches = fineRestrictionDonorOverlapsHalo(*target_it, candidate, ghost_layers, periodic_frame);
         }
         if (touches) source_indices.push_back(index);
       }

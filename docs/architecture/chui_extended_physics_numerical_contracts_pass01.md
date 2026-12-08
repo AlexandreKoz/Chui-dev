@@ -82,12 +82,18 @@ reason; `require()` throws). Observable kernels use it wherever a physics input 
   ledger for verification; A₁₀ literature spread ≈ 1 %.
 * `σ(ν) = (e²/(4ε₀ m_e c)) f φ(ν)`, `Δν_D = (ν₀/c)√(2kT/m + b²)`, `a = A/(4πΔν_D)`,
   `φ = H(a,x)/(√π Δν_D)`.
-* Faddeeva w(z), Im z ≥ 0: Weideman (1994) rational expansion with N = 32,
+* Faddeeva w(z), Im z ≥ 0: Weideman (1994) rational expansion with N = 40 (Campaign II WP08: N = 32
+  has a 3.9e-14 absolute truncation floor and violated the 1e-9 + 1e-14 test bound for a = 1e-4;
+  N = 40 reaches ~1e-15 absolute against 30-digit mpmath references),
   `w = 2Σ_{n=1}^{N} a_n Zⁿ⁻¹/(L−iz)² + 1/(√π(L−iz))`, `Z = (L+iz)/(L−iz)`, `L = (N/√2)^{1/2}`,
   `a_n = (1/2M) Σ_{k=−M+1}^{M−1} e^{−t_k²}(L²+t_k²) cos(nθ_k)`, `θ_k = kπ/M`, `t_k = L tan(θ_k/2)`,
   M = 2N (**recalled lead**, implemented from the formula; coefficients computed, not transcribed).
-* Independent reference: `H = (1/π)∫_{−π/2}^{π/2} exp(−(x + a tan φ)²) dφ` (exact substitution of the
-  Voigt convolution, derived), adaptive 8-point Gauss–Legendre split at the peak.
+* Independent reference (Campaign II WP08): the defining convolution
+  `H = (a/π)∫ exp(−y²)/(a² + (y−x)²) dy` on |y| ≤ 10, adaptive 8-point Gauss–Legendre on panels broken
+  at every integer and at x ± a·2^k about the Lorentz centre. The former tan-substitution form
+  `(1/π)∫ exp(−(x + a tan φ)²) dφ` placed a peak of width ~a/x² within ~a/|x| of ±π/2; the coarse
+  estimate of the wide side missed it and returned about half of H (or failed to converge). Measured
+  agreement with mpmath: ≤ 4.4e-14 relative over 3550 points, a ∈ [1e-6, 10], |x| ≤ 60.
 * **Tests.** EXT-L01-T01: H(a,0) = e^{a²}erfc(a) (1e-12), Weideman vs quadrature for a ∈ [1e-4, 5],
   |x| ≤ 40 (1e-9 relative + 1e-14), Lorentz wing, ∫H dx = √π (1e-4). EXT-L01-T02/EXT-RA01-T01:
   A↔f consistency (5e-3), πe²/m_ec, T* = hν/k = 0.06817 K, λ₂₁ = 21.1061 cm, b(10⁴ K) = 12.85 km/s.

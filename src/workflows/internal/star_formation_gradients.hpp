@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <stdexcept>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -23,7 +24,13 @@ namespace cosmosim::workflows::internal {
 // GEOMETRY: every local leaf cell is keyed by (level, integer lattice
 // coordinates of its centre at that level's cell width). The neighbour
 // along +-axis is searched at the same level, then at the next coarser level
-// (coarse/fine interface). Periodic modes wrap the query point into the box.
+// (coarse/fine interface), then (Stabilization II, WP03) as the complete
+// 2x2x2 block of next-FINER cells covering the same-level neighbour volume:
+// its value is the volume average of those eight equal-volume cells, located
+// at their common centre (the same-level neighbour centre). Without this a
+// coarse leaf bordering a refined region never had a neighbour there and was
+// permanently ineligible. An incomplete finer block (deeper refinement, a
+// remote block not imported) stays MISSING (NaN). Periodic modes wrap the query point into the box.
 // Differences use the actual centre separation, so unequal spacings across
 // coarse/fine interfaces are handled. Outcomes per side:
 //   found                -> used;
@@ -40,9 +47,20 @@ class StarFormationNeighborIndex {
     std::uint32_t level = 0;
   };
 
+  // `box_origin`/`box_extent` bound the domain. Periodic: the box is
+  // [0, L) (periodic AMR convention) and box_origin must be zero.
+  // Non-periodic (Stabilization II, WP03): the physical walls are the faces of
+  // the PROVEN AMR leaf-tiling bounding box (amr_geometry_coverage.hpp: the
+  // only legal non-periodic walls), not [0, configured box): a query beyond a
+  // wall of a domain smaller than the configured box is a physical boundary
+  // (one-sided difference), never a missing neighbour (NaN, ineligible).
   StarFormationNeighborIndex(const core::SimulationState& state, bool periodic, std::array<double, 3> box_extent,
-                             std::span<const std::uint8_t> leaf_mask)
-      : m_state(state), m_periodic(periodic), m_box(box_extent) {
+                             std::span<const std::uint8_t> leaf_mask,
+                             std::array<double, 3> box_origin = {0.0, 0.0, 0.0})
+      : m_state(state), m_periodic(periodic), m_box(box_extent), m_origin(box_origin) {
+    if (periodic && (box_origin[0] != 0.0 || box_origin[1] != 0.0 || box_origin[2] != 0.0)) {
+      throw std::invalid_argument("StarFormationNeighborIndex: periodic boxes are anchored at the origin");
+    }
     m_entries.reserve(state.cells.size());
     for (std::uint32_t row = 0; row < state.cells.size(); ++row) {
       if (!leaf_mask.empty() && (row >= leaf_mask.size() || leaf_mask[row] == 0U)) continue;
@@ -96,6 +114,7 @@ class StarFormationNeighborIndex {
     std::array<std::array<double, 3>, 3> velocity{};
     bool valid = false;
     bool used_coarser_neighbor = false;
+    bool used_finer_neighbor = false;
     bool used_one_sided = false;
   };
 
@@ -112,7 +131,9 @@ class StarFormationNeighborIndex {
     const std::uint32_t level = levelOf(row);
     for (int axis = 0; axis < 3; ++axis) {
       double x_minus = 0.0, x_plus = 0.0;
+      // r_* only flags "neighbour found" (0) vs missing; values live in u_*.
       std::uint32_t r_minus = core::kInvalidGasCellRow, r_plus = core::kInvalidGasCellRow;
+      std::array<double, 3> u_minus{}, u_plus{};
       bool minus_physical = false, plus_physical = false;
       for (int side = -1; side <= 1; side += 2) {
         std::array<double, 3> query = center;
@@ -123,24 +144,41 @@ class StarFormationNeighborIndex {
           continue;
         }
         bool coarser = false;
+        std::array<double, 3> nb_velocity{};
+        double nb_coordinate = 0.0;
         const std::uint32_t nb = find(query, level, coarser);
-        if (nb == core::kInvalidGasCellRow) continue;
-        g.used_coarser_neighbor = g.used_coarser_neighbor || coarser;
+        if (nb != core::kInvalidGasCellRow) {
+          g.used_coarser_neighbor = g.used_coarser_neighbor || coarser;
+          for (int c = 0; c < 3; ++c) nb_velocity[static_cast<std::size_t>(c)] = velocityOf(nb, c, v);
+          nb_coordinate = coordinate(nb, axis);
+        } else if (finerBlockAverage(query, level, width, v, nb_velocity)) {
+          g.used_finer_neighbor = true;
+          nb_coordinate = query[axis];
+        } else {
+          continue;
+        }
         // Separation along the axis with the periodic minimum image.
-        double dxc = coordinate(nb, axis) - center[axis];
+        double dxc = nb_coordinate - center[axis];
         if (m_periodic && m_box[axis] > 0.0) dxc -= m_box[axis] * std::round(dxc / m_box[axis]);
-        if (side < 0) { r_minus = nb; x_minus = dxc; } else { r_plus = nb; x_plus = dxc; }
+        if (side < 0) { r_minus = 0U; u_minus = nb_velocity; x_minus = dxc; }
+        else { r_plus = 0U; u_plus = nb_velocity; x_plus = dxc; }
       }
       for (int c = 0; c < 3; ++c) {
+        const auto cc = static_cast<std::size_t>(c);
         double derivative = std::numeric_limits<double>::quiet_NaN();
-        const double f0 = v[c][row];
+        const double f0 = v[cc][row];
         if (r_minus != core::kInvalidGasCellRow && r_plus != core::kInvalidGasCellRow && x_plus > x_minus) {
-          derivative = (velocityOf(r_plus, c, v) - velocityOf(r_minus, c, v)) / ((x_plus - x_minus) * length_to_physical);
+          derivative = (u_plus[cc] - u_minus[cc]) / ((x_plus - x_minus) * length_to_physical);
         } else if (r_plus != core::kInvalidGasCellRow && minus_physical && x_plus > 0.0) {
-          derivative = (velocityOf(r_plus, c, v) - f0) / (x_plus * length_to_physical);
+          derivative = (u_plus[cc] - f0) / (x_plus * length_to_physical);
           g.used_one_sided = true;
         } else if (r_minus != core::kInvalidGasCellRow && plus_physical && x_minus < 0.0) {
-          derivative = (f0 - velocityOf(r_minus, c, v)) / (x_minus * length_to_physical);
+          // Backward difference (f(x0) - f(x0 + x_minus)) / (0 - x_minus):
+          // x_minus < 0 is the signed offset of the lower neighbour. The
+          // former division by x_minus itself flipped the sign of every
+          // upper-wall gradient (Stabilization II, WP03: a mirror-symmetric
+          // converging flow was diverging at its upper wall only).
+          derivative = (f0 - u_minus[cc]) / (-x_minus * length_to_physical);
           g.used_one_sided = true;
         } else if (axisCollapsed(axis) || (minus_physical && plus_physical)) {
           // Genuinely lower-dimensional domain along this axis (a single
@@ -198,7 +236,7 @@ class StarFormationNeighborIndex {
       q[axis] -= m_box[axis] * std::floor(q[axis] / m_box[axis]);
       return true;
     }
-    if (q[axis] < 0.0 || q[axis] >= m_box[axis]) {
+    if (q[axis] < m_origin[axis] || q[axis] >= m_origin[axis] + m_box[axis]) {
       outside_physical = true;
       return false;
     }
@@ -233,9 +271,41 @@ class StarFormationNeighborIndex {
     return core::kInvalidGasCellRow;
   }
 
+  // Volume average of the eight next-finer cells covering the same-level cell
+  // volume centred at `q` (cell width `w`). All eight must be present (local
+  // or imported remote); otherwise false (missing, never zero).
+  [[nodiscard]] bool finerBlockAverage(const std::array<double, 3>& q, std::uint32_t level,
+                                       const std::array<double, 3>& w,
+                                       const std::array<std::span<const double>, 3>& v,
+                                       std::array<double, 3>& out) const {
+    const std::size_t fine = static_cast<std::size_t>(level) + 1U;
+    if (fine >= m_width_by_level_x.size() || !(m_width_by_level_x[fine] > 0.0)) return false;
+    const std::array<double, 3> fw{m_width_by_level_x[fine], m_width_by_level_y[fine], m_width_by_level_z[fine]};
+    for (std::size_t a = 0; a < 3U; ++a) {
+      // Only the documented 2:1 refinement ratio is supported.
+      if (std::abs(2.0 * fw[a] - w[a]) > 1.0e-9 * w[a]) return false;
+    }
+    std::array<double, 3> sum{0.0, 0.0, 0.0};
+    for (int k = 0; k < 2; ++k) {
+      for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 2; ++i) {
+          const std::array<double, 3> sub{q[0] + (i == 0 ? -0.25 : 0.25) * w[0],
+                                          q[1] + (j == 0 ? -0.25 : 0.25) * w[1],
+                                          q[2] + (k == 0 ? -0.25 : 0.25) * w[2]};
+          const std::uint32_t row = lookup(latticeKey(static_cast<std::uint32_t>(fine), sub, fw));
+          if (row == core::kInvalidGasCellRow) return false;
+          for (int c = 0; c < 3; ++c) sum[static_cast<std::size_t>(c)] += velocityOf(row, c, v);
+        }
+      }
+    }
+    for (std::size_t c = 0; c < 3U; ++c) out[c] = 0.125 * sum[c];
+    return true;
+  }
+
   const core::SimulationState& m_state;
   bool m_periodic = false;
   std::array<double, 3> m_box{};
+  std::array<double, 3> m_origin{};
   std::vector<Entry> m_entries;
   std::vector<double> m_width_by_level_x, m_width_by_level_y, m_width_by_level_z;
   std::vector<RemoteCell> m_remote;

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <algorithm>
 #include <functional>
 #include <stdexcept>
 #include <vector>
@@ -16,7 +17,13 @@ namespace {
 
 namespace k = core::constants;
 
-constexpr int k_weideman_terms = 32;
+// Campaign II WP08: N = 40. With N = 32 the expansion's truncation floor
+// (measured 3.9e-14 absolute against 30-digit mpmath references) violates the
+// numerical contract's 1e-9 relative + 1e-14 absolute bound in the near wings
+// of weakly damped lines (a = 1e-4, |x| ~ 4-10: up to 2.6e-8 relative). N = 40
+// reaches the double-precision floor (worst 1e-15 absolute over 3000 random
+// (a, x), a in [1e-6, 10], |x| <= 60, zero contract violations).
+constexpr int k_weideman_terms = 40;
 
 struct WeidemanCoefficients {
   double l = 0.0;
@@ -192,19 +199,47 @@ double voigtHQuadrature(double a, double x) {
   if (!std::isfinite(a) || !(a > 1.0e-6) || !std::isfinite(x)) {
     throw std::invalid_argument("voigtHQuadrature requires a > 1e-6 and finite x");
   }
-  // Substituting y = x + a tan(phi): H = (1/pi) int_{-pi/2}^{pi/2} exp(-(x + a tan phi)^2) dphi.
-  const std::function<double(double)> integrand = [a, x](double phi) {
-    const double y = x + a * std::tan(phi);
-    return std::exp(-y * y);
+  // Campaign II WP08: direct quadrature of the defining convolution
+  //   H(a, x) = (a / pi) int exp(-y^2) / (a^2 + (y - x)^2) dy
+  // on |y| <= 10 (the neglected Gaussian tails are below e^-100 / a^2 times a
+  // bounded Lorentz factor, far under the 1e-14 absolute test floor for
+  // a > 1e-6). The former (1/pi) int exp(-(x + a tan phi)^2) dphi form put the
+  // peak within ~a/|x| of +-pi/2 with width ~a/x^2: the coarse Gauss estimate
+  // of the wide side missed it entirely and "converged" to zero (half of H was
+  // dropped, e.g. a = 1e-4, x = -40), or the recursion did not converge.
+  // Panels break at every integer (Gaussian scale 1) and geometrically about
+  // the Lorentz centre y = x (x +- a 2^k), so every feature sits at a panel end.
+  constexpr double k_half_width = 10.0;
+  std::vector<double> breaks;
+  for (int i = -10; i <= 10; ++i) breaks.push_back(static_cast<double>(i));
+  if (std::abs(x) < k_half_width) {
+    breaks.push_back(x);
+    for (double offset = a; offset < 2.0 * k_half_width; offset *= 2.0) {
+      breaks.push_back(x - offset);
+      breaks.push_back(x + offset);
+    }
+  }
+  std::vector<double> edges;
+  for (const double b : breaks) {
+    if (b >= -k_half_width && b <= k_half_width) edges.push_back(b);
+  }
+  std::sort(edges.begin(), edges.end());
+  edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+  const std::function<double(double)> integrand = [a, x](double y) {
+    const double d = y - x;
+    return std::exp(-y * y) / (a * a + d * d);
   };
-  const double peak = std::atan(-x / a);  // integrand maximum (= 1)
-  const double lo = -0.5 * k::k_pi;
-  const double hi = 0.5 * k::k_pi;
+  // Target: 1e-13 of the H scale, converted to the integral of g and shared
+  // between the panels.
   const double scale = std::max(std::exp(-x * x), a / (std::sqrt(k::k_pi) * (x * x + a * a)));
-  const double tol = 1.0e-12 * scale;
-  const double left = adaptiveGauss(integrand, lo, peak, gauss8(integrand, lo, peak), tol, 40);
-  const double right = adaptiveGauss(integrand, peak, hi, gauss8(integrand, peak, hi), tol, 40);
-  return (left + right) / k::k_pi;
+  const double tol = 1.0e-13 * scale * k::k_pi / a / static_cast<double>(edges.size());
+  double integral = 0.0;
+  for (std::size_t i = 0; i + 1U < edges.size(); ++i) {
+    const double l = edges[i];
+    const double r = edges[i + 1U];
+    integral += adaptiveGauss(integrand, l, r, gauss8(integrand, l, r), tol, 50);
+  }
+  return a * integral / k::k_pi;
 }
 
 double voigtProfilePerHz(double a, double x, double doppler_width_hz) {

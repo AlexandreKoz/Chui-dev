@@ -78,6 +78,17 @@ option(COSMOSIM_ENABLE_PROFILING "Enable built-in profiling instrumentation" ON)
 option(COSMOSIM_ENABLE_LTO "Enable interprocedural optimization (LTO)" OFF)
 option(COSMOSIM_ENABLE_NATIVE_CPU "Tune C++ targets for this host only (nonportable experiment)" OFF)
 option(COSMOSIM_STRICT_IO_WARNINGS "Treat first-party cosmosim_io warnings as errors" OFF)
+
+# Campaign II WP11: an undefined identifier in #if evaluates to 0, which is how
+# a feature switch (COSMOSIM_ENABLE_*, COSMOSIM_HAVE_*) read before
+# cosmosim/core/build_config.hpp silently compiles the disabled branch. Every
+# first-party C++ translation unit therefore treats -Wundef as an error (the
+# complete mpi-hdf5-fftw-debug tree, 854 targets, builds clean with it). System
+# headers are exempt by the compiler. scripts/ci/check_feature_macro_includes.py
+# remains the source-level check; this catches macro-indirect cases it cannot.
+if(NOT MSVC)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wundef> $<$<COMPILE_LANGUAGE:CXX>:-Werror=undef>)
+endif()
 option(COSMOSIM_REQUIRE_PARALLEL_HDF5
   "Fail configure unless the selected HDF5 installation links the MPIO APIs required by collective science snapshots" OFF)
 option(COSMOSIM_SELECT_SERIAL_HDF5
@@ -784,6 +795,7 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/gas_cell_ownership.cpp
   src/workflows/internal/migration_wire.cpp
   src/workflows/internal/amr_geometry_assurance.cpp
+  src/workflows/internal/gravity_scratch_admission.cpp
   src/workflows/internal/mhd_runtime_bridge.cpp
   src/workflows/internal/collective_regrid_transaction.cpp
   src/workflows/internal/rt_bh_agn_bridge.cpp
@@ -1346,6 +1358,12 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_mhd_riemann_reconstruction PRIVATE cosmosim_mhd)
   add_test(NAME unit_mhd_riemann_reconstruction COMMAND test_unit_mhd_riemann_reconstruction)
 
+  # Stabilization II WP01: checked aligned-allocation arithmetic and strong
+  # exception safety of MhdDoubleArray (no real enormous allocations).
+  add_executable(test_unit_mhd_state_allocation tests/unit/mhd/test_mhd_state_allocation.cpp)
+  target_link_libraries(test_unit_mhd_state_allocation PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_state_allocation COMMAND test_unit_mhd_state_allocation)
+
   add_executable(test_unit_mhd_memory_governance tests/unit/mhd/test_mhd_memory_governance.cpp)
   target_link_libraries(test_unit_mhd_memory_governance PRIVATE cosmosim_mhd)
   add_test(NAME unit_mhd_memory_governance COMMAND test_unit_mhd_memory_governance)
@@ -1399,7 +1417,7 @@ if(COSMOSIM_ENABLE_TESTS)
   # Pass 04 (M03-15): every MHD-specific test carries the `mhd` label so that
   # `ctest -L mhd` selects the complete MHD suite (plus unit/integration).
   foreach(cosmosim_mhd_test IN ITEMS
-      unit_mhd_discrete_complex unit_mhd_riemann_reconstruction unit_mhd_memory_governance
+      unit_mhd_discrete_complex unit_mhd_riemann_reconstruction unit_mhd_memory_governance unit_mhd_state_allocation
       unit_mhd_uct_face_consistency unit_mhd_composite_prolongation integration_mhd_ideal_reference
       integration_mhd_nonideal_reference integration_mhd_amr_mpi_restarts)
     cosmosim_append_test_labels(${cosmosim_mhd_test} mhd)
@@ -2271,7 +2289,8 @@ if(COSMOSIM_ENABLE_TESTS)
         manifest
         canonical_manifest
         alternate
-        type_policy)
+        type_policy
+        multi_round_audit)
       foreach(rank_count IN ITEMS 1 2 3 4 8)
         add_test(
           NAME integration_distributed_ic_reader_${acceptance_mode}_mpi_${rank_count}_rank
@@ -2398,6 +2417,26 @@ if(COSMOSIM_ENABLE_TESTS)
       integration_directed_amr_exchange_fault_injection_mpi_three_rank
       PROPERTIES PROCESSORS 3 TIMEOUT 60
                  LABELS "mpi;distributed;amr;directed_exchange;fault_injection")
+  endif()
+
+  if(COSMOSIM_ENABLE_MPI)
+    # Stabilization II (WP05): TreePM all-particle scratch collective boundary.
+    # The TIMEOUT is the deadlock oracle; every scenario must reach a
+    # collective verdict at 2, 4 and 8 ranks.
+    add_executable(test_integration_gravity_scratch_admission_fault_injection_mpi
+      tests/integration/test_gravity_scratch_admission_fault_injection_mpi.cpp)
+    target_include_directories(test_integration_gravity_scratch_admission_fault_injection_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_gravity_scratch_admission_fault_injection_mpi PRIVATE cosmosim_all)
+    foreach(gravity_scratch_ranks IN ITEMS 2 4 8)
+      add_test(
+        NAME integration_gravity_scratch_admission_fault_injection_mpi_${gravity_scratch_ranks}_rank
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${gravity_scratch_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_gravity_scratch_admission_fault_injection_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(
+        integration_gravity_scratch_admission_fault_injection_mpi_${gravity_scratch_ranks}_rank
+        PROPERTIES PROCESSORS ${gravity_scratch_ranks} TIMEOUT 120
+                   LABELS "mpi;distributed;gravity;treepm;fault_injection")
+    endforeach()
   endif()
 
   if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_HDF5)

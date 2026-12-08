@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -13,7 +14,10 @@
 #include <string>
 #include <vector>
 
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/core/build_config.hpp"
+#include "cosmosim/core/memory_accounting.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
@@ -514,7 +518,102 @@ struct AuthoritativeGravityNumericalResult {
   return result;
 }
 
+// Two level-0 single-cell patches A = [0, L)^3 and B = [L, 2L) x [0, L)^2
+// filled with the same uniform, star-forming medium (no pressure or velocity
+// gradient anywhere, so every leaf sees identical local conditions), with the
+// container order of the rows optionally reversed.
+[[nodiscard]] cosmosim::core::SimulationState makeTwoPatchLevel0State(bool reverse_rows) {
+  constexpr double k_extent = 0.001;
+  cosmosim::core::SimulationState state;
+  state.resizeParticles(2);
+  state.resizeCells(2);
+  state.resizePatches(2);
+  std::vector<cosmosim::core::GasCellIdentityRecord> identities;
+  for (std::uint32_t logical = 0; logical < 2U; ++logical) {
+    const std::uint32_t row = reverse_rows ? 1U - logical : logical;
+    const double origin_x = logical == 0U ? 0.0 : k_extent;
+    state.patches.patch_id[row] = 9101U + logical;
+    state.patches.parent_patch_id[row] = 0U;
+    state.patches.level[row] = 0U;
+    state.patches.first_cell[row] = row;
+    state.patches.cell_count[row] = 1U;
+    state.patches.owning_rank[row] = 0U;
+    state.patches.origin_x_comoving[row] = origin_x;
+    state.patches.origin_y_comoving[row] = 0.0;
+    state.patches.origin_z_comoving[row] = 0.0;
+    state.patches.extent_x_comoving[row] = k_extent;
+    state.patches.extent_y_comoving[row] = k_extent;
+    state.patches.extent_z_comoving[row] = k_extent;
+    state.patches.cell_dim_x[row] = 1U;
+    state.patches.cell_dim_y[row] = 1U;
+    state.patches.cell_dim_z[row] = 1U;
+    const std::uint64_t particle_id = 9201U + logical;
+    const std::uint64_t gas_cell_id = 9301U + logical;
+    // Uniform density inside each cell: mass = rho * L^3.
+    const double density = 1.0e15;
+    const double mass = density * k_extent * k_extent * k_extent;
+    state.particles.position_x_comoving[row] = origin_x + 0.5 * k_extent;
+    state.particles.position_y_comoving[row] = 0.5 * k_extent;
+    state.particles.position_z_comoving[row] = 0.5 * k_extent;
+    state.particles.mass_code[row] = mass;
+    state.particle_sidecar.particle_id[row] = particle_id;
+    state.particle_sidecar.sfc_key[row] = particle_id;
+    state.particle_sidecar.species_tag[row] =
+        static_cast<std::uint32_t>(cosmosim::core::ParticleSpecies::kGas);
+    state.particle_sidecar.owning_rank[row] = 0U;
+    state.cells.center_x_comoving[row] = state.particles.position_x_comoving[row];
+    state.cells.center_y_comoving[row] = state.particles.position_y_comoving[row];
+    state.cells.center_z_comoving[row] = state.particles.position_z_comoving[row];
+    state.cells.mass_code[row] = mass;
+    state.cells.patch_index[row] = row;
+    state.gas_cells.gas_cell_id[row] = gas_cell_id;
+    state.gas_cells.parent_particle_id[row] = particle_id;
+    state.gas_cells.density_code[row] = density;
+    state.gas_cells.pressure_code[row] = 1.0e3;
+    state.gas_cells.internal_energy_code[row] = 1.0e-3;
+    state.gas_cells.temperature_code[row] = 100.0;
+    state.gas_cells.sound_speed_code[row] = 1.0e-3;
+    state.gas_cells.metal_mass_code[row] = 0.02 * mass;
+    identities.push_back({
+        .gas_cell_id = gas_cell_id,
+        .parent_particle_id = particle_id,
+        .owning_patch_id = 9101U + logical,
+        .local_cell_row = row,
+    });
+  }
+  state.species.count_by_species.fill(0);
+  state.species.count_by_species[static_cast<std::size_t>(cosmosim::core::ParticleSpecies::kGas)] = 2;
+  state.rebuildSpeciesIndex();
+  state.replaceGasCellIdentityRecords(std::move(identities));
+  return state;
+}
+
+// VALID covered-coarse hierarchy (Stabilization II, WP03 / Decision A), built
+// by PRODUCTION refinement: patch A is replaced by its eight level-1 children
+// (conservative piecewise-constant prolongation) and B stays a level-0 leaf,
+// so the populated leaves tile [0, 2L) x [0, L)^2 exactly. The coarse volume
+// under the children is covered: it has no populated row, hence no
+// authoritative gas, gravity source or star-formation candidate.
 [[nodiscard]] cosmosim::core::SimulationState makeCoveredCoarseHierarchyState(bool reverse_rows) {
+  cosmosim::core::SimulationState state = makeTwoPatchLevel0State(reverse_rows);
+  const std::size_t parent_row = reverse_rows ? 1U : 0U;
+  assert(state.patches.patch_id[parent_row] == 9101U);
+  const auto parent = cosmosim::amr::patchDescriptorFromStateRow(state, parent_row);
+  cosmosim::core::MemoryGovernor governor;
+  governor.setBaselineOwnedBytes(cosmosim::core::memoryReportBaselineOwnedBytes(
+      cosmosim::core::collectSimulationMemoryReport(state)));
+  cosmosim::amr::ProductionAmrHydroOptions options;
+  options.regrid_memory_governor = &governor;
+  (void)cosmosim::amr::refineProductionPatchInSimulationState(state, parent, 9110U, 9310U, options);
+  return state;
+}
+
+// NEGATIVE fixture (Stabilization II, WP03 / Decision A). A populated level-0
+// cell spanning the whole box plus a populated level-1 cell inside it: the
+// populated leaves overlap, which violates the exact AMR leaf-tiling contract
+// (include/cosmosim/amr/amr_geometry_coverage.hpp). Production refinement can
+// never produce this state; the runtime must reject it before any source work.
+[[nodiscard]] cosmosim::core::SimulationState makeOverlappingLegacyHierarchyState(bool reverse_rows) {
   cosmosim::core::SimulationState state;
   state.resizeParticles(2);
   state.resizeCells(2);
@@ -839,10 +938,56 @@ int main() {
   const auto covered_gravity_sources =
       cosmosim::workflows::internal::selectAuthoritativeGravitySourceRows(
           covered_hierarchy_state, 0U, 1U, "covered coarse gas gravity acceptance");
+  // WP03: the production-refined hierarchy has nine populated leaves (eight
+  // level-1 children of A, level-0 B); the covered coarse volume of A has no
+  // populated row, so no source row lies at level 0 inside [0, L)^3.
   assert(covered_gravity_sources.particle_rows.empty());
-  assert(covered_gravity_sources.gas_cell_rows.size() == 1U);
-  assert(covered_hierarchy_state.patches.level[
-      covered_hierarchy_state.cells.patch_index[covered_gravity_sources.gas_cell_rows.front()]] == 1U);
+  assert(covered_gravity_sources.gas_cell_rows.size() == 9U);
+  {
+    std::size_t fine_rows = 0U;
+    for (const std::uint32_t row : covered_gravity_sources.gas_cell_rows) {
+      const std::uint32_t level =
+          covered_hierarchy_state.patches.level[covered_hierarchy_state.cells.patch_index[row]];
+      if (level == 1U) {
+        ++fine_rows;
+      } else {
+        assert(level == 0U);
+        assert(covered_hierarchy_state.cells.center_x_comoving[row] > 0.001);  // only B
+      }
+    }
+    assert(fine_rows == 8U);
+    // Production refinement is exactly conservative (piecewise-constant
+    // prolongation): total gas and metal mass equal the unrefined state.
+    const auto unrefined = makeTwoPatchLevel0State(false);
+    double refined_mass = 0.0, unrefined_mass = 0.0;
+    double refined_metals = 0.0, unrefined_metals = 0.0;
+    for (std::size_t row = 0; row < covered_hierarchy_state.cells.size(); ++row) {
+      refined_mass += covered_hierarchy_state.cells.mass_code[row];
+      refined_metals += covered_hierarchy_state.gas_cells.metal_mass_code[row];
+    }
+    for (std::size_t row = 0; row < unrefined.cells.size(); ++row) {
+      unrefined_mass += unrefined.cells.mass_code[row];
+      unrefined_metals += unrefined.gas_cells.metal_mass_code[row];
+    }
+    assert(std::abs(refined_mass - unrefined_mass) <= 1.0e-12 * unrefined_mass);
+    assert(std::abs(refined_metals - unrefined_metals) <= 1.0e-12 * unrefined_metals);
+  }
+  // Decision A negative test: the legacy overlapping fixture (populated coarse
+  // cell under a populated child) must be refused by the exact leaf-tiling
+  // proof before any source work, in both row orders.
+  for (const bool reverse_rows : {false, true}) {
+    bool rejected = false;
+    try {
+      (void)runEffectiveHierarchyCase(
+          output_root, reverse_rows ? "sf_runtime_overlap_rejected_reordered" : "sf_runtime_overlap_rejected",
+          makeOverlappingLegacyHierarchyState(reverse_rows));
+    } catch (const std::exception& error) {
+      const std::string message = error.what();
+      rejected = message.find("leaf-tiling proof") != std::string::npos &&
+          message.find("populated leaves overlap") != std::string::npos;
+    }
+    assert(rejected);
+  }
   const auto converging_report = runCase(output_root, "sf_runtime_converging", converging_state);
   const auto expanding_report = runCase(output_root, "sf_runtime_expanding", expanding_state);
   const auto parentless_report = runCase(
@@ -855,6 +1000,10 @@ int main() {
       output_root, "sf_runtime_amr_hierarchy", covered_hierarchy_state);
   const auto reordered_hierarchy_report = runEffectiveHierarchyCase(
       output_root, "sf_runtime_amr_hierarchy_reordered", makeCoveredCoarseHierarchyState(true));
+  const auto hierarchy_replay_report = runEffectiveHierarchyCase(
+      output_root, "sf_runtime_amr_hierarchy_replay", makeCoveredCoarseHierarchyState(false));
+  const auto unrefined_report = runEffectiveHierarchyCase(
+      output_root, "sf_runtime_amr_unrefined", makeTwoPatchLevel0State(false));
   const auto level0_report = runEffectiveHierarchyCase(
       output_root, "sf_runtime_effective_level0",
       makeSingleLevelEffectiveState(0U, 0.001, 9601U));
@@ -885,10 +1034,15 @@ int main() {
   assert(converging_report.local_particle_count > 3);
   assert(expanding_report.local_particle_count == 3);
   assert(effective_report.local_particle_count > 3);
-  // The covered coarse cell is rejected; exactly one authoritative fine child
-  // creates one star even when dense rows are reordered.
-  assert(hierarchy_report.local_particle_count == 3);
-  assert(reordered_hierarchy_report.local_particle_count == 3);
+  // WP03 (valid production hierarchy, uniform star-forming medium): every
+  // populated leaf forms exactly one star (sf_max_spawn = 1) and the covered
+  // coarse volume forms none: 2 gas particles + 9 stars, independent of the
+  // dense row order. The unrefined two-cell state forms 2 stars.
+  assert(hierarchy_report.local_particle_count == 2U + 9U);
+  assert(reordered_hierarchy_report.local_particle_count == 2U + 9U);
+  assert(unrefined_report.local_particle_count == 2U + 2U);
+  // Deterministic replay of the identical hierarchy reproduces the state.
+  assert(hierarchy_replay_report.final_state_digest == hierarchy_report.final_state_digest);
   // The physical threshold is independent of AMR level and both synchronized
   // single-level representations produce exactly one birth.
   assert(level0_report.local_particle_count == 2);
@@ -949,6 +1103,42 @@ int main() {
   }
 
 #if COSMOSIM_ENABLE_HDF5
+  // WP03 conservation / restart / level equivalence on the production-refined
+  // hierarchy (restart files are the persisted authority of the end state).
+  {
+    assert(hierarchy_report.restart_roundtrip_ok);
+    assert(unrefined_report.restart_roundtrip_ok);
+    const auto refined_restart = cosmosim::io::readRestartCheckpointHdf5(hierarchy_report.restart_path);
+    const auto unrefined_restart = cosmosim::io::readRestartCheckpointHdf5(unrefined_report.restart_path);
+    const auto totals = [](const cosmosim::core::SimulationState& end_state) {
+      double gas = 0.0;
+      for (const double mass_code : end_state.cells.mass_code) gas += mass_code;
+      double stars = 0.0;
+      for (std::size_t row = 0; row < end_state.particles.size(); ++row) {
+        if (static_cast<cosmosim::core::ParticleSpecies>(end_state.particle_sidecar.species_tag[row]) ==
+            cosmosim::core::ParticleSpecies::kStar) {
+          stars += end_state.particles.mass_code[row];
+        }
+      }
+      return std::array<double, 2>{gas, stars};
+    };
+    const auto refined_totals = totals(refined_restart.state);
+    const auto unrefined_totals = totals(unrefined_restart.state);
+    const double initial_mass = 2.0e6;  // two cells of rho L^3 = 1e15 * 1e-9
+    // Gas + stars is conserved exactly by the birth transaction.
+    assert(std::abs(refined_totals[0] + refined_totals[1] - initial_mass) <= 1.0e-9 * initial_mass);
+    assert(std::abs(unrefined_totals[0] + unrefined_totals[1] - initial_mass) <= 1.0e-9 * initial_mass);
+    // Level equivalence in a uniform medium: the conversion is per unit gas
+    // mass, so the refined hierarchy forms the same stellar mass.
+    assert(refined_totals[1] > 0.0);
+    assert(std::abs(refined_totals[1] - unrefined_totals[1]) <= 1.0e-9 * unrefined_totals[1]);
+    // Parents are populated leaves only: never the covered coarse cell 9301.
+    assert(refined_restart.state.star_particles.size() == 9U);
+    for (std::size_t star_row = 0; star_row < refined_restart.state.star_particles.size(); ++star_row) {
+      const std::uint64_t parent = refined_restart.state.star_particles.parent_gas_cell_id[star_row];
+      assert(parent == 9302U || (parent >= 9310U && parent <= 9317U));
+    }
+  }
   assert(converging_report.restart_roundtrip_ok);
   assert(effective_report.restart_roundtrip_ok);
   const auto restart = cosmosim::io::readRestartCheckpointHdf5(converging_report.restart_path);

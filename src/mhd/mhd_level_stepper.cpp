@@ -18,6 +18,7 @@
 
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/openmp_runtime.hpp"
+#include "mhd/internal/mhd_nonideal_slot_layout.hpp"
 
 #if COSMOSIM_HAVE_OPENMP
 #include <omp.h>
@@ -67,44 +68,14 @@ class BorrowedEdgeOutputs final {
   MhdBoundaryFaceFluxes* m_records;
 };
 
-// Pass 05 (M05-01): lane descriptor of the batch-slot non-ideal workspace as
-// MhdLevelStepper uses it (MhdNonIdealWorkspace::resize(geometry, false)):
-//   [0, 3)  eta_ohmic, eta_hall, eta_ambipolar on cells -1..n: (n+2)^3
-//           NOT owned by the non-ideal workspace: they live in three donor
-//           face-signal lanes of the same slot (NonIdealCoefficientLease)
-//   [3, 9)  boundary_energy [axis][side]: n_t1 n_t2
-// Shared by planMemory() and ensureAllocated().
-constexpr std::size_t k_nonideal_coefficient_lanes = 3U;
-constexpr std::size_t k_nonideal_slot_lanes = k_nonideal_coefficient_lanes + 6U;
-// Donor signal lanes (MhdStageWorkspaceLayout order): speed_plus[x],
-// speed_minus[x], induction_correction[x][0].
-constexpr std::array<std::size_t, k_nonideal_coefficient_lanes> k_coefficient_donor_lanes{
-    MhdStageWorkspaceLayout::k_signal_begin + 0U, MhdStageWorkspaceLayout::k_signal_begin + 1U,
-    MhdStageWorkspaceLayout::k_signal_begin + 2U};
-
-std::array<std::size_t, k_nonideal_slot_lanes> nonIdealSlotCounts(const MhdPatchGeometry& g) {
-  std::array<std::size_t, k_nonideal_slot_lanes> counts{};
-  const std::array<std::size_t, 3> n{g.nx, g.ny, g.nz};
-  const std::size_t padded = (n[0] + 2U) * (n[1] + 2U) * (n[2] + 2U);
-  counts[0] = counts[1] = counts[2] = padded;
-  for (std::size_t axis = 0; axis < 3U; ++axis) {
-    const std::size_t plane = n[(axis + 1U) % 3U] * n[(axis + 2U) % 3U];
-    counts[3U + 2U * axis] = plane;
-    counts[4U + 2U * axis] = plane;
-  }
-  return counts;
-}
-
-// Fold the coefficient lanes into their donor signal lanes (per-lane max) and
-// clear them from the non-ideal count list: the retained slot model.
-void foldCoefficientLanesIntoSignals(MhdStageWorkspaceLayout& layout,
-                                     std::array<std::size_t, k_nonideal_slot_lanes>& counts) {
-  for (std::size_t lane = 0; lane < k_nonideal_coefficient_lanes; ++lane) {
-    const std::size_t donor = k_coefficient_donor_lanes[lane];
-    layout.counts[donor] = std::max(layout.counts[donor], counts[lane]);
-    counts[lane] = 0U;
-  }
-}
+// Pass 05 (M05-01) / Campaign II WP06: the batch-slot non-ideal lane
+// descriptor lives in internal/mhd_nonideal_slot_layout.hpp, shared with the
+// standalone estimator (estimatePatchMemory) so the two MP02 figures agree.
+using internal::foldCoefficientLanesIntoSignals;
+using internal::k_coefficient_donor_lanes;
+using internal::k_nonideal_coefficient_lanes;
+using internal::k_nonideal_slot_lanes;
+using internal::nonIdealSlotCounts;
 
 void reserveNonIdealSlot(MhdNonIdealWorkspace& workspace,
                          const std::array<std::size_t, k_nonideal_slot_lanes>& counts) {

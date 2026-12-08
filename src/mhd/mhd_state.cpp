@@ -1,5 +1,7 @@
 #include "cosmosim/mhd/mhd_state.hpp"
 
+#include "cosmosim/core/checked_arithmetic.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -10,17 +12,14 @@ namespace cosmosim::mhd {
 namespace {
 
 // Rounded-up byte size for `count` doubles in a 64-byte aligned allocation.
+// Checked product, checked alignment rounding and the shared maximum object
+// size (core/checked_arithmetic.hpp): an impossible request throws a catchable
+// std::overflow_error / std::length_error before any allocation and can never
+// be reported as a small or zero byte count.
 std::size_t alignedBytesFor(std::size_t count) {
-  if (count == 0U) {
-    return 0U;
-  }
-  constexpr std::size_t k_alignment = static_cast<std::size_t>(k_mhd_face_alignment_bytes);
-  if (count > (std::numeric_limits<std::size_t>::max() / sizeof(double))) {
-    throw std::bad_array_new_length();
-  }
-  const std::size_t bytes = count * sizeof(double);
-  const std::size_t remainder = bytes % k_alignment;
-  return remainder == 0U ? bytes : bytes + (k_alignment - remainder);
+  return core::checkedAlignedObjectBytes(
+      count, sizeof(double), static_cast<std::size_t>(k_mhd_face_alignment_bytes),
+      "MhdDoubleArray aligned allocation");
 }
 
 }  // namespace
@@ -33,7 +32,7 @@ void MhdDoubleArray::AlignedDeleter::operator()(double* pointer) const noexcept 
                     std::align_val_t{static_cast<std::size_t>(k_mhd_face_alignment_bytes)});
 }
 
-std::size_t MhdDoubleArray::allocatorSizeBytes(std::size_t size) noexcept {
+std::size_t MhdDoubleArray::allocatorSizeBytes(std::size_t size) {
   return alignedBytesFor(size);
 }
 

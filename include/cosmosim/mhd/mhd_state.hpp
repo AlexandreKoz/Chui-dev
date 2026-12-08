@@ -69,7 +69,9 @@ class MhdDoubleArray final {
   void swap(MhdDoubleArray& other) noexcept;
 
  private:
-  static std::size_t allocatorSizeBytes(std::size_t size) noexcept;
+  // Throws (never terminates) for impossible sizes; resize() evaluates it
+  // before mutating any member, so a rejected resize leaves the array intact.
+  static std::size_t allocatorSizeBytes(std::size_t size);
   static double* allocateAligned(std::size_t size);
   std::unique_ptr<double, AlignedDeleter> m_data{};
   std::size_t m_size = 0U;

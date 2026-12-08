@@ -13,6 +13,8 @@
 #include "cosmosim/mhd/mhd_induction.hpp"
 #include "cosmosim/mhd/mhd_initial_conditions.hpp"
 #include "cosmosim/mhd/mhd_memory.hpp"
+#include "cosmosim/mhd/mhd_transport.hpp"
+#include "cosmosim/core/units.hpp"
 
 namespace {
 
@@ -204,6 +206,54 @@ void testExactCapacityAccounting() {
   CHUI_REQUIRE(stepper.ownedCapacityBytes() == estimate.phasePlusScratchBytes());
 }
 
+// Campaign II WP06: the standalone estimator (estimatePatchMemory, used by
+// scratchBytesPerActiveCell / selectMhdBatchPatches) must equal the MP02
+// authority, MhdLevelStepper::planMemory, for ONE patch with its own batch
+// slot, in ideal, Hall-only non-ideal and Ohmic RKL2 modes. Before WP06 the
+// estimator still charged the pre-pass-05/06 lane model (separate coefficient
+// lanes, level-resident L(Y_0) EMF): 540.2 vs 504.3 B/cell at 32^3 RKL2.
+void testEstimatorMatchesLevelPlan() {
+  cosmosim::core::UnitSystem units{};
+  units.length_unit = "cm";
+  units.mass_unit = "g";
+  units.velocity_unit = "cm/s";
+  units.length_si_per_code = 1.0e-2;
+  units.mass_si_per_code = 1.0e-3;
+  units.velocity_si_per_code = 1.0e-2;
+  for (const std::int64_t n : {8, 16, 32}) {
+    for (const int mode : {0, 1, 2}) {  // ideal, Hall-only, Ohmic (RKL2)
+      const bool hall = mode == 1;
+      const bool ohmic = mode == 2;
+      using cosmosim::mhd::test::TestLevel;
+      const double h = 1.0 / static_cast<double>(n);
+      TestLevel level({n, n, n}, {n, n, n}, {h, h, h}, cosmosim::mhd::test::periodicDomain());
+      MhdLevelStepper stepper = level.makeStepper(MhdNumericsPolicy{});
+      cosmosim::mhd::ConstantMhdCoefficientProvider provider(ohmic ? 1.0e-3 : 0.0,
+                                                             hall ? 1.0e-4 : 0.0, 0.0);
+      provider.validateAdmission();
+      cosmosim::mhd::MhdPhysicalPropertyModel properties{};
+      properties.units = &units;
+      properties.mean_molecular_weight = 0.6;
+      const cosmosim::mhd::MhdNonIdealRateOperator rate(
+          &provider, properties, cosmosim::mhd::MhdStiffnessLimits{}, ohmic, hall, false);
+      MhdLevelAdvanceOptions options{};
+      if (mode != 0) {
+        options.nonideal = &rate;
+      }
+      const cosmosim::mhd::MhdLevelMemoryPlan plan = stepper.planMemory(options);
+      MhdMemoryRequest request{};
+      request.geometry = level.binding(0).geometry;
+      request.nonideal = mode != 0;
+      request.super_stepping = ohmic;
+      const MhdPatchMemoryEstimate estimate = estimatePatchMemory(request);
+      CHUI_REQUIRE(plan.batch_patches == 1U);
+      CHUI_REQUIRE(estimate.phasePlusScratchBytes() ==
+                   plan.level_resident_bytes + plan.batch_scratch_bytes);
+      CHUI_REQUIRE(scratchBytesPerActiveCell(request, 1U) == plan.bytesPerActiveCell());
+    }
+  }
+}
+
 // Pass 11 (M10-08): REF G03 normative per-cell measure, independent checks.
 //  * r = |net| / max(sum|Phi|, B_ref A_ref, eps A_ref) on a hand-computed cell;
 //  * a divergence-free cell gives exactly 0;
@@ -242,6 +292,7 @@ void testNormativeDivergenceDefinitionAndOverflow() {
 }  // namespace
 
 int main() {
+  testEstimatorMatchesLevelPlan();
   testNormativeDivergenceDefinitionAndOverflow();
   testDiscreteComplexRectangular();
   testCtOrientationSigns();

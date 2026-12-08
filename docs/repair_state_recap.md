@@ -1,5 +1,36 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-08 — stabilization campaign II: numerical integrity and regression recovery (BUILT AND RUN)
+
+Branch `claude/eloquent-ride-sv41yv`, from `7f802cf` (end of campaign I). Repair
+mode; full ledger: `docs/architecture/chui_stabilization_campaign_ii_20261208.md`.
+
+Fixed and verified by execution:
+- WP01: checked MHD aligned-allocation arithmetic.
+- WP02: log-space cosmic-time quadrature.
+- WP03: production-refined SF hierarchy (Decision A), coarse-ghost restriction donors, SF gradient walls.
+- WP04: adaptive chemistry on detailed storage (Decision B).
+- WP05: TreePM scratch-admission collective boundary.
+- WP06: MHD MP02 estimator now matches the stepper plan; the cap is unchanged.
+- WP07: IC collective constants 39/9 from a per-call trace.
+- WP08: Voigt N = 40 and a robust reference quadrature.
+- WP10–WP12: CI topology, the feature-macro checker with `-Werror=undef`, and the test environment.
+
+Reproducibility impact is listed in §19 of the ledger. There is no schema or
+config-key change, and no tolerance was relaxed.
+The ASan matrix found an incomplete set of replaced allocators in a test-support header,
+fixed in `a5c3edf`. Final matrix at `f703678`: six presets built with 0 errors, 0 newly failing
+tests, and these failing-test counts:
+
+| preset | failures before | failures after |
+|---|---|---|
+| cpu-only-debug | 46 | 28 |
+| mpi-hdf5-fftw-debug | 91 | 48 |
+| hdf5-release | 46 | 27 |
+| asan unit | 27 | 20 |
+
+The largest open item is a P0 unit defect: `cosmology.box_size_*` is stored in Mpc but used as a code length.
+
 ## 2026-12-08 — emergency integration and build-recovery campaign (BUILT AND RUN)
 
 Branch `claude/eloquent-ride-sv41yv`, baseline `4b98262`. Unlike the preceding

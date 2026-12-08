@@ -28,6 +28,7 @@ Optional dependencies are feature-gated and preset-driven:
 | `cpu-debug` | Compatibility configure alias for `cpu-only-debug`, matching the `build-cpu-debug`/`test-cpu-debug` shorthand |
 | `cpu-only-release` | Performance sanity on CPU-only builds |
 | `hdf5-debug` | Snapshot/restart/provenance schema and I/O work |
+| `hdf5-release` | Optimized snapshot/restart/IC I/O paths (built and tested in CI since Campaign II) |
 | `pm-hdf5-fftw-debug` | PM/TreePM validation with HDF5+FFTW |
 | `mpi-hdf5-fftw-debug` | Required distributed feature-complete validation surface (MPI+HDF5+FFTW/FFTW-MPI) |
 | `cuda-debug` | Single-rank CUDA PM development surface |
@@ -136,6 +137,16 @@ macro is undefined, evaluates to 0, and the disabled branch is compiled silently
 example, `<mpi.h>` gets skipped while `MPI_Init` is still called, or a CUDA runtime
 reports no device. `scripts/ci/check_feature_macro_includes.py` enforces the rule from
 `scripts/ci/check_repo_hygiene.sh`.
+
+Since Campaign II (WP11) the checker strips comments first, joins `\`-continued
+directives, and only accepts an include that is outside every conditional block (an
+include guard is not a condition). Before this, an include under `#if 0`, an include
+under `#ifdef X`, and a `#if \` test whose macro sat on the next line all passed.
+`check_feature_macro_includes.py --self-test` runs the fixtures under
+`scripts/ci/fixtures/feature_macros/` (`bad_*` must be flagged, `good_*` must pass), and
+hygiene runs it before the repository scan. Every first-party C++ translation unit is
+also compiled with `-Wundef -Werror=undef` (GCC/Clang), so a feature switch reached
+through another macro, which the script cannot trace, still fails to compile.
 
 ### Running the MPI test suite as root (containers)
 

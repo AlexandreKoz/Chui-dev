@@ -113,7 +113,17 @@ void testMassiveNeutrinos() {
   const double inv_len = kt / (k::k_reduced_planck_si * k::k_speed_of_light_si);
   const double n_nu = 2.0 / (2.0 * k::k_pi * k::k_pi) * inv_len * inv_len * inv_len * 1.5 * k::k_zeta_3;
   const double rho_nr = 0.06 * k::k_electron_volt_si * n_nu / (k::k_speed_of_light_si * k::k_speed_of_light_si);
-  CHUI_REQUIRE(closeRel(bg.massiveNeutrinoDensityParameter(0, 1.0), rho_nr / bg.criticalDensity0Si(), 1.0e-5));
+  // Stabilization II: m*n is only the leading nonrelativistic term. The exact
+  // Fermi-Dirac energy density is m n [1 + (1/2) <x^2>/y^2 + O(y^-4)] with
+  // <x^2> = I4/I2, I_k = int x^k/(e^x+1) dx = Gamma(k+1)(1-2^-k) zeta(k+1):
+  // (1/2) I4/I2 = 6.4697. At y = m/(k T_nu) ~ 357 that is 5.08e-5, five times
+  // the 1e-5 contract, so the leading-order-only reference was wrong. The
+  // next term is O(y^-4) ~ 1e-9 and the contract is unchanged.
+  const double y_today = bg.massiveNeutrinoMassOverTemperature(0, 1.0);
+  const double i4 = 24.0 * (15.0 / 16.0) * k::k_zeta_5;
+  const double i2 = 2.0 * (3.0 / 4.0) * k::k_zeta_3;
+  const double rho_fd = rho_nr * (1.0 + 0.5 * (i4 / i2) / (y_today * y_today));
+  CHUI_REQUIRE(closeRel(bg.massiveNeutrinoDensityParameter(0, 1.0), rho_fd / bg.criticalDensity0Si(), 1.0e-5));
   // CLASS convention reference: Omega_ncdm h^2 = m / 93.14 eV (0.1% level).
   CHUI_REQUIRE(closeRel(bg.massiveNeutrinoDensityParameter(0, 1.0) * 0.674 * 0.674, 0.06 / 93.14, 1.0e-3));
   // Omega_cb + Omega_ncdm,0 == Omega_matter exactly (no double counting).
@@ -213,8 +223,13 @@ bool rejects(const std::string& text, const std::string& needle) {
 }
 
 void testConfigAdmission() {
+  // Isolated decks must disable the periodic-window deconvolution explicitly
+  // (docs/configuration.md, "Migration note (isolated/open window
+  // deconvolution)"); without it the fixture is rejected for that reason and
+  // never reaches the cosmology checks below.
+  const std::string isolated = "mode.mode = isolated_galaxy\nnumerics.treepm_enable_window_deconvolution = false\n";
   // Disabled default: no new normalized text.
-  const auto legacy = c::loadFrozenConfigFromString("mode.mode = isolated_galaxy\n", "legacy");
+  const auto legacy = c::loadFrozenConfigFromString(isolated, "legacy");
   CHUI_REQUIRE(legacy.normalized_text.find("radiation_background") == std::string::npos);
   CHUI_REQUIRE(legacy.normalized_text.find("[neutrinos]") == std::string::npos);
   // Massive eigenstates without an explicit perturbation treatment are refused.
@@ -228,8 +243,8 @@ void testConfigAdmission() {
   const c::LambdaCdmBackground runtime(c::cosmologyBackgroundConfigFromSimulation(frozen.config));
   CHUI_REQUIRE(closeRel(runtime.eFactor(0.1), c::LambdaCdmBackground(planckLike(2.0328, {0.06}, 0.71611)).eFactor(0.1), 1.0e-12));
   // Inert keys and unsupported regimes.
-  CHUI_REQUIRE(rejects("mode.mode = isolated_galaxy\ncosmology.t_cmb0_k = 2.7\n", "would have no effect"));
-  CHUI_REQUIRE(rejects("mode.mode = isolated_galaxy\ncosmology.radiation_background = photons_neutrinos\n"
+  CHUI_REQUIRE(rejects(isolated + "cosmology.t_cmb0_k = 2.7\n", "would have no effect"));
+  CHUI_REQUIRE(rejects(isolated + "cosmology.radiation_background = photons_neutrinos\n"
                        "cosmology.t_cmb0_k = 2.7\n", "cosmological comoving mode"));
   std::string early = cosmologicalDeck("", "[neutrinos]\nmethod = background_only\n");
   early.replace(early.find("a_begin = 0.02"), 14, "a_begin = 1e-05");
@@ -279,7 +294,10 @@ void testCosmicTimeInverse() {
 // matter+Lambda closed form; high redshift makes the radiation term matter).
 void testCodeTimeDeckEquivalence() {
   const auto with_numerics = [](const std::string& numerics) {
-    std::string deck = cosmologicalDeck("", "");
+    // Massive-neutrino decks must declare their perturbation treatment
+    // (testConfigAdmission requires the bare deck to be rejected); this test
+    // concerns the background time authority only, hence background_only.
+    std::string deck = cosmologicalDeck("", "[neutrinos]\nmethod = background_only\n");
     const std::string legacy = "a_begin = 0.02\na_end = 0.5\n";
     deck.replace(deck.find(legacy), legacy.size(), numerics);
     return deck;
@@ -325,7 +343,89 @@ void testRuntimeTimeAuthority() {
   CHUI_REQUIRE(threw);
 }
 
+// Stabilization II WP02: forward cosmic time against independent closed forms
+// over many decades, short intervals, the formerly non-converging 1e20 s
+// late-time case and the representability boundary.
+//  * Einstein-de Sitter: t(a) = 2 a^{3/2} / (3 H0).
+//  * Flat matter + Lambda: t(a) = 2/(3 H0 sqrt(OL)) asinh(sqrt(OL/Om) a^{3/2}).
+// Short-interval references are evaluated without cancellation
+// (expm1/log1p, or the asinh difference identity), so the 1e-10 contract is
+// tested against the reference and not against reference round-off.
+void testIndependentTimeReferences() {
+  c::CosmologyBackgroundConfig eds_config;
+  eds_config.hubble_param = 0.7;
+  eds_config.omega_matter = 1.0;
+  eds_config.omega_lambda = 0.0;
+  const c::LambdaCdmBackground eds(eds_config);
+  const double h0 = eds.hubble0Si();
+  const auto edsInterval = [h0](double a0, double a1) {
+    // (2/(3H0)) a0^{3/2} [ (a1/a0)^{3/2} - 1 ] with the bracket via expm1/log1p.
+    return 2.0 / (3.0 * h0) * std::pow(a0, 1.5) * std::expm1(1.5 * std::log1p((a1 - a0) / a0));
+  };
+  for (const double a0 : {1.0e-8, 1.0e-4, 0.01, 1.0, 100.0}) {
+    for (const double factor : {1.0 + 1.0e-9, 1.0 + 1.0e-6, 1.01, 2.0, 1.0e3, 1.0e6}) {
+      const double a1 = a0 * factor;
+      CHUI_REQUIRE(closeRel(eds.cosmicTimeIntervalSi(a0, a1), edsInterval(a0, a1), 1.0e-10));
+      CHUI_REQUIRE(closeRel(eds.cosmicTimeIntervalSi(a1, a0), -edsInterval(a0, a1), 1.0e-10));
+    }
+  }
+
+  c::CosmologyBackgroundConfig lcdm_config;
+  lcdm_config.hubble_param = 0.674;
+  lcdm_config.omega_matter = 0.315;
+  lcdm_config.omega_lambda = 0.685;
+  const c::LambdaCdmBackground lcdm(lcdm_config);
+  const double h = lcdm.hubble0Si();
+  const double ol = 0.685;
+  const double q = std::sqrt(ol / 0.315);
+  const double pref = 2.0 / (3.0 * h * std::sqrt(ol));
+  const auto lcdmInterval = [&](double a0, double a1) {
+    // asinh(y1) - asinh(y0) = asinh(y1 sqrt(1+y0^2) - y0 sqrt(1+y1^2)), with
+    // y1 - y0 = y0 expm1(1.5 log1p(da/a0)): no cancellation for short intervals.
+    const double y0 = q * std::pow(a0, 1.5);
+    const double dy = y0 * std::expm1(1.5 * std::log1p((a1 - a0) / a0));
+    const double y1 = y0 + dy;
+    const double s0 = std::sqrt(1.0 + y0 * y0);
+    const double s1 = std::sqrt(1.0 + y1 * y1);
+    // y1 s0 - y0 s1 = (y1^2 - y0^2) / (y1 s0 + y0 s1) = dy (y1 + y0) / (y1 s0 + y0 s1).
+    return pref * std::asinh(dy * (y1 + y0) / (y1 * s0 + y0 * s1));
+  };
+  for (const double a0 : {1.0e-6, 1.0e-3, 0.1, 0.9, 10.0}) {
+    for (const double factor : {1.0 + 1.0e-9, 1.0 + 1.0e-6, 1.1, 10.0, 1.0e4, 1.0e10}) {
+      const double a1 = a0 * factor;
+      CHUI_REQUIRE(closeRel(lcdm.cosmicTimeIntervalSi(a0, a1), lcdmInterval(a0, a1), 1.0e-10));
+    }
+  }
+  // Forward/inverse consistency over orders of magnitude of elapsed time,
+  // including the late-time interval that previously failed to converge.
+  for (const double dt : {1.0e10, 1.0e14, 1.0e17, 1.0e18, 1.0e19, 1.0e20}) {
+    const double a_end = lcdm.scaleFactorAfterCosmicTimeSi(0.9, dt);
+    CHUI_REQUIRE(std::isfinite(a_end) && a_end > 0.9);
+    // One ulp of a_end bounds how finely it can encode the interval end.
+    const double representation_floor =
+        2.0 * std::numeric_limits<double>::epsilon() * a_end / (a_end - 0.9);
+    CHUI_REQUIRE(closeRel(lcdm.cosmicTimeIntervalSi(0.9, a_end), dt, 1.0e-10 + representation_floor));
+    CHUI_REQUIRE(closeRel(lcdm.cosmicTimeIntervalSi(0.9, a_end), lcdmInterval(0.9, a_end),
+                          1.0e-10 + representation_floor));
+  }
+  // Late-time asymptote: H -> H0 sqrt(OL), so ln a grows by H0 sqrt(OL) dt.
+  const double a_late = lcdm.scaleFactorAfterCosmicTimeSi(0.9, 1.0e20);
+  CHUI_REQUIRE(a_late > 1.0e77 && a_late < 1.0e80);
+  // Beyond the representable expansion: a distinct overflow_error, not a
+  // quadrature failure, both just past the bound and at 1e300 s.
+  for (const double dt : {1.0e21, 1.0e300}) {
+    bool overflow = false;
+    try {
+      (void)lcdm.scaleFactorAfterCosmicTimeSi(0.9, dt);
+    } catch (const std::overflow_error&) {
+      overflow = true;
+    }
+    CHUI_REQUIRE(overflow);
+  }
+}
+
 int main() {
+  testIndependentTimeReferences();
   testRuntimeTimeAuthority();
   testCosmicTimeInverse();
   testCodeTimeDeckEquivalence();

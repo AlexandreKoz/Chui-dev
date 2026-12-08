@@ -431,7 +431,11 @@ double BoltzmannTransferSet::interpolate(Quantity quantity, double k, double sca
     throw std::out_of_range("k = " + std::to_string(k) + " h/Mpc outside the common table range (no extrapolation)");
   }
   std::vector<double> ln_a(m_epochs.size());
-  for (std::size_t i = 0; i < m_epochs.size(); ++i) ln_a[i] = -std::log1p(m_epochs[i].redshift);
+  // Campaign II WP08: the grid uses the SAME a = 1/(1+z) that scaleFactorMin()
+  // and scaleFactorMax() advertise. -log1p(z) differs from log(1/(1+z)) by an
+  // ulp (z = 9: log(0.1) > -log1p(9)), so a query at an advertised epoch
+  // endpoint was rejected as outside the tabulated domain.
+  for (std::size_t i = 0; i < m_epochs.size(); ++i) ln_a[i] = std::log(1.0 / (1.0 + m_epochs[i].redshift));
   const double x = std::log(scale_factor);
   const std::size_t lo = intervalIndex(ln_a, x, "ln a");
   const double t = (x - ln_a[lo]) / (ln_a[lo + 1U] - ln_a[lo]);
