@@ -2278,7 +2278,8 @@ if(COSMOSIM_ENABLE_TESTS)
         manifest
         canonical_manifest
         alternate
-        type_policy)
+        type_policy
+        multi_round_audit)
       foreach(rank_count IN ITEMS 1 2 3 4 8)
         add_test(
           NAME integration_distributed_ic_reader_${acceptance_mode}_mpi_${rank_count}_rank

@@ -348,15 +348,25 @@ inline constexpr std::uint64_t kIcRoutingMpiCollectiveCallsPerBatchV3 = 19U;
 inline constexpr std::uint64_t kIcRoutingMpiCollectiveCallsPerBatchV2 = 23U;
 // Retained only so archived reports/tests can interpret protocol-v1 counters.
 inline constexpr std::uint64_t kIcRoutingMpiCollectiveCallsPerBatchV1 = 30U;
-// Non-routing calls consist of a 37-call fixed protocol, one source-identity
-// completion vote per source file, ten calls per global duplicate-ID audit
+// Non-routing calls consist of a 39-call fixed protocol, one source-identity
+// completion vote per source file, nine calls per global duplicate-ID audit
 // round, one optional runtime-cosmology vote, and the measured Bcast calls
 // whose count depends on metadata payload chunking.
-inline constexpr std::uint64_t kIcNonroutingMpiCollectiveFixedCallsV1 = 37U;
+//
+// Campaign II WP07: these two constants were previously 37 and 10. A per-call
+// trace of the production path (3 ranks, 2 files, 1/3/5/10 audit rounds)
+// measured 9 r + 1 calls between the audit round-count reduction and the
+// post-loop cross-level reduction, i.e. nine per round (bucket phase, the
+// four calls of alltoallBytes, exchange-accounting phase, sorted-run phase,
+// duplicate MAX reduction, capacity-accounting phase), and a 39-call fixed
+// remainder at every round count. The two stale values cancelled except for
+// a net +1 at one audit round (observed 57 vs expected 56). No collective was
+// added or removed; the constants describe the existing protocol.
+inline constexpr std::uint64_t kIcNonroutingMpiCollectiveFixedCallsV1 = 39U;
 inline constexpr std::uint64_t
     kIcNonroutingMpiCollectiveCallsPerSourceFileV1 = 1U;
 inline constexpr std::uint64_t
-    kIcNonroutingMpiCollectiveCallsPerIdAuditRoundV1 = 10U;
+    kIcNonroutingMpiCollectiveCallsPerIdAuditRoundV1 = 9U;
 
 struct IcImportReport {
   IcIntegrityMode integrity_mode = IcIntegrityMode::kVerifiedIdentity;

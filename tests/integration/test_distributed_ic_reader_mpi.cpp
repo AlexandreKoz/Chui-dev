@@ -799,6 +799,10 @@ int main(int argc, char** argv) {
   const bool manifest_mode = mode == "manifest" || canonical_manifest_mode ||
       invalid_manifest_mode || bridge_manifest_canonical_dialect;
   const bool policy_mode = mode == "type_policy";
+  // Campaign II WP07: a smaller staging count forces several global
+  // duplicate-ID audit rounds so the per-round collective coefficient is
+  // pinned (the default fixture audits in exactly one round).
+  const bool multi_round_audit_mode = mode == "multi_round_audit";
   if ((fault_mode || route_mutation) && world_size < 2) {
     MPI_Finalize();
     return 2;
@@ -814,6 +818,9 @@ int main(int argc, char** argv) {
       : alternate_mode ? makeAlternateConfig()
       : canonical_mode ? makeCanonicalConfig()
       : makeBridgeConfig();
+  if (multi_round_audit_mode) {
+    config.mode.ic_staging_particle_count = 4U;
+  }
   const cosmosim::parallel::MpiContext mpi_context(
       true, world_size, world_rank);
   auto workspace = cosmosim::test_support::createMpiSharedWorkspace(
@@ -1055,9 +1062,19 @@ int main(int argc, char** argv) {
     assert(
         mpi_context.allreduceSumUint64(
             result.report.counters.files_assigned) == K_MEMBER_COUNT);
-    assert(
-        mpi_context.allreduceSumUint64(
-            result.report.counters.chunks_assigned) == expected_chunks);
+    // The chunk layout follows ic_staging_particle_count; the multi-round
+    // audit mode changes it deliberately; it must audit in several rounds.
+    if (!multi_round_audit_mode) {
+      assert(
+          mpi_context.allreduceSumUint64(
+              result.report.counters.chunks_assigned) == expected_chunks);
+    } else {
+      // The round count is a collective MAX, identical on every rank; the
+      // collective accounting below (and this audit) applies to world > 1.
+      if (world_size > 1) {
+        assert(result.report.counters.distributed_id_audit_round_count > 1U);
+      }
+    }
     const std::uint64_t global_batches = mpi_context.allreduceSumUint64(
         result.report.counters.routing_batch_count);
     const std::uint64_t global_file_opens = mpi_context.allreduceSumUint64(
@@ -1083,8 +1100,12 @@ int main(int argc, char** argv) {
     assert(global_hash_passes <= 2U * K_MEMBER_COUNT);
     assert(global_dataset_opens > 0U);
     if (world_size > 1) {
-      assert(global_batches > 0U && global_batches <= expected_chunks);
-      if (!policy_mode) assert(global_batches < expected_chunks);
+      if (!multi_round_audit_mode) {
+        assert(global_batches > 0U && global_batches <= expected_chunks);
+        if (!policy_mode) assert(global_batches < expected_chunks);
+      } else {
+        assert(global_batches > 0U);
+      }
       assert(global_reader_batches == global_batches);
       assert(global_reader_records == expected_global);
       assert(global_reader_imbalance <= expected_global);
