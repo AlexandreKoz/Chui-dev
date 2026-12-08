@@ -10,6 +10,7 @@
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/retained_capacity_transaction.hpp"
 #include "cosmosim/physics/metal_ion_network.hpp"
+#include "cosmosim/physics/thermochemistry_operator.hpp"
 
 namespace cosmosim::physics {
 namespace {

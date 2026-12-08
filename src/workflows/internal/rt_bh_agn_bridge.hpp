@@ -31,6 +31,7 @@
 #include "cosmosim/physics/agn/agn_injection.hpp"
 #include "cosmosim/physics/black_hole/bh_engine.hpp"
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
+#include "cosmosim/physics/black_hole/bh_seed_provider.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_spectrum.hpp"
 #include "cosmosim/radiation/radiation_sources.hpp"

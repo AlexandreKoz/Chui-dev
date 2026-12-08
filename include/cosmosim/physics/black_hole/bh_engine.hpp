@@ -29,6 +29,11 @@
 #include "cosmosim/physics/rt_bh_agn_frame.hpp"
 
 namespace cosmosim::core {
+// Defined in cosmosim/core/config.hpp; only referenced by const reference here.
+struct PhysicsConfig;
+}  // namespace cosmosim::core
+
+namespace cosmosim::core {
 class SimulationState;
 class HierarchicalTimeBinScheduler;
 }

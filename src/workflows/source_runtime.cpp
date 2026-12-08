@@ -3381,7 +3381,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     double bias = 0.0;
     std::exception_ptr load_failure;
     try {
-      bias = m_config.numerics.v02_control_mode ==
+      bias = m_full_config.numerics.v02_control_mode ==
                   core::V02ControlMode::kJointErrorResourceV1
           ? core::loadV02ControlState(state).chemistry_promotion_bias
           : committedPromotionBias(state);
@@ -3402,7 +3402,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     // collective shadow reduction; it becomes authoritative only by being
     // written to the canonical sidecar (restored on rollback/restart).
     const bool joint =
-        m_config.numerics.v02_control_mode == core::V02ControlMode::kJointErrorResourceV1;
+        m_full_config.numerics.v02_control_mode == core::V02ControlMode::kJointErrorResourceV1;
     core::V02ControlState joint_state;
     double committed_bias = 0.0;
     std::exception_ptr load_failure;

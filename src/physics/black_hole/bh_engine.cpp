@@ -281,7 +281,11 @@ std::vector<BhSupportReply> evaluateWithdrawal(const core::SimulationState& stat
     const std::uint32_t row = requests[i].row;
     const double m = state.cells.mass_code[row];
     const double max_fraction = routed[requests[i].query].parameters[k_param_max_fraction];
-    const double available = std::max(0.0, std::min(max_fraction * m, m - floors.mass_floor_code));
+    // The gas-mass floor travels with the routed query (set from
+    // BlackHoleEngineParameters::mass_floor_code by the BH owner): the
+    // evaluating rank does not hold the engine parameters.
+    const double mass_floor_code = routed[requests[i].query].parameters[k_param_mass_floor];
+    const double available = std::max(0.0, std::min(max_fraction * m, m - mass_floor_code));
     row_scale[row] = total > available ? (total > 0.0 ? available / total : 0.0) : 1.0;
     i = j;
   }
