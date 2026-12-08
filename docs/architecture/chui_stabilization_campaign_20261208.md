@@ -204,7 +204,49 @@ no acceptance criteria were evaluated.
 
 ## 13. Remaining failures and blockers
 
-PENDING (results not yet final).
+Categories: (1) production-code defect, (2) test infrastructure defect, (3) obsolete
+test interface, (4) numerical regression, (5) scientific-model inconsistency,
+(6) environmental limitation, (7) pre-existing documented failure.
+*Confirmed* = root cause established by execution; *hypothesis* = signature-based.
+
+**Serial failures (same in cpu-only-debug, HDF5 Release and the MPI tree):**
+
+| Tests | Signature | Cat. | Basis |
+|---|---|---|---|
+| `integration_star_formation_amr_{covered_coarse,level_equivalence,patch_reorder,refine_derefine,reflux_ordering}`, `integration_star_formation_source_runtime`, `integration_effective_ism_amr_{eos_restriction,threshold_invariance}` | exact leaf-tiling proof: populated leaves overlap | 5 | confirmed: the fixtures build covered-coarse hierarchies, which the patch-58 exact-cover contract (`749ef80`) rejects. **Owner decision.** |
+| `unit_amr_recursive_subcycling`, `integration_amr_synchronization_stress` | fine sources do not cover the coarse ghost volume | 5 | hypothesis: P1-55-02 fail-closed ghost rule vs fixture hierarchies |
+| `unit_amr_production_regrid`, `integration_hydro_shadow_c04_workflow_strang` | `GasCompositionSidecar::scaleRow` factor outside [0,1] | 1 | hypothesis: regrid restriction scales composition by >1 |
+| `unit_amr_hydro_geometry` | conserved state requires density > 0 | 1 | hypothesis |
+| `unit_amr_history_atomicity` | `invalid` requirement | 1 | hypothesis |
+| `integration_amr_distributed_remote_patch_boundary` | dual-energy workspace not planned | 3 | hypothesis: fixture does not plan the batch with `requiredWorkspaceFeatures()` |
+| `integration_reference_workflow` | final time 0.0101946 vs exact 0.01025 | 4 | hypothesis: timestep limiter changed the endpoint |
+| `unit_baryonic_source_stage_rollback` | adaptive fidelity requires `fixed_detailed` | 5 | confirmed: test uses `fixed_hybrid`; both sides authored in `[skip ci]` commits. **Owner decision.** |
+| `unit_config_chui_part3` | deck now rejected by strict SSP table-coverage keys | 3 | hypothesis |
+| `integration_mhd_hierarchy_runtime`, `unit_mhd_discrete_complex`, `unit_mhd_memory_governance`, `integration_mhd_production_lifecycle` (HDF5 builds), `unit_rhd_reference_backends` | MHD/RHD per-cell memory cap (MP02) vs fixture expectations | 3 | hypothesis: memory-accounting constants changed after the tests |
+| `unit_mhd_uct_face_consistency`, `integration_mhd_ideal_reference`, `integration_mhd_amr_mpi_restarts` | periodic face-flux mismatch; `value == 0`; `result.ok` | 1 | hypothesis |
+| `unit_spectral_data` | Voigt reference quadrature does not converge to 1e-9 | 2 | confirmed by probe: the reference integral, not `voigtH`, is the limiting accuracy |
+| `unit_cosmological_background` | non-finite estimate at t = 1e300 s | 1 | confirmed: the linear-a quadrature overflows; the precision part was fixed in `d08d227` |
+| `unit_rt_bh_agn_pass02` | AGN deposit capacity not reserved for the planned count | 1 | confirmed by signature (production collective stage) |
+| `unit_neutrino_methods`, `unit_observables_kernels`, `unit_radiation_core`, `unit_rt_photochemistry_runtime`, `unit_bh_agn_numerics`, `unit_rt_bh_agn_pass03`, `unit_thermochemistry_backends`, `unit_ism_dust_sgs_adaptive`, `unit_composition_transport`, `unit_cosmic_ray_transport`, `unit_chui_part3_remote_sources`, `unit_hydro_shadow_c04_{chronology,final}` | numerical assertions | 4 | hypothesis: code from passes recorded as "static, NOT RUN", never executed before this campaign. Per-pass triage required. |
+| `integration_mhd_nonideal_reference`, `integration_pm_in_place_fft_layout` (Debug), `validation_gravity_invariant_suite`, `validation_convergence` (MPI tree, under load) | timeout | 6 | 4 shared cores, Debug, parallel suites; `pm_in_place_fft_layout` passes in Release |
+| `integration_source_package_completeness` | `rsync` missing | 6 | confirmed |
+| `python_*` (2), `integration_convert_ic` | SKIP: numpy/h5py missing | 6 | confirmed |
+| `unit_treepm_amr_force_resolution` (non-FFTW builds) | SKIP 77 by design | — | expected |
+
+**MPI-only failures (mpi-hdf5-fftw-debug):**
+
+| Tests | Signature | Cat. | Basis |
+|---|---|---|---|
+| `integration_distributed_ic_reader_*_mpi_{3,4,8}_rank` (24) | non-routing collective count 57 vs 56 | 1 or 3 | confirmed: exactly +1, identical on every rank, so no desynchronization. Either the 37-call protocol constant (`ic_reader.hpp:355`) or one call is wrong; a per-call trace is needed. |
+| `integration_distributed_gas_cell_migration_mpi_two_rank`, `integration_effective_ism_eos_hash_mpi_two_rank`, `integration_star_formation_{empty_rank,id_registry,restart_source_runtime,source_runtime}_mpi_two_rank`, `integration_star_formation_one_vs_two_rank_equivalence` | leaf-tiling lattice representability | 5 | same contract as the serial leaf-tiling cluster |
+| `integration_distributed_element_diffusion_mpi_np{2,4}` | directed AMR exchange: non-positive thermodynamic state | 1 | hypothesis |
+| `integration_mhd_face_flux_collective_mpi_np{2,4}` | restart lacks `/MHD/FaceFlux` | 1 | hypothesis: writer/reader group-path disagreement |
+| `integration_hydro_shadow_c04_mpi_{two,four}_rank` | peer failed in snapshot publication | 1 | hypothesis (the peer's root error is the c04 serial cluster) |
+| `integration_runtime_app_mpi_snapshot_smoke_{2,3}_rank`, `integration_runtime_app_mpi_restart_smoke_two_rank`, `integration_reference_workflow_distributed_isolated_pm_mpi_two_rank` | run aborted / completed_steps / missing restart | 1 | hypothesis |
+| `integration_hierarchical_treepm_workflow{,_np2,_np4}` | ORTE "Out of resource" / errorcode 1 | 6 | hypothesis: oversubscribed launch limits on a 4-core host |
+| `validation_phase2_mpi_gravity_eight_rank` | gas-cell payloads forbidden with `preserve_gas_cell_state` | 1 | hypothesis (the 2-, 3- and 4-rank variants now pass) |
+| `integration_restart_equivalence_amr_hydro` | undeclared AMR domain | 2 | **fixed in `ee135bd`**; this suite ran before that commit |
+
 
 ## 14. CI improvements
 
