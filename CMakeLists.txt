@@ -78,6 +78,17 @@ option(COSMOSIM_ENABLE_PROFILING "Enable built-in profiling instrumentation" ON)
 option(COSMOSIM_ENABLE_LTO "Enable interprocedural optimization (LTO)" OFF)
 option(COSMOSIM_ENABLE_NATIVE_CPU "Tune C++ targets for this host only (nonportable experiment)" OFF)
 option(COSMOSIM_STRICT_IO_WARNINGS "Treat first-party cosmosim_io warnings as errors" OFF)
+
+# Campaign II WP11: an undefined identifier in #if evaluates to 0, which is how
+# a feature switch (COSMOSIM_ENABLE_*, COSMOSIM_HAVE_*) read before
+# cosmosim/core/build_config.hpp silently compiles the disabled branch. Every
+# first-party C++ translation unit therefore treats -Wundef as an error (the
+# complete mpi-hdf5-fftw-debug tree, 854 targets, builds clean with it). System
+# headers are exempt by the compiler. scripts/ci/check_feature_macro_includes.py
+# remains the source-level check; this catches macro-indirect cases it cannot.
+if(NOT MSVC)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wundef> $<$<COMPILE_LANGUAGE:CXX>:-Werror=undef>)
+endif()
 option(COSMOSIM_REQUIRE_PARALLEL_HDF5
   "Fail configure unless the selected HDF5 installation links the MPIO APIs required by collective science snapshots" OFF)
 option(COSMOSIM_SELECT_SERIAL_HDF5
