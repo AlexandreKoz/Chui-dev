@@ -1,4 +1,5 @@
 #include "io/internal/ic_mpi_collectives.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #include <cstdio>
 #include <exception>

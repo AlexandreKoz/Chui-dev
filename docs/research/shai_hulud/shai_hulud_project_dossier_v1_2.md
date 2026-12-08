@@ -433,7 +433,7 @@ Repository source locations (relative to this file):
 |---|---|
 | [Original research README](README.md) | First manuscript, prescribed-Hamiltonian prototypes, 11-check reported verification |
 | [Original proof ledger](proof_ledger.md) | Initial proof claims and restrictions |
-| [v1.0 continuity pack](CHUI_DUNE_Research_Continuity_Pack_2026-11-16%281%29.zip) | Historical original sources and dossier |
+| [v1.0 continuity pack](CHUI_DUNE_Research_Continuity_Pack_v1.0_2026-11-16.zip) | Historical original sources and dossier |
 | [v1.1 continuity pack](CHUI_DUNE_Research_Continuity_Pack_v1.1_2026-11-16.zip) | Prior master dossier, original Fable/DeepSeek packages and breakthrough data |
 | [Call 1 final report](work/fable_adaptive_vp/FINAL_REPORT.md) | Measured verdict, implementation, known failures |
 | [Call 1 local contract](work/fable_adaptive_vp/research/local_refinement_contract.md) | Geometry, mass, field, proof details |

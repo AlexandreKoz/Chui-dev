@@ -197,14 +197,14 @@ std::size_t GasCompositionSidecar::sparseEntryForId(std::uint64_t id) const noex
 }
 
 bool GasCompositionSidecar::hasExplicitSparseRow(std::size_t row) const {
-  requireRow(row);
+  (void)requireRow(row);
   return sparseStorageEnabled() &&
       sparseEntryForId(gas_cell_id[row]) != m_sparse_gas_cell_id.size();
 }
 
 double GasCompositionSidecar::implicitSparseValue(
     std::size_t lane_index, std::size_t row) const {
-  requireRow(row);
+  (void)requireRow(row);
   if (!isSparseLane(lane_index)) {
     throw std::invalid_argument("GasCompositionSidecar::implicitSparseValue requires a sparse lane");
   }
@@ -223,7 +223,7 @@ std::uint32_t GasCompositionSidecar::sparseDefaultSourceLane(
 }
 
 double GasCompositionSidecar::value(std::size_t lane_index, std::size_t row) const {
-  requireRow(row);
+  (void)requireRow(row);
   if (lane_index >= m_lanes.size()) {
     throw std::out_of_range("GasCompositionSidecar::value lane out of range");
   }
@@ -235,7 +235,7 @@ double GasCompositionSidecar::value(std::size_t lane_index, std::size_t row) con
 }
 
 void GasCompositionSidecar::setValue(std::size_t lane_index, std::size_t row, double value) {
-  requireRow(row);
+  (void)requireRow(row);
   if (lane_index >= m_lanes.size()) {
     throw std::out_of_range("GasCompositionSidecar::setValue lane out of range");
   }
@@ -257,7 +257,7 @@ void GasCompositionSidecar::addValue(std::size_t lane_index, std::size_t row, do
 }
 
 void GasCompositionSidecar::activateSparseRow(std::size_t row) {
-  requireRow(row);
+  (void)requireRow(row);
   if (!sparseStorageEnabled() || hasExplicitSparseRow(row)) return;
   if (m_sparse_gas_cell_id.size() == m_sparse_gas_cell_id.capacity() ||
       m_sparse_values.capacity() < m_sparse_lane_count ||

@@ -89,6 +89,7 @@ class SingleStageRecorder final : public cosmosim::core::IntegrationCallback {
     assert(context.stage == stage);
     ++invocations;
     observed.push_back(context.stage);
+    observed_split_phase.push_back(context.source_split_phase);
     if (order != nullptr) {
       order->push_back(std::string(name));
     }
@@ -96,6 +97,7 @@ class SingleStageRecorder final : public cosmosim::core::IntegrationCallback {
 
   std::string_view name;
   cosmosim::core::IntegrationStage stage;
+  std::vector<cosmosim::core::SourceSplitPhase> observed_split_phase;
   cosmosim::core::StageContract contract{
       .stage = cosmosim::core::IntegrationStage::kDrift,
       .required_inputs = cosmosim::core::StageDataDomain::kParticles,
@@ -362,11 +364,16 @@ void testStageBoundDispatch() {
 
   assert(drift_first.invocations == 1);
   assert(drift_second.invocations == 1);
-  assert(source.invocations == 1);
+  // Strang reference S(dt/2) H(dt) S(dt/2) (docs/time_integration.md): the
+  // source stage is dispatched twice per step, pre-half then post-half.
+  assert(source.invocations == 2);
   assert(drift_first.observed.front() == cosmosim::core::IntegrationStage::kDrift);
   assert(drift_second.observed.front() == cosmosim::core::IntegrationStage::kDrift);
   assert(source.observed.front() == cosmosim::core::IntegrationStage::kSourceTerms);
-  assert((order == std::vector<std::string>{"drift_first", "drift_second", "source"}));
+  assert((source.observed_split_phase == std::vector<cosmosim::core::SourceSplitPhase>{
+              cosmosim::core::SourceSplitPhase::kStrangPreHalf,
+              cosmosim::core::SourceSplitPhase::kStrangPostHalf}));
+  assert((order == std::vector<std::string>{"drift_first", "drift_second", "source", "source"}));
 }
 
 

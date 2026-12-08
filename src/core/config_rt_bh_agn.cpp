@@ -526,7 +526,6 @@ void validateAgn(const SimulationConfig& config) {
         require(p.bh_engine.disk_wind_loading > 0.0,
                 "physics.agn_jet_model=mass_loaded_disk requires a mass origin: physics.bh_disk_wind_loading > 0");
         break;
-    }
       case AgnJetModelConfig::kSpinBlandfordZnajek:
         require(false,
                 "physics.agn_jet_model=spin_bz extracts the jet energy from the BH spin; physics.agn_jet_efficiency "

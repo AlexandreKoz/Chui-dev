@@ -1,4 +1,5 @@
 #include "cosmosim/core/cuda_runtime.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #include <stdexcept>
 #include <string>

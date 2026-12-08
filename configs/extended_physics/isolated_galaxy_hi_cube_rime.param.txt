@@ -105,7 +105,7 @@ hi_velocity_half_width_km_s = 300
 [instruments]
 enabled = true
 backend = direct_rime
-station_layout_path = synthetic_eight_station_layout.txt
+station_layout_path = resources/instruments/synthetic_eight_station_layout.txt
 station_layout_sha256 = 0000000000000000000000000000000000000000000000000000000000000000
 latitude_deg = -30.7
 longitude_deg = 21.4

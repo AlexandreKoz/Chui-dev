@@ -54,6 +54,23 @@ double simpson(F f, double a, double b, int n = 64) {
   return sum * h / 3.0;
 }
 
+// chabrierXi is piecewise (lognormal below 1 Msun, power law above) with a
+// slope discontinuity at log m = 0. Composite Simpson across that break is
+// only first-order accurate there, so integrals over different grids (the
+// normalization vs. a channel integral) disagree well above roundoff. Split
+// every IMF integral at the break so each piece is smooth.
+template <class F>
+double simpsonImf(F f, double a, double b, int n = 64) {
+  if (!(b > a)) return 0.0;
+  // The upper piece starts just above the break so its endpoint uses the
+  // power-law branch (the two branches differ by ~0.5% at log m = 0).
+  if (a < 0.0 && b > 0.0) {
+    return simpson(f, a, 0.0, n) + simpson(f, std::nextafter(0.0, 1.0), b, n);
+  }
+  if (a == 0.0) return simpson(f, std::nextafter(0.0, 1.0), b, n);
+  return simpson(f, a, b, n);
+}
+
 [[nodiscard]] std::uint64_t splitmix64(std::uint64_t x) {
   x += 0x9e3779b97f4a7c15ULL;
   x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
@@ -401,7 +418,7 @@ SspModel::SspModel(SspConfig config, const SspYieldTable* table) : m_config(conf
           "(edge-row approximation, counted and recorded; RESEARCH ONLY)");
     }
   }
-  const double mass = simpson([](double x) { return std::pow(10.0, x) * chabrierXi(x); },
+  const double mass = simpsonImf([](double x) { return std::pow(10.0, x) * chabrierXi(x); },
                               std::log10(m_config.imf_mass_min_msun), std::log10(m_config.imf_mass_max_msun), 512);
   m_normalization = 1.0 / mass;
 }
@@ -412,7 +429,7 @@ double SspModel::numberBetween(double m_lo, double m_hi) const {
   m_lo = std::max(m_lo, m_config.imf_mass_min_msun);
   m_hi = std::min(m_hi, m_config.imf_mass_max_msun);
   if (!(m_hi > m_lo)) return 0.0;
-  return m_normalization * simpson([](double x) { return chabrierXi(x); }, std::log10(m_lo), std::log10(m_hi));
+  return m_normalization * simpsonImf([](double x) { return chabrierXi(x); }, std::log10(m_lo), std::log10(m_hi));
 }
 
 double SspModel::massBetween(double m_lo, double m_hi) const {
@@ -420,7 +437,7 @@ double SspModel::massBetween(double m_lo, double m_hi) const {
   m_hi = std::min(m_hi, m_config.imf_mass_max_msun);
   if (!(m_hi > m_lo)) return 0.0;
   return m_normalization *
-      simpson([](double x) { return std::pow(10.0, x) * chabrierXi(x); }, std::log10(m_lo), std::log10(m_hi));
+      simpsonImf([](double x) { return std::pow(10.0, x) * chabrierXi(x); }, std::log10(m_lo), std::log10(m_hi));
 }
 
 double SspModel::lifetimeYears(double mass_msun, double metallicity) const {

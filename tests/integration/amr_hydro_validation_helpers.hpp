@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "../support/amr_test_domain.hpp"
 #include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/hydro/hydro_riemann.hpp"
@@ -232,6 +233,7 @@ inline void requireFinitePositiveState(const core::SimulationState& state, const
       core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state)));
   amr::ProductionAmrHydroOptions options = productionAmrHydroOptions(boundary_kind);
   options.regrid_memory_governor = &governor;
+  declareAmrHierarchyDomain(state, options);
   return options;
 }
 
@@ -243,7 +245,7 @@ inline void requireFinitePositiveState(const core::SimulationState& state, const
   hydro::HydroCoreSolver solver(k_gamma);
   hydro::HllcRiemannSolver riemann;
   amr::ProductionAmrHydroDiagnostics last;
-  const amr::ProductionAmrHydroOptions options =
+  amr::ProductionAmrHydroOptions options =
       productionAmrHydroOptions(boundary_kind);
   requireOrThrow(
       amr::hasProductionAmrHydroCoverage(state),
@@ -255,6 +257,7 @@ inline void requireFinitePositiveState(const core::SimulationState& state, const
         .hubble_rate_code = 0.0};
     const hydro::HydroSourceContext source_context{.update = update};
     const std::vector<std::uint32_t> active_rows = allCellRows(state);
+    declareAmrHierarchyDomain(state, options);  // hierarchy may change between steps
     last = amr::advanceProductionAmrHydro(
         state,
         active_rows,

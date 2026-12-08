@@ -1,4 +1,5 @@
 #include "cosmosim/workflows/gravity_runtime.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -984,19 +985,30 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_domain_geometry_refreshed_leaf_count = 0U;
     m_domain_geometry_out_of_seed_range_source_count = 0U;
     const std::uint64_t current_source_generation = context.state.gravitySourceGeneration();
-    if ((m_authoritative_top_domain_leaves.empty() &&
-         m_authoritative_top_domain_seed_leaves.empty()) &&
-        !m_authoritative_top_domain_source_generation_valid) {
-      publishAuthoritativeTopDomainLeavesSpan();
-      return;
-    }
-    if (!m_authoritative_top_domain_source_generation_valid) {
-      publishAuthoritativeTopDomainLeavesSpan();
-      return;
-    }
-    if (m_authoritative_top_domain_source_generation_valid &&
+    // Whether this rank's derived leaf bounds are stale is rank-local (source
+    // generation and predicted-inactive count are local facts), but the refit
+    // phase ends in a collective failure vote. Decide collectively whether the
+    // phase runs so every rank issues the same collective sequence; a rank
+    // that is invalid or already current participates in the vote without
+    // recomputing its local bounds. Skipping on a local predicate alone
+    // desynchronized the TreePM collective sequence on multi-rank runs.
+    const bool local_geometry_unrefittable = !m_authoritative_top_domain_source_generation_valid;
+    const bool local_geometry_current =
+        m_authoritative_top_domain_source_generation_valid &&
         m_authoritative_top_domain_source_generation == current_source_generation &&
-        m_source_predicted_inactive_count == 0U) {
+        m_source_predicted_inactive_count == 0U;
+    const bool local_refit_needed = !local_geometry_unrefittable && !local_geometry_current;
+    const bool distributed = mpi_context.isEnabled() && mpi_context.worldSize() > 1;
+    const bool any_refit_needed = distributed
+        ? mpi_context.allreduceSumUint64(local_refit_needed ? 1ULL : 0ULL) != 0U
+        : local_refit_needed;
+    if (!any_refit_needed) {
+      publishAuthoritativeTopDomainLeavesSpan();
+      return;
+    }
+    if (!local_refit_needed) {
+      FailureCoordinator(m_services).rethrowCollectiveFailure(
+          nullptr, "gravity authoritative top-domain geometry refit");
       publishAuthoritativeTopDomainLeavesSpan();
       return;
     }
@@ -1610,10 +1622,26 @@ class GravityRuntimeImpl final : public GravityRuntime {
         gravity_admission_failure, "gravity TreePM memory admission");
 
     const auto admitAllParticleIndexScratch = [&](bool force_all_particles = false) {
-      if (context.workspace == nullptr ||
-          (!force_all_particles &&
-           (context.stage != core::IntegrationStage::kGravityKickPre ||
-            context.active_set.hasParticleSubset(particle_count)))) {
+      const bool local_admission_needed =
+          context.workspace != nullptr &&
+          (force_all_particles ||
+           (context.stage == core::IntegrationStage::kGravityKickPre &&
+            !context.active_set.hasParticleSubset(particle_count)));
+      // The active-subset predicate and the identity-target request are
+      // rank-local, while admission ends in a collective failure vote. Decide
+      // collectively whether the phase runs so all ranks issue the same
+      // collective sequence; ranks that need no scratch only cast their vote.
+      const bool distributed_admission =
+          m_services.mpi_context.isEnabled() && m_services.mpi_context.worldSize() > 1;
+      const bool any_admission_needed = distributed_admission
+          ? m_services.mpi_context.allreduceSumUint64(local_admission_needed ? 1ULL : 0ULL) != 0U
+          : local_admission_needed;
+      if (!any_admission_needed) {
+        return;
+      }
+      if (!local_admission_needed) {
+        FailureCoordinator(m_services).rethrowCollectiveFailure(
+            nullptr, "gravity all-particle scratch admission");
         return;
       }
       std::exception_ptr scratch_admission_failure;

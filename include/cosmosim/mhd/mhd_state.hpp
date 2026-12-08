@@ -64,8 +64,8 @@ class MhdDoubleArray final {
   [[nodiscard]] const double* end() const noexcept { return m_data.get() + m_size; }
   [[nodiscard]] const double* cbegin() const noexcept { return begin(); }
   [[nodiscard]] const double* cend() const noexcept { return end(); }
-  [[nodiscard]] double& operator[](std::size_t index) noexcept { return m_data[index]; }
-  [[nodiscard]] double operator[](std::size_t index) const noexcept { return m_data[index]; }
+  [[nodiscard]] double& operator[](std::size_t index) noexcept { return m_data.get()[index]; }
+  [[nodiscard]] double operator[](std::size_t index) const noexcept { return m_data.get()[index]; }
   void swap(MhdDoubleArray& other) noexcept;
 
  private:

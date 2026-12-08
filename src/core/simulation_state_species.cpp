@@ -1872,7 +1872,7 @@ std::vector<AmrPatchMigrationRecord> SimulationState::packAmrPatchMigrationRecor
         record.has_magnetic_faces = true;
         record.magnetic_record = magnetic;
         record.magnetic_coefficient_table_sha256 = magnetic_faces.coefficient_table_sha256;
-        const auto slice = [](const std::vector<double>& lane, std::uint64_t offset, std::size_t n) {
+        const auto slice = [](const AlignedVector<double>& lane, std::uint64_t offset, std::size_t n) {
           return std::vector<double>(lane.begin() + static_cast<std::ptrdiff_t>(offset),
                                      lane.begin() + static_cast<std::ptrdiff_t>(offset + n));
         };

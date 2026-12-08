@@ -2755,8 +2755,28 @@ struct AmrSynchronizedSweepWorkspace {
     if (!patchRequiresGhostFill(patch_index)) {
       continue;
     }
+    // Deep stencil layers of a patch thinner than the ghost depth are sourced
+    // from patches beyond the face neighbour (e.g. PPM, 3 layers, 2-cell
+    // patches). Their donors are already named by the prepared ghost
+    // descriptors (source_patch_id), so every named donor must be loaded too;
+    // otherwise the fill finds no source and rejects the in-domain ghost.
+    std::vector<std::uint64_t> descriptor_source_ids;
+    descriptor_source_ids.reserve(geometries[patch_index].ghosts.size());
+    for (const AmrHydroGhostDescriptor& ghost_descriptor : geometries[patch_index].ghosts) {
+      if (ghost_descriptor.source_patch_id != 0U) {
+        descriptor_source_ids.push_back(ghost_descriptor.source_patch_id);
+      }
+    }
+    std::sort(descriptor_source_ids.begin(), descriptor_source_ids.end());
+    descriptor_source_ids.erase(
+        std::unique(descriptor_source_ids.begin(), descriptor_source_ids.end()),
+        descriptor_source_ids.end());
     const auto touchesTarget = [&](std::size_t source_index) {
       if (source_index == patch_index) return false;
+      if (std::binary_search(descriptor_source_ids.begin(), descriptor_source_ids.end(),
+                             static_cast<std::uint64_t>(geometries[source_index].patch.patch_id))) {
+        return true;
+      }
       bool touches = false;
       for (const hydro::HydroFaceAxis axis : {
                hydro::HydroFaceAxis::kX,

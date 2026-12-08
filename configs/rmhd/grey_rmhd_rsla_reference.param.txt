@@ -28,3 +28,8 @@ rt_rmhd_coupling = ideal_reference
 
 [mhd]
 enabled = true
+
+[numerics]
+# Isolated/open gravity has no periodic assignment window (docs/configuration.md,
+# "Migration note (isolated/open window deconvolution)").
+treepm_enable_window_deconvolution = false

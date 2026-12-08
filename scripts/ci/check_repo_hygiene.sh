@@ -204,4 +204,7 @@ bash -n ./scripts/ci/enforce_infra_gates.sh
 bash -n ./scripts/ci/run_reproducibility_gate.sh
 bash -n ./scripts/ci/run_stage1_runtime_truth_gate.sh
 
+echo "[hygiene] checking feature-macro inclusion contract (build_config.hpp before COSMOSIM_ENABLE_*/HAVE_*)"
+python3 ./scripts/ci/check_feature_macro_includes.py
+
 exit 0

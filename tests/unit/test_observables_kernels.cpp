@@ -451,7 +451,7 @@ void testFitsStream() {
 // Corrective pass 04 (A01-02): the plan refuses before allocation when one
 // sightline row does not fit, halves deterministically, and reports overflow.
 void testObservableMemoryPlan() {
-  cosmosim::core::SimulationConfig config;
+  auto config = cosmosim::core::makeUnvalidatedSimulationConfigForTests();
   auto& obs = config.extended.observables;
   obs.enabled = true;
   obs.sightlines_per_side = 4096;
@@ -482,7 +482,7 @@ void testObservableMemoryPlan() {
   // A04-05: the disk bound uses the actual stations: 512 stations x 2048
   // channels x 100 integrations of native visibilities exceed 1.5 TiB, far
   // above the 64 GiB default quota, although the cube itself is small.
-  cosmosim::core::SimulationConfig radio;
+  auto radio = cosmosim::core::makeUnvalidatedSimulationConfigForTests();
   radio.extended.observables.enabled = true;
   radio.extended.observables.sightlines_per_side = 64;
   radio.extended.observables.hi_cube = true;

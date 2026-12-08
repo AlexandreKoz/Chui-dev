@@ -1,4 +1,5 @@
 #include "io/internal/ic_failure_protocol.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #include <algorithm>
 #include <array>

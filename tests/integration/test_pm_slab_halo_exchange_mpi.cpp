@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #if defined(COSMOSIM_ENABLE_MPI) && COSMOSIM_ENABLE_MPI
 #include <mpi.h>

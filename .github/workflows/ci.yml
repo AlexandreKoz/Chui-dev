@@ -162,6 +162,72 @@ jobs:
           name: ci-${{ matrix.configure_preset }}
           path: ci_artifacts/${{ matrix.configure_preset }}
 
+  release_and_serial_hdf5_builds:
+    # Optimized code paths and the MPI + serial-HDF5 compatibility surface are
+    # compiled nowhere else in CI; build them in full so a translation unit that
+    # only Debug or only Parallel-HDF5 exercises cannot regress unseen.
+    needs: hygiene
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - configure_preset: cpu-only-release
+            build_dir: build/cpu-only-release
+            apt_packages: "g++ cmake ninja-build"
+          - configure_preset: mpi-serial-hdf5-fftw-debug
+            build_dir: build/mpi-serial-hdf5-fftw-debug
+            apt_packages: "g++ cmake ninja-build pkg-config libopenmpi-dev openmpi-bin libhdf5-dev libhdf5-openmpi-dev libfftw3-dev libfftw3-mpi-dev"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt_packages }}
+      - name: Configure and build
+        run: |
+          mkdir -p ci_artifacts/${{ matrix.configure_preset }}
+          cmake --fresh --preset ${{ matrix.configure_preset }} 2>&1 | tee ci_artifacts/${{ matrix.configure_preset }}/configure.log
+          cmake --build ${{ matrix.build_dir }} --parallel 2 2>&1 | tee ci_artifacts/${{ matrix.configure_preset }}/build.log
+          test "${PIPESTATUS[0]}" -eq 0
+      - name: Run release unit tests
+        if: matrix.configure_preset == 'cpu-only-release'
+        run: ctest --test-dir ${{ matrix.build_dir }} -L unit --output-on-failure --timeout 300 --output-junit "$PWD/ci_artifacts/${{ matrix.configure_preset }}/ctest-unit.xml"
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-build-${{ matrix.configure_preset }}
+          path: ci_artifacts/${{ matrix.configure_preset }}
+
+  sanitizers:
+    # AddressSanitizer + UndefinedBehaviorSanitizer (asan-debug preset) over the
+    # unit-test label. ThreadSanitizer needs an OpenMP runtime built with TSan
+    # support and is not run here; see docs/build_instructions.md.
+    needs: hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++ cmake ninja-build
+      - name: Configure and build asan-debug
+        run: |
+          cmake --fresh --preset asan-debug -DCOSMOSIM_ENABLE_BENCHMARKS=OFF
+          cmake --build build/asan-debug --parallel 2
+      - name: Run unit tests under ASan/UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          mkdir -p ci_artifacts/asan-debug
+          ctest --test-dir build/asan-debug -L unit --output-on-failure --timeout 900 --output-junit "$PWD/ci_artifacts/asan-debug/ctest-unit.xml"
+      - name: Upload sanitizer report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-asan-debug
+          path: ci_artifacts/asan-debug
+
   infrastructure_gates:
     needs: hygiene
     runs-on: ubuntu-latest

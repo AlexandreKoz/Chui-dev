@@ -14,6 +14,7 @@
 #include <optional>
 #include <vector>
 
+#include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/element_diffusion.hpp"
 

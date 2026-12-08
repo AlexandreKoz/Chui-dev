@@ -505,10 +505,7 @@ void testConfigAndCapabilityAdmission() {
     bool divergence_refused = false;
     try {
       (void)cosmosim::core::loadFrozenConfigFromString(
-          supported_text + "
-[mhd_io]
-output_divergence_diagnostics = false
-", "mhd_no_div");
+          supported_text + "\n[mhd_io]\noutput_divergence_diagnostics = false\n", "mhd_no_div");
     } catch (const std::exception&) {
       divergence_refused = true;
     }

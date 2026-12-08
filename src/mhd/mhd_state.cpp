@@ -10,7 +10,7 @@ namespace cosmosim::mhd {
 namespace {
 
 // Rounded-up byte size for `count` doubles in a 64-byte aligned allocation.
-std::size_t alignedBytesFor(std::size_t count) noexcept {
+std::size_t alignedBytesFor(std::size_t count) {
   if (count == 0U) {
     return 0U;
   }
@@ -105,8 +105,20 @@ void MhdDoubleArray::resize(std::size_t size, double fill_value) {
     std::fill_n(m_data.get(), m_size, fill_value);
     return;
   }
-  MhdDoubleArray replacement(size, fill_value);
-  swap(replacement);
+  // Fresh allocation. This must not delegate to the sized constructor: that
+  // constructor is implemented through resize(), so delegating would recurse
+  // without bound for every non-zero size.
+  if (size == 0U) {
+    m_data.reset();
+    m_size = 0U;
+    m_capacity = 0U;
+    return;
+  }
+  std::unique_ptr<double, AlignedDeleter> fresh(allocateAligned(size));
+  std::fill_n(fresh.get(), size, fill_value);
+  m_data = std::move(fresh);
+  m_size = size;
+  m_capacity = static_cast<std::uint64_t>(allocatorSizeBytes(size));
 }
 
 void MhdDoubleArray::assignFill(double value) noexcept {

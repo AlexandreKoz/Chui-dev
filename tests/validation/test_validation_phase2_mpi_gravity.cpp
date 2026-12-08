@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "cosmosim/cosmosim.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #include "../support/test_temp_workspace.hpp"
 

@@ -124,6 +124,28 @@ The MPIO `CheckCXXSourceCompiles` result is deliberately invalidated immediately
 
 `COSMOSIM_REQUIRE_PARALLEL_HDF5=ON` turns that capability into a configure-time hard requirement. The production `mpi-hdf5-fftw-debug` and `mpi-hdf5-fftw-release` presets enable it, so they cannot configure successfully against serial HDF5 and later fail during a normal `snapshot_layout=auto` run. `mpi-serial-hdf5-fftw-debug` is the explicitly named compatibility configure surface when sharded output is intentionally being tested.
 
+`COSMOSIM_SELECT_SERIAL_HDF5=ON` (set by `mpi-serial-hdf5-fftw-debug`) makes that compatibility surface actually select a serial provider. Previously every MPI configure preferred the parallel wrapper, so on hosts with both `libhdf5-dev` and `libhdf5-openmpi-dev` installed the "serial" preset silently built and tested Parallel HDF5. With the option on, CHUÍ does not auto-prefer `h5pcc`; it selects `h5cc.serial`/`h5cc` unless `HDF5_ROOT`, `HDF5_DIR` or `HDF5_C_COMPILER_EXECUTABLE` is given explicitly, and configure fails if the selected provider passes the MPIO probe. The option conflicts with `COSMOSIM_REQUIRE_PARALLEL_HDF5=ON`. Reconfigure an existing serial-preset build directory from scratch, because the previously cached wrapper path takes precedence.
+
+### Feature-switch inclusion contract
+
+Feature switches (`COSMOSIM_ENABLE_*`, `COSMOSIM_HAVE_*`, `COSMOSIM_HDF5_PARALLEL`) are
+defined only in the generated `cosmosim/core/build_config.hpp`, never on the compiler
+command line. Any file that tests one in a preprocessor directive must
+`#include "cosmosim/core/build_config.hpp"` directly, before the test. Otherwise the
+macro is undefined, evaluates to 0, and the disabled branch is compiled silently. For
+example, `<mpi.h>` gets skipped while `MPI_Init` is still called, or a CUDA runtime
+reports no device. `scripts/ci/check_feature_macro_includes.py` enforces the rule from
+`scripts/ci/check_repo_hygiene.sh`.
+
+### Running the MPI test suite as root (containers)
+
+OpenMPI refuses to start as root and, on small hosts, to oversubscribe cores. In a
+disposable container, export before `ctest`:
+
+```bash
+export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 OMPI_MCA_rmaps_base_oversubscribe=1 OMPI_MCA_btl_vader_single_copy_mechanism=none
+```
+
 ```bash
 cmake --preset hdf5-debug
 cmake --build --preset build-hdf5-debug

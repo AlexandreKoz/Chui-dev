@@ -7,6 +7,7 @@
 #include <optional>
 #include <vector>
 
+#include "../support/amr_test_domain.hpp"
 #include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
@@ -194,12 +195,13 @@ void testProductionAmrGeometryScatterAndRefluxPath() {
       .hubble_rate_code = 0.0};
   const cosmosim::hydro::HydroSourceContext source_context{.update = update};
   const std::vector<std::uint32_t> active_rows{0, 1, 2, 3};
-  const cosmosim::amr::ProductionAmrHydroOptions options{
+  cosmosim::amr::ProductionAmrHydroOptions options{
       .physical_boundary_kind = cosmosim::hydro::HydroBoundaryKind::kOpen,
       .adiabatic_index = k_gamma,
       .density_floor = 1.0e-12,
       .pressure_floor = 1.0e-12};
 
+  cosmosim::tests::declareAmrHierarchyDomain(state, options);
   const auto diagnostics = cosmosim::amr::advanceProductionAmrHydro(
       state,
       active_rows,
@@ -422,12 +424,13 @@ void testPartialActiveSetSkipsIncompleteReflux() {
   cosmosim::hydro::HlleRiemannSolver riemann;
   const cosmosim::hydro::HydroUpdateContext update{.dt_code = 1.0e-4, .scale_factor = 1.0, .hubble_rate_code = 0.0};
   const cosmosim::hydro::HydroSourceContext source_context{.update = update};
-  const cosmosim::amr::ProductionAmrHydroOptions options{
+  cosmosim::amr::ProductionAmrHydroOptions options{
       .physical_boundary_kind = cosmosim::hydro::HydroBoundaryKind::kOpen,
       .adiabatic_index = k_gamma,
       .density_floor = 1.0e-12,
       .pressure_floor = 1.0e-12};
   const std::vector<std::uint32_t> active_rows{0, 1};
+  cosmosim::tests::declareAmrHierarchyDomain(state, options);
   const auto diagnostics = cosmosim::amr::advanceProductionAmrHydro(
       state, active_rows, update, source_context, solver, riemann, {}, options);
   assert(diagnostics.flux_register_entry_count > 0U);

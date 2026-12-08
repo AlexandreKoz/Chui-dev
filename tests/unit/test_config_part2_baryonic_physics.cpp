@@ -11,7 +11,7 @@ namespace {
 
 namespace co = cosmosim::core;
 
-const std::string k_base = "[mode]\nmode = isolated_galaxy\n[physics]\nuv_background_model = none\n";
+const std::string k_base = "[mode]\nmode = isolated_galaxy\n[numerics]\ntreepm_enable_window_deconvolution = false\n[physics]\nuv_background_model = none\n";
 
 bool rejects(const std::string& physics_lines) {
   try {
@@ -122,7 +122,7 @@ void testFailClosedCombinations() {
   }
   {
     // TREECOOL path without checksum (own base: k_base already sets the UVB model).
-    const std::string treecool = "[mode]\nmode = isolated_galaxy\n[physics]\nmetal_species_mode = core_elements\n"
+    const std::string treecool = "[mode]\nmode = isolated_galaxy\n[numerics]\ntreepm_enable_window_deconvolution = false\n[physics]\nmetal_species_mode = core_elements\n"
                                  "thermochemistry_backend = fixed_hybrid\nthermochemistry_allow_unqualified_rates = true\n"
                                  "uv_background_model = treecool_table\nuv_background_table_path = /data/treecool\n";
     bool refused = false;

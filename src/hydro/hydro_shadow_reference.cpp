@@ -125,7 +125,11 @@ class ShadowSourceProperties final : public HydroCellSourcePropertyProvider {
   [[nodiscard]] HydroCellSourceProperties sourcePropertiesForCell(std::size_t cell_index) const override {
     const auto initial = m_initial.loadCell(cell_index);
     const auto current = m_reference.loadCell(cell_index);
-    const auto baseline = m_baseline.at(cell_index);
+    // std::span has no at() in C++20; keep the bounds-checked access explicit.
+    if (cell_index >= m_baseline.size()) {
+      throw std::out_of_range("hydro shadow reference: baseline source-property index out of range");
+    }
+    const auto baseline = m_baseline[cell_index];
     HydroCellSourceProperties result = baseline;
     // density_cgs_per_code is expressed at a = 1 when the density frame is
     // comoving: the physical density is recomputed at this substep's epoch.

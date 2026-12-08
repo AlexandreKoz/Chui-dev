@@ -80,6 +80,12 @@ option(COSMOSIM_ENABLE_NATIVE_CPU "Tune C++ targets for this host only (nonporta
 option(COSMOSIM_STRICT_IO_WARNINGS "Treat first-party cosmosim_io warnings as errors" OFF)
 option(COSMOSIM_REQUIRE_PARALLEL_HDF5
   "Fail configure unless the selected HDF5 installation links the MPIO APIs required by collective science snapshots" OFF)
+option(COSMOSIM_SELECT_SERIAL_HDF5
+  "With MPI enabled, select the serial HDF5 provider (legacy sharded compatibility) instead of preferring a parallel wrapper; fail configure if a parallel provider is selected" OFF)
+if(COSMOSIM_SELECT_SERIAL_HDF5 AND COSMOSIM_REQUIRE_PARALLEL_HDF5)
+  message(FATAL_ERROR
+    "COSMOSIM_SELECT_SERIAL_HDF5=ON contradicts COSMOSIM_REQUIRE_PARALLEL_HDF5=ON; enable at most one.")
+endif()
 
 set(COSMOSIM_FFTW_PLAN_RIGOR
     "ESTIMATE"
@@ -260,7 +266,21 @@ endif()
 set(COSMOSIM_HDF5_PARALLEL OFF)
 set(COSMOSIM_HDF5_C_WRAPPER "")
 if(COSMOSIM_ENABLE_HDF5)
-  if(COSMOSIM_ENABLE_MPI)
+  if(COSMOSIM_ENABLE_MPI AND COSMOSIM_SELECT_SERIAL_HDF5)
+    # Explicit serial-provider request: never auto-prefer a parallel wrapper.
+    # An explicit HDF5_ROOT/HDF5_DIR/HDF5_C_COMPILER_EXECUTABLE still wins; the
+    # post-probe check below fails closed if the result is parallel anyway.
+    set(HDF5_PREFER_PARALLEL FALSE)
+    if(NOT DEFINED HDF5_C_COMPILER_EXECUTABLE AND
+       NOT DEFINED HDF5_ROOT AND NOT DEFINED HDF5_DIR)
+      find_program(_cosmosim_hdf5_serial_c_wrapper NAMES h5cc.serial h5cc)
+      if(_cosmosim_hdf5_serial_c_wrapper)
+        set(HDF5_C_COMPILER_EXECUTABLE "${_cosmosim_hdf5_serial_c_wrapper}" CACHE FILEPATH
+            "HDF5 C compiler wrapper selected by CHUI" FORCE)
+        set(HDF5_NO_FIND_PACKAGE_CONFIG_FILE TRUE)
+      endif()
+    endif()
+  elseif(COSMOSIM_ENABLE_MPI)
     set(HDF5_PREFER_PARALLEL TRUE)
     # Ubuntu/Debian can install serial hdf5-config.cmake beside an OpenMPI C
     # wrapper. Prefer the parallel C wrapper for automatic discovery, but never
@@ -377,6 +397,13 @@ if(COSMOSIM_ENABLE_HDF5)
       "COSMOSIM_REQUIRE_PARALLEL_HDF5=ON, but the selected HDF5 C installation cannot compile/link "
       "H5Pset_fapl_mpio/H5Pset_dxpl_mpio with the selected MPI stack. "
       "Select one coherent Parallel-HDF5 installation (for Ubuntu/OpenMPI, the h5pcc.openmpi family).")
+  endif()
+  if(COSMOSIM_SELECT_SERIAL_HDF5 AND COSMOSIM_HDF5_PARALLEL)
+    message(FATAL_ERROR
+      "COSMOSIM_SELECT_SERIAL_HDF5=ON, but the selected HDF5 provider (${COSMOSIM_HDF5_C_WRAPPER}) "
+      "passed the MPIO capability probe, i.e. it is Parallel HDF5. A serial-HDF5 compatibility build "
+      "must not silently test the parallel provider: point HDF5_ROOT or HDF5_C_COMPILER_EXECUTABLE "
+      "at a serial installation in a fresh build directory.")
   endif()
   if(COSMOSIM_ENABLE_MPI AND NOT COSMOSIM_HDF5_PARALLEL)
     message(WARNING
@@ -858,6 +885,14 @@ if(COSMOSIM_ENABLE_HDF5)
     target_link_libraries(cosmosim_io PUBLIC ${HDF5_LIBRARIES})
     target_include_directories(cosmosim_mhd PRIVATE ${HDF5_INCLUDE_DIRS})
     target_link_libraries(cosmosim_mhd PRIVATE ${HDF5_LIBRARIES})
+  endif()
+  # A parallel HDF5 build's H5public.h includes <mpi.h>, so every translation
+  # unit that includes <hdf5.h> needs MPI's usage requirements, not only the
+  # targets that call MPI themselves (cosmosim_mhd reads HDF5 tables but makes
+  # no MPI calls).
+  if(COSMOSIM_HDF5_PARALLEL AND TARGET MPI::MPI_CXX)
+    target_link_libraries(cosmosim_io PUBLIC MPI::MPI_CXX)
+    target_link_libraries(cosmosim_mhd PRIVATE MPI::MPI_CXX)
   endif()
 endif()
 
@@ -1348,7 +1383,7 @@ if(COSMOSIM_ENABLE_TESTS)
   target_include_directories(test_integration_mhd_production_lifecycle PRIVATE ${PROJECT_SOURCE_DIR}/src)
   target_link_libraries(test_integration_mhd_production_lifecycle PRIVATE cosmosim_all)
   add_test(NAME integration_mhd_production_lifecycle COMMAND test_integration_mhd_production_lifecycle)
-  set_tests_properties(integration_mhd_production_lifecycle PROPERTIES LABELS "mhd;integration")
+  set_tests_properties(integration_mhd_production_lifecycle PROPERTIES SKIP_RETURN_CODE 77 LABELS "mhd;integration")
 
   # Pass 04 (NOT_RUN): R-UCT face-consistent edge EMF (M03-08).
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)

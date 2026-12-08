@@ -1,5 +1,27 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-08 — emergency integration and build-recovery campaign (BUILT AND RUN)
+
+Branch `claude/eloquent-ride-sv41yv`, baseline `4b98262`. Unlike the preceding
+static passes, everything here was compiled and executed with GCC 13.3,
+OpenMPI 3.1, HDF5 1.10.10 and FFTW 3. At the baseline no preset compiled. After
+the campaign, cpu-only-debug, hdf5-debug, cpu-only-release, HDF5 Release and
+mpi-hdf5-fftw-debug compile and link, and their test suites ran (results,
+classification and commit list in
+`docs/architecture/chui_stabilization_campaign_20261208.md`). Root cause: the CI
+hygiene job had been red, so every gated build/test job was skipped; 14
+commits on 2026-11-04 also carried `[skip ci]`. Fixed in-campaign:
+- compile clusters B1–B10;
+- the feature-macro include contract (M1, now a hygiene check);
+- serial-HDF5 preset selection (M2, `COSMOSIM_SELECT_SERIAL_HDF5`);
+- a TreePM MPI collective desynchronization (rank-local skips before
+  FailureCoordinator votes);
+- IMF, cosmic-time and cooling-floor numerics;
+- AMR donor ghost sources;
+- warning defects;
+- CI release, serial-HDF5 and ASan/UBSan jobs.
+No schema, config-key or tolerance change.
+
 ## 2026-11-30 — extended physics corrective pass 04 (static, NOT RUN)
 
 Source-only corrective campaign against Independent Audit 03 on branch

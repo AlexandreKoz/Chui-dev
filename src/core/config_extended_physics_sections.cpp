@@ -241,7 +241,7 @@ void parseExtendedPhysicsSectionsAfterNeutrinos(const ExtendedKeyLookup& lookup,
   in.source_distance_mpc = parseSectionDouble(lookup(key("source_distance_mpc")), key("source_distance_mpc"));
 }
 
-void appendExtendedPhysicsSectionsAfterNeutrinos(std::ostream& stream, const ExtendedPhysicsConfig& extended) {
+void appendExtendedPhysicsSectionsAfterNeutrinos(NormalizedConfigStream& stream, const ExtendedPhysicsConfig& extended) {
   if (extended.cosmic_rays.model != CosmicRayModelConfig::kNone) {
     stream << "\n[cosmic_rays]\n";
     stream << "model = " << cosmicRayModelConfigToString(extended.cosmic_rays.model) << '\n';

@@ -11,7 +11,8 @@ namespace {
 using cosmosim::core::ConfigError;
 using cosmosim::core::loadFrozenConfigFromString;
 
-const std::string k_base = "mode.mode = isolated_galaxy\n";
+// Isolated gravity has no periodic assignment window (docs/configuration.md).
+const std::string k_base = "mode.mode = isolated_galaxy\nnumerics.treepm_enable_window_deconvolution = false\n";
 
 bool rejects(const std::string& text, const std::string& needle) {
   try {

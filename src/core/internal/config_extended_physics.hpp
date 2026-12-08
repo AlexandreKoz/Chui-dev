@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "cosmosim/core/config.hpp"
+#include "core/internal/normalized_config_stream.hpp"
 
 namespace cosmosim::core::internal {
 
@@ -29,12 +30,12 @@ using ExtendedKeyLookup = std::function<std::string(const std::string& key)>;
 
 void parseExtendedPhysicsConfig(const ExtendedKeyLookup& lookup, SimulationConfig& config);
 
-void appendCosmologyRadiationNormalizedText(std::ostream& stream, const CosmologyConfig& cosmology);
-void appendExtendedPhysicsNormalizedText(std::ostream& stream, const ExtendedPhysicsConfig& extended);
+void appendCosmologyRadiationNormalizedText(NormalizedConfigStream& stream, const CosmologyConfig& cosmology);
+void appendExtendedPhysicsNormalizedText(NormalizedConfigStream& stream, const ExtendedPhysicsConfig& extended);
 
 // [cosmic_rays], [observables], [instruments] (config_extended_physics_sections.cpp).
 void parseExtendedPhysicsSectionsAfterNeutrinos(const ExtendedKeyLookup& lookup, SimulationConfig& config);
-void appendExtendedPhysicsSectionsAfterNeutrinos(std::ostream& stream, const ExtendedPhysicsConfig& extended);
+void appendExtendedPhysicsSectionsAfterNeutrinos(NormalizedConfigStream& stream, const ExtendedPhysicsConfig& extended);
 void validateExtendedPhysicsSectionsAfterNeutrinos(const SimulationConfig& config);
 // Keys of those sections, appended to extendedPhysicsKeyDefaults().
 [[nodiscard]] const std::vector<ExtendedKeyDefault>& extendedPhysicsSectionKeyDefaults();

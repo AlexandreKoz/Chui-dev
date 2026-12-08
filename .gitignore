@@ -34,6 +34,7 @@ __pycache__/
 /integration_outputs/
 /validation_outputs/
 /test_outputs/
+/pass04_oskar_spectral/
 *.log
 
 # Windows alternate-data-stream sidecars

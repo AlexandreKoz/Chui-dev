@@ -1,4 +1,5 @@
 #include "cosmosim/workflows/migration_balance_runtime.hpp"
+#include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"

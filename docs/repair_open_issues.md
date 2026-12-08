@@ -1,3 +1,20 @@
+## Emergency integration campaign — 2026-12-08 (BUILT AND RUN)
+
+The remaining test failures after the build recovery are classified one by one
+in `docs/architecture/chui_stabilization_campaign_20261208.md` section 13.
+
+- OWNER DECISION: AMR exact leaf-tiling proof vs covered-coarse test hierarchies
+  (8 star-formation/effective-ISM tests).
+- AMR ghost coverage (recursive subcycling, synchronization stress) and
+  `GasCompositionSidecar::scaleRow` factors outside [0, 1] after regrid.
+- MHD per-cell memory cap MP02 vs test fixtures.
+- Adaptive chemistry fidelity now requires `fixed_detailed`, while
+  `unit_baryonic_source_stage_rollback` configures `fixed_hybrid`. Both sides were
+  authored in `[skip ci]` commits; the intended semantics need the owner.
+- Numerical assertion failures in the never-executed extended-physics passes.
+- CUDA, Python (numpy/h5py), ThreadSanitizer and multi-node MPI remain unverified.
+- ADMIN: require the hygiene, build/test, release and sanitizer checks on `main`.
+
 ## Extended physics corrective pass 04, continuation v0.3 — 2026-12-01 (static, NOT RUN)
 
 - Open: F02 joint recombination stage before photoionization admission (refusal retained);

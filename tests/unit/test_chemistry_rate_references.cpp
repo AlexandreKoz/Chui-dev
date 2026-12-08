@@ -120,7 +120,7 @@ void testH2SelfShieldingThermalDoppler() {
 
 void testWolfirePhotoelectric() {
   // T = 100 K, n_H = 30, n_e = 0.03 cm^-3, G0 = 1.7, D/D_MW = 1, phi_PAH = 0.5.
-  CHUI_REQUIRE(k_wolfire2003_phi_pah == 0.5);
+  CHUI_REQUIRE(cooling::k_wolfire2003_phi_pah == 0.5);
   CHUI_REQUIRE(near(cooling::photoelectricHeating(100.0, 30.0, 0.03, 1.7, 1.0), 2.0147474478e-24, 1.0e-9));
 }
 

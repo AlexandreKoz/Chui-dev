@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "cosmosim/gravity/tree_gravity.hpp"
+#include "cosmosim/core/build_config.hpp"
 
 #if COSMOSIM_ENABLE_MPI
 #include <mpi.h>

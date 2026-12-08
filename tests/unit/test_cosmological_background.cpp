@@ -6,6 +6,7 @@
 #include "../support/test_require.hpp"
 
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -304,7 +305,15 @@ void testRuntimeTimeAuthority() {
     for (const double frac : {1.0e-6, 0.01, 1.0}) {
       const double dt = frac * bg.cosmicTimeIntervalSi(a0, 2.0 * a0);
       CHUI_REQUIRE(c::advanceScaleFactorByCosmicTime(bg, a0, dt) == bg.scaleFactorAfterCosmicTimeSi(a0, dt));
-      CHUI_REQUIRE(closeRel(bg.cosmicTimeIntervalSi(a0, c::advanceScaleFactorByCosmicTime(bg, a0, dt)), dt, 1.0e-10));
+      // The returned a_end is a binary64 value: it cannot locate the end of a
+      // short interval more finely than one ulp, so the recovered interval
+      // carries an irreducible relative error ~eps a_end / (a_end - a_begin)
+      // (1.4e-10 at a0 = 0.9, frac = 1e-6). The solver contract is 1e-10 on
+      // top of that representation floor.
+      const double a_end = c::advanceScaleFactorByCosmicTime(bg, a0, dt);
+      const double representation_floor =
+          2.0 * std::numeric_limits<double>::epsilon() * a_end / (a_end - a0);
+      CHUI_REQUIRE(closeRel(bg.cosmicTimeIntervalSi(a0, a_end), dt, 1.0e-10 + representation_floor));
     }
   }
   bool threw = false;

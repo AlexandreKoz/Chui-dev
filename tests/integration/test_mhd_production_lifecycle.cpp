@@ -691,12 +691,17 @@ void testCertifiedFaceFluxImportAndFaceFluxOutput() {
 }  // namespace
 
 int main() {
+#if !COSMOSIM_ENABLE_HDF5
+  // Production contract (runtime_capabilities.cpp): MHD is refused in builds
+  // without HDF5, because restart v26 / snapshot v7 are its only magnetic
+  // persistence authorities. Report SKIP instead of a spurious failure.
+  return 77;
+#else
   testMagnetizedRegridThroughBridge();
   testTwoRefinementsInOnePlan();
   testMagnetizedRegridRejectedOnLowHeadroom();
   testMagneticPatchMigrationCommit();
-#if COSMOSIM_ENABLE_HDF5
   testCertifiedFaceFluxImportAndFaceFluxOutput();
-#endif
   return 0;
+#endif
 }
