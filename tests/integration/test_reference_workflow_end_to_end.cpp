@@ -688,8 +688,16 @@ int main() {
   const std::string original_endpoint = "time_end_code = 0.0102";
   const std::size_t endpoint_pos = endpoint_config.find(original_endpoint);
   assert(endpoint_pos != std::string::npos);
+  // Stabilization II (WP02): the endpoint must fall inside the SECOND step
+  // the scheduler actually takes, not inside 2 x dt_time_code. Since afd75fd
+  // the authoritative scheduler applies the physical limiters before the
+  // caller's dt cap: step 0 is bounded by cosmology_expansion
+  // (dt = 1.48368e-4) and step 1 by gas_cell_hydro_cfl (dt = 4.61904e-5), so
+  // two steps end at 0.0101946 and the former 0.01025 endpoint was
+  // unreachable (the fixture assumed unconstrained 0.0002 steps). 0.01017
+  // lies inside step 1 (0.0101484, 0.0101946), so step 1 is clipped to it.
   endpoint_config.replace(
-      endpoint_pos, original_endpoint.size(), "time_end_code = 0.01025");
+      endpoint_pos, original_endpoint.size(), "time_end_code = 0.01017");
   const cosmosim::core::FrozenConfig endpoint_frozen =
       cosmosim::core::loadFrozenConfigFromString(
           endpoint_config, "test_reference_workflow_endpoint_clip");
@@ -701,8 +709,8 @@ int main() {
               .dt_time_code = 0.0002,
               .write_outputs = false});
   assert(endpoint_report.completed_steps == 2U);
-  assert(std::abs(endpoint_report.final_time_code - 0.01025) < 1.0e-15);
-  assert(endpoint_report.final_time_code <= 0.01025);
+  assert(std::abs(endpoint_report.final_time_code - 0.01017) < 1.0e-15);
+  assert(endpoint_report.final_time_code <= 0.01017);
   const std::string endpoint_events_text =
       readFile(endpoint_report.operational_report_json_path);
   assert(endpoint_events_text.find("\"event_kind\": \"time.endpoint_clip\"") !=

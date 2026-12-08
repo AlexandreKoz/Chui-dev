@@ -347,6 +347,11 @@ double LambdaCdmBackground::eFactor(double scale_factor) const {
   if (!std::isfinite(scale_factor) || !(scale_factor > 0.0)) {
     throw std::invalid_argument("scale_factor must be finite and positive");
   }
+  // Powers of a overflow to +inf for a > ~1e77 (the a^-n terms then vanish,
+  // which is exact in binary64) and underflow for tiny a, where a^-n is
+  // genuinely not representable: that case is reported below as
+  // std::overflow_error (representability), distinct from the
+  // std::invalid_argument domain errors.
   const double a2 = scale_factor * scale_factor;
   const double a3 = a2 * scale_factor;
   const double a4 = a2 * a2;
@@ -362,6 +367,9 @@ double LambdaCdmBackground::eFactor(double scale_factor) const {
     density_sum = (m_omega_gamma0 + m_omega_ur0) / a4 + m_omega_cb0 / a3 +
                   totalMassiveNeutrinoDensityParameter(scale_factor) +
                   m_config.omega_curvature / a2 + m_config.omega_lambda;
+  }
+  if (std::isinf(density_sum) && density_sum > 0.0) {
+    throw std::overflow_error("H(a) is not representable at this scale factor (a^-n overflow)");
   }
   if (!std::isfinite(density_sum) || !(density_sum > 0.0)) {
     throw std::invalid_argument("density sum for H(a) must be finite and positive");
@@ -397,13 +405,27 @@ double LambdaCdmBackground::cosmicTimeIntervalSi(
   const double sign = scale_factor_end > scale_factor_begin ? 1.0 : -1.0;
   const double left = std::min(scale_factor_begin, scale_factor_end);
   const double right = std::max(scale_factor_begin, scale_factor_end);
-  const auto integrand = [this](double scale_factor) {
-    return 1.0 / (scale_factor * hubbleSi(scale_factor));
-  };
-  // Relative target is tightened below double-precision needs of the scheduler.
-  const double estimate = (right - left) * integrand(0.5 * (left + right));
-  const double tolerance = std::max(std::abs(estimate) * 1.0e-11, 1.0e-6);
-  return sign * adaptiveSimpson(integrand, left, right, tolerance);
+  // Stabilization II WP02: integrate in u = ln(a / left),
+  //   dt = da / (a H(a)) = du / H(left e^u),
+  // instead of in a. In a the integrand 1/(a H) spans as many decades as the
+  // interval (a ~ 1e78 after 1e20 s of Lambda domination) and adaptive Simpson
+  // exhausted its depth or overflowed; in u it tends to the constant
+  // 1/(H0 sqrt(Omega_Lambda)) at late times and to a power law at early times.
+  // a(u) = left * exp(u) matches scaleFactorAfterCosmicTimeSi exactly. The
+  // width uses log1p for intervals within a factor 2 (right - left is then
+  // exact by Sterbenz), so short intervals keep full relative precision.
+  const double width = right <= 2.0 * left ? std::log1p((right - left) / left)
+                                           : std::log(right / left);
+  if (!std::isfinite(width) || !(width > 0.0)) {
+    throw std::overflow_error("cosmicTimeIntervalSi: ln(a_end / a_begin) is not representable");
+  }
+  const auto integrand = [this, left](double u) { return 1.0 / hubbleSi(left * std::exp(u)); };
+  // Purely relative target (1e-11 of a midpoint estimate; the integrand is
+  // positive and smooth in u). The former absolute 1e-6 s floor is removed:
+  // it bounded nothing physical and limited short intervals.
+  const double estimate = width * integrand(0.5 * width);
+  const double tolerance = std::abs(estimate) * 1.0e-11;
+  return sign * adaptiveSimpson(integrand, 0.0, width, tolerance);
 }
 
 double LambdaCdmBackground::scaleFactorAfterCosmicTimeSi(
