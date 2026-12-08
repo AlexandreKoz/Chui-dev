@@ -124,6 +124,8 @@ The MPIO `CheckCXXSourceCompiles` result is deliberately invalidated immediately
 
 `COSMOSIM_REQUIRE_PARALLEL_HDF5=ON` turns that capability into a configure-time hard requirement. The production `mpi-hdf5-fftw-debug` and `mpi-hdf5-fftw-release` presets enable it, so they cannot configure successfully against serial HDF5 and later fail during a normal `snapshot_layout=auto` run. `mpi-serial-hdf5-fftw-debug` is the explicitly named compatibility configure surface when sharded output is intentionally being tested.
 
+`COSMOSIM_SELECT_SERIAL_HDF5=ON` (set by `mpi-serial-hdf5-fftw-debug`) makes that compatibility surface actually select a serial provider. Previously every MPI configure preferred the parallel wrapper, so on hosts with both `libhdf5-dev` and `libhdf5-openmpi-dev` installed the "serial" preset silently built and tested Parallel HDF5. With the option on, CHUÍ does not auto-prefer `h5pcc`; it selects `h5cc.serial`/`h5cc` unless `HDF5_ROOT`, `HDF5_DIR` or `HDF5_C_COMPILER_EXECUTABLE` is given explicitly, and configure fails if the selected provider passes the MPIO probe. The option conflicts with `COSMOSIM_REQUIRE_PARALLEL_HDF5=ON`. Reconfigure an existing serial-preset build directory from scratch, because the previously cached wrapper path takes precedence.
+
 ```bash
 cmake --preset hdf5-debug
 cmake --build --preset build-hdf5-debug

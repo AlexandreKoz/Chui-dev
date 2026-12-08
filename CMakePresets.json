@@ -88,7 +88,8 @@
       ],
       "cacheVariables": {
         "COSMOSIM_ENABLE_MPI": "ON",
-        "COSMOSIM_REQUIRE_PARALLEL_HDF5": "OFF"
+        "COSMOSIM_REQUIRE_PARALLEL_HDF5": "OFF",
+        "COSMOSIM_SELECT_SERIAL_HDF5": "ON"
       }
     },
     {
