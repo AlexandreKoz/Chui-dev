@@ -2491,9 +2491,18 @@ class SourceRuntimeImpl final : public SourceRuntime {
         m_sf_gradient_unavailable_cells = 0U;
         m_sf_gradient_coarse_fine_cells = 0U;
         buildOwnedLeafCellMetadata(context);
+        const bool sf_periodic = m_hydro_boundary == core::BoundaryCondition::kPeriodic;
+        // Non-periodic AMR: the physical walls are the faces of the proven
+        // leaf-tiling bounding box (globally reduced by the source-stage
+        // proof; refine/derefine/migration never change that union). The
+        // configured box remains the fallback for undeclared (non-AMR) states.
+        const internal::AmrGeometryAssuranceResult& proven_domain = m_geometry_assurance.lastResult();
+        const bool use_proven_domain = !sf_periodic && proven_domain.declared;
         m_sf_neighbor_index = std::make_unique<internal::StarFormationNeighborIndex>(
-            context.state, m_hydro_boundary == core::BoundaryCondition::kPeriodic, m_box_extent_comoving,
-            m_owned_leaf_mask);
+            context.state, sf_periodic,
+            use_proven_domain ? proven_domain.extent_comoving : m_box_extent_comoving,
+            m_owned_leaf_mask,
+            use_proven_domain ? proven_domain.origin_comoving : std::array<double, 3>{0.0, 0.0, 0.0});
       } catch (...) { neighbor_failure = std::current_exception(); }
       m_mpi_context.rethrowCollectivePreparationFailure(
           neighbor_failure, "star-formation neighbour index preparation");
