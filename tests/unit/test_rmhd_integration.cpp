@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cmath>
+#include <span>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -188,8 +189,8 @@ double gasThermalEnergy(const c::SimulationState& s) {
 }
 
 // Well-conditioned kinetic change: 1/2 m (v1 - v0).(v1 + v0) per cell.
-double kineticChange(const c::SimulationState& s, const std::vector<double>& vx0, const std::vector<double>& vy0,
-                     const std::vector<double>& vz0) {
+double kineticChange(const c::SimulationState& s, std::span<const double> vx0, std::span<const double> vy0,
+                     std::span<const double> vz0) {
   double d = 0.0;
   for (std::size_t row = 0; row < s.cells.size(); ++row) {
     const double dvx = s.gas_cells.velocity_x_peculiar[row] - vx0[row];

@@ -14,6 +14,7 @@
 #include <tuple>
 #include <vector>
 
+#include "cosmosim/hydro/hydro_boundary_conditions.hpp"
 #include "cosmosim/hydro/hydro_cartesian_patch.hpp"
 #include "cosmosim/hydro/hydro_shadow_reference.hpp"
 
