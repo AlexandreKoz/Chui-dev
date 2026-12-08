@@ -665,10 +665,49 @@ struct BoundedMpiTransferPlan {
   std::size_t per_peer_count_limit = 0U;
 };
 
+// LEGACY materialised plan (Pass 13: implemented on BoundedMpiRoundCursor;
+// retained for non-MHD callers - gravity TreePM coupling and the generic MPI
+// gathers - whose retained layout scales with 16 W R bytes). The MHD
+// governed/streaming production transport never builds it.
 [[nodiscard]] BoundedMpiTransferPlan planBoundedMpiTransferRounds(
     std::span<const std::size_t> logical_counts,
     std::size_t mpi_count_limit = static_cast<std::size_t>(std::numeric_limits<int>::max()),
     std::size_t round_count_limit = k_default_mpi_transport_round_bytes);
+
+// Pass 13 (M12-01): ON-DEMAND round layout. Round r of a bounded transfer
+// is a pure function of (logical counts, per-peer limit L, r):
+//   offset_p(r) = min(c_p, r L),  count_p(r) = min(L, c_p - offset_p(r)),
+//   displacement_p(r) = sum_{q<p} count_q(r),
+// with L = min(mpi_count_limit, floor(round_count_limit / W)). The cursor
+// keeps ONE reusable layout (W ints counts, W ints displacements, W size_t
+// logical offsets) and regenerates it per round, so its storage is
+//   storageBytes(W) = W (2 sizeof(int) + sizeof(size_t)) = 16 W bytes
+// independently of the number of rounds R. Round aggregates are
+// non-increasing in r, so the largest round is round 0:
+//   maxRoundCount = sum_p min(L, c_p) <= round_count_limit.
+// The logical counts are caller-owned and must outlive the cursor's use.
+class BoundedMpiRoundCursor {
+ public:
+  void reset(std::span<const std::size_t> logical_counts,
+             std::size_t mpi_count_limit = static_cast<std::size_t>(std::numeric_limits<int>::max()),
+             std::size_t round_count_limit = k_default_mpi_transport_round_bytes);
+  [[nodiscard]] std::size_t roundCount() const noexcept { return m_round_count; }
+  [[nodiscard]] std::size_t maxRoundCount() const noexcept { return m_max_round_count; }
+  [[nodiscard]] std::size_t perPeerCountLimit() const noexcept { return m_per_peer_limit; }
+  [[nodiscard]] std::size_t logicalTotalCount() const noexcept { return m_logical_total; }
+  // Regenerates the reusable layout for `round` (rounds >= roundCount() give
+  // the all-zero layout used by ranks that finished early). No allocation.
+  const BoundedMpiRoundLayout& layout(std::size_t round);
+  [[nodiscard]] static std::uint64_t storageBytes(std::size_t peers);
+
+ private:
+  std::span<const std::size_t> m_counts;
+  BoundedMpiRoundLayout m_layout;
+  std::size_t m_round_count = 0U;
+  std::size_t m_max_round_count = 0U;
+  std::size_t m_per_peer_limit = 0U;
+  std::size_t m_logical_total = 0U;
+};
 
 // Production uses the conservative internal round bound above. Test-enabled
 // builds may override it through a test-only environment seam so MPI
@@ -702,6 +741,9 @@ struct GovernedAlltoallOptions {
   // Communication bytes the caller holds live across this exchange beyond
   // send_payloads (retained plans, other directions); enters L.
   std::uint64_t coexisting_bytes = 0U;
+  // Pass 13: consumer-owned staging that is live while fragments are
+  // consumed (per-peer decoders, partial-item staging); enters L.
+  std::uint64_t consumer_staging_bytes = 0U;
   std::string_view owner = "parallel.governed_alltoall";
 };
 
@@ -735,6 +777,28 @@ std::uint64_t exchangeStreamingAlltoallBytes(
     const std::vector<std::vector<std::uint8_t>>& send_payloads,
     const GovernedAlltoallOptions& options,
     const AlltoallFragmentConsumer& consumer);
+
+// Pass 13 (M12-01/M07-06): streaming exchange over a caller-owned SEND VIEW
+// (one span per destination rank; the same span may be repeated, so an
+// identical payload for every peer is never copied W-1 times). Production
+// MHD path. Live set accounted (and capped) on every rank:
+//   L = sum_p |send_p| + coexisting + consumer_staging
+//       + max send round + max recv round                (<= 2 x round limit)
+//       + 4 W 8 B counts + 2 storageBytes(W) cursors.
+// Only the transport-owned part (round buffers, counts, cursors) is reserved
+// against options.governor; the caller owns and governs the send payloads
+// and its consumer staging. Admission precedes every transport allocation
+// (the 64-bit count arrays are admitted before the count exchange).
+std::uint64_t exchangeStreamingAlltoallSpans(
+    const MpiContext& mpi_context,
+    std::span<const std::span<const std::uint8_t>> send_view,
+    const GovernedAlltoallOptions& options,
+    const AlltoallFragmentConsumer& consumer);
+
+// Transport-owned resident bytes of one streaming exchange (round buffers +
+// counts + cursors) for the given world size and round aggregates.
+[[nodiscard]] std::uint64_t streamingAlltoallTransportBytes(
+    std::size_t world, std::uint64_t max_send_round, std::uint64_t max_recv_round);
 
 
 enum class LocalIndexResidency : std::uint8_t {

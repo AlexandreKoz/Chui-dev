@@ -1186,6 +1186,10 @@ if(COSMOSIM_ENABLE_TESTS)
     # Pass 05 (M05-02/M05-03, G06; NOT_RUN): real-MPI synchronized MHD level
     # stepper over the production bounded all-to-all, 1/2/4 ranks (unequal
     # ownership, zero-work rank, bounded rounds, stale epoch, one-rank fault).
+    # Pass 13 (M07-06/M12-03; NOT_RUN): production streaming halo path with a
+    # 64 KiB budget below one ghost slab (plane fragments decoded into the
+    # import buffer, bitwise vs serial) and agreed in-collective consumer
+    # failures.
     add_executable(test_integration_mhd_level_stepper_mpi
       tests/integration/test_mhd_level_stepper_mpi.cpp)
     target_link_libraries(test_integration_mhd_level_stepper_mpi PRIVATE cosmosim_mhd cosmosim_parallel)
@@ -1199,6 +1203,9 @@ if(COSMOSIM_ENABLE_TESTS)
     endforeach()
     # Pass 11 (M10-01/M10-05): governed + streaming bounded all-to-all
     # (cap, asymmetric headroom, agreed consumer failure, zero-work rank).
+    # Pass 13 (M12-01/M10-05/M12-03): span streaming of one shared payload,
+    # growing messages at fixed capacity, asymmetric consumer staging,
+    # one-rank pre/post-count seams, lease release on every exit.
     # SOURCE ONLY - NOT RUN.
     add_executable(test_integration_governed_alltoall_mpi
       tests/integration/test_governed_alltoall_mpi.cpp)

@@ -310,27 +310,31 @@ std::vector<std::uint8_t> MpiContext::gatherBytesToRoot(
       throw std::runtime_error("gatherBytesToRoot count Allgather failed");
     }
 
-    BoundedMpiTransferPlan plan;
+    // Pass 13 (M12-01): on-demand round layouts (O(W) cursor) instead of a
+    // materialised plan whose retained layout scaled with the round count.
+    std::vector<std::size_t> logical_counts;
+    std::vector<std::size_t> logical_displacements;
+    BoundedMpiRoundCursor cursor;
     std::vector<std::uint8_t> gathered;
     std::vector<std::uint8_t> round_receive_buffer;
     local_failure = nullptr;
     try {
-      std::vector<std::size_t> logical_counts(counts64.size(), 0U);
+      logical_counts.assign(counts64.size(), 0U);
+      logical_displacements.assign(counts64.size(), 0U);
       for (std::size_t rank = 0; rank < counts64.size(); ++rank) {
         logical_counts[rank] = core::checkedIntegralNarrow<std::size_t>(
             counts64[rank], "gatherBytesToRoot received byte count");
       }
-      plan = planBoundedMpiTransferRounds(
+      cursor.reset(
           logical_counts,
           static_cast<std::size_t>(std::numeric_limits<int>::max()),
           mpiTransportRoundLimitBytes());
+      for (std::size_t rank = 1; rank < logical_counts.size(); ++rank) {
+        logical_displacements[rank] = logical_displacements[rank - 1U] + logical_counts[rank - 1U];
+      }
       if (m_world_rank == root_rank) {
-        gathered.resize(plan.logical_total_count);
-        std::size_t maximum_round_count = 0U;
-        for (const auto& round : plan.rounds) {
-          maximum_round_count = std::max(maximum_round_count, round.round_count);
-        }
-        round_receive_buffer.resize(maximum_round_count);
+        gathered.resize(cursor.logicalTotalCount());
+        round_receive_buffer.resize(cursor.maxRoundCount());
       }
       injectMpiTestFault(*this, "gather_post_count");
     } catch (...) {
@@ -339,7 +343,8 @@ std::vector<std::uint8_t> MpiContext::gatherBytesToRoot(
     rethrowCollectivePreparationFailure(
         local_failure, "gatherBytesToRoot payload preparation");
 
-    for (const BoundedMpiRoundLayout& round : plan.rounds) {
+    for (std::size_t round_index = 0; round_index < cursor.roundCount(); ++round_index) {
+      const BoundedMpiRoundLayout& round = cursor.layout(round_index);
       const std::size_t local_rank = static_cast<std::size_t>(m_world_rank);
       const int send_count = round.counts[local_rank];
       const std::size_t local_offset = round.logical_offsets[local_rank];
@@ -366,7 +371,7 @@ std::vector<std::uint8_t> MpiContext::gatherBytesToRoot(
           // The planner checked the logical prefix and every consumed peer offset
           // before any payload round, so this addition cannot overflow here.
           const std::size_t destination_offset =
-              plan.logical_displacements[rank] + round.logical_offsets[rank];
+              logical_displacements[rank] + round.logical_offsets[rank];
           std::memcpy(
               gathered.data() + destination_offset,
               round_receive_buffer.data() +
@@ -473,26 +478,30 @@ std::vector<std::uint8_t> MpiContext::allgatherBytesBounded(
       throw std::runtime_error("allgatherBytesBounded count Allgather failed");
     }
 
-    BoundedMpiTransferPlan plan;
+    // Pass 13 (M12-01): on-demand round layouts (O(W) cursor) instead of a
+    // materialised plan whose retained layout scaled with the round count.
+    std::vector<std::size_t> logical_counts;
+    std::vector<std::size_t> logical_displacements;
+    BoundedMpiRoundCursor cursor;
     std::vector<std::uint8_t> gathered;
     std::vector<std::uint8_t> round_receive_buffer;
     local_failure = nullptr;
     try {
-      std::vector<std::size_t> logical_counts(counts64.size(), 0U);
+      logical_counts.assign(counts64.size(), 0U);
+      logical_displacements.assign(counts64.size(), 0U);
       for (std::size_t rank = 0; rank < counts64.size(); ++rank) {
         logical_counts[rank] = core::checkedIntegralNarrow<std::size_t>(
             counts64[rank], "allgatherBytesBounded received byte count");
       }
-      plan = planBoundedMpiTransferRounds(
+      cursor.reset(
           logical_counts,
           static_cast<std::size_t>(std::numeric_limits<int>::max()),
           mpiTransportRoundLimitBytes());
-      gathered.resize(plan.logical_total_count);
-      std::size_t maximum_round_count = 0U;
-      for (const auto& round : plan.rounds) {
-        maximum_round_count = std::max(maximum_round_count, round.round_count);
+      for (std::size_t rank = 1; rank < logical_counts.size(); ++rank) {
+        logical_displacements[rank] = logical_displacements[rank - 1U] + logical_counts[rank - 1U];
       }
-      round_receive_buffer.resize(maximum_round_count);
+      gathered.resize(cursor.logicalTotalCount());
+      round_receive_buffer.resize(cursor.maxRoundCount());
       injectMpiTestFault(*this, "allgather_post_count");
     } catch (...) {
       local_failure = std::current_exception();
@@ -500,7 +509,8 @@ std::vector<std::uint8_t> MpiContext::allgatherBytesBounded(
     rethrowCollectivePreparationFailure(
         local_failure, "allgatherBytesBounded payload preparation");
 
-    for (const BoundedMpiRoundLayout& round : plan.rounds) {
+    for (std::size_t round_index = 0; round_index < cursor.roundCount(); ++round_index) {
+      const BoundedMpiRoundLayout& round = cursor.layout(round_index);
       const std::size_t local_rank = static_cast<std::size_t>(m_world_rank);
       const int send_count = round.counts[local_rank];
       const std::uint8_t* send_pointer = send_count == 0
@@ -521,7 +531,7 @@ std::vector<std::uint8_t> MpiContext::allgatherBytesBounded(
         // The planner checked the logical prefix and every consumed peer offset
         // before any payload round, so this addition cannot overflow here.
         const std::size_t destination_offset =
-            plan.logical_displacements[rank] + round.logical_offsets[rank];
+            logical_displacements[rank] + round.logical_offsets[rank];
         std::memcpy(
             gathered.data() + destination_offset,
             round_receive_buffer.data() +

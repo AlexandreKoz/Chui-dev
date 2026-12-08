@@ -380,6 +380,9 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
   m_send_bytes.resize(world);
   m_send_value_counts.assign(world, 0U);
   m_peer_cursor.assign(world, 0U);
+  // Pass 13: O(W) streaming receive metadata (retained; no per-round growth).
+  m_send_view.assign(world, std::span<const std::uint8_t>{});
+  m_peer_decoders.assign(world, PeerDecoder{});
 }
 
 std::span<double> MhdLevelStepper::faceLane(PatchRuntime& patch, std::size_t axis) noexcept {
@@ -483,16 +486,16 @@ std::uint64_t MhdLevelStepper::exchangeRoundKey(std::uint64_t phase_id) noexcept
 // ---------------------------------------------------------------------------
 //
 // Round model (this rank, one round, CHUI-MHD-PERF 8.1 / MP03). For every
-// item this rank sends or receives across ranks, 2 x 8 x values bytes: the
-// wire copy (send staging, or the transport's received payload) plus the
-// bounded all-to-all round buffer of the same bytes inside the transport
-// (parallel::exchangeBoundedAlltoallBytes copies each payload once into its
-// round buffer). Per round, a fixed overhead per peer: header words on the
-// send and receive side, each staged twice (wire + round buffer), plus the
-// transport's per-peer count/layout metadata (k_transport_metadata_bytes).
-// The receiver unpacks item by item through m_exchange_scratch (batch
-// scratch, already charged to the MP02 plan), never through a second
-// per-peer double mirror. MPI-library internal buffers are opaque and belong
+// item this rank sends or receives across ranks, 2 x 8 x values bytes: on the
+// send side the wire staging plus its share of the transport's send round
+// buffer; on the receive side the transport's receive round buffer plus at
+// most one staged copy (Pass 13: halo values are decoded straight into the
+// import buffer and need none; unordered items need one item of scratch;
+// ordered items are staged per source). Per round, a fixed overhead per
+// peer (384 B) bounding the header words on both sides, the transport's
+// count/cursor layout and the streaming decoder + send-view metadata. The
+// streaming transport (parallel::exchangeStreamingAlltoallSpans) never
+// materialises a received payload. MPI-library internal buffers are opaque and belong
 // to the governor's external_runtime_reserve_bytes, not to this model.
 
 namespace {
@@ -544,6 +547,12 @@ MhdLevelStepper::RoundKey MhdLevelStepper::roundKey(std::uint64_t list_key,
   key[0] = item.dst;
   if (list_key == 1U) {
     key[2] = item.ordinal;  // halo: planHalo order of the destination
+    // Pass 13 (M07-06): fragment sub-key. Fragments of one halo item are
+    // emitted outer-axis first, so (lo[2], lo[1], lo[0]) is strictly
+    // increasing across them and round boundaries may fall between them.
+    key[3] = orderedInt(item.dst_box.lo[2]);
+    key[4] = orderedInt(item.dst_box.lo[1]);
+    key[5] = orderedInt(item.dst_box.lo[0]);
     return key;
   }
   // Reconciliation / cross-level lists: exactly the finalizeItemLists order
@@ -558,6 +567,18 @@ MhdLevelStepper::RoundKey MhdLevelStepper::roundKey(std::uint64_t list_key,
 }
 
 void MhdLevelStepper::planExchangeRounds() {
+  // Pass 13 (M12-01): incremental per-source parser of the streamed round
+  // proposals (no received proposal payload is materialised).
+  struct ProposalParser {
+    RoundKey key{};
+    std::array<std::uint8_t, sizeof(std::uint64_t)> carry{};
+    std::uint32_t carry_bytes = 0U;
+    std::uint32_t key_word = 0U;
+    std::uint32_t state = 0U;  // 0 list count, 1 key count, 2 key words, 3 complete
+    std::uint64_t logical_bytes = 0U;
+    std::uint64_t list = 0U;
+    std::uint64_t keys_left = 0U;
+  };
   m_exchange_rounds_ready = false;
   const int world = m_transport->size();
   const int me = m_transport->rank();
@@ -650,27 +671,36 @@ void MhdLevelStepper::planExchangeRounds() {
     std::uint64_t bytes = core::checkedMemoryBytesMultiply(local_proposal_keys, k_round_key_bytes,
                                                            "round proposals");
     bytes = core::checkedMemoryBytesAdd(bytes, local_payload, "round flat payload");
+    // Pass 13 (M12-01): the flat payload is sent to every peer through one
+    // shared send view (no per-peer copies) and received proposals are
+    // parsed incrementally into the merge lists (no received copies); the
+    // per-peer parser and view metadata replace both former terms.
+    const auto world_u = static_cast<std::uint64_t>(world);
     bytes = core::checkedMemoryBytesAdd(
-        bytes, core::checkedMemoryBytesMultiply(peers, local_payload, "round send"), "round send");
+        bytes,
+        core::checkedMemoryBytesMultiply(
+            world_u, sizeof(ProposalParser) + sizeof(std::span<const std::uint8_t>), "round parsers"),
+        "round parsers");
     bytes = core::checkedMemoryBytesAdd(
-        bytes, core::checkedMemoryBytesMultiply(peers, max_payload, "round receive"), "round receive");
+        bytes, core::checkedMemoryBytesMultiply(lists.size(), sizeof(std::uint64_t), "round outstanding"),
+        "round outstanding");
     bytes = core::checkedMemoryBytesAdd(
         bytes, core::checkedMemoryBytesMultiply(merged_keys, k_round_key_bytes, "round merge"),
         "round merge");
-    // Pass 11 (M10-05): the MP03 check is applied to the COMPLETE
-    // simultaneously live planning set (proposals + flat payload + every
-    // outgoing copy + every incoming copy + merge growth) plus the
-    // transport's own round staging and the communication bytes this
-    // stepper already holds (retained rounds of a previous plan, wire
-    // staging), not to local_payload * world.
+    (void)max_peer_keys;
+    // Pass 11 (M10-05), Pass 13: the MP03 check is applied to the COMPLETE
+    // simultaneously live planning set (proposals + one flat payload +
+    // parsers + merge growth) plus the transport's own round staging and the
+    // communication bytes this stepper already holds (retained rounds of a
+    // previous plan, wire staging).
     const std::uint64_t live_set = core::checkedMemoryBytesAdd(
         core::checkedMemoryBytesAdd(bytes, m_config.transport_staging_bytes, "round live set"),
         communicationCapacityBytes(), "round live set");
     if (world > 1 && live_set > m_config.comm_budget_bytes) {
       MhdFailureContext context = makeContext(
           "mhd_level_exchange",
-          "exchange round planning live set (proposals, flat payload, all send and receive "
-          "copies, merge, transport staging) exceeds the per-rank communication budget (MP03)");
+          "exchange round planning live set (proposals, flat payload, parsers, merge, transport "
+          "staging) exceeds the per-rank communication budget (MP03)");
       context.requested_bytes = live_set;
       context.safe_limit_bytes = m_config.comm_budget_bytes;
       throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(context));
@@ -705,9 +735,12 @@ void MhdLevelStepper::planExchangeRounds() {
     m_exchange_rounds_ready = true;
     return;
   }
-  // (2) Local, fallible: identical proposal payload for every peer, bounded by
-  // the communication budget (all of it is live during the collective).
-  std::vector<std::vector<std::uint8_t>> send;
+  // (2) Local, fallible: ONE flat proposal payload, shared by every peer
+  // through the send view (Pass 13: no W-1 identical copies).
+  std::vector<std::uint64_t> flat;
+  std::vector<std::span<const std::uint8_t>> send_view;
+  std::vector<ProposalParser> parsers;
+  std::vector<std::uint64_t> outstanding;
   failure = nullptr;
   try {
     injectFault("rounds.staging");
@@ -721,7 +754,6 @@ void MhdLevelStepper::planExchangeRounds() {
                      makeContext("mhd_level_exchange",
                                  "round proposal payload differs from its admitted size"));
     }
-    std::vector<std::uint64_t> flat;
     flat.reserve(static_cast<std::size_t>(words));
     flat.push_back(proposals.size());
     for (const std::vector<RoundKey>& list : proposals) {
@@ -730,74 +762,131 @@ void MhdLevelStepper::planExchangeRounds() {
         flat.insert(flat.end(), key.begin(), key.end());
       }
     }
-    send.resize(static_cast<std::size_t>(world));
+    const std::span<const std::uint8_t> shared(reinterpret_cast<const std::uint8_t*>(flat.data()),
+                                               static_cast<std::size_t>(payload));
+    send_view.assign(static_cast<std::size_t>(world), std::span<const std::uint8_t>{});
     for (int rank = 0; rank < world; ++rank) {
-      if (rank == me) {
-        continue;
+      if (rank != me) {
+        send_view[static_cast<std::size_t>(rank)] = shared;
       }
-      std::vector<std::uint8_t>& bytes = send[static_cast<std::size_t>(rank)];
-      bytes.resize(static_cast<std::size_t>(payload));
-      std::memcpy(bytes.data(), flat.data(), static_cast<std::size_t>(payload));
     }
+    parsers.assign(static_cast<std::size_t>(world), ProposalParser{});
+    outstanding.assign(proposals.size(), 0U);
   } catch (...) {
     failure = std::current_exception();
   }
   agree(failure, "exchange round planning (proposal staging)");
-  std::vector<std::vector<std::uint8_t>> received = m_transport->exchange(send);
-  send.clear();
-  // (3) Local, fallible: parse, union, final per-rank round model.
-  std::vector<std::pair<std::uint64_t, ExchangeRounds>> planned;
-  std::uint64_t local_max_item_all = 0U;
+  // (3) Streaming exchange; proposals are parsed word by word per source and
+  // appended to the merge lists (order is irrelevant: sorted + uniqued next).
+  const std::uint64_t max_keys_per_list = max_payload / k_round_key_bytes;
+  const auto parse_word = [&](ProposalParser& parser, std::uint64_t value) {
+    const auto fail = [&](const char* detail) {
+      throw MhdError(MhdErrorCode::kMpiEpochMismatch, makeContext("mhd_level_exchange", detail));
+    };
+    const auto next_list = [&]() {
+      ++parser.list;
+      parser.state = parser.list == proposals.size() ? 3U : 1U;
+    };
+    switch (parser.state) {
+      case 0U:
+        if (value != proposals.size()) {
+          fail("peer planned a different exchange list set");
+        }
+        parser.list = 0U;
+        parser.state = proposals.empty() ? 3U : 1U;
+        break;
+      case 1U: {
+        if (value > max_keys_per_list) {
+          fail("corrupt round proposal count");
+        }
+        const auto l = static_cast<std::size_t>(parser.list);
+        // Exact growth inside the admitted merge bound: capacity always
+        // covers every key promised so far (no doubling slack).
+        outstanding[l] += value;
+        proposals[l].reserve(proposals[l].size() + static_cast<std::size_t>(outstanding[l]));
+        parser.keys_left = value;
+        parser.key_word = 0U;
+        if (value == 0U) {
+          next_list();
+        } else {
+          parser.state = 2U;
+        }
+        break;
+      }
+      case 2U: {
+        parser.key[parser.key_word++] = value;
+        if (parser.key_word == k_round_key_words) {
+          const auto l = static_cast<std::size_t>(parser.list);
+          proposals[l].push_back(parser.key);
+          --outstanding[l];
+          parser.key_word = 0U;
+          if (--parser.keys_left == 0U) {
+            next_list();
+          }
+        }
+        break;
+      }
+      default:
+        fail("trailing round proposal bytes");
+    }
+  };
+  const MhdFragmentConsumer consumer = [&](std::size_t source, std::size_t offset,
+                                           std::span<const std::uint8_t> fragment) {
+    if (source >= parsers.size() || static_cast<int>(source) == me) {
+      throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                     makeContext("mhd_level_exchange", "proposal fragment from an invalid rank"));
+    }
+    ProposalParser& parser = parsers[source];
+    if (offset != parser.logical_bytes) {
+      throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                     makeContext("mhd_level_exchange", "out-of-order round proposal fragment"));
+    }
+    if (parser.logical_bytes == 0U) {
+      injectFault("rounds.consume");  // test seam: consumer failure mid-collective
+    }
+    parser.logical_bytes += fragment.size();
+    std::size_t pos = 0U;
+    while (pos < fragment.size()) {
+      const std::size_t take =
+          std::min<std::size_t>(sizeof(std::uint64_t) - parser.carry_bytes, fragment.size() - pos);
+      std::memcpy(parser.carry.data() + parser.carry_bytes, fragment.data() + pos, take);
+      parser.carry_bytes += static_cast<std::uint32_t>(take);
+      pos += take;
+      if (parser.carry_bytes == sizeof(std::uint64_t)) {
+        std::uint64_t value = 0U;
+        std::memcpy(&value, parser.carry.data(), sizeof(value));
+        parser.carry_bytes = 0U;
+        parse_word(parser, value);
+      }
+    }
+  };
   failure = nullptr;
   try {
+    MhdStreamingExchangeLimits limits{};
+    limits.communication_cap_bytes = m_config.comm_budget_bytes;
+    limits.coexisting_bytes = core::checkedMemoryBytesAdd(
+        planning_reservation.bytes() > local_payload ? planning_reservation.bytes() - local_payload : 0U,
+        communicationCapacityBytes(), "round planning coexisting");
+    m_transport->exchangeStreaming(send_view, limits, consumer);
+  } catch (...) {
+    failure = std::current_exception();  // agreed by the transport on every rank
+  }
+  send_view.clear();
+  // (4) Local, fallible: completeness, union, final per-rank round model.
+  std::vector<std::pair<std::uint64_t, ExchangeRounds>> planned;
+  std::uint64_t local_max_item_all = 0U;
+  try {
+    if (failure != nullptr) {
+      std::rethrow_exception(failure);  // keep the agreed transport failure
+    }
     injectFault("rounds.union");
-    if (received.size() != static_cast<std::size_t>(world)) {
-      throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                     makeContext("mhd_level_exchange", "transport returned a wrong rank count"));
-    }
     for (int rank = 0; rank < world; ++rank) {
-      if (rank == me) {
-        continue;
-      }
-      const std::vector<std::uint8_t>& bytes = received[static_cast<std::size_t>(rank)];
-      std::size_t cursor = 0U;
-      const auto word = [&]() {
-        if (cursor + sizeof(std::uint64_t) > bytes.size()) {
-          throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                         makeContext("mhd_level_exchange", "truncated round proposal payload"));
-        }
-        std::uint64_t value = 0U;
-        std::memcpy(&value, bytes.data() + cursor, sizeof(value));
-        cursor += sizeof(value);
-        return value;
-      };
-      if (word() != proposals.size()) {
+      const ProposalParser& parser = parsers[static_cast<std::size_t>(rank)];
+      if (rank != me && (parser.state != 3U || parser.carry_bytes != 0U)) {
         throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                       makeContext("mhd_level_exchange",
-                                   "peer planned a different exchange list set"));
-      }
-      for (std::size_t l = 0; l < proposals.size(); ++l) {
-        const std::uint64_t count = word();
-        if (count > bytes.size() / k_round_key_bytes) {
-          throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                         makeContext("mhd_level_exchange", "corrupt round proposal count"));
-        }
-        // Exact growth inside the admitted merge bound (no doubling slack).
-        proposals[l].reserve(proposals[l].size() + static_cast<std::size_t>(count));
-        for (std::uint64_t k = 0; k < count; ++k) {
-          RoundKey key{};
-          for (std::uint64_t& value : key) {
-            value = word();
-          }
-          proposals[l].push_back(key);
-        }
-      }
-      if (cursor != bytes.size()) {
-        throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                       makeContext("mhd_level_exchange", "trailing round proposal bytes"));
+                       makeContext("mhd_level_exchange", "truncated round proposal payload"));
       }
     }
-    received.clear();
     planned.reserve(lists.size());
     for (std::size_t l = 0; l < lists.size(); ++l) {
       ExchangeRounds rounds{};
@@ -879,6 +968,10 @@ const MhdLevelStepper::ExchangeRounds& MhdLevelStepper::roundsFor(std::uint64_t 
 std::uint64_t MhdLevelStepper::communicationCapacityBytes() const noexcept {
   std::uint64_t bytes = (m_send_value_counts.capacity() + m_peer_cursor.capacity()) *
       sizeof(std::uint64_t) + m_send_bytes.capacity() * sizeof(std::vector<std::uint8_t>);
+  // Pass 13: streaming receive metadata and per-round receive staging.
+  bytes += m_send_view.capacity() * sizeof(std::span<const std::uint8_t>) +
+      m_peer_decoders.capacity() * sizeof(PeerDecoder) +
+      m_receive_staging.capacity() * sizeof(double);
   for (const std::vector<std::uint8_t>& buffer : m_send_bytes) {
     bytes += buffer.capacity();
   }
@@ -889,13 +982,13 @@ std::uint64_t MhdLevelStepper::communicationCapacityBytes() const noexcept {
   return bytes;
 }
 
-template <class Packer, class Applier>
+template <class Packer, class Applier, class Direct>
 void MhdLevelStepper::runItems(std::uint64_t phase_id, std::span<const Item> items, Packer&& pack,
-                               Applier&& apply, bool remote_only) {
+                               Applier&& apply, Direct&& direct, bool remote_only) {
   ++m_exchange_phases;
   if (m_transport->size() <= 1) {
     const std::uint64_t phase_word = (phase_id << 32U) ^ (m_phase_counter++ & 0xFFFFFFFFULL);
-    runItemsRound(phase_word, items, pack, apply, remote_only);
+    runItemsRound(phase_word, items, pack, apply, direct, remote_only);
     ++m_exchange_round_count;
     return;
   }
@@ -915,49 +1008,167 @@ void MhdLevelStepper::runItems(std::uint64_t phase_id, std::span<const Item> ite
     // Every rank executes the same round sequence (identical partition), so
     // the phase word and the collective exchange count stay aligned.
     const std::uint64_t phase_word = (phase_id << 32U) ^ (m_phase_counter++ & 0xFFFFFFFFULL);
-    runItemsRound(phase_word, items.subspan(begin, end - begin), pack, apply, remote_only);
+    runItemsRound(phase_word, items.subspan(begin, end - begin), pack, apply, direct, remote_only);
     ++m_exchange_round_count;
     begin = end;
   }
 }
 
-template <class Packer, class Applier>
+namespace {
+void releaseThenReserveExactValues(std::vector<double>& buffer, std::size_t values) {
+  if (buffer.capacity() != values) {
+    std::vector<double>().swap(buffer);  // old and new capacity never coexist
+    if (values != 0U) {
+      buffer.reserve(values);
+    }
+  }
+  buffer.resize(values);
+}
+}  // namespace
+
+// Pass 13 (M12-01/M07-06/M12-03): one exchange round over the bounded
+// STREAMING transport. Sequence (identical on every rank):
+//   [agree "exchange packing": receiver plan + send sizes (no allocation),
+//    round live-set check against the communication lease, THEN exact send
+//    buffers + receive staging, packing]
+//   -> transport.exchangeStreaming (fragments decoded incrementally; a
+//      consumer failure on any rank is agreed by the transport)
+//   -> [agree "exchange receive": per-source completeness]
+//   -> [agree "exchange apply": list-order pass for local and ORDERED items].
+// Remote values are never materialised as payloads: halo values are decoded
+// straight into the destination's governed import buffer, unordered items
+// are applied from a one-item per-source scratch as soon as complete, and
+// ordered items (overlapping destinations/footprints) are staged per source
+// and applied in list order, so every result bit equals the list-order
+// application. Only candidate stage/import storage is touched; the interval
+// rollback guard restores canonical state on any failure.
+template <class Packer, class Applier, class Direct>
 void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const Item> items,
-                                    Packer&& pack, Applier&& apply, bool remote_only) {
+                                    Packer&& pack, Applier&& apply, Direct&& direct,
+                                    bool remote_only) {
   const int world = m_transport->size();
   const int me = m_transport->rank();
   constexpr std::size_t k_header_bytes = k_header_words * sizeof(std::uint64_t);
-  std::vector<std::vector<std::uint8_t>> received;
-  std::uint64_t staged_send_bytes = 0U;
+  static_assert(k_header_bytes == sizeof(PeerDecoder::header));
+  const auto receives_from = [&](const Item& item, std::size_t rank) {
+    const TopoPatch& src = m_topo[item.src];
+    return m_topo[item.dst].local != k_npos && src.local == k_npos &&
+        static_cast<std::size_t>(src.owner_rank) == rank;
+  };
+  const auto epoch_failure = [&](std::string detail, std::size_t rank) {
+    MhdFailureContext context = makeContext("mhd_level_exchange", std::move(detail));
+    context.rank = static_cast<std::int64_t>(rank);
+    return MhdError(MhdErrorCode::kMpiEpochMismatch, std::move(context));
+  };
   if (world > 1) {
     std::exception_ptr failure;
     try {
       injectFault("exchange.packing");
+      // (a) Sizes only: send values per destination rank, receiver plan per
+      // source (expected values, ordered-region and scratch extents).
       std::fill(m_send_value_counts.begin(), m_send_value_counts.end(), 0U);
-      for (const Item& item : items) {
-        if (m_topo[item.src].local == k_npos || m_topo[item.dst].owner_rank == me) {
-          continue;
-        }
-        m_send_value_counts[static_cast<std::size_t>(m_topo[item.dst].owner_rank)] +=
-            itemValueCount(item);
+      for (PeerDecoder& decoder : m_peer_decoders) {
+        decoder = PeerDecoder{};
       }
-      // Pass 09 (M07-06): release EVERY obsolete peer buffer before any new
-      // one is reserved, so old and new capacities of different peers never
-      // coexist during a round transition.
+      for (const Item& item : items) {
+        const TopoPatch& src = m_topo[item.src];
+        const TopoPatch& dst = m_topo[item.dst];
+        const std::size_t count = itemValueCount(item);
+        if (src.local != k_npos && dst.owner_rank != me) {
+          m_send_value_counts[static_cast<std::size_t>(dst.owner_rank)] += count;
+        }
+        if (dst.local != k_npos && src.local == k_npos) {
+          PeerDecoder& decoder = m_peer_decoders[static_cast<std::size_t>(src.owner_rank)];
+          decoder.expected_values += count;
+          if (direct(item) == nullptr) {
+            if (item.ordered != 0U) {
+              decoder.ordered_cursor += count;  // ordered extent (sizing pass)
+            } else {
+              decoder.scratch_values = std::max<std::uint64_t>(decoder.scratch_values, count);
+            }
+          }
+        }
+      }
+      std::uint64_t staging_values = 0U;
+      std::uint64_t recv_wire = 0U;
+      for (PeerDecoder& decoder : m_peer_decoders) {
+        decoder.ordered_base = staging_values;
+        staging_values = core::checkedMemoryBytesAdd(staging_values, decoder.ordered_cursor,
+                                                     "MHD receive staging");
+        decoder.ordered_cursor = decoder.ordered_base;
+        decoder.ordered_read = decoder.ordered_base;
+        decoder.scratch_base = staging_values;
+        staging_values = core::checkedMemoryBytesAdd(staging_values, decoder.scratch_values,
+                                                     "MHD receive staging");
+        if (decoder.expected_values != 0U) {
+          recv_wire = core::checkedMemoryBytesAdd(
+              recv_wire,
+              core::checkedMemoryBytesAdd(
+                  k_header_bytes,
+                  core::checkedMemoryBytesMultiply(decoder.expected_values, sizeof(double),
+                                                   "MHD receive wire"),
+                  "MHD receive wire"),
+              "MHD receive wire");
+        }
+      }
       const auto need = [&](std::size_t rank) -> std::size_t {
         const std::uint64_t values = static_cast<int>(rank) == me ? 0U : m_send_value_counts[rank];
         return values == 0U ? 0U : static_cast<std::size_t>(k_header_bytes + values * sizeof(double));
       };
+      std::uint64_t sent_wire = 0U;
+      for (std::size_t rank = 0; rank < m_send_bytes.size(); ++rank) {
+        sent_wire = core::checkedMemoryBytesAdd(sent_wire, need(rank), "MHD send wire");
+      }
+      // (b) Complete round live set BEFORE any allocation of this round:
+      // exact send staging + receive staging + transport round buffers and
+      // O(W) layout (bounded by the transport's own staging bound) + decoder
+      // / view metadata + per-peer overhead.
+      const auto peers = static_cast<std::uint64_t>(world);
+      std::uint64_t transport = core::checkedMemoryBytesAdd(
+          core::checkedMemoryBytesAdd(sent_wire, recv_wire, "MHD transport rounds"),
+          core::checkedMemoryBytesMultiply(peers, 2U * sizeof(std::size_t) + 2U * (2U * sizeof(int) + sizeof(std::size_t)),
+                                           "MHD transport layout"),
+          "MHD transport rounds");
+      if (m_config.transport_staging_bytes != 0U) {
+        transport = std::min(transport, m_config.transport_staging_bytes);
+      }
+      const std::uint64_t metadata =
+          m_peer_decoders.capacity() * sizeof(PeerDecoder) +
+          m_send_view.capacity() * sizeof(std::span<const std::uint8_t>);
+      std::uint64_t peak = core::checkedMemoryBytesAdd(
+          sent_wire,
+          core::checkedMemoryBytesMultiply(staging_values, sizeof(double), "MHD receive staging"),
+          "MHD round live set");
+      peak = core::checkedMemoryBytesAdd(peak, transport, "MHD round live set");
+      peak = core::checkedMemoryBytesAdd(peak, metadata, "MHD round live set");
+      // Every header is inside sent_wire / recv_wire and the transport layout
+      // inside `transport`; the round model's per-peer overhead
+      // (exchangeRoundOverheadBytes: 384 B per peer) bounds headers (<= 96 B),
+      // transport layout (48 B) and decoder + view metadata (<= 176 B), so the
+      // measured peak stays inside the admitted model.
+      m_comm_peak_bytes = std::max(m_comm_peak_bytes, peak);
+      if (m_comm_reservation.valid() && peak > m_comm_reservation.bytes()) {
+        MhdFailureContext context = makeContext(
+            "mhd_level_exchange",
+            "exchange round live set (send staging, receive staging, transport rounds, decoder "
+            "metadata) exceeds the admitted communication reservation (MP03)");
+        context.requested_bytes = peak;
+        context.admitted_bytes = m_comm_reservation.bytes();
+        throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(context));
+      }
+      // (c) Allocation strictly after the check. Release EVERY obsolete peer
+      // buffer before any new one is reserved (no old/new coexistence).
       for (std::size_t rank = 0; rank < m_send_bytes.size(); ++rank) {
         if (m_send_bytes[rank].capacity() != need(rank)) {
           std::vector<std::uint8_t>().swap(m_send_bytes[rank]);
         }
       }
+      releaseThenReserveExactValues(m_receive_staging, static_cast<std::size_t>(staging_values));
       for (std::size_t rank = 0; rank < m_send_bytes.size(); ++rank) {
         releaseThenReserveExact(m_send_bytes[rank], need(rank));
         m_peer_cursor[rank] = k_header_bytes;
-        staged_send_bytes += m_send_bytes[rank].capacity();
       }
+      // (d) Packing (unchanged wire format: header + values in list order).
       for (const Item& item : items) {
         const TopoPatch& src = m_topo[item.src];
         const TopoPatch& dst = m_topo[item.dst];
@@ -979,6 +1190,7 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
       }
       for (std::size_t rank = 0; rank < m_send_bytes.size(); ++rank) {
         std::vector<std::uint8_t>& bytes = m_send_bytes[rank];
+        m_send_view[rank] = std::span<const std::uint8_t>(bytes);
         if (bytes.empty()) {
           continue;
         }
@@ -990,62 +1202,176 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
       failure = std::current_exception();
     }
     agree(failure, "exchange packing");
-    received = m_transport->exchange(m_send_bytes);
-    failure = nullptr;
-    try {
-      injectFault("exchange.receive");
-      if (received.size() != static_cast<std::size_t>(world)) {
-        throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                       makeContext("mhd_level_exchange", "transport returned a wrong rank count"));
+
+    // (e) Incremental consumer: fragments of one source arrive in order.
+    double* const staging = m_receive_staging.data();
+    const auto open_item = [&](PeerDecoder& decoder, std::size_t source) {
+      std::size_t index = decoder.next_scan;
+      while (index < items.size() && !receives_from(items[index], source)) {
+        ++index;
       }
-      std::uint64_t received_bytes = 0U;
-      std::uint64_t sent_bytes = 0U;
-      for (std::size_t rank = 0; rank < received.size(); ++rank) {
-        m_bytes_sent += m_send_bytes[rank].size();
-        m_bytes_received += received[rank].size();
-        sent_bytes += m_send_bytes[rank].size();
-        received_bytes += received[rank].size();
-        const std::vector<std::uint8_t>& bytes = received[rank];
-        m_peer_cursor[rank] = k_header_bytes;
-        if (bytes.empty()) {
-          continue;
+      if (index == items.size()) {
+        throw epoch_failure("received more values than the receiver plan consumes", source);
+      }
+      decoder.item = index;
+      decoder.next_scan = index + 1U;
+      const Item& item = items[index];
+      decoder.item_values = itemValueCount(item);
+      decoder.item_position = 0U;
+      if (double* target = direct(item); target != nullptr) {
+        decoder.mode = 1U;
+        decoder.target = target;
+      } else if (item.ordered != 0U) {
+        if (decoder.ordered_cursor + decoder.item_values > decoder.scratch_base) {
+          throw epoch_failure("ordered receive staging overrun", source);
+        }
+        decoder.mode = 2U;
+        decoder.target = staging + decoder.ordered_cursor;
+        decoder.ordered_cursor += decoder.item_values;
+      } else {
+        if (decoder.item_values > decoder.scratch_values) {
+          throw epoch_failure("item receive scratch overrun", source);
+        }
+        decoder.mode = 3U;
+        decoder.target = staging + decoder.scratch_base;
+      }
+    };
+    const auto finish_item = [&](PeerDecoder& decoder) {
+      if (decoder.mode == 3U) {
+        apply(items[decoder.item], static_cast<const double*>(decoder.target));
+      }
+      decoder.mode = 0U;
+      decoder.target = nullptr;
+      decoder.item_values = 0U;
+      decoder.item_position = 0U;
+    };
+    const MhdFragmentConsumer consumer = [&](std::size_t source, std::size_t offset,
+                                             std::span<const std::uint8_t> fragment) {
+      if (source >= m_peer_decoders.size() || static_cast<int>(source) == me) {
+        throw epoch_failure("fragment from an invalid source rank", source);
+      }
+      PeerDecoder& decoder = m_peer_decoders[source];
+      if (offset != decoder.logical_bytes) {
+        throw epoch_failure("out-of-order or gapped payload fragment", source);
+      }
+      if (decoder.logical_bytes == 0U) {
+        injectFault("exchange.consume");  // test seam: consumer failure mid-collective
+      }
+      decoder.logical_bytes += fragment.size();
+      const std::uint8_t* bytes = fragment.data();
+      const std::size_t n = fragment.size();
+      std::size_t pos = 0U;
+      if (decoder.header_bytes < k_header_bytes) {
+        const std::size_t take = std::min<std::size_t>(n, k_header_bytes - decoder.header_bytes);
+        std::memcpy(decoder.header.data() + decoder.header_bytes, bytes, take);
+        decoder.header_bytes += static_cast<std::uint32_t>(take);
+        pos += take;
+        if (decoder.header_bytes < k_header_bytes) {
+          return;
         }
         std::array<std::uint64_t, k_header_words> header{};
-        if (bytes.size() < sizeof(header)) {
-          throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                         makeContext("mhd_level_exchange", "truncated payload header"));
-        }
-        std::memcpy(header.data(), bytes.data(), sizeof(header));
+        std::memcpy(header.data(), decoder.header.data(), sizeof(header));
         if (header[0] != k_payload_magic || header[1] != phase_word ||
-            header[2] != m_config.hierarchy_epoch ||
-            header[3] > (bytes.size() - sizeof(header)) / sizeof(double) ||
-            bytes.size() != sizeof(header) + header[3] * sizeof(double)) {
-          MhdFailureContext context = makeContext(
-              "mhd_level_exchange",
-              "payload magic, phase, hierarchy epoch or count disagree with the receiver plan");
-          context.rank = static_cast<std::int64_t>(rank);
-          throw MhdError(MhdErrorCode::kMpiEpochMismatch, std::move(context));
+            header[2] != m_config.hierarchy_epoch || header[3] != decoder.expected_values ||
+            decoder.expected_values == 0U) {
+          throw epoch_failure(
+              "payload magic, phase, hierarchy epoch or count disagree with the receiver plan",
+              source);
         }
       }
-      // Measured send capacity + received payloads + modelled transport round
-      // buffers (one copy of each side) + per-peer overhead.
-      const std::uint64_t peak =
-          staged_send_bytes + received_bytes + sent_bytes + received_bytes +
-          exchangeRoundOverheadBytes();
-      m_comm_peak_bytes = std::max(m_comm_peak_bytes, peak);
-      if (m_comm_reservation.valid() && peak > m_comm_reservation.bytes()) {
-        MhdFailureContext context = makeContext(
-            "mhd_level_exchange",
-            "exchange round high water exceeds the admitted communication reservation (MP03)");
-        context.requested_bytes = peak;
-        context.admitted_bytes = m_comm_reservation.bytes();
-        throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(context));
+      while (pos < n) {
+        if (decoder.mode == 0U) {
+          open_item(decoder, source);
+          if (decoder.item_values == 0U) {
+            finish_item(decoder);  // empty item: nothing to decode
+            continue;
+          }
+        }
+        if (decoder.carry_bytes != 0U) {
+          const std::size_t take = std::min<std::size_t>(sizeof(double) - decoder.carry_bytes, n - pos);
+          std::memcpy(decoder.carry.data() + decoder.carry_bytes, bytes + pos, take);
+          decoder.carry_bytes += static_cast<std::uint32_t>(take);
+          pos += take;
+          if (decoder.carry_bytes == sizeof(double)) {
+            std::memcpy(decoder.target + decoder.item_position, decoder.carry.data(), sizeof(double));
+            decoder.carry_bytes = 0U;
+            ++decoder.item_position;
+            ++decoder.decoded_values;
+          }
+        } else {
+          const std::size_t whole = std::min<std::size_t>((n - pos) / sizeof(double),
+                                                          decoder.item_values - decoder.item_position);
+          if (whole != 0U) {
+            std::memcpy(decoder.target + decoder.item_position, bytes + pos, whole * sizeof(double));
+            pos += whole * sizeof(double);
+            decoder.item_position += whole;
+            decoder.decoded_values += whole;
+          } else {
+            const std::size_t take = n - pos;  // < one value: carry it
+            std::memcpy(decoder.carry.data(), bytes + pos, take);
+            decoder.carry_bytes = static_cast<std::uint32_t>(take);
+            pos = n;
+          }
+        }
+        if (decoder.mode != 0U && decoder.item_position == decoder.item_values) {
+          finish_item(decoder);
+        }
       }
+    };
+    failure = nullptr;
+    try {
+      MhdStreamingExchangeLimits limits{};
+      // The transport enforces the MP03 budget whenever this stepper holds an
+      // admitted communication lease (the same condition as the lease check
+      // above); ungoverned standalone use keeps the pass-05 behaviour.
+      limits.communication_cap_bytes = m_comm_reservation.valid() ? m_config.comm_budget_bytes : 0U;
+      std::uint64_t sent = 0U;
+      for (const auto& view : m_send_view) {
+        sent += view.size();
+      }
+      // Coexisting: every retained communication capacity except the send
+      // payloads (counted by the transport) and the retained round
+      // boundaries (governed by m_retained_rounds_reservation, outside the
+      // round model), so the transport's cap check measures the same round
+      // live set as the stepper's lease check above.
+      std::uint64_t boundaries = 0U;
+      for (const auto& [key, rounds] : m_exchange_rounds) {
+        (void)key;
+        boundaries += rounds.boundaries.capacity() * sizeof(RoundKey);
+      }
+      const std::uint64_t capacity = communicationCapacityBytes();
+      limits.coexisting_bytes = capacity > sent + boundaries ? capacity - sent - boundaries : 0U;
+      m_transport->exchangeStreaming(m_send_view, limits, consumer);
     } catch (...) {
-      failure = std::current_exception();
+      failure = std::current_exception();  // the transport agreed it on every rank
+    }
+    if (failure == nullptr) {
+      try {
+        injectFault("exchange.receive");
+        for (std::size_t rank = 0; rank < m_peer_decoders.size(); ++rank) {
+          const PeerDecoder& decoder = m_peer_decoders[rank];
+          m_bytes_sent += m_send_view[rank].size();
+          m_bytes_received += decoder.logical_bytes;
+          if (static_cast<int>(rank) == me) {
+            continue;
+          }
+          const std::uint64_t expected_bytes = decoder.expected_values == 0U
+              ? 0U
+              : k_header_bytes + decoder.expected_values * sizeof(double);
+          if (decoder.logical_bytes != expected_bytes || decoder.decoded_values != decoder.expected_values ||
+              decoder.carry_bytes != 0U || decoder.mode != 0U) {
+            throw epoch_failure("received fewer values than the receiver plan requires", rank);
+          }
+        }
+      } catch (...) {
+        failure = std::current_exception();
+      }
     }
     agree(failure, "exchange receive");
   }
+  // (f) List-order pass: local items (in list order, as before) and ORDERED
+  // remote items from their per-source staging. Direct and unordered remote
+  // items were applied on arrival (they commute with every other item).
   std::exception_ptr failure;
   try {
     for (const Item& item : items) {
@@ -1054,7 +1380,6 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
       if (dst.local == k_npos) {
         continue;
       }
-      const std::size_t count = itemValueCount(item);
       if (src.local != k_npos) {
         if (remote_only) {
           continue;
@@ -1064,25 +1389,26 @@ void MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
         apply(item, m_exchange_scratch.data());
         continue;
       }
-      const auto rank = static_cast<std::size_t>(src.owner_rank);
-      const std::vector<std::uint8_t>& bytes = received[rank];
-      if (m_peer_cursor[rank] + count * sizeof(double) > bytes.size()) {
-        throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                       makeContext("mhd_level_exchange",
-                                   "received fewer values than the receiver plan requires"));
+      if (world <= 1 || src.owner_rank < 0 ||
+          static_cast<std::size_t>(src.owner_rank) >= m_peer_decoders.size()) {
+        throw epoch_failure("remote exchange item without a streaming source",
+                            static_cast<std::size_t>(std::max(src.owner_rank, 0)));
       }
-      m_exchange_scratch.resize(count);
-      std::memcpy(m_exchange_scratch.data(), bytes.data() + m_peer_cursor[rank],
-                  count * sizeof(double));
-      apply(item, m_exchange_scratch.data());
-      m_peer_cursor[rank] += count * sizeof(double);
+      if (direct(item) != nullptr || item.ordered == 0U) {
+        continue;
+      }
+      PeerDecoder& decoder = m_peer_decoders[static_cast<std::size_t>(src.owner_rank)];
+      const std::size_t count = itemValueCount(item);
+      if (decoder.ordered_read + count > decoder.ordered_cursor) {
+        throw epoch_failure("ordered staging holds fewer values than the receiver plan",
+                            static_cast<std::size_t>(src.owner_rank));
+      }
+      apply(item, static_cast<const double*>(m_receive_staging.data() + decoder.ordered_read));
+      decoder.ordered_read += count;
     }
-    for (std::size_t rank = 0; rank < received.size(); ++rank) {
-      if (static_cast<int>(rank) != me && !received[rank].empty() &&
-          m_peer_cursor[rank] != received[rank].size()) {
-        throw MhdError(MhdErrorCode::kMpiEpochMismatch,
-                       makeContext("mhd_level_exchange",
-                                   "received more values than the receiver plan consumes"));
+    for (std::size_t rank = 0; rank < m_peer_decoders.size() && world > 1; ++rank) {
+      if (m_peer_decoders[rank].ordered_read != m_peer_decoders[rank].ordered_cursor) {
+        throw epoch_failure("ordered staging not fully consumed in list order", rank);
       }
     }
   } catch (...) {
@@ -1300,6 +1626,19 @@ void MhdLevelStepper::exchangeHalo(double scale_factor) {
                          makeContext("mhd_level_halo", "import offset outside the admitted buffer"));
         }
         std::copy(values, values + count, patch.halo_import.data() + item.import_offset);
+      },
+      // Pass 13 (M07-06): remote halo fragments are decoded straight into the
+      // destination's governed import buffer (disjoint import ranges; no
+      // intermediate receive payload).
+      [&](const Item& item) -> double* {
+        PatchRuntime& patch = m_local[m_topo[item.dst].local];
+        const std::size_t count = itemValueCount(item);
+        if (item.import_offset > patch.halo_import.size() ||
+            count > patch.halo_import.size() - item.import_offset) {
+          throw MhdError(MhdErrorCode::kMpiEpochMismatch,
+                         makeContext("mhd_level_halo", "import offset outside the admitted buffer"));
+        }
+        return patch.halo_import.data() + item.import_offset;
       },
       true);
 }
@@ -1521,7 +1860,7 @@ void MhdLevelStepper::applyItemsWrite(std::span<const Item> items, std::uint64_t
   runItems(
       phase_id, items,
       [&](const Item& item, std::vector<double>& out) { computeItemValues(item, 1.0, out); },
-      apply, false);
+      apply, [](const Item&) -> double* { return nullptr; }, false);
 }
 
 void MhdLevelStepper::reconcileEdges() {
@@ -1651,8 +1990,9 @@ void MhdLevelStepper::reconcileFaces(bool compare_only, double* max_mismatch) {
   const auto pack = [&](const Item& item, std::vector<double>& out) {
     computeItemValues(item, 1.0, out);
   };
-  runItems(42U, std::span<const Item>(m_face_cross_items), pack, compare, false);
-  runItems(43U, std::span<const Item>(m_face_fine_items), pack, compare, false);
+  const auto no_direct = [](const Item&) -> double* { return nullptr; };
+  runItems(42U, std::span<const Item>(m_face_cross_items), pack, compare, no_direct, false);
+  runItems(43U, std::span<const Item>(m_face_fine_items), pack, compare, no_direct, false);
   if (max_mismatch != nullptr) {
     *max_mismatch = m_transport->size() > 1 ? m_transport->allreduceMaxDouble(m_compare_max)
                                             : m_compare_max;
@@ -2819,9 +3159,11 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     }
     max_phase = std::min(max_phase, max_round) + boundary_bytes;
   }
-  // Retained per-peer metadata (counts, cursors, buffer headers).
+  // Retained per-peer metadata (counts, cursors, buffer headers; Pass 13:
+  // send view span and streaming decoder per peer).
   const std::uint64_t peer_metadata =
-      world * (2U * sizeof(std::uint64_t) + sizeof(std::vector<std::uint8_t>));
+      world * (2U * sizeof(std::uint64_t) + sizeof(std::vector<std::uint8_t>) +
+               sizeof(std::span<const std::uint8_t>) + sizeof(PeerDecoder));
   plan.communication_bytes = world > 1U ? max_phase + peer_metadata : 0U;
   plan.communication_pool_bytes = plan.communication_bytes;
   for (const PatchRuntime& patch : m_local) {
@@ -2846,11 +3188,10 @@ void MhdLevelStepper::admitMemory(core::MemoryGovernor& governor, const MhdLevel
       if (rounds.max_item_bytes > comm_max) {
         MhdFailureContext failure = makeContext(
             "mhd_level_stepper",
-            "one exchanged halo item (a ghost slab of at most 9 x ghost depth x patch face "
-            "values) exceeds the explicit communication maximum (MP03); reconciliation and "
-            "cross-level items are subdivided by value range (pass 09) but halo slabs keep "
-            "their import-buffer layout - use smaller patches or the approved high-memory "
-            "profile");
+            "one exchanged item plus the per-round overhead exceeds the explicit communication "
+            "maximum (MP03); every item is subdivided to at most max(4 KiB, budget / 8) model "
+            "bytes (pass 09 reconciliation, pass 13 halo fragments), so this budget is below "
+            "the per-peer round overhead - raise the budget or use fewer ranks");
         failure.requested_bytes = rounds.max_item_bytes;
         failure.safe_limit_bytes = comm_max;
         (void)key;
@@ -2890,11 +3231,19 @@ void MhdLevelStepper::admitMemory(core::MemoryGovernor& governor, const MhdLevel
   // charging the already-built metadata a second time. It is released and
   // re-reserved at the measured capacity only when it is from a different
   // governor or no longer covers the plan; the transient never double-counts.
+  // Pass 13: the halo fragment lease (same topology governor) is part of the
+  // pre-admitted topology coverage.
+  const std::uint64_t pre_admitted_topology =
+      m_topology_reservation.bytes() +
+      (m_fragment_reservation.valid() && m_fragment_reservation.committed()
+           ? m_fragment_reservation.bytes()
+           : 0U);
   const bool keep_topology = m_topology_reservation.valid() &&
       m_topology_reservation.committed() && m_config.topology_governor == &governor &&
-      m_topology_reservation.bytes() >= plan.topology_bytes;
+      pre_admitted_topology >= plan.topology_bytes;
   if (!keep_topology) {
     m_topology_reservation.release();
+    m_fragment_reservation.release();  // re-reserved at the measured capacity below
   }
   // Pass 09 (M07-07): deterministic batch shrinking under insufficient
   // headroom. Before any workspace exists, a refused level+batch lease is
