@@ -2,8 +2,7 @@
 
 Branch `claude/eloquent-ride-sv41yv`, baseline `4b98262` (merge of PR #158).
 
-> **Draft.** Sections marked PENDING are completed when the MPI Debug and HDF5
-> Release suites and the ASan run finish.
+> Final ledger. Commit list in section 17; the ledger commit itself follows the last listed commit.
 Session mode: **Repair**. Toolchain: GCC 13.3, CMake 3.28, Ninja; OpenMPI 3.1,
 HDF5 1.10.10 (serial and OpenMPI-parallel packages), FFTW 3 (+MPI), 4 cores.
 Unlike the recent "static, NOT RUN" passes, every result below was compiled and
@@ -150,7 +149,7 @@ zip rename, and three `.param.txt` decks (`[numerics]` window deconvolution).
 | cpu-only-release | FAIL | Build verified |
 | HDF5 Release (`cpu-only-release` + `-DCOSMOSIM_ENABLE_HDF5=ON`; no preset exists) | FAIL | Build verified (791/791) |
 | mpi-hdf5-fftw-debug | FAIL (+ M1, B10) | Build verified |
-| mpi-serial-hdf5-fftw-debug | FAIL; also selected Parallel HDF5 | configure verified with serial HDF5 (`h5cc`, `feature_hdf5_parallel=false`); full build: see section 8 |
+| mpi-serial-hdf5-fftw-debug | FAIL; also selected Parallel HDF5 | Build verified with serial HDF5 (`h5cc`, `feature_hdf5_parallel=false`) |
 
 ## 8. Build matrix and test results
 
@@ -166,7 +165,7 @@ OpenMP build is covered by each of them.
 | cpu-only-release | OK | OK | 9 → 1 (false positive) | not run separately (CI job added) |
 | HDF5 Release (no preset) | OK | OK, 791/791 | 9 → 1 | 207 pass / 46 not passing of 253 |
 | mpi-hdf5-fftw-debug (Parallel HDF5, FFTW-MPI, OpenMPI 3.1) | OK | OK | 7 → 0 | **337 pass / 91 not passing of 428** (before this round: 326/99) |
-| mpi-serial-hdf5-fftw-debug (serial HDF5 via `h5cc`) | OK, `feature_hdf5_parallel=false` | @@SERIALBUILD@@ | — | not run |
+| mpi-serial-hdf5-fftw-debug (serial HDF5 via `h5cc`) | OK, `feature_hdf5_parallel=false` | OK, 847/847, 0 warnings | 0 | snapshot/restart subset: 9/9 pass (`snapshot_set_mpi_{2,3,4,8}_rank`, `parallel_two_rank_restart`, `restart_checkpoint_roundtrip`, `snapshot_hdf5_schema`, `unit_parallel_distributed_memory`, `tree_pm_coupling_periodic_mpi_two_rank`); full suite not run |
 | asan-debug (ASan+UBSan) | OK | OK | 0 | unit label: 113 pass / 26 fail of 139 (all shared with cpu-only-debug) |
 | cuda-*, mpi-cuda-* | not possible (no CUDA toolkit) | — | — | Unverified |
 
@@ -325,7 +324,7 @@ test interface, (4) numerical regression, (5) scientific-model inconsistency,
 ## 15. Unverified configurations and capabilities
 
 - **CUDA** (`cuda-*`, `mpi-cuda-*`): no CUDA toolkit or GPU here. Unverified.
-- `mpi-release`, `mpi-hdf5-fftw-release`, `*-native`, `*-lto`: PENDING (results not yet final).
+- `mpi-release`, `mpi-hdf5-fftw-release`, `cpu-only-release-{native,lto,native-lto}`, `mpi-hdf5-fftw-release-{native,lto,native-lto}`, `pm-hdf5-fftw-debug`: **not built** in this campaign (time on a 4-core host). They share all sources with the verified Debug/Release builds, but optimized/LTO-specific diagnostics are Unverified. CI covers `pm-hdf5-fftw-debug` and nightly `mpi-release`.
 - `python-debug` and Python tests: numpy and h5py are not installed. The 2 Python tests SKIP. Unverified.
 - ThreadSanitizer: not run (needs a TSan-instrumented OpenMP runtime). Unverified.
 - Multi-node MPI: only single-host, oversubscribed runs of 1–8 ranks were made.
@@ -347,4 +346,30 @@ test interface, (4) numerical regression, (5) scientific-model inconsistency,
 
 ## 17. Commits
 
-PENDING (results not yet final).
+Campaign commits on `claude/eloquent-ride-sv41yv` since `4b98262`, oldest first. Not merged into `main`.
+
+- `659cb65` fix(mhd): make MhdDoubleArray compile and stop resize() recursing forever
+- `be12c7d` fix(core/config): repair AGN jet validation switch and normalized-text stream type
+- `4e16a5c` fix: restore compilation of core, hydro, physics and workflow sources
+- `dbfb7b6` fix(tests,bench): migrate stale test sources to current APIs
+- `6f397f3` fix(build): include build_config.hpp before evaluating feature switches
+- `05dbadb` fix(configs,tests): set window deconvolution off for isolated-gravity inputs
+- `a65496b` fix(cooling): accept the floor-bounded implicit solution instead of rejecting the interval
+- `5e664ef` fix(amr): load every descriptor-named donor patch as a ghost source
+- `c933764` fix(tests/amr): declare the hierarchy domain in standalone AMR hydro tests
+- `2950682` fix(build): give parallel-HDF5 consumers MPI usage requirements; fix Voigt core test literal
+- `70c089e` fix(stellar): integrate the Chabrier IMF piecewise across its 1 Msun break
+- `39eac81` fix(tests): stage-dispatch test follows the Strang source contract
+- `d08d227` fix(cosmology): evaluate a(x) = a_begin * exp(x) in the cosmic-time inverse
+- `f9877da` fix(build): make the serial-HDF5 MPI preset select a serial provider
+- `78d8915` fix(ci): unblock the repository-hygiene gate that every CI job depends on
+- `fd24258` ci: build cpu-only-release and the MPI + serial-HDF5 preset, and run unit tests under ASan/UBSan
+- `d6abaae` fix(gravity/mpi): decide rank-local TreePM phase skips collectively
+- `d61ee3a` fix(warnings): resolve the four genuine compiler-warning defects
+- `2fc8ede` fix(tests/mhd): report SKIP for the MHD lifecycle test in non-HDF5 builds
+- `ee135bd` fix(tests/amr): declare the hierarchy domain in the AMR restart-equivalence test
+- `848d462` docs: record the 2026-12-08 build-recovery campaign, feature-switch contract and MPI-as-root test setup
+- `92ed7af` docs: add the stabilization campaign ledger (draft) and ignore RIME test output
+- `85fa1b7` docs: classify every remaining test failure in the stabilization ledger
+- `9c5cd00` fix(core/memory): reject governed scratch above PTRDIFF_MAX before allocating
+- `2fc1ca9` docs: record build matrix, MPI rank-count results and sanitizer findings in the ledger
