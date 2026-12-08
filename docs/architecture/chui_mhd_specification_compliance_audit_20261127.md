@@ -111,7 +111,7 @@ MP01/02 partial source tests; MP03 application-level bounded rounds missing; MP0
 - `configs/extended_physics/isolated_galaxy_hi_cube_rime.param.txt`
 - `configs/extended_physics/neutrino_background_dmo.param.txt`
 - `configs/extended_physics/neutrino_linear_response_dmo.param.txt`
-- `configs/extended_physics/synthetic_eight_station_layout.txt`
+- `resources/instruments/synthetic_eight_station_layout.txt` (moved from `configs/extended_physics/` because `configs/` holds only `.param.txt` decks)
 - `docs/architecture/chui_extended_physics_audit_patch_cycle_v01.md`
 - `docs/architecture/chui_extended_physics_bulk_implementation_claude_v01.md`
 - `docs/architecture/chui_extended_physics_implementation_pass01_status.md`
