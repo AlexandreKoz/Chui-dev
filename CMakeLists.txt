@@ -784,6 +784,7 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/gas_cell_ownership.cpp
   src/workflows/internal/migration_wire.cpp
   src/workflows/internal/amr_geometry_assurance.cpp
+  src/workflows/internal/gravity_scratch_admission.cpp
   src/workflows/internal/mhd_runtime_bridge.cpp
   src/workflows/internal/collective_regrid_transaction.cpp
   src/workflows/internal/rt_bh_agn_bridge.cpp
@@ -2404,6 +2405,26 @@ if(COSMOSIM_ENABLE_TESTS)
       integration_directed_amr_exchange_fault_injection_mpi_three_rank
       PROPERTIES PROCESSORS 3 TIMEOUT 60
                  LABELS "mpi;distributed;amr;directed_exchange;fault_injection")
+  endif()
+
+  if(COSMOSIM_ENABLE_MPI)
+    # Stabilization II (WP05): TreePM all-particle scratch collective boundary.
+    # The TIMEOUT is the deadlock oracle; every scenario must reach a
+    # collective verdict at 2, 4 and 8 ranks.
+    add_executable(test_integration_gravity_scratch_admission_fault_injection_mpi
+      tests/integration/test_gravity_scratch_admission_fault_injection_mpi.cpp)
+    target_include_directories(test_integration_gravity_scratch_admission_fault_injection_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_gravity_scratch_admission_fault_injection_mpi PRIVATE cosmosim_all)
+    foreach(gravity_scratch_ranks IN ITEMS 2 4 8)
+      add_test(
+        NAME integration_gravity_scratch_admission_fault_injection_mpi_${gravity_scratch_ranks}_rank
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${gravity_scratch_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_gravity_scratch_admission_fault_injection_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(
+        integration_gravity_scratch_admission_fault_injection_mpi_${gravity_scratch_ranks}_rank
+        PROPERTIES PROCESSORS ${gravity_scratch_ranks} TIMEOUT 120
+                   LABELS "mpi;distributed;gravity;treepm;fault_injection")
+    endforeach()
   endif()
 
   if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_HDF5)

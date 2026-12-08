@@ -38,6 +38,7 @@
 #include "cosmosim/gravity/gravity_memory.hpp"
 #include "cosmosim/gravity/gravity_source_snapshot.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
+#include "workflows/internal/gravity_scratch_admission.hpp"
 #include "workflows/internal/runtime_stage_resource_access.hpp"
 #include "workflows/internal/particle_ghost_runtime.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
@@ -1627,47 +1628,12 @@ class GravityRuntimeImpl final : public GravityRuntime {
           (force_all_particles ||
            (context.stage == core::IntegrationStage::kGravityKickPre &&
             !context.active_set.hasParticleSubset(particle_count)));
-      // The active-subset predicate and the identity-target request are
-      // rank-local, while admission ends in a collective failure vote. Decide
-      // collectively whether the phase runs so all ranks issue the same
-      // collective sequence; ranks that need no scratch only cast their vote.
-      const bool distributed_admission =
-          m_services.mpi_context.isEnabled() && m_services.mpi_context.worldSize() > 1;
-      const bool any_admission_needed = distributed_admission
-          ? m_services.mpi_context.allreduceSumUint64(local_admission_needed ? 1ULL : 0ULL) != 0U
-          : local_admission_needed;
-      if (!any_admission_needed) {
-        return;
-      }
-      if (!local_admission_needed) {
-        FailureCoordinator(m_services).rethrowCollectiveFailure(
-            nullptr, "gravity all-particle scratch admission");
-        return;
-      }
-      std::exception_ptr scratch_admission_failure;
-      try {
-        if (context.workspace->gravity_particle_index_scratch.size() != particle_count) {
-          context.workspace->prepareGravityParticleIndexScratch(particle_count);
-        }
-      } catch (...) {
-        scratch_admission_failure = std::current_exception();
-      }
-      FailureCoordinator(m_services).rethrowCollectiveFailure(
-          scratch_admission_failure,
+      // Stabilization II (WP05): the run/skip vote and every throwing local
+      // step precede one collective failure verdict (see
+      // internal/gravity_scratch_admission.hpp).
+      (void)internal::admitAllParticleIndexScratchCollective(
+          m_services, local_admission_needed, context.workspace, particle_count,
           "gravity all-particle scratch admission");
-      auto scratch = context.workspace->gravity_particle_index_scratch;
-      if (scratch.size() != particle_count) {
-        throw std::logic_error(
-            "gravity all-particle scratch admission returned an unexpected extent");
-      }
-      for (std::size_t particle_index = 0; particle_index < particle_count;
-           ++particle_index) {
-        if (particle_index > std::numeric_limits<std::uint32_t>::max()) {
-          throw std::overflow_error(
-              "gravity all-particle scratch exceeds the uint32 local-index contract");
-        }
-        scratch[particle_index] = static_cast<std::uint32_t>(particle_index);
-      }
     };
 
     const bool particle_cache_generation_changed =
