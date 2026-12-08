@@ -1346,6 +1346,12 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_mhd_riemann_reconstruction PRIVATE cosmosim_mhd)
   add_test(NAME unit_mhd_riemann_reconstruction COMMAND test_unit_mhd_riemann_reconstruction)
 
+  # Stabilization II WP01: checked aligned-allocation arithmetic and strong
+  # exception safety of MhdDoubleArray (no real enormous allocations).
+  add_executable(test_unit_mhd_state_allocation tests/unit/mhd/test_mhd_state_allocation.cpp)
+  target_link_libraries(test_unit_mhd_state_allocation PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_state_allocation COMMAND test_unit_mhd_state_allocation)
+
   add_executable(test_unit_mhd_memory_governance tests/unit/mhd/test_mhd_memory_governance.cpp)
   target_link_libraries(test_unit_mhd_memory_governance PRIVATE cosmosim_mhd)
   add_test(NAME unit_mhd_memory_governance COMMAND test_unit_mhd_memory_governance)
@@ -1399,7 +1405,7 @@ if(COSMOSIM_ENABLE_TESTS)
   # Pass 04 (M03-15): every MHD-specific test carries the `mhd` label so that
   # `ctest -L mhd` selects the complete MHD suite (plus unit/integration).
   foreach(cosmosim_mhd_test IN ITEMS
-      unit_mhd_discrete_complex unit_mhd_riemann_reconstruction unit_mhd_memory_governance
+      unit_mhd_discrete_complex unit_mhd_riemann_reconstruction unit_mhd_memory_governance unit_mhd_state_allocation
       unit_mhd_uct_face_consistency unit_mhd_composite_prolongation integration_mhd_ideal_reference
       integration_mhd_nonideal_reference integration_mhd_amr_mpi_restarts)
     cosmosim_append_test_labels(${cosmosim_mhd_test} mhd)
