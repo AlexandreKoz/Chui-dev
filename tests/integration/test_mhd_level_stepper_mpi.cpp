@@ -12,6 +12,19 @@
 //    equal to the default-budget run, round high water within the budget;
 //  * stale epoch on one rank and a one-rank preparation failure are refused
 //    by every rank with nothing committed.
+// Pass 13 (M07-06/M12-01/M12-03), same registration, PRODUCTION PATH (the
+// stepper's runItemsRound -> MhdHaloTransport::exchangeStreaming ->
+// parallel::exchangeStreamingAlltoallSpans, exactly as the runtime bridge):
+//  * transport rounds forced to 4000 B (1000 B per peer at 4 ranks; not a
+//    multiple of 8, so every decoder crosses value boundaries);
+//  * a 64 KiB communication budget, smaller than one halo ghost slab
+//    (2 x 8 x 9 x ghost depth x 16 x 16 model bytes): the slab is fragmented
+//    by planes, decoded straight into the import buffer, and every owned
+//    leaf (halo reconstruction + shared face/edge/record reconciliation)
+//    stays bitwise equal to the serial reference, peak <= budget;
+//  * a consumer failure inside the streaming collective on ONE rank (round
+//    proposals and halo exchange) is refused by every rank with nothing
+//    committed and the communicator still in lock-step.
 
 #include <algorithm>
 #include <array>
@@ -53,6 +66,31 @@ class MpiTransport final : public MhdHaloTransport {
     }
     return cosmosim::parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
   }
+  // Pass 13: the production streaming transport path (same as the bridge).
+  void exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+                         const MhdStreamingExchangeLimits& limits,
+                         const MhdFragmentConsumer& consumer) override {
+    if (size() == 1) {
+      return;
+    }
+    cosmosim::parallel::GovernedAlltoallOptions options{};
+    options.communication_cap_bytes = limits.communication_cap_bytes;
+    options.coexisting_bytes = limits.coexisting_bytes;
+    options.consumer_staging_bytes = limits.consumer_staging_bytes;
+    options.owner = "test.mhd_level_stepper_mpi";
+    const auto self = static_cast<std::size_t>(rank());
+    std::uint64_t largest_fragment = 0U;
+    (void)cosmosim::parallel::exchangeStreamingAlltoallSpans(
+        m_mpi, send, options,
+        [&](std::size_t source, std::size_t offset, std::span<const std::uint8_t> fragment) {
+          largest_fragment = std::max<std::uint64_t>(largest_fragment, fragment.size());
+          if (source != self) consumer(source, offset, fragment);
+        });
+    m_largest_fragment = std::max(m_largest_fragment, largest_fragment);
+    ++m_streaming_calls;
+  }
+  [[nodiscard]] std::uint64_t largestFragment() const noexcept { return m_largest_fragment; }
+  [[nodiscard]] std::uint64_t streamingCalls() const noexcept { return m_streaming_calls; }
   [[nodiscard]] std::uint64_t allreduceMaxUint64(std::uint64_t value) override {
     return m_mpi.allreduceMaxUint64(value);
   }
@@ -68,6 +106,8 @@ class MpiTransport final : public MhdHaloTransport {
 
  private:
   const cosmosim::parallel::MpiContext& m_mpi;
+  std::uint64_t m_largest_fragment = 0U;
+  std::uint64_t m_streaming_calls = 0U;
 };
 
 GasPrimitive profile(std::array<double, 3> x) {
@@ -185,6 +225,9 @@ std::array<std::int32_t, 4> ownersFor(int world) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Pass 13: small transport rounds so halo payloads arrive in many
+  // fragments that split values (test-only override).
+  setenv("COSMOSIM_MPI_TEST_TRANSPORT_LIMIT_BYTES", "4000", 1);
   MPI_Init(&argc, &argv);
   int exit_code = 0;
   {
@@ -203,8 +246,13 @@ int main(int argc, char** argv) {
         CHUI_REQUIRE(serial.advance(cosmosim::mhd::test::isolatedInterval(step * dt, dt), {}).accepted);
       }
       const MhdConservationBudget serial_budget = serial.levelBudget(1.0);
+      // Pass 13: one ghost-cell slab of a 16^3 leaf exceeds 64 KiB.
+      const std::uint64_t slab_model_bytes =
+          2U * sizeof(double) * 9U * static_cast<std::uint64_t>(MhdNumericsPolicy{}.ghostCells()) * 16U * 16U;
+      CHUI_REQUIRE(slab_model_bytes > 64U * 1024U);
       for (const std::uint64_t budget : {k_mhd_default_comm_budget_bytes_per_rank,
-                                         static_cast<std::uint64_t>(192U * 1024U)}) {
+                                         static_cast<std::uint64_t>(192U * 1024U),
+                                         static_cast<std::uint64_t>(64U * 1024U)}) {
         Row row(owners);
         MhdLevelStepperConfig config{};
         config.transport = &transport;
@@ -220,6 +268,11 @@ int main(int argc, char** argv) {
           peak = std::max(peak, result.communication_peak_bytes);
         }
         CHUI_REQUIRE(world == 1 || peak <= budget);
+        if (world > 1) {
+          // Every fragment of the production path is bounded by one round.
+          CHUI_REQUIRE(transport.streamingCalls() > 0U);
+          CHUI_REQUIRE(transport.largestFragment() <= cosmosim::parallel::mpiTransportRoundLimitBytes());
+        }
         for (std::size_t p = 0; p < 4U; ++p) {
           if (owners[p] == rank) {
             CHUI_REQUIRE(maxDifference(row.leaf(p), reference.leaf(p)) <= 1.0e-13);
@@ -273,6 +326,44 @@ int main(int argc, char** argv) {
           refused = true;
         }
         CHUI_REQUIRE(refused);
+        // Pass 13: consumer failure inside the streaming collective on ONE
+        // rank (round proposals, then the halo/reconciliation exchange).
+        for (const char* seam : {"rounds.consume", "exchange.consume"}) {
+          Row consumer_row(owners);
+          std::vector<std::vector<double>> consumer_before;
+          for (std::size_t p = 0; p < 4U; ++p) {
+            consumer_before.push_back(consumer_row.leaf(p));
+          }
+          MhdLevelStepperConfig consumer_config{};
+          consumer_config.transport = &transport;
+          consumer_config.hierarchy_epoch = 0x78ULL;
+          consumer_config.comm_budget_bytes = 64U * 1024U;
+          if (rank == 0) {
+            const std::string target(seam);
+            consumer_config.test_fault_injection = [target](std::string_view name) {
+              if (name == target) {
+                throw std::runtime_error("injected consumer failure");
+              }
+            };
+          }
+          MhdLevelStepper consumer_stepper(MhdNumericsPolicy{}, consumer_row.domain,
+                                           consumer_row.bindings(rank), consumer_row.remote(rank),
+                                           consumer_config);
+          bool consumer_refused = false;
+          try {
+            (void)consumer_stepper.advance(cosmosim::mhd::test::isolatedInterval(0.0, dt), {});
+          } catch (const std::exception&) {
+            consumer_refused = true;
+          }
+          const auto refusals = mpi.allreduceSumUint64(consumer_refused ? 1U : 0U);
+          CHUI_REQUIRE(refusals == static_cast<std::uint64_t>(world));
+          for (std::size_t p = 0; p < 4U; ++p) {
+            if (owners[p] == rank) {
+              CHUI_REQUIRE(maxDifference(consumer_before[p], consumer_row.leaf(p)) == 0.0);
+            }
+          }
+        }
+        CHUI_REQUIRE(mpi.allreduceSumUint64(1U) == static_cast<std::uint64_t>(world));
       }
     } catch (const std::exception& error) {
       std::cerr << "rank " << rank << ": " << error.what() << '\n';

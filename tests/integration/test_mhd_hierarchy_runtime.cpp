@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <span>
+#include <exception>
 #include <atomic>
 #include <barrier>
 #include <cmath>
@@ -503,16 +505,78 @@ void testMemoryRefusalBeforeAllocation() {
 
 // --- Two-rank equivalence through an in-process collective transport -------
 
+// Pass 13 (M12-01/M12-03): in-process BOUNDED STREAMING exchange shared by
+// the test hubs. Fragments are k_fragment_bytes (deliberately not a multiple
+// of 8, so the stepper decoders cross value boundaries); a cap rejection or
+// a consumer failure on any rank throws on every rank after the same barrier
+// sequence. The receiver never sees a whole payload. NOT_RUN.
+constexpr std::size_t k_fragment_bytes = 1000U;
+
+template <class Hub>
+void inProcessStreaming(Hub& hub, int rank, std::span<const std::span<const std::uint8_t>> send,
+                        const cosmosim::mhd::MhdStreamingExchangeLimits& limits,
+                        const cosmosim::mhd::MhdFragmentConsumer& consumer) {
+  const auto me = static_cast<std::size_t>(rank);
+  const auto agree_any = [&](bool local) {
+    hub.m_flags[me] = local ? 1 : 0;
+    hub.m_barrier.arrive_and_wait();
+    bool any = false;
+    for (const int flag : hub.m_flags) {
+      any = any || flag != 0;
+    }
+    hub.m_barrier.arrive_and_wait();
+    return any;
+  };
+  // The in-process transport keeps no round buffers of its own (fragments
+  // are views into the sender's payload), so its live set is the caller's.
+  std::uint64_t live = limits.coexisting_bytes + limits.consumer_staging_bytes;
+  for (const auto& payload : send) {
+    live += payload.size();
+  }
+  hub.m_views[me] = send;
+  const bool over = send.size() != static_cast<std::size_t>(hub.m_size) ||
+      (limits.communication_cap_bytes != 0U && live > limits.communication_cap_bytes);
+  if (agree_any(over)) {
+    throw std::runtime_error("in-process streaming exchange rejected (extent or cap) on a rank");
+  }
+  std::exception_ptr consumer_failure;
+  for (int source = 0; source < hub.m_size; ++source) {
+    if (source == rank) {
+      continue;
+    }
+    const std::span<const std::uint8_t> payload =
+        hub.m_views[static_cast<std::size_t>(source)][me];
+    for (std::size_t offset = 0; offset < payload.size() && consumer_failure == nullptr;
+         offset += k_fragment_bytes) {
+      try {
+        consumer(static_cast<std::size_t>(source), offset,
+                 payload.subspan(offset, std::min(k_fragment_bytes, payload.size() - offset)));
+      } catch (...) {
+        consumer_failure = std::current_exception();
+      }
+    }
+  }
+  const bool any_failure = agree_any(consumer_failure != nullptr);  // views stay valid until here
+  if (consumer_failure != nullptr) {
+    std::rethrow_exception(consumer_failure);
+  }
+  if (any_failure) {
+    throw std::runtime_error("in-process streaming exchange: consumer failure on a peer rank");
+  }
+}
+
 class InProcessHub {
  public:
   explicit InProcessHub(int size) : m_size(size), m_barrier(size), m_outbox(size), m_u64(size),
-                                    m_double(size), m_sums(size) {}
+                                    m_double(size), m_sums(size), m_views(size), m_flags(size, 0) {}
   int m_size;
   std::barrier<> m_barrier;
   std::vector<std::vector<std::vector<std::uint8_t>>> m_outbox;
   std::vector<std::uint64_t> m_u64;
   std::vector<double> m_double;
   std::vector<std::vector<double>> m_sums;
+  std::vector<std::span<const std::span<const std::uint8_t>>> m_views;
+  std::vector<int> m_flags;
 };
 
 class InProcessTransport final : public cosmosim::mhd::MhdHaloTransport {
@@ -533,6 +597,11 @@ class InProcessTransport final : public cosmosim::mhd::MhdHaloTransport {
     }
     m_hub.m_barrier.arrive_and_wait();
     return received;
+  }
+  void exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+                         const cosmosim::mhd::MhdStreamingExchangeLimits& limits,
+                         const cosmosim::mhd::MhdFragmentConsumer& consumer) override {
+    inProcessStreaming(m_hub, m_rank, send, limits, consumer);
   }
   [[nodiscard]] std::uint64_t allreduceMaxUint64(std::uint64_t value) override {
     m_hub.m_u64[static_cast<std::size_t>(m_rank)] = value;
@@ -953,7 +1022,7 @@ class CheckedHub {
  public:
   explicit CheckedHub(int size)
       : m_size(size), m_barrier(size), m_outbox(size), m_u64(size), m_double(size), m_sums(size),
-        m_kind(size, 0) {}
+        m_kind(size, 0), m_views(size), m_flags(size, 0) {}
   int m_size;
   std::barrier<> m_barrier;
   std::vector<std::vector<std::vector<std::uint8_t>>> m_outbox;
@@ -961,6 +1030,8 @@ class CheckedHub {
   std::vector<double> m_double;
   std::vector<std::vector<double>> m_sums;
   std::vector<int> m_kind;
+  std::vector<std::span<const std::span<const std::uint8_t>>> m_views;
+  std::vector<int> m_flags;
   std::atomic<bool> m_mismatch{false};
 };
 
@@ -983,6 +1054,12 @@ class CheckedTransport final : public cosmosim::mhd::MhdHaloTransport {
     }
     m_hub.m_barrier.arrive_and_wait();
     return received;
+  }
+  void exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+                         const cosmosim::mhd::MhdStreamingExchangeLimits& limits,
+                         const cosmosim::mhd::MhdFragmentConsumer& consumer) override {
+    check(6);
+    inProcessStreaming(m_hub, m_rank, send, limits, consumer);
   }
   [[nodiscard]] std::uint64_t allreduceMaxUint64(std::uint64_t value) override {
     check(2);
@@ -1204,8 +1281,12 @@ void testLargeDestinationSubdivision() {
 // the hierarchy, and the governed stepper allocates nothing before
 // admission succeeds. NOT_RUN.
 void testOneRankPreparationFailureAgreed() {
+  // Pass 13: "rounds.consume" / "exchange.consume" fail INSIDE the streaming
+  // collective (first fragment of a source on rank 1); CheckedTransport
+  // proves every rank still executes the identical collective sequence.
   for (const std::string seam : {"rounds.proposals", "rounds.staging", "rounds.union",
-                                 "exchange.packing", "exchange.receive"}) {
+                                 "rounds.consume", "exchange.packing", "exchange.consume",
+                                 "exchange.receive"}) {
     Hierarchy split = makeTwoLevel(/*fine_rank=*/1, /*coarse_rank=*/0);
     split.initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
     const std::vector<double> before = split.snapshot();

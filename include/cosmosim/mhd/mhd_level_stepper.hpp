@@ -70,14 +70,46 @@ struct MhdLevelDomain {
 // supplies an implementation on top of parallel::exchangeBoundedAlltoallBytes.
 // Every method is COLLECTIVE: all ranks of the hierarchy call it in the same
 // order (zero-patch ranks included).
+// Pass 13 (M12-01/M10-05/M07-06): limits handed to a bounded streaming
+// exchange. communication_cap_bytes (0 = uncapped) bounds the complete live
+// set the transport computes on every rank: caller send payloads +
+// coexisting_bytes + consumer_staging_bytes + the transport's own round
+// buffers and O(W) layout. A rank over the cap rejects, and every rank throws.
+struct MhdStreamingExchangeLimits {
+  std::uint64_t communication_cap_bytes = 0U;
+  std::uint64_t coexisting_bytes = 0U;
+  std::uint64_t consumer_staging_bytes = 0U;
+};
+
+// Receives one contiguous fragment of the logical payload sent by
+// source_rank, starting at logical_offset. Fragments of one source arrive in
+// strictly increasing, gap-free offset order; fragment boundaries are
+// transport-defined and need not align to any record.
+using MhdFragmentConsumer = std::function<void(
+    std::size_t source_rank, std::size_t logical_offset, std::span<const std::uint8_t> fragment)>;
+
 class MhdHaloTransport {
  public:
   virtual ~MhdHaloTransport() = default;
   [[nodiscard]] virtual int rank() const noexcept = 0;
   [[nodiscard]] virtual int size() const noexcept = 0;
-  // send[r] = payload for rank r (send[rank()] is ignored). Returns recv[r].
+  // LEGACY full exchange: send[r] = payload for rank r (send[rank()] is
+  // ignored). Returns recv[r]. Retained for external callers; the governed
+  // MHD level stepper no longer uses it (Pass 13).
   [[nodiscard]] virtual std::vector<std::vector<std::uint8_t>> exchange(
       const std::vector<std::vector<std::uint8_t>>& send) = 0;
+  // Pass 13: bounded STREAMING exchange (production MHD path). send has one
+  // span per rank (send[rank()] is never delivered; spans may alias). The
+  // receive side is never materialised: every received byte is handed to the
+  // consumer in bounded fragments. Collective contract: every rank calls it
+  // (also with all-empty spans); a local preparation failure, cap rejection
+  // or consumer exception on ANY rank makes the call throw on EVERY rank
+  // after an identical collective sequence, so the next collective stays
+  // matched. Consumer side effects of a failed exchange are the caller's to
+  // discard (they must only touch candidate/staging storage).
+  virtual void exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+                                 const MhdStreamingExchangeLimits& limits,
+                                 const MhdFragmentConsumer& consumer) = 0;
   [[nodiscard]] virtual std::uint64_t allreduceMaxUint64(std::uint64_t value) = 0;
   [[nodiscard]] virtual double allreduceMinDouble(double value) = 0;
   [[nodiscard]] virtual double allreduceMaxDouble(double value) = 0;
@@ -91,6 +123,9 @@ class MhdSerialHaloTransport final : public MhdHaloTransport {
   [[nodiscard]] int size() const noexcept override { return 1; }
   [[nodiscard]] std::vector<std::vector<std::uint8_t>> exchange(
       const std::vector<std::vector<std::uint8_t>>& send) override;
+  void exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+                         const MhdStreamingExchangeLimits& limits,
+                         const MhdFragmentConsumer& consumer) override;
   [[nodiscard]] std::uint64_t allreduceMaxUint64(std::uint64_t value) override { return value; }
   [[nodiscard]] double allreduceMinDouble(double value) override { return value; }
   [[nodiscard]] double allreduceMaxDouble(double value) override { return value; }
@@ -149,18 +184,22 @@ struct MhdLevelStepperConfig {
   // transport's per-peer count/layout metadata of one round (see
   // exchangeRoundModelBytes), not only the logical payload.
   std::uint64_t comm_budget_bytes = k_mhd_default_comm_budget_bytes_per_rank;
-  // Pass 11 (M10-05): bytes the injected transport keeps live in addition to
-  // the logical payloads it is handed and returns (bounded all-to-all send +
-  // receive round buffers and per-peer layout). The production bridge sets
-  // it from parallel::mpiTransportRoundLimitBytes(); it enters every MP03
-  // live-set check of this stepper.
+  // Pass 11 (M10-05), Pass 13: bytes the injected transport keeps live in
+  // addition to the caller-owned send payloads during one streaming exchange
+  // (send + receive round buffers, 64-bit count arrays and the two O(W)
+  // on-demand round cursors; never a full receive, never per-round plans).
+  // The production bridge sets it from
+  // parallel::streamingAlltoallTransportBytes(W, round limit, round limit);
+  // it enters every MP03 live-set check of this stepper.
   std::uint64_t transport_staging_bytes = 0U;
   // Pass 05 (M05-03): TEST-ONLY fault injection. When set, it is invoked with
   // the name of every fallible local preparation seam that precedes a
   // collective ("rounds.proposals", "rounds.staging", "rounds.union",
   // "exchange.packing", "exchange.receive"); throwing from it on ONE rank must
-  // make every rank refuse coherently before the next collective. Production
-  // callers leave it empty.
+  // make every rank refuse coherently before the next collective. Pass 13
+  // adds the streaming-consumer seams "rounds.consume" and
+  // "exchange.consume" (first fragment of each source, inside the transport
+  // collective; agreed by the transport). Production callers leave it empty.
   std::function<void(std::string_view seam)> test_fault_injection{};
 };
 
@@ -474,6 +513,13 @@ class MhdLevelStepper {
     ItemKind kind = ItemKind::kGhostCellDirect;
     std::uint8_t axis = 0U;
     std::uint8_t scale = 1U;
+    // Pass 13 (M07-06): receive-ordering class of a write-list item (fills
+    // existing padding; sizeof(Item) is unchanged). 0 = the item's
+    // destination region overlaps no other item's destination or source
+    // footprint in its list, so its remote values may be applied as soon as
+    // they are decoded (commutes exactly with every other item). 1 = it
+    // must be applied in list order (staged until the post-round pass).
+    std::uint8_t ordered = 0U;
     std::uint32_t src = 0U;
     std::uint32_t dst = 0U;
     Box dst_box{};
@@ -585,15 +631,46 @@ class MhdLevelStepper {
   void planReconciliation();
   void planCrossLevel();
   void finalizeItemLists();
+  // Pass 13 (M07-06): halo slab fragmentation by planes/rows/values with
+  // import offsets of every fragment inside the unchanged import layout.
+  void fragmentHaloItems();
+  // Pass 13: receive-ordering classification of write lists (Item::ordered).
+  void classifyReceiveOrdering(std::vector<Item>& list) const;
+  [[nodiscard]] std::uint64_t exchangePieceLimitBytes() const noexcept;
   [[nodiscard]] MhdPatchBoundary boundaryForPatch(const TopoPatch& patch) const;
 
   // Exchange framework.
-  template <class Packer, class Applier>
+  // Pass 13 (M07-06/M12-03): `direct` maps a remote item to its governed
+  // destination storage (double*, values in (k, j, i) order) when values may
+  // be decoded straight into it (halo import buffers), or nullptr.
+  template <class Packer, class Applier, class Direct>
   void runItems(std::uint64_t phase_id, std::span<const Item> items, Packer&& pack,
-                Applier&& apply, bool remote_only);
-  template <class Packer, class Applier>
+                Applier&& apply, Direct&& direct, bool remote_only);
+  template <class Packer, class Applier, class Direct>
   void runItemsRound(std::uint64_t phase_word, std::span<const Item> items, Packer&& pack,
-                     Applier&& apply, bool remote_only);
+                     Applier&& apply, Direct&& direct, bool remote_only);
+  // Pass 13: incremental per-source decoder of one streaming round (O(W)
+  // retained; no received payload is ever materialised).
+  struct PeerDecoder {
+    std::array<std::uint8_t, 32> header{};  // k_header_words x 8 bytes
+    std::array<std::uint8_t, 8> carry{};    // partial double across fragments
+    std::uint32_t header_bytes = 0U;
+    std::uint32_t carry_bytes = 0U;
+    std::uint64_t logical_bytes = 0U;     // bytes consumed (next expected offset)
+    std::uint64_t expected_values = 0U;   // receiver plan
+    std::uint64_t decoded_values = 0U;
+    std::size_t item = 0U;                // round-local index of the current item
+    std::size_t next_scan = 0U;           // first round-local index not yet opened
+    std::size_t item_values = 0U;
+    std::size_t item_position = 0U;
+    double* target = nullptr;             // current item destination
+    std::uint8_t mode = 0U;               // 0 none, 1 direct, 2 ordered stage, 3 scratch
+    std::uint64_t ordered_base = 0U;      // staging offsets (doubles)
+    std::uint64_t ordered_cursor = 0U;
+    std::uint64_t scratch_base = 0U;      // == end of the ordered region
+    std::uint64_t scratch_values = 0U;
+    std::uint64_t ordered_read = 0U;      // post-round list-order read cursor
+  };
   // Pass 05 (M05-02, supersedes the pass-04 destination ranges): bounded
   // exchange rounds at ITEM granularity. Every exchanged list is totally
   // ordered by a rank-invariant key (RoundKey: destination topology index,
@@ -607,7 +684,9 @@ class MhdLevelStepper {
   // subdivided between its items (planes/edge boxes), and the application
   // order - hence every result bit - is the unsplit order. Only one item
   // larger than the budget is irreducible (refused collectively by
-  // admitMemory; value-range splitting of a single item is not implemented).
+  // admitMemory). Pass 09 split reconciliation/cross-level items by value
+  // range; Pass 13 splits halo slabs as well (fragmentHaloItems), so every
+  // exchanged item is bounded by exchangePieceLimitBytes().
   // COLLECTIVE; every fallible local seam is agreed before the next
   // collective (M05-03).
   using RoundKey = std::array<std::uint64_t, 9>;
@@ -709,6 +788,11 @@ class MhdLevelStepper {
   std::vector<std::vector<std::pair<std::array<std::int64_t, 3>, std::uint32_t>>> m_bins;
   std::vector<std::array<std::int64_t, 3>> m_bin_size;
   // Phase item lists (only items with a local source or a local destination).
+  // Pass 13: halo fragment metadata lease (topology governor), reserved by
+  // the counting pass of fragmentHaloItems BEFORE the fragmented list is
+  // allocated; covers the growth of m_halo_items beyond the topology bound.
+  // Declared before the lists it covers so it is released after them.
+  core::MemoryReservation m_fragment_reservation{};
   std::vector<Item> m_halo_items;          // remote-source halo values (exchange only)
   std::vector<Item> m_face_self_items;
   std::vector<Item> m_face_cross_items;
@@ -729,12 +813,22 @@ class MhdLevelStepper {
   std::vector<double> m_exchange_scratch;
   // Exchange staging (kCommunication; capacity retained across phases).
   // Pass 05 (M05-02): wire staging only. Values are packed straight into the
-  // per-peer wire buffers (sized exactly per round, released before growth)
-  // and unpacked item by item from the transport's received payloads through
-  // m_exchange_scratch; no double-typed per-peer send/receive mirrors exist.
+  // per-peer wire buffers (sized exactly per round, released before growth).
+  // Pass 13: received values are decoded incrementally from transport
+  // fragments (see PeerDecoder / m_receive_staging); no received payload and
+  // no double-typed per-peer receive mirror exists.
   std::vector<std::vector<std::uint8_t>> m_send_bytes;
   std::vector<std::uint64_t> m_send_value_counts;  // per peer, one round
   std::vector<std::uint64_t> m_peer_cursor;        // per peer, one round
+  // Pass 13 (M12-01/M07-06): streaming receive state. Send view (one span per
+  // peer over m_send_bytes), per-peer decoders, and the per-round receive
+  // staging: per source an ordered-item region (values of remote items that
+  // must be applied in list order) and one item scratch region (largest
+  // remote non-ordered, non-direct item). Sized exactly per round after the
+  // round admission check; halo values bypass it (decoded into halo_import).
+  std::vector<std::span<const std::uint8_t>> m_send_view;
+  std::vector<PeerDecoder> m_peer_decoders;
+  std::vector<double> m_receive_staging;
   std::uint64_t m_comm_peak_bytes = 0U;            // telemetry high water
   std::uint64_t m_phase_counter = 0U;
   // Pass 11 (M10-05): governs the RETAINED round plan (boundary keys + the

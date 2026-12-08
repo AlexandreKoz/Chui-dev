@@ -16,6 +16,20 @@
 //  (5) a consumer exception on ONE rank is agreed: every rank throws after
 //      finishing the identical round sequence (no stranded collective);
 //  (6) zero-work ranks (empty send lists) participate without allocation.
+// Pass 13 (M12-01/M10-05/M12-03) additions, same registration (1/2/4 ranks):
+//  (7) span streaming of ONE shared payload to every peer (no per-peer
+//      copies); the consumer verifies every byte against its generator
+//      incrementally and never rebuilds a message;
+//  (8) growing message size at fixed capacity: the live set reported is
+//      sum(send) + coexisting + consumer staging + transport bytes, the
+//      transport-owned part is independent of the message size, and the
+//      first size over the cap is rejected on every rank;
+//  (9) asymmetric consumer staging (one rank) over the cap: agreed rejection
+//      before any payload round, no lease left behind;
+// (10) local preparation failures at the pre-count and post-count seams on
+//      ONE rank (COSMOSIM_MPI_TEST_FAULT): every rank throws, leases freed;
+// (11) lease lifetime: the transport lease is committed while fragments are
+//      consumed and released on success, cap rejection and consumer failure.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +37,7 @@
 #include <span>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <mpi.h>
@@ -52,6 +67,17 @@ std::vector<std::vector<std::uint8_t>> makeSend(int rank, int world, bool zero_w
 
 bool allThrew(const par::MpiContext& mpi, bool local_threw) {
   return mpi.allreduceSumUint64(local_threw ? 1U : 0U) == static_cast<std::uint64_t>(mpi.worldSize());
+}
+
+// Byte `offset` of the shared payload sent by `source` (Pass 13 fixtures).
+std::uint8_t sharedByte(std::size_t source, std::size_t offset) {
+  return static_cast<std::uint8_t>((source * 131U + offset * 7U + (offset >> 8U)) & 0xFFU);
+}
+
+std::vector<std::uint8_t> makeShared(int rank, std::size_t bytes) {
+  std::vector<std::uint8_t> payload(bytes);
+  for (std::size_t i = 0; i < bytes; ++i) payload[i] = sharedByte(static_cast<std::size_t>(rank), i);
+  return payload;
 }
 
 }  // namespace
@@ -137,6 +163,153 @@ int main(int argc, char** argv) {
         threw = true;
       }
       if (world > 1) CHUI_REQUIRE(allThrew(mpi, threw));
+      // ---------------- Pass 13 ----------------
+      const auto self = static_cast<std::size_t>(rank);
+      const auto world_size = static_cast<std::size_t>(world);
+      // (7) One shared payload, W views; incremental verification only.
+      {
+        const std::vector<std::uint8_t> shared = makeShared(rank, 5000U + 13U * self);
+        std::vector<std::span<const std::uint8_t>> view(world_size, std::span<const std::uint8_t>(shared));
+        std::vector<std::size_t> next(world_size, 0U);  // next expected offset per source
+        std::size_t mismatches = 0U;
+        std::size_t largest = 0U;
+        bool committed_during = true;
+        (void)par::exchangeStreamingAlltoallSpans(
+            mpi, view, par::GovernedAlltoallOptions{.governor = &governor, .owner = "test.spans"},
+            [&](std::size_t source, std::size_t offset, std::span<const std::uint8_t> fragment) {
+              committed_during = committed_during && governor.snapshot().committed_bytes > 0U;  // (11)
+              largest = std::max(largest, fragment.size());
+              if (offset != next[source]) ++mismatches;
+              for (std::size_t i = 0; i < fragment.size(); ++i) {
+                if (fragment[i] != sharedByte(source, offset + i)) ++mismatches;
+              }
+              next[source] = offset + fragment.size();
+            });
+        CHUI_REQUIRE(mismatches == 0U);
+        CHUI_REQUIRE(committed_during);
+        CHUI_REQUIRE(largest <= par::mpiTransportRoundLimitBytes());
+        for (std::size_t source = 0; source < world_size && world > 1; ++source) {
+          CHUI_REQUIRE(next[source] == 5000U + 13U * source);
+        }
+        CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);  // (11) released on success
+      }
+      // (8) Growing message size at a fixed capacity.
+      {
+        const std::uint64_t cap = 96U * 1024U;
+        const std::uint64_t coexisting = 1024U;
+        const std::uint64_t staging = 512U;
+        std::uint64_t transport_part = 0U;
+        bool rejected = false;
+        for (std::size_t bytes = 256U; bytes <= 64U * 1024U && !rejected; bytes *= 2U) {
+          const std::vector<std::uint8_t> shared = makeShared(rank, bytes);
+          std::vector<std::span<const std::uint8_t>> view(world_size, std::span<const std::uint8_t>(shared));
+          bool threw = false;
+          std::uint64_t live = 0U;
+          try {
+            live = par::exchangeStreamingAlltoallSpans(
+                mpi, view,
+                par::GovernedAlltoallOptions{.governor = &governor,
+                                             .communication_cap_bytes = cap,
+                                             .coexisting_bytes = coexisting,
+                                             .consumer_staging_bytes = staging,
+                                             .owner = "test.growing"},
+                [](std::size_t, std::size_t, std::span<const std::uint8_t>) {});
+          } catch (const std::exception&) {
+            threw = true;
+          }
+          CHUI_REQUIRE(mpi.allreduceSumUint64(threw ? 1U : 0U) % static_cast<std::uint64_t>(world) == 0U);
+          CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);
+          if (threw) {
+            rejected = true;
+            // Necessary condition for a rejection: the complete live set
+            // (with the largest possible transport part) exceeds the cap.
+            CHUI_REQUIRE(bytes * world_size + coexisting + staging +
+                             par::streamingAlltoallTransportBytes(world_size,
+                                                                  par::mpiTransportRoundLimitBytes(),
+                                                                  par::mpiTransportRoundLimitBytes()) >
+                         cap);
+            break;
+          }
+          CHUI_REQUIRE(live <= cap);
+          const std::uint64_t send_total = static_cast<std::uint64_t>(bytes) * world_size;
+          CHUI_REQUIRE(live >= send_total + coexisting + staging);
+          const std::uint64_t part = live - send_total - coexisting - staging;
+          // Transport-owned bytes: round buffers <= 2 x round limit + O(W)
+          // layout, whatever the message size.
+          CHUI_REQUIRE(part <= par::streamingAlltoallTransportBytes(
+                                   world_size, par::mpiTransportRoundLimitBytes(),
+                                   par::mpiTransportRoundLimitBytes()));
+          if (bytes >= 4U * par::mpiTransportRoundLimitBytes() && transport_part != 0U) {
+            CHUI_REQUIRE(part == transport_part);  // saturated: independent of size
+          }
+          if (bytes >= 4U * par::mpiTransportRoundLimitBytes()) transport_part = part;
+        }
+        CHUI_REQUIRE(rejected || world == 1);
+      }
+      // (9) Asymmetric consumer staging over the cap on the last rank only.
+      {
+        const std::vector<std::uint8_t> shared = makeShared(rank, 1024U);
+        std::vector<std::span<const std::uint8_t>> view(world_size, std::span<const std::uint8_t>(shared));
+        std::size_t delivered = 0U;
+        bool threw = false;
+        try {
+          (void)par::exchangeStreamingAlltoallSpans(
+              mpi, view,
+              par::GovernedAlltoallOptions{
+                  .governor = &governor,
+                  .communication_cap_bytes = 1U << 20U,
+                  .consumer_staging_bytes = rank == world - 1 ? (2U << 20U) : 0U,
+                  .owner = "test.asymmetric_staging"},
+              [&](std::size_t, std::size_t, std::span<const std::uint8_t> fragment) {
+                delivered += fragment.size();
+              });
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        CHUI_REQUIRE(allThrew(mpi, threw));
+        CHUI_REQUIRE(delivered == 0U);  // rejected before any payload round
+        CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);
+      }
+      // (10) One-rank local preparation failure at each fallible seam.
+      for (const char* seam : {"alltoall_pre_count", "alltoall_post_count"}) {
+        const std::string spec = std::string(seam) + ":" + std::to_string(world - 1);
+        setenv("COSMOSIM_MPI_TEST_FAULT", spec.c_str(), 1);
+        const std::vector<std::uint8_t> shared = makeShared(rank, 2048U);
+        std::vector<std::span<const std::uint8_t>> view(world_size, std::span<const std::uint8_t>(shared));
+        std::size_t delivered = 0U;
+        bool threw = false;
+        try {
+          (void)par::exchangeStreamingAlltoallSpans(
+              mpi, view, par::GovernedAlltoallOptions{.governor = &governor, .owner = "test.seam"},
+              [&](std::size_t, std::size_t, std::span<const std::uint8_t> fragment) {
+                delivered += fragment.size();
+              });
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        unsetenv("COSMOSIM_MPI_TEST_FAULT");
+        CHUI_REQUIRE(allThrew(mpi, threw));
+        CHUI_REQUIRE(delivered == 0U);
+        CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);
+      }
+      // (11) Release after a consumer failure (fixture (5) re-run on spans).
+      {
+        const std::vector<std::uint8_t> shared = makeShared(rank, 3000U);
+        std::vector<std::span<const std::uint8_t>> view(world_size, std::span<const std::uint8_t>(shared));
+        bool threw = false;
+        try {
+          (void)par::exchangeStreamingAlltoallSpans(
+              mpi, view, par::GovernedAlltoallOptions{.governor = &governor, .owner = "test.fail"},
+              [&](std::size_t, std::size_t, std::span<const std::uint8_t>) {
+                if (rank == 0) throw std::runtime_error("injected consumer failure");
+              });
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        if (world > 1) CHUI_REQUIRE(allThrew(mpi, threw));
+        CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);
+      }
+
       // The communicator is still usable in lock-step afterwards.
       CHUI_REQUIRE(mpi.allreduceSumUint64(1U) == static_cast<std::uint64_t>(world));
     } catch (const std::exception& error) {

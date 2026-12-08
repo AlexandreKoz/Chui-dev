@@ -231,6 +231,32 @@ std::vector<std::vector<std::uint8_t>> MpiMhdHaloTransport::exchange(
   return parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
 }
 
+void MpiMhdHaloTransport::exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+                                            const mhd::MhdStreamingExchangeLimits& limits,
+                                            const mhd::MhdFragmentConsumer& consumer) {
+  if (size() == 1) {
+    if (send.size() != 1U) {
+      throw std::invalid_argument("MHD streaming exchange payload extent must match world size");
+    }
+    return;
+  }
+  // The stepper's communication lease already covers the transport staging
+  // (transport_staging_bytes), so the transport applies the cap without a
+  // second governor reservation (no double count, no other memory class).
+  const std::size_t self = static_cast<std::size_t>(rank());
+  parallel::GovernedAlltoallOptions options{};
+  options.governor = nullptr;
+  options.communication_cap_bytes = limits.communication_cap_bytes;
+  options.coexisting_bytes = limits.coexisting_bytes;
+  options.consumer_staging_bytes = limits.consumer_staging_bytes;
+  options.owner = "mhd.level_stepper.exchange";
+  (void)parallel::exchangeStreamingAlltoallSpans(
+      m_mpi, send, options,
+      [&](std::size_t source, std::size_t offset, std::span<const std::uint8_t> fragment) {
+        if (source != self) consumer(source, offset, fragment);
+      });
+}
+
 std::uint64_t MpiMhdHaloTransport::allreduceMaxUint64(std::uint64_t value) {
   return m_mpi.allreduceMaxUint64(value);
 }
@@ -1206,14 +1232,13 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     stepper_config.hierarchy_epoch = m_hierarchy_epoch;
     stepper_config.topology_governor = m_governor;
     stepper_config.comm_budget_bytes = m_config.mhd.performance.mhd_comm_budget_mib_per_rank * k_mib;
-    // Pass 11 (M10-05): the bounded all-to-all keeps one send and one receive
-    // round buffer (each <= the round limit) plus per-peer layout live.
-    stepper_config.transport_staging_bytes = core::checkedMemoryBytesAdd(
-        core::checkedMemoryBytesMultiply(parallel::mpiTransportRoundLimitBytes(), 2U,
-                                         "MHD transport staging"),
-        core::checkedMemoryBytesMultiply(static_cast<std::uint64_t>(std::max(m_transport.size(), 1)),
-                                         2U * sizeof(int) + sizeof(std::size_t), "MHD transport layout"),
-        "MHD transport staging");
+    // Pass 13 (M12-01): the streaming all-to-all keeps one send and one
+    // receive round buffer (each <= the round limit), the 64-bit count arrays
+    // and two O(W) on-demand round cursors live - independent of the number
+    // of rounds.
+    stepper_config.transport_staging_bytes = parallel::streamingAlltoallTransportBytes(
+        static_cast<std::size_t>(std::max(m_transport.size(), 1)),
+        parallel::mpiTransportRoundLimitBytes(), parallel::mpiTransportRoundLimitBytes());
     m_stepper = std::make_unique<mhd::MhdLevelStepper>(m_policy, m_level_domain, std::move(bindings),
                                                        m_remote, stepper_config);
   } catch (...) {

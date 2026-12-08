@@ -73,6 +73,16 @@ std::vector<std::vector<std::uint8_t>> MhdSerialHaloTransport::exchange(
   return std::vector<std::vector<std::uint8_t>>(1U);
 }
 
+void MhdSerialHaloTransport::exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+                                               const MhdStreamingExchangeLimits&,
+                                               const MhdFragmentConsumer&) {
+  // One rank: nothing is ever delivered (send[rank()] is never delivered).
+  if (send.size() != 1U) {
+    throwTopology(MhdErrorCode::kMpiEpochMismatch,
+                  "serial transport received a multi-rank payload set");
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Level lattice helpers
 // ---------------------------------------------------------------------------
@@ -456,11 +466,15 @@ void MhdLevelStepper::buildTopology(std::vector<MhdRemotePatchDescriptor> remote
   planReconciliation();
   planCrossLevel();
   finalizeItemLists();
-  if (m_topology_reservation.valid() && topologyCapacityBytes() > m_topology_reservation.bytes()) {
+  // Pass 13: the halo fragment lease (reserved before the fragmented list
+  // was allocated) is part of the pre-admitted structural bound.
+  const std::uint64_t pre_admitted =
+      m_topology_reservation.bytes() + m_fragment_reservation.bytes();
+  if (m_topology_reservation.valid() && topologyCapacityBytes() > pre_admitted) {
     std::ostringstream stream;
     stream << "planned topology metadata (" << topologyCapacityBytes()
-           << " B) exceeds its pre-admitted structural bound (" << m_topology_reservation.bytes()
-           << " B)";
+           << " B) exceeds its pre-admitted structural bound (" << pre_admitted
+           << " B, including the halo fragment lease)";
     throwTopology(MhdErrorCode::kMemoryBudgetExceeded, stream.str());
   }
 }
@@ -1294,8 +1308,7 @@ void MhdLevelStepper::finalizeItemLists() {
   // self-consistent pieces with unchanged values; the rank-invariant order
   // key (dst, kind, axis, ~src, src_offset, dst_box.lo) stays strictly
   // increasing across pieces, so round boundaries may fall between them.
-  const std::uint64_t piece_limit =
-      std::max<std::uint64_t>(std::uint64_t{1} << 16U, m_config.comm_budget_bytes / 8U);
+  const std::uint64_t piece_limit = exchangePieceLimitBytes();
   const auto split = [&](std::vector<Item>& list) {
     bool needed = false;
     for (const Item& item : list) {
@@ -1362,10 +1375,189 @@ void MhdLevelStepper::finalizeItemLists() {
       item.kind = kind;
     }
   };
+  // Pass 13 (M07-06): receive-ordering classes of every write list (the
+  // energy variants inherit the record classes: identical geometry).
+  for (std::vector<Item>* list : {&m_face_cross_items, &m_edge_cross_items, &m_record_cross_items,
+                                  &m_face_fine_items, &m_record_fine_items}) {
+    classifyReceiveOrdering(*list);
+  }
+  for (std::vector<Item>& list : m_edge_fine_items) {
+    classifyReceiveOrdering(list);
+  }
   energy_variant(m_record_self_items, ItemKind::kEnergyRecordOwner, m_energy_self_items);
   energy_variant(m_record_cross_items, ItemKind::kEnergyRecordOwner, m_energy_cross_items);
   energy_variant(m_record_fine_items, ItemKind::kEnergyRecordFine, m_energy_fine_items);
-  // Halo exchange items are in (destination, plan order) already.
+  // Halo exchange items are in (destination, plan order) already; Pass 13
+  // fragments oversized slabs in place of their parent (order preserved).
+  fragmentHaloItems();
+}
+
+std::uint64_t MhdLevelStepper::exchangePieceLimitBytes() const noexcept {
+  // Pass 09 used max(64 KiB, budget / 8); Pass 13 lowers the floor to 4 KiB
+  // so a reduced communication budget still yields pieces well inside one
+  // round (unchanged for every budget >= 512 KiB, e.g. the 64 MiB default).
+  return std::max<std::uint64_t>(std::uint64_t{1} << 12U, m_config.comm_budget_bytes / 8U);
+}
+
+namespace {
+
+[[nodiscard]] bool isHaloSlabKind(std::uint8_t kind_value, std::uint8_t ghost_cell_direct,
+                                  std::uint8_t ghost_face_restricted) noexcept {
+  return kind_value >= ghost_cell_direct && kind_value <= ghost_face_restricted;
+}
+
+// Pass 13 (M07-06): deterministic outer-axis-first slicing of a box item into
+// contiguous value ranges of its (k, j, i) import layout. A slab along
+// `axis` is a contiguous range only when every axis outside it has extent 1
+// (guaranteed by the outer-first order: a further split only happens to a
+// single-plane piece); the guard keeps that a hard invariant. Emits pieces in
+// increasing (lo[2], lo[1], lo[0]) order. Allocation-free.
+template <class ItemT, class Emit>
+void sliceBoxItem(const ItemT& item, int axis, std::uint64_t values_per_element,
+                  std::uint64_t limit, Emit& emit) {
+  const auto extent = [](const ItemT& it, int a) { return it.dst_box.hi[a] - it.dst_box.lo[a]; };
+  const auto volume = static_cast<std::uint64_t>(item.dst_box.volume());
+  const std::uint64_t bytes = 2U * sizeof(double) * values_per_element * volume;
+  if (bytes <= limit || axis < 0) {
+    emit(item);
+    return;
+  }
+  const std::int64_t n = extent(item, axis);
+  if (n <= 1) {
+    sliceBoxItem(item, axis - 1, values_per_element, limit, emit);
+    return;
+  }
+  for (int outer = axis + 1; outer < 3; ++outer) {
+    if (extent(item, outer) != 1) {
+      throwTopology(MhdErrorCode::kStaleGeometry,
+                    "halo fragment would not be a contiguous import range");
+    }
+  }
+  const std::uint64_t per_unit = bytes / static_cast<std::uint64_t>(n);  // exact
+  const auto planes = static_cast<std::int64_t>(std::max<std::uint64_t>(1U, limit / per_unit));
+  std::uint64_t stride = values_per_element;  // values per unit step along `axis`
+  for (int inner = 0; inner < axis; ++inner) {
+    stride *= static_cast<std::uint64_t>(extent(item, inner));
+  }
+  for (std::int64_t lo = item.dst_box.lo[axis]; lo < item.dst_box.hi[axis]; lo += planes) {
+    ItemT cut = item;
+    cut.dst_box.lo[axis] = lo;
+    cut.dst_box.hi[axis] = std::min(item.dst_box.hi[axis], lo + planes);
+    cut.import_offset =
+        item.import_offset + static_cast<std::uint64_t>(lo - item.dst_box.lo[axis]) * stride;
+    sliceBoxItem(cut, axis - 1, values_per_element, limit, emit);
+  }
+}
+
+template <class BoxT>
+[[nodiscard]] bool boxesOverlap(const BoxT& a, const BoxT& b) noexcept {
+  for (int axis = 0; axis < 3; ++axis) {
+    if (a.hi[axis] <= b.lo[axis] || b.hi[axis] <= a.lo[axis]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+void MhdLevelStepper::fragmentHaloItems() {
+  const std::uint64_t limit = exchangePieceLimitBytes();
+  const auto cell_direct = static_cast<std::uint8_t>(ItemKind::kGhostCellDirect);
+  const auto face_restricted = static_cast<std::uint8_t>(ItemKind::kGhostFaceRestricted);
+  const auto values_per_element = [](const Item& item) -> std::uint64_t {
+    return item.kind == ItemKind::kGhostCellDirect || item.kind == ItemKind::kGhostCellRestricted
+        ? 9U
+        : 1U;
+  };
+  // (1) Counting pass: no allocation.
+  std::uint64_t fragments = 0U;
+  bool needed = false;
+  auto count = [&](const Item&) { ++fragments; };
+  for (const Item& item : m_halo_items) {
+    if (!isHaloSlabKind(static_cast<std::uint8_t>(item.kind), cell_direct, face_restricted)) {
+      ++fragments;
+      continue;
+    }
+    const std::uint64_t before = fragments;
+    sliceBoxItem(item, 2, values_per_element(item), limit, count);
+    needed = needed || fragments - before > 1U;
+  }
+  if (!needed) {
+    m_fragment_reservation.release();  // a rebuilt topology without fragments
+    return;
+  }
+  // (2) Governed lease for the fragmented list BEFORE it is allocated (the
+  // parent list stays covered by the topology lease until it is freed).
+  if (m_config.topology_governor != nullptr) {
+    const std::uint64_t bytes = fragments * sizeof(Item);
+    if (fragments != 0U && bytes / fragments != sizeof(Item)) {
+      throwTopology(MhdErrorCode::kMemoryBudgetExceeded, "halo fragment bound overflows");
+    }
+    try {
+      m_fragment_reservation = m_config.topology_governor->reserve(
+          core::MemoryClass::kPhaseResident, bytes, "mhd_level_stepper.halo_fragments");
+      m_fragment_reservation.commit();
+    } catch (const core::MemoryAdmissionError& error) {
+      throwTopology(MhdErrorCode::kMemoryBudgetExceeded,
+                    std::string("halo fragment metadata admission refused: ") + error.what());
+    }
+  }
+  // (3) Exact allocation, emission in parent order (round keys stay sorted).
+  std::vector<Item> out;
+  out.reserve(static_cast<std::size_t>(fragments));
+  auto emit = [&](const Item& piece) { out.push_back(piece); };
+  for (const Item& item : m_halo_items) {
+    if (!isHaloSlabKind(static_cast<std::uint8_t>(item.kind), cell_direct, face_restricted)) {
+      out.push_back(item);
+      continue;
+    }
+    sliceBoxItem(item, 2, values_per_element(item), limit, emit);
+  }
+  m_halo_items.swap(out);
+}
+
+void MhdLevelStepper::classifyReceiveOrdering(std::vector<Item>& list) const {
+  // The list is sorted by destination first, so all items writing one patch
+  // form a contiguous run (binary search). An item is ORDERED when another
+  // item of the same axis writes an overlapping destination region, or reads
+  // (conservative source footprint, including restriction stencils) a region
+  // overlapping it. Unordered items commute with every other item of the
+  // list, so applying them on arrival is bit-identical to list order.
+  for (Item& item : list) {
+    item.ordered = 0U;
+  }
+  const auto by_dst = [](const Item& item, std::uint32_t dst) { return item.dst < dst; };
+  const auto dst_by = [](std::uint32_t dst, const Item& item) { return dst < item.dst; };
+  for (std::size_t x = 0; x < list.size(); ++x) {
+    const auto begin = std::lower_bound(list.begin(), list.end(), list[x].dst, by_dst);
+    const auto end = std::upper_bound(begin, list.end(), list[x].dst, dst_by);
+    for (auto it = begin; it != end; ++it) {
+      if (static_cast<std::size_t>(it - list.begin()) != x && it->axis == list[x].axis &&
+          boxesOverlap(it->dst_box, list[x].dst_box)) {
+        list[x].ordered = 1U;
+        break;
+      }
+    }
+  }
+  for (std::size_t y = 0; y < list.size(); ++y) {
+    const Item& reader = list[y];
+    Box footprint = reader.dst_box;
+    const auto scale = static_cast<std::int64_t>(reader.scale);
+    for (int axis = 0; axis < 3; ++axis) {
+      footprint.lo[axis] = scale * reader.dst_box.lo[axis] + reader.src_offset[axis];
+      footprint.hi[axis] =
+          scale * (reader.dst_box.hi[axis] - 1) + reader.src_offset[axis] + scale + 1;
+    }
+    const auto begin = std::lower_bound(list.begin(), list.end(), reader.src, by_dst);
+    const auto end = std::upper_bound(begin, list.end(), reader.src, dst_by);
+    for (auto it = begin; it != end; ++it) {
+      if (static_cast<std::size_t>(it - list.begin()) != y && it->axis == reader.axis &&
+          boxesOverlap(it->dst_box, footprint)) {
+        it->ordered = 1U;
+      }
+    }
+  }
 }
 
 }  // namespace cosmosim::mhd

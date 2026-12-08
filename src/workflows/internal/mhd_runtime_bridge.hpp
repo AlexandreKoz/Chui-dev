@@ -72,6 +72,11 @@ class MpiMhdHaloTransport final : public mhd::MhdHaloTransport {
   [[nodiscard]] int size() const noexcept override;
   [[nodiscard]] std::vector<std::vector<std::uint8_t>> exchange(
       const std::vector<std::vector<std::uint8_t>>& send) override;
+  // Pass 13: production path - parallel::exchangeStreamingAlltoallSpans
+  // (on-demand rounds, no full receive, agreed cap/consumer failure).
+  void exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+                         const mhd::MhdStreamingExchangeLimits& limits,
+                         const mhd::MhdFragmentConsumer& consumer) override;
   [[nodiscard]] std::uint64_t allreduceMaxUint64(std::uint64_t value) override;
   [[nodiscard]] double allreduceMinDouble(double value) override;
   [[nodiscard]] double allreduceMaxDouble(double value) override;

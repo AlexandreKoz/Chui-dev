@@ -245,6 +245,73 @@ void testBoundedMpiTransferPlannerSyntheticLimits() {
   assert(multiplication_overflow_threw);
 }
 
+// Pass 13 (M12-01): on-demand round cursor. SOURCE ONLY - NOT RUN.
+//  (a) identical layouts to the legacy materialised planner;
+//  (b) round counts in the 1e11 range are addressed in O(W) storage: the
+//      cursor never allocates per round and storageBytes(W) = 16 W does not
+//      depend on R; first, middle, last and post-last layouts are exact;
+//  (c) the round-0 aggregate is the maximum round; invalid limits reject.
+void testBoundedMpiRoundCursorOnDemand() {
+  namespace parallel = cosmosim::parallel;
+  const std::vector<std::vector<std::size_t>> cases{
+      {}, {0U, 0U}, {7U}, {8U}, {4U, 4U}, {0U, 1U, 9U}, {13U, 2U, 0U, 6U}};
+  for (const auto& counts : cases) {
+    for (const std::size_t round_limit : {std::size_t{4}, std::size_t{6}, std::size_t{7}}) {
+      if (!counts.empty() && counts.size() > round_limit) continue;
+      const auto plan = parallel::planBoundedMpiTransferRounds(counts, 7U, round_limit);
+      parallel::BoundedMpiRoundCursor cursor;
+      cursor.reset(counts, 7U, round_limit);
+      assert(cursor.roundCount() == plan.rounds.size());
+      std::size_t max_round = 0U;
+      for (std::size_t r = 0; r < plan.rounds.size(); ++r) {
+        const auto& layout = cursor.layout(r);
+        assert(layout.counts == plan.rounds[r].counts);
+        assert(layout.displacements == plan.rounds[r].displacements);
+        assert(layout.logical_offsets == plan.rounds[r].logical_offsets);
+        assert(layout.round_count == plan.rounds[r].round_count);
+        max_round = std::max(max_round, layout.round_count);
+      }
+      assert(cursor.maxRoundCount() == max_round);
+    }
+  }
+  // (b) Large round counts without proportional retained planning memory.
+  const std::vector<std::size_t> huge{1'000'000'000'000ULL, 0U, 500'000'000'001ULL};
+  parallel::BoundedMpiRoundCursor cursor;
+  cursor.reset(huge, 7U, 6U);  // L = min(7, 6 / 3) = 2
+  assert(cursor.perPeerCountLimit() == 2U);
+  assert(cursor.roundCount() == 500'000'000'000ULL);
+  assert(cursor.maxRoundCount() == 4U);
+  assert(parallel::BoundedMpiRoundCursor::storageBytes(3U) ==
+         3U * (2U * sizeof(int) + sizeof(std::size_t)));
+  const auto& first = cursor.layout(0U);
+  assert(first.counts == std::vector<int>({2, 0, 2}));
+  assert(first.displacements == std::vector<int>({0, 2, 2}));
+  assert(first.counts.size() == 3U && first.counts.capacity() < 16U);  // O(W), not O(R)
+  const auto& middle = cursor.layout(250'000'000'000ULL);
+  assert(middle.counts == std::vector<int>({2, 0, 1}));  // peer 2 has 1 byte left
+  assert(middle.logical_offsets[2] == 500'000'000'000ULL);
+  const auto& last = cursor.layout(cursor.roundCount() - 1U);
+  assert(last.counts == std::vector<int>({2, 0, 0}));
+  assert(last.logical_offsets[0] == 999'999'999'998ULL);
+  const auto& after = cursor.layout(cursor.roundCount());
+  assert(after.round_count == 0U);
+  assert(after.logical_offsets[0] == huge[0] && after.logical_offsets[2] == huge[2]);
+  // (c) Invalid limits are rejected exactly as by the legacy planner.
+  bool rejected = false;
+  try {
+    parallel::BoundedMpiRoundCursor bad;
+    bad.reset(huge, 7U, 2U);  // fewer bytes per round than participants
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+  // The transport-owned resident bytes of one streaming exchange are
+  // independent of the logical size (only of W and the round aggregates).
+  assert(parallel::streamingAlltoallTransportBytes(4U, 1024U, 1024U) ==
+         2048U + 4U * 2U * sizeof(std::size_t) +
+             2U * parallel::BoundedMpiRoundCursor::storageBytes(4U));
+}
+
 void testDirectedAmrBoundaryRequestPlannerSelectsOnlySharedFaces() {
   namespace parallel = cosmosim::parallel;
   const parallel::AmrPatchPayloadRecord local{
@@ -2653,6 +2720,7 @@ int main() {
   testRestartMetadataLargeAndMalformedCounts();
   testExactDistributedCutRepairSynthetic();
   testBoundedMpiTransferPlannerSyntheticLimits();
+  testBoundedMpiRoundCursorOnDemand();
   testDirectedAmrBoundaryRequestPlannerSelectsOnlySharedFaces();
   testGhostPackUnpackRoundTrip();
   testGhostOptionalLaneAbsenceSurvivesWireAndCommit();
