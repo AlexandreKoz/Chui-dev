@@ -177,6 +177,8 @@ class MemoryReservation final {
   [[nodiscard]] bool committed() const noexcept;
   [[nodiscard]] std::uint64_t bytes() const noexcept;
   [[nodiscard]] MemoryClass memoryClass() const noexcept;
+  [[nodiscard]] bool covers(const MemoryGovernor& governor, MemoryClass memory_class,
+                            std::uint64_t bytes) const noexcept;
 
   // Transitions a pending reservation into physical commitment. Calling this
   // more than once is a logic error.
@@ -268,6 +270,8 @@ class MemoryGovernor final {
   void publishValidatedBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) noexcept;
 
   [[nodiscard]] MemoryGovernorSnapshot snapshot() const;
+  // Advisory process-and-node credit. reserve() is the authority under contention.
+  [[nodiscard]] std::uint64_t availableAdmissionBytes() const;
   [[nodiscard]] const MemoryGovernorPolicy& policy() const noexcept;
   // Diagnostic-boundary copy of the bounded per-owner table (allocates the
   // returned vector; never call from a hot path).

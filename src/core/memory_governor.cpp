@@ -332,6 +332,12 @@ MemoryClass MemoryReservation::memoryClass() const noexcept {
   return m_memory_class;
 }
 
+bool MemoryReservation::covers(const MemoryGovernor& governor, MemoryClass memory_class,
+                               std::uint64_t bytes) const noexcept {
+  return committed() && m_governor == &governor && m_memory_class == memory_class &&
+      m_bytes >= bytes;
+}
+
 void MemoryReservation::commit() {
   if (m_state != State::kPending || m_governor == nullptr) {
     throw std::logic_error("MemoryReservation.commit requires one live pending reservation");
@@ -772,6 +778,15 @@ MemoryGovernorSnapshot MemoryGovernor::snapshot() const {
   result.committed_by_class = m_committed_by_class;
   result.reserved_by_class = m_reserved_by_class;
   return result;
+}
+
+std::uint64_t MemoryGovernor::availableAdmissionBytes() const {
+  std::lock_guard lock(m_mutex);
+  const auto headroom = headroomBytesLocked(rawAccountedBytesLocked());
+  if (m_node_pool == nullptr) return headroom;
+  const auto capacity = m_node_pool->capacityBytes();
+  const auto used = m_node_pool->usedBytes();
+  return std::min(headroom, capacity > used ? capacity - used : 0U);
 }
 
 const MemoryGovernorPolicy& MemoryGovernor::policy() const noexcept {

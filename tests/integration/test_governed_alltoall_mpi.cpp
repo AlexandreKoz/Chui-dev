@@ -1,41 +1,14 @@
-// Pass 11 (M10-01 / M10-05, PERF MP03/MP06): governed and streaming bounded
-// all-to-all. SOURCE ONLY - NOT RUN / NOT QUALIFIED.
-//
-// Independent acceptance criteria (every rank, 1/2/4 ranks):
-//  (1) the governed exchange returns byte-identical payloads to the legacy
-//      exchange, its lease covers the receive side, and the lease outlives the
-//      payloads (declared first in the result);
-//  (2) a communication cap below the computed live set rejects the exchange
-//      on EVERY rank before any payload round (all ranks throw, then all
-//      ranks complete a subsequent barrier-equivalent reduction);
-//  (3) a governor whose headroom is insufficient on ONE rank only rejects the
-//      exchange on every rank (asymmetric headroom, agreed verdict);
-//  (4) the streaming exchange delivers exactly the logical payload through
-//      fragments of at most one round (forced tiny rounds with the test
-//      transport limit) and never materialises the full receive;
-//  (5) a consumer exception on ONE rank is agreed: every rank throws after
-//      finishing the identical round sequence (no stranded collective);
-//  (6) zero-work ranks (empty send lists) participate without allocation.
-// Pass 13 (M12-01/M10-05/M12-03) additions, same registration (1/2/4 ranks):
-//  (7) span streaming of ONE shared payload to every peer (no per-peer
-//      copies); the consumer verifies every byte against its generator
-//      incrementally and never rebuilds a message;
-//  (8) growing message size at fixed capacity: the live set reported is
-//      sum(send) + coexisting + consumer staging + transport bytes, the
-//      transport-owned part is independent of the message size, and the
-//      first size over the cap is rejected on every rank;
-//  (9) asymmetric consumer staging (one rank) over the cap: agreed rejection
-//      before any payload round, no lease left behind;
-// (10) local preparation failures at the pre-count and post-count seams on
-//      ONE rank (COSMOSIM_MPI_TEST_FAULT): every rank throws, leases freed;
-// (11) lease lifetime: the transport lease is committed while fragments are
-//      consumed and released on success, cap rejection and consumer failure.
+// Pass 13B source fixtures. Run with 1, 2 and 4 ranks.
+// Covers serial fallback, physical storage, adaptive MPI credit, matched
+// preparation rejection and commitment lifetime. NOT_RUN.
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,6 +17,7 @@
 
 #include "../support/test_require.hpp"
 #include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/core/node_memory_admission.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 
 namespace {
@@ -80,6 +54,56 @@ std::vector<std::uint8_t> makeShared(int rank, std::size_t bytes) {
   return payload;
 }
 
+std::uint64_t spanStorage(const std::vector<std::uint8_t>& shared,
+                          const std::vector<std::span<const std::uint8_t>>& view) {
+  return shared.capacity() + view.capacity() * sizeof(view.front());
+}
+
+std::uint64_t vectorStorage(const std::vector<std::vector<std::uint8_t>>& payloads) {
+  std::uint64_t bytes = payloads.capacity() * sizeof(payloads.front());
+  for (const auto& payload : payloads) bytes += payload.capacity();
+  return bytes;
+}
+
+void testSerial() {
+  const par::MpiContext serial(false, 1, 0);
+  std::vector<std::vector<std::uint8_t>> send{{1U, 2U, 3U}};
+  send.reserve(5U);
+  send.front().reserve(512U);
+  MemoryGovernor governor(MemoryGovernorPolicy{.hard_limit_bytes = 4096U});
+  const auto resident = sizeof(send.front()) + send.front().size();
+  const auto cap = vectorStorage(send) + resident;
+  auto result = par::exchangeGovernedAlltoallBytes(
+      serial, send, {.governor = &governor, .communication_cap_bytes = cap});
+  CHUI_REQUIRE(result.payloads == send);
+  CHUI_REQUIRE(result.live_set_bytes == cap);
+  CHUI_REQUIRE(result.lease.bytes() == resident);
+  CHUI_REQUIRE(governor.snapshot().peak_accounted_bytes == resident);
+  result = {};
+  CHUI_REQUIRE(governor.snapshot().accounted_bytes == 0U);
+  const auto streamed = par::exchangeStreamingAlltoallBytes(
+      serial, send, {.governor = &governor, .communication_cap_bytes = vectorStorage(send)},
+      [&](std::size_t source, std::size_t offset, std::span<const std::uint8_t> fragment) {
+        CHUI_REQUIRE(source == 0U && offset == 0U && fragment.size() == 3U);
+        CHUI_REQUIRE(std::equal(fragment.begin(), fragment.end(), send.front().begin()));
+      });
+  CHUI_REQUIRE(streamed == vectorStorage(send));
+}
+
+void testLargeCursor() {
+  const std::array<std::size_t, 4> counts{std::size_t{1} << 42U, 0U, 19U, 1U};
+  par::BoundedMpiRoundCursor cursor;
+  cursor.reset(counts, 64U, 16U);
+  CHUI_REQUIRE(cursor.roundCount() == (std::size_t{1} << 40U));
+  const auto& layout = cursor.layout(0U);
+  CHUI_REQUIRE(layout.counts[0] == 4 && layout.counts[1] == 0);
+  CHUI_REQUIRE(cursor.capacityBytes() == par::BoundedMpiRoundCursor::storageBytes(counts.size()));
+  const auto* data = layout.counts.data();
+  const auto& last = cursor.layout(cursor.roundCount() - 1U);
+  CHUI_REQUIRE(last.counts.data() == data);
+  CHUI_REQUIRE(last.logical_offsets[0] == counts[0] - 4U && last.round_count == 4U);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -92,6 +116,8 @@ int main(int argc, char** argv) {
     const int rank = mpi.worldRank();
     const int world = mpi.worldSize();
     try {
+      testSerial();
+      testLargeCursor();
       const bool zero_work = world > 2 && rank == 1;  // (6)
       const auto send = makeSend(rank, world, zero_work);
       // (1) equivalence with the legacy exchange + lease coverage.
@@ -170,12 +196,15 @@ int main(int argc, char** argv) {
       {
         const std::vector<std::uint8_t> shared = makeShared(rank, 5000U + 13U * self);
         std::vector<std::span<const std::uint8_t>> view(world_size, std::span<const std::uint8_t>(shared));
-        std::vector<std::size_t> next(world_size, 0U);  // next expected offset per source
+        std::vector<std::size_t> next(world_size, 0U);
+        view.reserve(world_size + 9U);  // next expected offset per source
         std::size_t mismatches = 0U;
         std::size_t largest = 0U;
         bool committed_during = true;
-        (void)par::exchangeStreamingAlltoallSpans(
-            mpi, view, par::GovernedAlltoallOptions{.governor = &governor, .owner = "test.spans"},
+        const auto shared_live = par::exchangeStreamingAlltoallSpans(
+            mpi, view, {.governor = &governor,
+                        .consumer_staging_bytes = next.capacity() * sizeof(next.front()),
+                        .owner = "test.spans", .span_storage_bytes = spanStorage(shared, view)},
             [&](std::size_t source, std::size_t offset, std::span<const std::uint8_t> fragment) {
               committed_during = committed_during && governor.snapshot().committed_bytes > 0U;  // (11)
               largest = std::max(largest, fragment.size());
@@ -185,6 +214,15 @@ int main(int argc, char** argv) {
               }
               next[source] = offset + fragment.size();
             });
+        std::vector<std::vector<std::uint8_t>> independent(world_size, shared);
+        independent.reserve(world_size + 11U);
+        for (auto& payload : independent) payload.reserve(payload.size() + 123U);
+        const auto separate_live = par::exchangeStreamingAlltoallBytes(
+            mpi, independent, {.governor = &governor,
+                               .consumer_staging_bytes = next.capacity() * sizeof(next.front())}, {});
+        const auto shared_fixed = spanStorage(shared, view);
+        CHUI_REQUIRE(separate_live - vectorStorage(independent) == shared_live - shared_fixed);
+        CHUI_REQUIRE(separate_live > shared_live);
         CHUI_REQUIRE(mismatches == 0U);
         CHUI_REQUIRE(committed_during);
         CHUI_REQUIRE(largest <= par::mpiTransportRoundLimitBytes());
@@ -199,8 +237,7 @@ int main(int argc, char** argv) {
         const std::uint64_t coexisting = 1024U;
         const std::uint64_t staging = 512U;
         std::uint64_t transport_part = 0U;
-        bool rejected = false;
-        for (std::size_t bytes = 256U; bytes <= 64U * 1024U && !rejected; bytes *= 2U) {
+        for (std::size_t bytes = 256U; bytes <= 64U * 1024U; bytes *= 2U) {
           const std::vector<std::uint8_t> shared = makeShared(rank, bytes);
           std::vector<std::span<const std::uint8_t>> view(world_size, std::span<const std::uint8_t>(shared));
           bool threw = false;
@@ -212,26 +249,17 @@ int main(int argc, char** argv) {
                                              .communication_cap_bytes = cap,
                                              .coexisting_bytes = coexisting,
                                              .consumer_staging_bytes = staging,
-                                             .owner = "test.growing"},
+                                             .owner = "test.growing",
+                                             .span_storage_bytes = spanStorage(shared, view)},
                 [](std::size_t, std::size_t, std::span<const std::uint8_t>) {});
           } catch (const std::exception&) {
             threw = true;
           }
           CHUI_REQUIRE(mpi.allreduceSumUint64(threw ? 1U : 0U) % static_cast<std::uint64_t>(world) == 0U);
           CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);
-          if (threw) {
-            rejected = true;
-            // Necessary condition for a rejection: the complete live set
-            // (with the largest possible transport part) exceeds the cap.
-            CHUI_REQUIRE(bytes * world_size + coexisting + staging +
-                             par::streamingAlltoallTransportBytes(world_size,
-                                                                  par::mpiTransportRoundLimitBytes(),
-                                                                  par::mpiTransportRoundLimitBytes()) >
-                         cap);
-            break;
-          }
+          CHUI_REQUIRE(!threw);
           CHUI_REQUIRE(live <= cap);
-          const std::uint64_t send_total = static_cast<std::uint64_t>(bytes) * world_size;
+          const auto send_total = spanStorage(shared, view);
           CHUI_REQUIRE(live >= send_total + coexisting + staging);
           const std::uint64_t part = live - send_total - coexisting - staging;
           // Transport-owned bytes: round buffers <= 2 x round limit + O(W)
@@ -244,7 +272,6 @@ int main(int argc, char** argv) {
           }
           if (bytes >= 4U * par::mpiTransportRoundLimitBytes()) transport_part = part;
         }
-        CHUI_REQUIRE(rejected || world == 1);
       }
       // (9) Asymmetric consumer staging over the cap on the last rank only.
       {
@@ -259,7 +286,8 @@ int main(int argc, char** argv) {
                   .governor = &governor,
                   .communication_cap_bytes = 1U << 20U,
                   .consumer_staging_bytes = rank == world - 1 ? (2U << 20U) : 0U,
-                  .owner = "test.asymmetric_staging"},
+                  .owner = "test.asymmetric_staging",
+                  .span_storage_bytes = spanStorage(shared, view)},
               [&](std::size_t, std::size_t, std::span<const std::uint8_t> fragment) {
                 delivered += fragment.size();
               });
@@ -271,7 +299,7 @@ int main(int argc, char** argv) {
         CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);
       }
       // (10) One-rank local preparation failure at each fallible seam.
-      for (const char* seam : {"alltoall_pre_count", "alltoall_post_count"}) {
+      for (const char* seam : {"alltoall_wrapper", "alltoall_pre_count", "alltoall_post_count"}) {
         const std::string spec = std::string(seam) + ":" + std::to_string(world - 1);
         setenv("COSMOSIM_MPI_TEST_FAULT", spec.c_str(), 1);
         const std::vector<std::uint8_t> shared = makeShared(rank, 2048U);
@@ -280,7 +308,8 @@ int main(int argc, char** argv) {
         bool threw = false;
         try {
           (void)par::exchangeStreamingAlltoallSpans(
-              mpi, view, par::GovernedAlltoallOptions{.governor = &governor, .owner = "test.seam"},
+              mpi, view, par::GovernedAlltoallOptions{.governor = &governor, .owner = "test.seam",
+                                                    .span_storage_bytes = spanStorage(shared, view)},
               [&](std::size_t, std::size_t, std::span<const std::uint8_t> fragment) {
                 delivered += fragment.size();
               });
@@ -299,7 +328,8 @@ int main(int argc, char** argv) {
         bool threw = false;
         try {
           (void)par::exchangeStreamingAlltoallSpans(
-              mpi, view, par::GovernedAlltoallOptions{.governor = &governor, .owner = "test.fail"},
+              mpi, view, par::GovernedAlltoallOptions{.governor = &governor, .owner = "test.fail",
+                                                    .span_storage_bytes = spanStorage(shared, view)},
               [&](std::size_t, std::size_t, std::span<const std::uint8_t>) {
                 if (rank == 0) throw std::runtime_error("injected consumer failure");
               });
@@ -310,6 +340,68 @@ int main(int argc, char** argv) {
         CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);
       }
 
+      // Overflow in the caller descriptor must agree before the count exchange.
+      {
+        bool rejected = false;
+        try {
+          (void)par::exchangeStreamingAlltoallBytes(
+              mpi, send, {.governor = &governor,
+                          .coexisting_bytes = rank == 0 ? std::numeric_limits<std::uint64_t>::max() : 0U,
+                          .consumer_staging_bytes = 1U}, {});
+        } catch (const std::exception&) {
+          rejected = true;
+        }
+        CHUI_REQUIRE(allThrew(mpi, rejected));
+        CHUI_REQUIRE(governor.snapshot().accounted_bytes == 0U);
+      }
+      // Admit metadata under finite host/node credit, then shrink the cursor
+      // from the preferred 256-byte round to eight bytes per peer.
+      {
+        const auto layout = par::streamingAlltoallTransportBytes(world_size, 0U, 0U);
+        const auto wire = 16U * world_size;
+        const auto shared = makeShared(rank, 257U);
+        std::vector<std::span<const std::uint8_t>> view(world_size, std::span<const std::uint8_t>(shared));
+        cosmosim::core::ProcessLocalNodeMemoryPool pool(layout + wire);
+        MemoryGovernor constrained(MemoryGovernorPolicy{.hard_limit_bytes = 4096U});
+        constrained.attachNodePool(&pool);
+        std::size_t largest = 0U;
+        std::size_t delivered = 0U;
+        const auto live = par::exchangeStreamingAlltoallSpans(
+            mpi, view, {.governor = &constrained,
+                        .span_storage_bytes = spanStorage(shared, view)},
+            [&](std::size_t, std::size_t, std::span<const std::uint8_t> fragment) {
+              largest = std::max(largest, fragment.size());
+              delivered += fragment.size();
+            });
+        CHUI_REQUIRE(largest == 8U);
+        CHUI_REQUIRE(delivered == 257U * world_size);
+        CHUI_REQUIRE(live == spanStorage(shared, view) + layout + wire);
+        CHUI_REQUIRE(constrained.snapshot().peak_accounted_bytes == layout + wire);
+        CHUI_REQUIRE(pool.usedBytes() == 0U);
+      }
+      // A committed minimum token permits a one-byte round under an exact
+      // governor limit. Any duplicate charge would reject the exchange.
+      {
+        const auto minimum = par::streamingAlltoallTransportBytes(world_size, world_size, world_size);
+        MemoryGovernor exact(MemoryGovernorPolicy{.hard_limit_bytes = minimum});
+        const auto shared = makeShared(rank, 17U);
+        std::vector<std::span<const std::uint8_t>> view(world_size, std::span<const std::uint8_t>(shared));
+        auto token = exact.reserve(cosmosim::core::MemoryClass::kCommunication, minimum, "test.minimum");
+        token.commit();
+        std::size_t delivered = 0U;
+        const auto live = par::exchangeStreamingAlltoallSpans(
+            mpi, view, {.governor = &exact, .span_storage_bytes = spanStorage(shared, view),
+                        .transport_minimum = &token},
+            [&](std::size_t, std::size_t, std::span<const std::uint8_t> bytes) {
+              CHUI_REQUIRE(bytes.size() == 1U);
+              delivered += bytes.size();
+            });
+        CHUI_REQUIRE(live == spanStorage(shared, view) + minimum);
+        CHUI_REQUIRE(delivered == 17U * world_size);
+        CHUI_REQUIRE(exact.snapshot().accounted_bytes == minimum);
+        token.release();
+        CHUI_REQUIRE(exact.snapshot().accounted_bytes == 0U);
+      }
       // The communicator is still usable in lock-step afterwards.
       CHUI_REQUIRE(mpi.allreduceSumUint64(1U) == static_cast<std::uint64_t>(world));
     } catch (const std::exception& error) {

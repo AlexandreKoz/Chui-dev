@@ -1239,7 +1239,9 @@ if(COSMOSIM_ENABLE_TESTS)
     # failures.
     add_executable(test_integration_mhd_level_stepper_mpi
       tests/integration/test_mhd_level_stepper_mpi.cpp)
-    target_link_libraries(test_integration_mhd_level_stepper_mpi PRIVATE cosmosim_mhd cosmosim_parallel)
+    target_link_libraries(test_integration_mhd_level_stepper_mpi PRIVATE cosmosim_workflows)
+    target_include_directories(test_integration_mhd_level_stepper_mpi PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src)
     foreach(cosmosim_mhd_mpi_ranks IN ITEMS 1 2 4)
       add_test(
         NAME integration_mhd_level_stepper_mpi_${cosmosim_mhd_mpi_ranks}_rank

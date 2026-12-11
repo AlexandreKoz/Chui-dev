@@ -8,6 +8,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <span>
 #include <string>
@@ -15,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cosmosim/core/byte_fragment_consumer.hpp"
 #include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/profiling.hpp"
@@ -699,6 +701,7 @@ class BoundedMpiRoundCursor {
   // the all-zero layout used by ranks that finished early). No allocation.
   const BoundedMpiRoundLayout& layout(std::size_t round);
   [[nodiscard]] static std::uint64_t storageBytes(std::size_t peers);
+  [[nodiscard]] std::uint64_t capacityBytes() const;
 
  private:
   std::span<const std::size_t> m_counts;
@@ -718,39 +721,41 @@ class BoundedMpiRoundCursor {
     const MpiContext& mpi_context,
     const std::vector<std::vector<std::uint8_t>>& send_payloads);
 
-// Pass 11 (M10-01/M10-05, PERF MP03/MP06): GOVERNED bounded all-to-all.
-//
-// Every rank enters. After the 64-bit count exchange each rank computes,
-// with checked arithmetic, the complete simultaneously-live communication
-// set of the exchange:
-//   L = sum(send logical) + sum(recv logical) + max send round + max recv
-//       round + 3 * world * sizeof(int) round layout + coexisting_bytes,
-// rejects L > communication_cap_bytes (when nonzero), and admits the
-// receive side (recv logical + both round buffers) against the governor
-// (MemoryClass::kCommunication) BEFORE any payload allocation. The verdict
-// is agreed collectively, so an admission failure on one rank rejects the
-// exchange on every rank before the payload rounds. The returned lease
-// covers the returned payloads and is declared first in the result, so it
-// is released only after the payloads are destroyed (no lifetime gap).
-// send_payloads are owned (and must already be governed) by the caller;
-// their size enters L and is reported, but is not re-reserved here.
+// Caller-owned storage must already be admitted by the caller. The transport
+// admits only its count/layout arrays, wire buffers and optional full result.
 struct GovernedAlltoallOptions {
   core::MemoryGovernor* governor = nullptr;
-  // 0 = no explicit communication cap (governor admission only).
-  std::uint64_t communication_cap_bytes = 0U;
-  // Communication bytes the caller holds live across this exchange beyond
-  // send_payloads (retained plans, other directions); enters L.
+  std::uint64_t communication_cap_bytes = 0U;  // zero: governor-only limit
   std::uint64_t coexisting_bytes = 0U;
-  // Pass 13: consumer-owned staging that is live while fragments are
-  // consumed (per-peer decoders, partial-item staging); enters L.
   std::uint64_t consumer_staging_bytes = 0U;
   std::string_view owner = "parallel.governed_alltoall";
+  // Required for span input: unique backing capacity plus owning span-table
+  // capacity. Repeated views over one buffer share that one charge.
+  std::optional<std::uint64_t> span_storage_bytes;
+  // Explicit cap-only mode for standalone callers without a governor.
+  bool allow_cap_only = false;
+  // Optional committed reservation spanning count/layout storage and the
+  // minimum wire round. Lifetime must enclose the exchange. Extra transport
+  // capacity is reserved against governor by the transport itself.
+  const core::MemoryReservation* transport_minimum = nullptr;
 };
 
 struct GovernedAlltoallResult {
   core::MemoryReservation lease;  // declared first: destroyed last
   std::vector<std::vector<std::uint8_t>> payloads;
-  std::uint64_t live_set_bytes = 0U;  // L as defined above
+  std::uint64_t live_set_bytes = 0U;
+
+  GovernedAlltoallResult() = default;
+  GovernedAlltoallResult(GovernedAlltoallResult&&) noexcept = default;
+  GovernedAlltoallResult& operator=(GovernedAlltoallResult&& other) noexcept {
+    if (this != &other) {
+      std::vector<std::vector<std::uint8_t>>().swap(payloads);
+      lease = std::move(other.lease);
+      payloads.swap(other.payloads);
+      live_set_bytes = other.live_set_bytes;
+    }
+    return *this;
+  }
 };
 
 [[nodiscard]] GovernedAlltoallResult exchangeGovernedAlltoallBytes(
@@ -758,19 +763,10 @@ struct GovernedAlltoallResult {
     const std::vector<std::vector<std::uint8_t>>& send_payloads,
     const GovernedAlltoallOptions& options);
 
-// Pass 11 (M10-05): STREAMING bounded all-to-all. Identical collective
-// sequence to the governed exchange, but no full logical receive is
-// materialised: each received round fragment is handed to
-// consumer(source_rank, logical_offset, fragment) in deterministic
-// (round, rank) order, so resident receive memory is bounded by one round
-// buffer. L = sum(send logical) + max send round + max recv round + layout +
-// coexisting_bytes. A consumer exception is captured locally; the rank keeps
-// executing the remaining rounds (discarding data) so every rank finishes
-// the same collective sequence, and the failure is then agreed and rethrown
-// on every rank.
-using AlltoallFragmentConsumer =
-    std::function<void(std::size_t source_rank, std::size_t logical_offset,
-                       std::span<const std::uint8_t> fragment)>;
+// Fragments arrive in (round, source rank) order. A consumer exception
+// suppresses further local consumption while all ranks finish the matched
+// rounds, then the failure is agreed collectively.
+using AlltoallFragmentConsumer = core::ByteFragmentConsumer;
 
 std::uint64_t exchangeStreamingAlltoallBytes(
     const MpiContext& mpi_context,
@@ -778,17 +774,8 @@ std::uint64_t exchangeStreamingAlltoallBytes(
     const GovernedAlltoallOptions& options,
     const AlltoallFragmentConsumer& consumer);
 
-// Pass 13 (M12-01/M07-06): streaming exchange over a caller-owned SEND VIEW
-// (one span per destination rank; the same span may be repeated, so an
-// identical payload for every peer is never copied W-1 times). Production
-// MHD path. Live set accounted (and capped) on every rank:
-//   L = sum_p |send_p| + coexisting + consumer_staging
-//       + max send round + max recv round                (<= 2 x round limit)
-//       + 4 W 8 B counts + 2 storageBytes(W) cursors.
-// Only the transport-owned part (round buffers, counts, cursors) is reserved
-// against options.governor; the caller owns and governs the send payloads
-// and its consumer staging. Admission precedes every transport allocation
-// (the 64-bit count arrays are admitted before the count exchange).
+// Span lengths are logical traffic. The caller declares the backing and
+// descriptor storage once in options.span_storage_bytes.
 std::uint64_t exchangeStreamingAlltoallSpans(
     const MpiContext& mpi_context,
     std::span<const std::span<const std::uint8_t>> send_view,

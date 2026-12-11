@@ -231,30 +231,36 @@ std::vector<std::vector<std::uint8_t>> MpiMhdHaloTransport::exchange(
   return parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
 }
 
-void MpiMhdHaloTransport::exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
-                                            const mhd::MhdStreamingExchangeLimits& limits,
-                                            const mhd::MhdFragmentConsumer& consumer) {
+std::uint64_t MpiMhdHaloTransport::exchangeStreaming(
+    std::span<const std::span<const std::uint8_t>> send,
+    const mhd::MhdStreamingExchangeLimits& limits,
+    const mhd::MhdFragmentConsumer& consumer) {
   if (size() == 1) {
     if (send.size() != 1U) {
       throw std::invalid_argument("MHD streaming exchange payload extent must match world size");
     }
-    return;
+    return 0U;
   }
-  // The stepper's communication lease already covers the transport staging
-  // (transport_staging_bytes), so the transport applies the cap without a
-  // second governor reservation (no double count, no other memory class).
-  const std::size_t self = static_cast<std::size_t>(rank());
-  parallel::GovernedAlltoallOptions options{};
-  options.governor = nullptr;
-  options.communication_cap_bytes = limits.communication_cap_bytes;
-  options.coexisting_bytes = limits.coexisting_bytes;
-  options.consumer_staging_bytes = limits.consumer_staging_bytes;
-  options.owner = "mhd.level_stepper.exchange";
-  (void)parallel::exchangeStreamingAlltoallSpans(
-      m_mpi, send, options,
-      [&](std::size_t source, std::size_t offset, std::span<const std::uint8_t> fragment) {
-        if (source != self) consumer(source, offset, fragment);
-      });
+  const auto self = static_cast<std::size_t>(rank());
+  const parallel::GovernedAlltoallOptions options{
+      .governor = limits.governor,
+      .communication_cap_bytes = limits.communication_cap_bytes,
+      .coexisting_bytes = limits.coexisting_bytes,
+      .owner = "mhd.level_stepper.exchange",
+      .span_storage_bytes = limits.span_storage_bytes,
+      .allow_cap_only = limits.allow_cap_only,
+      .transport_minimum = limits.transport_minimum};
+  const auto consume_remote = [&](std::size_t source, std::size_t offset,
+                                  std::span<const std::uint8_t> fragment) {
+    if (source != self && consumer) consumer(source, offset, fragment);
+  };
+  return parallel::exchangeStreamingAlltoallSpans(m_mpi, send, options, consume_remote);
+}
+
+std::uint64_t MpiMhdHaloTransport::minimumStreamingBytes(
+    std::size_t sending_peers, std::size_t receiving_peers) const {
+  return size() <= 1 ? 0U : parallel::streamingAlltoallTransportBytes(
+      static_cast<std::size_t>(size()), sending_peers, receiving_peers);
 }
 
 std::uint64_t MpiMhdHaloTransport::allreduceMaxUint64(std::uint64_t value) {
@@ -1232,13 +1238,6 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     stepper_config.hierarchy_epoch = m_hierarchy_epoch;
     stepper_config.topology_governor = m_governor;
     stepper_config.comm_budget_bytes = m_config.mhd.performance.mhd_comm_budget_mib_per_rank * k_mib;
-    // Pass 13 (M12-01): the streaming all-to-all keeps one send and one
-    // receive round buffer (each <= the round limit), the 64-bit count arrays
-    // and two O(W) on-demand round cursors live - independent of the number
-    // of rounds.
-    stepper_config.transport_staging_bytes = parallel::streamingAlltoallTransportBytes(
-        static_cast<std::size_t>(std::max(m_transport.size(), 1)),
-        parallel::mpiTransportRoundLimitBytes(), parallel::mpiTransportRoundLimitBytes());
     m_stepper = std::make_unique<mhd::MhdLevelStepper>(m_policy, m_level_domain, std::move(bindings),
                                                        m_remote, stepper_config);
   } catch (...) {
@@ -1248,31 +1247,28 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
   // The stepper's own digest of its global directory must agree on every rank
   // (it includes the owner ranks the bridge assigned).
   agreeHierarchyValue(m_stepper->directoryDigest(), "stepper directory digest");
+  mhd::MhdResourceLimits limits{};
   failure = nullptr;
   try {
-    if (m_governor != nullptr) {
-      mhd::MhdResourceLimits limits{};
-      limits.scratch_bytes_per_active_cell =
-          m_config.mhd.performance.mhd_scratch_max_bytes_per_active_cell;
-      limits.comm_budget_bytes_per_rank =
-          m_config.mhd.performance.mhd_comm_budget_mib_per_rank * k_mib;
-      limits.comm_max_bytes_per_rank = m_config.mhd.performance.mhd_comm_max_mib_per_rank * k_mib;
-      limits.io_chunk_bytes_per_rank = m_config.mhd.performance.mhd_io_chunk_mib_per_rank * k_mib;
-      limits.active_batch_target_patches =
-          static_cast<std::uint32_t>(m_config.mhd.performance.active_batch_target_patches);
-      // Pass 09 (M07-07): the bridge's six-lane gas staging is a co-resident
-      // MHD trial image (leased by the bridge, counted in the MP02 live set).
-      std::uint64_t staging = 0U;
-      for (const LocalPatch& patch : m_patches) {
-        staging += 6U * mhd::mhdAlignedLaneBytes(patch.geometry.cellCount());
-      }
-      limits.external_phase_resident_bytes = staging;
-      m_stepper->admitMemory(*m_governor, advanceOptions(), limits);
+    limits.scratch_bytes_per_active_cell =
+        m_config.mhd.performance.mhd_scratch_max_bytes_per_active_cell;
+    limits.comm_budget_bytes_per_rank = m_config.mhd.performance.mhd_comm_budget_mib_per_rank * k_mib;
+    limits.comm_max_bytes_per_rank = m_config.mhd.performance.mhd_comm_max_mib_per_rank * k_mib;
+    limits.io_chunk_bytes_per_rank = m_config.mhd.performance.mhd_io_chunk_mib_per_rank * k_mib;
+    limits.active_batch_target_patches =
+        static_cast<std::uint32_t>(m_config.mhd.performance.active_batch_target_patches);
+    // The six-lane gas image is counted in MP02 and leased by the bridge.
+    for (const LocalPatch& patch : m_patches) {
+      const auto bytes = core::checkedMemoryBytesMultiply(
+          6U, mhd::mhdAlignedLaneBytes(patch.geometry.cellCount()), "MHD bridge gas staging");
+      limits.external_phase_resident_bytes = core::checkedMemoryBytesAdd(
+          limits.external_phase_resident_bytes, bytes, "MHD bridge gas staging");
     }
   } catch (...) {
     failure = std::current_exception();
   }
-  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD memory admission");
+  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD memory admission input");
+  if (m_governor != nullptr) m_stepper->admitMemory(*m_governor, advanceOptions(), limits);
   if (m_composition_transport) {
     resolveCompositionNeighbours(state);
   } else {
@@ -2458,7 +2454,8 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
         .governor = m_governor,
         .communication_cap_bytes = commCapBytes(),
         .coexisting_bytes = 0U,
-        .owner = "mhd_runtime.regrid_authority_exchange"};
+        .owner = "mhd_runtime.regrid_authority_exchange",
+        .allow_cap_only = m_governor == nullptr};
     // Pass 11 (M10-01): the inbound lease is held by `inbound` itself and is
     // released only after the inbound payloads are destroyed.
     parallel::GovernedAlltoallResult inbound_exchange =
@@ -2553,16 +2550,13 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
       failure = std::current_exception();
     }
     m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composite regrid authority replies");
-    send.clear();
-    send.shrink_to_fit();
-    pending.shrink_to_fit();
+    decltype(send)().swap(send);
     parallel::GovernedAlltoallOptions reply_options = exchange_options;
     reply_options.coexisting_bytes = inbound_exchange.lease.bytes();
     parallel::GovernedAlltoallResult answered_exchange =
         parallel::exchangeGovernedAlltoallBytes(m_mpi, replies, reply_options);
     const std::vector<std::vector<std::uint8_t>>& answered = answered_exchange.payloads;
-    replies.clear();
-    replies.shrink_to_fit();
+    decltype(replies)().swap(replies);
     reply_reservation.release();  // after the reply payloads are destroyed
     failure = nullptr;
     try {
@@ -2718,7 +2712,8 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
           parallel::GovernedAlltoallOptions{.governor = m_governor,
                                             .communication_cap_bytes = commCapBytes(),
                                             .coexisting_bytes = 0U,
-                                            .owner = "mhd_runtime.regrid_demotion_notices"});
+                                            .owner = "mhd_runtime.regrid_demotion_notices",
+                                            .allow_cap_only = m_governor == nullptr});
       const std::vector<std::vector<std::uint8_t>>& received = notice_exchange.payloads;
       failure = nullptr;
       try {

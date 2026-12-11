@@ -513,7 +513,7 @@ void testMemoryRefusalBeforeAllocation() {
 constexpr std::size_t k_fragment_bytes = 1000U;
 
 template <class Hub>
-void inProcessStreaming(Hub& hub, int rank, std::span<const std::span<const std::uint8_t>> send,
+std::uint64_t inProcessStreaming(Hub& hub, int rank, std::span<const std::span<const std::uint8_t>> send,
                         const cosmosim::mhd::MhdStreamingExchangeLimits& limits,
                         const cosmosim::mhd::MhdFragmentConsumer& consumer) {
   const auto me = static_cast<std::size_t>(rank);
@@ -529,10 +529,7 @@ void inProcessStreaming(Hub& hub, int rank, std::span<const std::span<const std:
   };
   // The in-process transport keeps no round buffers of its own (fragments
   // are views into the sender's payload), so its live set is the caller's.
-  std::uint64_t live = limits.coexisting_bytes + limits.consumer_staging_bytes;
-  for (const auto& payload : send) {
-    live += payload.size();
-  }
+  const auto live = limits.coexisting_bytes + limits.span_storage_bytes;
   hub.m_views[me] = send;
   const bool over = send.size() != static_cast<std::size_t>(hub.m_size) ||
       (limits.communication_cap_bytes != 0U && live > limits.communication_cap_bytes);
@@ -563,6 +560,7 @@ void inProcessStreaming(Hub& hub, int rank, std::span<const std::span<const std:
   if (any_failure) {
     throw std::runtime_error("in-process streaming exchange: consumer failure on a peer rank");
   }
+  return live;
 }
 
 class InProcessHub {
@@ -598,10 +596,10 @@ class InProcessTransport final : public cosmosim::mhd::MhdHaloTransport {
     m_hub.m_barrier.arrive_and_wait();
     return received;
   }
-  void exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+  std::uint64_t exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
                          const cosmosim::mhd::MhdStreamingExchangeLimits& limits,
                          const cosmosim::mhd::MhdFragmentConsumer& consumer) override {
-    inProcessStreaming(m_hub, m_rank, send, limits, consumer);
+    return inProcessStreaming(m_hub, m_rank, send, limits, consumer);
   }
   [[nodiscard]] std::uint64_t allreduceMaxUint64(std::uint64_t value) override {
     m_hub.m_u64[static_cast<std::size_t>(m_rank)] = value;
@@ -1093,11 +1091,11 @@ class CheckedTransport final : public cosmosim::mhd::MhdHaloTransport {
     m_hub.m_barrier.arrive_and_wait();
     return received;
   }
-  void exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+  std::uint64_t exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
                          const cosmosim::mhd::MhdStreamingExchangeLimits& limits,
                          const cosmosim::mhd::MhdFragmentConsumer& consumer) override {
     check(6);
-    inProcessStreaming(m_hub, m_rank, send, limits, consumer);
+    return inProcessStreaming(m_hub, m_rank, send, limits, consumer);
   }
   [[nodiscard]] std::uint64_t allreduceMaxUint64(std::uint64_t value) override {
     check(2);
@@ -1188,7 +1186,7 @@ struct DistributedRun {
   std::vector<std::uint64_t> phases;
   std::vector<std::uint64_t> peak;
   std::vector<std::uint64_t> comm_capacity;
-  std::vector<std::uint64_t> reservation;
+  std::vector<std::uint64_t> effective_cap;
 };
 
 // Governed (when `governed`) distributed run of `steps` intervals.
@@ -1199,7 +1197,7 @@ DistributedRun runDistributed(Hierarchy& h, int world, double dt, int steps,
   run.phases.assign(static_cast<std::size_t>(world), 0U);
   run.peak.assign(static_cast<std::size_t>(world), 0U);
   run.comm_capacity.assign(static_cast<std::size_t>(world), 0U);
-  run.reservation.assign(static_cast<std::size_t>(world), 0U);
+  run.effective_cap.assign(static_cast<std::size_t>(world), 0U);
   runRanks(world, [&](int rank, CheckedTransport& transport) {
     MhdLevelStepperConfig config{};
     config.transport = &transport;
@@ -1214,7 +1212,7 @@ DistributedRun runDistributed(Hierarchy& h, int world, double dt, int steps,
     limits.scratch_bytes_per_active_cell = 1U << 20U;  // MP02 is not under test here
     if (governed) {
       stepper.admitMemory(governor, {}, limits);
-      run.reservation[static_cast<std::size_t>(rank)] = stepper.planMemory({}).communication_bytes;
+      run.effective_cap[static_cast<std::size_t>(rank)] = stepper.planMemory({}).communication_bytes;
     }
     double t = 0.0;
     for (int step = 0; step < steps; ++step) {
@@ -1238,7 +1236,7 @@ DistributedRun runDistributed(Hierarchy& h, int world, double dt, int steps,
 // different peers. Under a budget that forces many rounds: (a) bitwise
 // agreement with the serial and the unsplit run, (b) identical round counts on
 // every rank (zero-work rank included), (c) per-round high water within the
-// budget and within the admitted reservation on every rank, (d) retained
+// budget and within the effective cap on every rank, (d) retained
 // communication capacity after the run within the budget. NOT_RUN.
 void testMultiPeerBoundedCommunication() {
   const std::array<std::int64_t, 3> cells{16, 16, 16};
@@ -1265,8 +1263,8 @@ void testMultiPeerBoundedCommunication() {
     CHUI_REQUIRE(split.rounds[r] == split.rounds[0]);
     CHUI_REQUIRE(full.rounds[r] == full.rounds[0]);
     CHUI_REQUIRE(split.peak[r] <= k_budget);
-    CHUI_REQUIRE(split.peak[r] <= split.reservation[r]);
-    CHUI_REQUIRE(split.reservation[r] <= k_budget);
+    CHUI_REQUIRE(split.peak[r] <= split.effective_cap[r]);
+    CHUI_REQUIRE(split.effective_cap[r] <= k_budget);
     CHUI_REQUIRE(split.comm_capacity[r] <= k_budget);
   }
   CHUI_REQUIRE(split.rounds[0] > full.rounds[0]);
@@ -1319,16 +1317,14 @@ void testLargeDestinationSubdivision() {
 // the hierarchy, and the governed stepper allocates nothing before
 // admission succeeds. NOT_RUN.
 void testOneRankPreparationFailureAgreed() {
-  // Pass 13: "rounds.consume" / "exchange.consume" fail INSIDE the streaming
-  // collective (first fragment of a source on rank 1); CheckedTransport
-  // proves every rank still executes the identical collective sequence.
-  for (const std::string seam : {"rounds.proposals", "rounds.staging", "rounds.union",
-                                 "rounds.consume", "exchange.packing", "exchange.consume",
-                                 "exchange.receive"}) {
+  // The consumer fault is deferred until both ranks complete streaming.
+  for (const std::string seam : {"admission.peers", "admission.transport", "exchange.boundary",
+                                 "exchange.packing", "exchange.transport_entry",
+                                 "exchange.consume", "exchange.receive"}) {
     Hierarchy split = makeTwoLevel(/*fine_rank=*/1, /*coarse_rank=*/0);
     split.initialize(smoothProfile, {0.1, 0.05, 0.02}, {});
     const std::vector<double> before = split.snapshot();
-    const bool planning = seam.rfind("rounds.", 0) == 0;
+    const bool planning = seam.rfind("admission.", 0) == 0;
     std::array<bool, 2> refused{false, false};
     std::array<std::uint64_t, 2> owned{1U, 1U};
     CheckedHub hub(2);
