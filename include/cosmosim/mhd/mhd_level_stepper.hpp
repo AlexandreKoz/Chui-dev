@@ -79,6 +79,10 @@ struct MhdStreamingExchangeLimits {
   core::MemoryGovernor* governor = nullptr;
   const core::MemoryReservation* transport_minimum = nullptr;
   bool allow_cap_only = false;
+  std::uint64_t* attempted_peak_bytes = nullptr;
+  std::span<const std::uint8_t> send_backing;
+  const core::MemoryReservation* caller_metadata = nullptr;
+  const core::MemoryReservation* caller_values = nullptr;
 };
 
 using MhdFragmentConsumer = core::ByteFragmentConsumer;
@@ -440,6 +444,9 @@ class MhdLevelStepper {
   // than was admitted and commits measured capacity after first allocation.
   void admitMemory(core::MemoryGovernor& governor, const MhdLevelAdvanceOptions& mode,
                    const MhdResourceLimits& limits = {});
+  [[nodiscard]] std::uint64_t attemptedCommunicationPeakBytes() const noexcept {
+    return m_comm_peak_bytes;
+  }
   [[nodiscard]] bool memoryAdmitted() const noexcept { return m_admission.admitted(); }
 
  private:
@@ -664,7 +671,7 @@ class MhdLevelStepper {
 
   struct ExchangePeer {
     PeerDecoder decoder;
-    std::unique_ptr<std::uint8_t[]> send;
+    std::size_t send_begin = 0U;
     std::uint64_t send_values = 0U;
     std::size_t send_cursor = 0U;
   };

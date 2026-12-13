@@ -692,8 +692,106 @@ std::vector<MemoryOwnerTelemetry> MemoryGovernor::ownerTelemetry() const {
   return result;
 }
 
+PreparedBaselineCommit::PreparedBaselineCommit(
+    MemoryGovernor& governor, std::uint64_t bytes, MemoryReservation&& replacement) noexcept
+    : m_governor(&governor), m_baseline_bytes(bytes), m_replacement(std::move(replacement)) {}
+
+PreparedBaselineCommit::PreparedBaselineCommit(PreparedBaselineCommit&& other) noexcept
+    : m_governor(std::exchange(other.m_governor, nullptr)),
+      m_baseline_bytes(other.m_baseline_bytes), m_replacement(std::move(other.m_replacement)),
+      m_borrowed_replacement(std::exchange(other.m_borrowed_replacement, nullptr)) {}
+
+PreparedBaselineCommit::~PreparedBaselineCommit() noexcept {
+  if (m_governor != nullptr) m_governor->cancelPreparedCommit();
+}
+
+void PreparedBaselineCommit::publish() noexcept {
+  if (m_governor != nullptr) m_governor->publishPreparedCommit(*this);
+}
+
+void MemoryGovernor::requireBaselinePublicationAvailableLocked() const {
+  if (m_baseline_commit_pending) {
+    throw std::logic_error("another baseline publication is prepared");
+  }
+}
+
+void MemoryGovernor::validateCommitCoverageLocked(
+    std::uint64_t baseline_owned_bytes, const MemoryReservation& replacement) {
+  requireBaselinePublicationAvailableLocked();
+  if (replacement.valid() && (!replacement.committed() || replacement.m_governor != this)) {
+    throw std::invalid_argument("baseline publication requires a committed reservation from its governor");
+  }
+  const auto covered = checkedMemoryBytesAdd(m_baseline_owned_bytes, replacement.bytes(),
+                                              "prepared baseline coverage");
+  const auto live = rawAccountedBytesLocked();
+  if (baseline_owned_bytes > covered ||
+      (m_policy.hard_limit_bytes != 0U && safetyAdjustedBytes(live) > m_policy.hard_limit_bytes) ||
+      (m_node_pool != nullptr && m_node_pool->usedBytes() > m_node_pool->capacityBytes())) {
+    ++m_rejection_count;
+    throw MemoryAdmissionError("prepared baseline publication exceeds admitted capacity");
+  }
+}
+
+PreparedBaselineCommit MemoryGovernor::prepareBaselineCommit(
+    std::uint64_t baseline_owned_bytes, MemoryReservation&& replacement) {
+  std::lock_guard lock(m_mutex);
+  validateCommitCoverageLocked(baseline_owned_bytes, replacement);
+  m_baseline_commit_pending = true;
+  return PreparedBaselineCommit(*this, baseline_owned_bytes, std::move(replacement));
+}
+
+PreparedBaselineCommit MemoryGovernor::prepareBaselineTransfer(
+    std::uint64_t baseline_owned_bytes, MemoryReservation& replacement) {
+  std::lock_guard lock(m_mutex);
+  validateCommitCoverageLocked(baseline_owned_bytes, replacement);
+  PreparedBaselineCommit token(*this, baseline_owned_bytes, {});
+  token.m_borrowed_replacement = &replacement;
+  m_baseline_commit_pending = true;
+  return token;
+}
+
+void MemoryGovernor::publishPreparedCommit(PreparedBaselineCommit& prepared) noexcept {
+  std::lock_guard lock(m_mutex);
+  const bool borrowed = prepared.m_borrowed_replacement != nullptr;
+  auto& replacement = borrowed ? *prepared.m_borrowed_replacement : prepared.m_replacement;
+  const auto next = prepared.m_baseline_bytes;
+  const auto growth = next > m_baseline_owned_bytes ? next - m_baseline_owned_bytes : 0U;
+  const auto transfer = borrowed ? growth : replacement.m_bytes;
+  const auto covered = m_baseline_owned_bytes + transfer;
+  if (transfer != 0U) {
+    if (!replacement.committed() || replacement.m_governor != this ||
+        transfer > replacement.m_bytes) std::terminate();
+    m_committed_bytes -= transfer;
+    m_committed_by_class[memoryClassIndex(replacement.m_memory_class)] -= transfer;
+    releaseOwnerBytesLocked(replacement.m_owner_slot, transfer);
+    replacement.m_bytes -= transfer;
+  }
+  if (!borrowed) {
+    replacement.m_state = MemoryReservation::State::kReleased;
+    replacement.m_governor = nullptr;
+  }
+  // Move the held node charge directly. Only the net decrease is returned.
+  releaseNodePoolBytesLocked(covered - next);
+  m_baseline_owned_bytes = next;
+  m_baseline_commit_pending = false;
+  prepared.m_governor = nullptr;
+}
+
+void MemoryGovernor::cancelPreparedCommit() noexcept {
+  std::lock_guard lock(m_mutex);
+  m_baseline_commit_pending = false;
+}
+
+void MemoryGovernor::retireCandidateBaseline(std::uint64_t previous_baseline) noexcept {
+  std::lock_guard lock(m_mutex);
+  if (m_baseline_commit_pending || previous_baseline > m_baseline_owned_bytes) std::terminate();
+  releaseNodePoolBytesLocked(m_baseline_owned_bytes - previous_baseline);
+  m_baseline_owned_bytes = previous_baseline;
+}
+
 void MemoryGovernor::setBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) {
   std::lock_guard lock(m_mutex);
+  requireBaselinePublicationAvailableLocked();
   // Validate the replacement baseline before mutating state so a reconciliation
   // overflow cannot leave the governor with an unusable partially-applied value.
   std::uint64_t prospective = baseline_owned_bytes;
@@ -714,6 +812,7 @@ void MemoryGovernor::setBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) {
 
 void MemoryGovernor::validateBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) const {
   std::lock_guard lock(m_mutex);
+  requireBaselinePublicationAvailableLocked();
   std::uint64_t prospective = baseline_owned_bytes;
   prospective = checkedMemoryBytesAdd(
       prospective, m_policy.external_runtime_reserve_bytes,
@@ -729,6 +828,7 @@ void MemoryGovernor::validateBaselineOwnedBytes(std::uint64_t baseline_owned_byt
 
 void MemoryGovernor::publishValidatedBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) noexcept {
   std::lock_guard lock(m_mutex);
+  if (m_baseline_commit_pending) std::terminate();
   constexpr std::uint64_t k_max = std::numeric_limits<std::uint64_t>::max();
   const auto sat = [](std::uint64_t a, std::uint64_t b) { return a > k_max - b ? k_max : a + b; };
   std::uint64_t prospective = sat(baseline_owned_bytes, m_policy.external_runtime_reserve_bytes);
@@ -846,6 +946,7 @@ void MemoryGovernor::reconcileBaselineAndReleaseCommittedReservation(
     std::uint64_t baseline_owned_bytes,
     std::uint16_t owner_slot) {
   std::lock_guard lock(m_mutex);
+  requireBaselinePublicationAvailableLocked();
   const std::size_t class_index = memoryClassIndex(memory_class);
   if (m_committed_bytes < bytes || m_committed_by_class[class_index] < bytes) {
     throw std::logic_error(
@@ -869,8 +970,17 @@ void MemoryGovernor::reconcileBaselineAndReleaseCommittedReservation(
 
   m_committed_bytes = remaining_committed;
   m_committed_by_class[class_index] -= bytes;
-  releaseNodePoolBytesLocked(bytes);
-  adjustNodePoolForBaselineLocked(m_baseline_owned_bytes, baseline_owned_bytes);
+  if (baseline_owned_bytes >= m_baseline_owned_bytes) {
+    const auto growth = baseline_owned_bytes - m_baseline_owned_bytes;
+    if (growth > bytes) {
+      adjustNodePoolForBaselineLocked(0U, growth - bytes);
+    } else {
+      releaseNodePoolBytesLocked(bytes - growth);
+    }
+  } else {
+    releaseNodePoolBytesLocked(bytes);
+    releaseNodePoolBytesLocked(m_baseline_owned_bytes - baseline_owned_bytes);
+  }
   m_baseline_owned_bytes = baseline_owned_bytes;
   releaseOwnerBytesLocked(owner_slot, bytes);
   m_peak_accounted_bytes = std::max(m_peak_accounted_bytes, prospective);

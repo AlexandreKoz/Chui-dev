@@ -213,6 +213,29 @@ class MemoryReservation final {
   std::uint16_t m_owner_slot = 0U;
 };
 
+// Prepared under the governor lock after every replacement allocation is
+// admitted. While live it excludes other baseline publications, but normal
+// reservations can proceed. Publish only after the replaced storage is gone.
+class PreparedBaselineCommit {
+ public:
+  PreparedBaselineCommit() noexcept = default;
+  ~PreparedBaselineCommit() noexcept;
+  PreparedBaselineCommit(PreparedBaselineCommit&& other) noexcept;
+  PreparedBaselineCommit& operator=(PreparedBaselineCommit&&) = delete;
+  PreparedBaselineCommit(const PreparedBaselineCommit&) = delete;
+  PreparedBaselineCommit& operator=(const PreparedBaselineCommit&) = delete;
+  void publish() noexcept;
+
+ private:
+  friend class MemoryGovernor;
+  PreparedBaselineCommit(MemoryGovernor& governor, std::uint64_t bytes,
+                         MemoryReservation&& replacement) noexcept;
+  MemoryGovernor* m_governor = nullptr;
+  std::uint64_t m_baseline_bytes = 0U;
+  MemoryReservation m_replacement;
+  MemoryReservation* m_borrowed_replacement = nullptr;
+};
+
 class MemoryGovernor final {
  public:
   explicit MemoryGovernor(MemoryGovernorPolicy policy = {});
@@ -269,6 +292,20 @@ class MemoryGovernor final {
   void validateBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) const;
   void publishValidatedBaselineOwnedBytes(std::uint64_t baseline_owned_bytes) noexcept;
 
+  // Unlike measured-resident reconciliation, this never force-acquires
+  // node capacity. The existing baseline plus committed replacement lease
+  // must already cover the result. The check also verifies current peak
+  // coexistence against process and node hard limits.
+  [[nodiscard]] PreparedBaselineCommit prepareBaselineCommit(
+      std::uint64_t baseline_owned_bytes, MemoryReservation&& replacement = {});
+  // Transfer only the net growth. The borrowed lease retains its unused
+  // balance for still-live workspace and must outlive the token.
+  [[nodiscard]] PreparedBaselineCommit prepareBaselineTransfer(
+      std::uint64_t baseline_owned_bytes, MemoryReservation& replacement);
+  // Candidate scope cleanup after its private allocations have been freed.
+  // This operation may only reduce the current physical baseline.
+  void retireCandidateBaseline(std::uint64_t previous_baseline) noexcept;
+
   [[nodiscard]] MemoryGovernorSnapshot snapshot() const;
   // Advisory process-and-node credit. reserve() is the authority under contention.
   [[nodiscard]] std::uint64_t availableAdmissionBytes() const;
@@ -290,6 +327,12 @@ class MemoryGovernor final {
 
  private:
   friend class MemoryReservation;
+  friend class PreparedBaselineCommit;
+  void publishPreparedCommit(PreparedBaselineCommit& prepared) noexcept;
+  void cancelPreparedCommit() noexcept;
+  void requireBaselinePublicationAvailableLocked() const;
+  void validateCommitCoverageLocked(std::uint64_t baseline_owned_bytes,
+                                    const MemoryReservation& replacement);
 
   struct OwnerSlot {
     std::array<char, k_memory_owner_label_capacity + 1U> label{};
@@ -327,6 +370,7 @@ class MemoryGovernor final {
   MemoryGovernorPolicy m_policy;
   mutable std::mutex m_mutex;
   std::uint64_t m_baseline_owned_bytes = 0U;
+  bool m_baseline_commit_pending = false;
   std::uint64_t m_committed_bytes = 0U;
   std::uint64_t m_reserved_bytes = 0U;
   std::uint64_t m_peak_committed_bytes = 0U;

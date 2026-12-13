@@ -307,7 +307,8 @@ void accountMagneticFaces(MemoryReportBuilder& builder, const MagneticFaceSoa& f
 
 void accountRadiationMoments(MemoryReportBuilder& builder, const RadiationMomentSoa& rad) {
   // RT-off runs keep a report identical to the pre-RT layout (disabled cost 0).
-  if (rad.patches.capacity() == 0U && rad.energy_density_comoving.capacity() == 0U &&
+  if (rad.group_edges_ev.capacity() == 0U && rad.patches.capacity() == 0U &&
+      rad.energy_density_comoving.capacity() == 0U &&
       rad.flux_x_comoving.capacity() == 0U && rad.flux_y_comoving.capacity() == 0U &&
       rad.flux_z_comoving.capacity() == 0U) {
     return;
@@ -322,6 +323,8 @@ void accountRadiationMoments(MemoryReportBuilder& builder, const RadiationMoment
                     MemoryClass::kCanonicalPersistent, "rt.flux_z_comoving", rad.flux_z_comoving);
   addOwnedWithClass(builder, MemorySubsystem::kGasHydro, MemoryLifetime::kPersistent,
                     MemoryClass::kCanonicalPersistent, "rt.patch_records", rad.patches);
+  addOwnedWithClass(builder, MemorySubsystem::kGasHydro, MemoryLifetime::kPersistent,
+                    MemoryClass::kCanonicalPersistent, "rt.group_edges_ev", rad.group_edges_ev);
 }
 
 void accountAmrIdentityAndSynchronization(
@@ -513,6 +516,32 @@ std::string_view memoryLifetimeLabel(MemoryLifetime lifetime) noexcept {
       return "unknown";
   }
   return "unknown";
+}
+
+std::uint64_t amrHydroReplacementOwnedBytes(const SimulationState& state) {
+  MemoryReportBuilder builder;
+  accountCellSoa(builder, state.cells);
+  accountGasSidecar(builder, state.gas_cells);
+  accountPatchSoa(builder, state.patches);
+  accountAmrIdentityAndSynchronization(builder, state);
+  auto bytes = memoryReportBaselineOwnedBytes(std::move(builder).finish());
+  // Hydro replacement does not replace the synchronization histories.
+  bytes -= state.pending_flux_registers.ownedCapacityBytes();
+  bytes -= state.amr_temporal_boundary_history.ownedCapacityBytes();
+  return checkedMemoryBytesAdd(bytes, state.gas_composition.ownedCapacityBytes(),
+                               "AMR hydro candidate owned capacity");
+}
+
+std::uint64_t amrRegridOwnedBytes(const SimulationState& state) {
+  MemoryReportBuilder builder;
+  accountMagneticFaces(builder, state.magnetic_faces);
+  accountRadiationMoments(builder, state.radiation);
+  auto bytes = checkedMemoryBytesAdd(amrHydroReplacementOwnedBytes(state),
+      memoryReportBaselineOwnedBytes(std::move(builder).finish()), "AMR candidate field capacity");
+  bytes = checkedMemoryBytesAdd(bytes, state.pending_flux_registers.ownedCapacityBytes(),
+                                "AMR candidate registers");
+  return checkedMemoryBytesAdd(bytes, state.amr_temporal_boundary_history.ownedCapacityBytes(),
+                               "AMR candidate temporal history");
 }
 
 MemoryReport collectSimulationMemoryReport(const SimulationState& state, const TransientStepWorkspace* workspace) {

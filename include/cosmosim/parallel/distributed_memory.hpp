@@ -8,12 +8,14 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "cosmosim/core/byte_fragment_consumer.hpp"
@@ -688,6 +690,13 @@ struct BoundedMpiTransferPlan {
 // non-increasing in r, so the largest round is round 0:
 //   maxRoundCount = sum_p min(L, c_p) <= round_count_limit.
 // The logical counts are caller-owned and must outlive the cursor's use.
+struct BoundedMpiRoundView {
+  std::span<const int> counts;
+  std::span<const int> displacements;
+  std::span<const std::size_t> logical_offsets;
+  std::size_t round_count = 0U;
+};
+
 class BoundedMpiRoundCursor {
  public:
   void reset(std::span<const std::size_t> logical_counts,
@@ -699,13 +708,16 @@ class BoundedMpiRoundCursor {
   [[nodiscard]] std::size_t logicalTotalCount() const noexcept { return m_logical_total; }
   // Regenerates the reusable layout for `round` (rounds >= roundCount() give
   // the all-zero layout used by ranks that finished early). No allocation.
-  const BoundedMpiRoundLayout& layout(std::size_t round);
+  BoundedMpiRoundView layout(std::size_t round) noexcept;
   [[nodiscard]] static std::uint64_t storageBytes(std::size_t peers);
   [[nodiscard]] std::uint64_t capacityBytes() const;
 
  private:
   std::span<const std::size_t> m_counts;
-  BoundedMpiRoundLayout m_layout;
+  std::unique_ptr<int[]> m_layout_counts;
+  std::unique_ptr<int[]> m_layout_displacements;
+  std::unique_ptr<std::size_t[]> m_layout_offsets;
+  std::size_t m_layout_capacity = 0U;
   std::size_t m_round_count = 0U;
   std::size_t m_max_round_count = 0U;
   std::size_t m_per_peer_limit = 0U;
@@ -738,20 +750,72 @@ struct GovernedAlltoallOptions {
   // minimum wire round. Lifetime must enclose the exchange. Extra transport
   // capacity is reserved against governor by the transport itself.
   const core::MemoryReservation* transport_minimum = nullptr;
+  // The caller keeps send spans immutable through each completed W-peer
+  // MPI round. Direct sends then borrow those spans without a packing copy.
+  bool direct_send = false;
+  std::uint64_t* attempted_peak_bytes = nullptr;
+  // Optional ownership proof for borrowed spans. The declared capacities
+  // include these unique ranges and the owning span table. Both held leases
+  // may belong to other caller storage also counted in coexisting_bytes.
+  std::span<const std::span<const std::uint8_t>> backing_allocations;
+  const core::MemoryReservation* caller_metadata = nullptr;
+  const core::MemoryReservation* caller_values = nullptr;
+  bool require_caller_admission = false;
+};
+
+class ExactAlltoallPayloads {
+ public:
+  ExactAlltoallPayloads() = default;
+  ExactAlltoallPayloads(ExactAlltoallPayloads&& other) noexcept
+      : m_data(std::move(other.m_data)), m_views(std::move(other.m_views)),
+        m_size(std::exchange(other.m_size, 0U)) {}
+  ExactAlltoallPayloads& operator=(ExactAlltoallPayloads&& other) noexcept {
+    if (this != &other) {
+      m_views = std::move(other.m_views);
+      m_data = std::move(other.m_data);
+      m_size = std::exchange(other.m_size, 0U);
+    }
+    return *this;
+  }
+  [[nodiscard]] std::size_t size() const noexcept { return m_size; }
+  [[nodiscard]] std::span<const std::uint8_t> operator[](std::size_t peer) const noexcept {
+    return m_views[peer];
+  }
+  void allocate(std::span<const std::size_t> counts) {
+    if (m_size != 0U) throw std::logic_error("all-to-all payload storage is already allocated");
+    std::size_t total = 0U;
+    for (const auto count : counts) total = core::checkedSizeAdd(total, count, "all-to-all payload bytes");
+    auto views = counts.empty() ? nullptr : std::make_unique<std::span<std::uint8_t>[]>(counts.size());
+    auto data = total == 0U ? nullptr : std::make_unique_for_overwrite<std::uint8_t[]>(total);
+    std::size_t offset = 0U;
+    for (std::size_t peer = 0U; peer < counts.size(); ++peer) {
+      if (counts[peer] != 0U) views[peer] = {data.get() + offset, counts[peer]};
+      offset += counts[peer];
+    }
+    m_views = std::move(views);
+    m_data = std::move(data);
+    m_size = counts.size();
+  }
+  [[nodiscard]] std::span<std::uint8_t> writable(std::size_t peer) noexcept { return m_views[peer]; }
+
+ private:
+  std::unique_ptr<std::uint8_t[]> m_data;
+  std::unique_ptr<std::span<std::uint8_t>[]> m_views;
+  std::size_t m_size = 0U;
 };
 
 struct GovernedAlltoallResult {
   core::MemoryReservation lease;  // declared first: destroyed last
-  std::vector<std::vector<std::uint8_t>> payloads;
+  ExactAlltoallPayloads payloads;
   std::uint64_t live_set_bytes = 0U;
 
   GovernedAlltoallResult() = default;
   GovernedAlltoallResult(GovernedAlltoallResult&&) noexcept = default;
   GovernedAlltoallResult& operator=(GovernedAlltoallResult&& other) noexcept {
     if (this != &other) {
-      std::vector<std::vector<std::uint8_t>>().swap(payloads);
+      payloads = {};
       lease = std::move(other.lease);
-      payloads.swap(other.payloads);
+      payloads = std::move(other.payloads);
       live_set_bytes = other.live_set_bytes;
     }
     return *this;
@@ -786,6 +850,8 @@ std::uint64_t exchangeStreamingAlltoallSpans(
 // counts + cursors) for the given world size and round aggregates.
 [[nodiscard]] std::uint64_t streamingAlltoallTransportBytes(
     std::size_t world, std::uint64_t max_send_round, std::uint64_t max_recv_round);
+[[nodiscard]] std::uint64_t directAlltoallTransportBytes(
+    std::size_t world, std::uint64_t max_recv_round);
 
 
 enum class LocalIndexResidency : std::uint8_t {

@@ -21,6 +21,7 @@
 #include "cosmosim/mhd/mhd_amr.hpp"
 #include "cosmosim/mhd/mhd_initial_conditions.hpp"
 #include "cosmosim/workflows/hydro_amr_runtime.hpp"
+#include "parallel/internal/distributed_memory_support.hpp"
 
 namespace cosmosim::workflows::internal {
 namespace {
@@ -121,56 +122,51 @@ core::AmrMagneticMigrationIdentity agreeMagneticMigrationIdentity(
   if (!identity.enabled) {
     return identity;
   }
-  identity.divergence_tolerance = mhd::mhdNumericsPolicyFromConfig(config.mhd).divergence_tolerance;
-  identity.lattice_generation = &magneticLatticeGeneration;
-  // Run-wide provider SHA: every rank holding magnetic patches must agree;
-  // the lowest such rank's string is delivered to every rank.
-  const int world = std::max(1, mpi.worldSize());
-  const int me = mpi.worldRank();
+  // One bounded, exact provider identity. With only the elected source
+  // contributing words, the vector SUM is equivalent to a broadcast.
+  std::array<std::uint64_t, 17> provider{};
+  constexpr std::size_t max_provider_bytes = 128U;
   const bool holds = !state.magnetic_faces.patches.empty();
-  const std::string& local_sha = state.magnetic_faces.coefficient_table_sha256;
-  std::uint64_t hash = k_fnv_offset;
-  for (const char c : local_sha) mix(hash, static_cast<std::uint8_t>(c));
-  mix(hash, local_sha.size());
-  const std::uint64_t hi = mpi.allreduceMaxUint64(holds ? hash : 0U);
-  const std::uint64_t lo_complement = mpi.allreduceMaxUint64(holds ? ~hash : 0U);
-  const std::uint64_t any_holder = mpi.allreduceMaxUint64(holds ? 1U : 0U);
-  if (any_holder != 0U && hi != ~lo_complement) {
-    throw std::runtime_error("MHD migration identity: ranks disagree on the coefficient provider table");
+  const auto& local_sha = state.magnetic_faces.coefficient_table_sha256;
+  std::exception_ptr failure;
+  try {
+    identity.divergence_tolerance = mhd::mhdNumericsPolicyFromConfig(config.mhd).divergence_tolerance;
+    identity.lattice_generation = &magneticLatticeGeneration;
+    if (holds && local_sha.size() > max_provider_bytes) {
+      throw std::runtime_error("MHD migration coefficient identity exceeds its wire bound");
+    }
+  } catch (...) {
+    failure = std::current_exception();
   }
-  const std::uint64_t lowest_holder_key =
-      mpi.allreduceMaxUint64(holds ? static_cast<std::uint64_t>(world - me) : 0U);
-  if (any_holder != 0U) {
-    const int source = world - static_cast<int>(lowest_holder_key);
-    // Pass 11 (M10-02): local staging is agreed before the exchange.
-    std::vector<std::vector<std::uint8_t>> send;
-    std::exception_ptr staging_failure;
+  mpi.rethrowCollectivePreparationFailure(failure, "MHD migration provider preparation");
+  const auto none = static_cast<std::uint64_t>(mpi.worldSize());
+  const auto source = mpi.allreduceMinUint64(holds ? static_cast<std::uint64_t>(mpi.worldRank()) : none);
+  if (source != none) {
+    if (static_cast<std::uint64_t>(mpi.worldRank()) == source) {
+      provider[0] = local_sha.size();
+      for (std::size_t n = 0; n < local_sha.size(); ++n) {
+        provider[1U + n / 8U] |= static_cast<std::uint64_t>(
+            static_cast<unsigned char>(local_sha[n])) << ((n % 8U) * 8U);
+      }
+    }
+    mpi.allreduceSumUint64sInPlace(provider);
+    failure = nullptr;
     try {
-      send.resize(static_cast<std::size_t>(world));
-      if (me == source && local_sha.size() <= 128U) {
-        for (int r = 0; r < world; ++r) {
-          if (r != me) send[static_cast<std::size_t>(r)].assign(local_sha.begin(), local_sha.end());
-        }
+      if (provider.front() > max_provider_bytes) {
+        throw std::runtime_error("invalid MHD migration coefficient identity extent");
+      }
+      identity.coefficient_table_sha256.resize(static_cast<std::size_t>(provider.front()));
+      for (std::size_t n = 0; n < identity.coefficient_table_sha256.size(); ++n) {
+        identity.coefficient_table_sha256[n] = static_cast<char>(
+            (provider[1U + n / 8U] >> ((n % 8U) * 8U)) & 0xffU);
+      }
+      if (holds && identity.coefficient_table_sha256 != local_sha) {
+        throw std::runtime_error("MHD migration ranks disagree on the exact coefficient provider");
       }
     } catch (...) {
-      staging_failure = std::current_exception();
+      failure = std::current_exception();
     }
-    mpi.rethrowCollectivePreparationFailure(staging_failure, "MHD migration identity staging");
-    if (world > 1) {
-      const auto received = parallel::exchangeBoundedAlltoallBytes(mpi, send);
-      identity.coefficient_table_sha256 =
-          me == source ? local_sha
-                       : std::string(received[static_cast<std::size_t>(source)].begin(),
-                                     received[static_cast<std::size_t>(source)].end());
-    } else {
-      identity.coefficient_table_sha256 = local_sha;
-    }
-    std::uint64_t check = k_fnv_offset;
-    for (const char c : identity.coefficient_table_sha256) mix(check, static_cast<std::uint8_t>(c));
-    mix(check, identity.coefficient_table_sha256.size());
-    if (check != hi) {
-      throw std::runtime_error("MHD migration identity: delivered provider identity is corrupt");
-    }
+    mpi.rethrowCollectivePreparationFailure(failure, "MHD migration provider validation");
   }
   // Run-wide B_ref and lattice origin (min leaf origin; empty ranks +inf).
   double b_ref = 0.0;
@@ -188,6 +184,9 @@ core::AmrMagneticMigrationIdentity agreeMagneticMigrationIdentity(
       const auto& v = axis == 0U ? state.magnetic_faces.face_flux_x_comoving
                                  : (axis == 1U ? state.magnetic_faces.face_flux_y_comoving
                                                : state.magnetic_faces.face_flux_z_comoving);
+      if (offset > v.size() || count > v.size() - static_cast<std::size_t>(offset)) {
+        throw std::runtime_error("MHD migration reference field lane is outside owned storage");
+      }
       return std::span<const double>(v).subspan(offset, count);
     };
     b_ref = std::max(b_ref, mhd::maxFaceDerivedField(g, lane(0U), lane(1U), lane(2U)));
@@ -242,6 +241,7 @@ std::uint64_t MpiMhdHaloTransport::exchangeStreaming(
     return 0U;
   }
   const auto self = static_cast<std::size_t>(rank());
+  const std::array backing{limits.send_backing};
   const parallel::GovernedAlltoallOptions options{
       .governor = limits.governor,
       .communication_cap_bytes = limits.communication_cap_bytes,
@@ -249,7 +249,13 @@ std::uint64_t MpiMhdHaloTransport::exchangeStreaming(
       .owner = "mhd.level_stepper.exchange",
       .span_storage_bytes = limits.span_storage_bytes,
       .allow_cap_only = limits.allow_cap_only,
-      .transport_minimum = limits.transport_minimum};
+      .transport_minimum = limits.transport_minimum,
+      .direct_send = true,
+      .attempted_peak_bytes = limits.attempted_peak_bytes,
+      .backing_allocations = backing,
+      .caller_metadata = limits.caller_metadata,
+      .caller_values = limits.caller_values,
+      .require_caller_admission = limits.governor != nullptr};
   const auto consume_remote = [&](std::size_t source, std::size_t offset,
                                   std::span<const std::uint8_t> fragment) {
     if (source != self && consumer) consumer(source, offset, fragment);
@@ -259,8 +265,9 @@ std::uint64_t MpiMhdHaloTransport::exchangeStreaming(
 
 std::uint64_t MpiMhdHaloTransport::minimumStreamingBytes(
     std::size_t sending_peers, std::size_t receiving_peers) const {
-  return size() <= 1 ? 0U : parallel::streamingAlltoallTransportBytes(
-      static_cast<std::size_t>(size()), sending_peers, receiving_peers);
+  (void)sending_peers;
+  return size() <= 1 ? 0U : parallel::directAlltoallTransportBytes(
+      static_cast<std::size_t>(size()), receiving_peers);
 }
 
 std::uint64_t MpiMhdHaloTransport::allreduceMaxUint64(std::uint64_t value) {
@@ -286,7 +293,7 @@ void MpiMhdHaloTransport::allreduceSumDoubles(std::span<double> values) {
 MhdRuntimeBridge::MhdRuntimeBridge(const core::SimulationConfig& config,
                                    const parallel::MpiContext& mpi_context,
                                    core::MemoryGovernor* memory_governor,
-                                   const core::UnitSystem& units)
+                                   const core::UnitSystem& units, Purpose purpose)
     : m_config(config),
       m_mpi(mpi_context),
       m_governor(memory_governor),
@@ -303,6 +310,7 @@ MhdRuntimeBridge::MhdRuntimeBridge(const core::SimulationConfig& config,
     throw std::invalid_argument("MHD_UNSUPPORTED_PHYSICS: " + refusal);
   }
   m_policy = mhd::mhdNumericsPolicyFromConfig(config.mhd);
+  if (purpose == Purpose::kValidateMigratedState) return;
   m_temperature_dependent_coefficients = config.mhd.nonideal.enabled &&
       config.mhd.nonideal.coefficient_provider == core::MhdCoefficientProviderConfigMode::kTable;
   if (config.mhd.nonideal.enabled) {
@@ -1170,7 +1178,15 @@ void MhdRuntimeBridge::ensureMagneticState(core::SimulationState& state,
 }
 
 void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& domain) {
-  const std::uint64_t fingerprint = topologyFingerprint(state);
+  std::uint64_t fingerprint = 0U;
+  std::exception_ptr failure;
+  try {
+    if (!state.patches.isConsistent()) fail("binding", "inconsistent patch lanes");
+    fingerprint = topologyFingerprint(state);
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD hierarchy fingerprint");
   const bool same = m_stepper != nullptr && fingerprint == m_fingerprint &&
       m_bound_face_data == state.magnetic_faces.face_flux_x_comoving.data() &&
       m_bound_identity_generation == state.gas_cell_identity.generation();
@@ -1181,9 +1197,11 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     return;
   }
   m_stepper.reset();
-  m_staging_reservation.release();
+  // Gas staging belongs to the old LocalPatch table until buildDirectory
+  // has replaced that table.
   buildDirectory(state, domain);
-  std::exception_ptr failure;
+  m_staging_reservation.release();
+  failure = nullptr;
   try {
     bindFaces(state);
     // Gas staging (kPhaseResident): six comoving conserved lanes per local
@@ -1348,6 +1366,8 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
   try {
     m_last = m_stepper->advance(interval, advanceOptions());
   } catch (const mhd::MhdError& error) {
+    m_telemetry.communication_peak_bytes = std::max(m_telemetry.communication_peak_bytes,
+        m_stepper->attemptedCommunicationPeakBytes());
     ++m_telemetry.rejected_intervals;
     throw core::StageTransactionRejected(rejectionKindFor(error.code()),
                                          std::string("MHD interval: ") + error.what());
@@ -1504,7 +1524,7 @@ void appendWord(std::vector<std::uint8_t>& bytes, std::uint64_t word) {
   std::memcpy(bytes.data() + offset, &word, sizeof(word));
 }
 
-[[nodiscard]] std::uint64_t readWord(const std::vector<std::uint8_t>& bytes, std::size_t index) {
+[[nodiscard]] std::uint64_t readWord(std::span<const std::uint8_t> bytes, std::size_t index) {
   std::uint64_t word = 0U;
   std::memcpy(&word, bytes.data() + index * sizeof(word), sizeof(word));
   return word;
@@ -1591,7 +1611,7 @@ void MhdRuntimeBridge::resolveCompositionNeighbours(const core::SimulationState&
   failure = nullptr;
   try {
     for (std::size_t rank = 0; rank < inbound.size(); ++rank) {
-      const std::vector<std::uint8_t>& bytes = inbound[rank];
+      const auto bytes = inbound[rank];
       if (bytes.size() % (2U * sizeof(std::uint64_t)) != 0U) {
         fail("composition", "truncated composition identity request");
       }
@@ -1624,7 +1644,7 @@ void MhdRuntimeBridge::resolveCompositionNeighbours(const core::SimulationState&
     std::vector<std::size_t> cursor(static_cast<std::size_t>(world), 0U);
     for (RemoteCellIdentity& remote : m_remote_cells) {
       const auto owner = static_cast<std::size_t>(remote.owner_rank);
-      const std::vector<std::uint8_t>& bytes = answered[owner];
+      const auto bytes = answered[owner];
       if ((cursor[owner] + 1U) * sizeof(std::uint64_t) > bytes.size()) {
         fail("composition", "owner answered fewer composition identities than requested");
       }
@@ -1876,13 +1896,17 @@ void commitMagneticCandidate(core::SimulationState& state, core::MagneticFaceSoa
     baseline = core::checkedMemoryBytesAdd(baseline - old_owned, new_owned,
                                            "magnetized regrid retained magnetic baseline");
   }
-  state.magnetic_faces = std::move(candidate);  // nothrow vector moves
+  std::optional<core::PreparedBaselineCommit> publication;
   if (governor != nullptr && layout.valid() && layout.committed()) {
-    layout.reconcileBaselineOwnedAndRelease(baseline);
+    publication.emplace(governor->prepareBaselineTransfer(baseline, layout));
   }
+  state.magnetic_faces = std::move(candidate);
+  if (publication) publication->publish();
 }
 
 }  // namespace
+
+
 
 std::vector<amr::PatchDescriptor> MhdRuntimeBridge::remoteLeafDescriptors() const {
   std::vector<amr::PatchDescriptor> out;
@@ -1919,6 +1943,7 @@ struct CompositeLeaf {
   std::array<std::int64_t, 3> cells{};
   std::int32_t owner = 0;
   std::size_t local = k_no_local;
+  bool refining = false;
 };
 
 // Contact of leaf `x` (level == parent level or parent level + 1) with plane
@@ -2023,11 +2048,68 @@ struct PlaneContact {
       mhd::mhdAlignedLaneBytes(g.faceCountZ()), "MHD face image");
 }
 
-void appendDouble(std::vector<std::uint8_t>& bytes, double value) {
-  appendWord(bytes, std::bit_cast<std::uint64_t>(value));
-}
 
 }  // namespace
+
+void validateMagnetizedTopologyConservation(
+    const core::SimulationState& before, const core::SimulationState& candidate,
+    const parallel::MpiContext& mpi, double scale_factor, double relative_tolerance) {
+  const auto inventory = [&](const core::SimulationState& state) {
+    if (!state.cells.isConsistent() || !state.gas_cells.isConsistent() ||
+        state.cells.size() != state.gas_cells.size() || !state.magnetic_faces.isConsistent()) {
+      throw std::runtime_error("MHD topology inventory has inconsistent gas or magnetic lanes");
+    }
+    std::array<double, 2> result{};
+    for (std::size_t row = 0U; row < state.cells.size(); ++row) {
+      const auto mass = state.cells.mass_code[row];
+      const auto vx = state.gas_cells.velocity_x_peculiar[row];
+      const auto vy = state.gas_cells.velocity_y_peculiar[row];
+      const auto vz = state.gas_cells.velocity_z_peculiar[row];
+      result[0] += mass;
+      result[1] += mass * (state.gas_cells.internal_energy_code[row] + 0.5 * (vx * vx + vy * vy + vz * vz));
+    }
+    for (std::size_t row = 0U; row < state.magnetic_faces.patches.size(); ++row) {
+      const auto g = mhd::magneticPatchGeometry(state.magnetic_faces.patches[row]);
+      const auto x = recordLane(state.magnetic_faces, row, 0U);
+      const auto y = recordLane(state.magnetic_faces, row, 1U);
+      const auto z = recordLane(state.magnetic_faces, row, 2U);
+      const double volume_factor = g.dx_comoving * g.dy_comoving * g.dz_comoving / (2.0 * scale_factor);
+      for (std::size_t k = 0U; k < g.nz; ++k) {
+        for (std::size_t j = 0U; j < g.ny; ++j) {
+          for (std::size_t i = 0U; i < g.nx; ++i) {
+            const auto b = mhd::MhdStepOperator::cellFieldFromFaces(g, x, y, z, i, j, k);
+            result[1] += volume_factor * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+          }
+        }
+      }
+    }
+    for (auto value : result) {
+      if (!std::isfinite(value)) throw std::runtime_error("MHD topology inventory is non-finite");
+    }
+    return result;
+  };
+  std::array<double, 4> totals{};
+  std::exception_ptr failure;
+  try {
+    if (!(scale_factor > 0.0) || !std::isfinite(scale_factor)) {
+      throw std::runtime_error("MHD topology inventory scale factor is invalid");
+    }
+    const auto old = inventory(before);
+    const auto next = inventory(candidate);
+    totals = {old[0], old[1], next[0], next[1]};
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  mpi.rethrowCollectivePreparationFailure(failure, "MHD topology inventory preparation");
+  mpi.allreduceSumDoublesInPlace(totals);
+  for (std::size_t n = 0U; n < 2U; ++n) {
+    if (!std::isfinite(totals[n]) || !std::isfinite(totals[n + 2U]) ||
+        std::abs(totals[n + 2U] - totals[n]) >
+            relative_tolerance * std::max(std::abs(totals[n]), std::numeric_limits<double>::min())) {
+      fail("topology acceptance", "candidate violates the global mass or total energy tolerance");
+    }
+  }
+}
 
 mhd::MhdNormativeDivergence MhdRuntimeBridge::globalNormativeDivergence(
     const core::SimulationState& state) {
@@ -2179,59 +2261,57 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
   const int me = m_transport.rank();
   CompositeRefinePlan result;
   std::vector<CompositeRefineEntry>& entries = result.entries;
-  // Pass 11 (M10-01): request-side staging lease (pending lists + request
-  // words + framed copy); lives until the request payloads are released.
-  core::MemoryReservation request_lease;
   std::vector<CompositeLeaf> leaves;
-  // Requests of remote fine-face authority, in send order per owner rank.
-  struct PendingFine {
-    std::size_t entry = 0U;
-    std::size_t plane = 0U;
-    CompositeLeaf leaf{};
-    PlaneContact contact{};
-  };
-  // Pass 11 (M10-02): the per-peer containers are sized INSIDE the agreed
-  // preparation block below (a local allocation failure is agreed before the
-  // first internal collective instead of stranding peers in it).
-  std::vector<std::vector<PendingFine>> pending;
-  std::vector<std::vector<std::uint8_t>> send;
-  std::vector<std::vector<std::uint8_t>> coverage;  // per entry*6+plane: subfaces per coarse face
+  std::vector<std::vector<std::uint8_t>> coverage;
   std::exception_ptr failure;
-  const auto copyFine = [&](CompositeRefineEntry& entry, std::size_t plane, const PlaneContact& c,
-                            const CompositeLeaf& leaf, const auto& value_at) {
-    const std::size_t d = plane / 2U;
-    const std::size_t t1 = (d + 1U) % 3U;
-    const std::size_t t2 = (d + 2U) % 3U;
-    mhd::MhdProlongationPlaneConstraint& constraint = entry.constraints.planes[plane];
-    const auto n1 = static_cast<std::int64_t>(t1 == 0U ? entry.geometry.nx
-                                                       : (t1 == 1U ? entry.geometry.ny
-                                                                   : entry.geometry.nz));
-    const auto n2 = static_cast<std::int64_t>(t2 == 0U ? entry.geometry.nx
-                                                       : (t2 == 1U ? entry.geometry.ny
-                                                                   : entry.geometry.nz));
-    if (constraint.prescribed_mask.empty()) {
-      constraint.prescribed_mask.assign(static_cast<std::size_t>(n1 * n2), 0U);
-      constraint.prescribed_flux.assign(static_cast<std::size_t>(4 * n1 * n2), 0.0);
+  const auto preparePlane = [&](CompositeRefineEntry& entry, std::size_t plane) {
+    const auto d = plane / 2U;
+    const std::array n{entry.geometry.nx, entry.geometry.ny, entry.geometry.nz};
+    const auto faces = core::checkedSizeMultiply(n[(d + 1U) % 3U], n[(d + 2U) % 3U],
+                                                "regrid constraint plane");
+    auto& constraint = entry.constraints.planes[plane];
+    auto& mask = coverage[static_cast<std::size_t>(&entry - entries.data()) * 6U + plane];
+    if (mask.empty()) {
+      constraint.prescribed_mask.resize(faces, 0U);
+      constraint.prescribed_flux.resize(core::checkedSizeMultiply(faces, 4U, "regrid subfaces"), 0.0);
+      mask.resize(faces, 0U);
     }
-    std::vector<std::uint8_t>& count =
-        coverage[static_cast<std::size_t>(&entry - entries.data()) * 6U + plane];
-    if (count.empty()) {
-      count.assign(static_cast<std::size_t>(n1 * n2), 0U);
+  };
+  const auto writeFine = [&](CompositeRefineEntry& entry, std::size_t plane,
+                             std::int64_t g1, std::int64_t g2, double value) {
+    const auto d = plane / 2U;
+    const auto t1 = (d + 1U) % 3U;
+    const auto t2 = (d + 2U) % 3U;
+    const std::array n{entry.geometry.nx, entry.geometry.ny, entry.geometry.nz};
+    const auto f1 = g1 - 2 * entry.origin_cell[t1];
+    const auto f2 = g2 - 2 * entry.origin_cell[t2];
+    if (!std::isfinite(value) || f1 < 0 || f2 < 0 ||
+        static_cast<std::uint64_t>(f1) >= 2U * n[t1] ||
+        static_cast<std::uint64_t>(f2) >= 2U * n[t2]) {
+      fail("regrid", "fine-face authority value is invalid or outside its destination plane");
     }
-    std::size_t cursor = 0U;
-    for (std::int64_t g2 = c.lo[1]; g2 < c.hi[1]; ++g2) {
-      for (std::int64_t g1 = c.lo[0]; g1 < c.hi[0]; ++g1) {
-        const std::int64_t f1 = g1 - 2 * entry.origin_cell[t1];
-        const std::int64_t f2 = g2 - 2 * entry.origin_cell[t2];
-        const double value = value_at(cursor++, leaf, g1, g2);
-        constraint.prescribed_flux[static_cast<std::size_t>(f1 + 2 * n1 * f2)] = value;
-        std::uint8_t& counter = count[static_cast<std::size_t>(f1 / 2 + n1 * (f2 / 2))];
-        if (counter == 4U) {
-          fail("regrid", "fine-face authority covers a coarse face more than once");
-        }
-        ++counter;
-      }
-    }
+    const auto x = static_cast<std::size_t>(f1);
+    const auto y = static_cast<std::size_t>(f2);
+    auto& mask = coverage[static_cast<std::size_t>(&entry - entries.data()) * 6U + plane];
+    auto& bits = mask.at(x / 2U + n[t1] * (y / 2U));
+    const auto bit = static_cast<std::uint8_t>(1U << ((x % 2U) + 2U * (y % 2U)));
+    if ((bits & bit) != 0U) fail("regrid", "duplicate fine-face authority");
+    entry.constraints.planes[plane].prescribed_flux.at(x + 2U * n[t1] * y) = value;
+    bits |= bit;
+  };
+  const auto parentOf = [&](const CompositeRefineEntry& entry) {
+    return CompositeLeaf{entry.parent_id, entry.level, entry.origin_cell,
+        {static_cast<std::int64_t>(entry.geometry.nx), static_cast<std::int64_t>(entry.geometry.ny),
+         static_cast<std::int64_t>(entry.geometry.nz)}, me, k_no_local};
+  };
+  const auto elect = [&](bool has_work) {
+    return m_mpi.allreduceMinUint64(has_work ? static_cast<std::uint64_t>(me) :
+                                              static_cast<std::uint64_t>(world));
+  };
+  const auto vote = [&](std::string_view phase, const auto& operation) {
+    std::exception_ptr rejected;
+    try { operation(); } catch (...) { rejected = std::current_exception(); }
+    m_mpi.rethrowCollectivePreparationFailure(rejected, phase);
   };
   try {
     std::size_t refine_count = 0U;
@@ -2242,19 +2322,12 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
     {
       const std::uint64_t leaf_count =
           core::checkedMemoryBytesAdd(m_patches.size(), m_remote.size(), "regrid leaf table");
-      const std::uint64_t peers = static_cast<std::uint64_t>(std::max(world, 1));
       std::uint64_t bytes = checkedBytesMultiply(leaf_count, sizeof(CompositeLeaf), "regrid leaves");
       bytes = core::checkedMemoryBytesAdd(
           bytes, checkedBytesMultiply(refine_count, sizeof(CompositeRefineEntry), "regrid entries"),
           "regrid plan metadata");
       bytes = core::checkedMemoryBytesAdd(
           bytes, checkedBytesMultiply(6U * refine_count, sizeof(std::vector<std::uint8_t>), "regrid coverage"),
-          "regrid plan metadata");
-      bytes = core::checkedMemoryBytesAdd(
-          bytes, checkedBytesMultiply(refine_count, sizeof(std::uint64_t), "regrid refine index"),
-          "regrid plan metadata");
-      bytes = core::checkedMemoryBytesAdd(
-          bytes, checkedBytesMultiply(peers, 3U * sizeof(std::vector<std::uint8_t>), "regrid peer tables"),
           "regrid plan metadata");
       result.metadata_bytes = bytes;
       if (m_governor != nullptr && bytes != 0U) {
@@ -2263,8 +2336,6 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
         result.metadata_lease.commit();
       }
     }
-    pending.resize(static_cast<std::size_t>(std::max(world, 1)));
-    send.resize(static_cast<std::size_t>(std::max(world, 1)));
     leaves.reserve(m_patches.size() + m_remote.size());
     for (std::size_t index = 0; index < m_patches.size(); ++index) {
       const LocalPatch& p = m_patches[index];
@@ -2278,7 +2349,7 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
       leaves.push_back({r.patch_id, r.level, r.origin_cell, r.cells, r.owner_rank, k_no_local});
     }
     entries.reserve(refine_count);
-    coverage.resize(6U * refine_count);
+    coverage.resize(core::checkedSizeMultiply(6U, refine_count, "regrid coverage table"));
     for (std::size_t o = 0; o < plan.operations.size(); ++o) {
       const amr::ProductionAmrRegridOperation& op = plan.operations[o];
       if (op.kind != amr::AmrRegridOperationKind::kRefine) {
@@ -2303,295 +2374,224 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
       entry.geometry = local->geometry;
       entries.push_back(std::move(entry));
     }
-    std::vector<std::uint64_t> local_refining;
-    local_refining.reserve(entries.size());
-    for (const CompositeRefineEntry& e : entries) {
-      local_refining.push_back(e.parent_id);
+    // The final constraint planes are application storage. Admit all of
+    // them, including the subface coverage mask, before construction.
+    std::uint64_t constraint_bytes = 0U;
+    for (const auto& entry : entries) {
+      const auto parent = parentOf(entry);
+      const std::array n{entry.geometry.nx, entry.geometry.ny, entry.geometry.nz};
+      for (std::size_t plane = 0U; plane < 6U; ++plane) {
+        const bool constrained = std::any_of(leaves.begin(), leaves.end(), [&](const auto& leaf) {
+          return leaf.level > entry.level && planeContact(parent, plane, leaf, m_level_domain).touches;
+        });
+        if (!constrained) continue;
+        const auto d = plane / 2U;
+        const auto faces = checkedBytesMultiply(n[(d + 1U) % 3U], n[(d + 2U) % 3U], "regrid plane faces");
+        constraint_bytes = core::checkedMemoryBytesAdd(constraint_bytes,
+            checkedBytesMultiply(faces, 2U + 4U * sizeof(double), "regrid plane constraint"),
+            "regrid all-plan constraints");
+      }
     }
-    std::sort(local_refining.begin(), local_refining.end());
-    // Pass 11 (M10-01): exact ALL-PLAN admission of the retained constraint
-    // set and the request staging, computed by a non-allocating pass over the
-    // same (entry, plane, leaf) contacts the allocating pass visits:
-    //   constraint bytes = sum over constrained (entry, plane) of
-    //                      n1*n2*(1 mask + 4*8 prescribed fluxes + 1 coverage)
-    //   request bytes    = 2 * (56 B words + sizeof(PendingFine)) per remote
-    //                      finer contact + 2 * 8 B per remote same-level notice
-    // (factor 2: the framed copy coexists with the unframed words).
-    {
-      std::uint64_t constraint_bytes = 0U;
-      std::uint64_t request_bytes = 0U;
-      for (const CompositeRefineEntry& entry : entries) {
-        const CompositeLeaf parent{entry.parent_id, entry.level, entry.origin_cell,
-                                   {static_cast<std::int64_t>(entry.geometry.nx),
-                                    static_cast<std::int64_t>(entry.geometry.ny),
-                                    static_cast<std::int64_t>(entry.geometry.nz)},
-                                   me, k_no_local};
-        for (std::size_t plane = 0; plane < 6U; ++plane) {
-          bool finer = false;
-          for (const CompositeLeaf& x : leaves) {
-            if (!planeContact(parent, plane, x, m_level_domain).touches) continue;
-            if (x.level == entry.level) {
-              if (x.local == k_no_local) {
-                request_bytes = core::checkedMemoryBytesAdd(request_bytes, 16U, "regrid notices");
-              }
-              continue;
+    result.constraint_bytes = constraint_bytes;
+    if (m_governor != nullptr && constraint_bytes != 0U) {
+      result.constraint_lease = m_governor->reserve(core::MemoryClass::kPhaseResident,
+          constraint_bytes, "mhd_runtime.regrid_plan_constraints");
+      result.constraint_lease.commit();
+    }
+    for (auto& entry : entries) {
+      const auto parent = parentOf(entry);
+      for (std::size_t plane = 0U; plane < 6U; ++plane) {
+        const auto d = plane / 2U;
+        const auto t1 = (d + 1U) % 3U;
+        const auto t2 = (d + 2U) % 3U;
+        for (const auto& leaf : leaves) {
+          if (leaf.level <= entry.level) continue;
+          const auto contact = planeContact(parent, plane, leaf, m_level_domain);
+          if (!contact.touches) continue;
+          preparePlane(entry, plane);
+          if (leaf.local == k_no_local) continue;
+          const auto lane = recordLane(state.magnetic_faces, m_patches.at(leaf.local).face_record, d);
+          for (auto g2 = contact.lo[1]; g2 < contact.hi[1]; ++g2) {
+            for (auto g1 = contact.lo[0]; g1 < contact.hi[0]; ++g1) {
+              std::array<std::int64_t, 3> index{};
+              index[d] = plane % 2U == 1U ? 0 : leaf.cells[d];
+              index[t1] = g1 - leaf.origin[t1];
+              index[t2] = g2 - leaf.origin[t2];
+              writeFine(entry, plane, g1, g2, lane[latticeFaceIndex(leaf.cells, d, index)]);
             }
-            finer = true;
-            if (x.local == k_no_local) {
-              request_bytes = core::checkedMemoryBytesAdd(
-                  request_bytes, 2U * (56U + sizeof(PendingFine)), "regrid requests");
-            }
-          }
-          if (finer) {
-            const std::size_t d = plane / 2U;
-            const std::uint64_t n[3] = {entry.geometry.nx, entry.geometry.ny, entry.geometry.nz};
-            const std::uint64_t faces = checkedBytesMultiply(n[(d + 1U) % 3U], n[(d + 2U) % 3U],
-                                                             "regrid plane faces");
-            constraint_bytes = core::checkedMemoryBytesAdd(
-                constraint_bytes, checkedBytesMultiply(faces, 1U + 4U * sizeof(double) + 1U,
-                                                       "regrid plane constraint"),
-                "regrid all-plan constraints");
           }
         }
       }
-      result.constraint_bytes = constraint_bytes;
-      if (m_governor != nullptr && constraint_bytes != 0U) {
-        result.constraint_lease = m_governor->reserve(core::MemoryClass::kPhaseResident,
-                                                      constraint_bytes,
-                                                      "mhd_runtime.regrid_plan_constraints");
-        result.constraint_lease.commit();
-      }
-      if (m_governor != nullptr && request_bytes != 0U) {
-        request_lease = m_governor->reserve(core::MemoryClass::kCommunication, request_bytes,
-                                            "mhd_runtime.regrid_authority_requests");
-        request_lease.commit();
-      }
-    }
-    std::vector<std::vector<std::uint64_t>> notify(static_cast<std::size_t>(std::max(world, 1)));
-    for (std::size_t e = 0; e < entries.size(); ++e) {
-      CompositeRefineEntry& entry = entries[e];
-      const CompositeLeaf parent{entry.parent_id, entry.level, entry.origin_cell,
-                                 {static_cast<std::int64_t>(entry.geometry.nx),
-                                  static_cast<std::int64_t>(entry.geometry.ny),
-                                  static_cast<std::int64_t>(entry.geometry.nz)},
-                                 me, k_no_local};
-      for (std::size_t plane = 0; plane < 6U; ++plane) {
-        for (const CompositeLeaf& x : leaves) {
-          const PlaneContact c = planeContact(parent, plane, x, m_level_domain);
-          if (!c.touches) {
-            continue;
-          }
-          if (x.level == entry.level) {
-            if (x.local != k_no_local) {
-              if (std::binary_search(local_refining.begin(), local_refining.end(), x.patch_id)) {
-                if (identicalPlaneRectangle(parent, x, plane)) {
-                  entry.has_partner[plane] = true;
-                  entry.partner_id[plane] = x.patch_id;
-                  entry.partner_owner[plane] = me;
-                  entry.partner_plane[plane] = static_cast<std::uint8_t>(plane ^ 1U);
-                } else {
-                  entry.forced_constant[plane] = true;
-                }
-              }
-            } else {
-              notify[static_cast<std::size_t>(x.owner)].push_back(entry.parent_id);
-            }
-            continue;
-          }
-          // x is one level finer: existing fine authority.
-          const std::size_t d = plane / 2U;
-          if (x.local != k_no_local) {
-            const std::size_t record = recordByPatchId(state.magnetic_faces, x.patch_id);
-            if (record == state.magnetic_faces.patches.size()) {
-              fail("regrid", "fine neighbour leaf has no magnetic face record");
-            }
-            const std::span<const double> lane = recordLane(state.magnetic_faces, record, d);
-            const std::int64_t normal = (plane % 2U) == 1U ? 0 : x.cells[d];
-            copyFine(entry, plane, c, x,
-                     [&](std::size_t, const CompositeLeaf& leaf, std::int64_t g1, std::int64_t g2) {
-                       std::array<std::int64_t, 3> idx{};
-                       idx[d] = normal;
-                       idx[(d + 1U) % 3U] = g1 - leaf.origin[(d + 1U) % 3U];
-                       idx[(d + 2U) % 3U] = g2 - leaf.origin[(d + 2U) % 3U];
-                       return lane[latticeFaceIndex(leaf.cells, d, idx)];
-                     });
-          } else {
-            const auto owner = static_cast<std::size_t>(x.owner);
-            pending[owner].push_back({e, plane, x, c});
-            appendWord(send[owner], x.patch_id);
-            appendWord(send[owner], d);
-            appendWord(send[owner], (plane % 2U) == 1U ? 0U : static_cast<std::uint64_t>(x.cells[d]));
-            appendWord(send[owner], static_cast<std::uint64_t>(c.lo[0]));
-            appendWord(send[owner], static_cast<std::uint64_t>(c.hi[0]));
-            appendWord(send[owner], static_cast<std::uint64_t>(c.lo[1]));
-            appendWord(send[owner], static_cast<std::uint64_t>(c.hi[1]));
-          }
-        }
-      }
-    }
-    // Wire: [n_notify, ids..., request words (7 per request)].
-    for (std::size_t rank = 0; rank < notify.size(); ++rank) {
-      std::vector<std::uint64_t>& ids = notify[rank];
-      std::sort(ids.begin(), ids.end());
-      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-      std::vector<std::uint8_t> framed;
-      framed.reserve(8U * (1U + ids.size()) + send[rank].size());
-      appendWord(framed, ids.size());
-      for (const std::uint64_t id : ids) {
-        appendWord(framed, id);
-      }
-      framed.insert(framed.end(), send[rank].begin(), send[rank].end());
-      send[rank] = std::move(framed);
     }
   } catch (...) {
     failure = std::current_exception();
   }
-  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composite regrid authority requests");
-  std::vector<std::uint64_t> remote_refining;
-  if (world > 1) {
-    send[static_cast<std::size_t>(me)].clear();
-    const parallel::GovernedAlltoallOptions exchange_options{
-        .governor = m_governor,
-        .communication_cap_bytes = commCapBytes(),
-        .coexisting_bytes = 0U,
-        .owner = "mhd_runtime.regrid_authority_exchange",
-        .allow_cap_only = m_governor == nullptr};
-    // Pass 11 (M10-01): the inbound lease is held by `inbound` itself and is
-    // released only after the inbound payloads are destroyed.
-    parallel::GovernedAlltoallResult inbound_exchange =
-        parallel::exchangeGovernedAlltoallBytes(m_mpi, send, exchange_options);
-    const std::vector<std::vector<std::uint8_t>>& inbound = inbound_exchange.payloads;
-    std::vector<std::vector<std::uint8_t>> replies;
-    // Pass 11 (M10-01): the reply lease covers `replies` for their whole
-    // capacity lifetime (through the reply exchange), not only the try scope.
-    core::MemoryReservation reply_reservation;
-    failure = nullptr;
-    try {
-      replies.resize(static_cast<std::size_t>(world));
-      std::uint64_t reply_bytes = 0U;
-      for (std::size_t rank = 0; rank < inbound.size(); ++rank) {
-        const std::vector<std::uint8_t>& bytes = inbound[rank];
-        if (rank == static_cast<std::size_t>(me) || bytes.empty()) {
-          continue;
-        }
-        if (bytes.size() % 8U != 0U) {
-          fail("regrid", "truncated composite regrid request");
-        }
-        const std::size_t words = bytes.size() / 8U;
-        const std::uint64_t ids = readWord(bytes, 0U);
-        if (ids > words - 1U || (words - 1U - ids) % 7U != 0U) {
-          fail("regrid", "malformed composite regrid request framing");
-        }
-        for (std::size_t w = 1U; w <= ids; ++w) {
-          remote_refining.push_back(readWord(bytes, w));
-        }
-        for (std::size_t w = 1U + ids; w < words; w += 7U) {
-          const std::uint64_t lo1 = readWord(bytes, w + 3U);
-          const std::uint64_t hi1 = readWord(bytes, w + 4U);
-          const std::uint64_t lo2 = readWord(bytes, w + 5U);
-          const std::uint64_t hi2 = readWord(bytes, w + 6U);
-          if (hi1 <= lo1 || hi2 <= lo2 || hi1 - lo1 > (1ULL << 20U) || hi2 - lo2 > (1ULL << 20U)) {
-            fail("regrid", "malformed composite regrid fine-face rectangle");
-          }
-          reply_bytes = core::checkedMemoryBytesAdd(
-              reply_bytes, checkedBytesMultiply((hi1 - lo1) * (hi2 - lo2), 8U, "regrid reply"),
-              "regrid reply");
-        }
-      }
-      if (m_governor != nullptr && reply_bytes != 0U) {
-        reply_reservation = m_governor->reserve(core::MemoryClass::kCommunication,
-                                                reply_bytes, "mhd_runtime.regrid_authority_reply");
-        reply_reservation.commit();
-      }
-      for (std::size_t rank = 0; rank < inbound.size(); ++rank) {
-        const std::vector<std::uint8_t>& bytes = inbound[rank];
-        if (rank == static_cast<std::size_t>(me) || bytes.empty()) {
-          continue;
-        }
-        const std::size_t words = bytes.size() / 8U;
-        const std::uint64_t ids = readWord(bytes, 0U);
-        for (std::size_t w = 1U + ids; w < words; w += 7U) {
-          const std::uint64_t id = readWord(bytes, w);
-          const std::uint64_t d = readWord(bytes, w + 1U);
-          const std::uint64_t normal = readWord(bytes, w + 2U);
-          const auto local = std::find_if(m_patches.begin(), m_patches.end(),
-                                          [&](const LocalPatch& p) { return p.patch_id == id; });
-          if (local == m_patches.end() || d > 2U) {
-            fail("regrid", "fine-face authority requested for a leaf this rank does not own");
-          }
-          const std::array<std::int64_t, 3> cells{static_cast<std::int64_t>(local->geometry.nx),
-                                                  static_cast<std::int64_t>(local->geometry.ny),
-                                                  static_cast<std::int64_t>(local->geometry.nz)};
-          const std::size_t t1 = (d + 1U) % 3U;
-          const std::size_t t2 = (d + 2U) % 3U;
-          const auto lo1 = static_cast<std::int64_t>(readWord(bytes, w + 3U));
-          const auto hi1 = static_cast<std::int64_t>(readWord(bytes, w + 4U));
-          const auto lo2 = static_cast<std::int64_t>(readWord(bytes, w + 5U));
-          const auto hi2 = static_cast<std::int64_t>(readWord(bytes, w + 6U));
-          if ((normal != 0U && normal != static_cast<std::uint64_t>(cells[d])) ||
-              lo1 < local->origin_cell[t1] || hi1 > local->origin_cell[t1] + cells[t1] ||
-              lo2 < local->origin_cell[t2] || hi2 > local->origin_cell[t2] + cells[t2]) {
-            fail("regrid", "fine-face authority request lies outside the owned leaf");
-          }
-          const std::span<const double> lane =
-              recordLane(state.magnetic_faces, local->face_record, d);
-          for (std::int64_t g2 = lo2; g2 < hi2; ++g2) {
-            for (std::int64_t g1 = lo1; g1 < hi1; ++g1) {
-              std::array<std::int64_t, 3> idx{};
-              idx[d] = static_cast<std::int64_t>(normal);
-              idx[t1] = g1 - local->origin_cell[t1];
-              idx[t2] = g2 - local->origin_cell[t2];
-              appendDouble(replies[rank], lane[latticeFaceIndex(cells, d, idx)]);
-            }
-          }
-        }
-      }
-    } catch (...) {
-      failure = std::current_exception();
+  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composite regrid constraint preparation");
+
+  // Announce refining IDs directly into the existing directory. Only the
+  // elected owner contributes to the fixed-size reduction frame.
+  std::size_t announced = 0U;
+  for (;;) {
+    const auto source = elect(announced < entries.size());
+    if (source == static_cast<std::uint64_t>(world)) break;
+    std::array<std::uint64_t, 2> words{};
+    if (source == static_cast<std::uint64_t>(me)) {
+      words = {m_hierarchy_epoch, entries[announced++].parent_id};
     }
-    m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composite regrid authority replies");
-    decltype(send)().swap(send);
-    parallel::GovernedAlltoallOptions reply_options = exchange_options;
-    reply_options.coexisting_bytes = inbound_exchange.lease.bytes();
-    parallel::GovernedAlltoallResult answered_exchange =
-        parallel::exchangeGovernedAlltoallBytes(m_mpi, replies, reply_options);
-    const std::vector<std::vector<std::uint8_t>>& answered = answered_exchange.payloads;
-    decltype(replies)().swap(replies);
-    reply_reservation.release();  // after the reply payloads are destroyed
-    failure = nullptr;
-    try {
-      std::vector<std::size_t> cursor(static_cast<std::size_t>(world), 0U);
-      for (std::size_t owner = 0; owner < pending.size(); ++owner) {
-        for (const PendingFine& p : pending[owner]) {
-          const std::vector<std::uint8_t>& bytes = answered[owner];
-          const auto count = static_cast<std::size_t>((p.contact.hi[0] - p.contact.lo[0]) *
-                                                      (p.contact.hi[1] - p.contact.lo[1]));
-          if ((cursor[owner] + count) * 8U > bytes.size()) {
-            fail("regrid", "owner answered fewer fine-face values than requested");
-          }
-          const std::size_t base = cursor[owner];
-          copyFine(entries[p.entry], p.plane, p.contact, p.leaf,
-                   [&](std::size_t n, const CompositeLeaf&, std::int64_t, std::int64_t) {
-                     const double v = std::bit_cast<double>(readWord(bytes, base + n));
-                     if (!std::isfinite(v)) {
-                       fail("regrid", "non-finite remote fine-face authority");
-                     }
-                     return v;
-                   });
-          cursor[owner] += count;
-        }
-        if (cursor[owner] * 8U != answered[owner].size()) {
-          fail("regrid", "owner answered more fine-face values than requested");
-        }
+    m_mpi.allreduceSumUint64sInPlace(words);
+    vote("MHD regrid refine notice", [&]() {
+      const auto leaf = std::find_if(leaves.begin(), leaves.end(), [&](const auto& item) {
+        return item.patch_id == words[1] && static_cast<std::uint64_t>(item.owner) == source;
+      });
+      if (words[0] != m_hierarchy_epoch || leaf == leaves.end() || leaf->refining) {
+        fail("regrid", "invalid or duplicate refining leaf notice");
       }
-      std::sort(remote_refining.begin(), remote_refining.end());
-      remote_refining.erase(std::unique(remote_refining.begin(), remote_refining.end()),
-                            remote_refining.end());
-    } catch (...) {
-      failure = std::current_exception();
-    }
-    m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composite regrid authority import");
+      leaf->refining = true;
+    });
   }
+
+  // Scan remote contacts lazily. On every rank, the elected requester and
+  // reply owner agree the exact rectangle before any reply word is produced.
+  struct ContactCursor { std::size_t entry = 0U, plane = 0U, leaf = 0U; } cursor;
+  PlaneContact contact;
+  const auto advance = [&]() {
+    while (cursor.entry < entries.size()) {
+      if (cursor.plane == 6U) {
+        ++cursor.entry;
+        cursor.plane = 0U;
+        cursor.leaf = 0U;
+      } else if (cursor.leaf == leaves.size()) {
+        ++cursor.plane;
+        cursor.leaf = 0U;
+      } else {
+        const auto& leaf = leaves[cursor.leaf];
+        const auto& entry = entries[cursor.entry];
+        if (leaf.local == k_no_local && leaf.level > entry.level) {
+          contact = planeContact(parentOf(entry), cursor.plane, leaf, m_level_domain);
+          if (contact.touches) return;
+        }
+        ++cursor.leaf;
+      }
+    }
+  };
+  vote("MHD regrid first remote contact", advance);
+  core::MemoryReservation wire_lease;
+  std::unique_ptr<std::uint64_t[]> wire;
+  std::size_t chunk_words = 0U;
+  for (;;) {
+    const auto requester = elect(cursor.entry < entries.size());
+    if (requester == static_cast<std::uint64_t>(world)) break;
+    if (chunk_words == 0U) {
+      // At most 32 KiB, with an exact additional node/process claim on all
+      // ranks. Simultaneous refusals shrink the common chunk before allocation.
+      std::uint64_t words = 0U;
+      vote("MHD regrid wire limit preparation", [&]() {
+        const auto transport_words = std::max<std::uint64_t>(1U,
+            parallel::mpiTransportRoundLimitBytes() / sizeof(std::uint64_t));
+        words = std::min({std::uint64_t{4096U}, transport_words,
+                          commCapBytes() / sizeof(std::uint64_t)});
+      });
+      words = m_mpi.allreduceMinUint64(words);
+      while (words != 0U) {
+        bool refused = false;
+        vote("MHD regrid wire admission", [&]() {
+          if (m_governor == nullptr) return;
+          try {
+            wire_lease = m_governor->reserve(core::MemoryClass::kCommunication,
+                words * sizeof(std::uint64_t), "mhd_runtime.regrid_authority_wire");
+            wire_lease.commit();
+          } catch (const core::MemoryAdmissionError&) {
+            refused = true;
+          }
+        });
+        if (m_mpi.allreduceMaxUint64(refused ? 1U : 0U) == 0U) break;
+        wire_lease.release();
+        words /= 2U;
+      }
+      vote("MHD regrid wire allocation", [&]() {
+        if (words == 0U) throw core::MemoryAdmissionError("regrid authority minimum wire word refused");
+        chunk_words = static_cast<std::size_t>(words);
+        wire = std::make_unique_for_overwrite<std::uint64_t[]>(chunk_words);
+      });
+    }
+    std::array<std::uint64_t, 9> request{};
+    if (requester == static_cast<std::uint64_t>(me)) {
+      const auto& leaf = leaves[cursor.leaf];
+      const auto d = cursor.plane / 2U;
+      request = {m_hierarchy_epoch, static_cast<std::uint64_t>(leaf.owner), leaf.patch_id, d,
+                 cursor.plane % 2U == 1U ? 0U : static_cast<std::uint64_t>(leaf.cells[d]),
+                 std::bit_cast<std::uint64_t>(contact.lo[0]), std::bit_cast<std::uint64_t>(contact.hi[0]),
+                 std::bit_cast<std::uint64_t>(contact.lo[1]), std::bit_cast<std::uint64_t>(contact.hi[1])};
+    }
+    m_mpi.allreduceSumUint64sInPlace(request);
+    const auto d = static_cast<std::size_t>(request[3]);
+    const auto t1 = (d + 1U) % 3U;
+    const auto t2 = (d + 2U) % 3U;
+    const auto lo1 = std::bit_cast<std::int64_t>(request[5]);
+    const auto hi1 = std::bit_cast<std::int64_t>(request[6]);
+    const auto lo2 = std::bit_cast<std::int64_t>(request[7]);
+    const auto hi2 = std::bit_cast<std::int64_t>(request[8]);
+    const CompositeLeaf* leaf = nullptr;
+    std::span<const double> lane;
+    std::uint64_t total = 0U;
+    const auto row_words = static_cast<std::uint64_t>(hi1) - static_cast<std::uint64_t>(lo1);
+    vote("MHD regrid authority request validation", [&]() {
+      parallel::internal::injectMpiTestFault(m_mpi, "regrid_authority_request");
+      if (request[0] != m_hierarchy_epoch || request[1] >= static_cast<std::uint64_t>(world) ||
+          request[1] == requester || d > 2U || hi1 <= lo1 || hi2 <= lo2) {
+        fail("regrid", "invalid fine-face rectangle request");
+      }
+      total = checkedBytesMultiply(row_words, static_cast<std::uint64_t>(hi2) -
+          static_cast<std::uint64_t>(lo2), "regrid authority rectangle");
+      if (request[1] != static_cast<std::uint64_t>(me)) return;
+      const auto owner = std::find_if(leaves.begin(), leaves.end(), [&](const auto& x) {
+        return x.patch_id == request[2] && x.local != k_no_local;
+      });
+      if (owner == leaves.end() || (request[4] != 0U && request[4] != static_cast<std::uint64_t>(owner->cells[d])) ||
+          lo1 < owner->origin[t1] || hi1 > owner->origin[t1] + owner->cells[t1] ||
+          lo2 < owner->origin[t2] || hi2 > owner->origin[t2] + owner->cells[t2]) {
+        fail("regrid", "fine-face rectangle lies outside its authority");
+      }
+      leaf = &*owner;
+      lane = recordLane(state.magnetic_faces, m_patches.at(leaf->local).face_record, d);
+    });
+    for (std::uint64_t offset = 0U; offset < total;) {
+      const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(chunk_words, total - offset));
+      const auto chunk = std::span(wire.get(), count);
+      vote("MHD regrid authority reply preparation", [&]() {
+        std::fill(chunk.begin(), chunk.end(), 0U);
+        if (leaf == nullptr) return;
+        for (std::size_t n = 0U; n < count; ++n) {
+          const auto word = offset + n;
+          std::array<std::int64_t, 3> index{};
+          index[d] = static_cast<std::int64_t>(request[4]);
+          index[t1] = lo1 + static_cast<std::int64_t>(word % row_words) - leaf->origin[t1];
+          index[t2] = lo2 + static_cast<std::int64_t>(word / row_words) - leaf->origin[t2];
+          chunk[n] = std::bit_cast<std::uint64_t>(lane[latticeFaceIndex(leaf->cells, d, index)]);
+        }
+      });
+      m_mpi.allreduceSumUint64sInPlace(chunk);
+      vote("MHD regrid authority reply consumption", [&]() {
+        if (requester != static_cast<std::uint64_t>(me)) return;
+        if (offset != 0U) parallel::internal::injectMpiTestFault(m_mpi, "regrid_reply_late");
+        for (std::size_t n = 0U; n < count; ++n) {
+          const auto word = offset + n;
+          writeFine(entries[cursor.entry], cursor.plane,
+              lo1 + static_cast<std::int64_t>(word % row_words),
+              lo2 + static_cast<std::int64_t>(word / row_words), std::bit_cast<double>(chunk[n]));
+        }
+      });
+      offset += count;
+    }
+    vote("MHD regrid next remote contact", [&]() {
+      if (requester == static_cast<std::uint64_t>(me)) {
+        ++cursor.leaf;
+        advance();
+      }
+    });
+  }
+  wire.reset();
+  wire_lease.release();
   failure = nullptr;
   try {
     for (std::size_t e = 0; e < entries.size(); ++e) {
@@ -2604,8 +2604,7 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
       for (std::size_t plane = 0; plane < 6U; ++plane) {
         // Remote same-level leaves refining in the same plan.
         for (const CompositeLeaf& x : leaves) {
-          if (x.local != k_no_local || x.level != entry.level ||
-              !std::binary_search(remote_refining.begin(), remote_refining.end(), x.patch_id) ||
+          if (x.level != entry.level || !x.refining ||
               !planeContact(parent, plane, x, m_level_domain).touches) {
             continue;
           }
@@ -2628,10 +2627,10 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
           fail("regrid", "a parent plane touches both a refining same-level leaf and finer leaves");
         }
         for (std::size_t f = 0; f < count.size(); ++f) {
-          if (count[f] != 0U && count[f] != 4U) {
+          if (count[f] != 0U && count[f] != 0x0fU) {
             fail("regrid", "finer neighbour leaves split a coarse face (lattice misalignment)");
           }
-          c.prescribed_mask[f] = count[f] == 4U ? 1U : 0U;
+          c.prescribed_mask[f] = count[f] == 0x0fU ? 1U : 0U;
         }
       }
     }
@@ -2646,11 +2645,9 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
       world > 1 ? m_mpi.allreduceSumUint64(entries.size()) : entries.size();
   const std::uint64_t iteration_cap = 6U * global_entries + 2U;
   for (std::uint64_t iteration = 0;; ++iteration) {
-    std::vector<std::vector<std::uint8_t>> notices;
     std::uint64_t changed = 0U;
     failure = nullptr;
     try {
-      notices.resize(static_cast<std::size_t>(std::max(world, 1)));  // M10-02: inside the seam
       if (iteration > iteration_cap) {
         fail("regrid", "composite regrid fallback agreement did not converge");
       }
@@ -2687,9 +2684,7 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
               }
             }
           } else {
-            std::vector<std::uint8_t>& out = notices[static_cast<std::size_t>(entry.partner_owner[plane])];
-            appendWord(out, entry.partner_id[plane]);
-            appendWord(out, entry.partner_plane[plane]);
+            entry.remote_demotions[plane] = true;
           }
         }
         if (!demoted_any) {
@@ -2705,45 +2700,52 @@ MhdRuntimeBridge::CompositeRefinePlan MhdRuntimeBridge::planCompositeRefinement(
       failure = std::current_exception();
     }
     m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composite regrid fallback agreement");
-    if (world > 1) {
-      notices[static_cast<std::size_t>(me)].clear();
-      const parallel::GovernedAlltoallResult notice_exchange = parallel::exchangeGovernedAlltoallBytes(
-          m_mpi, notices,
-          parallel::GovernedAlltoallOptions{.governor = m_governor,
-                                            .communication_cap_bytes = commCapBytes(),
-                                            .coexisting_bytes = 0U,
-                                            .owner = "mhd_runtime.regrid_demotion_notices",
-                                            .allow_cap_only = m_governor == nullptr});
-      const std::vector<std::vector<std::uint8_t>>& received = notice_exchange.payloads;
-      failure = nullptr;
-      try {
-        for (std::size_t rank = 0; rank < received.size(); ++rank) {
-          const std::vector<std::uint8_t>& bytes = received[rank];
-          if (bytes.size() % 16U != 0U) {
-            fail("regrid", "truncated composite regrid demotion notice");
-          }
-          for (std::size_t w = 0; w < bytes.size() / 8U; w += 2U) {
-            const std::uint64_t id = readWord(bytes, w);
-            const std::uint64_t plane = readWord(bytes, w + 1U);
-            const auto entry = std::find_if(entries.begin(), entries.end(), [&](const auto& x) {
-              return x.parent_id == id;
-            });
-            if (entry == entries.end() || plane > 5U || !entry->has_partner[plane]) {
-              fail("regrid", "demotion notice for a plane without a refining partner");
-            }
-            if (!entry->demoted[plane]) {
-              entry->demoted[plane] = true;
-              entry->dirty = true;
-              changed = 1U;
-            }
-          }
+    std::size_t entry_index = 0U;
+    std::size_t plane_index = 0U;
+    for (;;) {
+      while (entry_index < entries.size()) {
+        if (plane_index == 6U) {
+          plane_index = 0U;
+          ++entry_index;
+        } else if (entries[entry_index].remote_demotions[plane_index]) {
+          break;
+        } else {
+          ++plane_index;
         }
-      } catch (...) {
-        failure = std::current_exception();
       }
-      m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composite regrid demotion import");
-      changed = m_mpi.allreduceMaxUint64(changed);
+      const auto source = elect(entry_index < entries.size());
+      if (source == static_cast<std::uint64_t>(world)) break;
+      std::array<std::uint64_t, 5> notice{};
+      if (source == static_cast<std::uint64_t>(me)) {
+        auto& entry = entries[entry_index];
+        notice = {m_hierarchy_epoch, static_cast<std::uint64_t>(entry.partner_owner[plane_index]),
+                  entry.partner_id[plane_index], entry.partner_plane[plane_index], entry.parent_id};
+        entry.remote_demotions[plane_index++] = false;
+      }
+      m_mpi.allreduceSumUint64sInPlace(notice);
+      vote("MHD regrid demotion notice", [&]() {
+        if (notice[0] != m_hierarchy_epoch || notice[1] >= static_cast<std::uint64_t>(world) ||
+            notice[3] >= 6U || notice[1] == source) {
+          fail("regrid", "invalid demotion notice");
+        }
+        if (notice[1] != static_cast<std::uint64_t>(me)) return;
+        const auto target = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) {
+          return entry.parent_id == notice[2];
+        });
+        const auto plane = static_cast<std::size_t>(notice[3]);
+        if (target == entries.end() || !target->has_partner[plane] ||
+            target->partner_id[plane] != notice[4] ||
+            static_cast<std::uint64_t>(target->partner_owner[plane]) != source) {
+          fail("regrid", "demotion notice disagrees with refining plane partner");
+        }
+        if (!target->demoted[plane]) {
+          target->demoted[plane] = true;
+          target->dirty = true;
+          changed = 1U;
+        }
+      });
     }
+    changed = m_mpi.allreduceMaxUint64(changed);
     if (changed == 0U) {
       break;
     }

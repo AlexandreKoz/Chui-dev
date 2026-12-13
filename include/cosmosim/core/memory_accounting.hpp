@@ -183,6 +183,10 @@ template <typename T>
     const SimulationState& state,
     const TransientStepWorkspace* workspace = nullptr);
 
+// Heap families replaced together by an isolated leaf-regrid candidate.
+[[nodiscard]] std::uint64_t amrHydroReplacementOwnedBytes(const SimulationState& state);
+[[nodiscard]] std::uint64_t amrRegridOwnedBytes(const SimulationState& state);
+
 // Authoritative scheduler storage is process-persistent runtime truth and must
 // appear in the same ownership tree used to seed/reconcile MemoryGovernor.
 [[nodiscard]] MemoryReport collectSchedulerMemoryReport(

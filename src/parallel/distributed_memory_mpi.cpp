@@ -344,7 +344,7 @@ std::vector<std::uint8_t> MpiContext::gatherBytesToRoot(
         local_failure, "gatherBytesToRoot payload preparation");
 
     for (std::size_t round_index = 0; round_index < cursor.roundCount(); ++round_index) {
-      const BoundedMpiRoundLayout& round = cursor.layout(round_index);
+      const auto round = cursor.layout(round_index);
       const std::size_t local_rank = static_cast<std::size_t>(m_world_rank);
       const int send_count = round.counts[local_rank];
       const std::size_t local_offset = round.logical_offsets[local_rank];
@@ -510,7 +510,7 @@ std::vector<std::uint8_t> MpiContext::allgatherBytesBounded(
         local_failure, "allgatherBytesBounded payload preparation");
 
     for (std::size_t round_index = 0; round_index < cursor.roundCount(); ++round_index) {
-      const BoundedMpiRoundLayout& round = cursor.layout(round_index);
+      const auto round = cursor.layout(round_index);
       const std::size_t local_rank = static_cast<std::size_t>(m_world_rank);
       const int send_count = round.counts[local_rank];
       const std::uint8_t* send_pointer = send_count == 0

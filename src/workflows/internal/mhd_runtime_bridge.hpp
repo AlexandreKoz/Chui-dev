@@ -62,6 +62,11 @@ struct MhdDomainSpec {
     const core::SimulationState& state, const core::SimulationConfig& config,
     const parallel::MpiContext& mpi);
 
+// Pure local scans followed by an agreed global mass and total-energy check.
+void validateMagnetizedTopologyConservation(
+    const core::SimulationState& before, const core::SimulationState& candidate,
+    const parallel::MpiContext& mpi, double scale_factor, double relative_tolerance);
+
 // MhdHaloTransport on top of the existing bounded MPI byte all-to-all and the
 // MpiContext reductions (no second MPI layer).
 class MpiMhdHaloTransport final : public mhd::MhdHaloTransport {
@@ -146,8 +151,10 @@ struct MhdRuntimeTelemetry {
 
 class MhdRuntimeBridge {
  public:
+  enum class Purpose { kEvolve, kValidateMigratedState };
   MhdRuntimeBridge(const core::SimulationConfig& config, const parallel::MpiContext& mpi_context,
-                   core::MemoryGovernor* memory_governor, const core::UnitSystem& units);
+                   core::MemoryGovernor* memory_governor, const core::UnitSystem& units,
+                   Purpose purpose = Purpose::kEvolve);
   ~MhdRuntimeBridge();
   MhdRuntimeBridge(const MhdRuntimeBridge&) = delete;
   MhdRuntimeBridge& operator=(const MhdRuntimeBridge&) = delete;
@@ -186,6 +193,20 @@ class MhdRuntimeBridge {
   // exchange plans) after a collective regrid rollback restored an earlier
   // topology; the next bind rebuilds it from the authoritative state.
   void invalidateHierarchyBinding() noexcept { m_stepper.reset(); }
+  struct RegridBindingCheckpoint {
+    MhdRuntimeTelemetry telemetry;
+    std::uint64_t epoch;
+    std::uint64_t generation;
+  };
+  [[nodiscard]] RegridBindingCheckpoint checkpointRegridBinding() const noexcept {
+    return {m_telemetry, m_hierarchy_epoch, m_hierarchy_generation};
+  }
+  void discardRegridBinding(const RegridBindingCheckpoint& previous) noexcept {
+    invalidateHierarchyBinding();
+    m_telemetry = previous.telemetry;
+    m_hierarchy_epoch = previous.epoch;
+    m_hierarchy_generation = previous.generation;
+  }
   // Pass 04 (M03-01): globally agreed wire epoch of the bound hierarchy
   // (identical on every rank, zero-patch ranks included); 0 before bind.
   [[nodiscard]] std::uint64_t hierarchyEpoch() const noexcept { return m_hierarchy_epoch; }
@@ -305,6 +326,7 @@ class MhdRuntimeBridge {
     std::array<bool, 6> has_partner{};
     std::array<bool, 6> forced_constant{};
     std::array<bool, 6> demoted{};  // coordinated fallback agreed with the partner
+    std::array<bool, 6> remote_demotions{};
     bool fallback = false;           // ladder level 1 (zero interior slopes)
     bool dirty = true;
   };

@@ -1454,7 +1454,8 @@ void TimeCoordinator::runRungZeroSegment(
           parallel::DecompositionRuntimeMeasurements{},
           active_particles,
           expected_global_particle_ids,
-          integrator_state.step_index);
+          integrator_state.step_index,
+          integrator_state.current_scale_factor);
       if (particle_decomposition_changed) {
         m_gravity.commitParticleDecompositionChange();
         install_authoritative_domain_geometry();
@@ -1654,7 +1655,8 @@ void TimeCoordinator::runRungZeroSegment(
         rebalance_measurements,
         active_particles,
         expected_global_particle_ids,
-        integrator_state.step_index);
+        integrator_state.step_index,
+        integrator_state.current_scale_factor);
     if (particle_decomposition_changed) {
       m_gravity.commitParticleDecompositionChange();
       install_authoritative_domain_geometry();
@@ -2869,7 +2871,7 @@ void TimeCoordinator::runHierarchicalSegment(
             const bool migrated = !context.boundary.multirate_pm_cycle_interior &&
                 m_migration_balance.rebalance(state, particles, cells,
                 block_work, context.active_set.particle_indices,
-                expected_ids, integrator.step_index);
+                expected_ids, integrator.step_index, integrator.current_scale_factor);
             if (migrated) {
               m_gravity.commitParticleDecompositionChange();
               install_geometry();

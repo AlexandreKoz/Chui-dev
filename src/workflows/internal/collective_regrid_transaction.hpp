@@ -29,6 +29,8 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -106,5 +108,32 @@ class ControllerSidecarSnapshot {
 void runCollectiveRegridTransaction(core::SimulationState& state, const parallel::MpiContext& mpi,
                                     core::MemoryGovernor* governor, bool has_local_operations,
                                     const CollectiveRegridHooks& hooks);
+
+// Synchronous borrowed stage. A distributed stage must protect its own
+// internal collective transitions. Local stages have no MPI calls.
+class CandidateRegridStage {
+ public:
+  template<class Operation>
+  CandidateRegridStage(std::string_view name, const Operation& operation) noexcept
+      : m_name(name), m_operation(std::addressof(operation)),
+        m_call([](const void* object, core::SimulationState& state) {
+          (*static_cast<const Operation*>(object))(state);
+        }) {}
+  [[nodiscard]] std::string_view name() const noexcept { return m_name; }
+  void operator()(core::SimulationState& state) const { m_call(m_operation, state); }
+
+ private:
+  std::string_view m_name;
+  const void* m_operation;
+  void (*m_call)(const void*, core::SimulationState&);
+};
+
+// Global topology work has a private copy of the affected lanes on EVERY
+// rank. Controller-only work prepares only its named block.
+void runCandidateRegridTransaction(
+    core::SimulationState& state, const parallel::MpiContext& mpi,
+    core::MemoryGovernor* governor, bool topology_work,
+    std::span<const CandidateRegridStage> stages,
+    const CandidateRegridStage& controller, std::string_view controller_name);
 
 }  // namespace cosmosim::workflows::internal

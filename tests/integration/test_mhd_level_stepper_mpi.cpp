@@ -236,8 +236,9 @@ void testBudgets(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool mix
                  "peer-table capacity must be committed at admission");
       constexpr std::uint64_t constrained_credit = 24U * 1024U;
       const bool constrain_host = world > 1 && rank == 0 && budget == 192U * 1024U;
+      requireAll(mpi, !constrain_host || governor.availableAdmissionBytes() > constrained_credit,
+                 "constrained rank lacks fixture headroom");
       if (constrain_host) {
-        CHUI_REQUIRE(governor.availableAdmissionBytes() > constrained_credit);
         governor.setBaselineOwnedBytes(governor.availableAdmissionBytes() - constrained_credit);
       }
       const auto result = stepper.advance(interval, {});
@@ -302,9 +303,10 @@ void testRefusalAndRetry(const MpiContext& mpi, MpiMhdHaloTransport& transport) 
   MhdLevelStepper stepper(MhdNumericsPolicy{}, row.domain, row.bindings(rank), row.remote(rank), config);
   const auto plan = stepper.planMemory({});
   const auto topology_charge = governor.snapshot().accounted_bytes;
+  const auto needed = plan.level_resident_bytes + plan.batch_scratch_bytes + plan.communication_pool_bytes;
+  requireAll(mpi, rank != 0 || needed + topology_charge < k_governor_limit,
+             "admission-refusal fixture needs room for the original state");
   if (rank == 0) {
-    const auto needed = plan.level_resident_bytes + plan.batch_scratch_bytes + plan.communication_pool_bytes;
-    CHUI_REQUIRE(needed + topology_charge < k_governor_limit);
     // Phase and peer allocations fit exactly. The first transport metadata
     // claim then fails on only this rank.
     governor.setBaselineOwnedBytes(k_governor_limit - topology_charge - needed);

@@ -5714,10 +5714,16 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       v02_next.optional_benefit_floor = global_budget_truncated > 0U
           ? std::min(16.0, std::max(1.0, floor_used) * 1.25)
           : std::max(1.0, floor_used);
-      if (v02_next.epoch == std::numeric_limits<std::uint64_t>::max()) {
-        throw std::overflow_error("V02 controller epoch overflow");
+      failure = nullptr;
+      try {
+        if (v02_next.epoch == std::numeric_limits<std::uint64_t>::max()) {
+          throw std::overflow_error("V02 controller epoch overflow");
+        }
+        v02_next.epoch += 1U;
+      } catch (...) {
+        failure = std::current_exception();
       }
-      v02_next.epoch += 1U;
+      m_mpi_context.rethrowCollectivePreparationFailure(failure, "V02 controller epoch preparation");
     }
     const auto persist_v02_regrid_state = [&](core::SimulationState& target) {
       if (!joint_v02) return;
@@ -5736,23 +5742,12 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     const std::uint64_t global_max_cell = m_mpi_context.allreduceMaxUint64(local_max_cell);
     const std::uint64_t patch_window = m_mpi_context.allreduceMaxUint64(plan.required_patch_ids);
     const std::uint64_t cell_window = m_mpi_context.allreduceMaxUint64(plan.required_gas_cell_ids);
+    const internal::CandidateRegridStage controller("regrid V02 controller", persist_v02_regrid_state);
+    const auto controller_name = joint_v02 ? std::string_view(core::k_v02_control_module) : std::string_view{};
     if (patch_window == 0U && cell_window == 0U) {
-      // Persist rejected/no-op decisions as well: otherwise the controller's
-      // hysteresis and resource history would only advance when topology did.
-      // Pass 09 (M08-03): transactional on EVERY rank. The controller block is
-      // snapshotted (leased) everywhere, the candidate is published inside
-      // accept(), and a publication failure on ANY rank restores (or erases)
-      // the block on every rank and reconciles the baseline before rethrow,
-      // so no rank keeps an advanced controller state after a collective
-      // failure. The published capacity change is reconciled on success.
       if (joint_v02) {
-        internal::runCollectiveRegridTransaction(
-            context.state, m_mpi_context, m_memory_governor, /*has_local_operations=*/false,
-            internal::CollectiveRegridHooks{
-                .apply = {},
-                .accept = [&]() { persist_v02_regrid_state(context.state); },
-                .after_restore = {},
-                .controller_sidecars = {std::string(core::k_v02_control_module)}});
+        internal::runCandidateRegridTransaction(
+            context.state, m_mpi_context, m_memory_governor, false, {}, controller, controller_name);
       }
       return;
     }
@@ -5768,76 +5763,66 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     m_mpi_context.rethrowCollectivePreparationFailure(
         failure, "automatic AMR identity-window preparation");
     amr::ProductionAmrRegridSummary summary;
-    // Corrective pass 04 (A03-05) / continuation (A04-08): collective
-    // all-or-nothing regrid through the shared transaction unit (pre-image
-    // kept through the final tiling proof and V02 publication).
-    internal::runCollectiveRegridTransaction(
-        context.state, m_mpi_context, m_memory_governor, !plan.operations.empty(),
-        internal::CollectiveRegridHooks{
-            .apply =
-                [&]() {
-                  // Pass 06 (M03-07): magnetized runs apply the SAME admitted
-                  // plan as one gas + magnetic transaction per operation.
-                  summary = m_mhd != nullptr
-                      ? m_mhd->applyMagnetizedRegridPlan(
-                            context.state, plan, window, amr_options,
-                            context.timeline_step.cosmological ? context.timeline_step.scale_factor_end : 1.0)
-                      : amr::applyProductionAmrRegridPlan(context.state, plan, window, amr_options);
-                  // Continuation (F03): radiation moments follow the new leaf
-                  // tiling inside the same collective transaction.
-                  if (context.state.radiation.initialized()) {  // A05-07: zero-work ranks may gain leaves
-                    radiation::remapRadiationAfterRegrid(
-                        context.state, static_cast<std::uint32_t>(std::max(m_mpi_context.worldRank(), 0)),
-                        m_memory_governor);
-                  }
-                },
-            .accept =
-                [&]() {
-                  // P1-GEOMETRY transactional boundary: exact leaf tiling of
-                  // the committed regrid (collective proof), then the V02
-                  // controller state (validates before it writes).
-                  (void)globalAmrHierarchyDomain(
-                      context.state, amr_options, "production AMR leaf-tiling proof (after automatic regrid)");
-                  // Pass 09 (M07-01): composite magnetic acceptance BEFORE
-                  // publication (shared-face authority + normative divergence).
-                  if (m_mhd != nullptr) {
-                    m_mhd->acceptMagnetizedRegrid(context.state, magnetizedDomain(context.state));
-                  }
-                  // Pass 02 (R05): radiation acceptance BEFORE publication
-                  // (identity incl. widths/generation, finiteness,
-                  // realizability); collective verdict so every rank rolls
-                  // back the joint gas+magnetic+radiation pre-image together.
-                  {
-                    // Pass 11 (M10-02): the local verification may itself throw
-                    // (allocation, invalid layout); that failure is folded into
-                    // the SAME agreed verdict so no rank leaves the collective
-                    // sequence before its peers reach the allreduce.
-                    std::string radiation_reason;
-                    bool radiation_ok = false;
-                    try {
-                      radiation_ok = radiation::verifyRadiationState(
-                          context.state, static_cast<std::uint32_t>(std::max(m_mpi_context.worldRank(), 0)),
-                          &radiation_reason);
-                    } catch (...) {
-                      radiation_ok = false;  // reason text is best-effort only
-                      try {
-                        radiation_reason = "local exception during radiation verification";
-                      } catch (...) {
-                      }
-                    }
-                    if (m_mpi_context.allreduceMaxUint64(radiation_ok ? 0U : 1U) != 0U) {
-                      throw std::runtime_error("joint regrid: radiation acceptance failed" +
-                                               (radiation_ok ? std::string(" on a peer rank")
-                                                             : std::string(": ") + radiation_reason));
-                    }
-                  }
-                  persist_v02_regrid_state(context.state);
-                },
-            .after_restore =
-                [&]() {
-                  if (m_mhd != nullptr) m_mhd->invalidateHierarchyBinding();
-                },
-            .controller_sidecars = {std::string(core::k_v02_control_module)}});
+    const auto apply = [&](core::SimulationState& candidate) {
+      summary = m_mhd != nullptr
+          ? m_mhd->applyMagnetizedRegridPlan(
+                candidate, plan, window, amr_options,
+                context.timeline_step.cosmological ? context.timeline_step.scale_factor_end : 1.0)
+          : amr::applyProductionAmrRegridPlan(candidate, plan, window, amr_options);
+    };
+    const auto remap_radiation = [&](core::SimulationState& candidate) {
+      if (candidate.radiation.initialized()) {
+        radiation::remapRadiationAfterRegrid(candidate,
+            static_cast<std::uint32_t>(std::max(m_mpi_context.worldRank(), 0)), m_memory_governor);
+      }
+    };
+    internal::MhdDomainSpec domain;
+    const auto prove_tiling = [&](core::SimulationState& candidate) {
+      internal::AmrGeometryAssurance assurance;
+      internal::AmrGeometryAssurancePolicy geometry_policy;
+      geometry_policy.require_explicit_geometry = true;
+      geometry_policy.periodic = amr_options.physical_boundary_kind == hydro::HydroBoundaryKind::kPeriodic;
+      geometry_policy.periodic_box_extent_comoving = amr_options.periodic_box_extent_comoving;
+      const auto geometry = assurance.assure(candidate, m_mpi_context, m_memory_governor,
+          geometry_policy, "production AMR leaf-tiling proof (regrid candidate)");
+      domain.origin_comoving = geometry.origin_comoving;
+      domain.extent_comoving = geometry.extent_comoving;
+      domain.boundary = m_mode_policy.hydro_boundary;
+    };
+    const auto prove_magnetic_authority = [&](core::SimulationState& candidate) {
+      if (m_mhd != nullptr) m_mhd->acceptMagnetizedRegrid(candidate, domain);
+    };
+    const auto verify_conservation = [&](core::SimulationState& candidate) {
+      if (m_mhd != nullptr) {
+        internal::validateMagnetizedTopologyConservation(context.state, candidate, m_mpi_context,
+            context.timeline_step.cosmological ? context.timeline_step.scale_factor_end : 1.0, 1.0e-9);
+      }
+    };
+    const auto verify_radiation = [&](core::SimulationState& candidate) {
+      std::string reason;
+      if (!radiation::verifyRadiationState(candidate,
+            static_cast<std::uint32_t>(std::max(m_mpi_context.worldRank(), 0)), &reason)) {
+        throw std::runtime_error("regrid candidate radiation acceptance failed: " + reason);
+      }
+    };
+    const std::array stages{
+        internal::CandidateRegridStage("regrid candidate application", apply),
+        internal::CandidateRegridStage("regrid candidate radiation remap", remap_radiation),
+        internal::CandidateRegridStage("regrid candidate leaf tiling", prove_tiling),
+        internal::CandidateRegridStage("regrid candidate magnetic authority", prove_magnetic_authority),
+        internal::CandidateRegridStage("regrid candidate mass and energy", verify_conservation),
+        internal::CandidateRegridStage("regrid candidate radiation validation", verify_radiation)};
+    const auto prior_mhd_binding = m_mhd != nullptr ? m_mhd->checkpointRegridBinding()
+        : internal::MhdRuntimeBridge::RegridBindingCheckpoint{};
+    try {
+      internal::runCandidateRegridTransaction(
+          context.state, m_mpi_context, m_memory_governor, true, stages, controller, controller_name);
+    } catch (...) {
+      if (m_mhd != nullptr) m_mhd->discardRegridBinding(prior_mhd_binding);
+      throw;
+    }
+    if (m_mhd != nullptr) m_mhd->invalidateHierarchyBinding();
+    m_geometry_assurance.invalidate();
     m_last_regrid_summary = summary;
     if (context.profiler_session != nullptr) {
       context.profiler_session->recordEvent(core::RuntimeEvent{

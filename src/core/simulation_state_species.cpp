@@ -1,5 +1,6 @@
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/checked_arithmetic.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/retained_capacity_transaction.hpp"
 
 #include <array>
@@ -2685,6 +2686,47 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
     radiation = std::move(rebuilt_radiation);  // continuation F03/I03: same commit point
   }
   bumpCellIndexGeneration();
+}
+
+SimulationState SimulationState::copyAmrRegridCandidate() const {
+  SimulationState candidate;
+  candidate.cells = cells;
+  candidate.gas_cells = gas_cells;
+  candidate.gas_cell_identity = gas_cell_identity;
+  candidate.patches = patches;
+  candidate.magnetic_faces = magnetic_faces;
+  candidate.radiation = radiation;
+  candidate.pending_flux_registers = pending_flux_registers;
+  candidate.amr_temporal_boundary_history = amr_temporal_boundary_history;
+  candidate.gas_composition = gas_composition;
+  candidate.m_cell_index_generation = m_cell_index_generation;
+  candidate.m_gas_thermodynamic_mutation_epoch = m_gas_thermodynamic_mutation_epoch;
+  candidate.m_gas_thermodynamic_refresh_epoch = m_gas_thermodynamic_refresh_epoch;
+  return candidate;
+}
+
+void SimulationState::publishAmrRegridCandidate(SimulationState&& candidate) noexcept {
+  cells = std::move(candidate.cells);
+  gas_cells = std::move(candidate.gas_cells);
+  gas_cell_identity = std::move(candidate.gas_cell_identity);
+  patches = std::move(candidate.patches);
+  magnetic_faces = std::move(candidate.magnetic_faces);
+  radiation = std::move(candidate.radiation);
+  pending_flux_registers = std::move(candidate.pending_flux_registers);
+  amr_temporal_boundary_history = std::move(candidate.amr_temporal_boundary_history);
+  gas_composition = std::move(candidate.gas_composition);
+  m_cell_index_generation = candidate.m_cell_index_generation;
+  m_gas_thermodynamic_mutation_epoch = candidate.m_gas_thermodynamic_mutation_epoch;
+  m_gas_thermodynamic_refresh_epoch = candidate.m_gas_thermodynamic_refresh_epoch;
+}
+
+std::uint64_t ModuleSidecarRegistry::PreparedBlock::ownedPayloadBytes() const {
+  if (!valid()) return 0U;
+  const auto& block = m_existing ? m_block : m_node.mapped();
+  return checkedMemoryBytesAdd(block.payload.capacity(),
+      checkedMemoryBytesMultiply(block.particle_id_by_row.capacity(), sizeof(std::uint64_t),
+                                       "prepared controller ID capacity"),
+      "prepared controller payload");
 }
 
 }  // namespace cosmosim::core

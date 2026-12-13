@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/core/node_memory_admission.hpp"
 
 namespace {
 
@@ -502,6 +503,34 @@ void testValidatedBaselinePublicationIsTwoPhase() {
   assert(after.peak_accounted_bytes >= after.accounted_bytes);
 }
 
+void testPreparedBaselineTransferRetainsUnusedLease() {
+  cosmosim::core::ProcessLocalNodeMemoryPool pool(80U);
+  MemoryGovernor governor(MemoryGovernorPolicy{
+      .hard_limit_bytes = 100U, .safety_margin_fraction = 0.25});
+  governor.attachNodePool(&pool);
+  governor.setBaselineOwnedBytes(40U);
+  auto candidate = governor.reserve(MemoryClass::kPhaseResident, 40U, "test.candidate");
+  candidate.commit();
+  bool refused = false;
+  try {
+    (void)governor.prepareBaselineTransfer(81U, candidate);
+  } catch (const cosmosim::core::MemoryAdmissionError&) {
+    refused = true;
+  }
+  assert(refused && candidate.bytes() == 40U && pool.usedBytes() == 80U);
+  {
+    auto canceled = governor.prepareBaselineTransfer(64U, candidate);
+    assert(governor.snapshot().baseline_owned_bytes == 40U);
+  }
+  auto prepared = governor.prepareBaselineTransfer(64U, candidate);
+  prepared.publish();
+  assert(candidate.bytes() == 16U && pool.usedBytes() == 80U);
+  auto retained = governor.prepareBaselineCommit(55U, std::move(candidate));
+  retained.publish();
+  assert(governor.snapshot().baseline_owned_bytes == 55U);
+  assert(governor.snapshot().committed_bytes == 0U && pool.usedBytes() == 55U);
+}
+
 int main() {
   testUnlimitedBudgetAccounting();
   testAdmissionBoundariesAndZeroByteReservation();
@@ -518,5 +547,6 @@ int main() {
   testGovernedScratchArena();
   testConcurrentControlPlaneReservations();
   testValidatedBaselinePublicationIsTwoPhase();
+  testPreparedBaselineTransferRetainsUnusedLease();
   return 0;
 }

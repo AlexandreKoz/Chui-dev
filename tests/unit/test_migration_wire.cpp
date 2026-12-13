@@ -352,7 +352,19 @@ void testRadiationWireV8EpochAndBounds() {
   record.radiation_flux_x_comoving = {0.1, 0.2};
   record.radiation_flux_y_comoving = {0.0, 0.0};
   record.radiation_flux_z_comoving = {0.0, 0.0};
+  record.gas_cell_records.resize(1U);
+  record.gas_cell_scheduler_records.resize(1U);
+  cosmosim::core::SimulationState sizing_state;
+  sizing_state.resizePatches(1U);
+  sizing_state.patches.cell_count[0] = 1U;
+  sizing_state.radiation.patches.push_back(record.radiation_record);
+  sizing_state.radiation.group_count = record.radiation_group_count;
+  sizing_state.radiation.spectral_definition_sha256 = record.radiation_spectral_sha256;
   const auto encoded = wire::encodeAmrPatchMigrationRecord(record);
+  assert(wire::estimateAmrPatchMigrationWireUpperBoundBytes(sizing_state, 0U) == encoded.size());
+  assert(wire::estimateAmrPatchMigrationDynamicHeapUpperBoundBytes(sizing_state, 0U) >=
+         sizeof(cosmosim::core::GasCellMigrationRecord) + sizeof(cosmosim::core::GasCellSchedulerMigrationRecord) +
+             4U * 2U * sizeof(double));
   const auto decoded = wire::decodeAmrPatchMigrationRecord(encoded);
   assert(decoded.has_radiation && decoded.radiation_scale_factor == 0.5);
   assert(decoded.radiation_energy_comoving.size() == 2U && decoded.radiation_flux_x_comoving[1] == 0.2);

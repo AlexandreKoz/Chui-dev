@@ -3,10 +3,14 @@
 #include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/core/simulation_mode.hpp"
+#include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/hydro/hydro_core_solver.hpp"
 #include "cosmosim/physics/stellar_evolution.hpp"
 #include "cosmosim/physics/stellar_feedback.hpp"
+#include "parallel/internal/distributed_memory_support.hpp"
 #include "workflows/internal/amr_family_colocation.hpp"
+#include "workflows/internal/amr_geometry_assurance.hpp"
 #include "workflows/internal/amr_migration_payload.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
 #include "workflows/internal/migration_wire.hpp"
@@ -677,20 +681,29 @@ struct MigrationExchangeResult {
   MigrationExchangeStats stats{};
 };
 
+[[nodiscard]] std::vector<std::uint64_t> exchangeMigrationControlU64(
+    const parallel::MpiContext& mpi_context, std::span<const std::uint64_t> send_values,
+    std::string_view phase_name);
+
+struct MigrationPacketBounds {
+  std::size_t round_bytes = 0U;
+  std::span<const std::uint64_t> max_inbound_record;
+  std::span<const std::uint64_t> max_outbound_record;
+};
+
 template <typename TRecord, typename TEncode, typename TDecode>
 [[nodiscard]] MigrationExchangeResult<TRecord> exchangeRuntimeMigrationPayloads(
     const parallel::MpiContext& mpi_context,
     const std::vector<std::vector<TRecord>>& records_by_rank,
     std::string_view phase_name,
     TEncode&& encode_record,
-    TDecode&& decode_record) {
+    TDecode&& decode_record, MigrationPacketBounds bounds) {
   const int world_size = mpi_context.worldSize();
-  if (world_size <= 0 || records_by_rank.size() != static_cast<std::size_t>(world_size)) {
-    throw std::invalid_argument("migration packet exchange rank extent must match positive MPI world size");
-  }
+  if (world_size <= 0) throw std::invalid_argument("migration packet exchange requires positive MPI world size");
   if (world_size == 1) {
+    if (records_by_rank.size() != 1U) throw std::invalid_argument("invalid serial migration packet table");
     return MigrationExchangeResult<TRecord>{
-        .records = records_by_rank.empty() ? std::vector<TRecord>{} : records_by_rank.front(),
+        .records = records_by_rank.front(),
         .stats = {},
     };
   }
@@ -711,16 +724,48 @@ template <typename TRecord, typename TEncode, typename TDecode>
     bool active = false;
   };
 
-  const std::size_t round_limit = parallel::mpiTransportRoundLimitBytes();
-  const std::size_t rank_count = static_cast<std::size_t>(world_size);
-  const migration_wire::PacketCapacityPlan packet_plan =
-      migration_wire::planPacketCapacity(round_limit, rank_count);
-  const std::size_t fragment_payload_limit = packet_plan.fragment_payload_bytes;
-
-  std::vector<OutboundCursor> outbound(rank_count);
-  std::vector<InboundAssembly> inbound_assembly(rank_count);
+  const auto rank_count = static_cast<std::size_t>(world_size);
+  std::size_t fragment_payload_limit = 0U;
+  std::vector<OutboundCursor> outbound;
+  std::vector<InboundAssembly> inbound_assembly;
   MigrationExchangeResult<TRecord> result;
-  std::vector<std::vector<std::uint8_t>> send_payloads(rank_count);
+  std::vector<std::vector<std::uint8_t>> send_payloads;
+  std::vector<std::uint64_t> outbound_counts;
+  std::exception_ptr preparation_failure;
+  try {
+    if (records_by_rank.size() != rank_count ||
+        (!bounds.max_inbound_record.empty() && bounds.max_inbound_record.size() != rank_count) ||
+        (!bounds.max_outbound_record.empty() && bounds.max_outbound_record.size() != rank_count)) {
+      throw std::invalid_argument("migration packet tables do not match MPI world size");
+    }
+    fragment_payload_limit = migration_wire::planPacketCapacity(
+        bounds.round_bytes == 0U ? parallel::mpiTransportRoundLimitBytes() : bounds.round_bytes,
+        rank_count).fragment_payload_bytes;
+    outbound_counts.resize(rank_count);
+    for (std::size_t peer = 0U; peer < rank_count; ++peer) {
+      outbound_counts[peer] = records_by_rank[peer].size();
+    }
+    outbound.resize(rank_count);
+    inbound_assembly.resize(rank_count);
+    send_payloads.resize(rank_count);
+  } catch (...) {
+    preparation_failure = std::current_exception();
+  }
+  mpi_context.rethrowCollectivePreparationFailure(preparation_failure, phase_name);
+
+  const auto inbound_counts = exchangeMigrationControlU64(mpi_context, outbound_counts, phase_name);
+  preparation_failure = nullptr;
+  try {
+    std::size_t total = 0U;
+    for (const auto count : inbound_counts) {
+      total = core::checkedSizeAdd(total, core::checkedIntegralNarrow<std::size_t>(
+          count, "migration expected record count"), "migration received record capacity");
+    }
+    result.records.reserve(total);
+  } catch (...) {
+    preparation_failure = std::current_exception();
+  }
+  mpi_context.rethrowCollectivePreparationFailure(preparation_failure, phase_name);
 
   const auto localHasPending = [&]() {
     for (std::size_t peer = 0; peer < rank_count; ++peer) {
@@ -760,8 +805,9 @@ template <typename TRecord, typename TEncode, typename TDecode>
         if (cursor.encoded_record.empty()) {
           cursor.encoded_record = encode_record(records_by_rank[peer][cursor.record_index]);
           cursor.fragment_offset = 0U;
-          if (cursor.encoded_record.empty()) {
-            throw std::runtime_error("migration record encoder returned an empty record");
+          if (cursor.encoded_record.empty() || (!bounds.max_outbound_record.empty() &&
+              cursor.encoded_record.size() > bounds.max_outbound_record[peer])) {
+            throw std::runtime_error("migration record encoder exceeded its agreed extent");
           }
         }
         const std::size_t remaining = cursor.encoded_record.size() - cursor.fragment_offset;
@@ -781,25 +827,23 @@ template <typename TRecord, typename TEncode, typename TDecode>
         cursor.fragment_offset = core::checkedSizeAdd(
             cursor.fragment_offset, fragment_bytes, "migration outbound fragment progress");
         if (cursor.fragment_offset == cursor.encoded_record.size()) {
-          cursor.encoded_record.clear();
+          decltype(cursor.encoded_record)().swap(cursor.encoded_record);
           ++cursor.record_index;
           cursor.fragment_offset = 0U;
         }
       }
+      result.stats.packet_send_capacity_bytes = std::max(
+          result.stats.packet_send_capacity_bytes, payloadCapacityBytes(send_payloads));
     } catch (...) {
       local_failure = std::current_exception();
     }
     mpi_context.rethrowCollectivePreparationFailure(local_failure, phase_name);
-
-    result.stats.packet_send_capacity_bytes = std::max(
-        result.stats.packet_send_capacity_bytes, payloadCapacityBytes(send_payloads));
     const auto recv_payloads = parallel::exchangeBoundedAlltoallBytes(mpi_context, send_payloads);
-    result.stats.packet_receive_capacity_bytes = std::max(
-        result.stats.packet_receive_capacity_bytes, payloadCapacityBytes(recv_payloads));
-    ++result.stats.physical_exchange_rounds;
-
     local_failure = nullptr;
     try {
+      result.stats.packet_receive_capacity_bytes = std::max(
+          result.stats.packet_receive_capacity_bytes, payloadCapacityBytes(recv_payloads));
+      ++result.stats.physical_exchange_rounds;
       for (std::size_t peer = 0; peer < rank_count; ++peer) {
         const auto& payload = recv_payloads[peer];
         if (payload.empty()) continue;
@@ -810,11 +854,14 @@ template <typename TRecord, typename TEncode, typename TDecode>
         const migration_wire::FragmentView fragment = migration_wire::decodeFragment(payload);
         auto& assembly = inbound_assembly[peer];
         if (!assembly.active) {
-          if (fragment.fragment_offset != 0U) {
-            throw std::runtime_error("migration record fragment stream did not begin at offset zero");
+          if (fragment.fragment_offset != 0U ||
+              fragment.record_sequence != assembly.record_sequence ||
+              fragment.record_sequence >= inbound_counts[peer] ||
+              (!bounds.max_inbound_record.empty() &&
+               fragment.record_total_bytes > bounds.max_inbound_record[peer])) {
+            throw std::runtime_error("migration record fragment exceeds its agreed sequence or extent");
           }
           assembly.active = true;
-          assembly.record_sequence = fragment.record_sequence;
           assembly.total_bytes = fragment.record_total_bytes;
           assembly.received_bytes = 0U;
           assembly.encoded_record.resize(core::checkedIntegralNarrow<std::size_t>(
@@ -835,7 +882,7 @@ template <typename TRecord, typename TEncode, typename TDecode>
             assembly.received_bytes, fragment.payload.size(), "migration inbound fragment progress");
         if (assembly.received_bytes == assembly.encoded_record.size()) {
           result.records.push_back(decode_record(std::span<const std::uint8_t>(assembly.encoded_record)));
-          assembly.encoded_record.clear();
+          decltype(assembly.encoded_record)().swap(assembly.encoded_record);
           assembly.active = false;
           ++assembly.record_sequence;
           assembly.total_bytes = 0U;
@@ -862,8 +909,10 @@ template <typename TRecord, typename TEncode, typename TDecode>
 
   std::exception_ptr completion_failure;
   try {
-    for (const auto& assembly : inbound_assembly) {
-      if (assembly.active || !assembly.encoded_record.empty()) {
+    for (std::size_t peer = 0U; peer < rank_count; ++peer) {
+      const auto& assembly = inbound_assembly[peer];
+      if (assembly.active || !assembly.encoded_record.empty() ||
+          assembly.record_sequence != inbound_counts[peer]) {
         throw std::runtime_error("migration packet exchange ended with an incomplete record assembly");
       }
     }
@@ -1115,7 +1164,8 @@ struct CompactDmoExchangeResult {
 
 MigrationExchangeResult<core::ParticleMigrationRecord> exchangeRuntimeParticleMigrationRecords(
     const parallel::MpiContext& mpi_context,
-    const std::vector<std::vector<core::ParticleMigrationRecord>>& records_by_rank) {
+    const std::vector<std::vector<core::ParticleMigrationRecord>>& records_by_rank,
+    MigrationPacketBounds bounds = {}) {
   return exchangeRuntimeMigrationPayloads<core::ParticleMigrationRecord>(
       mpi_context,
       records_by_rank,
@@ -1125,12 +1175,13 @@ MigrationExchangeResult<core::ParticleMigrationRecord> exchangeRuntimeParticleMi
       },
       [](std::span<const std::uint8_t> bytes) {
         return migration_wire::decodeParticleMigrationRecord(bytes);
-      });
+      }, bounds);
 }
 
 MigrationExchangeResult<core::AmrPatchMigrationRecord> exchangeRuntimeAmrPatchMigrationRecords(
     const parallel::MpiContext& mpi_context,
-    const std::vector<std::vector<core::AmrPatchMigrationRecord>>& records_by_rank) {
+    const std::vector<std::vector<core::AmrPatchMigrationRecord>>& records_by_rank,
+    MigrationPacketBounds bounds = {}) {
   return exchangeRuntimeMigrationPayloads<core::AmrPatchMigrationRecord>(
       mpi_context,
       records_by_rank,
@@ -1140,7 +1191,7 @@ MigrationExchangeResult<core::AmrPatchMigrationRecord> exchangeRuntimeAmrPatchMi
       },
       [](std::span<const std::uint8_t> bytes) {
         return migration_wire::decodeAmrPatchMigrationRecord(bytes);
-      });
+      }, bounds);
 }
 
 
@@ -1178,6 +1229,9 @@ struct MigrationAdmissionPlan {
   std::vector<std::uint64_t> inbound_particle_count_by_rank;
   std::vector<std::uint64_t> outbound_particle_record_capacity_count_by_rank;
   std::vector<std::uint64_t> outbound_patch_count_by_rank;
+  std::vector<std::uint64_t> max_inbound_record_by_rank;
+  std::vector<std::uint64_t> max_outbound_record_by_rank;
+  std::uint64_t communication_fixed_bytes = 0U;
 };
 
 [[nodiscard]] std::vector<std::uint64_t> exchangeMigrationControlU64(
@@ -1193,19 +1247,20 @@ struct MigrationAdmissionPlan {
     throw std::runtime_error("migration control exchange requires MPI when world size exceeds one");
   }
 #if COSMOSIM_ENABLE_MPI
-  std::vector<std::uint64_t> recv_values(static_cast<std::size_t>(world_size), 0U);
+  std::vector<std::uint64_t> recv_values;
   std::exception_ptr local_failure;
   try {
-    if (MPI_Alltoall(
-            send_values.data(), 1, MPI_UINT64_T,
-            recv_values.data(), 1, MPI_UINT64_T,
-            MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error(std::string(phase_name) + " MPI_Alltoall failed");
-    }
+    recv_values.resize(static_cast<std::size_t>(world_size));
   } catch (...) {
     local_failure = std::current_exception();
   }
   mpi_context.rethrowCollectivePreparationFailure(local_failure, phase_name);
+  if (MPI_Alltoall(
+            send_values.data(), 1, MPI_UINT64_T,
+            recv_values.data(), 1, MPI_UINT64_T,
+            MPI_COMM_WORLD) != MPI_SUCCESS) {
+    throw std::runtime_error(std::string(phase_name) + " MPI_Alltoall failed");
+  }
   return recv_values;
 #else
   throw std::runtime_error("migration control exchange requires an MPI-enabled build");
@@ -1393,17 +1448,18 @@ struct MigrationAdmissionPlan {
   const std::size_t rank_count = static_cast<std::size_t>(mpi_context.worldSize());
   MigrationAdmissionPlan plan;
   plan.representation = MigrationTransactionRepresentation::kGenericFullPhysics;
-  plan.outbound_particle_count_by_rank.assign(rank_count, 0U);
-  plan.outbound_particle_record_capacity_count_by_rank.assign(rank_count, 0U);
-  plan.outbound_patch_count_by_rank.assign(rank_count, 0U);
-  std::vector<std::uint64_t> send_wire(rank_count, 0U);
-  std::vector<std::uint64_t> send_dynamic_heap(rank_count, 0U);
-  std::vector<std::uint64_t> send_max_record_wire(rank_count, 0U);
-  std::vector<std::uint64_t> send_state_bytes(rank_count, 0U);
-  std::vector<std::uint64_t> send_patch_particle_upper_bound(rank_count, 0U);
-
+  std::vector<std::uint64_t> send_wire, send_dynamic_heap, send_max_record_wire,
+      send_state_bytes, send_patch_particle_upper_bound;
   std::exception_ptr local_sizing_failure;
   try {
+    plan.outbound_particle_count_by_rank.resize(rank_count);
+    plan.outbound_particle_record_capacity_count_by_rank.resize(rank_count);
+    plan.outbound_patch_count_by_rank.resize(rank_count);
+    send_wire.resize(rank_count);
+    send_dynamic_heap.resize(rank_count);
+    send_max_record_wire.resize(rank_count);
+    send_state_bytes.resize(rank_count);
+    send_patch_particle_upper_bound.resize(rank_count);
     std::uint64_t max_particle_wire = 0U;
     std::uint64_t max_particle_dynamic_heap = 0U;
     std::uint64_t max_particle_state_bytes = 0U;
@@ -1551,7 +1607,7 @@ struct MigrationAdmissionPlan {
       mpi_context, send_wire, "migration wire-byte admission exchange");
   const std::vector<std::uint64_t> recv_dynamic_heap = exchangeMigrationControlU64(
       mpi_context, send_dynamic_heap, "migration dynamic-heap admission exchange");
-  const std::vector<std::uint64_t> recv_max_record_wire = exchangeMigrationControlU64(
+  std::vector<std::uint64_t> recv_max_record_wire = exchangeMigrationControlU64(
       mpi_context, send_max_record_wire, "migration max-record admission exchange");
   const std::vector<std::uint64_t> recv_state_bytes = exchangeMigrationControlU64(
       mpi_context, send_state_bytes, "migration state-byte admission exchange");
@@ -1672,6 +1728,17 @@ struct MigrationAdmissionPlan {
       plan.packet_staging_bytes, max_record_assembly,
       "migration packet plus single-record assembly staging");
 
+  plan.max_inbound_record_by_rank = std::move(recv_max_record_wire);
+  plan.max_outbound_record_by_rank = std::move(send_max_record_wire);
+  // Table/control/assembly descriptors for both directions, including
+  // rank adapters and the low-level transport count/layout arrays.
+  constexpr std::uint64_t bytes_per_peer =
+      16U * sizeof(std::uint64_t) + 12U * sizeof(std::vector<std::uint8_t>) + 128U;
+  plan.communication_fixed_bytes = core::checkedMemoryBytesAdd(
+      core::checkedMemoryBytesAdd(plan.record_capacity_bytes, max_record_assembly,
+                                  "migration resident records and assembly"),
+      core::checkedMemoryBytesMultiply(rank_count, bytes_per_peer, "migration peer tables"),
+      "migration fixed communication");
   if (state.hasHomogeneousDmoMetadata()) {
     const std::uint64_t materialization_bytes_per_particle =
         sizeof(std::uint8_t) + sizeof(std::uint32_t) * 3U + sizeof(double) * 2U +
@@ -1725,16 +1792,22 @@ void requireGlobalOwnedParticlePartitionIdentity(
     std::string_view caller) {
   std::vector<std::uint64_t> generic_local_owned_ids;
   std::span<const std::uint64_t> local_owned_ids = state.particle_sidecar.particle_id;
-  if (!state.hasHomogeneousDmoMetadata()) {
-    generic_local_owned_ids.reserve(state.particles.size());
-    const std::uint32_t world_rank = static_cast<std::uint32_t>(mpi_context.worldRank());
-    for (std::size_t particle_index = 0; particle_index < state.particles.size(); ++particle_index) {
-      if (state.particleOwningRank(particle_index) == world_rank) {
-        generic_local_owned_ids.push_back(state.particle_sidecar.particle_id[particle_index]);
+  std::exception_ptr preparation;
+  try {
+    if (!state.hasHomogeneousDmoMetadata()) {
+      generic_local_owned_ids.reserve(state.particles.size());
+      const std::uint32_t world_rank = static_cast<std::uint32_t>(mpi_context.worldRank());
+      for (std::size_t particle_index = 0; particle_index < state.particles.size(); ++particle_index) {
+        if (state.particleOwningRank(particle_index) == world_rank) {
+          generic_local_owned_ids.push_back(state.particle_sidecar.particle_id[particle_index]);
+        }
       }
+      local_owned_ids = generic_local_owned_ids;
     }
-    local_owned_ids = generic_local_owned_ids;
+  } catch (...) {
+    preparation = std::current_exception();
   }
+  mpi_context.rethrowCollectivePreparationFailure(preparation, "migration exact ID audit preparation");
   const parallel::ExactOwnershipPartitionReport report =
       parallel::validateExactGlobalOwnershipPartition(mpi_context, local_owned_ids, expected_global_particle_ids);
   if (!report.valid()) {
@@ -1868,8 +1941,8 @@ void exchangeAndValidateAmrPatchPayloads(
     // collectively voted decode phase below. This replaces a node-allocated
     // std::set that was not admitted.
     using RemoteCellKey = std::pair<std::uint64_t, std::uint32_t>;
-    std::vector<RemoteCellKey> remote_cell_keys;
     core::MemoryReservation remote_cell_key_lease;
+    std::vector<RemoteCellKey> remote_cell_keys;
     const parallel::DirectedAmrPatchPayloadExchange directed = parallel::executeBlockingDirectedAmrPatchPayloadExchange(
         mpi_context,
         local_records,
@@ -2264,7 +2337,7 @@ struct CompactDmoMigrationCommitResult {
     std::span<const std::uint32_t> active_particle_indices,
     std::span<const std::uint64_t> expected_global_particle_ids,
     core::ProfilerSession* profiler,
-    std::uint64_t step_index) {
+    std::uint64_t step_index, double scale_factor) {
   const parallel::MpiContext& mpi_context = services.mpi_context;
   if (mpi_context.worldSize() <= 1) {
     return false;
@@ -2488,21 +2561,47 @@ struct CompactDmoMigrationCommitResult {
   }
 
   const bool restore_compact_dmo_after_commit = state.hasHomogeneousDmoMetadata();
-  const bool local_compact_dmo_eligible = compactDmoMigrationEligible(state, scheduler, rebalance);
+  const bool local_compact_dmo_eligible =
+      !config.mhd.enabled && compactDmoMigrationEligible(state, scheduler, rebalance);
   const bool all_ranks_compact_dmo_eligible =
       mpi_context.allreduceSumUint64(local_compact_dmo_eligible ? 1ULL : 0ULL) ==
       static_cast<std::uint64_t>(mpi_context.worldSize());
   const bool use_compact_dmo_migration = all_ranks_compact_dmo_eligible &&
       compactDmoMetadataConsensus(state, scheduler, mpi_context);
-  const std::array transaction_reports{
-      core::collectSimulationMemoryReport(state),
-      core::collectSchedulerMemoryReport(scheduler, gas_cell_scheduler)};
-  const std::uint64_t transaction_baseline_before =
-      core::memoryReportBaselineOwnedBytes(
-          core::mergeMemoryReports(transaction_reports));
+  const auto voteLocal = [&](std::string_view phase, const auto& operation) {
+    std::exception_ptr failure;
+    try {
+      operation();
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    mpi_context.rethrowCollectivePreparationFailure(failure, phase);
+  };
+  std::uint64_t transaction_baseline_before = 0U;
+  voteLocal("runtime migration state and scheduler capacity", [&]() {
+    if (config.mhd.enabled && (!state.pending_flux_registers.empty() ||
+                                !state.amr_temporal_boundary_history.empty())) {
+      throw std::logic_error("magnetized migration requires drained AMR registers and history");
+    }
+    const std::array reports{core::collectSimulationMemoryReport(state),
+        core::collectSchedulerMemoryReport(scheduler, gas_cell_scheduler)};
+    transaction_baseline_before = core::memoryReportBaselineOwnedBytes(core::mergeMemoryReports(reports));
+  });
   std::uint64_t process_baseline_before = 0U;
   MigrationAdmissionPlan migration_admission_plan;
+  core::MemoryReservation control_lease;
   core::MemoryReservation migration_reservation;
+  MigrationPacketBounds packet_bounds;
+  voteLocal("migration control admission", [&]() {
+    if (config.mhd.enabled && services.memory_governor != nullptr) {
+      const auto bytes = core::checkedMemoryBytesMultiply(
+          static_cast<std::uint64_t>(mpi_context.worldSize()), 32U * sizeof(std::uint64_t),
+          "migration sizing control arrays");
+      control_lease = services.memory_governor->reserve(core::MemoryClass::kCommunication, bytes,
+          "parallel.migration.sizing_control");
+      control_lease.commit();
+    }
+  });
   std::exception_ptr migration_admission_failure;
   try {
     migration_admission_plan = use_compact_dmo_migration
@@ -2511,6 +2610,47 @@ struct CompactDmoMigrationCommitResult {
               config.parallel.decomposition_debug_exact_ownership_audit)
         : buildMigrationAdmissionPlan(
               state, rebalance, mpi_context, world_rank, transaction_baseline_before);
+    if (config.mhd.enabled) {
+      constexpr std::uint64_t mib = 1024ULL * 1024ULL;
+      const auto cap = core::checkedMemoryBytesMultiply(
+          config.mhd.performance.mhd_comm_budget_mib_per_rank, mib, "MHD migration cap");
+      const auto fixed = core::checkedMemoryBytesAdd(migration_admission_plan.communication_fixed_bytes,
+                                                    control_lease.bytes(), "MHD migration live communication");
+      if (fixed >= cap) {
+        throw core::MemoryAdmissionError("migration retained records exhaust the MHD communication cap");
+      }
+      const auto credit = (cap - fixed) / 4U;
+      packet_bounds.round_bytes = static_cast<std::size_t>(
+          std::min<std::uint64_t>(credit, parallel::mpiTransportRoundLimitBytes()));
+      if (packet_bounds.round_bytes == 0U) {
+        throw core::MemoryAdmissionError("migration cap cannot fit a bounded packet");
+      }
+    }
+  } catch (...) {
+    migration_admission_failure = std::current_exception();
+  }
+  FailureCoordinator(services).rethrowCollectiveFailure(
+      migration_admission_failure, "migration packet sizing");
+  if (config.mhd.enabled) {
+    packet_bounds.round_bytes = static_cast<std::size_t>(mpi_context.allreduceMinUint64(packet_bounds.round_bytes));
+    packet_bounds.max_inbound_record = migration_admission_plan.max_inbound_record_by_rank;
+    packet_bounds.max_outbound_record = migration_admission_plan.max_outbound_record_by_rank;
+  }
+  migration_admission_failure = nullptr;
+  try {
+    if (config.mhd.enabled) {
+      (void)migration_wire::planPacketCapacity(packet_bounds.round_bytes,
+                                               static_cast<std::size_t>(mpi_context.worldSize()));
+      const auto old_round = parallel::mpiTransportRoundLimitBytes();
+      const auto wire_saved = 4U * (old_round - packet_bounds.round_bytes);
+      const auto tables = migration_admission_plan.communication_fixed_bytes -
+          migration_admission_plan.record_capacity_bytes -
+          (migration_admission_plan.packet_staging_bytes - 4U * old_round);
+      migration_admission_plan.requested_extra_bytes = core::checkedMemoryBytesAdd(
+          migration_admission_plan.requested_extra_bytes - wire_saved, tables,
+          "migration admission with actual wire credit");
+      migration_admission_plan.packet_staging_bytes -= wire_saved;
+    }
     if (services.memory_governor != nullptr) {
       process_baseline_before =
           services.memory_governor->snapshot().baseline_owned_bytes;
@@ -2590,340 +2730,485 @@ struct CompactDmoMigrationCommitResult {
         state.gasCellIdentityGeneration() != gas_identity_generation_before;
   }
 
-  if (restore_compact_dmo_after_commit) {
-    state.materializeParticleMetadata();
-  }
-
-  std::unordered_map<std::uint64_t, std::uint32_t> local_index_by_particle_id;
-  local_index_by_particle_id.reserve(state.particles.size());
-  for (std::size_t particle_index = 0; particle_index < state.particles.size(); ++particle_index) {
-    local_index_by_particle_id.emplace(
-        state.particle_sidecar.particle_id[particle_index],
-        static_cast<std::uint32_t>(particle_index));
-  }
-
-  std::unordered_map<std::uint32_t, int> outbound_target_by_local_index;
-  outbound_target_by_local_index.reserve(rebalance.particle_migrations.size());
-  std::unordered_map<std::uint32_t, int> outbound_patch_target_by_local_index;
-  outbound_patch_target_by_local_index.reserve(rebalance.amr_patch_ownership_updates.size());
-  const auto add_particle_migration = [&](std::uint32_t local_index, int new_owner_rank, std::string_view source_label) {
-    if (local_index >= state.particles.size()) {
-      throw std::out_of_range("runtime rebalance attempted to migrate a particle index outside SimulationState");
-    }
-    if (new_owner_rank < 0 || new_owner_rank >= mpi_context.worldSize()) {
-      throw std::invalid_argument("runtime rebalance produced particle migration target outside MPI world");
-    }
-    if (new_owner_rank == world_rank) {
-      return;
-    }
-    if (state.particleOwningRank(local_index) != static_cast<std::uint32_t>(world_rank)) {
-      throw std::runtime_error("runtime rebalance attempted to migrate a non-authoritative local particle via " + std::string(source_label));
-    }
-     const auto [it, inserted] = outbound_target_by_local_index.emplace(local_index, new_owner_rank);
-     if (!inserted && it->second != new_owner_rank) {
-       if (source_label == "amr_patch_ownership_update") {
-         it->second = new_owner_rank;
-         return;
-       }
-       throw std::runtime_error("runtime rebalance produced conflicting destinations for one particle");
-     }
-
-  };
-  const auto add_patch_migration = [&](std::uint32_t local_patch_index, int new_owner_rank) {
-    if (local_patch_index >= state.patches.size()) {
-      throw std::out_of_range("runtime rebalance attempted to migrate an AMR patch index outside SimulationState");
-    }
-    if (new_owner_rank < 0 || new_owner_rank >= mpi_context.worldSize()) {
-      throw std::invalid_argument("runtime rebalance produced AMR patch migration target outside MPI world");
-    }
-    if (new_owner_rank == world_rank) {
-      return;
-    }
-    if (state.patches.owning_rank[local_patch_index] != static_cast<std::uint32_t>(world_rank)) {
-      throw std::runtime_error("runtime rebalance attempted to migrate a non-authoritative local AMR patch");
-    }
-    const auto [it, inserted] = outbound_patch_target_by_local_index.emplace(local_patch_index, new_owner_rank);
-    if (!inserted && it->second != new_owner_rank) {
-      throw std::runtime_error("runtime rebalance produced conflicting destinations for one AMR patch");
-    }
-  };
-
-  for (const auto& intent : rebalance.particle_migrations) {
-    if (intent.old_owner_rank != world_rank || intent.new_owner_rank == world_rank) {
-      continue;
-    }
-    const auto found = local_index_by_particle_id.find(intent.particle_id);
-    if (found == local_index_by_particle_id.end()) {
-      throw std::runtime_error("runtime rebalance migration intent references a particle ID missing on the owning rank");
-    }
-    add_particle_migration(found->second, intent.new_owner_rank, "particle_sfc_intent");
-  }
-
-  for (const auto& update : rebalance.amr_patch_ownership_updates) {
-    if (update.new_owner_rank < 0 || update.new_owner_rank >= mpi_context.worldSize()) {
-      throw std::runtime_error("runtime rebalance produced AMR patch owner outside MPI world");
-    }
-    for (std::size_t patch_index = 0; patch_index < state.patches.size(); ++patch_index) {
-      if (state.patches.patch_id[patch_index] != update.patch_id) {
-        continue;
+  // Reject an inconsistent provider before packing or transferring records.
+  const auto magnetic_identity = agreeMagneticMigrationIdentity(state, config, mpi_context);
+  core::MemoryReservation clone_lease;
+  std::optional<core::PreparedBaselineCommit> publication;
+  std::optional<core::SimulationState> migration_candidate;
+  std::optional<core::HierarchicalTimeBinScheduler> particle_candidate;
+  std::optional<core::HierarchicalTimeBinScheduler> gas_candidate;
+  voteLocal("magnetized migration candidate admission", [&]() {
+    if (config.mhd.enabled) {
+      if (services.memory_governor != nullptr) {
+        clone_lease = services.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+            transaction_baseline_before, "parallel.migration.private_candidate");
+        clone_lease.commit();
       }
-      if (state.patches.owning_rank[patch_index] == static_cast<std::uint32_t>(world_rank) &&
-          update.new_owner_rank != world_rank) {
-        add_patch_migration(static_cast<std::uint32_t>(patch_index), update.new_owner_rank);
-        const std::uint32_t first_cell = state.patches.first_cell[patch_index];
-        const std::uint32_t cell_count = state.patches.cell_count[patch_index];
-        if (static_cast<std::uint64_t>(first_cell) + static_cast<std::uint64_t>(cell_count) > state.cells.size()) {
-          throw std::runtime_error("runtime rebalance AMR patch cell range is outside CellSoa");
+    } else if (restore_compact_dmo_after_commit) {
+      state.materializeParticleMetadata();
+    }
+  });
+  voteLocal("magnetized migration candidate copy", [&]() {
+    if (config.mhd.enabled) {
+      migration_candidate.emplace(state);
+      particle_candidate.emplace(scheduler);
+      gas_candidate.emplace(gas_cell_scheduler);
+      if (restore_compact_dmo_after_commit) migration_candidate->materializeParticleMetadata();
+    }
+  });
+  auto& working_state = migration_candidate ? *migration_candidate : state;
+  auto& working_scheduler = particle_candidate ? *particle_candidate : scheduler;
+  auto& working_gas_scheduler = gas_candidate ? *gas_candidate : gas_cell_scheduler;
+  MigrationExchangeStats particle_stats;
+  MigrationExchangeStats patch_stats;
+  std::size_t inbound_particle_count = 0U;
+  std::size_t inbound_patch_count = 0U;
+  std::size_t outbound_particle_count = 0U;
+  {
+    std::vector<std::uint32_t> outbound_local_indices;
+    std::vector<std::uint32_t> outbound_patch_indices;
+    std::vector<core::TimeBinSchedulerIdentityRecord> scheduler_records;
+    std::vector<core::TimeBinSchedulerIdentityRecord> gas_scheduler_records;
+    std::vector<std::vector<core::ParticleMigrationRecord>> outbound_records_by_rank;
+    std::vector<std::vector<core::AmrPatchMigrationRecord>> outbound_patch_records_by_rank;
+    voteLocal("runtime migration record preparation", [&]() {
+      std::unordered_map<std::uint64_t, std::uint32_t> local_index_by_particle_id;
+      local_index_by_particle_id.reserve(working_state.particles.size());
+      for (std::size_t particle_index = 0; particle_index < working_state.particles.size(); ++particle_index) {
+        local_index_by_particle_id.emplace(
+            working_state.particle_sidecar.particle_id[particle_index],
+            static_cast<std::uint32_t>(particle_index));
+      }
+
+      std::unordered_map<std::uint32_t, int> outbound_target_by_local_index;
+      outbound_target_by_local_index.reserve(rebalance.particle_migrations.size());
+      std::unordered_map<std::uint32_t, int> outbound_patch_target_by_local_index;
+      outbound_patch_target_by_local_index.reserve(rebalance.amr_patch_ownership_updates.size());
+      const auto add_particle_migration = [&](std::uint32_t local_index, int new_owner_rank, std::string_view source_label) {
+        if (local_index >= working_state.particles.size()) {
+          throw std::out_of_range("runtime rebalance attempted to migrate a particle index outside SimulationState");
         }
-        for (std::uint32_t cell_offset = 0; cell_offset < cell_count; ++cell_offset) {
-          const std::uint32_t cell_index = first_cell + cell_offset;
-          const auto gas_particle_index = parentParticleRowForGasCellRow(
-              state,
-              cell_index,
-              local_index_by_particle_id,
-              "runtime rebalance AMR patch ownership update");
-          if (gas_particle_index.has_value() &&
-              state.particleOwningRank(*gas_particle_index) == static_cast<std::uint32_t>(world_rank)) {
-            add_particle_migration(*gas_particle_index, update.new_owner_rank, "amr_patch_ownership_update");
+        if (new_owner_rank < 0 || new_owner_rank >= mpi_context.worldSize()) {
+          throw std::invalid_argument("runtime rebalance produced particle migration target outside MPI world");
+        }
+        if (new_owner_rank == world_rank) {
+          return;
+        }
+        if (working_state.particleOwningRank(local_index) != static_cast<std::uint32_t>(world_rank)) {
+          throw std::runtime_error("runtime rebalance attempted to migrate a non-authoritative local particle via " + std::string(source_label));
+        }
+         const auto [it, inserted] = outbound_target_by_local_index.emplace(local_index, new_owner_rank);
+         if (!inserted && it->second != new_owner_rank) {
+           if (source_label == "amr_patch_ownership_update") {
+             it->second = new_owner_rank;
+             return;
+           }
+           throw std::runtime_error("runtime rebalance produced conflicting destinations for one particle");
+         }
+
+      };
+      const auto add_patch_migration = [&](std::uint32_t local_patch_index, int new_owner_rank) {
+        if (local_patch_index >= working_state.patches.size()) {
+          throw std::out_of_range("runtime rebalance attempted to migrate an AMR patch index outside SimulationState");
+        }
+        if (new_owner_rank < 0 || new_owner_rank >= mpi_context.worldSize()) {
+          throw std::invalid_argument("runtime rebalance produced AMR patch migration target outside MPI world");
+        }
+        if (new_owner_rank == world_rank) {
+          return;
+        }
+        if (working_state.patches.owning_rank[local_patch_index] != static_cast<std::uint32_t>(world_rank)) {
+          throw std::runtime_error("runtime rebalance attempted to migrate a non-authoritative local AMR patch");
+        }
+        const auto [it, inserted] = outbound_patch_target_by_local_index.emplace(local_patch_index, new_owner_rank);
+        if (!inserted && it->second != new_owner_rank) {
+          throw std::runtime_error("runtime rebalance produced conflicting destinations for one AMR patch");
+        }
+      };
+
+      for (const auto& intent : rebalance.particle_migrations) {
+        if (intent.old_owner_rank != world_rank || intent.new_owner_rank == world_rank) {
+          continue;
+        }
+        const auto found = local_index_by_particle_id.find(intent.particle_id);
+        if (found == local_index_by_particle_id.end()) {
+          throw std::runtime_error("runtime rebalance migration intent references a particle ID missing on the owning rank");
+        }
+        add_particle_migration(found->second, intent.new_owner_rank, "particle_sfc_intent");
+      }
+
+      for (const auto& update : rebalance.amr_patch_ownership_updates) {
+        if (update.new_owner_rank < 0 || update.new_owner_rank >= mpi_context.worldSize()) {
+          throw std::runtime_error("runtime rebalance produced AMR patch owner outside MPI world");
+        }
+        for (std::size_t patch_index = 0; patch_index < working_state.patches.size(); ++patch_index) {
+          if (working_state.patches.patch_id[patch_index] != update.patch_id) {
+            continue;
+          }
+          if (working_state.patches.owning_rank[patch_index] == static_cast<std::uint32_t>(world_rank) &&
+              update.new_owner_rank != world_rank) {
+            add_patch_migration(static_cast<std::uint32_t>(patch_index), update.new_owner_rank);
+            const std::uint32_t first_cell = working_state.patches.first_cell[patch_index];
+            const std::uint32_t cell_count = working_state.patches.cell_count[patch_index];
+            if (static_cast<std::uint64_t>(first_cell) + static_cast<std::uint64_t>(cell_count) > working_state.cells.size()) {
+              throw std::runtime_error("runtime rebalance AMR patch cell range is outside CellSoa");
+            }
+            for (std::uint32_t cell_offset = 0; cell_offset < cell_count; ++cell_offset) {
+              const std::uint32_t cell_index = first_cell + cell_offset;
+              const auto gas_particle_index = parentParticleRowForGasCellRow(
+                  working_state,
+                  cell_index,
+                  local_index_by_particle_id,
+                  "runtime rebalance AMR patch ownership update");
+              if (gas_particle_index.has_value() &&
+                  working_state.particleOwningRank(*gas_particle_index) == static_cast<std::uint32_t>(world_rank)) {
+                add_particle_migration(*gas_particle_index, update.new_owner_rank, "amr_patch_ownership_update");
+              }
+            }
           }
         }
       }
-    }
-  }
 
-  std::vector<std::uint32_t> outbound_local_indices;
-  outbound_local_indices.reserve(outbound_target_by_local_index.size());
-  for (const auto& [local_index, target_rank] : outbound_target_by_local_index) {
-    (void)target_rank;
-    outbound_local_indices.push_back(local_index);
-  }
-  std::sort(outbound_local_indices.begin(), outbound_local_indices.end());
-
-  std::vector<std::uint32_t> outbound_patch_indices;
-  outbound_patch_indices.reserve(outbound_patch_target_by_local_index.size());
-  for (const auto& [patch_index, target_rank] : outbound_patch_target_by_local_index) {
-    (void)target_rank;
-    outbound_patch_indices.push_back(patch_index);
-  }
-  std::sort(outbound_patch_indices.begin(), outbound_patch_indices.end());
-
-  std::vector<std::uint32_t> kept_cell_rows;
-  kept_cell_rows.reserve(state.cells.size());
-  for (std::uint32_t cell_row = 0; cell_row < state.cells.size(); ++cell_row) {
-    const std::uint32_t patch_index = state.cells.patch_index[cell_row];
-    if (patch_index >= state.patches.size()) {
-      throw std::runtime_error("runtime rebalance found a gas cell with invalid patch_index");
-    }
-    if (!std::binary_search(outbound_patch_indices.begin(), outbound_patch_indices.end(), patch_index)) {
-      kept_cell_rows.push_back(cell_row);
-    }
-  }
-  std::vector<core::TimeBinSchedulerIdentityRecord> gas_scheduler_records =
-      core::exportGasCellSchedulerIdentityRecords(gas_cell_scheduler, state, kept_cell_rows);
-
-  std::vector<std::uint32_t> preserved_indices;
-  preserved_indices.reserve(state.particles.size() - outbound_local_indices.size());
-  for (std::uint32_t particle_index = 0; particle_index < state.particles.size(); ++particle_index) {
-    if (!std::binary_search(outbound_local_indices.begin(), outbound_local_indices.end(), particle_index)) {
-      preserved_indices.push_back(particle_index);
-    }
-  }
-  std::vector<core::TimeBinSchedulerIdentityRecord> scheduler_records =
-      core::exportParticleSchedulerIdentityRecords(
-          scheduler, state, preserved_indices);
-
-  std::vector<std::vector<core::ParticleMigrationRecord>> outbound_records_by_rank(
-      static_cast<std::size_t>(mpi_context.worldSize()));
-  for (std::size_t rank = 0; rank < outbound_records_by_rank.size(); ++rank) {
-    outbound_records_by_rank[rank].reserve(
-        core::checkedIntegralNarrow<std::size_t>(
-            migration_admission_plan.outbound_particle_record_capacity_count_by_rank[rank],
-            "outbound particle migration record reserve"));
-  }
-  for (const std::uint32_t local_index : outbound_local_indices) {
-    const int target_rank = outbound_target_by_local_index.at(local_index);
-    auto records = state.packParticleMigrationRecords(std::span<const std::uint32_t>(&local_index, 1), scheduler);
-    if (records.size() != 1U) {
-      throw std::runtime_error("runtime rebalance particle migration packing returned an unexpected record count");
-    }
-    records[0].owning_rank = static_cast<std::uint32_t>(target_rank);
-    outbound_records_by_rank[static_cast<std::size_t>(target_rank)].push_back(std::move(records[0]));
-  }
-
-  std::vector<std::vector<core::AmrPatchMigrationRecord>> outbound_patch_records_by_rank(
-      static_cast<std::size_t>(mpi_context.worldSize()));
-  for (std::size_t rank = 0; rank < outbound_patch_records_by_rank.size(); ++rank) {
-    outbound_patch_records_by_rank[rank].reserve(
-        core::checkedIntegralNarrow<std::size_t>(
-            migration_admission_plan.outbound_patch_count_by_rank[rank],
-            "outbound AMR migration record reserve"));
-  }
-  for (const std::uint32_t patch_index : outbound_patch_indices) {
-    const int target_rank = outbound_patch_target_by_local_index.at(patch_index);
-    auto records = state.packAmrPatchMigrationRecords(std::span<const std::uint32_t>(&patch_index, 1));
-    if (records.size() != 1U) {
-      throw std::runtime_error("runtime rebalance AMR patch migration packing returned an unexpected record count");
-    }
-    records[0].patch.owning_rank = static_cast<std::uint32_t>(target_rank);
-    const std::uint32_t first_cell = state.patches.first_cell[patch_index];
-    const std::uint32_t cell_count = state.patches.cell_count[patch_index];
-    std::vector<std::uint32_t> patch_cell_rows;
-    patch_cell_rows.reserve(cell_count);
-    for (std::uint32_t offset = 0; offset < cell_count; ++offset) {
-      patch_cell_rows.push_back(first_cell + offset);
-    }
-    const std::vector<core::TimeBinSchedulerIdentityRecord> patch_scheduler_records =
-        core::exportGasCellSchedulerIdentityRecords(gas_cell_scheduler, state, patch_cell_rows);
-    records[0].gas_cell_scheduler_records.reserve(patch_scheduler_records.size());
-    for (const auto& scheduler_record : patch_scheduler_records) {
-      records[0].gas_cell_scheduler_records.push_back(core::GasCellSchedulerMigrationRecord{
-          .gas_cell_id = scheduler_record.element_id,
-          .bin_index = scheduler_record.bin_index,
-          .next_activation_tick = scheduler_record.next_activation_tick,
-          .pending_bin_index = scheduler_record.pending_bin_index,
-      });
-    }
-    for (core::GasCellMigrationRecord& gas_record : records[0].gas_cell_records) {
-      gas_record.owning_rank = static_cast<std::uint32_t>(target_rank);
-      gas_record.fields.patch_index = 0U;
-      gas_record.fields.owning_patch_id = records[0].patch.patch_id;
-    }
-    outbound_patch_records_by_rank[static_cast<std::size_t>(target_rank)].push_back(std::move(records[0]));
-  }
-
-  auto particle_exchange =
-      exchangeRuntimeParticleMigrationRecords(mpi_context, outbound_records_by_rank);
-  auto patch_exchange =
-      exchangeRuntimeAmrPatchMigrationRecords(mpi_context, outbound_patch_records_by_rank);
-  std::vector<core::ParticleMigrationRecord> inbound_records =
-      std::move(particle_exchange.records);
-  std::vector<core::AmrPatchMigrationRecord> inbound_patch_records =
-      std::move(patch_exchange.records);
-  const std::size_t inbound_particle_count = inbound_records.size();
-  const std::size_t inbound_patch_count = inbound_patch_records.size();
-  for (const core::ParticleMigrationRecord& record : inbound_records) {
-    if (record.owning_rank != static_cast<std::uint32_t>(world_rank)) {
-      throw std::runtime_error("runtime particle migration exchange delivered a record to the wrong destination rank");
-    }
-  }
-  for (const core::AmrPatchMigrationRecord& record : inbound_patch_records) {
-    if (record.patch.owning_rank != static_cast<std::uint32_t>(world_rank)) {
-      throw std::runtime_error("runtime AMR patch migration exchange delivered a patch to the wrong destination rank");
-    }
-    if (record.gas_cell_scheduler_records.size() != record.gas_cell_records.size()) {
-      throw std::runtime_error("runtime AMR patch migration payload is missing gas-cell scheduler identity records");
-    }
-    for (const core::GasCellSchedulerMigrationRecord& scheduler_record : record.gas_cell_scheduler_records) {
-      gas_scheduler_records.push_back(core::TimeBinSchedulerIdentityRecord{
-          .element_id = scheduler_record.gas_cell_id,
-          .bin_index = scheduler_record.bin_index,
-          .next_activation_tick = scheduler_record.next_activation_tick,
-          .pending_bin_index = scheduler_record.pending_bin_index,
-      });
-    }
-  }
-
-  // Pass 09 (M08-04/M07-11): COLLECTIVE run-wide magnetic identity, agreed
-  // on every rank (zero-work ranks included) BEFORE any local commit; the
-  // commit never infers MHD enablement or provider identity from payloads.
-  const core::AmrMagneticMigrationIdentity magnetic_identity =
-      agreeMagneticMigrationIdentity(state, config, mpi_context);
-  if (!outbound_patch_indices.empty() || !inbound_patch_records.empty()) {
-    core::AmrPatchMigrationCommit patch_commit;
-    patch_commit.world_rank = world_rank;
-    patch_commit.magnetic_identity = magnetic_identity;
-    patch_commit.outbound_local_patch_indices = outbound_patch_indices;
-    patch_commit.inbound_records = std::move(inbound_patch_records);
-    state.commitAmrPatchMigration(patch_commit);
-    core::rebuildSchedulerFromGasCellIdentityRecords(gas_cell_scheduler, gas_scheduler_records, state);
-    core::syncGasCellTimeBinMirrorsFromGasCellScheduler(gas_cell_scheduler, state);
-  }
-
-  if (!outbound_local_indices.empty() || !inbound_records.empty()) {
-    scheduler_records.reserve(scheduler_records.size() + inbound_records.size());
-    for (const core::ParticleMigrationRecord& record : inbound_records) {
-      if (!record.has_scheduler_fields) {
-        throw std::runtime_error(
-            "runtime particle migration payload is missing scheduler authority");
+      outbound_local_indices.reserve(outbound_target_by_local_index.size());
+      for (const auto& [local_index, target_rank] : outbound_target_by_local_index) {
+        (void)target_rank;
+        outbound_local_indices.push_back(local_index);
       }
-      scheduler_records.push_back(core::TimeBinSchedulerIdentityRecord{
-          .element_id = record.particle_id,
-          .bin_index = record.scheduler_fields.bin_index,
-          .next_activation_tick = record.scheduler_fields.next_activation_tick,
-          .pending_bin_index = record.scheduler_fields.pending_bin_index,
-      });
-    }
-    core::ParticleMigrationCommit commit;
-    commit.world_rank = world_rank;
-    commit.outbound_local_indices = outbound_local_indices;
-    commit.inbound_records = std::move(inbound_records);
-    commit.preserve_gas_cell_state = true;
-    state.commitParticleMigration(commit);
+      std::sort(outbound_local_indices.begin(), outbound_local_indices.end());
 
-    std::vector<std::uint64_t> destination_particle_ids(state.particle_sidecar.particle_id.begin(),
-                                                        state.particle_sidecar.particle_id.end());
-    core::rebuildSchedulerFromParticleIdentityRecords(
-        scheduler, scheduler_records, destination_particle_ids);
-    syncTimeBinsFromScheduler(scheduler, state);
+      outbound_patch_indices.reserve(outbound_patch_target_by_local_index.size());
+      for (const auto& [patch_index, target_rank] : outbound_patch_target_by_local_index) {
+        (void)target_rank;
+        outbound_patch_indices.push_back(patch_index);
+      }
+      std::sort(outbound_patch_indices.begin(), outbound_patch_indices.end());
+
+      std::vector<std::uint32_t> kept_cell_rows;
+      kept_cell_rows.reserve(working_state.cells.size());
+      for (std::uint32_t cell_row = 0; cell_row < working_state.cells.size(); ++cell_row) {
+        const std::uint32_t patch_index = working_state.cells.patch_index[cell_row];
+        if (patch_index >= working_state.patches.size()) {
+          throw std::runtime_error("runtime rebalance found a gas cell with invalid patch_index");
+        }
+        if (!std::binary_search(outbound_patch_indices.begin(), outbound_patch_indices.end(), patch_index)) {
+          kept_cell_rows.push_back(cell_row);
+        }
+      }
+      gas_scheduler_records =
+          core::exportGasCellSchedulerIdentityRecords(working_gas_scheduler, working_state, kept_cell_rows);
+
+      std::vector<std::uint32_t> preserved_indices;
+      preserved_indices.reserve(working_state.particles.size() - outbound_local_indices.size());
+      for (std::uint32_t particle_index = 0; particle_index < working_state.particles.size(); ++particle_index) {
+        if (!std::binary_search(outbound_local_indices.begin(), outbound_local_indices.end(), particle_index)) {
+          preserved_indices.push_back(particle_index);
+        }
+      }
+      scheduler_records =
+          core::exportParticleSchedulerIdentityRecords(
+              working_scheduler, working_state, preserved_indices);
+
+      outbound_records_by_rank.resize(static_cast<std::size_t>(mpi_context.worldSize()));
+      for (std::size_t rank = 0; rank < outbound_records_by_rank.size(); ++rank) {
+        outbound_records_by_rank[rank].reserve(
+            core::checkedIntegralNarrow<std::size_t>(
+                migration_admission_plan.outbound_particle_record_capacity_count_by_rank[rank],
+                "outbound particle migration record reserve"));
+      }
+      for (const std::uint32_t local_index : outbound_local_indices) {
+        const int target_rank = outbound_target_by_local_index.at(local_index);
+        auto records = working_state.packParticleMigrationRecords(std::span<const std::uint32_t>(&local_index, 1), working_scheduler);
+        if (records.size() != 1U) {
+          throw std::runtime_error("runtime rebalance particle migration packing returned an unexpected record count");
+        }
+        records[0].owning_rank = static_cast<std::uint32_t>(target_rank);
+        outbound_records_by_rank[static_cast<std::size_t>(target_rank)].push_back(std::move(records[0]));
+      }
+
+      outbound_patch_records_by_rank.resize(static_cast<std::size_t>(mpi_context.worldSize()));
+      for (std::size_t rank = 0; rank < outbound_patch_records_by_rank.size(); ++rank) {
+        outbound_patch_records_by_rank[rank].reserve(
+            core::checkedIntegralNarrow<std::size_t>(
+                migration_admission_plan.outbound_patch_count_by_rank[rank],
+                "outbound AMR migration record reserve"));
+      }
+      for (const std::uint32_t patch_index : outbound_patch_indices) {
+        const int target_rank = outbound_patch_target_by_local_index.at(patch_index);
+        auto records = working_state.packAmrPatchMigrationRecords(std::span<const std::uint32_t>(&patch_index, 1));
+        if (records.size() != 1U) {
+          throw std::runtime_error("runtime rebalance AMR patch migration packing returned an unexpected record count");
+        }
+        records[0].patch.owning_rank = static_cast<std::uint32_t>(target_rank);
+        const std::uint32_t first_cell = working_state.patches.first_cell[patch_index];
+        const std::uint32_t cell_count = working_state.patches.cell_count[patch_index];
+        std::vector<std::uint32_t> patch_cell_rows;
+        patch_cell_rows.reserve(cell_count);
+        for (std::uint32_t offset = 0; offset < cell_count; ++offset) {
+          patch_cell_rows.push_back(first_cell + offset);
+        }
+        const std::vector<core::TimeBinSchedulerIdentityRecord> patch_scheduler_records =
+            core::exportGasCellSchedulerIdentityRecords(working_gas_scheduler, working_state, patch_cell_rows);
+        records[0].gas_cell_scheduler_records.reserve(patch_scheduler_records.size());
+        for (const auto& scheduler_record : patch_scheduler_records) {
+          records[0].gas_cell_scheduler_records.push_back(core::GasCellSchedulerMigrationRecord{
+              .gas_cell_id = scheduler_record.element_id,
+              .bin_index = scheduler_record.bin_index,
+              .next_activation_tick = scheduler_record.next_activation_tick,
+              .pending_bin_index = scheduler_record.pending_bin_index,
+          });
+        }
+        for (core::GasCellMigrationRecord& gas_record : records[0].gas_cell_records) {
+          gas_record.owning_rank = static_cast<std::uint32_t>(target_rank);
+          gas_record.fields.patch_index = 0U;
+          gas_record.fields.owning_patch_id = records[0].patch.patch_id;
+        }
+        outbound_patch_records_by_rank[static_cast<std::size_t>(target_rank)].push_back(std::move(records[0]));
+      }
+
+    });
+    outbound_particle_count = outbound_local_indices.size();
+    auto particle_exchange =
+        exchangeRuntimeParticleMigrationRecords(mpi_context, outbound_records_by_rank, packet_bounds);
+    auto patch_exchange =
+        exchangeRuntimeAmrPatchMigrationRecords(mpi_context, outbound_patch_records_by_rank, packet_bounds);
+    std::vector<core::ParticleMigrationRecord> inbound_records =
+        std::move(particle_exchange.records);
+    std::vector<core::AmrPatchMigrationRecord> inbound_patch_records =
+        std::move(patch_exchange.records);
+    inbound_particle_count = inbound_records.size();
+    inbound_patch_count = inbound_patch_records.size();
+    voteLocal("migration inbound routing and scheduler records", [&]() {
+      for (const core::ParticleMigrationRecord& record : inbound_records) {
+        if (record.owning_rank != static_cast<std::uint32_t>(world_rank)) {
+          throw std::runtime_error("runtime particle migration exchange delivered a record to the wrong destination rank");
+        }
+      }
+      for (const core::AmrPatchMigrationRecord& record : inbound_patch_records) {
+        if (record.patch.owning_rank != static_cast<std::uint32_t>(world_rank)) {
+          throw std::runtime_error("runtime AMR patch migration exchange delivered a patch to the wrong destination rank");
+        }
+        if (record.gas_cell_scheduler_records.size() != record.gas_cell_records.size()) {
+          throw std::runtime_error("runtime AMR patch migration payload is missing gas-cell scheduler identity records");
+        }
+        for (const core::GasCellSchedulerMigrationRecord& scheduler_record : record.gas_cell_scheduler_records) {
+          gas_scheduler_records.push_back(core::TimeBinSchedulerIdentityRecord{
+              .element_id = scheduler_record.gas_cell_id,
+              .bin_index = scheduler_record.bin_index,
+              .next_activation_tick = scheduler_record.next_activation_tick,
+              .pending_bin_index = scheduler_record.pending_bin_index,
+          });
+        }
+      }
+
+    });
+    voteLocal("migration private ownership and scheduler construction", [&]() {
+      parallel::internal::injectMpiTestFault(mpi_context, "migration_candidate_build");
+      if (!outbound_patch_indices.empty() || !inbound_patch_records.empty()) {
+        core::AmrPatchMigrationCommit patch_commit;
+        patch_commit.world_rank = world_rank;
+        patch_commit.magnetic_identity = magnetic_identity;
+        patch_commit.outbound_local_patch_indices = outbound_patch_indices;
+        patch_commit.inbound_records = std::move(inbound_patch_records);
+        working_state.commitAmrPatchMigration(patch_commit);
+        core::rebuildSchedulerFromGasCellIdentityRecords(working_gas_scheduler, gas_scheduler_records, working_state);
+        core::syncGasCellTimeBinMirrorsFromGasCellScheduler(working_gas_scheduler, working_state);
+      }
+
+      if (!outbound_local_indices.empty() || !inbound_records.empty()) {
+        scheduler_records.reserve(scheduler_records.size() + inbound_records.size());
+        for (const core::ParticleMigrationRecord& record : inbound_records) {
+          if (!record.has_scheduler_fields) {
+            throw std::runtime_error(
+                "runtime particle migration payload is missing scheduler authority");
+          }
+          scheduler_records.push_back(core::TimeBinSchedulerIdentityRecord{
+              .element_id = record.particle_id,
+              .bin_index = record.scheduler_fields.bin_index,
+              .next_activation_tick = record.scheduler_fields.next_activation_tick,
+              .pending_bin_index = record.scheduler_fields.pending_bin_index,
+          });
+        }
+        core::ParticleMigrationCommit commit;
+        commit.world_rank = world_rank;
+        commit.outbound_local_indices = outbound_local_indices;
+        commit.inbound_records = std::move(inbound_records);
+        commit.preserve_gas_cell_state = true;
+        working_state.commitParticleMigration(commit);
+
+        std::vector<std::uint64_t> destination_particle_ids(working_state.particle_sidecar.particle_id.begin(),
+                                                            working_state.particle_sidecar.particle_id.end());
+        core::rebuildSchedulerFromParticleIdentityRecords(
+            working_scheduler, scheduler_records, destination_particle_ids);
+        syncTimeBinsFromScheduler(working_scheduler, working_state);
+      }
+    });
     if (config.parallel.decomposition_debug_exact_ownership_audit) {
       requireGlobalOwnedParticlePartitionIdentity(
-          state, mpi_context, expected_global_particle_ids, "runtime rebalance particle migration commit");
+          working_state, mpi_context, expected_global_particle_ids, "runtime migration candidate");
     }
-  }
-  exchangeAndValidateAmrPatchPayloads(
-      state, mpi_context, world_rank, step_index, profiler, services.memory_governor);
-  if (restore_compact_dmo_after_commit) {
-    if (!state.compactHomogeneousDmoMetadata(static_cast<std::uint32_t>(world_rank))) {
-      throw std::runtime_error(
-          "runtime migration could not restore the pre-transaction homogeneous-DMO metadata representation");
+    exchangeAndValidateAmrPatchPayloads(
+        working_state, mpi_context, world_rank, step_index,
+        migration_candidate ? nullptr : profiler, services.memory_governor);
+    voteLocal("migration candidate local acceptance", [&]() {
+      if (restore_compact_dmo_after_commit) {
+        if (!working_state.compactHomogeneousDmoMetadata(static_cast<std::uint32_t>(world_rank))) {
+          throw std::runtime_error(
+              "runtime migration could not restore the pre-transaction homogeneous-DMO metadata representation");
+        }
+      }
+
+      if (migration_candidate) {
+        if (!working_state.validateOwnershipInvariants() ||
+            !radiation::verifyRadiationState(working_state, static_cast<std::uint32_t>(world_rank))) {
+          throw std::runtime_error("magnetized migration candidate failed local ownership or radiation acceptance");
+        }
+        for (std::size_t row = 0U; row < working_state.cells.size(); ++row) {
+          if (!(working_state.gas_cells.density_code[row] > 0.0) ||
+              !std::isfinite(working_state.gas_cells.density_code[row]) ||
+              !(working_state.gas_cells.internal_energy_code[row] > 0.0) ||
+              !std::isfinite(working_state.gas_cells.internal_energy_code[row])) {
+            throw std::runtime_error("magnetized migration candidate is thermodynamically inadmissible");
+          }
+        }
+      }
+    });
+    particle_stats = particle_exchange.stats;
+    patch_stats = patch_exchange.stats;
+  }  // Retire packet, staging and decoder storage before baseline transfer.
+
+  if (migration_candidate) {
+    core::ModePolicy mode;
+    std::optional<MhdRuntimeBridge> validator;
+    voteLocal("migration magnetic validation preparation", [&]() {
+      mode = core::buildModePolicy(config.mode);
+      validator.emplace(config, mpi_context, services.memory_governor, core::UnitSystem{},
+                        MhdRuntimeBridge::Purpose::kValidateMigratedState);
+    });
+    AmrGeometryAssurance geometry;
+    const auto domain = geometry.assure(working_state, mpi_context, services.memory_governor,
+        {.require_explicit_geometry = true, .periodic = mode.hydro_boundary == core::BoundaryCondition::kPeriodic,
+         .periodic_box_extent_comoving = {config.cosmology.box_size_x_mpc_comoving,
+                                          config.cosmology.box_size_y_mpc_comoving,
+                                          config.cosmology.box_size_z_mpc_comoving}},
+        "magnetized migration candidate leaf tiling");
+    std::exception_ptr magnetic_failure;
+    try {
+      validator->acceptMagnetizedRegrid(working_state,
+          {domain.origin_comoving, domain.extent_comoving, mode.hydro_boundary});
+    } catch (...) {
+      magnetic_failure = std::current_exception();
     }
+    mpi_context.rethrowCollectivePreparationFailure(magnetic_failure, "migration shared-face and divergence acceptance");
+    const auto min_scale = mpi_context.allreduceMinDouble(scale_factor);
+    const auto max_scale = -mpi_context.allreduceMinDouble(-scale_factor);
+    voteLocal("migration scale-factor agreement", [&]() {
+      if (!std::isfinite(scale_factor) || scale_factor <= 0.0 || scale_factor != min_scale ||
+          scale_factor != max_scale) {
+        throw std::runtime_error("magnetized migration requires an agreed finite positive scale factor");
+      }
+    });
+    magnetic_failure = nullptr;
+    try {
+      validateMagnetizedTopologyConservation(state, working_state, mpi_context, min_scale, 1.0e-8);
+    } catch (...) {
+      magnetic_failure = std::current_exception();
+    }
+    mpi_context.rethrowCollectivePreparationFailure(magnetic_failure, "migration mass and energy acceptance");
   }
 
-  recordRuntimeRebalanceDecision(profiler, rebalance, step_index);
-  if (profiler != nullptr && (!outbound_local_indices.empty() || inbound_particle_count != 0U)) {
-    profiler->recordEvent(core::RuntimeEvent{
-        .event_kind = "parallel.decomposition.runtime_migration_commit",
-        .severity = core::RuntimeEventSeverity::kWarning,
-        .subsystem = "parallel.domain_decomposition",
-        .step_index = step_index,
-        .message = "runtime rebalance committed authoritative particle migration at a safe scheduler boundary",
-        .payload = {
-            {"migration_representation", "generic_full_physics"},
-            {"outbound_particle_count", std::to_string(outbound_local_indices.size())},
-            {"inbound_particle_count", std::to_string(inbound_particle_count)},
-            {"inbound_patch_count", std::to_string(inbound_patch_count)},
-            {"migration_transaction_reserved_bytes", std::to_string(migration_admission_plan.requested_extra_bytes)},
-            {"migration_record_capacity_bytes", std::to_string(migration_admission_plan.record_capacity_bytes)},
-            {"migration_packet_staging_bound_bytes", std::to_string(migration_admission_plan.packet_staging_bytes)},
-            {"migration_scheduler_remap_capacity_bytes", std::to_string(migration_admission_plan.scheduler_remap_bytes)},
-            {"migration_index_map_capacity_bytes", std::to_string(migration_admission_plan.index_map_bytes)},
-            {"migration_metadata_materialization_bytes", std::to_string(migration_admission_plan.metadata_materialization_bytes)},
-            {"migration_outbound_wire_traffic_upper_bound_bytes", std::to_string(migration_admission_plan.outbound_wire_bytes)},
-            {"migration_inbound_wire_traffic_upper_bound_bytes", std::to_string(migration_admission_plan.inbound_wire_bytes)},
-            {"migration_packet_send_capacity_bytes", std::to_string(std::max(
-                 particle_exchange.stats.packet_send_capacity_bytes,
-                 patch_exchange.stats.packet_send_capacity_bytes))},
-            {"migration_packet_receive_capacity_bytes", std::to_string(std::max(
-                 particle_exchange.stats.packet_receive_capacity_bytes,
-                 patch_exchange.stats.packet_receive_capacity_bytes))},
-            {"migration_communication_high_water_bytes", std::to_string(std::max(
-                 particle_exchange.stats.communication_high_water_bytes,
-                 patch_exchange.stats.communication_high_water_bytes))},
-            {"migration_wire_bytes_sent", std::to_string(core::checkedMemoryBytesAdd(
-                 particle_exchange.stats.wire_bytes_sent,
-                 patch_exchange.stats.wire_bytes_sent,
-                 "migration combined wire bytes sent"))},
-            {"migration_wire_bytes_received", std::to_string(core::checkedMemoryBytesAdd(
-                 particle_exchange.stats.wire_bytes_received,
-                 patch_exchange.stats.wire_bytes_received,
-                 "migration combined wire bytes received"))},
-            {"current_weighted_imbalance_ratio", std::to_string(rebalance.current_metrics.weighted_imbalance_ratio)},
-            {"target_weighted_imbalance_ratio", std::to_string(rebalance.target_decomposition.metrics.weighted_imbalance_ratio)},
-            {"current_memory_imbalance_ratio", std::to_string(rebalance.current_metrics.memory_imbalance_ratio)},
-            {"target_memory_imbalance_ratio", std::to_string(rebalance.target_decomposition.metrics.memory_imbalance_ratio)},
-        },
+  const bool magnetic_transaction = migration_candidate.has_value();
+  bool global_magnetic_change = false;
+  if (magnetic_transaction) {
+    const bool local_change = working_state.particleIndexGeneration() != particle_index_generation_before ||
+        working_state.cellIndexGeneration() != cell_index_generation_before ||
+        working_state.gasCellIdentityGeneration() != gas_identity_generation_before;
+    global_magnetic_change = mpi_context.allreduceMaxUint64(local_change ? 1U : 0U) != 0U;
+    voteLocal("migration candidate final accounting", [&]() {
+      parallel::internal::injectMpiTestFault(mpi_context, "migration_final_accounting");
+      if (migration_reservation.valid()) {
+        const std::array reports{core::collectSimulationMemoryReport(working_state),
+            core::collectSchedulerMemoryReport(working_scheduler, working_gas_scheduler)};
+        const auto retained = core::memoryReportBaselineOwnedBytes(core::mergeMemoryReports(reports));
+        const auto final_bytes = local_change ? core::checkedMemoryBytesAdd(
+            process_baseline_before - transaction_baseline_before, retained, "migration candidate baseline")
+            : process_baseline_before;
+        publication.emplace(services.memory_governor->prepareBaselineCommit(
+            final_bytes, std::move(migration_reservation)));
+      }
     });
+    static_assert(std::is_nothrow_move_assignable_v<core::SimulationState>);
+    static_assert(std::is_nothrow_move_assignable_v<core::HierarchicalTimeBinScheduler>);
+    // Empty ranks follow the same vote. Keep original lane addresses if
+    // there was no local migration (there is no ownership epoch to advance).
+    if (local_change) {
+      state = std::move(working_state);
+      scheduler = std::move(working_scheduler);
+      gas_cell_scheduler = std::move(working_gas_scheduler);
+    }
+    migration_candidate.reset();
+    particle_candidate.reset();
+    gas_candidate.reset();
+    if (publication) publication->publish();
+    clone_lease.release();
   }
+
+  const auto record_diagnostics = [&]() {
+    recordRuntimeRebalanceDecision(profiler, rebalance, step_index);
+    if (profiler != nullptr && (outbound_particle_count != 0U || inbound_particle_count != 0U)) {
+      profiler->recordEvent(core::RuntimeEvent{
+          .event_kind = "parallel.decomposition.runtime_migration_commit",
+          .severity = core::RuntimeEventSeverity::kWarning,
+          .subsystem = "parallel.domain_decomposition",
+          .step_index = step_index,
+          .message = "runtime rebalance committed authoritative particle migration at a safe scheduler boundary",
+          .payload = {
+              {"migration_representation", "generic_full_physics"},
+              {"outbound_particle_count", std::to_string(outbound_particle_count)},
+              {"inbound_particle_count", std::to_string(inbound_particle_count)},
+              {"inbound_patch_count", std::to_string(inbound_patch_count)},
+              {"migration_transaction_reserved_bytes", std::to_string(migration_admission_plan.requested_extra_bytes)},
+              {"migration_record_capacity_bytes", std::to_string(migration_admission_plan.record_capacity_bytes)},
+              {"migration_packet_staging_bound_bytes", std::to_string(migration_admission_plan.packet_staging_bytes)},
+              {"migration_scheduler_remap_capacity_bytes", std::to_string(migration_admission_plan.scheduler_remap_bytes)},
+              {"migration_index_map_capacity_bytes", std::to_string(migration_admission_plan.index_map_bytes)},
+              {"migration_metadata_materialization_bytes", std::to_string(migration_admission_plan.metadata_materialization_bytes)},
+              {"migration_outbound_wire_traffic_upper_bound_bytes", std::to_string(migration_admission_plan.outbound_wire_bytes)},
+              {"migration_inbound_wire_traffic_upper_bound_bytes", std::to_string(migration_admission_plan.inbound_wire_bytes)},
+              {"migration_packet_send_capacity_bytes", std::to_string(std::max(
+                   particle_stats.packet_send_capacity_bytes,
+                   patch_stats.packet_send_capacity_bytes))},
+              {"migration_packet_receive_capacity_bytes", std::to_string(std::max(
+                   particle_stats.packet_receive_capacity_bytes,
+                   patch_stats.packet_receive_capacity_bytes))},
+              {"migration_communication_high_water_bytes", std::to_string(std::max(
+                   particle_stats.communication_high_water_bytes,
+                   patch_stats.communication_high_water_bytes))},
+              {"migration_wire_bytes_sent", std::to_string(core::checkedMemoryBytesAdd(
+                   particle_stats.wire_bytes_sent,
+                   patch_stats.wire_bytes_sent,
+                   "migration combined wire bytes sent"))},
+              {"migration_wire_bytes_received", std::to_string(core::checkedMemoryBytesAdd(
+                   particle_stats.wire_bytes_received,
+                   patch_stats.wire_bytes_received,
+                   "migration combined wire bytes received"))},
+              {"current_weighted_imbalance_ratio", std::to_string(rebalance.current_metrics.weighted_imbalance_ratio)},
+              {"target_weighted_imbalance_ratio", std::to_string(rebalance.target_decomposition.metrics.weighted_imbalance_ratio)},
+              {"current_memory_imbalance_ratio", std::to_string(rebalance.current_metrics.memory_imbalance_ratio)},
+              {"target_memory_imbalance_ratio", std::to_string(rebalance.target_decomposition.metrics.memory_imbalance_ratio)},
+          },
+      });
+    }
+  };
+  if (magnetic_transaction) {
+    // Profiling is outside the ownership protocol. A resource error in the
+    // event recorder cannot report an accepted topology as a rejected move.
+    try {
+      record_diagnostics();
+    } catch (...) {
+    }
+    return global_magnetic_change;
+  }
+  voteLocal("runtime migration diagnostics", record_diagnostics);
   if (migration_reservation.valid()) {
     const std::array reconciled_transaction_reports{
         core::collectSimulationMemoryReport(state),
@@ -3517,7 +3802,7 @@ bool MigrationBalanceRuntime::rebalance(
     const parallel::DecompositionRuntimeMeasurements& measurements,
     std::span<const std::uint32_t> active_particle_indices,
     std::span<const std::uint64_t> expected_global_particle_ids,
-    std::uint64_t step_index) const {
+    std::uint64_t step_index, double scale_factor) const {
   return applyMeasuredRuntimeRebalancePlan(
       state,
       particle_scheduler,
@@ -3529,7 +3814,8 @@ bool MigrationBalanceRuntime::rebalance(
       active_particle_indices,
       expected_global_particle_ids,
       &m_services.profiler,
-      step_index);
+      step_index,
+      scale_factor);
 }
 
 }  // namespace cosmosim::workflows::internal

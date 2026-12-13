@@ -29,6 +29,7 @@ namespace {
   }
   std::sort(parents.begin(), parents.end());
   std::vector<std::uint32_t> leaves;
+  leaves.reserve(state.patches.size());
   for (std::size_t p = 0; p < state.patches.size(); ++p) {
     if (std::binary_search(parents.begin(), parents.end(), state.patches.patch_id[p])) continue;  // covered parent
     if (state.patches.owning_rank.size() == state.patches.size() && state.patches.owning_rank[p] != rank) continue;
@@ -237,6 +238,21 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
   core::RadiationMomentSoa& old = state.radiation;
   if (!old.initialized()) return;
   if (!old.isConsistent()) throw std::runtime_error("remapRadiationAfterRegrid: inconsistent radiation state");
+  core::MemoryReservation planning;
+  if (governor != nullptr) {
+    // Parent and leaf indices, the match/overlap lookup, the reuse flags and
+    // carried indices. The output record table has its own lease below.
+    const auto new_rows = core::checkedMemoryBytesMultiply(state.patches.size(),
+        sizeof(std::uint64_t) + sizeof(std::uint32_t) + sizeof(std::int64_t),
+        "RT regrid planning rows");
+    const auto old_rows = core::checkedMemoryBytesMultiply(old.patches.size(),
+        sizeof(std::pair<std::uint64_t, std::size_t>) + sizeof(std::uint8_t) + 8U * sizeof(void*),
+        "RT regrid lookup rows");
+    planning = governor->reserve(core::MemoryClass::kPhaseResident,
+        core::checkedMemoryBytesAdd(new_rows, old_rows, "RT regrid planning"),
+        "radiation.regrid_plan");
+    planning.commit();
+  }
   if (radiationRecordsMatchPatches(state, rank, nullptr)) return;
   const std::uint32_t ng = old.group_count;
   const std::vector<std::uint32_t> leaves = ownedLeafPatches(state, rank);
@@ -251,6 +267,14 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
            x.cell_width_x_comoving == y.cell_width_x_comoving && x.cell_width_y_comoving == y.cell_width_y_comoving &&
            x.cell_width_z_comoving == y.cell_width_z_comoving;
   };
+  core::MemoryReservation record_planning;
+  if (governor != nullptr) {
+    record_planning = governor->reserve(core::MemoryClass::kPhaseResident,
+        core::checkedMemoryBytesMultiply(leaves.size(), sizeof(core::RadiationPatchRecord),
+                                         "RT regrid record planning"),
+        "radiation.regrid_records");
+    record_planning.commit();
+  }
   std::vector<core::RadiationPatchRecord> new_records;
   std::vector<std::int64_t> carried;           // per new record: old record index or -1
   std::vector<std::uint8_t> old_reused(old.patches.size(), 0U);
@@ -300,6 +324,7 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
   out.scale_factor = old.scale_factor;
   out.speed_of_light_code = old.speed_of_light_code;
   out.patches = std::move(new_records);
+  record_planning.release();
   out.energy_density_comoving.assign(offset, 0.0);
   out.flux_x_comoving.assign(offset, 0.0);
   out.flux_y_comoving.assign(offset, 0.0);
@@ -404,9 +429,9 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
           sizeof(double), "RT old lanes"),
       core::checkedMemoryBytesMultiply(old.patches.capacity(), sizeof(core::RadiationPatchRecord), "RT old records"),
       "RT old owned");
-  state.radiation = std::move(out);
+  std::optional<core::PreparedBaselineCommit> publication;
   if (reservation.valid()) {
-    const core::RadiationMomentSoa& nw = state.radiation;
+    const core::RadiationMomentSoa& nw = out;
     const std::uint64_t new_owned = core::checkedMemoryBytesAdd(
         core::checkedMemoryBytesMultiply(
             static_cast<std::uint64_t>(nw.energy_density_comoving.capacity()) + nw.flux_x_comoving.capacity() +
@@ -414,9 +439,12 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
             sizeof(double), "RT new lanes"),
         core::checkedMemoryBytesMultiply(nw.patches.capacity(), sizeof(core::RadiationPatchRecord), "RT new records"),
         "RT new owned");
-    const std::uint64_t base = baseline_before >= old_owned ? baseline_before - old_owned : 0U;
-    reservation.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(base, new_owned, "RT regrid baseline"));
+    if (old_owned > baseline_before) throw std::logic_error("RT regrid baseline is stale");
+    publication.emplace(governor->prepareBaselineTransfer(
+        core::checkedMemoryBytesAdd(baseline_before - old_owned, new_owned, "RT regrid baseline"), reservation));
   }
+  state.radiation = std::move(out);
+  if (publication) publication->publish();
 }
 
 bool radiationRecordsMatchPatches(const core::SimulationState& state, std::uint32_t rank, std::string* reason) {

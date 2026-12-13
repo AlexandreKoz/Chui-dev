@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "cosmosim/core/memory_accounting.hpp"
+#include "parallel/internal/distributed_memory_support.hpp"
 
 namespace cosmosim::workflows::internal {
 
@@ -110,8 +111,7 @@ void ControllerSidecarSnapshot::restore(core::SimulationState& state) {
 }
 
 void ControllerSidecarSnapshot::release() noexcept {
-  m_blocks.clear();
-  m_blocks.shrink_to_fit();
+  decltype(m_blocks)().swap(m_blocks);
   m_reservation.release();
 }
 
@@ -140,11 +140,11 @@ void reconcileRestoredBaseline(const core::SimulationState& state, core::MemoryG
 
 void collectiveStage(core::SimulationState& state, const parallel::MpiContext& mpi, core::MemoryGovernor* governor,
                      RegridPreImage& preimage, ControllerSidecarSnapshot& controllers,
-                     const TransactionBaseline& before, const std::function<void()>& stage,
+                     const TransactionBaseline& before, const auto& stage,
                      const std::function<void()>& after_restore, const char* phase) {
   std::exception_ptr failure;
   try {
-    if (stage) stage();
+    stage();
   } catch (...) {
     failure = std::current_exception();
   }
@@ -195,7 +195,7 @@ void runCollectiveRegridTransaction(core::SimulationState& state, const parallel
     failure = std::current_exception();
   }
   mpi.rethrowCollectivePreparationFailure(failure, "automatic AMR regrid pre-image admission");
-  collectiveStage(state, mpi, governor, preimage, controllers, before, hooks.apply, hooks.after_restore,
+  collectiveStage(state, mpi, governor, preimage, controllers, before, [&]() { if (hooks.apply) hooks.apply(); }, hooks.after_restore,
                   "automatic AMR regrid application");
   // Pass 11 (M10-09): the final controller-capacity baseline is computed
   // and VALIDATED (all checked arithmetic) INSIDE the collectively agreed
@@ -203,7 +203,7 @@ void runCollectiveRegridTransaction(core::SimulationState& state, const parallel
   // the no-throw publication runs after global acceptance.
   std::uint64_t prepared_baseline = 0U;
   bool baseline_prepared = false;
-  const std::function<void()> accept_and_prepare = [&]() {
+  const auto accept_and_prepare = [&]() {
     if (hooks.accept) hooks.accept();
     if (governor != nullptr) {
       const std::uint64_t controllers_after =
@@ -227,6 +227,117 @@ void runCollectiveRegridTransaction(core::SimulationState& state, const parallel
   }
   preimage.release();
   controllers.release();
+}
+
+void runCandidateRegridTransaction(
+    core::SimulationState& state, const parallel::MpiContext& mpi,
+    core::MemoryGovernor* governor, bool topology_work,
+    std::span<const CandidateRegridStage> stages,
+    const CandidateRegridStage& controller, std::string_view controller_name) {
+  core::MemoryReservation clone_lease;
+  core::MemoryReservation controller_lease;
+  std::optional<core::PreparedBaselineCommit> publication;
+  std::optional<core::SimulationState> candidate;
+  std::optional<core::ModuleSidecarRegistry::PreparedBlock> controller_block;
+  std::uint64_t baseline_before = 0U;
+  std::uint64_t old_lanes = 0U;
+  bool baseline_includes_candidate = false;
+
+  const auto stage = [&](std::string_view name, const auto& fn) {
+    std::exception_ptr failure;
+    try {
+      fn();
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    mpi.rethrowCollectivePreparationFailure(failure, name);
+  };
+
+  try {
+    stage("regrid candidate admission", [&]() {
+      parallel::internal::injectMpiTestFault(mpi, "regrid_candidate_admission");
+      if (governor != nullptr) {
+        baseline_before = governor->snapshot().baseline_owned_bytes;
+        if (topology_work) {
+          old_lanes = core::amrRegridOwnedBytes(state);
+          if (old_lanes > baseline_before) {
+            throw std::logic_error("regrid candidate admission requires a current live-state baseline");
+          }
+          clone_lease = governor->reserve(core::MemoryClass::kPhaseResident, old_lanes,
+                                         "hydro.amr_regrid.candidate");
+        }
+      }
+    });
+    stage("regrid candidate copy", [&]() {
+      if (topology_work) candidate.emplace(state.copyAmrRegridCandidate());
+      else candidate.emplace();
+      if (clone_lease.valid()) {
+        const auto copied = core::amrRegridOwnedBytes(*candidate);
+        clone_lease.commit();
+        auto charge = governor->prepareBaselineCommit(core::checkedMemoryBytesAdd(
+            baseline_before, copied, "coexisting regrid candidate"), std::move(clone_lease));
+        charge.publish();
+        baseline_includes_candidate = true;
+      }
+    });
+
+    for (const auto& operation : stages) {
+      stage(operation.name(), [&]() { operation(*candidate); });
+    }
+
+    stage("regrid controller and final baseline preparation", [&]() {
+      parallel::internal::injectMpiTestFault(mpi, "regrid_controller_prepare");
+      std::uint64_t old_controller = 0U;
+      std::uint64_t new_controller = 0U;
+      if (!controller_name.empty()) {
+        if (governor != nullptr) {
+          // One fixed-format V02 record (15 numeric fields), formatter,
+          // staged payload, and insertion metadata coexist here.
+          constexpr std::uint64_t controller_work_bytes = 16U * 1024U;
+          controller_lease = governor->reserve(core::MemoryClass::kPhaseResident,
+              controller_work_bytes, "hydro.amr_regrid.controller_candidate");
+          controller_lease.commit();
+        }
+        controller(*candidate);
+        const auto* block = candidate->sidecars.find(controller_name);
+        if (block == nullptr) throw std::logic_error("regrid controller produced no candidate block");
+        if (const auto* old = state.sidecars.find(controller_name); old != nullptr) {
+          old_controller = core::checkedMemoryBytesAdd(old->payload.capacity(),
+              core::ownedCapacityBytesForContainer(old->particle_id_by_row), "old controller bytes");
+        }
+        controller_block.emplace(state.sidecars.prepare(*block));
+        new_controller = controller_block->ownedPayloadBytes();
+      }
+      if (governor != nullptr) {
+        const auto live = governor->snapshot().baseline_owned_bytes;
+        const auto candidate_bytes = topology_work ? core::amrRegridOwnedBytes(*candidate) : 0U;
+        if (live != core::checkedMemoryBytesAdd(baseline_before, candidate_bytes,
+                                                 "regrid capacity reconciliation") ||
+            old_lanes > live || old_controller > live - old_lanes) {
+          throw std::logic_error("regrid candidate capacity does not match its retained baseline");
+        }
+        const auto final_baseline = core::checkedMemoryBytesAdd(live - old_lanes - old_controller,
+                                                    new_controller, "regrid committed baseline");
+        parallel::internal::injectMpiTestFault(mpi, "regrid_final_accounting");
+        publication.emplace(governor->prepareBaselineCommit(
+            final_baseline, std::move(controller_lease)));
+      }
+    });
+
+    // Every rank has accepted. These moves dispose of the old lanes before
+    // their node charge is retired. No callback or allocation occurs here.
+    if (topology_work) state.publishAmrRegridCandidate(std::move(*candidate));
+    if (controller_block) state.sidecars.publish(*controller_block);
+    controller_block.reset();
+    candidate.reset();
+    if (publication) publication->publish();
+  } catch (...) {
+    controller_block.reset();
+    candidate.reset();
+    publication.reset();
+    if (baseline_includes_candidate) governor->retireCandidateBaseline(baseline_before);
+    throw;
+  }
 }
 
 }  // namespace cosmosim::workflows::internal

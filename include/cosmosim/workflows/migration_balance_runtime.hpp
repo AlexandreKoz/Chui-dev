@@ -47,7 +47,7 @@ class MigrationBalanceRuntime {
       const parallel::DecompositionRuntimeMeasurements& measurements,
       std::span<const std::uint32_t> active_particle_indices,
       std::span<const std::uint64_t> expected_global_particle_ids,
-      std::uint64_t step_index) const;
+      std::uint64_t step_index, double scale_factor) const;
 
  private:
   const core::SimulationConfig& m_config;

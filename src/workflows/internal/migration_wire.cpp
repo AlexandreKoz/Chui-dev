@@ -15,6 +15,15 @@
 namespace cosmosim::workflows::internal::migration_wire {
 namespace {
 
+// v8 field widths, excluding variable lanes. Keep these in sync with the
+// corresponding append functions so preflight needs no representative arrays.
+constexpr std::size_t k_gas_fields_wire_bytes = 158U;
+constexpr std::size_t k_gas_scheduler_wire_bytes = 18U;
+constexpr std::size_t k_amr_patch_fixed_wire_bytes = 128U;
+constexpr std::size_t k_pending_flux_wire_bytes = 219U;
+constexpr std::size_t k_temporal_history_fixed_wire_bytes = 50U;
+constexpr std::size_t k_temporal_history_cell_wire_bytes = 128U;
+
 class WireWriter {
  public:
   void u8(std::uint8_t value) { m_bytes.push_back(value); }
@@ -136,6 +145,7 @@ class WireReader {
   }
 
   [[nodiscard]] bool atEnd() const noexcept { return m_offset == m_bytes.size(); }
+  [[nodiscard]] std::size_t remaining() const noexcept { return m_bytes.size() - m_offset; }
   [[nodiscard]] std::size_t offset() const noexcept { return m_offset; }
 
  private:
@@ -254,7 +264,7 @@ core::GasCellMigrationFields readGasFields(WireReader& in) {
   fields.sound_speed_code = in.f64("gas_sound_speed_code");
   const std::uint32_t composition_width = in.u32("gas_composition_payload_width");
   // Bounded: the packed width is lanes + metadata of one manifest (< 4096).
-  if (composition_width > 4096U) {
+  if (composition_width > 4096U || composition_width > in.remaining() / sizeof(double)) {
     throw std::runtime_error("gas composition payload width exceeds the wire bound");
   }
   fields.composition_payload.resize(composition_width);
@@ -568,7 +578,7 @@ core::AmrTemporalBoundaryHistoryRecord readTemporalHistoryRecord(WireReader& in)
   }
   record.end_state_valid = end_state_valid != 0U;
   const std::uint64_t cell_count = in.u64("temporal_history_cell_count");
-  if (cell_count > 100'000'000ULL) {
+  if (cell_count > 100'000'000ULL || cell_count > in.remaining() / k_temporal_history_cell_wire_bytes) {
     throw std::runtime_error("AMR temporal history wire has unreasonable cell count");
   }
   record.cells.reserve(core::checkedIntegralNarrow<std::size_t>(
@@ -846,11 +856,8 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
   core::AmrPatchMigrationRecord record;
   record.patch = readAmrPatchFields(in);
   const std::uint64_t gas_count = in.u64("amr_patch_gas_cell_count");
-  if (gas_count > 100'000'000ULL) throw std::runtime_error("AMR patch migration wire has unreasonable gas-cell count");
-  // Pass 09 (M08-01): every gas record carries at least its owning-rank word
-  // and one 8-byte field, so the reservation below never exceeds what the
-  // admitted packet can actually hold.
-  if (gas_count > static_cast<std::uint64_t>(bytes.size() - in.offset()) / 12U) {
+  const auto cell_wire_bytes = sizeof(std::uint32_t) + k_gas_fields_wire_bytes + k_gas_scheduler_wire_bytes;
+  if (gas_count > 100'000'000ULL || gas_count > in.remaining() / cell_wire_bytes) {
     throw std::runtime_error("AMR patch migration wire gas-cell count exceeds the packet");
   }
   record.gas_cell_records.reserve(core::checkedIntegralNarrow<std::size_t>(gas_count, "amr_patch_gas_cell_count"));
@@ -861,7 +868,7 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
     record.gas_cell_records.push_back(std::move(gas_record));
   }
   const std::uint64_t scheduler_count = in.u64("amr_patch_scheduler_record_count");
-  if (scheduler_count != gas_count) {
+  if (scheduler_count != gas_count || scheduler_count > in.remaining() / k_gas_scheduler_wire_bytes) {
     throw std::runtime_error("AMR patch migration wire scheduler record count does not match gas-cell count");
   }
   record.gas_cell_scheduler_records.reserve(core::checkedIntegralNarrow<std::size_t>(scheduler_count, "amr_patch_scheduler_record_count"));
@@ -869,7 +876,7 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
     record.gas_cell_scheduler_records.push_back(readGasSchedulerRecord(in));
   }
   const std::uint64_t pending_count = in.u64("amr_patch_pending_flux_count");
-  if (pending_count > 100'000'000ULL) {
+  if (pending_count > 100'000'000ULL || pending_count > in.remaining() / k_pending_flux_wire_bytes) {
     throw std::runtime_error("AMR patch migration wire has unreasonable pending flux-register count");
   }
   record.pending_flux_register_records.reserve(core::checkedIntegralNarrow<std::size_t>(
@@ -878,7 +885,7 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
     record.pending_flux_register_records.push_back(readPendingFluxRegisterRecord(in));
   }
   const std::uint64_t history_count = in.u64("amr_patch_temporal_history_count");
-  if (history_count > 1'000'000ULL) {
+  if (history_count > 1'000'000ULL || history_count > in.remaining() / k_temporal_history_fixed_wire_bytes) {
     throw std::runtime_error("AMR patch migration wire has unreasonable temporal-history count");
   }
   record.temporal_boundary_history_records.reserve(core::checkedIntegralNarrow<std::size_t>(
@@ -1077,6 +1084,11 @@ std::size_t estimateParticleMigrationWireUpperBoundBytes(
   representative.has_black_hole_fields = species == core::ParticleSpecies::kBlackHole;
   representative.has_tracer_fields = species == core::ParticleSpecies::kTracer;
   std::size_t bytes = encodedSize(representative);
+  if (representative.has_gas_cell_fields) {
+    bytes = core::checkedSizeAdd(bytes, core::checkedSizeMultiply(
+        (state.gas_composition.enabled() ? state.gas_composition.packedRowWidth() : 0U), sizeof(double), "gas particle composition wire width"),
+        "gas particle composition wire bound");
+  }
   for (const core::ModuleSidecarBlock* block : state.sidecars.blocksSortedByName()) {
     if (block == nullptr || !block->isParticleIndexed()) continue;
     bytes = core::checkedSizeAdd(bytes, moduleWireUpperBound(*block), "particle migration module wire upper bound");
@@ -1090,10 +1102,15 @@ std::size_t estimateAmrPatchMigrationWireUpperBoundBytes(
   if (local_patch_index >= state.patches.size()) {
     throw std::out_of_range("AMR migration wire estimate patch index out of range");
   }
-  core::AmrPatchMigrationRecord representative;
-  representative.gas_cell_records.resize(state.patches.cell_count[local_patch_index]);
-  representative.gas_cell_scheduler_records.resize(state.patches.cell_count[local_patch_index]);
-  std::size_t bytes = encodeAmrPatchMigrationRecord(representative).size();
+  const auto cell_count = static_cast<std::size_t>(state.patches.cell_count[local_patch_index]);
+  const auto cell_wire_bytes = core::checkedSizeAdd(
+      sizeof(std::uint32_t) + k_gas_fields_wire_bytes + k_gas_scheduler_wire_bytes,
+      core::checkedSizeMultiply((state.gas_composition.enabled() ? state.gas_composition.packedRowWidth() : 0U), sizeof(double),
+                                "AMR gas composition wire width"),
+      "AMR gas row wire width");
+  std::size_t bytes = core::checkedSizeAdd(k_amr_patch_fixed_wire_bytes,
+      core::checkedSizeMultiply(cell_count, cell_wire_bytes, "AMR migration gas wire bound"),
+      "AMR patch migration wire bound");
   const std::uint64_t patch_id = state.patches.patch_id[local_patch_index];
   // Pass 06: magnetic face payload (fixed 80 B record header + 3 counts +
   // 8 B per face), exact for the patch's dimensions.
@@ -1107,10 +1124,18 @@ std::size_t estimateAmrPatchMigrationWireUpperBoundBytes(
                                                         "magnetic wire bytes"),
         "AMR migration magnetic wire upper bound");
   }
-  constexpr std::size_t k_pending_flux_wire_bytes = 219U;
-  constexpr std::size_t k_temporal_history_fixed_wire_bytes = 50U;
-  // 2 identity u64 + 12 conserved endpoint f64 + 2 auxiliary rho*e f64 (v5).
-  constexpr std::size_t k_temporal_history_cell_wire_bytes = 128U;
+  if (state.radiation.initialized() && !state.radiation.empty()) {
+    const auto values = core::checkedSizeMultiply(cell_count, state.radiation.group_count,
+                                                 "AMR radiation migration values");
+    const auto payload = core::checkedSizeMultiply(values, 4U * sizeof(double),
+                                                  "AMR radiation migration lanes");
+    // Identity length, group/epoch, geometry, and four lane counts.
+    constexpr std::size_t radiation_header = 8U + 4U + 8U + 80U + 32U;
+    const auto header = core::checkedSizeAdd(radiation_header,
+        state.radiation.spectral_definition_sha256.size(), "AMR radiation migration metadata");
+    bytes = core::checkedSizeAdd(bytes, core::checkedSizeAdd(header, payload,
+        "AMR radiation wire bound"), "AMR migration wire bound");
+  }
   for (const core::PendingFluxRegisterRecord& pending : state.pending_flux_registers.records()) {
     if (pending.coarse_patch_id == patch_id) {
       bytes = core::checkedSizeAdd(
@@ -1141,7 +1166,11 @@ std::size_t estimateParticleMigrationDynamicHeapUpperBoundBytes(
   if (local_particle_index >= state.particles.size()) {
     throw std::out_of_range("particle migration heap estimate local index out of range");
   }
-  std::size_t bytes = 0U;
+  std::size_t bytes = state.particleSpeciesTag(local_particle_index) ==
+      static_cast<std::uint32_t>(core::ParticleSpecies::kGas)
+      ? core::checkedSizeMultiply((state.gas_composition.enabled() ? state.gas_composition.packedRowWidth() : 0U), sizeof(double),
+                                  "gas particle composition heap width")
+      : 0U;
   std::size_t module_count = 0U;
   for (const core::ModuleSidecarBlock* block : state.sidecars.blocksSortedByName()) {
     if (block == nullptr || !block->isParticleIndexed()) continue;
@@ -1177,15 +1206,29 @@ std::size_t estimateAmrPatchMigrationDynamicHeapUpperBoundBytes(
           cell_count, sizeof(core::GasCellSchedulerMigrationRecord),
           "AMR migration scheduler vector bytes"),
       "AMR migration dynamic heap bytes");
+  bytes = core::checkedSizeAdd(bytes, core::checkedSizeMultiply(
+      core::checkedSizeMultiply(cell_count, (state.gas_composition.enabled() ? state.gas_composition.packedRowWidth() : 0U),
+                                "AMR gas composition heap values"),
+      sizeof(double), "AMR gas composition heap bytes"), "AMR heap bound");
   const std::uint64_t patch_id = state.patches.patch_id[local_patch_index];
   if (!state.magnetic_faces.empty()) {  // pass 06: three magnetic face vectors
     const std::uint64_t nx = state.patches.cell_dim_x[local_patch_index];
     const std::uint64_t ny = state.patches.cell_dim_y[local_patch_index];
     const std::uint64_t nz = state.patches.cell_dim_z[local_patch_index];
     const std::uint64_t faces = (nx + 1U) * ny * nz + nx * (ny + 1U) * nz + nx * ny * (nz + 1U);
-    bytes = core::checkedSizeAdd(
-        bytes, core::checkedIntegralNarrow<std::size_t>(8U * faces, "magnetic heap bytes"),
+    const auto lanes = core::checkedIntegralNarrow<std::size_t>(8U * faces, "magnetic heap bytes");
+    bytes = core::checkedSizeAdd(bytes, core::checkedSizeAdd(lanes,
+        state.magnetic_faces.coefficient_table_sha256.size() + 1U, "magnetic heap payload"),
         "AMR migration magnetic heap bytes");
+  }
+  if (state.radiation.initialized() && !state.radiation.empty()) {
+    const auto values = core::checkedSizeMultiply(cell_count, state.radiation.group_count,
+                                                 "AMR radiation migration values");
+    const auto payload = core::checkedSizeMultiply(values, 4U * sizeof(double),
+                                                  "AMR radiation migration lanes");
+    bytes = core::checkedSizeAdd(bytes, core::checkedSizeAdd(payload,
+        state.radiation.spectral_definition_sha256.size() + 1U, "radiation heap payload"),
+        "AMR migration radiation heap bytes");
   }
   for (const core::PendingFluxRegisterRecord& pending : state.pending_flux_registers.records()) {
     if (pending.coarse_patch_id == patch_id) {

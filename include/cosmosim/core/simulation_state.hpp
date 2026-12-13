@@ -618,6 +618,7 @@ class ModuleSidecarRegistry {
     PreparedBlock(const PreparedBlock&) = delete;
     PreparedBlock& operator=(const PreparedBlock&) = delete;
     [[nodiscard]] bool valid() const noexcept { return m_owner != nullptr; }
+    [[nodiscard]] std::uint64_t ownedPayloadBytes() const;
 
    private:
     friend class ModuleSidecarRegistry;
@@ -1295,6 +1296,10 @@ class SimulationState {
       std::span<const std::uint32_t> local_patch_indices,
       std::uint64_t ghost_hydro_epoch = 0) const;
   void commitAmrPatchMigration(const AmrPatchMigrationCommit& commit);
+  // Isolated leaf-regrid lanes. Particle authority and unrelated module
+  // state stay in the original owner during candidate construction.
+  [[nodiscard]] SimulationState copyAmrRegridCandidate() const;
+  void publishAmrRegridCandidate(SimulationState&& candidate) noexcept;
   [[nodiscard]] std::uint64_t particleIndexGeneration() const noexcept;
   [[nodiscard]] std::uint64_t cellIndexGeneration() const noexcept;
   // Monotonic identity of authoritative gravity-relevant source state. This

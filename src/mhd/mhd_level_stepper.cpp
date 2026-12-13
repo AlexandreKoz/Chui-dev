@@ -655,7 +655,10 @@ void MhdLevelStepper::runItems(std::uint64_t phase_id, std::span<const Item> ite
         const auto minimum = addExchangeBytes(fixed, sends ? k_header_bytes : 0U);
         const auto unit_caller = (sends || stages) ? unit : 0U;
         if (addExchangeBytes(minimum, unit_caller) > credit) {
-          throw core::MemoryAdmissionError("MHD communication cannot fit one wire element");
+          // A node headroom sample is advisory. Give the protocol minimum
+          // an actual matched reservation attempt before refusing it.
+          elements = std::min<std::uint64_t>(elements, 1U);
+          return;
         }
         // Prefer full wire buffering when affordable. The low-level cursor
         // can run with even one byte per active peer.
@@ -738,11 +741,11 @@ bool MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
   core::MemoryReservation staging_lease;
   core::MemoryReservation transport_minimum_lease;
   std::unique_ptr<double[]> receive_staging;
+  std::unique_ptr<std::uint8_t[]> send_staging;
   RollbackGuard release_staging([&]() noexcept {
     for (std::size_t rank = 0U; rank < peers.size(); ++rank) {
       views[rank] = {};
       peers[rank].decoder = {};
-      peers[rank].send.reset();
     }
   });
   static_assert(k_header_bytes == sizeof(PeerDecoder::header));
@@ -808,7 +811,9 @@ bool MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
       receive_bytes = wireValueBytes(staging_values);
       const auto caller_bytes = addExchangeBytes(sent_wire, receive_bytes);
       const auto minimum_transport = m_transport->minimumStreamingBytes(sending_peers, receiving_peers);
-      refused = addExchangeBytes(caller_bytes, minimum_transport) > communicationCredit();
+      const auto combined = addExchangeBytes(
+          communicationCapacityBytes(), addExchangeBytes(caller_bytes, minimum_transport));
+      refused = combined > m_communication_cap;
       if (!refused && m_admission_governor != nullptr) {
         try {
           if (caller_bytes != 0U) {
@@ -816,11 +821,14 @@ bool MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
                 core::MemoryClass::kCommunication, caller_bytes, "mhd_level.exchange_staging");
             staging_lease.commit();
           }
+          m_comm_peak_bytes = std::max(m_comm_peak_bytes,
+              addExchangeBytes(communicationCapacityBytes(), caller_bytes));
           if (minimum_transport != 0U) {
             transport_minimum_lease = m_admission_governor->reserve(
                 core::MemoryClass::kCommunication, minimum_transport, "mhd_level.exchange_transport");
             transport_minimum_lease.commit();
           }
+          m_comm_peak_bytes = std::max(m_comm_peak_bytes, combined);
         } catch (const core::MemoryAdmissionError&) {
           refused = true;
         }
@@ -837,16 +845,21 @@ bool MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
         receive_staging = std::make_unique_for_overwrite<double[]>(
             static_cast<std::size_t>(staging_values));
       }
+      if (sent_wire != 0U) {
+        send_staging = std::make_unique_for_overwrite<std::uint8_t[]>(static_cast<std::size_t>(sent_wire));
+      }
+      std::size_t send_offset = 0U;
       for (std::size_t rank = 0; rank < peers.size(); ++rank) {
         auto& peer = peers[rank];
         const auto need = static_cast<std::size_t>(wireBytes(peer.send_values));
         if (need == 0U) continue;
-        peer.send = std::make_unique_for_overwrite<std::uint8_t[]>(need);
+        peer.send_begin = send_offset;
+        send_offset += need;
         peer.send_cursor = k_header_bytes;
-        views[rank] = {peer.send.get(), need};
+        views[rank] = {send_staging.get() + peer.send_begin, need};
         const std::array<std::uint64_t, k_header_words> header{
             k_payload_magic, phase_word, m_config.hierarchy_epoch, peer.send_values};
-        std::memcpy(peer.send.get(), header.data(), sizeof(header));
+        std::memcpy(send_staging.get() + peer.send_begin, header.data(), sizeof(header));
       }
       for (const Item& item : items) {
         const TopoPatch& src = m_topo[item.src];
@@ -858,7 +871,7 @@ bool MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
         if (peer.send_cursor > views[rank].size() || count > views[rank].size() - peer.send_cursor) {
           throw epoch_failure("packed value count mismatch", rank);
         }
-        pack(item, std::as_writable_bytes(std::span(peer.send.get() + peer.send_cursor, count)));
+        pack(item, std::as_writable_bytes(std::span(send_staging.get() + peer.send_begin + peer.send_cursor, count)));
         peer.send_cursor += count;
       }
 
@@ -873,6 +886,10 @@ bool MhdLevelStepper::runItemsRound(std::uint64_t phase_word, std::span<const It
                                                           "MHD exchange peer table"));
       limits.governor = m_admission_governor;
       limits.allow_cap_only = !m_config.require_memory_admission && limits.governor == nullptr;
+      limits.attempted_peak_bytes = &m_comm_peak_bytes;
+      limits.send_backing = {send_staging.get(), static_cast<std::size_t>(sent_wire)};
+      if (m_communication.lease.valid()) limits.caller_metadata = &m_communication.lease;
+      if (staging_lease.valid()) limits.caller_values = &staging_lease;
       if (transport_minimum_lease.valid()) limits.transport_minimum = &transport_minimum_lease;
       m_comm_peak_bytes = std::max(m_comm_peak_bytes,
           addExchangeBytes(limits.span_storage_bytes, limits.coexisting_bytes));
@@ -3011,11 +3028,11 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
       result.fallback_fraction_gate_exceeded =
           result.fallback_fraction > m_policy.fallback_fraction_limit;
       result.scratch_capacity_bytes = ownedCapacityBytes();
+      result.communication_peak_bytes = m_comm_peak_bytes;
       result.mpi_bytes_sent = m_bytes_sent - bytes_sent_before;
       result.mpi_bytes_received = m_bytes_received - bytes_received_before;
       result.exchange_phases = m_exchange_phases - phases_before;
       result.exchange_rounds = m_exchange_round_count - rounds_before;
-      result.communication_peak_bytes = m_comm_peak_bytes;
       return result;
     } catch (const MhdError& error) {
       failure = std::current_exception();
@@ -3063,6 +3080,7 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
       result.retry_count = retry + 1;
       result.dt_suggested_code = shorter;
       result.scratch_capacity_bytes = ownedCapacityBytes();
+      result.communication_peak_bytes = m_comm_peak_bytes;
       result.mpi_bytes_sent = m_bytes_sent - bytes_sent_before;
       result.mpi_bytes_received = m_bytes_received - bytes_received_before;
       result.exchange_phases = m_exchange_phases - phases_before;

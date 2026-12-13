@@ -265,10 +265,10 @@ void testBoundedMpiRoundCursorOnDemand() {
       std::size_t max_round = 0U;
       for (std::size_t r = 0; r < plan.rounds.size(); ++r) {
         const auto& layout = cursor.layout(r);
-        assert(layout.counts == plan.rounds[r].counts);
-        assert(layout.displacements == plan.rounds[r].displacements);
-        assert(layout.logical_offsets == plan.rounds[r].logical_offsets);
-        assert(layout.round_count == plan.rounds[r].round_count);
+        assert(std::ranges::equal(layout.counts, plan.rounds[r].counts));
+        assert(std::ranges::equal(layout.displacements, plan.rounds[r].displacements));
+        assert(std::ranges::equal(layout.logical_offsets, plan.rounds[r].logical_offsets));
+        assert(std::ranges::equal(layout.round_count, plan.rounds[r].round_count));
         max_round = std::max(max_round, layout.round_count);
       }
       assert(cursor.maxRoundCount() == max_round);
@@ -284,14 +284,14 @@ void testBoundedMpiRoundCursorOnDemand() {
   assert(parallel::BoundedMpiRoundCursor::storageBytes(3U) ==
          3U * (2U * sizeof(int) + sizeof(std::size_t)));
   const auto& first = cursor.layout(0U);
-  assert(first.counts == std::vector<int>({2, 0, 2}));
-  assert(first.displacements == std::vector<int>({0, 2, 2}));
-  assert(first.counts.size() == 3U && first.counts.capacity() < 16U);  // O(W), not O(R)
+  assert(std::ranges::equal(first.counts, std::vector<int>({2, 0, 2})));
+  assert(std::ranges::equal(first.displacements, std::vector<int>({0, 2, 2})));
+  assert(first.counts.size() == 3U && cursor.capacityBytes() == parallel::BoundedMpiRoundCursor::storageBytes(3U));  // O(W), not O(R)
   const auto& middle = cursor.layout(250'000'000'000ULL);
-  assert(middle.counts == std::vector<int>({2, 0, 1}));  // peer 2 has 1 byte left
+  assert(std::ranges::equal(middle.counts, std::vector<int>({2, 0, 1})));  // peer 2 has 1 byte left
   assert(middle.logical_offsets[2] == 500'000'000'000ULL);
   const auto& last = cursor.layout(cursor.roundCount() - 1U);
-  assert(last.counts == std::vector<int>({2, 0, 0}));
+  assert(std::ranges::equal(last.counts, std::vector<int>({2, 0, 0})));
   assert(last.logical_offsets[0] == 999'999'999'998ULL);
   const auto& after = cursor.layout(cursor.roundCount());
   assert(after.round_count == 0U);

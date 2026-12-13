@@ -931,7 +931,7 @@ void requireProductionRegridSynchronizationQuiescent(
 struct ProductionAmrRegridAdmission {
   core::MemoryReservation reservation;
   std::uint64_t process_baseline_before = 0U;
-  std::uint64_t state_baseline_before = 0U;
+  core::MemoryGovernor* governor = nullptr;
 };
 
 // CHUI Part 3 Checkpoint B — conservative composition transfer at regrid.
@@ -1196,7 +1196,7 @@ struct CompositionRegridPlan {
   return ProductionAmrRegridAdmission{
       .reservation = governor.reserve(core::MemoryClass::kPhaseResident, requested_bytes, owner),
       .process_baseline_before = snapshot.baseline_owned_bytes,
-      .state_baseline_before = state_baseline};
+      .governor = &governor};
 }
 
 void commitProductionAmrCandidate(
@@ -1216,33 +1216,23 @@ void commitProductionAmrCandidate(
   if (composition) {
     regridded_composition = buildRegriddedComposition(state, candidate, composition_plan);
   }
+  const auto old_owned = core::amrHydroReplacementOwnedBytes(state);
+  const auto new_owned = core::checkedMemoryBytesAdd(core::amrHydroReplacementOwnedBytes(candidate),
+      regridded_composition.ownedCapacityBytes(), "AMR candidate composition");
+  if (old_owned > admission.process_baseline_before) {
+    throw std::logic_error("AMR hydro candidate baseline is stale");
+  }
   admission.reservation.commit();
+  auto publication = admission.governor->prepareBaselineTransfer(
+      core::checkedMemoryBytesAdd(admission.process_baseline_before - old_owned, new_owned,
+                                  "production AMR candidate publication"), admission.reservation);
   state.cells = std::move(candidate.cells);
   state.gas_cells = std::move(candidate.gas_cells);
   state.patches = std::move(candidate.patches);
   state.gas_cell_identity = std::move(candidate.gas_cell_identity);
-  if (composition) {
-    state.gas_composition = std::move(regridded_composition);
-  }
+  if (composition) state.gas_composition = std::move(regridded_composition);
   state.bumpCellIndexGeneration();
-
-  const std::uint64_t state_baseline_after = core::memoryReportBaselineOwnedBytes(
-      core::collectSimulationMemoryReport(state));
-  std::uint64_t process_baseline_after = admission.process_baseline_before;
-  if (state_baseline_after >= admission.state_baseline_before) {
-    process_baseline_after = core::checkedMemoryBytesAdd(
-        process_baseline_after,
-        state_baseline_after - admission.state_baseline_before,
-        "production AMR regrid retained baseline growth");
-  } else {
-    const std::uint64_t released = admission.state_baseline_before - state_baseline_after;
-    if (released > process_baseline_after) {
-      throw std::logic_error(
-          "production AMR regrid retained baseline release exceeds process baseline");
-    }
-    process_baseline_after -= released;
-  }
-  admission.reservation.reconcileBaselineOwnedAndRelease(process_baseline_after);
+  publication.publish();
 }
 
 }  // namespace
