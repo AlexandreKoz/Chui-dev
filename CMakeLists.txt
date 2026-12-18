@@ -1492,6 +1492,11 @@ if(COSMOSIM_ENABLE_TESTS)
       COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/python/test_compare_dmo_arepo.py)
     set_tests_properties(python_compare_dmo_arepo_identity PROPERTIES
       SKIP_RETURN_CODE 77 LABELS "offline_tools;h5py;validation;identity")
+    # Agent code-navigation index (tools/ctx): scanner, CMake test-registry
+    # parsing, fault-log packs, and doc_routes.json pointing at real docs.
+    add_test(NAME python_tools_ctx
+      COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/ctx/test_ctx.py)
+    set_tests_properties(python_tools_ctx PROPERTIES LABELS "offline_tools;agent_tooling")
   else()
     message(STATUS "Offline TreePM snapshot tests unavailable: Python >=3.8 interpreter required")
   endif()

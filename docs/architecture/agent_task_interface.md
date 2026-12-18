@@ -11,17 +11,15 @@ This document turns the root `AGENTS.md` contract into an executable workflow fo
 
 ## 2) Agent entrypoints
 
-Agents should read these files in order for any substantial change:
+For any substantial change, agents follow the routed orientation pass in `AGENTS.md` §3:
 
-1. `AGENTS.md`.
-2. `README.md`.
-3. `CONTRIBUTING.md`.
-4. `docs/architecture/overview.md`.
-5. `docs/architecture/developer_workflow_contract.md`.
-6. `docs/architecture/runtime_truth_map.md`.
-7. `docs/repair_state_recap.md`.
-8. `docs/repair_open_issues.md`.
-9. The module document matching the touched subsystem.
+1. `AGENTS.md` and `docs/architecture/developer_workflow_contract.md`.
+2. The canonical docs of the touched module, from `python3 tools/ctx/ctx.py docs <module|path>`.
+3. Known blockers for that module or symbol, from `ctx notes <terms>` over `docs/repair_state_recap.md`, `docs/repair_open_issues.md`, and `CURRENT_STATUS.md`. Do not read these ledgers whole.
+4. The relevant sections of `docs/architecture/runtime_truth_map.md`, when runtime state ownership is touched.
+5. `README.md`, `CONTRIBUTING.md`, and `docs/architecture/overview.md`, when user workflow, contribution process, or module boundaries change.
+
+Code is navigated with `ctx sym/outline/slice/callers/tests-for`, and faults with a sanitizer log start from `ctx pack --log` (`AGENTS.md` §3.1).
 
 The agent must stop and re-scope if the requested edit conflicts with any of these contracts.
 

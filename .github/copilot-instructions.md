@@ -1,6 +1,7 @@
 # Copilot instructions for CHUI / CosmoSim
 
 Read `AGENTS.md` before proposing edits. For non-trivial repository work, also read `docs/architecture/agent_task_interface.md` and `docs/architecture/developer_workflow_contract.md`.
+Navigate code and docs with `python3 tools/ctx/ctx.py` (see `AGENTS.md` §3.1) instead of reading large files and ledgers whole.
 
 Key constraints:
 

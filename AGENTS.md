@@ -49,20 +49,44 @@ Use when the request asks for a clean zip or handoff artifact.
 - Exclude build trees, object files, local caches, generated binaries, temporary output, and user-local presets.
 - Keep tracked examples, configs, validation decks, docs, and source tests.
 
-## 3) Mandatory orientation pass
+## 3) Mandatory orientation pass (routed, not exhaustive)
 
-Before a non-trivial patch, inspect the relevant subset of:
+Orientation means identifying the owner, public interface, persistence/schema impact, and validation floor of the code you will touch. It does not mean reading the repository. Start narrow and widen only when evidence requires it.
 
-- `README.md` for repo map and current maturity boundary.
-- `CONTRIBUTING.md` for workflow and review expectations.
-- `docs/architecture/overview.md` for module ownership.
-- `docs/architecture/developer_workflow_contract.md` for patch-response requirements.
-- `docs/architecture/runtime_truth_map.md` for runtime state ownership.
-- `docs/architecture/adr_runtime_truth_ownership.md` for single-source-of-truth policy.
-- `docs/repair_state_recap.md` and `docs/repair_open_issues.md` for known blockers.
-- Module-specific docs before touching the matching module.
+Always read:
 
-Do not edit a subsystem before identifying its owner, public interface, persistence/schema impact, and validation floor.
+- This file and `docs/architecture/developer_workflow_contract.md` (short) for patch-response requirements.
+
+Then, per task (commands are `python3 tools/ctx/ctx.py ...`; see §3.1):
+
+1. **Module contracts.** `ctx docs <module|path>` lists the canonical docs for the owning module; read those. For any doc it marks as large, read the relevant sections via `ctx notes --doc <stem> <terms>`. Docs it lists under "history" (pass/status/audit/closeout reports) are an evidence archive: open one only when the task cites it or a canonical doc defers to it.
+2. **Known blockers.** Query the ledgers instead of reading them whole: `ctx notes <module> <symbol|topic>` searches `docs/repair_open_issues.md`, `docs/repair_state_recap.md`, `CURRENT_STATUS.md` and `docs/releases/known_issues.md` section by section, newest first. Together those ledgers exceed 350 KB.
+3. **Runtime state ownership**, only when the patch touches state, mirrors, caches, ghosts, sidecars, or restart payloads: `ctx notes --doc runtime_truth_map <owner|field>` and `ctx notes --doc adr_runtime_truth_ownership <topic>`. Read the matching sections fully.
+4. `README.md` and `CONTRIBUTING.md`, only for user-workflow or contribution-process changes. `docs/architecture/overview.md`, when module boundaries or the runtime composition change.
+
+Do not edit a subsystem before identifying its owner, public interface, persistence/schema impact, and validation floor. If the routed reading leaves any of these unanswered, read more. Routing reduces default reading; it never caps necessary reading.
+
+### 3.1) Code navigation with `ctx`
+
+`tools/ctx/ctx.py` is a local, dependency-free index over the C++ tree (Python >= 3.8; its cache lives in `~/.cache/chui_ctx`, and nothing is written into the repository). Use it before opening large files:
+
+| Need | Command |
+|---|---|
+| Where X is defined/declared, and its signature | `ctx sym X` (also `Class::method`, `--contains`) |
+| Definitions in a file, with line ranges | `ctx outline FILE` |
+| The body of X, or the definition enclosing a line | `ctx slice X`, `ctx slice FILE:LINE`, `ctx slice FILE:A-B` |
+| Call sites of X, grouped by caller | `ctx callers X` |
+| Registered ctest targets exercising a file or symbol | `ctx tests-for FILE\|SYMBOL` |
+| Sanitizer / Valgrind / gdb / UBSan fault | `ctx pack --log LOG` |
+| Canonical docs for a module | `ctx docs MODULE` |
+| Ledger or doc sections about a topic | `ctx notes TERMS...` |
+
+Rules:
+
+- For files over about 1,500 lines (`ctx stats` lists them), use `outline` + `slice` instead of reading the whole file, unless the change spans the file.
+- For a memory or UB fault with a log, start from `ctx pack --log`, then widen with `callers`, `slice`, and `sym`.
+- `ctx` is lexical and name-based. `callers` and `tests-for` can over-report overloaded or common names, and they cannot see calls through function pointers, virtual dispatch, or macros. The index follows the first branch of every `#if`/`#else` (the feature-enabled path). Its output is navigation, not evidence: confirm against the source and the compiler. Cross-module faults still need broad reading.
+- `ctx tests-for` can seed the evidence floor in §10. It does not replace the preset baselines.
 
 ## 4) Architecture dependency direction
 
@@ -150,7 +174,8 @@ Update documentation in the same patch when behavior changes:
 - Validation expectations: `docs/validation_plan.md`.
 - Profiling/benchmark workflow: `docs/profiling.md`.
 - Architecture decisions or dependency exceptions: `docs/architecture/decision_log.md`.
-- Current blocker/assumption state: `docs/repair_state_recap.md`, `docs/repair_open_issues.md`.
+- Current blocker/assumption state: `docs/repair_state_recap.md`, `docs/repair_open_issues.md`. New ledger entries go under a dated `##` heading (e.g. `## 2026-12-14 — <title> (STATUS)`), so `ctx notes` can rank them newest-first.
+- A module's canonical contract doc added, renamed, or superseded: `tools/ctx/doc_routes.json`.
 
 ## 12) Agent response contract
 

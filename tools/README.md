@@ -4,6 +4,10 @@ Place standalone command-line tools here. Keep ownership explicit; avoid mixing 
 
 - `convert_ic_manifest.py`: emit JSON manifest describing supported GADGET/AREPO IC aliases and required header fields.
 
+- `ctx/ctx.py`: local code-navigation index for agents and reviewers (symbol lookup,
+  slices, callers, ctest coverage, doc routing, sanitizer-log context packs). No
+  dependencies; see `ctx/README.md` and `AGENTS.md` §3.1.
+
 - `treepm_sweep.py`: frozen-source TreePM export and split-aware diagnostic sweeps.
 - `generate_clustered_dmo_box.py`: synthetic clustered DMO box (NFW-like halos
   plus uniform background) written as the `bench_tree_pm_sweep --particles`

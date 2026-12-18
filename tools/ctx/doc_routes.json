@@ -1,0 +1,186 @@
+{
+  "_comment": "Module -> canonical (current-contract) docs for `ctx docs`. Keep this list short: it is what an agent reads before touching the module. Pass/status/audit/closeout docs are history and are discovered automatically; do not list them here unless one is still the live contract. Large docs are read by section via `ctx notes --doc <stem> <terms>`.",
+  "modules": {
+    "core": {
+      "summary": "config, provenance, units, time integration, shared state layout, memory governance",
+      "code": ["src/core/", "include/cosmosim/core/"],
+      "docs": [
+        "docs/architecture/overview.md",
+        "docs/state_model_memory_layout.md",
+        "docs/time_integration.md",
+        "docs/configuration.md",
+        "docs/memory_governance.md",
+        "docs/units_cosmology_provenance.md",
+        "docs/architecture/adr_param_txt_configuration_format.md"
+      ],
+      "notes": [
+        "config keys: ctx notes --doc configuration <key>",
+        "state ownership: ctx notes --doc runtime_truth_map <field or owner>"
+      ]
+    },
+    "gravity": {
+      "summary": "PM, tree, TreePM coupling, force split, softening",
+      "code": ["src/gravity/", "include/cosmosim/gravity/"],
+      "docs": [
+        "docs/pm_gravity_solver.md",
+        "docs/tree_gravity_solver.md",
+        "docs/tree_pm_coupling.md",
+        "docs/treepm_phase2_distributed_contract.md",
+        "docs/treepm_phase3_contract.md",
+        "docs/gravity_acceptance_manifest.md"
+      ]
+    },
+    "hydro": {
+      "summary": "Godunov finite-volume kernels: reconstruction, Riemann, boundaries, thermodynamic refresh",
+      "code": ["src/hydro/", "include/cosmosim/hydro/"],
+      "docs": [
+        "docs/hydro_core_solver.md",
+        "docs/hydro_numerics.md",
+        "docs/hydrodynamics.md",
+        "docs/architecture/gas_cell_identity_map_rfc.md"
+      ]
+    },
+    "amr": {
+      "summary": "patch AMR lifecycle, ghost fill, regrid, flux registers, reflux",
+      "code": ["src/amr/", "include/cosmosim/amr/"],
+      "docs": [
+        "docs/architecture/amr_hydro_subcycling_and_flux_registers.md",
+        "docs/architecture/amr_temporal_ghost_interpolation.md",
+        "docs/validation/amr_hydro_validation_ladder.md"
+      ]
+    },
+    "mhd": {
+      "summary": "constrained-transport MHD: state, level stepper, topology, restart state",
+      "code": ["src/mhd/", "include/cosmosim/mhd/", "src/workflows/internal/mhd_runtime_bridge.cpp", "src/io/mhd_restart_state.cpp"],
+      "docs": [
+        "docs/architecture/chui_mhd_architecture_specification_v01.md",
+        "docs/architecture/chui_mhd_memory_performance_specification_v01.md",
+        "docs/architecture/chui_mhd_dev_branch_compatibility_amendment_v01.md",
+        "docs/architecture/chui_rmhd_integration_specification_v01.md",
+        "docs/architecture/chui_rmhd_integration_specification_v02_addendum.md"
+      ],
+      "notes": [
+        "latest implementation state: ctx notes --doc chui_mhd_implementation_pass15 <terms>"
+      ]
+    },
+    "radiation": {
+      "summary": "radiative transfer: transport, closure, angular, sources, matter coupling",
+      "code": ["src/radiation/", "include/cosmosim/radiation/"],
+      "docs": [
+        "docs/architecture/chui_radiative_transfer_architecture_specification_v01.md",
+        "docs/rt_bh_agn.md",
+        "docs/architecture/chui_rt_bh_agn_master_design_v01.md",
+        "docs/architecture/chui_rt_bh_agn_memory_performance_specification_v01.md",
+        "docs/architecture/chui_rt_bh_agn_compatibility_amendment_v03.md",
+        "docs/architecture/chui_rmhd_integration_specification_v01.md"
+      ]
+    },
+    "physics": {
+      "summary": "cooling/heating, chemistry, star formation, ISM, stellar evolution and feedback, metals, black holes/AGN",
+      "code": ["src/physics/", "include/cosmosim/physics/"],
+      "docs": [
+        "docs/cooling_heating.md",
+        "docs/chemistry_rate_provenance.md",
+        "docs/star_formation.md",
+        "docs/effective_multiphase_ism.md",
+        "docs/stellar_evolution.md",
+        "docs/metals_enrichment_and_mixing.md",
+        "docs/black_hole_agn.md",
+        "docs/architecture/chui_black_hole_accretion_spin_specification_v01.md",
+        "docs/architecture/chui_agn_feedback_amr_specification_v01.md",
+        "docs/rfc/0001_adaptive_bound_jeans_star_formation.md",
+        "docs/rfc/0002_effective_multiphase_star_formation.md"
+      ]
+    },
+    "extended": {
+      "summary": "extended physics: cosmic rays, neutrinos, spectral, instruments, lightcone, observables",
+      "code": ["src/cosmic_rays/", "src/neutrinos/", "src/spectral/", "src/instruments/", "src/lightcone/", "src/observables/"],
+      "docs": [
+        "docs/architecture/chui_extended_physics_master_architecture_v01.md",
+        "docs/architecture/chui_extended_physics_numerical_contracts_pass01.md",
+        "docs/architecture/chui_extended_physics_memory_delta_pass04_v03.md"
+      ],
+      "notes": [
+        "latest corrective state: ctx notes --doc chui_extended_physics_corrective_pass04_state <terms>"
+      ]
+    },
+    "io": {
+      "summary": "IC ingestion, snapshot HDF5, restart checkpointing, schema",
+      "code": ["src/io/", "include/cosmosim/io/"],
+      "docs": [
+        "docs/snapshot_hdf5_io.md",
+        "docs/output_schema.md",
+        "docs/restart_checkpointing.md",
+        "docs/ic_reader_compatibility.md",
+        "docs/architecture/distributed_ic_ingestion.md"
+      ]
+    },
+    "parallel": {
+      "summary": "distributed-memory exchange, ghosts, migration transport, node memory pool",
+      "code": ["src/parallel/", "include/cosmosim/parallel/"],
+      "docs": [
+        "docs/parallel_distributed_memory_contracts.md",
+        "docs/memory_governance.md",
+        "docs/architecture/mpi_hardening_status.md"
+      ]
+    },
+    "workflows": {
+      "summary": "runtime composition: module registry, time coordinator, gravity/hydro/source/output runtimes, migration",
+      "code": ["src/workflows/", "include/cosmosim/workflows/"],
+      "docs": [
+        "docs/architecture/overview.md",
+        "docs/architecture/runtime_truth_map.md",
+        "docs/architecture/adr_runtime_truth_ownership.md",
+        "docs/time_integration_event_chronology.md",
+        "docs/reference_workflow.md"
+      ],
+      "notes": [
+        "runtime_truth_map / ADR are large: ctx notes --doc runtime_truth_map <owner or field>"
+      ]
+    },
+    "analysis": {
+      "summary": "diagnostics, power spectra, halo/merger workflow, zoom contamination",
+      "code": ["src/analysis/", "include/cosmosim/analysis/"],
+      "docs": [
+        "docs/power_spectrum_diagnostics.md",
+        "docs/halo_subhalo_merger_tree_workflow.md"
+      ]
+    },
+    "python": {
+      "summary": "pybind bindings and offline Python tools",
+      "code": ["src/python_bindings.cpp", "python/", "tools/*.py"],
+      "docs": [
+        "docs/python_bindings_analysis.md",
+        "tools/README.md"
+      ]
+    },
+    "build": {
+      "summary": "CMake presets, CI gates, packaging, profiling",
+      "code": ["CMakeLists.txt", "CMakePresets.json", "cmake/", "scripts/ci/"],
+      "docs": [
+        "docs/build_instructions.md",
+        "docs/ci_regression_reproducibility.md",
+        "docs/profiling.md",
+        "docs/validation_plan.md"
+      ]
+    }
+  },
+  "aliases": {
+    "pm": "gravity", "tree": "gravity", "treepm": "gravity", "gravity": "gravity",
+    "config": "core", "time_integration": "core", "simulation_state": "core", "memory": "core", "units": "core",
+    "amr": "amr", "regrid": "amr", "ghost_fill": "amr",
+    "hydro": "hydro", "riemann": "hydro",
+    "mhd": "mhd", "rmhd": "mhd",
+    "rt": "radiation", "radiation": "radiation",
+    "cooling": "physics", "chemistry": "physics", "star_formation": "physics", "sf": "physics",
+    "stellar": "physics", "supernova": "physics", "feedback": "physics", "agn": "physics", "black_hole": "physics",
+    "bh": "physics", "metals": "physics", "ism": "physics", "thermochemistry": "physics",
+    "cosmic_rays": "extended", "cosmic_ray": "extended", "neutrinos": "extended", "neutrino": "extended",
+    "spectral": "extended", "instruments": "extended", "lightcone": "extended", "observables": "extended",
+    "snapshot": "io", "restart": "io", "ic": "io", "hdf5": "io",
+    "mpi": "parallel", "distributed": "parallel", "migration": "workflows",
+    "runtime": "workflows", "workflow": "workflows", "scheduler": "workflows",
+    "diagnostics": "analysis", "halo": "analysis", "power_spectrum": "analysis",
+    "bindings": "python"
+  }
+}
