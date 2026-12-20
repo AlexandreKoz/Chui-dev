@@ -41,8 +41,10 @@ __pycache__/
 *Zone.Identifier*
 *#Uf03aZone.Identifier*
 
-# Patch 53: user-local physics data (see tools/chui_data/dataset_registry.json
-# and docs/chui_data_staging.md). The bundled tables registered in tools/chui_data/dataset_registry.json are
-# force-added (owner decision 2026-11-18); anything else staged here stays local.
+# External scientific datasets (see tools/chui_data/dataset_registry.json and
+# docs/chui_data_staging.md). Since 2026-12-20 NO dataset is tracked by Git:
+# regenerate them with `python3 tools/chui_data/chui_data.py fetch chui_data`
+# or restore them with `python3 tools/chui_data/chui_data.py restore-git chui_data`.
+# Never force-add files here; scripts/ci/check_repo_hygiene.sh rejects it.
 /chui_data/
 /chui_data_local/

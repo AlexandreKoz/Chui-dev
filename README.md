@@ -260,6 +260,16 @@ outputs/<run_name>/
 
 The `.hdf5` files are standard HDF5 and can be opened with h5py or any
 GADGET/AREPO-aware tool. The `.complete` files mark finished snapshots.
+DMO runs need no other data. Runs with baryonic physics can use published
+tables (stellar yields and winds, UV backgrounds, metal cooling), which are
+not shipped with the code. Download and rebuild them, checked against pinned
+SHA-256 values, with:
+
+```bash
+python3 tools/chui_data/chui_data.py fetch chui_data
+```
+
+See [`docs/chui_data_staging.md`](docs/chui_data_staging.md).
 Launcher options, MPI usage and direct harness execution are covered in
 [`docs/build_instructions.md`](docs/build_instructions.md); the snapshot
 layout is described in [`docs/snapshot_hdf5_io.md`](docs/snapshot_hdf5_io.md).
@@ -320,7 +330,8 @@ physics data tables your runs use; see
 CHUÍ's source code and documentation are released under the
 [MIT License](LICENSE). Copyright © 2026 Alexandre Kozlowski.
 
-Some physics data tables in `chui_data/` come from third-party publications
-and are **not** covered by the MIT License. Their sources, citations and
-redistribution status are listed in
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+The repository contains no third-party data. The physics tables that some
+runs need (stellar yields and winds, UV backgrounds, metal cooling and ion
+rates) come from published datasets. They are managed separately from the
+code and are **not** covered by the MIT License. Their sources, citations and
+licensing status are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

@@ -45,12 +45,34 @@ if [[ -e "$rejected_archive" ]]; then
 fi
 rm -f "$crash_probe"
 
+# External datasets: a registered table copied outside chui_data/ must fail
+# closed, and a locally staged chui_data/ directory must be left out silently.
+registered_name="$(python3 -I -c 'import json,sys
+print(next(d["file"] for d in json.load(open(sys.argv[1]))["datasets"] if d.get("file")))' \
+  "$candidate_root/tools/chui_data/dataset_registry.json")"
+stray_dataset="$candidate_root/docs/$registered_name"
+rejected_data_archive="$work_root/rejected_external_data.zip"
+printf 'synthetic probe, not a dataset\n' > "$stray_dataset"
+if bash "$candidate_root/scripts/ci/package_source_zip.sh" \
+    "$rejected_data_archive" Cosmology-Simulator-main >/dev/null 2>&1; then
+  echo "[package-test] ERROR: packaging accepted a registered external dataset outside chui_data/" >&2
+  exit 1
+fi
+rm -f "$stray_dataset"
+mkdir -p "$candidate_root/chui_data"
+printf 'synthetic probe, not a dataset\n' > "$candidate_root/chui_data/$registered_name"
+
 bash "$candidate_root/scripts/ci/package_source_zip.sh" \
   "$archive_path" Cosmology-Simulator-main | tee "$package_log"
 grep -Fq "[package] extracted CMake configure result: pass" "$package_log"
 grep -Fq "[package] extracted build result: pass (cosmosim_core, cosmosim_harness)" "$package_log"
 
 unzip -t "$archive_path" >/dev/null
+if unzip -Z1 "$archive_path" | grep -E '^[^/]+/chui_data(_local)?(/|$)' >/dev/null; then
+  echo "[package-test] ERROR: source archive contains the local external-data directory" >&2
+  exit 1
+fi
+rm -rf "$candidate_root/chui_data"
 mkdir -p "$extract_parent"
 unzip -q "$archive_path" -d "$extract_parent"
 

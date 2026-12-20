@@ -1,5 +1,24 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-20 — external scientific data separated from the repository (DATA WORKFLOW EXECUTED)
+
+Packaging/repair mode, data only. The CHUI code, schemas, config keys and
+numerical methods are unchanged, and no CHUI build is required for this change.
+- `chui_data/` is untracked: `git rm --cached` was applied to six tables, and the C02
+  provenance note moved to `tools/chui_data/c02_provenance_pt.md`. Local copies
+  were kept, and every file verified against the registry.
+- Regeneration: `fetch_and_convert.sh` regenerated all seven registered
+  products byte-identically, and `chui_data.py verify --require-all` reported OK.
+  C02 was rebuilt from Gnat & Ferland 2012 plus Verner's archive files. FG20 now
+  comes from the official `fg20_102720_rescaled.zip`.
+- Offline restore: `chui_data.py restore-git` (pinned commit `934238a`) was tested
+  into an empty directory, and all six tracked tables were restored and verified.
+- Guards: the hygiene check runs `check_registry.py`, which covers the
+  classification and the tracked-dataset check; the source-package check rejects
+  registered datasets; `.gitattributes` sets `export-ignore`.
+- Open: no dataset has an explicit data licence, so none can be redistributed
+  until the owner confirms the rights. C02 remains scientifically `unverified`.
+
 ## 2026-12-08 — stabilization campaign II: numerical integrity and regression recovery (BUILT AND RUN)
 
 Branch `claude/eloquent-ride-sv41yv`, from `7f802cf` (end of campaign I). Repair

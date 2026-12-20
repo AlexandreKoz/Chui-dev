@@ -4,7 +4,7 @@ CHUÍ (internal namespace `cosmosim`) is a research codebase with strict expecta
 
 ## Licensing of contributions
 
-CHUÍ is released under the [MIT License](LICENSE). By submitting a contribution, you agree that it is licensed under the same terms. No separate contributor agreement is required. Do not commit third-party code or data unless its licence permits redistribution under compatible terms; record any third-party data in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`tools/chui_data/dataset_registry.json`](tools/chui_data/dataset_registry.json).
+CHUÍ is released under the [MIT License](LICENSE). By submitting a contribution, you agree that it is licensed under the same terms. No separate contributor agreement is required. Do not commit third-party code or data. External scientific datasets are registered in [`tools/chui_data/dataset_registry.json`](tools/chui_data/dataset_registry.json) with a pinned, reproducible acquisition step in `tools/chui_data/fetch_and_convert.sh`, documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and kept in the git-ignored `chui_data/` directory; the hygiene check rejects tracked datasets. Tests use synthetic fixtures written for CHUÍ.
 
 ## 0) Repo-local repair guardrails (read first)
 

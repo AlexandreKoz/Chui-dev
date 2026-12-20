@@ -1,5 +1,20 @@
 # Current repository status
 
+## External scientific data separated from the repository — 2026-12-20
+
+**DATA-ONLY WORKFLOW EXECUTED — no CHUI code, schema, config key or numerical
+method changed.** The six converted third-party tables under `chui_data/` are
+no longer tracked by Git (history is not rewritten) and are excluded from
+releases and source packages, because their redistribution rights are
+unresolved. `tools/chui_data/fetch_and_convert.sh` was run end to end and
+regenerated all seven registered products byte-identically from pinned
+upstream sources. C02 now has a committed builder
+(`tools/chui_data/build_c02_metal_ion_rates.py`), and FG20 comes from the
+authors' official package. The registry moved to `chui_dataset_registry_v2`,
+which classifies the licensing evidence. See `docs/chui_data_staging.md`,
+`THIRD_PARTY_NOTICES.md` and ADR-DATA-EXTERNAL-SEPARATION-001 in
+`docs/architecture/decision_log.md`.
+
 ## Root README rewrite: retired status notes — 2026-12-20
 
 **DOCUMENTATION ONLY — no code, schema or config change.** The root

@@ -59,6 +59,7 @@ source_package_stage_tree "$repo_root" "$staging_root"
 )
 source_package_assert_no_ads "$staging_root" "staged tree"
 source_package_verify_no_forbidden_artifacts "$staging_root" "staged tree"
+source_package_verify_no_external_data "$staging_root" "staged tree"
 source_package_verify_sentinels "$staging_root" "staged tree"
 staged_sentinel_result="pass"
 
@@ -85,6 +86,10 @@ if unzip -Z1 "$output_zip" | grep -E \
   echo "[package] ERROR: archive name denylist matched generated or ADS content" >&2
   exit 1
 fi
+if unzip -Z1 "$output_zip" | grep -E '^[^/]+/chui_data(_local)?(/|$)' >/dev/null; then
+  echo "[package] ERROR: archive contains the user-local external-data directory" >&2
+  exit 1
+fi
 
 unzip -q "$output_zip" -d "$validation_parent"
 if [[ ! -d "$extracted_root" ]]; then
@@ -96,6 +101,7 @@ source_package_verify_sentinels "$extracted_root" "extracted archive"
 extracted_sentinel_result="pass"
 source_package_assert_no_ads "$extracted_root" "extracted archive"
 source_package_verify_no_forbidden_artifacts "$extracted_root" "extracted archive"
+source_package_verify_no_external_data "$extracted_root" "extracted archive"
 archive_denylist_result="pass"
 
 source_package_write_regular_hash_manifest "$extracted_root" "$extracted_file_manifest"

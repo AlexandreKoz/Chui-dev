@@ -12,13 +12,19 @@ Subcommands (none of them builds or runs CHUI):
   fetch    <dir>                 run tools/chui_data/fetch_and_convert.sh <dir>
                                  (pinned upstream hashes; needs network, curl,
                                  git, and h5py+numpy for the WSS09 conversion)
+  restore-git <dir> [--commit REV]
+                                 restore registered files from Git history (the
+                                 pinned distribution.git_history commit, or REV)
+                                 after SHA-256 verification; offline, never
+                                 overwrites a differing file
   emit-config --profile {safe_default,research_c02} [--data-dir chui_data]
                                  print a .param fragment using the registry hashes
   sha256sums <dir>               write <dir>/SHA256SUMS for `sha256sum -c`
   report   <dir> [--json]        machine-readable fact table (registry + local bytes)
 
 Policy: data files live in a user-local directory (default ``chui_data/``,
-git-ignored). Nothing here downloads executable code or runs anything from a
+git-ignored) and are never tracked by Git or shipped in source packages
+(THIRD_PARTY_NOTICES.md, tools/chui_data/check_registry.py). Nothing here downloads executable code or runs anything from a
 data archive; zip members are read as bytes only. Relative paths are resolved
 against the current directory, so run CHUI from the directory that holds the
 data directory named in the configuration.
@@ -131,6 +137,42 @@ def cmd_stage(args) -> int:
             print(f"STAGED   {name} -> {destination}")
     for name in sorted(set(wanted) - staged):
         print(f"ABSENT   {name} (not found in the given sources)")
+    return status
+
+
+def cmd_restore_git(args) -> int:
+    """Copy registered dataset blobs out of Git history (read-only on the repository)."""
+    target = Path(args.dir)
+    target.mkdir(parents=True, exist_ok=True)
+    repo = HERE.parent.parent
+    status = 0
+    for d in files(load_registry()):
+        history = d.get("distribution", {}).get("git_history")
+        if not history:
+            print(f"NO-HISTORY {d['file']} (never tracked; use 'fetch')")
+            continue
+        rev = args.commit or history["commit"]
+        spec = f"{rev}:{history['path']}"
+        shown = subprocess.run(["git", "-C", str(repo), "show", spec], capture_output=True)
+        if shown.returncode != 0:
+            print(f"ABSENT   {d['file']}: {spec} not in this clone ({shown.stderr.decode().strip()})")
+            status = max(status, 3)
+            continue
+        data = shown.stdout
+        if sha256_bytes(data) != d["sha256"]:
+            print(f"REFUSED  {d['file']} from {spec}: SHA-256 differs from the registry")
+            status = 2
+            continue
+        destination = target / d["file"]
+        if destination.exists():
+            if sha256_path(destination) != d["sha256"]:
+                print(f"REFUSED  {destination} exists with different bytes (not overwritten)")
+                status = 2
+            else:
+                print(f"OK       {destination} (already present)")
+            continue
+        destination.write_bytes(data)
+        print(f"RESTORED {d['file']} <- {spec}")
     return status
 
 
@@ -270,6 +312,8 @@ def main() -> int:
     p = sub.add_parser("stage"); p.add_argument("--to", required=True); p.add_argument("sources", nargs="+")
     p.set_defaults(func=cmd_stage)
     p = sub.add_parser("fetch"); p.add_argument("dir"); p.set_defaults(func=cmd_fetch)
+    p = sub.add_parser("restore-git"); p.add_argument("dir"); p.add_argument("--commit", default=None)
+    p.set_defaults(func=cmd_restore_git)
     p = sub.add_parser("emit-config"); p.add_argument("--profile", choices=["safe_default", "research_c02"],
                                                       required=True)
     p.add_argument("--data-dir", default="chui_data"); p.set_defaults(func=cmd_emit_config)
