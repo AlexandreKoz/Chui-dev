@@ -741,7 +741,7 @@ std::uint64_t exchangeStreamingAlltoallSpans(
     const GovernedAlltoallOptions& options,
     const AlltoallFragmentConsumer& consumer) {
   return boundedAlltoallImpl(mpi_context, SendView(send_view), &options, AlltoallSinkMode::kStreaming,
-                             nullptr, nullptr, consumer);
+                             nullptr, nullptr, nullptr, consumer);
 }
 
 std::vector<DecompositionItem> gatherDecompositionItemsAcrossRanks(

@@ -1,5 +1,20 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-20 — cpu-only-debug compile break in bounded all-to-all transport repaired (BUILT AND RUN)
+
+- `src/parallel/distributed_memory_transport.cpp`, `exchangeStreamingAlltoallSpans`: the
+  `boundedAlltoallImpl` call omitted the `MemoryReservation* lease` argument, so the
+  fragment consumer was passed in the lease slot and the build failed. The call now passes
+  `nullptr` for the lease, matching `exchangeStreamingAlltoallBytes`. No transport behaviour
+  change: the streaming span path never had a lease.
+- `tests/unit/test_parallel_distributed_memory.cpp`: `std::ranges::equal` was applied to the
+  scalar `round_count`, which does not compile. It is now an `==` assertion of the same strength.
+- Both defects entered with MHD passes 13/13b/15, which were committed source-only (NOT_RUN).
+- Evidence: `cmake --preset cpu-only-debug`, `cmake --build --preset build-cpu-debug` (clean),
+  `ctest --preset test-cpu-debug`: 238 tests, 28 failed, 2 skipped. All 28 failures are on the
+  2026-12-08 campaign II known-failure list (`chui_stabilization_campaign_ii_20261208.md`);
+  no new failures. `scripts/ci/test_source_package_completeness.sh` passes.
+
 ## 2026-12-20 — external scientific data separated from the repository (DATA WORKFLOW EXECUTED)
 
 Packaging/repair mode, data only. The CHUI code, schemas, config keys and
