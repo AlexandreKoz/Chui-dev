@@ -154,6 +154,16 @@
         "tools/README.md"
       ]
     },
+    "external_data": {
+      "summary": "external scientific datasets: registry, licensing classification, reproducible acquisition (never tracked by Git)",
+      "code": ["tools/chui_data/", "chui_data/"],
+      "docs": [
+        "docs/chui_data_staging.md",
+        "THIRD_PARTY_NOTICES.md",
+        "tools/chui_data/data_sources.md",
+        "docs/chemistry_rate_provenance.md"
+      ]
+    },
     "build": {
       "summary": "CMake presets, CI gates, packaging, profiling",
       "code": ["CMakeLists.txt", "CMakePresets.json", "cmake/", "scripts/ci/"],

@@ -41,6 +41,8 @@ source_package_rsync_excludes=(
   "CMakeCache.txt"
   "CTestTestfile.cmake"
   "CMakeUserPresets.json"
+  "/chui_data/"
+  "/chui_data_local/"
   "*.zip"
   "*.pyc"
   "*.pyo"
@@ -63,7 +65,7 @@ source_package_rsync_excludes=(
 
 source_package_require_commands() {
   local command_name
-  for command_name in bash cmake find rsync sha256sum sort unzip zip; do
+  for command_name in bash cmake find python3 rsync sha256sum sort unzip zip; do
     if ! command -v "$command_name" >/dev/null 2>&1; then
       echo "[package] ERROR: required command '$command_name' is unavailable" >&2
       return 1
@@ -100,6 +102,37 @@ source_package_assert_no_ads() {
   if [[ -n "$matches" ]]; then
     echo "[package] ERROR: ADS content found in $tree_label:" >&2
     printf '%s\n' "$matches" >&2
+    return 1
+  fi
+}
+
+# External scientific datasets (tools/chui_data/dataset_registry.json) are
+# never redistributed with the source: their redistribution rights are managed
+# separately (THIRD_PARTY_NOTICES.md). Reject the data directories and any file
+# carrying a registered dataset name, wherever it sits in the tree.
+source_package_verify_no_external_data() {
+  local tree_root="$1"
+  local tree_label="$2"
+  local registry="$tree_root/tools/chui_data/dataset_registry.json"
+  local matches=""
+  local name
+
+  if [[ -d "$tree_root/chui_data" || -d "$tree_root/chui_data_local" ]]; then
+    matches="chui_data/ or chui_data_local/ directory"$'\n'
+  fi
+  if [[ -f "$registry" ]]; then
+    while IFS= read -r name; do
+      [[ -z "$name" ]] && continue
+      while IFS= read -r -d '' hit; do
+        matches+="${hit#"$tree_root"/}"$'\n'
+      done < <(find "$tree_root" -path "$tree_root/.git" -prune -o -type f -name "$name" -print0)
+    done < <(python3 -I -c 'import json,sys
+for d in json.load(open(sys.argv[1]))["datasets"]:
+    print(d.get("file",""))' "$registry")
+  fi
+  if [[ -n "$matches" ]]; then
+    echo "[package] ERROR: external scientific datasets found in $tree_label:" >&2
+    printf '%s' "$matches" >&2
     return 1
   fi
 }

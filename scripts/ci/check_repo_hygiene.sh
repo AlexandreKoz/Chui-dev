@@ -208,4 +208,19 @@ echo "[hygiene] checking feature-macro inclusion contract (build_config.hpp befo
 python3 ./scripts/ci/check_feature_macro_includes.py --self-test
 python3 ./scripts/ci/check_feature_macro_includes.py
 
+echo "[hygiene] checking external-dataset separation (tools/chui_data/dataset_registry.json)"
+# Registry licensing/acquisition classification is complete and consistent.
+python3 -I ./tools/chui_data/check_registry.py
+# No external dataset is tracked by Git (only checkable inside a Git work tree;
+# extracted source packages are covered by source_package_verify_no_external_data).
+if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  tracked_data="$(python3 -I ./tools/chui_data/check_registry.py --tracked-datasets)"
+  if [[ -n "$tracked_data" ]]; then
+    echo "[hygiene] ERROR: external scientific datasets are tracked by Git:" >&2
+    printf '  - %s\n' $tracked_data >&2
+    echo "[hygiene] Untrack them (git rm --cached); see docs/chui_data_staging.md." >&2
+    exit 1
+  fi
+fi
+
 exit 0

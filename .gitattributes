@@ -4,3 +4,7 @@
 # CHUI physics data tables are bound by SHA-256 in run configurations:
 # never normalize their bytes (line endings) on checkout or commit.
 chui_data/** -text
+# External datasets are never part of a source distribution (git archive,
+# GitHub release tarballs), even if a file is ever staged by mistake.
+chui_data/** export-ignore
+chui_data_local/** export-ignore

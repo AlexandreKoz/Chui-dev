@@ -1,6 +1,10 @@
-# Contributing to CosmoSim
+# Contributing to CHUÍ
 
-CosmoSim is a research codebase with strict expectations for numerical integrity, reproducibility, and auditable interfaces.
+CHUÍ (internal namespace `cosmosim`) is a research codebase with strict expectations for numerical integrity, reproducibility, and auditable interfaces. Bug reports, test cases, validation comparisons, documentation fixes and code are all welcome.
+
+## Licensing of contributions
+
+CHUÍ is released under the [MIT License](LICENSE). By submitting a contribution, you agree that it is licensed under the same terms. No separate contributor agreement is required. Do not commit third-party code or data. External scientific datasets are registered in [`tools/chui_data/dataset_registry.json`](tools/chui_data/dataset_registry.json) with a pinned, reproducible acquisition step in `tools/chui_data/fetch_and_convert.sh`, documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and kept in the git-ignored `chui_data/` directory; the hygiene check rejects tracked datasets. Tests use synthetic fixtures written for CHUÍ.
 
 ## 0) Repo-local repair guardrails (read first)
 

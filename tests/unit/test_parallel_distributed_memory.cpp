@@ -268,7 +268,7 @@ void testBoundedMpiRoundCursorOnDemand() {
         assert(std::ranges::equal(layout.counts, plan.rounds[r].counts));
         assert(std::ranges::equal(layout.displacements, plan.rounds[r].displacements));
         assert(std::ranges::equal(layout.logical_offsets, plan.rounds[r].logical_offsets));
-        assert(std::ranges::equal(layout.round_count, plan.rounds[r].round_count));
+        assert(layout.round_count == plan.rounds[r].round_count);
         max_round = std::max(max_round, layout.round_count);
       }
       assert(cursor.maxRoundCount() == max_round);

@@ -1,3 +1,11 @@
+> **2026-12-20 (English):** moved here from `chui_data/README_C02_provenance.md`;
+> the data file's header calls it `README_C02.md`. The builder and TSV files named
+> below were part of the owner's 2026-11-08 package and were never committed. The
+> table is now rebuilt byte for byte from its published sources by
+> `tools/chui_data/build_c02_metal_ion_rates.py`, run by
+> `tools/chui_data/fetch_and_convert.sh`; see `tools/chui_data/data_sources.md`
+> (2026-12-20). The dataset itself is no longer tracked by Git.
+
 # CHUÍ — C02: rede multiiônica C, O, Si e Fe
 
 **Estado:** dataset *completo em estrutura*, **NÃO QUALIFICADO cientificamente** (`verification unverified`). Gerado em 8 de novembro de 2026 a partir de coeficientes e tabelas **publicados**, sem parâmetros físicos inventados. A correção do parser e a validade física integral **não foram demonstradas** por compilação/testes do CHUÍ.

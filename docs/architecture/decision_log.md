@@ -1525,3 +1525,29 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
   `mhdFaceFluxCollectiveStagingBytes()`; `MhdLevelStepperConfig` gains
   `transport_staging_bytes` (default 0 = previous behaviour). Migration notes:
   `chui_mhd_implementation_pass11_status.md` section F.
+
+## 2026-12-20 — ADR-DATA-EXTERNAL-SEPARATION-001: external scientific datasets are not part of the repository
+
+* Context: the 2026-11-18 owner decision committed six converted third-party
+  tables under `chui_data/`. CHUÍ is now MIT-licensed, and an independent
+  upstream review (2026-12-20) found favourable software licences (NuPyCEE
+  BSD-3-Clause, pyathena MIT, CLOUDY zlib-style) and public scientific
+  distribution (FG20, WSS09, SWIFT), but no established right to redistribute
+  every exact dataset or composite.
+* Decision: no dataset whose registry `licensing.redistribution_status` is
+  `unresolved` is tracked by Git, attached to a release or included in a
+  source package. Datasets live in the git-ignored `chui_data/`; every one is
+  acquired by `tools/chui_data/fetch_and_convert.sh` from pinned upstream
+  sources and must regenerate the registered bytes exactly
+  (`chui_data.py verify --require-all`). History is not rewritten; the last
+  tracking commit on `main` (`934238a`) is pinned for offline restore.
+* Enforcement: `scripts/ci/check_repo_hygiene.sh` (`tools/chui_data/check_registry.py`:
+  schema `chui_dataset_registry_v2` classification and the tracked-dataset
+  check), `scripts/ci/source_package_common.sh`
+  (`source_package_verify_no_external_data`, covered by
+  `scripts/ci/test_source_package_completeness.sh`), and `.gitattributes`
+  `export-ignore`.
+* Unchanged: dataset bytes, SHA-256 identities, schemas, units, the loaders,
+  configuration keys and the numerical methods. Configurations keep binding
+  files by path and SHA-256; reproducibility impact: none for runs that stage
+  the registered bytes.

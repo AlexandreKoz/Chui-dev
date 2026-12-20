@@ -1,5 +1,80 @@
 # Current repository status
 
+## External scientific data separated from the repository — 2026-12-20
+
+**DATA-ONLY WORKFLOW EXECUTED — no CHUI code, schema, config key or numerical
+method changed.** The six converted third-party tables under `chui_data/` are
+no longer tracked by Git (history is not rewritten) and are excluded from
+releases and source packages, because their redistribution rights are
+unresolved. `tools/chui_data/fetch_and_convert.sh` was run end to end and
+regenerated all seven registered products byte-identically from pinned
+upstream sources. C02 now has a committed builder
+(`tools/chui_data/build_c02_metal_ion_rates.py`), and FG20 comes from the
+authors' official package. The registry moved to `chui_dataset_registry_v2`,
+which classifies the licensing evidence. See `docs/chui_data_staging.md`,
+`THIRD_PARTY_NOTICES.md` and ADR-DATA-EXTERNAL-SEPARATION-001 in
+`docs/architecture/decision_log.md`.
+
+## Root README rewrite: retired status notes — 2026-12-20
+
+**DOCUMENTATION ONLY — no code, schema or config change.** The root
+`README.md` was rewritten as a public project overview. The 128³ DMO run and
+its preliminary AREPO power-spectrum comparison (about 1.8%, presented at
+RASAB 2026) are recorded there as owner-reported results. Their run artifacts
+are not archived in the repository, and the matched-IC acceptance gate in
+`docs/validation_plan.md` is not recorded as closed. The project is now
+MIT-licensed (`LICENSE`), with third-party data scope in
+`THIRD_PARTY_NOTICES.md`. The README text it replaced is preserved below so
+that no status information is lost.
+
+Retired README banners (their full records are the 2026-10-12 and P6 entries
+below):
+
+- 2026-10-12 TreePM recovery: drift resource contract repair, bounded periodic
+  arithmetic, early descent, optional homogeneous residual/SIMD kernels,
+  block/leaf tuning, source/toolchain provenance. Compilation, tests, MPI,
+  benchmarks and convergence were not run, by request. New arithmetic modes are
+  opt-in. See the [source handoff](docs/repair/treepm_deep_hotpath_attempt1_closure_20261012.md).
+  Experiment decks: `cosmosim_treepm_experiment_configs BASE.param.txt NEW_DIRECTORY`.
+  The evolved-snapshot example is conditional external-IC replay, not checkpoint
+  continuation.
+- P6 optional performance/integration architecture: SOURCE-IMPLEMENTED /
+  VALIDATION PENDING; see the
+  [implementation report](docs/repair/p6_preproduction_performance_architecture_implementation_20261006.md)
+  and the unexecuted [qualification campaign](docs/repair/p6_validation_campaign_plan_20261006.md).
+- The [20261010 TreePM recovery handoff](docs/repair/treepm_unified_performance_recovery_20261010.md)
+  (deterministic traversal, analytic Gaussian residual, experimental direct-pair
+  lookup, frozen-source sweep, hierarchical qualification tests) was not
+  compiled, tested or benchmarked in that campaign; lookup stays disabled.
+
+Retired README milestone text (32³ first light): CHUÍ completed a real short
+32³ periodic cosmological DMO first-light smoke run through the normal
+config-driven `cosmosim_harness` path, using an unmodified monofonIC/GADGET-style
+PartType1 HDF5 IC. It covered external IC ingestion, runtime composition, TreePM
+gravity, adaptive rung-zero cosmological stepping, scale-factor endpoint
+integration, HDF5 science snapshots, final artifact flush and clean exit. This
+established an operational DMO path, not scientific production certification.
+The listed next DMO stages were: external-IC clean-tree replay with the repaired
+normalized artifact, multi-rank equivalence, linear-growth validation,
+power-spectrum validation/convergence, and larger-target memory/runtime
+qualification before any 512³ production claim.
+
+Retired README validation-gate table (as of 2026-11-27):
+
+| Gate | Status then |
+|---|---|
+| Operational 32³ single-rank DMO first light | Achieved |
+| Focused configuration and HDF5 IC regressions | Passing on exercised CPU/HDF5 paths |
+| Normalized-config floating-point roundtrip | Passing focused regression |
+| Normalized config reusable for HDF5 IC compatibility checks | Passing focused regression |
+| Optional HDF5 `NumPart_Total_HighWord` absent/present-malformed handling | Passing focused regression |
+| MPI distributed IC / rank equivalence | Pending dependency-complete execution |
+| Linear growth validation | Pending |
+| Power-spectrum scientific validation/convergence | Pending |
+| 512³ production qualification | Not certified |
+| Full-physics production certification | Not certified |
+| Extended physics pass 01 | Source only, not built or run |
+
 ## Extended physics bulk implementation, pass 01 — 2026-11-27
 
 **SOURCE ONLY — NOT BUILT, NOT TESTED, NOT BENCHMARKED, NOT QUALIFIED.**

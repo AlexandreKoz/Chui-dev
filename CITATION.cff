@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: >-
+  If you use CHUÍ in your research, please cite the software using the
+  metadata below. Please also cite the original publications of any physics
+  data tables your runs use (see THIRD_PARTY_NOTICES.md).
+type: software
+title: "CHUÍ: a desktop-first cosmological simulation code"
+authors:
+  - given-names: Alexandre
+    family-names: Kozlowski
+repository-code: "https://github.com/AlexandreKoz/Chui-dev"
+license: MIT
+keywords:
+  - cosmology
+  - N-body simulation
+  - TreePM
+  - hydrodynamics
+  - adaptive mesh refinement
+  - galaxy formation

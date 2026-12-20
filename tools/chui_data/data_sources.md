@@ -3,7 +3,10 @@
 This file records where each external data product came from during the
 Part 2.5 scientific-provenance pass on 2026-11-03: its URL, checksum,
 licence status and the format facts that were checked. **No third-party
-data file is committed to this repository.** None of the sources below
+data file was committed in that pass.** Later owner decisions did commit
+converted tables to `chui_data/`; see
+[`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) for the current list and
+their redistribution status (note added 2026-12-20). None of the sources below
 carries an explicit redistribution licence that covers the data files
 themselves, except the NuPyCEE repository's BSD-3-clause licence. The owner
 downloads each file and records the checksum in the run configuration
@@ -310,3 +313,57 @@ z = 0–9.479 (the last row is zero because the source spectrum is zero).
 (sha256 `75e6bd73…`, data rows identical to `4bbca8a9…`), so C01 + UVB is a
 declared-consistent pairing. Reproducible with `fetch_and_convert.sh` (§D6
 block). Not a scientific qualification.
+
+## 2026-12-20 — external-data separation, C02 workflow and official FG20 source
+
+**Executed** (data-only; no CHUI build or run). Owner decision: datasets are
+no longer tracked by Git; see `THIRD_PARTY_NOTICES.md` and
+`docs/chui_data_staging.md`. `fetch_and_convert.sh` was run end to end into an
+empty directory and `chui_data.py verify --require-all` reported every one of
+the seven registered products byte-identical to the registry.
+
+**FG20.** The authors' official package
+`https://galaxies.northwestern.edu/files/2020/10/fg20_102720_rescaled.zip`
+(redirects to `bpb-us-e1.wpmucdn.com`; sha256 `587a2785…d49d`) contains
+`fg20_treecool_eff_rescaled_heating_rates_068.dat` with sha256 `4bfc5d9b…b313`,
+identical to the ChemistryKernels.jl mirror used since 2026-11-03. The workflow
+now takes the file from the official package; the mirror is recorded as a
+cross-check only.
+
+**C02.** The 2026-11-08 builder (`build_c02_from_sources.py`, in the owner's
+research package) was never committed. `build_c02_metal_ion_rates.py`
+reconstructs it and reproduces `chui_metal_ion_rates_v1_C_O_Si_Fe_unverified.txt`
+byte for byte (sha256 `633a66ee…2d00`) from these pinned inputs:
+
+| Input | URL | sha256 |
+|---|---|---|
+| Gnat & Ferland 2012 C/O/Si/Fe (AAS machine-readable tables, verbatim) | `raw.githubusercontent.com/pikarpov/CoolingCurve/master/IonByIon/{C,O,Si,Fe}.txt` | `c44bcf16…`, `9281e9c3…`, `426c7e44…`, `8fbab3ff…` |
+| Voronov 1997 | `www.pa.uky.edu/~verner/dima/col/cfit.dat` | `470ea307…a5cd` |
+| Verner & Ferland 1996 | `…/dima/rec/table1.dat` | `2382f689…5091` |
+| Power-law RR | `…/dima/rec/pl.dat` | `66625890…ed79` |
+| Arnaud & Raymond 1992 Fe RR | `…/dima/rec/ar1.dat` | `e934f581…0e3c` |
+| High-temperature DR (C, O, Si) | `…/dima/rec/hdr.dat` | `81780904…c26d`[^hdr] |
+| Arnaud & Raymond 1992 Fe DR | `…/dima/rec/ar2.dat` | `867c3932…03e8` |
+
+[^hdr]: Full digests are in `build_c02_metal_ion_rates.py` and the registry.
+
+Reconstruction findings, each checked against all 189 temperatures of every
+series:
+
+- The temperature grid is log10 of the published Gnat & Ferland temperatures
+  (not of a rounded grid); cooling is `round(log10(efficiency), 3)`.
+- Collisional ionization uses Voronov's fit with `k_B = 8.617333262145e-5` eV/K
+  and is zero for `u > 80`; CLOUDY 07.02 `data/coll_ion.dat` carries the same
+  coefficients.
+- Radiative recombination selects (never sums) Verner & Ferland for
+  recombined ions with N ≤ 3 or N = 11 electrons, Arnaud & Raymond for Fe with
+  4 ≤ N ≤ 13, and the power law otherwise. This is the rule stated in the C02
+  provenance note, not Verner's `rrfit` v4 rule (which also applies Verner &
+  Ferland to every C, N, O and Ne ion).
+- Dielectronic recombination is `hdr.dat` for C, O and Si and `ar2.dat` for Fe,
+  with none for the bare nucleus. CLOUDY 07.02 embeds the same DR fits except
+  for the He-like targets of O and Si, where only `hdr.dat` reproduces the table.
+
+The CLOUDY 07.02 licence text (`license.txt`, sha256 `3124faa1…d4dd`, zlib
+style) and the pyathena `LICENSE.md` (MIT, sha256 `33c607d3…b8ce`) are now
+pinned by the workflow as licence evidence, next to the NuPyCEE `LICENSE`.
