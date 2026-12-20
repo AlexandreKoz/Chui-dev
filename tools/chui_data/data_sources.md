@@ -3,7 +3,10 @@
 This file records where each external data product came from during the
 Part 2.5 scientific-provenance pass on 2026-11-03: its URL, checksum,
 licence status and the format facts that were checked. **No third-party
-data file is committed to this repository.** None of the sources below
+data file was committed in that pass.** Later owner decisions did commit
+converted tables to `chui_data/`; see
+[`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) for the current list and
+their redistribution status (note added 2026-12-20). None of the sources below
 carries an explicit redistribution licence that covers the data files
 themselves, except the NuPyCEE repository's BSD-3-clause licence. The owner
 downloads each file and records the checksum in the run configuration

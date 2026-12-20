@@ -55,6 +55,12 @@ After building one runnable preset, use:
 ./chui run configs/chui_firstlight_32_smoke.param.txt
 ```
 
+That deck reads `ic_file = ../ics/chui_ic_32_10mpch_z24.hdf5`. IC paths are
+resolved relative to the config file, so place the IC at
+`ics/chui_ic_32_10mpch_z24.hdf5` in the repository root. The external monofonIC
+file is not bundled; its box size, starting redshift and cosmology must match
+the deck.
+
 If multiple preset build trees contain `cosmosim_harness`, the launcher fails with the available choices rather than executing an arbitrary binary. Select one deterministically with `--preset`, or bypass preset discovery with `--exe`. For non-quiet launches, a single `[CHUI][LAUNCH]` line records the selected executable, build directory, serial/MPI mode, and requested rank count before `exec` replaces the wrapper process:
 
 ```bash
