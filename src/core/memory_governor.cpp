@@ -385,6 +385,37 @@ void MemoryReservation::release() noexcept {
   m_bytes = 0U;
 }
 
+void MemoryReservation::shrinkTo(std::uint64_t bytes) noexcept {
+  if (m_pinned_by_transfer) std::terminate();
+  if (m_governor == nullptr || bytes >= m_bytes ||
+      (m_state != State::kPending && m_state != State::kCommitted)) {
+    return;
+  }
+  if (bytes == 0U) {
+    release();
+    return;
+  }
+  const std::uint64_t returned = m_bytes - bytes;
+  if (m_state == State::kPending) {
+    m_governor->releasePendingReservation(m_memory_class, returned, m_owner_slot);
+  } else {
+    m_governor->releaseCommittedReservation(m_memory_class, returned, m_owner_slot);
+  }
+  m_bytes = bytes;
+}
+
+void MemoryReservation::retainInBaselineAfterPublication() noexcept {
+  if (m_pinned_by_transfer) std::terminate();
+  if (m_governor == nullptr || m_state != State::kCommitted) {
+    release();
+    return;
+  }
+  m_governor->retainCommittedReservationInBaseline(m_memory_class, m_bytes, m_owner_slot);
+  m_state = State::kReleased;
+  m_governor = nullptr;
+  m_bytes = 0U;
+}
+
 MemoryGovernor::MemoryGovernor(MemoryGovernorPolicy policy)
     : m_policy(policy) {
   if (!std::isfinite(m_policy.safety_margin_fraction) ||
@@ -961,6 +992,25 @@ void MemoryGovernor::releaseCommittedReservation(
   }
   m_committed_bytes -= bytes;
   m_committed_by_class[class_index] -= bytes;
+}
+
+void MemoryGovernor::retainCommittedReservationInBaseline(
+    MemoryClass memory_class,
+    std::uint64_t bytes,
+    std::uint16_t owner_slot) noexcept {
+  std::lock_guard lock(m_mutex);
+  const std::size_t class_index = memoryClassIndex(memory_class);
+  // A prepared baseline publication relies on the baseline it validated.
+  if (m_baseline_commit_pending || m_committed_bytes < bytes || m_committed_by_class[class_index] < bytes ||
+      m_baseline_owned_bytes > std::numeric_limits<std::uint64_t>::max() - bytes) {
+    std::terminate();
+  }
+  // Relabel committed -> baseline. The node-pool charge held for the
+  // committed bytes now backs the baseline; totals do not change.
+  m_committed_bytes -= bytes;
+  m_committed_by_class[class_index] -= bytes;
+  releaseOwnerBytesLocked(owner_slot, bytes);
+  m_baseline_owned_bytes += bytes;
 }
 
 void MemoryGovernor::reconcileBaselineAndReleaseCommittedReservation(

@@ -1,0 +1,711 @@
+// Pass 19 (M07-09): stage-consistent composition particle closure through
+// the MHD level stepper (MhdLevelStepperConfig::particle_closure_lane).
+//
+// A temperature-RECORDING coefficient provider sees every coefficient sample
+// (interior cells and the one-layer padded ghosts). With uniform rho, p and
+// B the sampled temperature depends only on the cell-local mu = M_c / P, so
+// the multiset of sampled temperatures is an exact oracle of the halo
+// mapping of the closure:
+//   * same-level local and periodic ghosts, faces/edges/corners (exact
+//     counts for a two-patch periodic split);
+//   * coarse<-fine ghosts use the EXTENSIVE restriction sum P / sum M_c
+//     (distinct from the arithmetic mean of mu or of 1/mu);
+//   * fine<-coarse ghosts use the coarse centre value (piecewise constant);
+//   * open / reflecting physical ghosts mirror their source cell;
+//   * two in-process ranks reproduce the serial sample multiset exactly
+//     (remote halo layout of 10 values per cell);
+//   * frozen-mu negative control: without the lane every sample uses the
+//     single model mu (the pre-pass-19 behaviour that A03-04 refused);
+//   * the post-ideal hook's closure is sampled by the second H/D halves and
+//     every attempt / estimate restarts from the interval-start closure;
+//   * memory: the lane-free plan is unchanged and the lane adds exactly two
+//     level-resident lanes per cell plus the padded slot lane and the tenth
+//     sample value.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../support/test_require.hpp"
+#include "../unit/mhd/mhd_test_fixtures.hpp"
+#include "cosmosim/core/units.hpp"
+#include "cosmosim/mhd/mhd_initial_conditions.hpp"
+#include "cosmosim/mhd/mhd_level_stepper.hpp"
+#include "cosmosim/mhd/mhd_transport.hpp"
+
+namespace {
+
+using cosmosim::mhd::MhdBoundaryKind;
+using cosmosim::mhd::MhdConservedState;
+using cosmosim::mhd::MhdError;
+using cosmosim::mhd::MhdFaceFluxStorage;
+using cosmosim::mhd::MhdGasStateSoa;
+using cosmosim::mhd::MhdLevelAdvanceOptions;
+using cosmosim::mhd::MhdLevelAdvanceResult;
+using cosmosim::mhd::MhdLevelDomain;
+using cosmosim::mhd::MhdLevelPatchBinding;
+using cosmosim::mhd::MhdLevelStepper;
+using cosmosim::mhd::MhdLevelStepperConfig;
+using cosmosim::mhd::MhdNumericsPolicy;
+using cosmosim::mhd::MhdPatchGeometry;
+using cosmosim::mhd::MhdRemotePatchDescriptor;
+using cosmosim::mhd::MhdStageContext;
+using cosmosim::mhd::test::GasPrimitive;
+using cosmosim::mhd::test::GasProfile;
+
+constexpr double k_gamma = 5.0 / 3.0;
+constexpr double k_proton_mass_g = 1.67262192369e-24;
+constexpr double k_amu_g = 1.66053906660e-24;
+constexpr double k_boltzmann = 1.380649e-16;
+constexpr double k_rho = 1.3;
+constexpr double k_pressure = 0.7;
+constexpr double k_model_mu_mp = 0.6;
+
+struct PatchSpec {
+  std::uint64_t id = 0U;
+  std::int32_t level = 0;
+  std::array<std::int64_t, 3> origin{};
+  std::array<std::int64_t, 3> cells{};
+  std::int32_t rank = 0;
+};
+
+// Explicit leaf hierarchy with caller-owned storage (stable addresses).
+class Hierarchy {
+ public:
+  Hierarchy(MhdLevelDomain domain, std::array<double, 3> base_spacing, std::vector<PatchSpec> specs)
+      : m_domain(domain), m_base_spacing(base_spacing), m_specs(std::move(specs)) {
+    m_gas.reserve(m_specs.size());
+    m_faces.reserve(m_specs.size());
+    for (const PatchSpec& spec : m_specs) {
+      MhdPatchGeometry geometry{};
+      const double factor = std::ldexp(1.0, -(spec.level - domain.base_level));
+      geometry.nx = static_cast<std::size_t>(spec.cells[0]);
+      geometry.ny = static_cast<std::size_t>(spec.cells[1]);
+      geometry.nz = static_cast<std::size_t>(spec.cells[2]);
+      geometry.dx_comoving = base_spacing[0] * factor;
+      geometry.dy_comoving = base_spacing[1] * factor;
+      geometry.dz_comoving = base_spacing[2] * factor;
+      geometry.origin_x_comoving =
+          domain.origin_comoving[0] + static_cast<double>(spec.origin[0]) * geometry.dx_comoving;
+      geometry.origin_y_comoving =
+          domain.origin_comoving[1] + static_cast<double>(spec.origin[1]) * geometry.dy_comoving;
+      geometry.origin_z_comoving =
+          domain.origin_comoving[2] + static_cast<double>(spec.origin[2]) * geometry.dz_comoving;
+      m_gas.emplace_back(geometry.cellCount());
+      m_faces.emplace_back(geometry);
+    }
+  }
+
+  void initialize(const GasProfile& profile, std::array<double, 3> uniform_b,
+                  const cosmosim::mhd::MhdEdgePotential& potential) {
+    for (std::size_t index = 0; index < m_specs.size(); ++index) {
+      MhdFaceFluxStorage& faces = m_faces[index];
+      const double divergence = cosmosim::mhd::seedFaceFlux(
+          faces.geometry(), uniform_b, potential, faces.fluxX(), faces.fluxY(), faces.fluxZ());
+      CHUI_REQUIRE(divergence < 1.0e-12);
+      const MhdPatchGeometry& g = faces.geometry();
+      for (std::size_t k = 0; k < g.nz; ++k) {
+        for (std::size_t j = 0; j < g.ny; ++j) {
+          for (std::size_t i = 0; i < g.nx; ++i) {
+            const std::array<double, 3> x{
+                g.origin_x_comoving + (static_cast<double>(i) + 0.5) * g.dx_comoving,
+                g.origin_y_comoving + (static_cast<double>(j) + 0.5) * g.dy_comoving,
+                g.origin_z_comoving + (static_cast<double>(k) + 0.5) * g.dz_comoving};
+            const GasPrimitive w = profile(x);
+            const std::array<double, 3> b = faces.cellFieldComoving(i, j, k);
+            MhdConservedState state{};
+            state.rho_comoving = w.rho;
+            state.momentum_density_x_comoving = w.rho * w.velocity[0];
+            state.momentum_density_y_comoving = w.rho * w.velocity[1];
+            state.momentum_density_z_comoving = w.rho * w.velocity[2];
+            state.total_energy_density_comoving = w.pressure / (k_gamma - 1.0) +
+                0.5 * w.rho *
+                    (w.velocity[0] * w.velocity[0] + w.velocity[1] * w.velocity[1] +
+                     w.velocity[2] * w.velocity[2]) +
+                0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+            state.metal_mass_density_comoving = w.rho * w.metal_fraction;
+            m_gas[index].storeGas(g.cellIndex(i, j, k), state);
+          }
+        }
+      }
+    }
+  }
+
+  [[nodiscard]] std::vector<MhdLevelPatchBinding> bindings(std::int32_t rank) {
+    std::vector<MhdLevelPatchBinding> out;
+    for (std::size_t index = 0; index < m_specs.size(); ++index) {
+      const PatchSpec& spec = m_specs[index];
+      if (spec.rank != rank) {
+        continue;
+      }
+      MhdLevelPatchBinding binding{};
+      binding.patch_id = spec.id;
+      binding.geometry_generation = 1U;
+      binding.level = spec.level;
+      binding.origin_cell = spec.origin;
+      binding.geometry = m_faces[index].geometry();
+      binding.gas = &m_gas[index];
+      binding.faces = cosmosim::mhd::makeMutableFaceFluxView(m_faces[index], spec.id, 1U, spec.level);
+      binding.owner_rank = rank;
+      out.push_back(binding);
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::vector<MhdRemotePatchDescriptor> remote(std::int32_t rank) const {
+    std::vector<MhdRemotePatchDescriptor> out;
+    for (const PatchSpec& spec : m_specs) {
+      if (spec.rank == rank) {
+        continue;
+      }
+      out.push_back({spec.id, 1U, spec.level, spec.origin, spec.cells, spec.rank});
+    }
+    return out;
+  }
+
+  // Exact sums over all leaves (independent of the stepper).
+  [[nodiscard]] std::array<double, 5> totals() const {
+    std::array<double, 5> sum{};
+    for (std::size_t index = 0; index < m_specs.size(); ++index) {
+      const MhdPatchGeometry& g = m_faces[index].geometry();
+      const double volume = g.cellVolume();
+      for (std::size_t cell = 0; cell < g.cellCount(); ++cell) {
+        const MhdConservedState state = m_gas[index].loadGas(cell);
+        sum[0] += state.rho_comoving * volume;
+        sum[1] += state.momentum_density_x_comoving * volume;
+        sum[2] += state.momentum_density_y_comoving * volume;
+        sum[3] += state.momentum_density_z_comoving * volume;
+        sum[4] += state.total_energy_density_comoving * volume;
+      }
+    }
+    return sum;
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return m_specs.size(); }
+  [[nodiscard]] MhdGasStateSoa& gas(std::size_t index) { return m_gas[index]; }
+  [[nodiscard]] MhdFaceFluxStorage& faces(std::size_t index) { return m_faces[index]; }
+  [[nodiscard]] const MhdLevelDomain& domain() const noexcept { return m_domain; }
+
+  // Bitwise snapshot of every lane (for atomicity checks).
+  [[nodiscard]] std::vector<double> snapshot() const {
+    std::vector<double> out;
+    for (std::size_t index = 0; index < m_specs.size(); ++index) {
+      for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+        const auto values = m_gas[index].lane(lane);
+        out.insert(out.end(), values.begin(), values.end());
+      }
+      for (const auto values : {m_faces[index].fluxX(), m_faces[index].fluxY(), m_faces[index].fluxZ()}) {
+        out.insert(out.end(), values.begin(), values.end());
+      }
+    }
+    return out;
+  }
+
+ private:
+  MhdLevelDomain m_domain;
+  std::array<double, 3> m_base_spacing;
+  std::vector<PatchSpec> m_specs;
+  std::vector<MhdGasStateSoa> m_gas;
+  std::vector<MhdFaceFluxStorage> m_faces;
+};
+
+
+// --- Two-rank equivalence through an in-process collective transport -------
+
+// Pass 13 (M12-01/M12-03): in-process BOUNDED STREAMING exchange shared by
+// the test hubs. Fragments are k_fragment_bytes (deliberately not a multiple
+// of 8, so the stepper decoders cross value boundaries); a cap rejection or
+// a consumer failure on any rank throws on every rank after the same barrier
+// sequence. The receiver never sees a whole payload. NOT_RUN.
+constexpr std::size_t k_fragment_bytes = 1000U;
+
+template <class Hub>
+std::uint64_t inProcessStreaming(Hub& hub, int rank, std::span<const std::span<const std::uint8_t>> send,
+                        const cosmosim::mhd::MhdStreamingExchangeLimits& limits,
+                        const cosmosim::mhd::MhdFragmentConsumer& consumer) {
+  const auto me = static_cast<std::size_t>(rank);
+  const auto agree_any = [&](bool local) {
+    hub.m_flags[me] = local ? 1 : 0;
+    hub.m_barrier.arrive_and_wait();
+    bool any = false;
+    for (const int flag : hub.m_flags) {
+      any = any || flag != 0;
+    }
+    hub.m_barrier.arrive_and_wait();
+    return any;
+  };
+  // The in-process transport keeps no round buffers of its own (fragments
+  // are views into the sender's payload), so its live set is the caller's.
+  const auto live = limits.coexisting_bytes + limits.span_storage_bytes;
+  hub.m_views[me] = send;
+  const bool over = send.size() != static_cast<std::size_t>(hub.m_size) ||
+      (limits.communication_cap_bytes != 0U && live > limits.communication_cap_bytes);
+  if (agree_any(over)) {
+    throw std::runtime_error("in-process streaming exchange rejected (extent or cap) on a rank");
+  }
+  std::exception_ptr consumer_failure;
+  for (int source = 0; source < hub.m_size; ++source) {
+    if (source == rank) {
+      continue;
+    }
+    const std::span<const std::uint8_t> payload =
+        hub.m_views[static_cast<std::size_t>(source)][me];
+    for (std::size_t offset = 0; offset < payload.size() && consumer_failure == nullptr;
+         offset += k_fragment_bytes) {
+      try {
+        consumer(static_cast<std::size_t>(source), offset,
+                 payload.subspan(offset, std::min(k_fragment_bytes, payload.size() - offset)));
+      } catch (...) {
+        consumer_failure = std::current_exception();
+      }
+    }
+  }
+  const bool any_failure = agree_any(consumer_failure != nullptr);  // views stay valid until here
+  if (consumer_failure != nullptr) {
+    std::rethrow_exception(consumer_failure);
+  }
+  if (any_failure) {
+    throw std::runtime_error("in-process streaming exchange: consumer failure on a peer rank");
+  }
+  return live;
+}
+
+class InProcessHub {
+ public:
+  explicit InProcessHub(int size) : m_size(size), m_barrier(size), m_outbox(size), m_u64(size),
+                                    m_double(size), m_sums(size), m_views(size), m_flags(size, 0) {}
+  int m_size;
+  std::barrier<> m_barrier;
+  std::vector<std::vector<std::vector<std::uint8_t>>> m_outbox;
+  std::vector<std::uint64_t> m_u64;
+  std::vector<double> m_double;
+  std::vector<std::vector<double>> m_sums;
+  std::vector<std::span<const std::span<const std::uint8_t>>> m_views;
+  std::vector<int> m_flags;
+};
+
+class InProcessTransport final : public cosmosim::mhd::MhdHaloTransport {
+ public:
+  InProcessTransport(InProcessHub& hub, int rank) : m_hub(hub), m_rank(rank) {}
+  [[nodiscard]] int rank() const noexcept override { return m_rank; }
+  [[nodiscard]] int size() const noexcept override { return m_hub.m_size; }
+  [[nodiscard]] std::vector<std::vector<std::uint8_t>> exchange(
+      const std::vector<std::vector<std::uint8_t>>& send) override {
+    m_hub.m_outbox[static_cast<std::size_t>(m_rank)] = send;
+    m_hub.m_barrier.arrive_and_wait();
+    std::vector<std::vector<std::uint8_t>> received(static_cast<std::size_t>(m_hub.m_size));
+    for (int r = 0; r < m_hub.m_size; ++r) {
+      if (r != m_rank) {
+        received[static_cast<std::size_t>(r)] =
+            m_hub.m_outbox[static_cast<std::size_t>(r)][static_cast<std::size_t>(m_rank)];
+      }
+    }
+    m_hub.m_barrier.arrive_and_wait();
+    return received;
+  }
+  std::uint64_t exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+                         const cosmosim::mhd::MhdStreamingExchangeLimits& limits,
+                         const cosmosim::mhd::MhdFragmentConsumer& consumer) override {
+    return inProcessStreaming(m_hub, m_rank, send, limits, consumer);
+  }
+  [[nodiscard]] std::uint64_t allreduceMaxUint64(std::uint64_t value) override {
+    m_hub.m_u64[static_cast<std::size_t>(m_rank)] = value;
+    m_hub.m_barrier.arrive_and_wait();
+    const std::uint64_t result = *std::max_element(m_hub.m_u64.begin(), m_hub.m_u64.end());
+    m_hub.m_barrier.arrive_and_wait();
+    return result;
+  }
+  [[nodiscard]] double allreduceMinDouble(double value) override {
+    m_hub.m_double[static_cast<std::size_t>(m_rank)] = value;
+    m_hub.m_barrier.arrive_and_wait();
+    const double result = *std::min_element(m_hub.m_double.begin(), m_hub.m_double.end());
+    m_hub.m_barrier.arrive_and_wait();
+    return result;
+  }
+  [[nodiscard]] double allreduceMaxDouble(double value) override {
+    m_hub.m_double[static_cast<std::size_t>(m_rank)] = value;
+    m_hub.m_barrier.arrive_and_wait();
+    const double result = *std::max_element(m_hub.m_double.begin(), m_hub.m_double.end());
+    m_hub.m_barrier.arrive_and_wait();
+    return result;
+  }
+  void allreduceSumDoubles(std::span<double> values) override {
+    m_hub.m_sums[static_cast<std::size_t>(m_rank)].assign(values.begin(), values.end());
+    m_hub.m_barrier.arrive_and_wait();
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      double sum = 0.0;
+      for (int r = 0; r < m_hub.m_size; ++r) {
+        sum += m_hub.m_sums[static_cast<std::size_t>(r)][i];  // rank order: deterministic
+      }
+      values[i] = sum;
+    }
+    m_hub.m_barrier.arrive_and_wait();
+  }
+
+ private:
+  InProcessHub& m_hub;
+  int m_rank;
+};
+
+
+GasPrimitive uniformGas(std::array<double, 3>) {
+  GasPrimitive w{};
+  w.rho = k_rho;
+  w.pressure = k_pressure;
+  w.metal_fraction = 0.02;
+  return w;
+}
+
+cosmosim::core::UnitSystem cgsUnits() {
+  cosmosim::core::UnitSystem units{};
+  units.length_unit = "cm";
+  units.mass_unit = "g";
+  units.velocity_unit = "cm/s";
+  units.length_si_per_code = 1.0e-2;
+  units.mass_si_per_code = 1.0e-3;
+  units.velocity_si_per_code = 1.0e-2;
+  return units;
+}
+
+// Independent oracle: T of the uniform state for a mean molecular weight in amu.
+double temperatureForMuAmu(double mu_amu) {
+  return mu_amu * k_amu_g * k_pressure / (k_boltzmann * k_rho);
+}
+double temperatureForMuProton(double mu_mp) {
+  return mu_mp * k_proton_mass_g * k_pressure / (k_boltzmann * k_rho);
+}
+
+// Records every sampled temperature (thread-safe; ranks share it).
+class RecordingProvider final : public cosmosim::mhd::MhdCoefficientProvider {
+ public:
+  [[nodiscard]] cosmosim::mhd::MhdCoefficientProviderKind kind() const noexcept override {
+    return cosmosim::mhd::MhdCoefficientProviderKind::kConstant;
+  }
+  [[nodiscard]] std::string provenanceId() const override { return "test_recording_provider"; }
+  void validateAdmission() const override {}
+  [[nodiscard]] cosmosim::mhd::MhdTransportCoefficients evaluate(
+      std::size_t, const cosmosim::mhd::MhdCellPhysicalProperties& properties) const override {
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      m_temperatures.push_back(properties.temperature_k);
+    }
+    cosmosim::mhd::MhdTransportCoefficients c{};
+    c.eta_ohmic_phys_cgs = 1.0e-6;
+    c.valid = true;
+    return c;
+  }
+  void clear() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_temperatures.clear();
+  }
+  // Number of samples within 1e-12 relative of `t`.
+  [[nodiscard]] std::size_t count(double t) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return static_cast<std::size_t>(std::count_if(m_temperatures.begin(), m_temperatures.end(),
+        [&](double v) { return std::abs(v - t) <= 1.0e-12 * t; }));
+  }
+  [[nodiscard]] std::size_t total() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_temperatures.size();
+  }
+
+ private:
+  mutable std::mutex m_mutex;
+  mutable std::vector<double> m_temperatures;
+};
+
+struct Fixture {
+  cosmosim::core::UnitSystem units = cgsUnits();
+  RecordingProvider provider;
+  cosmosim::mhd::MhdPhysicalPropertyModel properties{};
+  std::unique_ptr<cosmosim::mhd::MhdNonIdealRateOperator> rate;
+  Fixture() {
+    properties.units = &units;
+    properties.mean_molecular_weight = k_model_mu_mp;
+    rate = std::make_unique<cosmosim::mhd::MhdNonIdealRateOperator>(
+        &provider, properties, cosmosim::mhd::MhdStiffnessLimits{}, true, false, false);
+  }
+};
+
+// Closure (P, M_c) per cell from a function of (patch id, cell index).
+using ClosureFn = std::function<std::pair<double, double>(std::uint64_t, std::size_t)>;
+
+MhdLevelAdvanceOptions closureOptions(const Fixture& f, MhdLevelStepper& stepper, ClosureFn closure) {
+  MhdLevelAdvanceOptions options{};
+  options.nonideal = f.rate.get();
+  options.particle_closure_start = [&stepper, closure](std::size_t index, std::span<double> p,
+                                                       std::span<double> m) {
+    const std::uint64_t id = stepper.binding(index).patch_id;
+    for (std::size_t cell = 0; cell < p.size(); ++cell) {
+      const auto pm = closure(id, cell);
+      p[cell] = pm.first;
+      m[cell] = pm.second;
+    }
+  };
+  return options;
+}
+
+MhdLevelStepperConfig laneConfig(bool lane) {
+  MhdLevelStepperConfig config{};
+  config.particle_closure_lane = lane;
+  return config;
+}
+
+Hierarchy makeTwoPatch(MhdLevelDomain domain, std::int32_t rank_b = 0) {
+  domain.cells = {16, 8, 8};
+  return Hierarchy(domain, {1.0 / 16, 1.0 / 8, 1.0 / 8},
+                   {{1, 0, {0, 0, 0}, {8, 8, 8}, 0}, {2, 0, {8, 0, 0}, {8, 8, 8}, rank_b}});
+}
+
+// mu_A = 1.25 amu in patch 1, mu_B = 0.6 amu in patch 2 (two compositions).
+std::pair<double, double> twoComposition(std::uint64_t id, std::size_t) {
+  return id == 1U ? std::pair<double, double>{0.8, 1.0} : std::pair<double, double>{1.0, 0.6};
+}
+
+// Same-level periodic halo incl. corners: exact sample counts per forecast.
+void testSameLevelPeriodicCounts() {
+  Hierarchy h = makeTwoPatch(cosmosim::mhd::test::periodicDomain());
+  h.initialize(uniformGas, {0.1, 0.05, 0.02}, {});
+  Fixture f;
+  MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, laneConfig(true));
+  CHUI_REQUIRE(stepper.particleClosureLane());
+  const MhdLevelAdvanceOptions options = closureOptions(f, stepper, twoComposition);
+  (void)stepper.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), options);
+  const double t_a = temperatureForMuAmu(1.25);
+  const double t_b = temperatureForMuAmu(0.6);
+  const std::size_t total = f.provider.total();
+  // Each patch samples (n+2)^3 = 1000 padded cells per evaluation: its own
+  // 8 x 10 x 10 slab and the two x ghost planes (10 x 10, corners included)
+  // from the other patch (periodic in x; y, z periodic images of itself).
+  CHUI_REQUIRE(total > 0U && total % 2000U == 0U);
+  const std::size_t passes = total / 2000U;
+  CHUI_REQUIRE(f.provider.count(t_a) == passes * (800U + 200U));
+  CHUI_REQUIRE(f.provider.count(t_b) == passes * (800U + 200U));
+  // Frozen-mu negative control: no lane -> every sample uses the model mu.
+  Fixture g;
+  MhdLevelStepper frozen(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, laneConfig(false));
+  CHUI_REQUIRE(!frozen.particleClosureLane());
+  MhdLevelAdvanceOptions frozen_options{};
+  frozen_options.nonideal = g.rate.get();
+  (void)frozen.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), frozen_options);
+  CHUI_REQUIRE(g.provider.total() == total);
+  CHUI_REQUIRE(g.provider.count(temperatureForMuProton(k_model_mu_mp)) == total);
+  CHUI_REQUIRE(g.provider.count(t_a) == 0U && g.provider.count(t_b) == 0U);
+  // A lane stepper without a provider of the start closure fails closed.
+  MhdLevelAdvanceOptions missing{};
+  missing.nonideal = f.rate.get();
+  bool refused = false;
+  try {
+    (void)stepper.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), missing);
+  } catch (const MhdError&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);
+  // An undefined closure (P = 0) is refused by the coefficient evaluation.
+  bool undefined = false;
+  try {
+    (void)stepper.estimateStableTimeStep(
+        cosmosim::mhd::test::isolatedInterval(0.0, 1.0),
+        closureOptions(f, stepper, [](std::uint64_t, std::size_t) { return std::pair<double, double>{0.0, 1.0}; }));
+  } catch (const MhdError&) {
+    undefined = true;
+  }
+  CHUI_REQUIRE(undefined);
+}
+
+// Open and reflecting physical boundaries: ghosts mirror their source cell.
+void testPhysicalBoundaries() {
+  for (const MhdBoundaryKind kind : {MhdBoundaryKind::kOpen, MhdBoundaryKind::kReflectingConductingWall}) {
+    Hierarchy h = makeTwoPatch(cosmosim::mhd::test::uniformDomain(kind));
+    h.initialize(uniformGas, {0.0, 0.0, 0.0}, {});
+    Fixture f;
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, laneConfig(true));
+    const MhdLevelAdvanceOptions options = closureOptions(f, stepper, twoComposition);
+    (void)stepper.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), options);
+    const std::size_t total = f.provider.total();
+    CHUI_REQUIRE(total > 0U && total % 2000U == 0U);
+    const std::size_t passes = total / 2000U;
+    // Patch 1: own 8 x 10 x 10 + low-x physical ghost plane (mirror of
+    // itself, 10 x 10) = 900 at mu_A; high-x ghost plane from patch 2 = 100.
+    CHUI_REQUIRE(f.provider.count(temperatureForMuAmu(1.25)) == passes * (900U + 100U));
+    CHUI_REQUIRE(f.provider.count(temperatureForMuAmu(0.6)) == passes * (900U + 100U));
+  }
+}
+
+Hierarchy makeTwoLevel() {
+  MhdLevelDomain domain = cosmosim::mhd::test::periodicDomain();
+  domain.cells = {16, 8, 8};
+  return Hierarchy(domain, {1.0 / 16, 1.0 / 8, 1.0 / 8},
+                   {{40, 0, {0, 0, 0}, {4, 8, 8}, 0},
+                    {11, 0, {12, 0, 0}, {4, 8, 8}, 0},
+                    {23, 1, {8, 0, 0}, {16, 16, 16}, 0}});
+}
+
+// Coarse/fine: restriction is extensive, prolongation piecewise constant.
+void testCoarseFineMapping() {
+  Hierarchy h = makeTwoLevel();
+  h.initialize(uniformGas, {0.1, -0.2, 0.3}, {});
+  Fixture f;
+  MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, laneConfig(true));
+  // Coarse cells: mu_C = 1.0 amu. Fine cells alternate by parity of the
+  // linear cell index (i even/odd along x within a 2x2x2 block):
+  // (P = 2, M_c = 1) mu = 0.5 and (P = 1, M_c = 3) mu = 3, so a restricted
+  // coarse ghost has mu = sum M_c / sum P = 16 / 12 = 4/3, distinct from the
+  // arithmetic mean of mu (1.75) and of 1/mu (mu = 6/7).
+  const auto closure = [](std::uint64_t id, std::size_t cell) {
+    if (id != 23U) return std::pair<double, double>{1.0, 1.0};
+    return (cell % 2U) == 0U ? std::pair<double, double>{2.0, 1.0} : std::pair<double, double>{1.0, 3.0};
+  };
+  const MhdLevelAdvanceOptions options = closureOptions(f, stepper, closure);
+  (void)stepper.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), options);
+  const std::size_t restricted = f.provider.count(temperatureForMuAmu(4.0 / 3.0));
+  CHUI_REQUIRE(restricted > 0U);
+  CHUI_REQUIRE(f.provider.count(temperatureForMuAmu(1.75)) == 0U);
+  CHUI_REQUIRE(f.provider.count(temperatureForMuAmu(6.0 / 7.0)) == 0U);
+  const std::size_t coarse = f.provider.count(temperatureForMuAmu(1.0));
+  const std::size_t fine_a = f.provider.count(temperatureForMuAmu(0.5));
+  const std::size_t fine_b = f.provider.count(temperatureForMuAmu(3.0));
+  // Every sample is one of the four exact closures (no slope, no average).
+  CHUI_REQUIRE(coarse + fine_a + fine_b + restricted == f.provider.total());
+  // Coarse patches (two 4x8x8): each samples 6 x 10 x 10 padded cells; the
+  // x ghost plane facing the fine leaf (10 x 10 incl. corners) is restricted.
+  // The fine leaf (18 x 18 x 18 padded) has its two x ghost planes
+  // (18 x 18 each) prolonged from the coarse centres (mu_C); its interior
+  // alternates between the two fine closures and its y/z periodic ghosts
+  // mirror its own cells.
+  const std::size_t per_pass = 2U * 600U + 18U * 18U * 18U;
+  CHUI_REQUIRE(f.provider.total() % per_pass == 0U);
+  const std::size_t passes = f.provider.total() / per_pass;
+  CHUI_REQUIRE(restricted == passes * 2U * 100U);
+  CHUI_REQUIRE(coarse == passes * (2U * 500U + 2U * 18U * 18U));
+  CHUI_REQUIRE(fine_a + fine_b == passes * 16U * 18U * 18U);
+}
+
+// Post-ideal hook: the second H/D halves sample its closure; every attempt
+// and every estimate restarts from the interval-start closure.
+void testPostIdealHookAndRestart() {
+  Hierarchy h = makeTwoPatch(cosmosim::mhd::test::periodicDomain());
+  h.initialize(uniformGas, {0.1, 0.05, 0.02}, {});
+  Fixture f;
+  MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, laneConfig(true));
+  MhdLevelAdvanceOptions options = closureOptions(f, stepper, twoComposition);
+  std::size_t hook_calls = 0U;
+  options.post_ideal_stage = [&]() {
+    ++hook_calls;
+    for (std::size_t index = 0; index < stepper.patchCount(); ++index) {
+      const auto lanes = stepper.particleClosureLanes(index);
+      for (std::size_t cell = 0; cell < lanes.first.size(); ++cell) {
+        lanes.first[cell] = 0.5;   // mu = 2 amu after the "ideal stage"
+        lanes.second[cell] = 1.0;
+      }
+    }
+  };
+  const double dt = 0.25 * stepper.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), options);
+  f.provider.clear();
+  const MhdLevelAdvanceResult result =
+      stepper.advance(cosmosim::mhd::test::isolatedInterval(0.0, dt), options);
+  CHUI_REQUIRE(result.accepted);
+  CHUI_REQUIRE(hook_calls == static_cast<std::size_t>(result.rejected_attempts) + 1U);
+  const std::size_t post = f.provider.count(temperatureForMuAmu(2.0));
+  const std::size_t pre = f.provider.count(temperatureForMuAmu(1.25)) +
+      f.provider.count(temperatureForMuAmu(0.6));
+  CHUI_REQUIRE(post > 0U && pre > 0U);
+  CHUI_REQUIRE(post + pre == f.provider.total());
+  f.provider.clear();
+  (void)stepper.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(dt, 1.0), options);
+  CHUI_REQUIRE(f.provider.count(temperatureForMuAmu(2.0)) == 0U);
+  // A failing hook rejects the attempt with exact rollback (nothing written).
+  const std::vector<double> before = h.snapshot();
+  options.post_ideal_stage = []() { throw std::runtime_error("injected post-ideal composition failure"); };
+  bool refused = false;
+  try {
+    (void)stepper.advance(cosmosim::mhd::test::isolatedInterval(dt, dt), options);
+  } catch (const MhdError&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);
+  CHUI_REQUIRE(before == h.snapshot());
+}
+
+// Memory: the lane-free plan is unchanged; the lane adds exactly its lanes.
+void testMemoryPlan() {
+  Hierarchy h = makeTwoPatch(cosmosim::mhd::test::periodicDomain());
+  h.initialize(uniformGas, {0.1, 0.05, 0.02}, {});
+  Fixture f;
+  MhdLevelStepper off(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, laneConfig(false));
+  MhdLevelStepper on(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, laneConfig(true));
+  MhdLevelAdvanceOptions mode{};
+  mode.nonideal = f.rate.get();
+  const auto plan_off = off.planMemory(mode);
+  const auto plan_on = on.planMemory(mode);
+  const std::uint64_t lane512 = cosmosim::mhd::mhdAlignedLaneBytes(512U);
+  CHUI_REQUIRE(plan_on.level_resident_bytes == plan_off.level_resident_bytes + 2U * 2U * lane512);
+  CHUI_REQUIRE(plan_on.batch_scratch_bytes > plan_off.batch_scratch_bytes);
+  // Measured retained capacity after allocation stays within the plan.
+  const MhdLevelAdvanceOptions options = closureOptions(f, on, twoComposition);
+  (void)on.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), options);
+  const auto measured = on.measuredCapacity();
+  CHUI_REQUIRE(measured.level_resident_bytes <= plan_on.level_resident_bytes);
+  CHUI_REQUIRE(measured.batch_scratch_bytes <= plan_on.batch_scratch_bytes);
+}
+
+// Two in-process ranks reproduce the serial sample multiset exactly.
+void testTwoRankEquivalence() {
+  Hierarchy h = makeTwoPatch(cosmosim::mhd::test::periodicDomain(), 1);
+  h.initialize(uniformGas, {0.1, 0.05, 0.02}, {});
+  Fixture f;
+  InProcessHub hub(2);
+  std::array<std::exception_ptr, 2> failures{};
+  std::array<std::thread, 2> threads;
+  for (int rank = 0; rank < 2; ++rank) {
+    threads[static_cast<std::size_t>(rank)] = std::thread([&, rank]() {
+      try {
+        InProcessTransport transport(hub, rank);
+        MhdLevelStepperConfig config = laneConfig(true);
+        config.transport = &transport;
+        config.hierarchy_epoch = 0x19ULL;
+        MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(rank), h.remote(rank), config);
+        const MhdLevelAdvanceOptions options = closureOptions(f, stepper, twoComposition);
+        (void)stepper.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), options);
+      } catch (...) {
+        failures[static_cast<std::size_t>(rank)] = std::current_exception();
+      }
+    });
+  }
+  for (std::thread& thread : threads) thread.join();
+  for (const std::exception_ptr& failure : failures) {
+    if (failure) std::rethrow_exception(failure);
+  }
+  const std::size_t total = f.provider.total();
+  CHUI_REQUIRE(total > 0U && total % 2000U == 0U);
+  const std::size_t passes = total / 2000U;
+  CHUI_REQUIRE(f.provider.count(temperatureForMuAmu(1.25)) == passes * 1000U);
+  CHUI_REQUIRE(f.provider.count(temperatureForMuAmu(0.6)) == passes * 1000U);
+}
+
+}  // namespace
+
+int main() {
+  testSameLevelPeriodicCounts();
+  testPhysicalBoundaries();
+  testCoarseFineMapping();
+  testPostIdealHookAndRestart();
+  testMemoryPlan();
+  testTwoRankEquivalence();
+  return 0;
+}

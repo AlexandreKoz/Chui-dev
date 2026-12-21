@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -114,6 +116,22 @@ class GasCompositionSidecar {
   // Scale every extensive lane of a row by factor (uniform mass removal,
   // e.g. star formation or accretion). factor must be in [0, 1].
   void scaleRow(std::size_t row, double factor);
+  // Pass 19 (M07-10): bounded ROUND-OFF reconciliation of a row's tracked
+  // mass to its hydro cell mass (both directions). Distinct from scaleRow,
+  // whose withdrawal contract ([0, 1]) is unchanged. Admissible only for a
+  // finite factor with |factor - 1| <= relative_tolerance; callers prevalidate
+  // with roundoffNormalizationAdmissible() before any noexcept commit, and the
+  // method throws std::invalid_argument (no mutation) otherwise.
+  [[nodiscard]] static bool roundoffNormalizationAdmissible(double factor,
+                                                            double relative_tolerance) noexcept {
+    return std::isfinite(factor) && factor > 0.0 && std::isfinite(relative_tolerance) &&
+        relative_tolerance >= 0.0 && std::abs(factor - 1.0) <= relative_tolerance;
+  }
+  void normalizeRowWithinRoundoff(std::size_t row, double factor, double relative_tolerance);
+  // Default round-off band shared by the production composition commit
+  // (physics::k_composition_normalization_band) and the hydro shadow
+  // reference reconciliation: twice the 1e-10 reconcile tolerance.
+  static constexpr double k_roundoff_normalization_band = 2.0e-10;
 
   // Migration payload: lane values followed by metadata values
   // (chemistry_model_tag, ism_regime_tag, model_dwell_years,

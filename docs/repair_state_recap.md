@@ -1,5 +1,103 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-21 — MHD Pass 19: stage-local thermochemistry, molecular weight and composition transport (BUILT AND RUN: MPI + HDF5 + FFTW debug; PARTIAL)
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass19_status.md`.
+- **Single particle closure.** New `physics::CompositionParticleClosure` gives P, M_c, mu and
+  electrons from the canonical lanes.
+- **Confirmed defect fixed:** detailed rows double-counted C+ and CO in
+  `ThermochemistrySolver::particleDensity` (bit-level mu/T change for detailed networks).
+- **Cell-local mu in MHD coefficients.** Table coefficients now use a cell-local, stage-consistent mu
+  (stepper `particle_closure_lane`, 10th halo value P/M_c) in every coefficient sample: interior,
+  ghosts, coarse/fine, physical boundaries.
+- **Table + composition refusal.** Lifted for `fixed_hybrid`/`fixed_detailed` (lane) and
+  `analytic_reference` (constant 0.59 amu). Kept for `equilibrium_primordial`.
+- **Private composition in every attempt.** MHD composition transport now runs as a private SSPRK2
+  sequence inside each attempt, through a post-ideal stepper hook: stage-A donors from M^n, stage-B
+  donors from M^n + D_A, M_new = M^n + ½D_A + D_B. It commits noexcept at store, then refreshes the
+  mu cache; a rejected attempt discards it. The old after-advance commit was removed.
+- **Confirmed defect fixed (historical `unit_amr_production_regrid` abort).** `scaleRow` was called
+  with a factor above 1 inside noexcept. There is now a named, bounded round-off normalization
+  (`GasCompositionSidecar::normalizeRowWithinRoundoff`, band 2e-10). A legacy gain beyond the band is
+  ledgered, not fabricated.
+- **Evidence.**
+  - New tests `unit_composition_particle_closure` and `integration_mhd_particle_closure_lane`: PASS.
+  - Focused 74-test set: no failure that is new relative to HEAD `329e3b4`.
+  - `unit_amr_production_regrid` and `unit_hydro_shadow_c04_chronology` now PASS.
+- **NOT_RUN:** the production bridge composition hook end to end, real-MPI table + composition, and
+  production fault/retry. Fixtures that reach it fail at baseline.
+
+## 2026-12-21 — MHD Pass 18C3: production collective HDF5 safety, staging and provenance (BUILT AND RUN: MPI + parallel HDF5 + FFTW, serial HDF5; PARTIAL)
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass18c3_status.md`.
+- **Production collective snapshot writer.**
+  - Agreed preflight with a structure digest, before `H5Fcreate`.
+  - Every shared-file metadata operation follows prepare -> call -> vote (one 4-lane
+    `MPI_Allreduce`).
+  - Closes are checked and deterministic.
+  - Mixed call statuses lead to a typed terminal `CollectiveHdf5DivergenceFault`, with handles
+    abandoned.
+  - New protocol in `src/io/internal/collective_hdf5_protocol.hpp`.
+- **File-global CHUI metrics.** Measured, then MAX of peaks, SUM of disjoint bytes and SUM of
+  chunk writes.
+- **Governed adaptive particle chunk staging.** Rows halve down to one; an irreducible refusal is
+  agreed.
+- **Face-flux staging.** The face-flux probe lease is trimmed in place to 2 x the agreed piece
+  (new `MemoryReservation::shrinkTo`).
+- **Collective RT snapshots** are refused at preflight.
+- **Caller.** It refuses a non-directory snapshot path before `create_directories`.
+- **Evidence.**
+  - New `integration_snapshot_collective_protocol_mpi_np{1,2,4}`: PASS. It covers a 20-case
+    one-rank fault matrix with same-runtime retry, mismatch, staging and divergence.
+  - Face-flux np2/4: PASS.
+  - I/O set 24/28, 18C2 sets 24/30 and 14/18. All remaining failures are identical to baseline
+    `329e3b4`.
+  - Serial-HDF5 build: 5/5.
+- **Not closed:** M16-08/09 (see open issues).
+
+## 2026-12-21 — MHD Pass 18C2: exact migration ownership/state proof and bounded proof stream (BUILT AND RUN: MPI + HDF5 + FFTW; PARTIAL)
+
+Uncommitted, on top of 18C1 and `329e3b4`. Ledger:
+`docs/architecture/chui_mhd_implementation_pass18c2_status.md`. No public-header, config-key,
+tolerance, default-cap or persisted-schema change.
+- **Exact proof (R18-05).** `provePureMigrationExact` now checks an exact (family, stable id,
+  destination owner) bijection against the explicit migration plan. It compares every
+  authoritative word bit-exactly over a bounded chunked stream; no digest is used. Covered fields
+  include both schedulers, star/BH/tracer lanes, module sidecars, composition, faces, moments and
+  run-wide provider identity. Fixture `integration_migration_exact_proof_mpi_np1/2/4` PASS,
+  including the tamper, cap-refusal and fault-plus-retry cases.
+- **Cap plumbing (R18-04, partial).** The MHD communication cap reaches the proof and directed AMR
+  validation. Proof leases are reserved before their vectors. Still open: the geometry root
+  gather, the fixed validator envelope (debug audit only) and the single aggregate lease.
+- **Sender cursor.** `WireWriter` window mode advances in O(1) over out-of-window fields; the wire
+  image is unchanged.
+- **Measured work.** SUM over contributing ranks instead of MIN.
+- **Evidence.** The focused sets give the same 23/7 and 14/4 tests and failure messages as the
+  baseline.
+
+## 2026-12-21 — MHD Pass 18C1: distributed failure boundaries and transactional registry memory (BUILT AND RUN: MPI + HDF5 + FFTW; PARTIAL)
+
+Uncommitted, on top of `329e3b4`. Ledger:
+`docs/architecture/chui_mhd_implementation_pass18c1_status.md`. There is no solver, tolerance,
+cap, config-key or persisted-schema change; the V02 controller record text is byte-identical.
+- **Registry (R18-02).** `ModuleSidecarRegistry` structure goes through an enforced allocator:
+  `StructuralGrowthLimit` refuses an allocation before `operator new`. A new-module `prepare()`
+  builds a private replacement table, and the live table changes only in the noexcept
+  `publish()`.
+- **Regrid controller stage.** One owned lease is admitted before any controller allocation. The
+  record is moved out of the candidate. There is no live growth and no correction after the final
+  vote.
+- **Legacy and compact-DMO migration.** Post-commit accounting is noexcept: on failure the lease is
+  retained in the baseline (conservative) and a fallback event is recorded.
+- **Startup ownership filtering.** A pre-mutation replication agreement and a post-placement
+  partition check; a failure is fail-closed and unpublished.
+- **Seams.** MPI byte helpers raise `MpiCommunicatorFault`. `collectiveStage` skips its vote after
+  a terminal fault. MHD directory commits now happen before the vote. Geometry-assurance labels and
+  verdict no longer allocate between votes, and an empty non-exact verdict is now rejected.
+- **Fixtures** (migration np2/np4; collective regrid np1/2/4): PASS.
+- **Focused regression** against the `329e3b4` baseline (48 tests in two sets): no new failures;
+  the pre-existing failures are unchanged and have identical signatures.
+
 ## 2026-12-21 — MHD Pass 17B: collective HDF5 safety and provider provenance (BUILT AND RUN: HDF5 + MPI; PARTIAL)
 
 Uncommitted, on top of `6d8d28e`. Ledger:

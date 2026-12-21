@@ -645,3 +645,37 @@ Precise guarantee now provided:
 * `shared_pool` without `established()`: exactly the `shared_equal` guarantee.
 All of these bound GOVERNED accounting (CHUI allocations that go through the
 governor plus declared external reserves), not OS RSS/PSS.
+
+## Pass 18C1 — post-publication retention and registry structure (2026-12-21)
+
+**Retention after publication.**
+- `MemoryReservation::retainInBaselineAfterPublication()` is noexcept. It relabels a committed
+  lease into the baseline; accounted bytes are unchanged.
+- Use it only after an irreversible publication whose exact reconcile failed. The result is
+  conservative over-accounting (baseline >= measured), never uncharged capacity.
+- A pending or invalid lease is released. A pinned (borrowed-transfer) lease, or a pending baseline
+  commit, terminates.
+
+**Registry structure.**
+- `ModuleSidecarRegistry` bucket, node and key storage is admitted before allocation by
+  `ModuleSidecarRegistry::StructuralGrowthLimit`. The limit is thread-local, cannot be nested,
+  charges monotonically and refuses before `operator new`.
+- A prepared new-module insertion is a private replacement table. It is charged by
+  `structuralBytesOnPublish()`, and the live table is never grown before publication.
+- Rejected preparations free only private storage. The governor baseline, the measured report and
+  the live structure stay byte-identical.
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass18c1_status.md`.
+
+## Pass 18C3 — in-place lease shrink (2026-12-21)
+
+- New public method `MemoryReservation::shrinkTo(std::uint64_t bytes) noexcept`. It lowers a
+  pending or committed lease to `bytes` in place: the difference is returned to the governor
+  with no release/reacquire gap, so the retained part can never be lost to another owner.
+- `bytes >= bytes()` is a no-op (a lease never grows). `bytes == 0` is `release()`. Inert or
+  moved-from leases are a no-op. A pinned (borrowed-transfer) lease terminates, as for `release()`.
+- Migration: additive; no existing call changes. First user: the collective `/MHD/FaceFlux`
+  writer trims its probe lease to the agreed staging piece (2 x piece bytes) before allocating.
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass18c3_status.md`.
+

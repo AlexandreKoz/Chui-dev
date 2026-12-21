@@ -105,7 +105,7 @@ void MpiContext::allreduceSumDoublesInPlace(std::span<double> values) const {
     if (MPI_Allreduce(
             MPI_IN_PLACE, values.data(), static_cast<int>(values.size()),
             MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error("MPI_Allreduce failed for distributed double diagnostics");
+      throw MpiCommunicatorFault("MPI_Allreduce failed for distributed double diagnostics");
     }
   }
 #else
@@ -144,7 +144,7 @@ void MpiContext::allreduceSumUint64sInPlace(std::span<std::uint64_t> values) con
     if (MPI_Allreduce(
             MPI_IN_PLACE, values.data(), static_cast<int>(values.size()),
             MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error("MPI_Allreduce failed for distributed uint64 diagnostics");
+      throw MpiCommunicatorFault("MPI_Allreduce failed for distributed uint64 diagnostics");
     }
   }
 #else
@@ -159,7 +159,7 @@ std::uint64_t MpiContext::exclusiveScanSumUint64(std::uint64_t local_value) cons
     const int rc = MPI_Exscan(
         &local_value, &prefix, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
     if (rc != MPI_SUCCESS) {
-      throw std::runtime_error(
+      throw MpiCommunicatorFault(
           "MPI_Exscan failed while computing distributed snapshot row offsets");
     }
     return m_world_rank == 0 ? 0U : prefix;
@@ -321,7 +321,7 @@ std::vector<std::uint8_t> MpiContext::gatherBytesToRoot(
             &local_count64, 1, MPI_UINT64_T,
             counts64.data(), 1, MPI_UINT64_T,
             MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error("gatherBytesToRoot count Allgather failed");
+      throw MpiCommunicatorFault("gatherBytesToRoot count Allgather failed");
     }
 
     // Pass 13 (M12-01): on-demand round layouts (O(W) cursor) instead of a
@@ -374,7 +374,7 @@ std::vector<std::uint8_t> MpiContext::gatherBytesToRoot(
           m_world_rank == root_rank ? round.displacements.data() : nullptr,
           MPI_BYTE, root_rank, MPI_COMM_WORLD);
       if (status != MPI_SUCCESS) {
-        throw std::runtime_error("gatherBytesToRoot bounded payload Gatherv failed");
+        throw MpiCommunicatorFault("gatherBytesToRoot bounded payload Gatherv failed");
       }
       if (m_world_rank == root_rank) {
         for (std::size_t rank = 0; rank < round.counts.size(); ++rank) {
@@ -426,7 +426,7 @@ std::vector<std::uint8_t> MpiContext::broadcastBytesFromRoot(
     if (MPI_Bcast(
             &byte_count64, 1, MPI_UINT64_T, root_rank,
             MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error("broadcastBytesFromRoot size Bcast failed");
+      throw MpiCommunicatorFault("broadcastBytesFromRoot size Bcast failed");
     }
 
     std::vector<std::uint8_t> bytes;
@@ -455,7 +455,7 @@ std::vector<std::uint8_t> MpiContext::broadcastBytesFromRoot(
       if (MPI_Bcast(
               bytes.data() + offset, chunk_count, MPI_BYTE,
               root_rank, MPI_COMM_WORLD) != MPI_SUCCESS) {
-        throw std::runtime_error("broadcastBytesFromRoot bounded payload Bcast failed");
+        throw MpiCommunicatorFault("broadcastBytesFromRoot bounded payload Bcast failed");
       }
       // chunk_size is bounded by bytes.size() - offset.
       offset += chunk_size;
@@ -489,7 +489,7 @@ std::vector<std::uint8_t> MpiContext::allgatherBytesBounded(
             &local_count64, 1, MPI_UINT64_T,
             counts64.data(), 1, MPI_UINT64_T,
             MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error("allgatherBytesBounded count Allgather failed");
+      throw MpiCommunicatorFault("allgatherBytesBounded count Allgather failed");
     }
 
     // Pass 13 (M12-01): on-demand round layouts (O(W) cursor) instead of a
@@ -535,7 +535,7 @@ std::vector<std::uint8_t> MpiContext::allgatherBytesBounded(
               round_receive_buffer.empty() ? nullptr : round_receive_buffer.data(),
               round.counts.data(), round.displacements.data(), MPI_BYTE,
               MPI_COMM_WORLD) != MPI_SUCCESS) {
-        throw std::runtime_error("allgatherBytesBounded bounded payload Allgatherv failed");
+        throw MpiCommunicatorFault("allgatherBytesBounded bounded payload Allgatherv failed");
       }
       for (std::size_t rank = 0; rank < round.counts.size(); ++rank) {
         const std::size_t count = static_cast<std::size_t>(round.counts[rank]);

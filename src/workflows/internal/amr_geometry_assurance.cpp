@@ -1,6 +1,7 @@
 #include "workflows/internal/amr_geometry_assurance.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cosmosim/amr/amr_geometry_coverage.hpp"
@@ -46,6 +48,15 @@ void hashWord(std::uint64_t& hash, std::uint64_t word) noexcept {
 }
 
 [[nodiscard]] std::string formatDouble(double value) { return std::to_string(value); }
+
+// Bounded root verdict (diagnostic text only; the verdict is its non-emptiness).
+constexpr std::size_t k_verdict_capacity = 2048U;
+std::size_t copyVerdict(std::array<char, k_verdict_capacity>& out, std::size_t used,
+                        std::string_view text) noexcept {
+  const std::size_t n = std::min(text.size(), out.size() - used);
+  if (n != 0U) std::memcpy(out.data() + used, text.data(), n);
+  return used + n;
+}
 
 }  // namespace
 
@@ -106,10 +117,20 @@ AmrGeometryAssuranceResult AmrGeometryAssurance::assure(
   std::vector<amr::AmrPatchGeometryRecord> records;
   std::vector<amr::AmrSignedLatticeCorner> corners;
   std::uint64_t local_legacy_populated = 0U;
+  // Pass 18C1 (R18-01): every vote label is built in the FIRST local stage.
+  // Building a label (heap allocation) immediately before a later vote would
+  // let one rank throw out of the collective sequence while its peers enter
+  // the agreement.
+  std::string admission_label;
+  std::string lattice_label;
+  std::string gather_label;
 
   // V1: local geometry admission.
   std::exception_ptr failure;
   try {
+    admission_label = phaseLabel(phase, "AMR patch geometry admission");
+    lattice_label = phaseLabel(phase, "AMR lattice representability");
+    gather_label = phaseLabel(phase, "AMR coverage gather admission");
     if (!state.patches.isConsistent()) {
       throw std::runtime_error("AMR patch SoA lanes are inconsistent (lane sizes differ)");
     }
@@ -154,7 +175,9 @@ AmrGeometryAssuranceResult AmrGeometryAssurance::assure(
   } catch (...) {
     failure = std::current_exception();
   }
-  mpi_context.rethrowCollectivePreparationFailure(failure, phaseLabel(phase, "AMR patch geometry admission"));
+  mpi_context.rethrowCollectivePreparationFailure(
+      failure, admission_label.empty() ? std::string_view("AMR patch geometry admission")
+                                       : std::string_view(admission_label));
 
   // C2: all-legacy is a valid non-AMR layout. Mixing legacy populated rows
   // with geometric leaves is NOT: skipping the former would let a purported
@@ -219,7 +242,7 @@ AmrGeometryAssuranceResult AmrGeometryAssurance::assure(
   } catch (...) {
     failure = std::current_exception();
   }
-  mpi_context.rethrowCollectivePreparationFailure(failure, phaseLabel(phase, "AMR lattice representability"));
+  mpi_context.rethrowCollectivePreparationFailure(failure, lattice_label);
 
   // C4: residual size and (diagnostic) summed lattice volume.
   const std::uint64_t global_residual =
@@ -243,7 +266,7 @@ AmrGeometryAssuranceResult AmrGeometryAssurance::assure(
   } catch (...) {
     failure = std::current_exception();
   }
-  mpi_context.rethrowCollectivePreparationFailure(failure, phaseLabel(phase, "AMR coverage gather admission"));
+  mpi_context.rethrowCollectivePreparationFailure(failure, gather_label);
 
   // C5: bounded gather of the residual measure.
   const std::span<const std::uint8_t> local_bytes(
@@ -251,8 +274,12 @@ AmrGeometryAssuranceResult AmrGeometryAssurance::assure(
   std::vector<std::uint8_t> gathered = mpi_context.gatherBytesToRoot(local_bytes, root);
 
   // Root: exact verdict. Any root-side failure becomes the verdict text so the
-  // broadcast below always happens (no rank is left blocked).
-  std::string verdict_text;
+  // broadcast below always happens (no rank is left blocked). Pass 18C1
+  // (R18-01): the verdict lives in a fixed buffer and every handler only
+  // copies into it (noexcept), so no allocation failure in a handler can
+  // skip the broadcast.
+  std::array<char, k_verdict_capacity> verdict_buffer{};
+  std::size_t verdict_size = 0U;
   if (is_root) {
     try {
       if (gathered.size() % sizeof(amr::AmrSignedLatticeCorner) != 0U) {
@@ -265,11 +292,16 @@ AmrGeometryAssuranceResult AmrGeometryAssurance::assure(
       amr::aggregateAmrSignedCorners(corners);
       const amr::AmrTilingVerdict verdict =
           amr::verifyAmrExactTiling(lattice, corners, static_cast<long double>(global_volume));
-      if (!verdict.exact_tiling) verdict_text = verdict.diagnostic;
+      if (!verdict.exact_tiling) {
+        verdict_size = copyVerdict(verdict_buffer, 0U, verdict.diagnostic.empty()
+            ? std::string_view("AMR coverage proof rejected the tiling") : std::string_view(verdict.diagnostic));
+      }
     } catch (const std::exception& error) {
-      verdict_text = std::string("AMR coverage proof failed on the root rank: ") + error.what();
+      verdict_size = copyVerdict(verdict_buffer, 0U, "AMR coverage proof failed on the root rank: ");
+      verdict_size = copyVerdict(verdict_buffer, verdict_size, error.what());
     } catch (...) {
-      verdict_text = "AMR coverage proof failed on the root rank with a non-standard exception";
+      verdict_size = copyVerdict(verdict_buffer, 0U,
+                                 "AMR coverage proof failed on the root rank with a non-standard exception");
     }
   }
   gathered.clear();
@@ -278,7 +310,7 @@ AmrGeometryAssuranceResult AmrGeometryAssurance::assure(
 
   // C6: identical verdict on every rank.
   const std::vector<std::uint8_t> verdict_bytes = mpi_context.broadcastBytesFromRoot(
-      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(verdict_text.data()), verdict_text.size()),
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(verdict_buffer.data()), verdict_size),
       root);
   if (!verdict_bytes.empty()) {
     throw std::runtime_error(

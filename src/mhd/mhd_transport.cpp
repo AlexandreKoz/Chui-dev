@@ -25,6 +25,7 @@ namespace {
 // CODATA 2018 values (cgs). Duplicated locally because cosmosim_mhd depends on
 // cosmosim_core only; the values match physics/baryon_composition.hpp.
 constexpr double k_proton_mass_g = 1.67262192369e-24;
+constexpr double k_atomic_mass_unit_g = 1.66053906660e-24;
 constexpr double k_boltzmann_erg_per_k = 1.380649e-16;
 // Field regularization B_reg = 1e-30 * B_unit_code (section 4.1).
 constexpr double k_b_regularization_code = k_mhd_b_zero_regularization_fraction;
@@ -814,6 +815,14 @@ MhdCellPhysicalProperties MhdPhysicalPropertyModel::evaluate(double rho_comoving
                                                              double pressure_comoving_code,
                                                              double b_comoving_magnitude_code,
                                                              double scale_factor) const {
+  return evaluateWithMeanMolecularWeight(rho_comoving_code, pressure_comoving_code,
+                                         b_comoving_magnitude_code, scale_factor,
+                                         mean_molecular_weight);
+}
+
+MhdCellPhysicalProperties MhdPhysicalPropertyModel::evaluateWithMeanMolecularWeight(
+    double rho_comoving_code, double pressure_comoving_code, double b_comoving_magnitude_code,
+    double scale_factor, double mean_molecular_weight_proton_masses) const {
   MhdCellPhysicalProperties properties{};
   const double a3 = scale_factor * scale_factor * scale_factor;
   const double rho_phys_code = rho_comoving_code / a3;
@@ -821,12 +830,14 @@ MhdCellPhysicalProperties MhdPhysicalPropertyModel::evaluate(double rho_comoving
   const double b_phys_code = b_comoving_magnitude_code / (scale_factor * scale_factor);
   properties.rho_phys_cgs = units->densityCodeToCgs(rho_phys_code);
   const double pressure_cgs = pressure_phys_code * pressureUnitCgs();
-  properties.temperature_k = mean_molecular_weight * k_proton_mass_g * pressure_cgs /
+  properties.temperature_k = mean_molecular_weight_proton_masses * k_proton_mass_g * pressure_cgs /
       (k_boltzmann_erg_per_k * properties.rho_phys_cgs);
   properties.b_phys_gauss = fieldCodeToGauss(b_phys_code);
   properties.closure_valid = std::isfinite(properties.rho_phys_cgs) &&
       properties.rho_phys_cgs > 0.0 && std::isfinite(properties.temperature_k) &&
-      properties.temperature_k > 0.0 && std::isfinite(properties.b_phys_gauss);
+      properties.temperature_k > 0.0 && std::isfinite(properties.b_phys_gauss) &&
+      std::isfinite(mean_molecular_weight_proton_masses) &&
+      mean_molecular_weight_proton_masses > 0.0;
   return properties;
 }
 
@@ -953,6 +964,11 @@ void MhdNonIdealRateOperator::evaluateCoefficients(const MhdPatchGeometry& geome
     throwInvalid("mhd_nonideal", "primitive cache does not match the patch");
   }
   workspace.resize(geometry, false);
+  // Pass 19 (M07-09): with the optional particle-closure lane every sampled
+  // cell (interior and the one-layer padded ghosts) uses its own
+  // stage-consistent mu_mp = (M_c / P) m_u / m_p; otherwise the single
+  // model mu applies (constant-coefficient and no-composition runs unchanged).
+  const bool cell_local_mu = primitives.hasParticleClosureLane();
   const double sqrt_a = std::sqrt(scale_factor);
   const auto nx = static_cast<std::ptrdiff_t>(geometry.nx);
   const auto ny = static_cast<std::ptrdiff_t>(geometry.ny);
@@ -965,8 +981,13 @@ void MhdNonIdealRateOperator::evaluateCoefficients(const MhdPatchGeometry& geome
             std::sqrt(state.bx_comoving * state.bx_comoving +
                       state.by_comoving * state.by_comoving +
                       state.bz_comoving * state.bz_comoving);
-        const MhdCellPhysicalProperties properties = m_properties.evaluate(
-            state.rho_comoving, state.pressure_comoving, b_comoving, scale_factor);
+        const MhdCellPhysicalProperties properties = cell_local_mu
+            ? m_properties.evaluateWithMeanMolecularWeight(
+                  state.rho_comoving, state.pressure_comoving, b_comoving, scale_factor,
+                  k_atomic_mass_unit_g /
+                      (primitives.inverse_mu_amu[primitives.index(i, j, k)] * k_proton_mass_g))
+            : m_properties.evaluate(state.rho_comoving, state.pressure_comoving, b_comoving,
+                                    scale_factor);
         const std::size_t padded = workspace.coefficientIndex(i, j, k);
         const MhdTransportCoefficients physical = m_provider->evaluate(padded, properties);
         ++diagnostics.coefficient_evaluations;

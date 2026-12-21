@@ -195,6 +195,25 @@ class MemoryReservation final {
   // (these operations are noexcept and a silent release would let the
   // prepared token publish against freed accounting).
   void release() noexcept;
+  // Pass 18C1 (R18-01): infallible post-publication fallback. When the exact
+  // retained measure of storage that is ALREADY published cannot be
+  // computed (allocation or arithmetic failure after a collective commit),
+  // the committed charge is moved into the baseline under the governor lock
+  // (a relabel: accounted, node and limit totals are unchanged; no
+  // validation, acquisition, allocation or throw). Accounting stays
+  // conservative (over-charged by at most the unused balance) and published
+  // storage is never left uncharged. A pending lease is simply released; a
+  // pinned lease terminates (as release() does).
+  void retainInBaselineAfterPublication() noexcept;
+  // Pass 18C3 (R18-08, M10-04): shrink a held lease in place to `bytes`
+  // without a release/reacquire gap. The difference is returned to the
+  // governor (owner, node-pool and class totals) under the governor lock; the
+  // lease stays held at the smaller size in its current pending/committed
+  // state. A request that is not smaller is a no-op; `bytes == 0` releases.
+  // Callers shrink only after the storage it covers can no longer exceed the
+  // new size (the lease must still outlive the allocation). A pinned lease
+  // terminates (as release() does).
+  void shrinkTo(std::uint64_t bytes) noexcept;
   [[nodiscard]] bool pinnedByPreparedTransfer() const noexcept { return m_pinned_by_transfer; }
 
  private:
@@ -368,6 +387,8 @@ class MemoryGovernor final {
   void releasePendingReservation(
       MemoryClass memory_class, std::uint64_t bytes, std::uint16_t owner_slot) noexcept;
   void releaseCommittedReservation(
+      MemoryClass memory_class, std::uint64_t bytes, std::uint16_t owner_slot) noexcept;
+  void retainCommittedReservationInBaseline(
       MemoryClass memory_class, std::uint64_t bytes, std::uint16_t owner_slot) noexcept;
   void reconcileBaselineAndReleaseCommittedReservation(
       MemoryClass memory_class,

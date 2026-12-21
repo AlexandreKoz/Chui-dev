@@ -273,7 +273,20 @@ class ShadowCompositionSink final : public HydroFaceMassFluxSink {
       const double mass = private_state.loadCell(row).mass_density_comoving * volume;
       if (!(comp > 0.0) || !(mass > 0.0) || !std::isfinite(mass)) continue;
       if (comp != mass) {
-        m_composition.scaleRow(row, mass / comp);
+        // Pass 19 (M07-10): same rule as the production commit. A withdrawal
+        // uses scaleRow ([0, 1]); a gain is admitted only as bounded round-off
+        // normalization; a larger gain (mass created without composition) is
+        // left unreconciled, exactly like the legacy production commit.
+        const double factor = mass / comp;
+        if (factor <= 1.0) {
+          m_composition.scaleRow(row, factor);
+        } else if (core::GasCompositionSidecar::roundoffNormalizationAdmissible(
+                       factor, core::GasCompositionSidecar::k_roundoff_normalization_band)) {
+          m_composition.normalizeRowWithinRoundoff(
+              row, factor, core::GasCompositionSidecar::k_roundoff_normalization_band);
+        } else {
+          continue;
+        }
         reconciled_mass_code += mass - comp;
       }
     }

@@ -187,6 +187,18 @@ struct MhdLevelStepperConfig {
   // Test-only rank-local failure injection at agreed preparation and
   // deferred fragment-consumption seams. Production leaves this empty.
   std::function<void(std::string_view seam)> test_fault_injection{};
+  // Pass 19 (M07-09): carry the stage-consistent composition particle
+  // closure x = P / M_c (physics::CompositionParticleClosure) through every
+  // coefficient sample: two level-resident lanes per local cell (P, M_c),
+  // a tenth halo value per ghost/sample cell (direct: P / M_c of the source
+  // cell; restricted: sum P / sum M_c over the eight fine cells, i.e. the
+  // extensive restriction; coarse->fine prolongation: piecewise constant
+  // from the coarse centre; physical ghosts: mirrored source cell) and the
+  // padded MhdPrimitivePatch::inverse_mu_amu lane per batch slot. Fixed at
+  // construction (it changes the halo layout). Production enables it only
+  // for temperature-dependent coefficients with an active composition;
+  // false keeps the pre-pass-19 layout and memory exactly.
+  bool particle_closure_lane = false;
 };
 
 struct MhdLevelAdvanceOptions {
@@ -215,6 +227,23 @@ struct MhdLevelAdvanceOptions {
   // (physics::CompositionFluxAccumulator). Three face lanes per patch,
   // level-resident, planned and admitted like every other family.
   bool produce_face_mass_integrals = false;
+  // Pass 19 (M07-09, particle_closure_lane steppers only; required there):
+  // fills the closure lanes of local patch `index` (one value per cell, the
+  // patch's cell order) with the INTERVAL-START composition: P (particle
+  // content, code mass / amu) and M_c (composition mass). Called after
+  // allocation by estimateStableTimeStep() and at the start of EVERY advance
+  // attempt (so a retried attempt restarts from M^n exactly). Rank-local; a
+  // failure is agreed collectively and rejects the call/attempt.
+  std::function<void(std::size_t index, std::span<double> particle, std::span<double> mass)>
+      particle_closure_start{};
+  // Pass 19 (M07-09/M07-10): COLLECTIVE hook entered by every rank inside
+  // each attempt, after the ideal SSPRK2 stage (whose per-stage face mass
+  // integrals faceMassIntegral() then describes) and before the second
+  // Hall/diffusion halves. It may rewrite the closure lanes (through
+  // particleClosureLanes()) with the post-ideal composition; it must not
+  // publish authoritative state and must make every failure collective
+  // (a throw rejects the attempt with exact rollback on every rank).
+  std::function<void()> post_ideal_stage{};
 };
 
 // Pass 05 (M03-02): what lies on the other side of one boundary face of a
@@ -426,6 +455,11 @@ class MhdLevelStepper {
   // successors of axis; `out` is cleared first (caller-admitted storage of
   // 2 sum_a n_t1 n_t2 entries).
   void boundaryFaceNeighbours(std::size_t index, std::vector<MhdBoundaryFaceNeighbour>& out) const;
+  // Pass 19: whether this stepper carries the particle-closure lanes, and the
+  // active (P, M_c) lanes of local patch `index` (empty spans otherwise). The
+  // values sampled by the coefficient evaluation of the current stage.
+  [[nodiscard]] bool particleClosureLane() const noexcept { return m_config.particle_closure_lane; }
+  [[nodiscard]] std::pair<std::span<double>, std::span<double>> particleClosureLanes(std::size_t index);
   // Pass 04 (M03-01): deterministic digest of the GLOBAL sorted directory
   // (level, patch_id, integer lattice box, owner rank) - identical on every
   // rank that was given the same global hierarchy; zero-patch ranks
@@ -588,13 +622,16 @@ class MhdLevelStepper {
     MhdBoundaryFaceFluxes rollback_gas_integral{};
     // Pass 06: accepted face mass per SSPRK2 stage [stage][axis].
     std::array<std::array<MhdDoubleArray, 3>, 2> mass_integral{};
+    // Pass 19: particle-closure lanes (P, M_c) per cell (particle_closure_lane).
+    MhdDoubleArray closure_particle{};
+    MhdDoubleArray closure_mass{};
   };
 
   // Reusable batch workspace (one per active slot).
   struct BatchSlot {
     MhdStageWorkspace workspace{};
     MhdNonIdealWorkspace nonideal{};
-    MhdDoubleArray cell_samples;  // 9 lanes per sample
+    MhdDoubleArray cell_samples;  // m_cell_values (9, or 10 with the closure) lanes per sample
     MhdDoubleArray face_samples;
     std::vector<double> values;   // local halo item values (capacity retained)
     MhdStageCounters counters{};
@@ -806,6 +843,11 @@ class MhdLevelStepper {
   bool m_track_flux_integrals = false;
   bool m_stage0_aliases_rollback = false;  // pass 05: ideal-only interval
   bool m_track_mass_integrals = false;     // pass 05: composition producer
+  // Pass 19: values per halo cell (9 primitives, + x = P / M_c with the
+  // particle-closure lane). Fixed at construction.
+  std::size_t m_cell_values = 9U;
+  void fillParticleClosureStart(const MhdLevelAdvanceOptions& options);
+  void fillInteriorParticleClosure(std::size_t patch_index, BatchSlot& slot) const noexcept;
   bool m_allocated_mass_integrals = false;
   bool m_allocated_nonideal = false;
   bool m_allocated_super = false;

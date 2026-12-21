@@ -19,7 +19,7 @@ This document defines the persistent and transient memory contract for simulatio
 - `SpeciesContainer`: explicit species accounting ledger.
 - `ParticleSpeciesIndex`: explicit local/global species indexing map for branch-light species iteration.
 - `StateMetadata`: schema/provenance-sensitive run metadata.
-- `ModuleSidecarRegistry`: module-specific persistent payload blocks.
+- `ModuleSidecarRegistry`: module-specific persistent payload blocks. Its structure (buckets, nodes, keys) is reported as `module_sidecar.registry_structure`. It is allocated through a registry allocator that `StructuralGrowthLimit` can bound before allocation. A new-module `prepare()` stages a private replacement table that the noexcept `publish()` swaps in; see Pass 18C1 in `docs/memory_governance.md`.
 
 The ownership invariant is validated by `SimulationState::validateOwnershipInvariants()`.
 

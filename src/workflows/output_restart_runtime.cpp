@@ -492,6 +492,18 @@ bool maybeWriteOutputs(
     if (services.mpi_context.isRoot()) {
       try {
         std::error_code directory_error;
+        // Pass 18C3: classify an existing non-directory BEFORE creation, so
+        // the fail-closed preflight reports the actual defect independently
+        // of how the standard library reports create_directories on a file.
+        const std::filesystem::file_status existing_status =
+            std::filesystem::status(snapshot_directory, directory_error);
+        if (!directory_error && std::filesystem::exists(existing_status) &&
+            !std::filesystem::is_directory(existing_status)) {
+          throw std::runtime_error(
+              "science snapshot path exists but is not a directory: " +
+              snapshot_directory.string());
+        }
+        directory_error.clear();
         std::filesystem::create_directories(
             snapshot_directory, directory_error);
         if (directory_error) {
@@ -531,38 +543,67 @@ bool maybeWriteOutputs(
     FailureCoordinator(services).rethrowCollectiveFailure(
         snapshot_replacement_failure, "science snapshot replacement preflight");
 
-    core::ProvenanceRecord snapshot_provenance =
-        makeGravityAwareProvenanceRecord(frozen_config, config);
-    snapshot_provenance.derived_runtime_state += report.restart_config_compatibility_record;
-    applyExecutionTopologyToProvenance(&snapshot_provenance, topology);
-    snapshot_provenance.gravity_treepm_decomposition_epoch =
-        gravity_state.decompositionEpoch();
-    if (collective_single_file) {
-      std::vector<std::uint8_t> serialized;
-      if (services.mpi_context.isRoot()) {
+    // Pass 18C3 (R18-07): every local preparation that can allocate or throw
+    // (provenance construction and serialization, deserialization of the
+    // root record, payload copies) is agreed before the next collective, so
+    // no rank can leave a peer inside the provenance broadcast or the
+    // reductions below.
+    core::ProvenanceRecord snapshot_provenance;
+    std::vector<std::uint8_t> serialized_provenance;
+    std::exception_ptr provenance_preparation_failure;
+    try {
+      snapshot_provenance = makeGravityAwareProvenanceRecord(frozen_config, config);
+      snapshot_provenance.derived_runtime_state += report.restart_config_compatibility_record;
+      applyExecutionTopologyToProvenance(&snapshot_provenance, topology);
+      snapshot_provenance.gravity_treepm_decomposition_epoch =
+          gravity_state.decompositionEpoch();
+      if (collective_single_file && services.mpi_context.isRoot()) {
         const std::string text = core::serializeProvenanceRecord(snapshot_provenance);
-        serialized.assign(text.begin(), text.end());
+        serialized_provenance.assign(text.begin(), text.end());
       }
+    } catch (...) {
+      provenance_preparation_failure = std::current_exception();
+    }
+    FailureCoordinator(services).rethrowCollectiveFailure(
+        provenance_preparation_failure, "science snapshot provenance preparation");
+    if (collective_single_file) {
+      // The shared file carries the ROOT provenance record on every rank
+      // (host-local fields included), so every collective attribute write
+      // has identical data.
       const std::vector<std::uint8_t> root_bytes =
-          services.mpi_context.broadcastBytesFromRoot(serialized, 0);
-      snapshot_provenance = core::deserializeProvenanceRecord(
-          std::string_view(reinterpret_cast<const char*>(root_bytes.data()), root_bytes.size()));
+          services.mpi_context.broadcastBytesFromRoot(serialized_provenance, 0);
+      std::exception_ptr provenance_agreement_failure;
+      try {
+        snapshot_provenance = core::deserializeProvenanceRecord(
+            std::string_view(reinterpret_cast<const char*>(root_bytes.data()), root_bytes.size()));
+      } catch (...) {
+        provenance_agreement_failure = std::current_exception();
+      }
+      FailureCoordinator(services).rethrowCollectiveFailure(
+          provenance_agreement_failure, "science snapshot provenance agreement");
     }
 
     io::SnapshotWritePayload snapshot_payload;
-    snapshot_payload.state = &state;
-    snapshot_payload.memory_governor = services.memory_governor;
-    snapshot_payload.config = &config;
-    snapshot_payload.normalized_config_text = frozen_config.normalized_text;
-    snapshot_payload.provenance = snapshot_provenance;
-    snapshot_payload.set_member.member_index = single_file_snapshot
-        ? 0U
-        : core::checkedIntegralNarrow<std::uint32_t>(topology.world_rank, "snapshot member index");
-    snapshot_payload.set_member.num_files_per_snapshot = physical_file_count;
-    snapshot_payload.set_member.global_part_count = global_counts;
-    snapshot_payload.set_member.has_global_part_count = true;
-    snapshot_payload.set_member.generation_id = generation_id;
-    snapshot_payload.collective_single_file = collective_single_file;
+    std::exception_ptr payload_preparation_failure;
+    try {
+      snapshot_payload.state = &state;
+      snapshot_payload.memory_governor = services.memory_governor;
+      snapshot_payload.config = &config;
+      snapshot_payload.normalized_config_text = frozen_config.normalized_text;
+      snapshot_payload.provenance = snapshot_provenance;
+      snapshot_payload.set_member.member_index = single_file_snapshot
+          ? 0U
+          : core::checkedIntegralNarrow<std::uint32_t>(topology.world_rank, "snapshot member index");
+      snapshot_payload.set_member.num_files_per_snapshot = physical_file_count;
+      snapshot_payload.set_member.global_part_count = global_counts;
+      snapshot_payload.set_member.has_global_part_count = true;
+      snapshot_payload.set_member.generation_id = generation_id;
+      snapshot_payload.collective_single_file = collective_single_file;
+    } catch (...) {
+      payload_preparation_failure = std::current_exception();
+    }
+    FailureCoordinator(services).rethrowCollectiveFailure(
+        payload_preparation_failure, "science snapshot payload preparation");
     if (config.mhd.enabled) {
       // chui_science_snapshot_v7 diagnostics. Collective single files carry
       // rank-agreed global values (every rank reaches this point).

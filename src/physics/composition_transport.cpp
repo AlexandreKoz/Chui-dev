@@ -1,5 +1,7 @@
 #include "cosmosim/physics/composition_transport.hpp"
 
+#include <limits>
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -221,10 +223,18 @@ void CompositionFluxAccumulator::accumulateDeltas(const core::SimulationState& s
   // Deltas are accumulated against the UNMODIFIED step-start sidecar, so the
   // result is independent of patch / record order.
   m_delta.assign(lanes * rows, 0.0);
+  if (!m_base.empty() && m_base.size() != lanes * rows) {
+    throw std::invalid_argument("composition transport: stage base delta does not match lanes x rows");
+  }
+  // Pass 19: donor state = sidecar (+ private stage-A delta when set).
+  const auto donor_value = [&](std::size_t lane, std::uint32_t row) {
+    const double base = sidecar.value(lane, row);
+    return m_base.empty() ? base : base + m_base[lane * rows + row];
+  };
   const auto gas_mass_of = [&](std::uint32_t row) {
     double m = 0.0;
-    for (std::uint32_t l = 0; l < d.element_lane_count; ++l) m += sidecar.value(d.element_lane_begin + l, row);
-    for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) m += sidecar.value(d.dust_lane_begin + l, row);
+    for (std::uint32_t l = 0; l < d.element_lane_count; ++l) m += donor_value(d.element_lane_begin + l, row);
+    for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) m += donor_value(d.dust_lane_begin + l, row);
     return m;
   };
   // Remote corrections accumulated by stable id (sorted map => deterministic).
@@ -251,7 +261,7 @@ void CompositionFluxAccumulator::accumulateDeltas(const core::SimulationState& s
         throw std::runtime_error(
             "composition transport: donor cell has no composition mass but hydro moved mass out of it");
       }
-      for (std::size_t l = 0; l < lanes; ++l) fraction[l] = sidecar.value(l, donor) / donor_mass;
+      for (std::size_t l = 0; l < lanes; ++l) fraction[l] = donor_value(l, donor) / donor_mass;
     }
     const auto apply = [&](bool update, std::uint32_t row, std::uint64_t remote_id, double sign) {
       if (!update) return;
@@ -317,7 +327,7 @@ void CompositionFluxAccumulator::validatePrepared(const core::SimulationState& s
   for (std::size_t l = 0; l < lanes; ++l) {
     for (std::size_t row = 0; row < rows; ++row) {
       const double updated = sidecar.value(l, row) + m_delta[l * rows + row];
-      const double scale = std::max(state.cells.mass_code[row], 1.0e-300);
+      const double scale = std::max(acceptedMass(state, row), 1.0e-300);
       if (updated < -k_composition_clip_tolerance * scale || !std::isfinite(updated)) {
         throw std::runtime_error(
             "composition transport produced a negative/non-finite lane " + std::to_string(l) +
@@ -355,7 +365,7 @@ void CompositionFluxAccumulator::validatePrepared(const core::SimulationState& s
       };
       for (std::uint32_t l = 0; l < d.element_lane_count; ++l) add(d.element_lane_begin + l);
       for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) add(d.dust_lane_begin + l);
-      const double mass = state.cells.mass_code[row];
+      const double mass = acceptedMass(state, row);
       if (!std::isfinite(mass) || mass < 0.0 || !std::isfinite(comp)) {
         throw std::runtime_error(
             "composition transport: row " + std::to_string(row) +
@@ -379,6 +389,15 @@ void CompositionFluxAccumulator::validatePrepared(const core::SimulationState& s
     }
   }
   m_prepared = true;
+}
+
+double CompositionFluxAccumulator::acceptedMass(const core::SimulationState& state,
+                                                std::size_t row) const noexcept {
+  if (!m_accepted_mass.empty()) {
+    return row < m_accepted_mass.size() ? m_accepted_mass[row] : std::numeric_limits<double>::quiet_NaN();
+  }
+  return row < state.cells.mass_code.size() ? state.cells.mass_code[row]
+                                            : std::numeric_limits<double>::quiet_NaN();
 }
 
 std::size_t CompositionFluxAccumulator::sparseRowsToActivate(
@@ -499,7 +518,7 @@ CompositionTransportCommitReport CompositionFluxAccumulator::commit(core::Simula
     double comp = 0.0;
     for (std::uint32_t l = 0; l < d.element_lane_count; ++l) comp += sidecar.value(d.element_lane_begin + l, row);
     for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) comp += sidecar.value(d.dust_lane_begin + l, row);
-    const double mass = state.cells.mass_code[row];
+    const double mass = acceptedMass(state, row);
     // Pass 11 (M10-06): in strict mode validatePrepared() admitted only
     // zero/zero or positive/positive rows within round-off, so this skip is
     // exactly the zero/zero case. Legacy (non-strict) mode retains the
@@ -513,6 +532,23 @@ CompositionTransportCommitReport CompositionFluxAccumulator::commit(core::Simula
     // a larger mismatch was rejected before this noexcept commit.
     if (rel > 0.0 && (rel <= k_composition_reconcile_tolerance || !m_strict)) {
       const double factor = mass / comp;
+      // Pass 19 (M07-10): factor <= 1 is the scaleRow withdrawal ([0, 1]
+      // contract unchanged); factor > 1 is admitted only as the bounded
+      // round-off normalization. The admissibility test is noexcept and
+      // decides BEFORE any sidecar call, so neither call can throw here
+      // (strict mode: validatePrepared() already bounded rel by the
+      // reconcile tolerance, i.e. factor - 1 < band). A legacy (non-strict)
+      // GAIN beyond the band - hydro mass created without composition, e.g.
+      // a density floor - is NOT fabricated into composition: the row is
+      // left unchanged and the gap is ledgered (the legacy validate runs
+      // before the hydro mass is final, so it cannot be prevalidated).
+      if (!(factor <= 1.0) &&
+          !core::GasCompositionSidecar::roundoffNormalizationAdmissible(factor, k_composition_normalization_band)) {
+        report.unreconciled_gain_mass_code += mass - comp;
+        ++report.unreconciled_gain_rows;
+        ++report.reconciled_rows;  // legacy mismatch ledger (> tolerance)
+        continue;
+      }
       for (std::uint32_t l = 0; l < d.element_lane_count; ++l) {
         if (l < m_element_change.size()) {
           m_element_change[l] += sidecar.value(d.element_lane_begin + l, row) * (factor - 1.0);
@@ -524,7 +560,11 @@ CompositionTransportCommitReport CompositionFluxAccumulator::commit(core::Simula
           m_element_change[slot] += sidecar.value(d.dust_lane_begin + l, row) * (factor - 1.0);
         }
       }
-      sidecar.scaleRow(row, factor);
+      if (factor <= 1.0) {
+        sidecar.scaleRow(row, factor);
+      } else {
+        sidecar.normalizeRowWithinRoundoff(row, factor, k_composition_normalization_band);
+      }
       report.reconciled_mass_code += mass - comp;
       if (rel > k_composition_reconcile_tolerance) ++report.reconciled_rows;  // legacy ledger
     } else if (rel > k_composition_reconcile_tolerance) {

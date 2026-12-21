@@ -623,6 +623,7 @@ add_library(cosmosim_physics STATIC
   src/physics/tracer_support.cpp
   src/physics/baryon_composition.cpp
   src/physics/composition_transport.cpp
+  src/physics/composition_particle_closure.cpp
   src/physics/chemical_network.cpp
   src/physics/radiation_background.cpp
   src/physics/metal_cooling_table.cpp
@@ -671,6 +672,7 @@ add_library(cosmosim_io STATIC
   src/io/ic_reader_session.cpp
   src/io/ic_byte_codec.cpp
   src/io/ic_sha256.cpp
+  src/io/collective_hdf5_protocol.cpp
   src/io/snapshot_hdf5.cpp
   src/io/restart_checkpoint.cpp
   src/io/mhd_restart_state.cpp)
@@ -1257,6 +1259,29 @@ if(COSMOSIM_ENABLE_TESTS)
     endforeach()
   endif()
 
+  # Pass 18C2 (R18-05): helper-level exact plan/state migration proof on
+  # 1/2/4 ranks (wrong owner, equal-energy flux, scheduler/sidecar tamper,
+  # missing/duplicate, provider, stream fault + retry, cap refusal).
+  add_executable(test_integration_migration_exact_proof_mpi
+    tests/integration/test_migration_exact_proof_mpi.cpp)
+  target_include_directories(test_integration_migration_exact_proof_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(test_integration_migration_exact_proof_mpi PRIVATE cosmosim_all)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_proof_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_migration_exact_proof_mpi_np${chui_proof_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_proof_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_migration_exact_proof_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_migration_exact_proof_mpi_np${chui_proof_np}
+        PROPERTIES PROCESSORS ${chui_proof_np} TIMEOUT 300
+                   LABELS "mpi;distributed;migration;mhd;fault_injection;integration")
+    endforeach()
+  else()
+    add_test(NAME integration_migration_exact_proof_serial COMMAND test_integration_migration_exact_proof_mpi)
+    set_tests_properties(integration_migration_exact_proof_serial
+      PROPERTIES TIMEOUT 300 LABELS "distributed;migration;mhd;integration")
+  endif()
+
   if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_HDF5)
     add_executable(
       test_integration_reference_workflow_distributed_hydro_mpi
@@ -1426,6 +1451,13 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_integration_mhd_hierarchy_runtime PRIVATE cosmosim_mhd Threads::Threads)
   add_test(NAME integration_mhd_hierarchy_runtime COMMAND test_integration_mhd_hierarchy_runtime)
   set_tests_properties(integration_mhd_hierarchy_runtime PROPERTIES LABELS "mhd;integration")
+
+  # Pass 19 (M07-09): composition particle closure through the level stepper.
+  add_executable(test_integration_mhd_particle_closure_lane
+    tests/integration/test_mhd_particle_closure_lane.cpp)
+  target_link_libraries(test_integration_mhd_particle_closure_lane PRIVATE cosmosim_mhd Threads::Threads)
+  add_test(NAME integration_mhd_particle_closure_lane COMMAND test_integration_mhd_particle_closure_lane)
+  set_tests_properties(integration_mhd_particle_closure_lane PROPERTIES LABELS "mhd;integration")
 
   # Pass 06 (NOT_RUN): production magnetic lifecycle through the workflow
   # bridge (magnetized regrid G07/I08, magnetic patch migration commit,
@@ -1853,6 +1885,10 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_unit_composition_transport tests/unit/test_composition_transport.cpp)
   target_link_libraries(test_unit_composition_transport PRIVATE cosmosim_all)
   add_test(NAME unit_composition_transport COMMAND test_unit_composition_transport)
+  # Pass 19 (M07-09/M07-10): particle closure, round-off normalization, stage-base accumulator.
+  add_executable(test_unit_composition_particle_closure tests/unit/test_composition_particle_closure.cpp)
+  target_link_libraries(test_unit_composition_particle_closure PRIVATE cosmosim_all)
+  add_test(NAME unit_composition_particle_closure COMMAND test_unit_composition_particle_closure)
   # CHUI patch 50 P0-49-01 chunked composition wire + C02 energy contract (NOT RUN — USER-RESERVED).
   add_executable(test_unit_composition_lane_chunk_wire tests/unit/test_composition_lane_chunk_wire.cpp)
   target_link_libraries(test_unit_composition_lane_chunk_wire PRIVATE cosmosim_all)
@@ -2315,6 +2351,26 @@ if(COSMOSIM_ENABLE_TESTS)
           integration_snapshot_set_mpi_${snapshot_rank_count}_rank legacy_sharded_compatibility)
       endif()
     endforeach()
+
+    # Pass 18C3 (R18-07/08, M16-08/09): production collective Parallel-HDF5
+    # science-snapshot writer protocol (preflight, per-operation votes,
+    # one-rank fault matrix with same-runtime retry, file-global metrics,
+    # adaptive staging, typed divergence). Parallel-HDF5 builds only.
+    if(COSMOSIM_HDF5_PARALLEL)
+      add_executable(test_integration_snapshot_collective_protocol_mpi
+        tests/integration/test_snapshot_collective_protocol_mpi.cpp)
+      target_include_directories(test_integration_snapshot_collective_protocol_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+      target_link_libraries(test_integration_snapshot_collective_protocol_mpi PRIVATE cosmosim_all)
+      foreach(chui_snap_np IN ITEMS 1 2 4)
+        add_test(
+          NAME integration_snapshot_collective_protocol_mpi_np${chui_snap_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_snap_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_snapshot_collective_protocol_mpi> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(integration_snapshot_collective_protocol_mpi_np${chui_snap_np}
+          PROPERTIES PROCESSORS ${chui_snap_np} TIMEOUT 180
+                     LABELS "mpi;hdf5;parallel_hdf5;snapshot;io;integration")
+      endforeach()
+    endif()
 
     add_executable(test_integration_distributed_ic_reader_mpi
       tests/integration/test_distributed_ic_reader_mpi.cpp)

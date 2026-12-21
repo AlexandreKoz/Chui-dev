@@ -70,6 +70,21 @@ void MhdPrimitivePatch::resize(std::size_t patch_nx, std::size_t patch_ny,
       lane->resize(count, 0.0);
     }
   }
+  // Pass 19: an enabled particle-closure lane follows the padded extent.
+  if (!inverse_mu_amu.empty() && inverse_mu_amu.size() != count) {
+    inverse_mu_amu.resize(count, 0.0);
+  }
+}
+
+void MhdPrimitivePatch::enableParticleClosureLane(bool enabled) {
+  const std::size_t count = enabled ? px * py * pz : 0U;
+  if (inverse_mu_amu.size() != count) {
+    if (count == 0U) {
+      MhdDoubleArray().swap(inverse_mu_amu);  // release the capacity
+    } else {
+      inverse_mu_amu.resize(count, 0.0);
+    }
+  }
 }
 
 bool MhdPrimitivePatch::contains(const MhdIndex3& c) const noexcept {
@@ -118,7 +133,8 @@ void MhdPrimitivePatch::store(const MhdIndex3& c, const MhdPrimitiveState& state
 std::uint64_t MhdPrimitivePatch::ownedCapacityBytes() const noexcept {
   return rho.ownedCapacityBytes() + vx.ownedCapacityBytes() + vy.ownedCapacityBytes() +
       vz.ownedCapacityBytes() + pressure.ownedCapacityBytes() + bx.ownedCapacityBytes() +
-      by.ownedCapacityBytes() + bz.ownedCapacityBytes() + metal.ownedCapacityBytes();
+      by.ownedCapacityBytes() + bz.ownedCapacityBytes() + metal.ownedCapacityBytes() +
+      inverse_mu_amu.ownedCapacityBytes();
 }
 
 // ---------------------------------------------------------------------------

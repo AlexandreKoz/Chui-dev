@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -577,19 +578,82 @@ struct ModuleParticleSidecarPayload {
   std::vector<std::byte> payload;
 };
 
+namespace detail {
+// Pass 18C1 (R18-02): every allocation of the module-sidecar registry
+// STRUCTURE (bucket arrays, map nodes, node keys, validation scratch) goes
+// through this stateless allocator. While a
+// ModuleSidecarRegistry::StructuralGrowthLimit is active on the calling
+// thread, a request that would exceed the admitted bytes throws
+// MemoryAdmissionError BEFORE operator new is called, so the admission is
+// enforced rather than checked after the fact. Without an active limit the
+// allocator is plain operator new/delete (legacy callers are unchanged).
+[[nodiscard]] void* allocateModuleSidecarRegistryStorage(std::size_t bytes, std::size_t alignment);
+void deallocateModuleSidecarRegistryStorage(void* pointer, std::size_t bytes, std::size_t alignment) noexcept;
+
+template <class T>
+struct ModuleSidecarRegistryAllocator {
+  using value_type = T;
+  using is_always_equal = std::true_type;
+  using propagate_on_container_move_assignment = std::true_type;
+  using propagate_on_container_swap = std::true_type;
+  ModuleSidecarRegistryAllocator() noexcept = default;
+  template <class U>
+  ModuleSidecarRegistryAllocator(const ModuleSidecarRegistryAllocator<U>&) noexcept {}
+  [[nodiscard]] T* allocate(std::size_t count) {
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) throw std::bad_array_new_length();
+    return static_cast<T*>(allocateModuleSidecarRegistryStorage(count * sizeof(T), alignof(T)));
+  }
+  void deallocate(T* pointer, std::size_t count) noexcept {
+    deallocateModuleSidecarRegistryStorage(pointer, count * sizeof(T), alignof(T));
+  }
+  template <class U>
+  friend bool operator==(const ModuleSidecarRegistryAllocator&, const ModuleSidecarRegistryAllocator<U>&) noexcept {
+    return true;
+  }
+};
+}  // namespace detail
+
 class ModuleSidecarRegistry {
  private:
+  template <class T>
+  using StructureAllocator = detail::ModuleSidecarRegistryAllocator<T>;
+  using Key = std::basic_string<char, std::char_traits<char>, StructureAllocator<char>>;
   // Pass 09 (M08-02): transparent hashing so find/erase never construct a
-  // temporary std::string (no allocation before a transactional lease).
+  // temporary key (no allocation before a transactional lease).
   struct TransparentStringHash {
     using is_transparent = void;
     [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
       return std::hash<std::string_view>{}(value);
     }
   };
-  using BlockMap = std::unordered_map<std::string, ModuleSidecarBlock, TransparentStringHash, std::equal_to<>>;
+  using BlockMap = std::unordered_map<Key, ModuleSidecarBlock, TransparentStringHash, std::equal_to<>,
+                                      StructureAllocator<std::pair<const Key, ModuleSidecarBlock>>>;
 
  public:
+  // Pass 18C1 (R18-02): RAII admission window for registry structure
+  // growth on the calling thread. Every structure allocation made while it
+  // is alive is charged against `admitted_bytes` (monotonically: frees do
+  // not refund) and a request that would exceed it throws
+  // MemoryAdmissionError before any memory is obtained. Callers hold a
+  // governor lease of at least `admitted_bytes` for the whole lifetime of
+  // the storage it admits. Limits do not nest (std::logic_error).
+  class StructuralGrowthLimit {
+   public:
+    explicit StructuralGrowthLimit(std::uint64_t admitted_bytes);
+    ~StructuralGrowthLimit() noexcept;
+    StructuralGrowthLimit(const StructuralGrowthLimit&) = delete;
+    StructuralGrowthLimit& operator=(const StructuralGrowthLimit&) = delete;
+    StructuralGrowthLimit(StructuralGrowthLimit&&) = delete;
+    StructuralGrowthLimit& operator=(StructuralGrowthLimit&&) = delete;
+    [[nodiscard]] std::uint64_t admittedBytes() const noexcept { return m_admitted_bytes; }
+    [[nodiscard]] std::uint64_t chargedBytes() const noexcept { return m_charged_bytes; }
+
+   private:
+    friend void* detail::allocateModuleSidecarRegistryStorage(std::size_t, std::size_t);
+    std::uint64_t m_admitted_bytes = 0U;
+    std::uint64_t m_charged_bytes = 0U;
+  };
+
   // Insert or replace sidecar payload for a module.
   void upsert(ModuleSidecarBlock block);
   void clear() noexcept;
@@ -600,16 +664,19 @@ class ModuleSidecarRegistry {
   [[nodiscard]] std::size_t size() const noexcept;
   [[nodiscard]] std::vector<const ModuleSidecarBlock*> blocksSortedByName() const;
 
-  // Pass 03 (E03): two-phase publication of one module block. prepare()
-  // performs EVERY fallible step (validation, bucket-table reservation and,
-  // for a module not yet present, construction of the map node) without
-  // changing any visible block; publish() installs the staged block with no
-  // allocation, validation or throw (swap into the existing slot, or
-  // node-handle insertion into the pre-reserved bucket table). A prepared
-  // block must be published or discarded before any other mutation of this
-  // registry (insertion between the two would invalidate the reservation);
-  // publish() verifies the binding and the slot state with noexcept checks
-  // and terminates on a contract violation instead of publishing partially.
+  // Pass 03 (E03) / Pass 18C1 (R18-02): two-phase publication of one module
+  // block. prepare() performs EVERY fallible step (validation and, for a
+  // module not yet present, construction of the map node AND of a PRIVATE
+  // replacement bucket table sized for size()+1) without changing any
+  // visible block and without touching the live table: a discarded prepared
+  // block therefore leaves no retained growth in the live registry.
+  // publish() installs the staged block with no allocation, validation or
+  // throw (swap into the existing slot; or relink every live node into the
+  // pre-sized private table, insert the staged node, and swap the tables).
+  // A prepared block must be published or discarded before any other
+  // insertion into this registry; publish() verifies the binding and the
+  // slot state with noexcept checks and terminates on a contract violation
+  // instead of publishing partially. Element addresses are preserved.
   class PreparedBlock {
    public:
     PreparedBlock() = default;
@@ -619,36 +686,58 @@ class ModuleSidecarRegistry {
     PreparedBlock& operator=(const PreparedBlock&) = delete;
     [[nodiscard]] bool valid() const noexcept { return m_owner != nullptr; }
     [[nodiscard]] std::uint64_t ownedPayloadBytes() const;
-    // Structural bytes (node + heap node key) publish() adds to the
-    // registry's structuralOwnedBytes(); zero for an existing module.
+    // Exact change of the owner's structuralOwnedBytes() caused by
+    // publish(): replacement bucket heap minus the live bucket heap at
+    // prepare (the replacement is never smaller) plus the node and its heap
+    // key. Zero for an existing module.
     [[nodiscard]] std::uint64_t structuralBytesOnPublish() const noexcept;
+    // Physical structure bytes this prepared block holds privately until it
+    // is published or destroyed (replacement bucket heap, node, heap key).
+    [[nodiscard]] std::uint64_t privateStructuralBytes() const noexcept;
 
    private:
     friend class ModuleSidecarRegistry;
     const ModuleSidecarRegistry* m_owner = nullptr;
     bool m_existing = false;
     std::size_t m_size_at_prepare = 0U;
+    std::size_t m_owner_bucket_count_at_prepare = 0U;
     ModuleSidecarBlock m_block;   // existing module: swapped into the slot
     BlockMap::node_type m_node;   // new module: inserted as a node
+    BlockMap m_replacement;       // new module: private pre-sized table
   };
+  // Legacy entry: structure allocations are charged to the caller's active
+  // StructuralGrowthLimit, if any, and are otherwise unbounded.
   [[nodiscard]] PreparedBlock prepare(ModuleSidecarBlock block);
+  // Pass 18C1 (R18-02): enforced entry. Every structure allocation of this
+  // prepare (validation scratch, replacement table, node, key) is admitted
+  // against `admitted_structural_bytes` before it is made; exceeding it
+  // throws MemoryAdmissionError with the live registry unchanged.
+  [[nodiscard]] PreparedBlock prepare(ModuleSidecarBlock block, std::uint64_t admitted_structural_bytes);
   void publish(PreparedBlock& prepared) noexcept;
+  // Pass 18C1: moves a block out of this registry (node extraction; no
+  // allocation). Returns std::nullopt when the module is absent. Used to
+  // hand a private candidate's controller block to the live registry
+  // without a second copy of its payload.
+  [[nodiscard]] std::optional<ModuleSidecarBlock> take(std::string_view module_name) noexcept;
 
   // Pass 17A1 (M16-05/M16-06): retained heap of the registry structure
   // itself (bucket array when heap-allocated, one node per block modelled as
   // value_type plus two links, heap node-key strings; the block's own
   // payload/rows are reported per block). Accounted by
-  // collectSimulationMemoryReport as "module_sidecar.registry_structure", so
-  // bucket growth retained after a rejected prepare() is measured truth.
+  // collectSimulationMemoryReport as "module_sidecar.registry_structure".
   [[nodiscard]] std::uint64_t structuralOwnedBytes() const noexcept;
-  // Upper bound of the transient structural heap prepare() of a block named
-  // `module_name` can hold at once: old + new bucket arrays during the
-  // rehash, the staged node and its key/name strings. Zero for an existing
-  // module (prepare then allocates nothing in the registry). Callers lease
-  // this BEFORE prepare() and verify with checkPreparedStructuralGrowth().
+  // Pass 18C1: admission bytes for prepare() of a block named `module_name`
+  // that is not particle-indexed: the private replacement bucket array
+  // (3x the needed count plus 16 slots, covering any conforming growth
+  // policy), the node and its key. Zero for an existing module. Enforced by
+  // prepare(block, admitted) through the bounded structure allocator.
   [[nodiscard]] std::uint64_t insertionStructuralBoundBytes(std::string_view module_name) const noexcept;
+  // insertionStructuralBoundBytes(block.module_name) plus the bounded
+  // duplicate-ID validation scratch of a particle-indexed block.
+  [[nodiscard]] std::uint64_t structuralAdmissionBytes(const ModuleSidecarBlock& block) const noexcept;
   // Throws MemoryAdmissionError when the structure retained after prepare()
-  // grew by more than `admitted_growth_bytes` relative to `structural_before`.
+  // grew by more than `admitted_growth_bytes` relative to `structural_before`
+  // (verification only; since 18C1 prepare() never grows the live table).
   void checkPreparedStructuralGrowth(std::uint64_t structural_before,
                                      std::uint64_t admitted_growth_bytes) const;
 

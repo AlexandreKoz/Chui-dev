@@ -26,6 +26,7 @@
 #include "cosmosim/io/io_contract.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/physics/effective_multiphase_ism.hpp"
+#include "io/internal/collective_hdf5_protocol.hpp"
 #include "io/internal/snapshot_conversion.hpp"
 #include "io/internal/snapshot_field_contract.hpp"
 #include "io/internal/snapshot_readiness.hpp"
@@ -149,35 +150,38 @@ class Hdf5Handle {
 
   [[nodiscard]] hid_t get() const { return m_handle; }
   [[nodiscard]] bool valid() const { return m_handle >= 0; }
-  // Pass 17B (M16-08): explicit file close whose status the collective
-  // writer agrees across ranks (the destructor path cannot report it).
-  [[nodiscard]] herr_t closeFileChecked() {
+  // Pass 18C3 (R18-07): explicit checked close of any CHUI-owned HDF5 object;
+  // the collective writer agrees its status. After a collective divergence
+  // the identifier is dropped instead (no collective close is issued).
+  [[nodiscard]] herr_t closeChecked() {
     if (m_handle < 0) return 0;
-    const herr_t status = H5Fclose(m_handle);
+    const hid_t handle = m_handle;
     m_handle = -1;
-    return status;
+    if (internal::collectiveHdf5HandlesAbandoned()) return 0;
+    return closeIdentifier(handle);
   }
+  [[nodiscard]] herr_t closeFileChecked() { return closeChecked(); }
 
  private:
+  [[nodiscard]] static herr_t closeIdentifier(hid_t handle) {
+    switch (H5Iget_type(handle)) {
+      case H5I_FILE: return H5Fclose(handle);
+      case H5I_GROUP: return H5Gclose(handle);
+      case H5I_DATASET: return H5Dclose(handle);
+      case H5I_DATASPACE: return H5Sclose(handle);
+      case H5I_ATTR: return H5Aclose(handle);
+      case H5I_DATATYPE: return H5Tclose(handle);
+      case H5I_GENPROP_LST: return H5Pclose(handle);
+      default: return -1;
+    }
+  }
   void close() {
     if (m_handle >= 0) {
-      const H5I_type_t type = H5Iget_type(m_handle);
-      if (type == H5I_FILE) {
-        H5Fclose(m_handle);
-      } else if (type == H5I_GROUP) {
-        H5Gclose(m_handle);
-      } else if (type == H5I_DATASET) {
-        H5Dclose(m_handle);
-      } else if (type == H5I_DATASPACE) {
-        H5Sclose(m_handle);
-      } else if (type == H5I_ATTR) {
-        H5Aclose(m_handle);
-      } else if (type == H5I_DATATYPE) {
-        H5Tclose(m_handle);
-      } else if (type == H5I_GENPROP_LST) {
-        H5Pclose(m_handle);
-      }
+      const hid_t handle = m_handle;
       m_handle = -1;
+      if (!internal::collectiveHdf5HandlesAbandoned()) {
+        static_cast<void>(closeIdentifier(handle));
+      }
     }
   }
 
@@ -191,77 +195,6 @@ class Hdf5Handle {
 [[nodiscard]] bool hdf5AttributeExists(hid_t location, const std::string& key) {
   const htri_t exists = H5Aexists(location, key.c_str());
   return exists > 0;
-}
-
-void writeScalarStringAttribute(hid_t location, const std::string& key, std::string_view value) {
-  if (static_cast<std::uint64_t>(value.size()) > g_snapshot_max_attribute_bytes) {
-    throw std::length_error("snapshot string attribute exceeds max_attribute_bytes: " + key);
-  }
-  Hdf5Handle scalar_space(H5Screate(H5S_SCALAR));
-  if (!scalar_space.valid()) {
-    throw std::runtime_error("failed to allocate scalar dataspace for attribute: " + key);
-  }
-
-  Hdf5Handle string_type(H5Tcopy(H5T_C_S1));
-  if (!string_type.valid()) {
-    throw std::runtime_error("failed to allocate HDF5 string datatype");
-  }
-  // HDF5 1.10 stores large fixed-width string attributes in the object header
-  // and can fail with "object header message is too large" for runtime
-  // provenance blobs.  Variable-length scalar strings keep the attribute
-  // metadata small while preserving the same logical schema.  The reader
-  // already accepts both fixed-width and variable-length HDF5 strings.
-  constexpr std::size_t k_variable_string_threshold = 4096U;
-  const bool variable_length = value.size() >= k_variable_string_threshold;
-  if (variable_length) {
-    if (H5Tset_size(string_type.get(), H5T_VARIABLE) < 0) {
-      throw std::runtime_error("failed to configure variable-length HDF5 string datatype");
-    }
-  } else if (H5Tset_size(
-                 string_type.get(),
-                 std::max<std::size_t>(std::size_t{1}, value.size() + 1)) < 0 ||
-             H5Tset_strpad(string_type.get(), H5T_STR_NULLTERM) < 0) {
-    throw std::runtime_error("failed to configure HDF5 string datatype");
-  }
-
-  Hdf5Handle attr(H5Acreate2(location, key.c_str(), string_type.get(), scalar_space.get(), H5P_DEFAULT, H5P_DEFAULT));
-  if (!attr.valid()) {
-    throw std::runtime_error("failed to create attribute: " + key);
-  }
-
-  std::string local(value);
-  if (variable_length) {
-    const char* raw = local.c_str();
-    if (H5Awrite(attr.get(), string_type.get(), &raw) < 0) {
-      throw std::runtime_error("failed to write variable string attribute: " + key);
-    }
-  } else if (H5Awrite(attr.get(), string_type.get(), local.c_str()) < 0) {
-    throw std::runtime_error("failed to write attribute: " + key);
-  }
-}
-
-void writeScalarDoubleAttribute(hid_t location, const std::string& key, double value) {
-  Hdf5Handle scalar_space(H5Screate(H5S_SCALAR));
-  Hdf5Handle attr(H5Acreate2(location, key.c_str(), H5T_IEEE_F64LE, scalar_space.get(), H5P_DEFAULT, H5P_DEFAULT));
-  if (!attr.valid() || H5Awrite(attr.get(), H5T_NATIVE_DOUBLE, &value) < 0) {
-    throw std::runtime_error("failed to write double attribute: " + key);
-  }
-}
-
-void writeScalarUint32Attribute(hid_t location, const std::string& key, std::uint32_t value) {
-  Hdf5Handle scalar_space(H5Screate(H5S_SCALAR));
-  Hdf5Handle attr(H5Acreate2(location, key.c_str(), H5T_STD_U32LE, scalar_space.get(), H5P_DEFAULT, H5P_DEFAULT));
-  if (!attr.valid() || H5Awrite(attr.get(), H5T_NATIVE_UINT32, &value) < 0) {
-    throw std::runtime_error("failed to write uint32 attribute: " + key);
-  }
-}
-
-void writeScalarUint64Attribute(hid_t location, const std::string& key, std::uint64_t value) {
-  Hdf5Handle scalar_space(H5Screate(H5S_SCALAR));
-  Hdf5Handle attr(H5Acreate2(location, key.c_str(), H5T_STD_U64LE, scalar_space.get(), H5P_DEFAULT, H5P_DEFAULT));
-  if (!attr.valid() || H5Awrite(attr.get(), H5T_NATIVE_UINT64, &value) < 0) {
-    throw std::runtime_error("failed to write uint64 attribute: " + key);
-  }
 }
 
 [[nodiscard]] const char* metalSpeciesModeLabel(core::MetalSpeciesMode mode) {
@@ -293,94 +226,6 @@ void writeScalarUint64Attribute(hid_t location, const std::string& key, std::uin
       return "rkl2";
   }
   throw std::logic_error("unhandled metal diffusion integrator");
-}
-
-void writeHeaderArrays(
-    hid_t header_group,
-    const std::array<std::uint64_t, 6>& local_part_count,
-    const std::array<std::uint64_t, 6>& global_part_count,
-    const std::array<double, 6>& mass_table,
-    const core::SimulationConfig& config,
-    const core::SimulationState& state,
-    const SnapshotSetMemberInfo& member,
-    const internal::SnapshotConversionContext& conversion) {
-  std::array<std::uint32_t, 6> local_low{};
-  std::array<std::uint32_t, 6> global_low{};
-  std::array<std::uint32_t, 6> global_high{};
-  for (std::size_t i = 0; i < local_part_count.size(); ++i) {
-    if (local_part_count[i] > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
-      throw std::runtime_error(
-          "snapshot writer: one file cannot contain more than UINT32_MAX rows per PartType; "
-          "increase NumFilesPerSnapshot / repartition the output set");
-    }
-    local_low[i] = static_cast<std::uint32_t>(local_part_count[i]);
-    global_low[i] = static_cast<std::uint32_t>(global_part_count[i] & 0xffffffffULL);
-    global_high[i] = static_cast<std::uint32_t>(global_part_count[i] >> 32U);
-  }
-
-  hsize_t vector_dims[1] = {6};
-  Hdf5Handle vector_space(H5Screate_simple(1, vector_dims, nullptr));
-  if (!vector_space.valid()) {
-    throw std::runtime_error("failed to create vector dataspace for Header attributes");
-  }
-
-  Hdf5Handle attr_num_this(
-      H5Acreate2(header_group, "NumPart_ThisFile", H5T_STD_U32LE, vector_space.get(), H5P_DEFAULT, H5P_DEFAULT));
-  Hdf5Handle attr_num_total(
-      H5Acreate2(header_group, "NumPart_Total", H5T_STD_U32LE, vector_space.get(), H5P_DEFAULT, H5P_DEFAULT));
-  Hdf5Handle attr_num_total_high(H5Acreate2(
-      header_group, "NumPart_Total_HighWord", H5T_STD_U32LE, vector_space.get(), H5P_DEFAULT, H5P_DEFAULT));
-  Hdf5Handle attr_mass(
-      H5Acreate2(header_group, "MassTable", H5T_IEEE_F64LE, vector_space.get(), H5P_DEFAULT, H5P_DEFAULT));
-
-  if (!attr_num_this.valid() || H5Awrite(attr_num_this.get(), H5T_NATIVE_UINT32, local_low.data()) < 0 ||
-      !attr_num_total.valid() || H5Awrite(attr_num_total.get(), H5T_NATIVE_UINT32, global_low.data()) < 0 ||
-      !attr_num_total_high.valid() || H5Awrite(attr_num_total_high.get(), H5T_NATIVE_UINT32, global_high.data()) < 0 ||
-      !attr_mass.valid() || H5Awrite(attr_mass.get(), H5T_NATIVE_DOUBLE, mass_table.data()) < 0) {
-    throw std::runtime_error("failed to write required Header vector attributes");
-  }
-
-  writeScalarDoubleAttribute(header_group, "Time", state.metadata.scale_factor);
-  writeScalarDoubleAttribute(header_group, "Redshift", (1.0 / state.metadata.scale_factor) - 1.0);
-  writeScalarDoubleAttribute(
-      header_group, "BoxSize",
-      conversion.boxSizeMpcToStored(config.cosmology.box_size_mpc_comoving));
-
-  // CHUI extensions preserve the exact axis-aware box in physical Mpc/h-independent
-  // semantic metadata while the canonical BoxSize follows the selected export dialect.
-  writeScalarDoubleAttribute(header_group, "CHUIBoxSizeX_MpcComoving", config.cosmology.box_size_x_mpc_comoving);
-  writeScalarDoubleAttribute(header_group, "CHUIBoxSizeY_MpcComoving", config.cosmology.box_size_y_mpc_comoving);
-  writeScalarDoubleAttribute(header_group, "CHUIBoxSizeZ_MpcComoving", config.cosmology.box_size_z_mpc_comoving);
-  {
-    const std::array<double, 3> box_size_vec = {
-        config.cosmology.box_size_x_mpc_comoving,
-        config.cosmology.box_size_y_mpc_comoving,
-        config.cosmology.box_size_z_mpc_comoving};
-    hsize_t dims[1] = {3};
-    Hdf5Handle vec_space(H5Screate_simple(1, dims, nullptr));
-    Hdf5Handle vec_attr(H5Acreate2(
-        header_group, "CHUIBoxSizeVec_MpcComoving", H5T_IEEE_F64LE,
-        vec_space.get(), H5P_DEFAULT, H5P_DEFAULT));
-    if (!vec_space.valid() || !vec_attr.valid() ||
-        H5Awrite(vec_attr.get(), H5T_NATIVE_DOUBLE, box_size_vec.data()) < 0) {
-      throw std::runtime_error("failed to write axis-aware BoxSize header attributes");
-    }
-  }
-  writeScalarDoubleAttribute(header_group, "Omega0", config.cosmology.omega_matter);
-  writeScalarDoubleAttribute(header_group, "OmegaLambda", config.cosmology.omega_lambda);
-  writeScalarDoubleAttribute(header_group, "OmegaBaryon", config.cosmology.omega_baryon);
-  writeScalarDoubleAttribute(header_group, "HubbleParam", config.cosmology.hubble_param);
-
-  writeScalarUint32Attribute(header_group, "NumFilesPerSnapshot", member.num_files_per_snapshot);
-  writeScalarUint32Attribute(header_group, "CHUISnapshotMemberIndex", member.member_index);
-  if (!member.generation_id.empty()) {
-    writeScalarStringAttribute(header_group, "CHUISnapshotGenerationID", member.generation_id);
-  }
-  writeScalarUint32Attribute(header_group, "Flag_Sfr", config.physics.enable_star_formation ? 1u : 0u);
-  writeScalarUint32Attribute(header_group, "Flag_Cooling", config.physics.enable_cooling ? 1u : 0u);
-  writeScalarUint32Attribute(header_group, "Flag_StellarAge", 1u);
-  writeScalarUint32Attribute(header_group, "Flag_Metals", 1u);
-  writeScalarUint32Attribute(header_group, "Flag_Feedback", config.physics.enable_feedback ? 1u : 0u);
 }
 
 Hdf5Handle createDatasetProperties(std::size_t element_count, std::size_t element_width, const SnapshotIoPolicy& policy) {
@@ -416,41 +261,307 @@ struct StreamingDataset {
   std::size_t width = 1;
 };
 
-[[nodiscard]] StreamingDataset createStreamingDataset(
-    hid_t group,
-    std::string_view name,
-    hid_t file_type,
-    std::size_t rows,
-    std::size_t width,
-    const SnapshotIoPolicy& policy) {
-  // CHUI Part 3: any positive width (composition lanes are [N, lanes]).
-  if (rows == 0 || width == 0) {
-    throw std::invalid_argument("invalid streaming dataset shape");
+// Pass 18C3 (R18-07, M16-08, M07-03, M12-04): every metadata operation of the
+// science snapshot (attributes, groups, datasets, links, closes) goes through
+// one CollectiveHdf5Protocol. For a collective single file each operation is
+//   prepare (local: name/value copies, datatype, dataspace, properties;
+//            agreed with a descriptor of kind + name + metadata + value)
+//   -> one matched HDF5 call (status agreed; divergence is terminal)
+// so no rank can skip, reorder or alter a collective metadata operation, and
+// an attribute value that differs across ranks is refused before the write.
+// For serial and rank-local files the same code executes directly.
+class SnapshotMetadataWriter {
+ public:
+  explicit SnapshotMetadataWriter(internal::CollectiveHdf5Protocol& protocol) : m_protocol(protocol) {}
+
+  [[nodiscard]] internal::CollectiveHdf5Protocol& protocol() noexcept { return m_protocol; }
+
+  void string(hid_t location, std::string_view key, std::string_view value) {
+    const std::uint64_t descriptor = internal::collectiveDescriptorMix(
+        internal::collectiveDescriptorMix(
+            internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "attribute.string"), key),
+        value);
+    // HDF5 1.10 stores large fixed-width string attributes in the object
+    // header and can fail with "object header message is too large" for
+    // runtime provenance blobs. Variable-length scalar strings keep the
+    // attribute metadata small while preserving the same logical schema; the
+    // reader accepts both fixed-width and variable-length HDF5 strings.
+    constexpr std::size_t k_variable_string_threshold = 4096U;
+    const bool variable_length = value.size() >= k_variable_string_threshold;
+    Hdf5Handle space;
+    Hdf5Handle type;
+    Hdf5Handle attribute;
+    m_protocol.prepare("snapshot_attribute_preparation", key, descriptor, [&]() {
+      if (static_cast<std::uint64_t>(value.size()) > g_snapshot_max_attribute_bytes) {
+        throw std::length_error("snapshot string attribute exceeds max_attribute_bytes: " + std::string(key));
+      }
+      m_key.assign(key.data(), key.size());
+      m_value.assign(value.data(), value.size());
+      space = Hdf5Handle(H5Screate(H5S_SCALAR));
+      if (!space.valid()) {
+        throw std::runtime_error("failed to allocate scalar dataspace for attribute: " + m_key);
+      }
+      type = Hdf5Handle(H5Tcopy(H5T_C_S1));
+      if (!type.valid()) throw std::runtime_error("failed to allocate HDF5 string datatype");
+      if (variable_length) {
+        if (H5Tset_size(type.get(), H5T_VARIABLE) < 0) {
+          throw std::runtime_error("failed to configure variable-length HDF5 string datatype");
+        }
+      } else if (H5Tset_size(type.get(), std::max<std::size_t>(std::size_t{1}, m_value.size() + 1U)) < 0 ||
+                 H5Tset_strpad(type.get(), H5T_STR_NULLTERM) < 0) {
+        throw std::runtime_error("failed to configure HDF5 string datatype");
+      }
+    });
+    m_protocol.call("snapshot_attribute_create", key, descriptor, [&]() {
+      attribute = Hdf5Handle(H5Acreate2(location, m_key.c_str(), type.get(), space.get(), H5P_DEFAULT, H5P_DEFAULT));
+      return attribute.valid() ? 0 : -1;
+    });
+    m_protocol.call("snapshot_attribute_write", key, descriptor, [&]() {
+      if (variable_length) {
+        const char* raw = m_value.c_str();
+        return static_cast<int>(H5Awrite(attribute.get(), type.get(), &raw));
+      }
+      return static_cast<int>(H5Awrite(attribute.get(), type.get(), m_value.c_str()));
+    });
+    m_protocol.call("snapshot_attribute_close", key, descriptor, [&]() { return attribute.closeChecked(); });
   }
-  Hdf5Handle properties = createDatasetProperties(rows, width, policy);
-  Hdf5Handle dataspace;
-  if (width == 1) {
-    hsize_t dims[1] = {static_cast<hsize_t>(rows)};
-    dataspace = Hdf5Handle(H5Screate_simple(1, dims, nullptr));
-  } else {
-    hsize_t dims[2] = {static_cast<hsize_t>(rows), static_cast<hsize_t>(width)};
-    dataspace = Hdf5Handle(H5Screate_simple(2, dims, nullptr));
+
+  void float64(hid_t location, std::string_view key, double value) {
+    scalar(location, key, H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, &value, sizeof(value), "attribute.f64");
   }
-  if (!dataspace.valid()) {
-    throw std::runtime_error("failed to create streaming dataspace for " + std::string(name));
+  void uint32(hid_t location, std::string_view key, std::uint32_t value) {
+    scalar(location, key, H5T_STD_U32LE, H5T_NATIVE_UINT32, &value, sizeof(value), "attribute.u32");
   }
-  StreamingDataset result;
-  result.width = width;
-  result.handle = Hdf5Handle(H5Dcreate2(
-      group, std::string(name).c_str(), file_type, dataspace.get(), H5P_DEFAULT,
-      properties.get(), H5P_DEFAULT));
-  if (!result.handle.valid()) {
-    throw std::runtime_error("failed to create streaming dataset: " + std::string(name));
+  void uint64(hid_t location, std::string_view key, std::uint64_t value) {
+    scalar(location, key, H5T_STD_U64LE, H5T_NATIVE_UINT64, &value, sizeof(value), "attribute.u64");
   }
-  return result;
+
+  // Rank-1 numeric attribute of `count` elements.
+  void vector(hid_t location, std::string_view key, hid_t file_type, hid_t memory_type, const void* values,
+              std::size_t count, std::size_t element_bytes) {
+    std::uint64_t descriptor = internal::collectiveDescriptorMix(
+        internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "attribute.vector"), key);
+    descriptor = internal::collectiveDescriptorMix(descriptor, values, count * element_bytes);
+    Hdf5Handle space;
+    Hdf5Handle attribute;
+    m_protocol.prepare("snapshot_attribute_preparation", key, descriptor, [&]() {
+      m_key.assign(key.data(), key.size());
+      const hsize_t dims[1] = {static_cast<hsize_t>(count)};
+      space = Hdf5Handle(H5Screate_simple(1, dims, nullptr));
+      if (!space.valid()) throw std::runtime_error("failed to create vector dataspace for attribute " + m_key);
+    });
+    m_protocol.call("snapshot_attribute_create", key, descriptor, [&]() {
+      attribute = Hdf5Handle(H5Acreate2(location, m_key.c_str(), file_type, space.get(), H5P_DEFAULT, H5P_DEFAULT));
+      return attribute.valid() ? 0 : -1;
+    });
+    m_protocol.call("snapshot_attribute_write", key, descriptor,
+                    [&]() { return static_cast<int>(H5Awrite(attribute.get(), memory_type, values)); });
+    m_protocol.call("snapshot_attribute_close", key, descriptor, [&]() { return attribute.closeChecked(); });
+  }
+
+  [[nodiscard]] Hdf5Handle group(hid_t parent, std::string_view name) {
+    const std::uint64_t descriptor = internal::collectiveDescriptorMix(
+        internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "group"), name);
+    Hdf5Handle result;
+    m_protocol.prepare("snapshot_group_preparation", name, descriptor,
+                       [&]() { m_key.assign(name.data(), name.size()); });
+    m_protocol.call("snapshot_group_create", name, descriptor, [&]() {
+      result = Hdf5Handle(H5Gcreate2(parent, m_key.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+      return result.valid() ? 0 : -1;
+    });
+    return result;
+  }
+
+  // Creates `target` (an empty StreamingDataset) as a [rows x width] dataset.
+  // `close_order` (capacity reserved by the caller) records creation order
+  // for the deterministic checked closes at the end of the section.
+  void dataset(StreamingDataset& target, hid_t group_id, std::string_view name, hid_t file_type, std::size_t rows,
+               std::size_t width, const SnapshotIoPolicy& policy, std::vector<Hdf5Handle*>& close_order) {
+    datasetInto([&]() -> StreamingDataset& { return target; }, group_id, name, file_type, rows, width, policy,
+                close_order);
+  }
+
+  // As dataset(), with the target slot resolved (possibly allocated, e.g. a
+  // map node) inside the agreed local preparation.
+  template <typename Resolve>
+  void datasetInto(Resolve&& resolve, hid_t group_id, std::string_view name, hid_t file_type, std::size_t rows,
+                   std::size_t width, const SnapshotIoPolicy& policy, std::vector<Hdf5Handle*>& close_order) {
+    StreamingDataset* target_slot = nullptr;
+    std::uint64_t descriptor = internal::collectiveDescriptorMix(
+        internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "dataset"), name);
+    descriptor = internal::collectiveDescriptorMixU64(descriptor, rows);
+    descriptor = internal::collectiveDescriptorMixU64(descriptor, width);
+    descriptor = internal::collectiveDescriptorMixU64(descriptor, policy.chunk_particle_count);
+    descriptor = internal::collectiveDescriptorMixU64(descriptor, policy.enable_compression ? 1U + static_cast<std::uint64_t>(policy.compression_level) : 0U);
+    Hdf5Handle properties;
+    Hdf5Handle dataspace;
+    m_protocol.prepare("snapshot_dataset_preparation", name, descriptor, [&]() {
+      // CHUI Part 3: any positive width (composition lanes are [N, lanes]).
+      if (rows == 0 || width == 0) throw std::invalid_argument("invalid streaming dataset shape");
+      if (close_order.size() >= close_order.capacity()) {
+        throw std::logic_error("snapshot dataset close-order capacity exhausted");
+      }
+      m_key.assign(name.data(), name.size());
+      properties = createDatasetProperties(rows, width, policy);
+      if (width == 1) {
+        const hsize_t dims[1] = {static_cast<hsize_t>(rows)};
+        dataspace = Hdf5Handle(H5Screate_simple(1, dims, nullptr));
+      } else {
+        const hsize_t dims[2] = {static_cast<hsize_t>(rows), static_cast<hsize_t>(width)};
+        dataspace = Hdf5Handle(H5Screate_simple(2, dims, nullptr));
+      }
+      if (!dataspace.valid()) throw std::runtime_error("failed to create streaming dataspace for " + m_key);
+      target_slot = &resolve();
+      target_slot->width = width;
+    });
+    m_protocol.call("snapshot_dataset_create", name, descriptor, [&]() {
+      target_slot->handle = Hdf5Handle(H5Dcreate2(group_id, m_key.c_str(), file_type, dataspace.get(),
+                                                  H5P_DEFAULT, properties.get(), H5P_DEFAULT));
+      if (!target_slot->handle.valid()) return -1;
+      close_order.push_back(&target_slot->handle);  // capacity verified in prepare: no allocation
+      return 0;
+    });
+  }
+
+  void hardLink(hid_t file, std::string_view target_path, std::string_view alias_path) {
+    std::uint64_t descriptor = internal::collectiveDescriptorMix(
+        internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "link"), target_path);
+    descriptor = internal::collectiveDescriptorMix(descriptor, alias_path);
+    m_protocol.prepare("snapshot_link_preparation", alias_path, descriptor, [&]() {
+      m_key.assign(target_path.data(), target_path.size());
+      m_value.assign(alias_path.data(), alias_path.size());
+    });
+    m_protocol.call("snapshot_link_create", alias_path, descriptor, [&]() {
+      return static_cast<int>(H5Lcreate_hard(file, m_key.c_str(), file, m_value.c_str(), H5P_DEFAULT, H5P_DEFAULT));
+    });
+  }
+
+  // Deterministic checked close of one object (agreed status).
+  void close(Hdf5Handle& handle, std::string_view what) {
+    const std::uint64_t descriptor = internal::collectiveDescriptorMix(
+        internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "close"), what);
+    m_protocol.prepare("snapshot_close_preparation", what, descriptor, []() {});
+    m_protocol.call("snapshot_object_close", what, descriptor, [&]() { return handle.closeChecked(); });
+  }
+
+  // Closes `close_order` in reverse creation order (identical on every rank).
+  void closeAll(std::vector<Hdf5Handle*>& close_order, std::string_view what) {
+    for (auto it = close_order.rbegin(); it != close_order.rend(); ++it) {
+      close(**it, what);
+    }
+    close_order.clear();
+  }
+
+ private:
+  void scalar(hid_t location, std::string_view key, hid_t file_type, hid_t memory_type, const void* value,
+              std::size_t bytes, std::string_view kind) {
+    std::uint64_t descriptor = internal::collectiveDescriptorMix(
+        internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), kind), key);
+    descriptor = internal::collectiveDescriptorMix(descriptor, value, bytes);
+    Hdf5Handle space;
+    Hdf5Handle attribute;
+    m_protocol.prepare("snapshot_attribute_preparation", key, descriptor, [&]() {
+      m_key.assign(key.data(), key.size());
+      space = Hdf5Handle(H5Screate(H5S_SCALAR));
+      if (!space.valid()) throw std::runtime_error("failed to allocate scalar dataspace for attribute: " + m_key);
+    });
+    m_protocol.call("snapshot_attribute_create", key, descriptor, [&]() {
+      attribute = Hdf5Handle(H5Acreate2(location, m_key.c_str(), file_type, space.get(), H5P_DEFAULT, H5P_DEFAULT));
+      return attribute.valid() ? 0 : -1;
+    });
+    m_protocol.call("snapshot_attribute_write", key, descriptor,
+                    [&]() { return static_cast<int>(H5Awrite(attribute.get(), memory_type, value)); });
+    m_protocol.call("snapshot_attribute_close", key, descriptor, [&]() { return attribute.closeChecked(); });
+  }
+
+  internal::CollectiveHdf5Protocol& m_protocol;
+  std::string m_key;
+  std::string m_value;
+};
+
+void writeHeaderArrays(
+    SnapshotMetadataWriter& meta,
+    hid_t header_group,
+    const std::array<std::uint64_t, 6>& local_part_count,
+    const std::array<std::uint64_t, 6>& global_part_count,
+    const std::array<double, 6>& mass_table,
+    const core::SimulationConfig& config,
+    const core::SimulationState& state,
+    const SnapshotSetMemberInfo& member,
+    const internal::SnapshotConversionContext& conversion) {
+  std::array<std::uint32_t, 6> local_low{};
+  std::array<std::uint32_t, 6> global_low{};
+  std::array<std::uint32_t, 6> global_high{};
+  meta.protocol().prepare("snapshot_header_preparation", "Header counts",
+                          internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "header.counts"),
+                          [&]() {
+    for (std::size_t i = 0; i < local_part_count.size(); ++i) {
+      if (local_part_count[i] > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+        throw std::runtime_error(
+            "snapshot writer: one file cannot contain more than UINT32_MAX rows per PartType; "
+            "increase NumFilesPerSnapshot / repartition the output set");
+      }
+      local_low[i] = static_cast<std::uint32_t>(local_part_count[i]);
+      global_low[i] = static_cast<std::uint32_t>(global_part_count[i] & 0xffffffffULL);
+      global_high[i] = static_cast<std::uint32_t>(global_part_count[i] >> 32U);
+    }
+  });
+  meta.vector(header_group, "NumPart_ThisFile", H5T_STD_U32LE, H5T_NATIVE_UINT32, local_low.data(), 6U,
+              sizeof(std::uint32_t));
+  meta.vector(header_group, "NumPart_Total", H5T_STD_U32LE, H5T_NATIVE_UINT32, global_low.data(), 6U,
+              sizeof(std::uint32_t));
+  meta.vector(header_group, "NumPart_Total_HighWord", H5T_STD_U32LE, H5T_NATIVE_UINT32, global_high.data(), 6U,
+              sizeof(std::uint32_t));
+  meta.vector(header_group, "MassTable", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, mass_table.data(), 6U, sizeof(double));
+
+  meta.float64(header_group, "Time", state.metadata.scale_factor);
+  meta.float64(header_group, "Redshift", (1.0 / state.metadata.scale_factor) - 1.0);
+  meta.float64(header_group, "BoxSize", conversion.boxSizeMpcToStored(config.cosmology.box_size_mpc_comoving));
+
+  // CHUI extensions preserve the exact axis-aware box in physical Mpc/h-independent
+  // semantic metadata while the canonical BoxSize follows the selected export dialect.
+  meta.float64(header_group, "CHUIBoxSizeX_MpcComoving", config.cosmology.box_size_x_mpc_comoving);
+  meta.float64(header_group, "CHUIBoxSizeY_MpcComoving", config.cosmology.box_size_y_mpc_comoving);
+  meta.float64(header_group, "CHUIBoxSizeZ_MpcComoving", config.cosmology.box_size_z_mpc_comoving);
+  const std::array<double, 3> box_size_vec = {
+      config.cosmology.box_size_x_mpc_comoving,
+      config.cosmology.box_size_y_mpc_comoving,
+      config.cosmology.box_size_z_mpc_comoving};
+  meta.vector(header_group, "CHUIBoxSizeVec_MpcComoving", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, box_size_vec.data(),
+              3U, sizeof(double));
+  meta.float64(header_group, "Omega0", config.cosmology.omega_matter);
+  meta.float64(header_group, "OmegaLambda", config.cosmology.omega_lambda);
+  meta.float64(header_group, "OmegaBaryon", config.cosmology.omega_baryon);
+  meta.float64(header_group, "HubbleParam", config.cosmology.hubble_param);
+
+  meta.uint32(header_group, "NumFilesPerSnapshot", member.num_files_per_snapshot);
+  meta.uint32(header_group, "CHUISnapshotMemberIndex", member.member_index);
+  if (!member.generation_id.empty()) {
+    meta.string(header_group, "CHUISnapshotGenerationID", member.generation_id);
+  }
+  meta.uint32(header_group, "Flag_Sfr", config.physics.enable_star_formation ? 1u : 0u);
+  meta.uint32(header_group, "Flag_Cooling", config.physics.enable_cooling ? 1u : 0u);
+  meta.uint32(header_group, "Flag_StellarAge", 1u);
+  meta.uint32(header_group, "Flag_Metals", 1u);
+  meta.uint32(header_group, "Flag_Feedback", config.physics.enable_feedback ? 1u : 0u);
 }
 
+// Pass 18C3 (R18-08): measured, not estimated. peak_staging_bytes is the
+// governed high-water of the per-section chunk staging set (the lease that
+// covers it); logical_bytes_written is the exact payload of every hyperslab
+// write (rows x width x element size); chunk_write_count counts those writes.
+struct SnapshotWriteMetrics {
+  std::uint64_t peak_staging_bytes = 0;
+  std::uint64_t logical_bytes_written = 0;
+  std::uint64_t chunk_write_count = 0;
+
+  void observeStaging(std::uint64_t staging_bytes) noexcept {
+    peak_staging_bytes = std::max(peak_staging_bytes, staging_bytes);
+  }
+};
+
 void writeStreamingChunk(
+    SnapshotWriteMetrics& metrics,
     const StreamingDataset& dataset,
     hid_t native_type,
     const void* values,
@@ -483,19 +594,16 @@ void writeStreamingChunk(
       H5Dwrite(dataset.handle.get(), native_type, mem_space.get(), file_space.get(), H5P_DEFAULT, values) < 0) {
     throw std::runtime_error("failed to write streaming dataset chunk");
   }
+  metrics.logical_bytes_written = core::checkedMemoryBytesAdd(
+      metrics.logical_bytes_written,
+      core::checkedMemoryBytesMultiply(
+          static_cast<std::uint64_t>(row_count) * static_cast<std::uint64_t>(dataset.width),
+          static_cast<std::uint64_t>(H5Tget_size(native_type)), "snapshot chunk payload bytes"),
+      "snapshot logical bytes written");
+  ++metrics.chunk_write_count;
 }
 
-struct SnapshotWriteMetrics {
-  std::uint64_t peak_staging_bytes = 0;
-  std::uint64_t logical_bytes_written = 0;
-  std::uint64_t chunk_write_count = 0;
 
-  void observe(std::uint64_t staging_bytes, std::uint64_t logical_bytes) {
-    peak_staging_bytes = std::max(peak_staging_bytes, staging_bytes);
-    logical_bytes_written += logical_bytes;
-    ++chunk_write_count;
-  }
-};
 
 void validateDatasetShape(
     hid_t dataset,
@@ -1124,29 +1232,76 @@ void writeScienceSnapshotHdf5(
   static_cast<void>(policy);
   throw std::runtime_error("COSMOSIM_ENABLE_HDF5=OFF: snapshot writer unavailable");
 #else
-  if (payload.state == nullptr || payload.config == nullptr) {
+  // Pass 18C3 (R18-07): the protocol (and its handle-abandonment scope) is
+  // declared before every HDF5 handle and staging object of this writer, so
+  // it outlives them. In a collective single file ALL local preparation below
+  // (validation, EOS/sampler, lookups, counts, conversions, member identity,
+  // path text, structural decisions) is one agreed preflight completed
+  // before the first collective operation; its digest of rank-uniform
+  // structural decisions is compared across ranks.
+  internal::CollectiveHdf5Protocol protocol(payload.collective_single_file);
+  SnapshotMetadataWriter meta(protocol);
+
+  const core::SimulationState* state_ptr = payload.state;
+  const core::SimulationConfig* config_ptr = payload.config;
+  std::optional<MhdSnapshotFieldSampler> mhd_sampler;
+  std::optional<physics::EffectiveMultiphaseEosTable> effective_eos_table;
+  std::optional<core::GovernedScratchArena> sidecar_lookup_arena;
+  std::optional<internal::SidecarRowLookup> star_row_by_particle;
+  std::optional<internal::SidecarRowLookup> tracer_row_by_particle;
+  std::optional<internal::SidecarRowLookup> black_hole_row_by_particle;
+  std::array<std::uint64_t, 6> count_by_type{};
+  std::array<double, 6> mass_table{};
+  std::array<std::uint64_t, 6> global_count_by_type{};
+  SnapshotDialect write_dialect = SnapshotDialect::kChuiNative;
+  std::optional<internal::SnapshotConversionContext> conversion_storage;
+  SnapshotSetMemberInfo member;
+  std::unique_ptr<internal::TransactionalFileTarget> transaction;
+  std::filesystem::path write_path = output_path;
+  std::string write_path_text;
+  std::uint64_t preflight_digest = internal::collectiveDescriptorMix(
+      internal::collectiveDescriptorSeed(), "snapshot.preflight.v1");
+  std::exception_ptr preflight_failure;
+  try {
+  if (state_ptr == nullptr || config_ptr == nullptr) {
     throw std::runtime_error("snapshot writer requires non-null state and config");
   }
+  const core::SimulationState& state = *state_ptr;
+  const core::SimulationConfig& config = *config_ptr;
   // CHUI-MHD amendment R6: magnetized science output is chui_science_snapshot_v7
   // with derived PartType0/MagneticField; v6 never silently omits a field.
   // A magnetized config with an empty magnetic state, or a magnetic state on
   // an MHD-disabled config, is inconsistent and refused.
-  const bool magnetized_snapshot = !payload.state->magnetic_faces.empty();
-  if (magnetized_snapshot != payload.config->mhd.enabled) {
-    const bool rank_without_gas = payload.config->mhd.enabled && payload.state->cells.size() == 0U;
+  const bool magnetized_snapshot = !state.magnetic_faces.empty();
+  if (magnetized_snapshot != config.mhd.enabled) {
+    const bool rank_without_gas = config.mhd.enabled && state.cells.size() == 0U;
     if (!rank_without_gas) {
       throw std::runtime_error(
           "MHD_UNSUPPORTED_PHYSICS: magnetic state and mhd.enabled disagree; refusing to "
           "write a v6 snapshot without the magnetic field or a v7 snapshot without MHD");
     }
   }
-  if (payload.config->mhd.enabled && payload.collective_single_file &&
+  if (config.mhd.enabled && payload.collective_single_file &&
       !payload.mhd_diagnostics_global) {
     throw std::runtime_error(
         "MHD_UNSUPPORTED_PHYSICS: a collective single-file v7 snapshot requires rank-agreed "
         "MHD diagnostics (mhd_diagnostics_global)");
   }
-  const MhdSnapshotFieldSampler mhd_sampler(*payload.state, payload.memory_governor);
+  if (config.mhd.enabled && config.mhd.io.output_face_flux && payload.collective_single_file &&
+      !payload.mhd_face_flux_layout.valid) {
+    throw std::runtime_error(
+        "collective /MHD/FaceFlux output requires the rank-agreed face-flux layout");
+  }
+  // Pass 18C3 (R18-07): the radiation science export uses the rank-local
+  // restart codec (rank-dependent extents). On a shared collective file that
+  // is a mismatched collective metadata sequence, so it is refused before the
+  // file is created (agreed: the flag is part of the preflight digest).
+  if (payload.collective_single_file && state.radiation.initialized()) {
+    throw std::runtime_error(
+        "collective single-file science snapshots do not support /Radiation/Moments (rank-local "
+        "codec); use output.snapshot_layout=sharded for RT runs");
+  }
+  mhd_sampler.emplace(state, payload.memory_governor);
   if (policy.chunk_particle_count == 0) {
     throw std::runtime_error("chunk_particle_count must be > 0");
   }
@@ -1177,9 +1332,6 @@ void writeScienceSnapshotHdf5(
 #endif
   }
 
-  const core::SimulationState& state = *payload.state;
-  const core::SimulationConfig& config = *payload.config;
-  std::optional<physics::EffectiveMultiphaseEosTable> effective_eos_table;
   if (config.physics.enable_star_formation &&
       config.physics.star_formation_model ==
           core::StarFormationModelKind::kEffectiveMultiphaseTngLike) {
@@ -1218,18 +1370,15 @@ void writeScienceSnapshotHdf5(
   }
   const std::uint64_t lookup_bytes = internal::sidecarLookupWorkspaceBytes(
       state.star_particles.size(), state.tracers.size(), state.black_holes.size());
-  core::GovernedScratchArena sidecar_lookup_arena(
+  sidecar_lookup_arena.emplace(
       payload.memory_governor, core::MemoryClass::kDiagnostic,
       lookup_bytes, "io.snapshot.sidecar_lookup");
-  internal::SidecarRowLookup star_row_by_particle(
-      state.star_particles.particle_index, sidecar_lookup_arena.resource(), "stellar");
-  internal::SidecarRowLookup tracer_row_by_particle(
-      state.tracers.particle_index, sidecar_lookup_arena.resource(), "tracer");
-  internal::SidecarRowLookup black_hole_row_by_particle(
-      state.black_holes.particle_index, sidecar_lookup_arena.resource(), "black-hole");
-
-  std::array<std::uint64_t, 6> count_by_type{};
-  std::array<double, 6> mass_table{};
+  star_row_by_particle.emplace(
+      state.star_particles.particle_index, sidecar_lookup_arena->resource(), "stellar");
+  tracer_row_by_particle.emplace(
+      state.tracers.particle_index, sidecar_lookup_arena->resource(), "tracer");
+  black_hole_row_by_particle.emplace(
+      state.black_holes.particle_index, sidecar_lookup_arena->resource(), "black-hole");
 
   count_by_type[0] = static_cast<std::uint64_t>(state.cells.size());
   for (std::size_t i = 0; i < state.particles.size(); ++i) {
@@ -1240,12 +1389,10 @@ void writeScienceSnapshotHdf5(
     }
   }
 
-  const SnapshotDialect write_dialect =
-      internal::resolveSnapshotWriteDialect(policy.dialect, config);
-  const internal::SnapshotConversionContext conversion =
-      internal::makeSnapshotConversionContext(
-          write_dialect, config, state.metadata.scale_factor);
-  SnapshotSetMemberInfo member = payload.set_member;
+  write_dialect = internal::resolveSnapshotWriteDialect(policy.dialect, config);
+  conversion_storage.emplace(internal::makeSnapshotConversionContext(
+      write_dialect, config, state.metadata.scale_factor));
+  member = payload.set_member;
   if (member.num_files_per_snapshot == 0U) {
     throw std::invalid_argument("snapshot writer: NumFilesPerSnapshot must be positive");
   }
@@ -1263,8 +1410,7 @@ void writeScienceSnapshotHdf5(
     const std::string generation_hash = core::internal::sha256Hex(generation_material);
     member.generation_id = "snapshot_" + generation_hash.substr(0U, 16U);
   }
-  const std::array<std::uint64_t, 6> global_count_by_type =
-      member.has_global_part_count ? member.global_part_count : count_by_type;
+  global_count_by_type = member.has_global_part_count ? member.global_part_count : count_by_type;
   if (member.num_files_per_snapshot > 1U && !member.has_global_part_count) {
     throw std::invalid_argument(
         "snapshot writer: multifile output requires explicit global particle counts");
@@ -1283,8 +1429,6 @@ void writeScienceSnapshotHdf5(
     }
   }
 
-  std::unique_ptr<internal::TransactionalFileTarget> transaction;
-  std::filesystem::path write_path = output_path;
   if (!policy.caller_managed_publication) {
     transaction = std::make_unique<internal::TransactionalFileTarget>(
         output_path, ".part",
@@ -1293,36 +1437,62 @@ void writeScienceSnapshotHdf5(
             : internal::FileDurability::kAtomicVisibility);
     write_path = transaction->temporaryPath();
   }
+  // R18-07: the path text handed to H5Fcreate is materialized here, never
+  // between two agreements.
+  write_path_text = write_path.string();
+
+  // Digest of every rank-uniform structural decision. Ranks that would
+  // create a different object sequence are refused symmetrically here.
+  const auto mix_text = [&](std::string_view text) {
+    preflight_digest = internal::collectiveDescriptorMix(preflight_digest, text);
+  };
+  const auto mix_u64 = [&](std::uint64_t value) {
+    preflight_digest = internal::collectiveDescriptorMixU64(preflight_digest, value);
+  };
+  mix_u64(payload.collective_single_file ? 1U : 0U);
+  if (payload.collective_single_file) {
+    mix_text(write_path_text);
+    mix_text(payload.normalized_config_text);
+    mix_text(payload.provenance.config_hash_hex);
+    mix_text(member.generation_id);
+    for (std::size_t type = 0; type < 6U; ++type) mix_u64(global_count_by_type[type]);
+    mix_u64(config.mhd.enabled ? 1U : 0U);
+    mix_u64(config.mhd.io.output_face_flux ? 1U : 0U);
+    mix_text(payload.mhd_coefficient_table_sha256);
+    mix_u64(state.radiation.initialized() ? 1U : 0U);
+    mix_u64(payload.collective_write_particle_softening ? 1U : 0U);
+    mix_u64(payload.collective_write_particle_softening_override ? 1U : 0U);
+    mix_u64(policy.chunk_particle_count);
+    mix_u64(policy.write_optional_pressure ? 1U : 0U);
+    mix_u64(policy.write_particle_type_alias_groups ? 1U : 0U);
+    mix_u64(static_cast<std::uint64_t>(write_dialect));
+    mix_u64(state.gas_composition.enabled() ? 1U : 0U);
+    if (state.gas_composition.enabled()) {
+      const core::GasCompositionLayoutDescriptor descriptor = state.gas_composition.descriptor();
+      mix_text(descriptor.layout_name);
+      mix_u64(descriptor.element_lane_begin);
+      mix_u64(descriptor.element_lane_count);
+      mix_u64(descriptor.species_lane_count);
+      mix_u64(descriptor.dust_lane_count);
+      mix_u64(descriptor.ion_lane_count);
+      mix_u64(descriptor.sgs_energy_lane);
+      mix_u64(state.gas_composition.sparseStorageEnabled() ? 1U : 0U);
+    }
+  }
+  } catch (...) {
+    preflight_failure = std::current_exception();
+  }
+  protocol.agree("snapshot_preflight", "local validation, staging and structure digest", preflight_failure,
+                 preflight_digest);
+  const core::SimulationState& state = *state_ptr;
+  const core::SimulationConfig& config = *config_ptr;
+  const internal::SnapshotConversionContext& conversion = *conversion_storage;
+
   SnapshotWriteMetrics write_metrics;
   {
   Hdf5Handle file_access;
-  // Pass 17B (M16-08): in a collective single file the local file-access
-  // preparation is agreed before the collective H5Fcreate, and the create,
-  // flush and close statuses are agreed after each call, so a local failure
-  // at these boundaries never leaves a peer inside a collective call.
-  // (Header/particle metadata between create and flush is OPEN: see the
-  // Pass 17B ledger.)
-  const auto agree_collective_boundary = [&payload](std::exception_ptr local, const char* phase) {
-#if COSMOSIM_ENABLE_MPI && COSMOSIM_HDF5_PARALLEL
-    if (payload.collective_single_file) {
-      int flag = local != nullptr ? 1 : 0;
-      int any = 0;
-      if (MPI_Allreduce(&flag, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) != MPI_SUCCESS) {
-        throw std::runtime_error(std::string("collective snapshot agreement failed during ") + phase);
-      }
-      if (local != nullptr) std::rethrow_exception(local);
-      if (any != 0) {
-        throw std::runtime_error(std::string("collective snapshot rejected on a peer rank during ") + phase);
-      }
-      return;
-    }
-#else
-    static_cast<void>(payload);
-#endif
-    if (local != nullptr) std::rethrow_exception(local);
-  };
-  std::exception_ptr boundary_failure;
-  try {
+  protocol.prepare("snapshot_file_access_preparation", "file access properties",
+                   internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "file.access"), [&]() {
 #if COSMOSIM_ENABLE_MPI && COSMOSIM_HDF5_PARALLEL
     if (payload.collective_single_file) {
       file_access = Hdf5Handle(H5Pcreate(H5P_FILE_ACCESS));
@@ -1335,47 +1505,58 @@ void writeScienceSnapshotHdf5(
       }
     }
 #endif
-  } catch (...) {
-    boundary_failure = std::current_exception();
-  }
-  agree_collective_boundary(boundary_failure, "file access preparation");
-  Hdf5Handle file(H5Fcreate(
-      write_path.string().c_str(), H5F_ACC_TRUNC,
-      H5P_DEFAULT, file_access.valid() ? file_access.get() : H5P_DEFAULT));
-  boundary_failure = nullptr;
-  if (!file.valid()) {
-    boundary_failure = std::make_exception_ptr(std::runtime_error(
-        "failed creating snapshot file: " + write_path.string()));
-  }
-  agree_collective_boundary(boundary_failure, "file creation");
+  });
+  Hdf5Handle file;
+  protocol.call("snapshot_file_create", write_path_text,
+                internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "file.create"), [&]() {
+    file = Hdf5Handle(H5Fcreate(write_path_text.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT,
+                                file_access.valid() ? file_access.get() : H5P_DEFAULT));
+    return file.valid() ? 0 : -1;
+  });
 
   const auto& schema = scienceSnapshotSchemaMap();
   const auto& shared_names = sharedIoContractNames();
-  writeScalarStringAttribute(
-      file.get(), std::string(shared_names.file_kind_attribute), shared_names.science_snapshot_file_kind);
-  Hdf5Handle header_group(H5Gcreate2(file.get(), std::string(schema.header_group).c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-  if (!header_group.valid()) {
-    throw std::runtime_error("failed creating /Header group");
-  }
+  meta.string(file.get(), shared_names.file_kind_attribute, shared_names.science_snapshot_file_kind);
+  Hdf5Handle header_group = meta.group(file.get(), schema.header_group);
 
   writeHeaderArrays(
-      header_group.get(),
+      meta, header_group.get(),
       payload.collective_single_file ? global_count_by_type : count_by_type,
       global_count_by_type, mass_table, config, state, member, conversion);
   const bool write_v7 = payload.config->mhd.enabled;
-  writeScalarStringAttribute(header_group.get(), "CosmoSimSchemaName",
-                             write_v7 ? k_science_snapshot_mhd_schema_name : schema.schema_name);
-  writeScalarUint32Attribute(header_group.get(), "CosmoSimSchemaVersion",
-                             write_v7 ? k_science_snapshot_mhd_schema_version : schema.schema_version);
+  meta.string(header_group.get(), "CosmoSimSchemaName",
+              write_v7 ? k_science_snapshot_mhd_schema_name : schema.schema_name);
+  meta.uint32(header_group.get(), "CosmoSimSchemaVersion",
+              write_v7 ? k_science_snapshot_mhd_schema_version : schema.schema_version);
+
+  // R18-07: derived values whose computation can allocate or throw are
+  // produced in an agreed local preparation, never between matched calls.
+  std::string build_provenance_text;
+  std::string dialect_label;
+  std::string metal_species_label;
+  std::string metal_diffusion_label;
+  std::string metal_integrator_label;
+  std::uint32_t provenance_mpi_world_size = 0U;
+  std::uint32_t provenance_mpi_node_local_rank = 0U;
+  protocol.prepare("snapshot_header_preparation", "derived header values",
+                   internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "header.derived"), [&]() {
+    build_provenance_text = core::buildProvenance();
+    dialect_label = internal::snapshotDialectLabel(write_dialect);
+    metal_species_label = metalSpeciesModeLabel(config.physics.metal_species_mode);
+    metal_diffusion_label = metalDiffusionModelLabel(config.physics.metal_diffusion_model);
+    metal_integrator_label = metalDiffusionIntegratorLabel(config.physics.metal_diffusion_time_integrator);
+    if (payload.provenance.schema_version == "provenance_v7") {
+      provenance_mpi_world_size = cosmosim::core::checkedIntegralNarrow<std::uint32_t>(
+          payload.provenance.mpi_world_size, "snapshot provenance mpi_world_size");
+      provenance_mpi_node_local_rank = cosmosim::core::checkedIntegralNarrow<std::uint32_t>(
+          payload.provenance.mpi_node_local_rank, "snapshot provenance mpi_node_local_rank");
+    }
+  });
   if (write_v7) {
     // REF 13.1 provenance attributes of the magnetic science fields.
     const core::MhdConfig& mhd = payload.config->mhd;
-    Hdf5Handle mhd_group(H5Gcreate2(file.get(), "/MHD", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-    Hdf5Handle diagnostics(
-        H5Gcreate2(mhd_group.get(), "Diagnostics", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-    if (!mhd_group.valid() || !diagnostics.valid()) {
-      throw std::runtime_error("failed creating /MHD/Diagnostics");
-    }
+    Hdf5Handle mhd_group = meta.group(file.get(), "/MHD");
+    Hdf5Handle diagnostics = meta.group(mhd_group.get(), "Diagnostics");
     const double a_snapshot = payload.mhd_scale_factor > 0.0 ? payload.mhd_scale_factor
                                                              : state.metadata.scale_factor;
     const double divergence = payload.mhd_diagnostics_global
@@ -1384,19 +1565,19 @@ void writeScienceSnapshotHdf5(
     const double magnetic_energy = payload.mhd_diagnostics_global
         ? payload.mhd_magnetic_energy_comoving
         : mhdLocalMagneticEnergyComoving(state, a_snapshot);
-    writeScalarUint32Attribute(header_group.get(), "MhdSchemeVersion", 1U);
-    writeScalarStringAttribute(header_group.get(), "MagneticUnits", "code_comoving_lorentz_heaviside");
-    writeScalarStringAttribute(header_group.get(), "MagneticFrame", "Comoving");
-    writeScalarStringAttribute(header_group.get(), "InductionOperator", "face_flux_ct");
+    meta.uint32(header_group.get(), "MhdSchemeVersion", 1U);
+    meta.string(header_group.get(), "MagneticUnits", "code_comoving_lorentz_heaviside");
+    meta.string(header_group.get(), "MagneticFrame", "Comoving");
+    meta.string(header_group.get(), "InductionOperator", "face_flux_ct");
     // Pass 04 (M03-08): UCT-HLL plus the face-consistency correction R-UCT.
-    writeScalarStringAttribute(header_group.get(), "EmfScheme", "uct_hll_r_uct_v1");
-    writeScalarStringAttribute(
+    meta.string(header_group.get(), "EmfScheme", "uct_hll_r_uct_v1");
+    meta.string(
         header_group.get(), "Reconstruction",
         mhd.reconstruction == core::MhdReconstructionConfigMode::kPlmMc ? "plm_mc" : "ppm");
-    writeScalarStringAttribute(
+    meta.string(
         header_group.get(), "NonidealIntegrator",
         mhd.nonideal.enabled ? "strang_d_h_i_h_d/auto_rkl2/explicit_hll_ssprk2" : "none");
-    writeScalarStringAttribute(
+    meta.string(
         header_group.get(), "CoefficientProvider",
         !mhd.nonideal.enabled ? "none"
         : mhd.nonideal.coefficient_provider == core::MhdCoefficientProviderConfigMode::kTable
@@ -1405,40 +1586,45 @@ void writeScienceSnapshotHdf5(
     // Pass 11 (M10-04): a SHARED (collective single-file) header carries the
     // run-agreed provider identity, never the rank-local value (an empty
     // rank's local SHA may differ); per-rank files keep the member identity.
-    writeScalarStringAttribute(header_group.get(), "CoefficientTableSha256",
+    meta.string(header_group.get(), "CoefficientTableSha256",
                                payload.collective_single_file
                                    ? payload.mhd_coefficient_table_sha256
                                    : state.magnetic_faces.coefficient_table_sha256);
-    writeScalarStringAttribute(header_group.get(), "DiffusivityConvention",
+    meta.string(header_group.get(), "DiffusivityConvention",
                                "eta_phys_cgs_converted_once_eta_comoving_eq_eta_phys_over_a2");
-    writeScalarStringAttribute(diagnostics.get(), "DiagnosticsScope",
+    meta.string(diagnostics.get(), "DiagnosticsScope",
                                payload.mhd_diagnostics_global ? "global" : "file_member");
-    writeScalarDoubleAttribute(diagnostics.get(), "DivergenceMaxNorm", divergence);
-    writeScalarDoubleAttribute(diagnostics.get(), "MagneticEnergyComoving", magnetic_energy);
-    writeScalarDoubleAttribute(diagnostics.get(), "ScaleFactor", a_snapshot);
-    writeScalarStringAttribute(diagnostics.get(), "ExactRestartAuthority",
+    meta.float64(diagnostics.get(), "DivergenceMaxNorm", divergence);
+    meta.float64(diagnostics.get(), "MagneticEnergyComoving", magnetic_energy);
+    meta.float64(diagnostics.get(), "ScaleFactor", a_snapshot);
+    meta.string(diagnostics.get(), "ExactRestartAuthority",
                                "false (use cosmosim_restart_v26 /state/mhd)");
     // Pass 06 (M03-12): typed optional authoritative face-flux output. The
     // canonical lanes are streamed in <= 8 MiB hyperslabs (no mirror copy);
     // a rank without leaves writes the marked empty group.
     if (mhd.io.output_face_flux) {
       io::MhdRestartGroupMetadata face_metadata{};
-      face_metadata.reference_contract = std::string(io::k_mhd_restart_reference_contract);
-      face_metadata.coefficient_table_sha256 = state.magnetic_faces.coefficient_table_sha256;
-      face_metadata.divergence_max_norm = state.magnetic_faces.divergence_max_normalized;
-      face_metadata.scale_factor = a_snapshot;
-      face_metadata.allow_empty_rank = true;
+      // R18-07: metadata strings are copied in an agreed local preparation.
+      protocol.prepare("snapshot_attribute_preparation", "/MHD/FaceFlux metadata",
+                       internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "faceflux.metadata"),
+                       [&]() {
+        face_metadata.reference_contract = std::string(io::k_mhd_restart_reference_contract);
+        face_metadata.coefficient_table_sha256 = state.magnetic_faces.coefficient_table_sha256;
+        face_metadata.divergence_max_norm = state.magnetic_faces.divergence_max_normalized;
+        face_metadata.scale_factor = a_snapshot;
+        face_metadata.allow_empty_rank = true;
+        if (payload.collective_single_file) {
+          face_metadata.coefficient_table_sha256 = payload.mhd_coefficient_table_sha256;
+          face_metadata.divergence_max_norm = payload.mhd_divergence_max_norm;
+          face_metadata.allow_empty_rank = false;
+        }
+      });
       if (payload.collective_single_file) {
         // Pass 09 (M07-03): ONE shared group with global extents, disjoint
         // rank hyperslabs, global offsets and rank-agreed attributes; the
-        // rank-local restart codec is never used on a shared file.
-        if (!payload.mhd_face_flux_layout.valid) {
-          throw std::runtime_error(
-              "collective /MHD/FaceFlux output requires the rank-agreed face-flux layout");
-        }
-        face_metadata.coefficient_table_sha256 = payload.mhd_coefficient_table_sha256;
-        face_metadata.divergence_max_norm = payload.mhd_divergence_max_norm;
-        face_metadata.allow_empty_rank = false;
+        // rank-local restart codec is never used on a shared file. Its own
+        // per-operation protocol agrees every step (layout validated in the
+        // preflight above).
         io::writeMhdFaceFluxGroupCollective(static_cast<std::int64_t>(file.get()),
                                             state.magnetic_faces, face_metadata,
                                             payload.mhd_face_flux_layout, "/MHD/FaceFlux",
@@ -1448,208 +1634,201 @@ void writeScienceSnapshotHdf5(
                                  face_metadata, "/MHD/FaceFlux");
       }
     }
+    meta.close(diagnostics, "/MHD/Diagnostics");
+    meta.close(mhd_group, "/MHD");
   }
   // Continuation (F04): radiation science export. Every RT-enabled science
   // snapshot carries the authoritative M1 moments (records + four lanes) in
   // /Radiation/Moments; non-RT snapshots are unchanged.
+  // Collective single files refused this in the preflight (rank-local codec).
   if (state.radiation.initialized()) {  // A05-07: zero-work RT ranks write an empty member
     io::writeRadiationScienceGroup(static_cast<std::int64_t>(file.get()), state.radiation, "/Radiation", "Moments");
   }
-  writeScalarStringAttribute(
+  meta.string(
       header_group.get(), "CHUISnapshotDialect",
-      internal::snapshotDialectLabel(write_dialect));
-  writeScalarStringAttribute(header_group.get(), "CHUIUnitLength", config.units.length_unit);
-  writeScalarStringAttribute(header_group.get(), "CHUIUnitMass", config.units.mass_unit);
-  writeScalarStringAttribute(header_group.get(), "CHUIUnitVelocity", config.units.velocity_unit);
-  writeScalarStringAttribute(
+      dialect_label);
+  meta.string(header_group.get(), "CHUIUnitLength", config.units.length_unit);
+  meta.string(header_group.get(), "CHUIUnitMass", config.units.mass_unit);
+  meta.string(header_group.get(), "CHUIUnitVelocity", config.units.velocity_unit);
+  meta.string(
       header_group.get(), "CHUIVelocityStorageConvention",
       write_dialect == SnapshotDialect::kArepoFormat3 ||
               write_dialect == SnapshotDialect::kGadget4Hdf5
           ? "peculiar_velocity_div_sqrt_a"
           : "chui_internal_peculiar_velocity");
-  writeScalarStringAttribute(header_group.get(), "NamingRulesVersion", "1.0");
-  writeScalarStringAttribute(header_group.get(), "FileNamingRulesVersion", "1.0");
-  writeScalarUint32Attribute(header_group.get(), "CHUILocalIndexWidthBits", 32U);
-  writeScalarStringAttribute(
+  meta.string(header_group.get(), "NamingRulesVersion", "1.0");
+  meta.string(header_group.get(), "FileNamingRulesVersion", "1.0");
+  meta.uint32(header_group.get(), "CHUILocalIndexWidthBits", 32U);
+  meta.string(
       header_group.get(), "CHUILocalIndexPolicy",
       "uint32_dense_local_rows_per_snapshot_member;global_counts_are_uint64");
-  writeScalarStringAttribute(header_group.get(), "CosmoSimBuild", core::buildProvenance());
-  writeScalarStringAttribute(
+  meta.string(header_group.get(), "CosmoSimBuild", build_provenance_text);
+  meta.string(
       header_group.get(), "MetalSpeciesMode",
-      metalSpeciesModeLabel(config.physics.metal_species_mode));
-  writeScalarStringAttribute(
+      metal_species_label);
+  meta.string(
       header_group.get(), "MetalDiffusionModel",
-      metalDiffusionModelLabel(config.physics.metal_diffusion_model));
-  writeScalarStringAttribute(
+      metal_diffusion_label);
+  meta.string(
       header_group.get(), "MetalDiffusionTimeIntegrator",
-      metalDiffusionIntegratorLabel(config.physics.metal_diffusion_time_integrator));
-  writeScalarDoubleAttribute(
+      metal_integrator_label);
+  meta.float64(
       header_group.get(), "MetalDiffusionCoefficient",
       config.physics.metal_diffusion_coefficient);
-  writeScalarStringAttribute(
+  meta.string(
       header_group.get(), "StellarEvolutionTablePath",
       config.physics.stellar_evolution_table_path.empty()
           ? "builtin_zero_yield"
           : config.physics.stellar_evolution_table_path);
 
-  Hdf5Handle config_group(
-      H5Gcreate2(file.get(), std::string(schema.config_group).c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-  writeScalarStringAttribute(config_group.get(), std::string(schema.config_normalized_attribute), payload.normalized_config_text);
-  Hdf5Handle parameters_group(
-      H5Gcreate2(file.get(), std::string(schema.parameters_group).c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-  if (!parameters_group.valid()) {
-    throw std::runtime_error("failed creating /Parameters group");
-  }
-  writeScalarStringAttribute(parameters_group.get(), "normalized_param_txt", payload.normalized_config_text);
-  Hdf5Handle units_group(
-      H5Gcreate2(file.get(), std::string(schema.units_group).c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-  if (!units_group.valid()) {
-    throw std::runtime_error("failed creating /Units group");
-  }
-  writeScalarStringAttribute(units_group.get(), "LengthUnit", config.units.length_unit);
-  writeScalarStringAttribute(units_group.get(), "MassUnit", config.units.mass_unit);
-  writeScalarStringAttribute(units_group.get(), "VelocityUnit", config.units.velocity_unit);
-  writeScalarStringAttribute(units_group.get(), "CoordinateFrame",
+  Hdf5Handle config_group = meta.group(file.get(), schema.config_group);
+  meta.string(config_group.get(), schema.config_normalized_attribute, payload.normalized_config_text);
+  Hdf5Handle parameters_group = meta.group(file.get(), schema.parameters_group);
+  meta.string(parameters_group.get(), "normalized_param_txt", payload.normalized_config_text);
+  Hdf5Handle units_group = meta.group(file.get(), schema.units_group);
+  meta.string(units_group.get(), "LengthUnit", config.units.length_unit);
+  meta.string(units_group.get(), "MassUnit", config.units.mass_unit);
+  meta.string(units_group.get(), "VelocityUnit", config.units.velocity_unit);
+  meta.string(units_group.get(), "CoordinateFrame",
       config.units.coordinate_frame == core::CoordinateFrame::kComoving ? "comoving" : "physical");
-  writeScalarStringAttribute(units_group.get(), "ExternalDialect", internal::snapshotDialectLabel(write_dialect));
+  meta.string(units_group.get(), "ExternalDialect", dialect_label);
 
-  Hdf5Handle provenance_group(
-      H5Gcreate2(file.get(), std::string(schema.provenance_group).c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-  writeScalarStringAttribute(provenance_group.get(), "schema_version", payload.provenance.schema_version);
-  writeScalarStringAttribute(provenance_group.get(), "config_schema_name", payload.provenance.config_schema_name);
-  writeScalarStringAttribute(
+  Hdf5Handle provenance_group = meta.group(file.get(), schema.provenance_group);
+  meta.string(provenance_group.get(), "schema_version", payload.provenance.schema_version);
+  meta.string(provenance_group.get(), "config_schema_name", payload.provenance.config_schema_name);
+  meta.string(
       provenance_group.get(), "config_schema_version", payload.provenance.config_schema_version);
-  writeScalarStringAttribute(provenance_group.get(), "git_sha", payload.provenance.git_sha.empty() ? payload.git_sha : payload.provenance.git_sha);
-  writeScalarStringAttribute(provenance_group.get(), "compiler_id", payload.provenance.compiler_id);
-  writeScalarStringAttribute(provenance_group.get(), "compiler_version", payload.provenance.compiler_version);
-  writeScalarStringAttribute(provenance_group.get(), "build_preset", payload.provenance.build_preset);
-  writeScalarStringAttribute(provenance_group.get(), "enabled_features", payload.provenance.enabled_features);
-  writeScalarStringAttribute(provenance_group.get(), "config_hash_hex", payload.provenance.config_hash_hex);
-  writeScalarStringAttribute(
+  meta.string(provenance_group.get(), "git_sha", payload.provenance.git_sha.empty() ? payload.git_sha : payload.provenance.git_sha);
+  meta.string(provenance_group.get(), "compiler_id", payload.provenance.compiler_id);
+  meta.string(provenance_group.get(), "compiler_version", payload.provenance.compiler_version);
+  meta.string(provenance_group.get(), "build_preset", payload.provenance.build_preset);
+  meta.string(provenance_group.get(), "enabled_features", payload.provenance.enabled_features);
+  meta.string(provenance_group.get(), "config_hash_hex", payload.provenance.config_hash_hex);
+  meta.string(
       provenance_group.get(),
       "normalized_config_hash_hex",
       payload.provenance.normalized_config_hash_hex.empty() ? payload.provenance.config_hash_hex
                                                             : payload.provenance.normalized_config_hash_hex);
-  writeScalarStringAttribute(provenance_group.get(), "raw_input_config", payload.provenance.raw_input_config);
-  writeScalarStringAttribute(provenance_group.get(), "normalized_config", payload.provenance.normalized_config);
-  writeScalarStringAttribute(
+  meta.string(provenance_group.get(), "raw_input_config", payload.provenance.raw_input_config);
+  meta.string(provenance_group.get(), "normalized_config", payload.provenance.normalized_config);
+  meta.string(
       provenance_group.get(), "derived_runtime_state", payload.provenance.derived_runtime_state);
-  writeScalarStringAttribute(provenance_group.get(), "timestamp_utc", payload.provenance.timestamp_utc);
-  writeScalarStringAttribute(provenance_group.get(), "hardware_summary", payload.provenance.hardware_summary);
+  meta.string(provenance_group.get(), "timestamp_utc", payload.provenance.timestamp_utc);
+  meta.string(provenance_group.get(), "hardware_summary", payload.provenance.hardware_summary);
   if (payload.provenance.schema_version == "provenance_v7") {
-    writeScalarStringAttribute(provenance_group.get(), "integrity_digest_algorithm", payload.provenance.integrity_digest_algorithm);
-    writeScalarStringAttribute(provenance_group.get(), "normalized_config_sha256_hex", payload.provenance.normalized_config_sha256_hex);
-    writeScalarStringAttribute(provenance_group.get(), "compiler_flags", payload.provenance.compiler_flags);
-    writeScalarStringAttribute(provenance_group.get(), "cpu_model", payload.provenance.cpu_model);
-    writeScalarUint32Attribute(provenance_group.get(), "logical_thread_count", payload.provenance.logical_thread_count);
-    writeScalarUint32Attribute(provenance_group.get(), "physical_core_count", payload.provenance.physical_core_count);
-    writeScalarUint64Attribute(provenance_group.get(), "system_ram_bytes", payload.provenance.system_ram_bytes);
-    writeScalarStringAttribute(provenance_group.get(), "host_name", payload.provenance.host_name);
-    writeScalarStringAttribute(provenance_group.get(), "gpu_summary", payload.provenance.gpu_summary);
-    writeScalarStringAttribute(provenance_group.get(), "cuda_runtime_version", payload.provenance.cuda_runtime_version);
-    writeScalarStringAttribute(provenance_group.get(), "cuda_driver_version", payload.provenance.cuda_driver_version);
-    writeScalarStringAttribute(provenance_group.get(), "mpi_summary", payload.provenance.mpi_summary);
-    writeScalarUint32Attribute(provenance_group.get(), "mpi_world_size", cosmosim::core::checkedIntegralNarrow<std::uint32_t>(payload.provenance.mpi_world_size, "snapshot provenance mpi_world_size"));
-    writeScalarUint32Attribute(provenance_group.get(), "mpi_node_local_rank", cosmosim::core::checkedIntegralNarrow<std::uint32_t>(payload.provenance.mpi_node_local_rank, "snapshot provenance mpi_node_local_rank"));
-    writeScalarStringAttribute(provenance_group.get(), "deterministic_mode", payload.provenance.deterministic_mode);
+    meta.string(provenance_group.get(), "integrity_digest_algorithm", payload.provenance.integrity_digest_algorithm);
+    meta.string(provenance_group.get(), "normalized_config_sha256_hex", payload.provenance.normalized_config_sha256_hex);
+    meta.string(provenance_group.get(), "compiler_flags", payload.provenance.compiler_flags);
+    meta.string(provenance_group.get(), "cpu_model", payload.provenance.cpu_model);
+    meta.uint32(provenance_group.get(), "logical_thread_count", payload.provenance.logical_thread_count);
+    meta.uint32(provenance_group.get(), "physical_core_count", payload.provenance.physical_core_count);
+    meta.uint64(provenance_group.get(), "system_ram_bytes", payload.provenance.system_ram_bytes);
+    meta.string(provenance_group.get(), "host_name", payload.provenance.host_name);
+    meta.string(provenance_group.get(), "gpu_summary", payload.provenance.gpu_summary);
+    meta.string(provenance_group.get(), "cuda_runtime_version", payload.provenance.cuda_runtime_version);
+    meta.string(provenance_group.get(), "cuda_driver_version", payload.provenance.cuda_driver_version);
+    meta.string(provenance_group.get(), "mpi_summary", payload.provenance.mpi_summary);
+    meta.uint32(provenance_group.get(), "mpi_world_size", provenance_mpi_world_size);
+    meta.uint32(provenance_group.get(), "mpi_node_local_rank", provenance_mpi_node_local_rank);
+    meta.string(provenance_group.get(), "deterministic_mode", payload.provenance.deterministic_mode);
   }
-  writeScalarUint32Attribute(
+  meta.uint32(
       provenance_group.get(),
       "gravity_treepm_pm_grid",
       static_cast<std::uint32_t>(std::max(payload.provenance.gravity_treepm_pm_grid, 0)));
-  writeScalarUint32Attribute(
+  meta.uint32(
       provenance_group.get(),
       "gravity_treepm_pm_grid_nx",
       static_cast<std::uint32_t>(std::max(payload.provenance.gravity_treepm_pm_grid_nx, 0)));
-  writeScalarUint32Attribute(
+  meta.uint32(
       provenance_group.get(),
       "gravity_treepm_pm_grid_ny",
       static_cast<std::uint32_t>(std::max(payload.provenance.gravity_treepm_pm_grid_ny, 0)));
-  writeScalarUint32Attribute(
+  meta.uint32(
       provenance_group.get(),
       "gravity_treepm_pm_grid_nz",
       static_cast<std::uint32_t>(std::max(payload.provenance.gravity_treepm_pm_grid_nz, 0)));
-  writeScalarStringAttribute(
+  meta.string(
       provenance_group.get(),
       "gravity_treepm_assignment_scheme",
       payload.provenance.gravity_treepm_assignment_scheme);
-  writeScalarStringAttribute(
+  meta.string(
       provenance_group.get(),
       "gravity_treepm_window_deconvolution",
       payload.provenance.gravity_treepm_window_deconvolution ? "true" : "false");
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_asmth_cells",
       payload.provenance.gravity_treepm_asmth_cells);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_rcut_cells",
       payload.provenance.gravity_treepm_rcut_cells);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_mesh_spacing_mpc_comoving",
       payload.provenance.gravity_treepm_mesh_spacing_mpc_comoving);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_mesh_spacing_x_mpc_comoving",
       payload.provenance.gravity_treepm_mesh_spacing_x_mpc_comoving);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_mesh_spacing_y_mpc_comoving",
       payload.provenance.gravity_treepm_mesh_spacing_y_mpc_comoving);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_mesh_spacing_z_mpc_comoving",
       payload.provenance.gravity_treepm_mesh_spacing_z_mpc_comoving);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_split_scale_mpc_comoving",
       payload.provenance.gravity_treepm_split_scale_mpc_comoving);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_cutoff_radius_mpc_comoving",
       payload.provenance.gravity_treepm_cutoff_radius_mpc_comoving);
-  writeScalarUint32Attribute(
+  meta.uint32(
       provenance_group.get(),
       "gravity_treepm_update_cadence_steps",
       static_cast<std::uint32_t>(std::max(payload.provenance.gravity_treepm_update_cadence_steps, 0)));
-  writeScalarStringAttribute(
+  meta.string(
       provenance_group.get(),
       "gravity_treepm_tree_opening_criterion",
       payload.provenance.gravity_treepm_tree_opening_criterion);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_tree_opening_theta",
       payload.provenance.gravity_treepm_tree_opening_theta);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_tree_relative_force_tolerance",
       payload.provenance.gravity_treepm_tree_relative_force_tolerance);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_treepm_tree_relative_force_acceleration_floor",
       payload.provenance.gravity_treepm_tree_relative_force_acceleration_floor);
-  writeScalarStringAttribute(
+  meta.string(
       provenance_group.get(),
       "gravity_softening_policy",
       payload.provenance.gravity_softening_policy);
-  writeScalarStringAttribute(
+  meta.string(
       provenance_group.get(),
       "gravity_softening_kernel",
       payload.provenance.gravity_softening_kernel);
-  writeScalarDoubleAttribute(
+  meta.float64(
       provenance_group.get(),
       "gravity_softening_epsilon_kpc_comoving",
       payload.provenance.gravity_softening_epsilon_kpc_comoving);
-  writeScalarStringAttribute(
+  meta.string(
       provenance_group.get(),
       "gravity_pm_fft_backend",
       payload.provenance.gravity_pm_fft_backend);
-  writeScalarStringAttribute(
+  meta.string(
       provenance_group.get(),
       "gravity_pm_backend_capability",
       payload.provenance.gravity_pm_backend_capability);
-  writeScalarStringAttribute(
+  meta.string(
       provenance_group.get(),
       "gravity_acceptance_profile_id",
       payload.provenance.gravity_acceptance_profile_id);
@@ -1663,26 +1842,38 @@ void writeScienceSnapshotHdf5(
     if (file_row_count == 0U) {
       continue;
     }
+    const std::string_view type_group_name = schema.part_type_group[type_index];
 
-    Hdf5Handle type_group(H5Gcreate2(
-        file.get(), std::string(schema.part_type_group[type_index]).c_str(),
-        H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-    if (!type_group.valid()) {
-      throw std::runtime_error("failed creating part type group");
-    }
+    // R18-07: the section's dataset table and close order are reserved in an
+    // agreed preparation; every create below is a matched, agreed operation
+    // (empty local ranks take part with a zero-row hyperslab), and the
+    // section ends with deterministic checked closes in reverse creation
+    // order.
+    constexpr std::size_t k_max_section_datasets = 128U;
+    std::vector<Hdf5Handle*> close_order;
+    std::unordered_map<std::string, StreamingDataset> extra;
+    protocol.prepare("snapshot_dataset_preparation", type_group_name,
+                     internal::collectiveDescriptorMix(
+                         internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "section"),
+                         type_group_name),
+                     [&]() {
+      close_order.reserve(k_max_section_datasets);
+      extra.reserve(k_max_section_datasets);
+    });
+    Hdf5Handle type_group = meta.group(file.get(), type_group_name);
 
-    auto coords_ds = createStreamingDataset(
-        type_group.get(), schema.coordinates.canonical_name, H5T_IEEE_F64LE,
-        file_row_count, 3, policy);
-    auto velocities_ds = createStreamingDataset(
-        type_group.get(), schema.velocities.canonical_name, H5T_IEEE_F64LE,
-        file_row_count, 3, policy);
-    auto masses_ds = createStreamingDataset(
-        type_group.get(), schema.masses.canonical_name, H5T_IEEE_F64LE,
-        file_row_count, 1, policy);
-    auto ids_ds = createStreamingDataset(
-        type_group.get(), schema.particle_ids.canonical_name, H5T_STD_U64LE,
-        file_row_count, 1, policy);
+    StreamingDataset coords_ds;
+    StreamingDataset velocities_ds;
+    StreamingDataset masses_ds;
+    StreamingDataset ids_ds;
+    meta.dataset(coords_ds, type_group.get(), schema.coordinates.canonical_name, H5T_IEEE_F64LE,
+                 file_row_count, 3, policy, close_order);
+    meta.dataset(velocities_ds, type_group.get(), schema.velocities.canonical_name, H5T_IEEE_F64LE,
+                 file_row_count, 3, policy, close_order);
+    meta.dataset(masses_ds, type_group.get(), schema.masses.canonical_name, H5T_IEEE_F64LE,
+                 file_row_count, 1, policy, close_order);
+    meta.dataset(ids_ds, type_group.get(), schema.particle_ids.canonical_name, H5T_STD_U64LE,
+                 file_row_count, 1, policy, close_order);
 
     std::optional<StreamingDataset> softening_ds;
     std::optional<StreamingDataset> softening_override_ds;
@@ -1691,40 +1882,29 @@ void writeScienceSnapshotHdf5(
              ? payload.collective_write_particle_softening
              : !state.particle_sidecar.gravity_softening_comoving.empty());
     if (has_particle_softening) {
-      softening_ds.emplace(createStreamingDataset(
-          type_group.get(), "GravitySofteningComoving", H5T_IEEE_F64LE,
-          file_row_count, 1, policy));
+      meta.dataset(softening_ds.emplace(), type_group.get(), "GravitySofteningComoving", H5T_IEEE_F64LE,
+                   file_row_count, 1, policy, close_order);
       if (payload.collective_single_file
               ? payload.collective_write_particle_softening_override
               : !state.particle_sidecar.has_gravity_softening_override.empty()) {
-        softening_override_ds.emplace(createStreamingDataset(
-            type_group.get(), "GravitySofteningOverrideMask", H5T_STD_U8LE,
-            file_row_count, 1, policy));
+        meta.dataset(softening_override_ds.emplace(), type_group.get(), "GravitySofteningOverrideMask",
+                     H5T_STD_U8LE, file_row_count, 1, policy, close_order);
       }
     }
 
-    std::unordered_map<std::string, StreamingDataset> extra;
-    auto add_double = [&](std::string name) {
-      extra.emplace(name, createStreamingDataset(
-          type_group.get(), name, H5T_IEEE_F64LE, file_row_count, 1, policy));
+    const auto add_extra = [&](std::string_view name, hid_t file_type) {
+      meta.datasetInto([&]() -> StreamingDataset& { return extra[std::string(name)]; }, type_group.get(), name,
+                       file_type, file_row_count, 1, policy, close_order);
     };
-    auto add_u64 = [&](std::string name) {
-      extra.emplace(name, createStreamingDataset(
-          type_group.get(), name, H5T_STD_U64LE, file_row_count, 1, policy));
-    };
-    auto add_u32 = [&](std::string name) {
-      extra.emplace(name, createStreamingDataset(
-          type_group.get(), name, H5T_STD_U32LE, file_row_count, 1, policy));
-    };
-    auto add_u8 = [&](std::string name) {
-      extra.emplace(name, createStreamingDataset(
-          type_group.get(), name, H5T_STD_U8LE, file_row_count, 1, policy));
-    };
+    auto add_double = [&](std::string_view name) { add_extra(name, H5T_IEEE_F64LE); };
+    auto add_u64 = [&](std::string_view name) { add_extra(name, H5T_STD_U64LE); };
+    auto add_u32 = [&](std::string_view name) { add_extra(name, H5T_STD_U32LE); };
+    auto add_u8 = [&](std::string_view name) { add_extra(name, H5T_STD_U8LE); };
 
     if (type_index == 0U) {
-      writeScalarUint32Attribute(type_group.get(), "GasIdentitySchemaVersion", 1U);
-      writeScalarStringAttribute(type_group.get(), "GasParticleIdsSemantics", "stable_gas_cell_id");
-      writeScalarStringAttribute(
+      meta.uint32(type_group.get(), "GasIdentitySchemaVersion", 1U);
+      meta.string(type_group.get(), "GasParticleIdsSemantics", "stable_gas_cell_id");
+      meta.string(
           type_group.get(), "GasParentIdentitySemantics",
           "ParentParticleIDs valid where HasParentParticle=1");
     }
@@ -1740,13 +1920,13 @@ void writeScienceSnapshotHdf5(
     });
     std::optional<StreamingDataset> magnetic_field_ds;
     if (type_index == 0U && payload.config->mhd.enabled) {
-      magnetic_field_ds.emplace(createStreamingDataset(
-          type_group.get(), "MagneticField", H5T_IEEE_F64LE, file_row_count, 3, policy));
-      writeScalarStringAttribute(magnetic_field_ds->handle.get(), "Frame", "Comoving");
-      writeScalarStringAttribute(magnetic_field_ds->handle.get(), "MagneticUnit", "Code");
-      writeScalarStringAttribute(magnetic_field_ds->handle.get(), "Definition",
-                                 "B_comov = a^2 B_phys, cell mean of the two bordering "
-                                 "face-flux fields per axis (derived, non-authoritative)");
+      meta.dataset(magnetic_field_ds.emplace(), type_group.get(), "MagneticField", H5T_IEEE_F64LE,
+                   file_row_count, 3, policy, close_order);
+      meta.string(magnetic_field_ds->handle.get(), "Frame", "Comoving");
+      meta.string(magnetic_field_ds->handle.get(), "MagneticUnit", "Code");
+      meta.string(magnetic_field_ds->handle.get(), "Definition",
+                  "B_comov = a^2 B_phys, cell mean of the two bordering "
+                  "face-flux fields per axis (derived, non-authoritative)");
       add_double("MagneticPressure");
     }
     if (type_index == 0U && policy.write_optional_pressure) {
@@ -1756,9 +1936,10 @@ void writeScienceSnapshotHdf5(
     // sidecar (schema CHUI_CompositionSchemaVersion = 3, see
     // docs/output_schema.md). Present iff the run carries a composition
     // sidecar (identical decision on every rank: the layout is part of the
-    // configuration); absent datasets mean "physics disabled", never zero.
-    // Values are mass fractions of the composition gas mass (elements + dust)
-    // so sum(elements) + sum(dust) == 1 per cell and they are unit-free.
+    // configuration and of the agreed preflight digest); absent datasets mean
+    // "physics disabled", never zero. Values are mass fractions of the
+    // composition gas mass (elements + dust) so sum(elements) + sum(dust) == 1
+    // per cell and they are unit-free.
     std::optional<StreamingDataset> composition_elements_ds;
     std::optional<StreamingDataset> composition_species_ds;
     std::optional<StreamingDataset> composition_dust_ds;
@@ -1769,52 +1950,55 @@ void writeScienceSnapshotHdf5(
     const bool composition_sgs = composition_out &&
         composition_descriptor.sgs_energy_lane != core::GasCompositionLayoutDescriptor::k_no_lane;
     if (composition_out) {
-      const physics::CompositionLayout layout = physics::CompositionLayout::fromDescriptor(composition_descriptor);
-      const auto names = [&](std::uint32_t begin, std::uint32_t count) {
-        std::string joined;
-        for (std::uint32_t l = begin; l < begin + count; ++l) {
-          if (!joined.empty()) joined += ",";
-          joined += layout.lanes().at(l).name;
-        }
-        return joined;
-      };
-      writeScalarUint32Attribute(type_group.get(), "CHUI_CompositionSchemaVersion",
-                                 physics::k_gas_composition_schema);
-      writeScalarStringAttribute(type_group.get(), "CHUI_CompositionLayoutName", composition_descriptor.layout_name);
-      writeScalarStringAttribute(type_group.get(), "CHUI_CompositionFractionBasis",
-                                 "lane_mass / (sum(element lanes) + sum(dust lanes))");
-      writeScalarStringAttribute(
+      std::string element_names;
+      std::string species_names;
+      std::string dust_names;
+      std::string ion_names;
+      protocol.prepare("snapshot_attribute_preparation", "composition lane names",
+                       internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "composition.names"),
+                       [&]() {
+        const physics::CompositionLayout layout = physics::CompositionLayout::fromDescriptor(composition_descriptor);
+        const auto names = [&](std::uint32_t begin, std::uint32_t count) {
+          std::string joined;
+          for (std::uint32_t l = begin; l < begin + count; ++l) {
+            if (!joined.empty()) joined += ",";
+            joined += layout.lanes().at(l).name;
+          }
+          return joined;
+        };
+        element_names = names(composition_descriptor.element_lane_begin, composition_descriptor.element_lane_count);
+        species_names = names(composition_descriptor.species_lane_begin, composition_descriptor.species_lane_count);
+        dust_names = names(composition_descriptor.dust_lane_begin, composition_descriptor.dust_lane_count);
+        ion_names = names(composition_descriptor.ion_lane_begin, composition_descriptor.ion_lane_count);
+      });
+      meta.uint32(type_group.get(), "CHUI_CompositionSchemaVersion", physics::k_gas_composition_schema);
+      meta.string(type_group.get(), "CHUI_CompositionLayoutName", composition_descriptor.layout_name);
+      meta.string(type_group.get(), "CHUI_CompositionFractionBasis",
+                  "lane_mass / (sum(element lanes) + sum(dust lanes))");
+      meta.string(
           type_group.get(), "CHUI_DetailedChemistryStorage",
           state.gas_composition.sparseStorageEnabled()
               ? "adaptive_sparse_by_gas_cell_id"
               : "dense_reference");
-      writeScalarStringAttribute(type_group.get(), "CHUI_ElementNames",
-                                 names(composition_descriptor.element_lane_begin, composition_descriptor.element_lane_count));
-      composition_elements_ds.emplace(createStreamingDataset(
-          type_group.get(), "CHUI_ElementMassFractions", H5T_IEEE_F64LE, file_row_count,
-          composition_descriptor.element_lane_count, policy));
+      meta.string(type_group.get(), "CHUI_ElementNames", element_names);
+      meta.dataset(composition_elements_ds.emplace(), type_group.get(), "CHUI_ElementMassFractions",
+                   H5T_IEEE_F64LE, file_row_count, composition_descriptor.element_lane_count, policy, close_order);
       if (composition_descriptor.species_lane_count != 0U) {
-        writeScalarStringAttribute(type_group.get(), "CHUI_SpeciesNames",
-                                   names(composition_descriptor.species_lane_begin, composition_descriptor.species_lane_count));
-        composition_species_ds.emplace(createStreamingDataset(
-            type_group.get(), "CHUI_SpeciesMassFractions", H5T_IEEE_F64LE, file_row_count,
-            composition_descriptor.species_lane_count, policy));
+        meta.string(type_group.get(), "CHUI_SpeciesNames", species_names);
+        meta.dataset(composition_species_ds.emplace(), type_group.get(), "CHUI_SpeciesMassFractions",
+                     H5T_IEEE_F64LE, file_row_count, composition_descriptor.species_lane_count, policy, close_order);
       }
       if (composition_descriptor.dust_lane_count != 0U) {
-        writeScalarStringAttribute(type_group.get(), "CHUI_DustNames",
-                                   names(composition_descriptor.dust_lane_begin, composition_descriptor.dust_lane_count));
-        composition_dust_ds.emplace(createStreamingDataset(
-            type_group.get(), "CHUI_DustMassFractions", H5T_IEEE_F64LE, file_row_count,
-            composition_descriptor.dust_lane_count, policy));
+        meta.string(type_group.get(), "CHUI_DustNames", dust_names);
+        meta.dataset(composition_dust_ds.emplace(), type_group.get(), "CHUI_DustMassFractions",
+                     H5T_IEEE_F64LE, file_row_count, composition_descriptor.dust_lane_count, policy, close_order);
       }
       if (composition_descriptor.ion_lane_count != 0U) {
         // C02 metal-ion ladders: nuclei mass in each ionization stage per
         // unit gas mass (same fraction basis as the other composition lanes).
-        writeScalarStringAttribute(type_group.get(), "CHUI_IonStageNames",
-                                   names(composition_descriptor.ion_lane_begin, composition_descriptor.ion_lane_count));
-        composition_ion_ds.emplace(createStreamingDataset(
-            type_group.get(), "CHUI_IonStageMassFractions", H5T_IEEE_F64LE, file_row_count,
-            composition_descriptor.ion_lane_count, policy));
+        meta.string(type_group.get(), "CHUI_IonStageNames", ion_names);
+        meta.dataset(composition_ion_ds.emplace(), type_group.get(), "CHUI_IonStageMassFractions",
+                     H5T_IEEE_F64LE, file_row_count, composition_descriptor.ion_lane_count, policy, close_order);
       }
       if (composition_sgs) add_double("CHUI_SgsSpecificEnergy");
       add_double("CHUI_MeanMolecularWeight");
@@ -1840,17 +2024,14 @@ void writeScienceSnapshotHdf5(
         config.physics.stellar_population_model != core::StellarPopulationModelConfig::kLegacyTable;
     std::optional<physics::StellarPopulationStore> population_store;
     if (population_out) {
-      writeScalarUint32Attribute(
-          type_group.get(), "CHUI_StellarPopulationSchemaVersion",
-          physics::k_stellar_population_schema);
-      writeScalarStringAttribute(type_group.get(), "CHUI_StellarChannelOrder", "AGB,CC,Ia");
-      star_channel_mass_ds.emplace(createStreamingDataset(
-          type_group.get(), "CHUI_StellarReturnedMassByChannel", H5T_IEEE_F64LE, file_row_count, 3U, policy));
-      star_channel_energy_ds.emplace(createStreamingDataset(
-          type_group.get(), "CHUI_StellarFeedbackEnergyByChannelErg", H5T_IEEE_F64LE, file_row_count, 3U, policy));
-      star_birth_elements_ds.emplace(createStreamingDataset(
-          type_group.get(), "CHUI_BirthElementMassFractions", H5T_IEEE_F64LE, file_row_count,
-          physics::k_chemical_element_count, policy));
+      meta.uint32(type_group.get(), "CHUI_StellarPopulationSchemaVersion", physics::k_stellar_population_schema);
+      meta.string(type_group.get(), "CHUI_StellarChannelOrder", "AGB,CC,Ia");
+      meta.dataset(star_channel_mass_ds.emplace(), type_group.get(), "CHUI_StellarReturnedMassByChannel",
+                   H5T_IEEE_F64LE, file_row_count, 3U, policy, close_order);
+      meta.dataset(star_channel_energy_ds.emplace(), type_group.get(), "CHUI_StellarFeedbackEnergyByChannelErg",
+                   H5T_IEEE_F64LE, file_row_count, 3U, policy, close_order);
+      meta.dataset(star_birth_elements_ds.emplace(), type_group.get(), "CHUI_BirthElementMassFractions",
+                   H5T_IEEE_F64LE, file_row_count, physics::k_chemical_element_count, policy, close_order);
       add_double("CHUI_BirthTimeCode");
       add_u32("CHUI_SnCcRealized");
       add_u32("CHUI_SnIaRealized");
@@ -1859,10 +2040,59 @@ void writeScienceSnapshotHdf5(
       add_double("CHUI_ChronologyTimeCode");
       add_u64("CHUI_ChronologyStepIndex");
       add_u8("CHUI_ChronologyInitialized");
-      population_store.emplace(state);
     }
 
-    const std::size_t chunk_rows = std::min(policy.chunk_particle_count, row_count);
+    // R18-07: everything from here to the end of the section's raw data is
+    // LOCAL (staging allocation, conversion, the population store, the
+    // independent-transfer hyperslab writes of this rank's disjoint rows). A
+    // local failure is captured and agreed once before the next matched
+    // operation, so no rank leaves a peer inside a collective close.
+    std::string alias_group_path;
+    std::exception_ptr staging_failure;
+    try {
+    if (population_out) population_store.emplace(state);
+    if (policy.write_particle_type_alias_groups) alias_group_path = toTypeAliasPath(type_index);
+    // R18-08: governed, adaptive chunk staging. The staging set of this
+    // section (base lanes below, plus the composition lane buffer for gas or
+    // the population buffers for stars) is charged BEFORE it is allocated and
+    // the lease outlives it (declared first). Under memory pressure the
+    // staging row count halves down to one row (the HDF5 dataset chunking is
+    // unchanged: it follows policy.chunk_particle_count); a refused single
+    // row is a local admission failure agreed below.
+    constexpr std::uint64_t k_base_staging_bytes_per_row =
+        22U * sizeof(double) + 3U * sizeof(std::uint32_t) + 3U * sizeof(std::uint8_t) + sizeof(std::uint32_t);
+    std::uint64_t extra_staging_bytes_per_row = 0U;
+    if (composition_out) {
+      const std::uint64_t widest = std::max({std::uint64_t{composition_descriptor.element_lane_count},
+                                             std::uint64_t{composition_descriptor.species_lane_count},
+                                             std::uint64_t{composition_descriptor.dust_lane_count},
+                                             std::uint64_t{composition_descriptor.ion_lane_count}});
+      extra_staging_bytes_per_row = widest * sizeof(double);
+    }
+    if (population_out) {
+      extra_staging_bytes_per_row = (6U + physics::k_chemical_element_count) * sizeof(double);
+    }
+    const std::uint64_t staging_bytes_per_row = k_base_staging_bytes_per_row + extra_staging_bytes_per_row;
+    std::size_t staging_rows = std::min(policy.chunk_particle_count, row_count);
+    core::MemoryReservation section_staging_lease;
+    if (payload.memory_governor != nullptr && staging_rows != 0U) {
+      for (;;) {
+        try {
+          core::MemoryReservation lease = payload.memory_governor->reserve(
+              core::MemoryClass::kDiagnostic,
+              core::checkedMemoryBytesMultiply(staging_rows, staging_bytes_per_row, "snapshot chunk staging"),
+              "io.snapshot.chunk_staging");
+          lease.commit();
+          section_staging_lease = std::move(lease);
+          break;
+        } catch (const core::MemoryAdmissionError&) {
+          if (staging_rows == 1U) throw;
+          staging_rows /= 2U;
+        }
+      }
+    }
+    write_metrics.observeStaging(staging_rows * staging_bytes_per_row);
+    const std::size_t chunk_rows = staging_rows;
     std::vector<double> coords(chunk_rows * 3U);
     std::vector<double> velocities(chunk_rows * 3U);
     std::vector<double> masses(chunk_rows);
@@ -1877,28 +2107,28 @@ void writeScienceSnapshotHdf5(
     particle_indices.reserve(chunk_rows);
 
     const auto write_double_extra = [&](std::string_view name, const double* values, std::size_t offset, std::size_t count) {
-      writeStreamingChunk(extra.at(std::string(name)), H5T_NATIVE_DOUBLE, values, file_row_base + offset, count);
+      writeStreamingChunk(write_metrics, extra.at(std::string(name)), H5T_NATIVE_DOUBLE, values, file_row_base + offset, count);
     };
     const auto write_u64_extra = [&](std::string_view name, const std::uint64_t* values, std::size_t offset, std::size_t count) {
-      writeStreamingChunk(extra.at(std::string(name)), H5T_NATIVE_UINT64, values, file_row_base + offset, count);
+      writeStreamingChunk(write_metrics, extra.at(std::string(name)), H5T_NATIVE_UINT64, values, file_row_base + offset, count);
     };
     const auto write_u32_extra = [&](std::string_view name, const std::uint32_t* values, std::size_t offset, std::size_t count) {
-      writeStreamingChunk(extra.at(std::string(name)), H5T_NATIVE_UINT32, values, file_row_base + offset, count);
+      writeStreamingChunk(write_metrics, extra.at(std::string(name)), H5T_NATIVE_UINT32, values, file_row_base + offset, count);
     };
     const auto write_u8_extra = [&](std::string_view name, const std::uint8_t* values, std::size_t offset, std::size_t count) {
-      writeStreamingChunk(extra.at(std::string(name)), H5T_NATIVE_UINT8, values, file_row_base + offset, count);
+      writeStreamingChunk(write_metrics, extra.at(std::string(name)), H5T_NATIVE_UINT8, values, file_row_base + offset, count);
     };
 
     auto write_base = [&](std::size_t output_offset, std::size_t count) {
-      writeStreamingChunk(coords_ds, H5T_NATIVE_DOUBLE, coords.data(), file_row_base + output_offset, count);
-      writeStreamingChunk(velocities_ds, H5T_NATIVE_DOUBLE, velocities.data(), file_row_base + output_offset, count);
-      writeStreamingChunk(masses_ds, H5T_NATIVE_DOUBLE, masses.data(), file_row_base + output_offset, count);
-      writeStreamingChunk(ids_ds, H5T_NATIVE_UINT64, ids.data(), file_row_base + output_offset, count);
+      writeStreamingChunk(write_metrics, coords_ds, H5T_NATIVE_DOUBLE, coords.data(), file_row_base + output_offset, count);
+      writeStreamingChunk(write_metrics, velocities_ds, H5T_NATIVE_DOUBLE, velocities.data(), file_row_base + output_offset, count);
+      writeStreamingChunk(write_metrics, masses_ds, H5T_NATIVE_DOUBLE, masses.data(), file_row_base + output_offset, count);
+      writeStreamingChunk(write_metrics, ids_ds, H5T_NATIVE_UINT64, ids.data(), file_row_base + output_offset, count);
       if (softening_ds.has_value()) {
-        writeStreamingChunk(*softening_ds, H5T_NATIVE_DOUBLE, softening.data(), file_row_base + output_offset, count);
+        writeStreamingChunk(write_metrics, *softening_ds, H5T_NATIVE_DOUBLE, softening.data(), file_row_base + output_offset, count);
       }
       if (softening_override_ds.has_value()) {
-        writeStreamingChunk(*softening_override_ds, H5T_NATIVE_UINT8, override_mask.data(), file_row_base + output_offset, count);
+        writeStreamingChunk(write_metrics, *softening_override_ds, H5T_NATIVE_UINT8, override_mask.data(), file_row_base + output_offset, count);
       }
     };
 
@@ -1987,13 +2217,13 @@ void writeScienceSnapshotHdf5(
           const double a_field = payload.mhd_scale_factor > 0.0 ? payload.mhd_scale_factor
                                                                 : state.metadata.scale_factor;
           for (std::size_t j = 0; j < count; ++j) {
-            const std::array<double, 3> b = mhd_sampler.cellField(state, offset + j);
+            const std::array<double, 3> b = mhd_sampler->cellField(state, offset + j);
             coords[j * 3U + 0U] = b[0];
             coords[j * 3U + 1U] = b[1];
             coords[j * 3U + 2U] = b[2];
             d7[j] = 0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / a_field;
           }
-          writeStreamingChunk(*magnetic_field_ds, H5T_NATIVE_DOUBLE, coords.data(),
+          writeStreamingChunk(write_metrics, *magnetic_field_ds, H5T_NATIVE_DOUBLE, coords.data(),
                               file_row_base + offset, count);
           write_double_extra("MagneticPressure", d7.data(), offset, count);
           // Restore the gas pressure staging overwritten above.
@@ -2022,6 +2252,7 @@ void writeScienceSnapshotHdf5(
           const auto& sidecar = state.gas_composition;
           const auto& cd = composition_descriptor;
           std::vector<double> lanes_buffer;
+          lanes_buffer.reserve(static_cast<std::size_t>(extra_staging_bytes_per_row / sizeof(double)) * count);
           const auto write_lanes = [&](const StreamingDataset& dataset, std::uint32_t begin, std::uint32_t width) {
             lanes_buffer.assign(static_cast<std::size_t>(width) * count, 0.0);
             for (std::size_t j = 0; j < count; ++j) {
@@ -2031,7 +2262,7 @@ void writeScienceSnapshotHdf5(
                 lanes_buffer[j * width + l] = gas > 0.0 ? sidecar.value(begin + l, row) / gas : 0.0;
               }
             }
-            writeStreamingChunk(dataset, H5T_NATIVE_DOUBLE, lanes_buffer.data(), file_row_base + offset, count);
+            writeStreamingChunk(write_metrics, dataset, H5T_NATIVE_DOUBLE, lanes_buffer.data(), file_row_base + offset, count);
           };
           write_lanes(*composition_elements_ds, cd.element_lane_begin, cd.element_lane_count);
           if (composition_species_ds.has_value()) write_lanes(*composition_species_ds, cd.species_lane_begin, cd.species_lane_count);
@@ -2076,11 +2307,6 @@ void writeScienceSnapshotHdf5(
           write_double_extra("CHUI_ChemistryCumulativeRadiativeLossErg", d5.data(), offset, count);
           write_double_extra("CHUI_ChemistryCumulativeHeatingGainErg", d6.data(), offset, count);
         }
-        const std::uint64_t staging_bytes = static_cast<std::uint64_t>(
-            count * (6U * sizeof(double) + sizeof(double) + sizeof(std::uint64_t) +
-                     17U * sizeof(double) + 3U * sizeof(std::uint64_t) + 3U * sizeof(std::uint8_t)));
-        const std::uint64_t logical_bytes = staging_bytes;
-        write_metrics.observe(staging_bytes, logical_bytes);
       }
     } else {
       std::size_t output_offset = 0U;
@@ -2113,7 +2339,7 @@ void writeScienceSnapshotHdf5(
           }
 
           if (type_index == 4U) {
-            const std::size_t row = star_row_by_particle.rowFor(
+            const std::size_t row = star_row_by_particle->rowFor(
                 static_cast<std::uint32_t>(idx));
             d0[j] = state.star_particles.metallicity_mass_fraction[row];
             d1[j] = state.star_particles.formation_scale_factor[row];
@@ -2128,7 +2354,7 @@ void writeScienceSnapshotHdf5(
             d6[j] = conversion.massToStored(state.star_particles.stellar_newly_synthesized_metals_cumulative_code[row]);
             d7[j] = state.star_particles.stellar_feedback_energy_cumulative_erg[row];
           } else if (type_index == 3U) {
-            const std::size_t row = tracer_row_by_particle.rowFor(
+            const std::size_t row = tracer_row_by_particle->rowFor(
                 static_cast<std::uint32_t>(idx));
             u640[j] = state.tracers.parent_particle_id[row];
             u641[j] = state.tracers.injection_step[row];
@@ -2137,7 +2363,7 @@ void writeScienceSnapshotHdf5(
             d1[j] = conversion.massToStored(state.tracers.last_host_mass_code[row]);
             d2[j] = conversion.massToStored(state.tracers.cumulative_exchanged_mass_code[row]);
           } else if (type_index == 5U) {
-            const std::size_t row = black_hole_row_by_particle.rowFor(
+            const std::size_t row = black_hole_row_by_particle->rowFor(
                 static_cast<std::uint32_t>(idx));
             d0[j] = conversion.massToStored(state.black_holes.subgrid_mass_code[row]);
             d1[j] = conversion.starFormationRateCodeToStored(state.black_holes.accretion_rate_code[row]);
@@ -2165,7 +2391,7 @@ void writeScienceSnapshotHdf5(
           write_double_extra("CHUI_StellarNewlySynthesizedMetalsCumulative", d6.data(), output_offset, count);
           write_double_extra("CHUI_StellarFeedbackEnergyCumulativeErg", d7.data(), output_offset, count);
           for (std::size_t j = 0; j < count; ++j) {
-            const std::size_t row = star_row_by_particle.rowFor(particle_indices[j]);
+            const std::size_t row = star_row_by_particle->rowFor(particle_indices[j]);
             d0[j] = conversion.massToStored(state.star_particles.stellar_deposited_mass_cumulative_code[row]);
             d1[j] = conversion.massToStored(state.star_particles.stellar_deposited_metals_cumulative_code[row]);
             d2[j] = state.star_particles.stellar_deposited_feedback_energy_cumulative_erg[row];
@@ -2178,7 +2404,7 @@ void writeScienceSnapshotHdf5(
             std::vector<double> energy(count * 3U);
             std::vector<double> birth(count * physics::k_chemical_element_count, 0.0);
             for (std::size_t j = 0; j < count; ++j) {
-              const std::size_t row = star_row_by_particle.rowFor(particle_indices[j]);
+              const std::size_t row = star_row_by_particle->rowFor(particle_indices[j]);
               for (std::size_t c = 0; c < 3U; ++c) {
                 channel[j * 3U + c] = conversion.massToStored(
                     state.star_particles.stellar_returned_mass_channel_cumulative_code[c][row]);
@@ -2200,9 +2426,9 @@ void writeScienceSnapshotHdf5(
               u641[j] = record.chronology_step_index;
               u81[j] = has && record.chronology_initialized != 0U ? 1U : 0U;
             }
-            writeStreamingChunk(*star_channel_mass_ds, H5T_NATIVE_DOUBLE, channel.data(), file_row_base + output_offset, count);
-            writeStreamingChunk(*star_channel_energy_ds, H5T_NATIVE_DOUBLE, energy.data(), file_row_base + output_offset, count);
-            writeStreamingChunk(*star_birth_elements_ds, H5T_NATIVE_DOUBLE, birth.data(), file_row_base + output_offset, count);
+            writeStreamingChunk(write_metrics, *star_channel_mass_ds, H5T_NATIVE_DOUBLE, channel.data(), file_row_base + output_offset, count);
+            writeStreamingChunk(write_metrics, *star_channel_energy_ds, H5T_NATIVE_DOUBLE, energy.data(), file_row_base + output_offset, count);
+            writeStreamingChunk(write_metrics, *star_birth_elements_ds, H5T_NATIVE_DOUBLE, birth.data(), file_row_base + output_offset, count);
             write_double_extra("CHUI_BirthTimeCode", d0.data(), output_offset, count);
             write_u32_extra("CHUI_SnCcRealized", u320.data(), output_offset, count);
             write_u32_extra("CHUI_SnIaRealized", u321.data(), output_offset, count);
@@ -2230,11 +2456,6 @@ void writeScienceSnapshotHdf5(
           write_double_extra("CHUI_BHDutyCycleTotalTimeCode", d7.data(), output_offset, count);
           write_u32_extra("CHUI_BHHostCellIndex", u320.data(), output_offset, count);
         }
-        const std::uint64_t staging_bytes = static_cast<std::uint64_t>(
-            count * (7U * sizeof(double) + sizeof(std::uint64_t) +
-                     8U * sizeof(double) + 3U * sizeof(std::uint64_t) +
-                     2U * sizeof(std::uint32_t) + 2U * sizeof(std::uint8_t)));
-        write_metrics.observe(staging_bytes, staging_bytes);
         output_offset += count;
         particle_indices.clear();
       }
@@ -2246,38 +2467,63 @@ void writeScienceSnapshotHdf5(
       }
     }
 
-    if (policy.write_particle_type_alias_groups) {
-      const std::string alias_group_path = toTypeAliasPath(type_index);
-      if (H5Lcreate_hard(
-              file.get(), std::string(schema.part_type_group[type_index]).c_str(),
-              file.get(), alias_group_path.c_str(), H5P_DEFAULT, H5P_DEFAULT) < 0) {
-        throw std::runtime_error("failed to create ParticleType compatibility alias");
-      }
+    } catch (...) {
+      staging_failure = std::current_exception();
     }
+    protocol.agree("snapshot_particle_staging", type_group_name, staging_failure);
+
+    if (policy.write_particle_type_alias_groups) {
+      meta.hardLink(file.get(), type_group_name, alias_group_path);
+    }
+    meta.closeAll(close_order, "PartType datasets");
+    meta.close(type_group, type_group_name);
   }
 
-  writeScalarUint64Attribute(header_group.get(), "CHUIPeakStagingBytes", write_metrics.peak_staging_bytes);
-  writeScalarUint64Attribute(header_group.get(), "CHUILogicalBytesWritten", write_metrics.logical_bytes_written);
-  writeScalarUint64Attribute(header_group.get(), "CHUIChunkWriteCount", write_metrics.chunk_write_count);
-  boundary_failure = nullptr;
-  if (H5Fflush(file.get(), H5F_SCOPE_GLOBAL) < 0) {
-    boundary_failure = std::make_exception_ptr(std::runtime_error("failed to flush snapshot file"));
-  }
-  agree_collective_boundary(boundary_failure, "file flush");
+  // Pass 18C3 (R18-07): FILE-GLOBAL provenance metrics. A rank-local value
+  // written into a shared collective attribute would be false (and the
+  // matched write would carry different data per rank). Semantics:
+  //   CHUIPeakStagingBytes    = MAX over ranks of the per-rank peak chunk
+  //                             staging (a per-member file: its own peak);
+  //   CHUILogicalBytesWritten = SUM over ranks of the payload bytes each rank
+  //                             wrote into its DISJOINT hyperslabs (no shared
+  //                             logical dataset is counted twice);
+  //   CHUIChunkWriteCount     = SUM over ranks of the per-rank chunk write
+  //                             batches (total independent write batches).
+  SnapshotWriteMetrics file_metrics = write_metrics;
+#if COSMOSIM_ENABLE_MPI && COSMOSIM_HDF5_PARALLEL
   if (payload.collective_single_file) {
-    // Close the remaining function-scope groups (reverse creation order),
-    // then the file itself; the file-close status is agreed.
-    provenance_group = Hdf5Handle();
-    units_group = Hdf5Handle();
-    parameters_group = Hdf5Handle();
-    config_group = Hdf5Handle();
-    header_group = Hdf5Handle();
-    boundary_failure = nullptr;
-    if (file.closeFileChecked() < 0) {
-      boundary_failure = std::make_exception_ptr(std::runtime_error("failed to close snapshot file"));
+    std::uint64_t peak = write_metrics.peak_staging_bytes;
+    std::uint64_t sums[2] = {write_metrics.logical_bytes_written, write_metrics.chunk_write_count};
+    std::uint64_t global_sums[2] = {0U, 0U};
+    if (MPI_Allreduce(&write_metrics.peak_staging_bytes, &peak, 1, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD) !=
+            MPI_SUCCESS ||
+        MPI_Allreduce(sums, global_sums, 2, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD) != MPI_SUCCESS) {
+      throw parallel::MpiCommunicatorFault("collective snapshot metric reduction failed");
     }
-    agree_collective_boundary(boundary_failure, "file close");
+    file_metrics.peak_staging_bytes = peak;
+    file_metrics.logical_bytes_written = global_sums[0];
+    file_metrics.chunk_write_count = global_sums[1];
   }
+#endif
+  meta.uint64(header_group.get(), "CHUIPeakStagingBytes", file_metrics.peak_staging_bytes);
+  meta.uint64(header_group.get(), "CHUILogicalBytesWritten", file_metrics.logical_bytes_written);
+  meta.uint64(header_group.get(), "CHUIChunkWriteCount", file_metrics.chunk_write_count);
+  const std::uint64_t flush_descriptor =
+      internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "file.flush");
+  protocol.prepare("snapshot_flush_preparation", "file flush", flush_descriptor, []() {});
+  protocol.call("snapshot_file_flush", "file flush", flush_descriptor,
+                [&]() { return static_cast<int>(H5Fflush(file.get(), H5F_SCOPE_GLOBAL)); });
+  // Deterministic checked closes: the remaining function-scope groups in
+  // reverse creation order, then the file (every status agreed).
+  meta.close(provenance_group, schema.provenance_group);
+  meta.close(units_group, schema.units_group);
+  meta.close(parameters_group, schema.parameters_group);
+  meta.close(config_group, schema.config_group);
+  meta.close(header_group, schema.header_group);
+  const std::uint64_t close_descriptor =
+      internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), "file.close");
+  protocol.prepare("snapshot_file_close_preparation", "file close", close_descriptor, []() {});
+  protocol.call("snapshot_file_close", "file close", close_descriptor, [&]() { return file.closeChecked(); });
   }  // close all HDF5 identifiers before filesystem publication
   if (transaction) {
     transaction->publish();
@@ -2286,6 +2532,7 @@ void writeScienceSnapshotHdf5(
   }
 #endif
 }
+
 
 void verifySingleFileScienceSnapshotPartitionHdf5(
     const std::filesystem::path& input_path,

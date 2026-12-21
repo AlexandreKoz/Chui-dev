@@ -92,6 +92,49 @@ It is no longer the implicit normal MPI science-product topology. `output.snapsh
 
 The HDF5 science schema remains `chui_science_snapshot_v6`; changing the publication/file topology does not reinterpret fields or restart state.
 
+### Collective writer protocol (Pass 18C3)
+
+`io::writeScienceSnapshotHdf5` with `collective_single_file = true` follows a
+prepare -> call -> vote protocol (`src/io/internal/collective_hdf5_protocol.hpp`):
+
+1. **Preflight.** All local validation, allocation and lookups (ID validation,
+   sidecar lookup arenas, MHD field sampler, EOS table, conversions, path text)
+   complete before the first collective. One agreement carries a structure digest
+   (path, normalized config and hash, generation, global counts, MHD and face-flux
+   switches, coefficient SHA, radiation flag, softening flags, chunk count, optional
+   pressure, alias groups, dialect, composition descriptor). A digest mismatch
+   (`... differs across ranks ...`) or a local failure is a symmetric, non-terminal
+   refusal on every rank before `H5Fcreate`.
+2. **Per-operation agreement.** Every metadata operation on the shared file
+   (file create, group/dataset/attribute create, attribute write, hard link,
+   object close, flush, file close) is prepared locally first (name and value
+   copies, dataspaces, property lists, capacity checks), then executed, then voted.
+   The vote is a single `MPI_Allreduce` (MIN over four 64-bit lanes) of the status
+   and of a descriptor hash of the operation kind, name, metadata and value, mixed
+   with the operation index. No allocation happens between an HDF5 return and its
+   vote.
+3. **Outcomes.** A prepare failure or descriptor mismatch is a symmetric refusal.
+   A call that fails on every rank is a symmetric rejection; handles close
+   normally with checked status. A call whose status differs across ranks (or a
+   post-call descriptor mismatch) is **divergence**: every rank abandons its HDF5
+   handles without entering another collective and throws the typed terminal
+   `CollectiveHdf5DivergenceFault` (`COLLECTIVE_HDF5_DIVERGED: ...`, a
+   `parallel::MpiCommunicatorFault`). Recovery from process loss is not claimed.
+4. **Raw data.** Particle hyperslabs use independent transfers; each `/PartTypeN`
+   staging section ends with an agreement of any deferred local failure before
+   the hard link and the reverse-order closes. Zero-row ranks run the same
+   operation sequence with empty selections.
+5. **Close -> verify -> publish.** File flush and close are agreed; then each rank
+   reads back its partition, the caller agrees, and only rank zero publishes and
+   writes the marker. A failed attempt never publishes; an earlier complete marker
+   is untouched; a same-runtime retry is supported.
+
+Test-only fault injection (`COSMOSIM_ENABLE_TESTS` builds):
+`COSMOSIM_MPI_TEST_FAULT=<point>:<rank>` fails a local prepare/agree point and
+`divergence_<point>:<rank>` reports a failed status after a successful call (once
+per protocol instance). The production fixture is
+`integration_snapshot_collective_protocol_mpi_np{1,2,4}`.
+
 ## Scientific fields
 
 PartType0 is emitted from authoritative dense gas-cell state. Stable gas identity is preserved
@@ -132,7 +175,10 @@ publishing the replacement.
 
 Producer-side staging is bounded by `SnapshotIoPolicy::chunk_particle_count` and HDF5
 hyperslab streaming; HDF5 chunking is not confused with full-species in-memory staging.
-Reports record peak staging bytes, logical bytes written, chunk writes, and storage properties
+When a memory governor is supplied, the staging set is admitted before allocation and the
+staged row count halves under pressure down to one row (Pass 18C3).
+Reports record measured peak staging bytes, logical bytes written, chunk writes (file-global
+in a collective file, see `docs/output_schema.md`), and storage properties
 actually inspected from the HDF5 datasets. Compression/chunk values are never fabricated as
 zero merely because the reader did not look.
 

@@ -60,7 +60,7 @@
         "docs/architecture/chui_rmhd_integration_specification_v02_addendum.md"
       ],
       "notes": [
-        "latest implementation state: ctx notes --doc chui_mhd_implementation_pass15 <terms>"
+        "latest implementation state: ctx notes --doc chui_mhd_implementation_pass15 <terms>; composition particle closure / cell-local mu / stage-local composition: ctx notes --doc chui_mhd_implementation_pass19_status <terms>"
       ]
     },
     "radiation": {

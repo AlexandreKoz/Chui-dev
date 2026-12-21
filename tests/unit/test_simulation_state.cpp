@@ -3,10 +3,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <sstream>
+#include <string>
 #include <type_traits>
 #include <stdexcept>
 #include <vector>
 
+#include "cosmosim/core/adaptive_resource_control.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
@@ -36,10 +39,12 @@ cosmosim::core::HierarchicalTimeBinScheduler makeMigrationScheduler(
   return scheduler;
 }
 
-// Pass 17A1 (M16-05/M16-06): registry structure is measured truth. A
-// rejected (prepared, never published) insertion may keep a grown bucket
-// table; it stays inside the admitted insertion bound and is visible in the
-// memory report. Publishing adds exactly structuralBytesOnPublish().
+// Pass 17A1 / 18C1 (M16-05/M16-06, R18-02): registry structure is measured
+// truth, and since 18C1 prepare() never grows the live table: a rejected
+// (prepared, never published) insertion leaves the live registry and the
+// memory report byte-identical. Publishing adds exactly
+// structuralBytesOnPublish(); a published, then erased module keeps the
+// grown table, which is reported.
 void testModuleSidecarRegistryStructuralAccounting() {
   namespace core = cosmosim::core;
   core::SimulationState state;
@@ -51,18 +56,19 @@ void testModuleSidecarRegistryStructuralAccounting() {
   const std::uint64_t before = state.sidecars.structuralOwnedBytes();
   const std::uint64_t bound = state.sidecars.insertionStructuralBoundBytes(block.module_name);
   assert(bound > 0U);
+  assert(state.sidecars.structuralAdmissionBytes(block) == bound);
   {
-    auto prepared = state.sidecars.prepare(block);  // discarded unpublished
-    state.sidecars.checkPreparedStructuralGrowth(before, bound);
+    auto prepared = state.sidecars.prepare(block, bound);  // discarded unpublished
+    assert(state.sidecars.structuralOwnedBytes() == before);  // live table untouched
+    state.sidecars.checkPreparedStructuralGrowth(before, 0U);
     assert(prepared.structuralBytesOnPublish() > 0U);
+    assert(prepared.privateStructuralBytes() > 0U && prepared.privateStructuralBytes() <= bound);
   }
   assert(state.sidecars.find(block.module_name) == nullptr);
-  const std::uint64_t retained = state.sidecars.structuralOwnedBytes();
-  assert(retained >= before && retained - before <= bound);
-  const auto report_rejected = core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state));
-  assert(report_rejected == report_before + (retained - before));
+  assert(state.sidecars.structuralOwnedBytes() == before);
+  assert(core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state)) == report_before);
 
-  auto prepared = state.sidecars.prepare(block);
+  auto prepared = state.sidecars.prepare(block, bound);
   const std::uint64_t on_publish = prepared.structuralBytesOnPublish();
   const std::uint64_t pre_publish = state.sidecars.structuralOwnedBytes();
   state.sidecars.publish(prepared);
@@ -76,10 +82,185 @@ void testModuleSidecarRegistryStructuralAccounting() {
     rejected = true;
   }
   assert(rejected);
+  // Existing-module replacement is admitted with zero structure bytes.
+  core::ModuleSidecarBlock replacement = block;
+  replacement.payload.assign(8U, std::byte{0x11});
+  auto swap_prepared = state.sidecars.prepare(replacement, 0U);
+  assert(swap_prepared.structuralBytesOnPublish() == 0U);
+  state.sidecars.publish(swap_prepared);
+  assert(state.sidecars.find(block.module_name)->payload.size() == 8U);
+}
+
+// Pass 18C1 (R18-02): the structure allocator refuses BEFORE allocating.
+// Under a too-small limit prepare() throws MemoryAdmissionError, charges no
+// more than the limit, and the live registry (blocks, addresses, structure
+// bytes, report) is unchanged; a sufficient limit then succeeds. A second
+// insertion relinks the first block without moving it.
+void testModuleSidecarRegistryEnforcedGrowthLimit() {
+  namespace core = cosmosim::core;
+  core::SimulationState state;
+  core::ModuleSidecarBlock first{};
+  first.module_name = "pass18c1_first_registry_module_with_heap_name";
+  first.payload.assign(16U, std::byte{0x01});
+  (void)state.sidecars.prepare(first, state.sidecars.structuralAdmissionBytes(first));  // discarded
+  auto p1 = state.sidecars.prepare(first, state.sidecars.structuralAdmissionBytes(first));
+  state.sidecars.publish(p1);
+  const core::ModuleSidecarBlock* first_address = state.sidecars.find(first.module_name);
+  assert(first_address != nullptr);
+
+  core::ModuleSidecarBlock second{};
+  second.module_name = "pass18c1_second_registry_module_with_heap_name";
+  second.payload.assign(24U, std::byte{0x02});
+  const std::uint64_t structure_before = state.sidecars.structuralOwnedBytes();
+  const auto report_before = core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state));
+  for (const std::uint64_t too_small : {std::uint64_t{0U}, std::uint64_t{8U}, std::uint64_t{40U}}) {
+    bool refused = false;
+    try {
+      core::ModuleSidecarRegistry::StructuralGrowthLimit limit(too_small);
+      try {
+        auto prepared = state.sidecars.prepare(second);
+        (void)prepared;
+      } catch (const core::MemoryAdmissionError&) {
+        refused = true;
+      }
+      assert(limit.chargedBytes() <= limit.admittedBytes());
+    } catch (const std::logic_error&) {
+      assert(false && "limit must not nest here");
+    }
+    assert(refused);
+    assert(state.sidecars.size() == 1U);
+    assert(state.sidecars.find(first.module_name) == first_address);
+    assert(state.sidecars.find(second.module_name) == nullptr);
+    assert(state.sidecars.structuralOwnedBytes() == structure_before);
+    assert(core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state)) == report_before);
+  }
+  // Limits do not nest.
+  {
+    core::ModuleSidecarRegistry::StructuralGrowthLimit outer(1024U);
+    bool nested = false;
+    try {
+      core::ModuleSidecarRegistry::StructuralGrowthLimit inner(1024U);
+    } catch (const std::logic_error&) {
+      nested = true;
+    }
+    assert(nested);
+  }
+  const std::uint64_t admitted = state.sidecars.structuralAdmissionBytes(second);
+  auto p2 = state.sidecars.prepare(second, admitted);
+  const std::uint64_t on_publish = p2.structuralBytesOnPublish();
+  state.sidecars.publish(p2);
+  assert(state.sidecars.structuralOwnedBytes() == structure_before + on_publish);
+  assert(state.sidecars.find(first.module_name) == first_address);  // relinked, not moved
+  assert(state.sidecars.find(second.module_name)->payload.size() == 24U);
+  // take(): node extraction, block moved out intact.
+  auto taken = state.sidecars.take(second.module_name);
+  assert(taken.has_value() && taken->payload.size() == 24U && taken->module_name == second.module_name);
+  assert(state.sidecars.find(second.module_name) == nullptr && state.sidecars.size() == 1U);
+  assert(!state.sidecars.take("absent_module").has_value());
+  // Particle-indexed blocks: validation scratch is part of the admission.
+  core::ModuleSidecarBlock indexed{};
+  indexed.module_name = "pass18c1_particle_indexed_registry_module";
+  indexed.particle_indexed = true;
+  indexed.row_stride_bytes = 8U;
+  for (std::uint64_t id = 1U; id <= 64U; ++id) indexed.particle_id_by_row.push_back(id);
+  indexed.payload.assign(8U * 64U, std::byte{0x03});
+  const std::uint64_t indexed_admission = state.sidecars.structuralAdmissionBytes(indexed);
+  assert(indexed_admission > state.sidecars.insertionStructuralBoundBytes(indexed.module_name));
+  bool scratch_refused = false;
+  try {
+    (void)state.sidecars.prepare(indexed, state.sidecars.insertionStructuralBoundBytes(indexed.module_name) / 4U);
+  } catch (const core::MemoryAdmissionError&) {
+    scratch_refused = true;
+  }
+  assert(scratch_refused);
+  auto p3 = state.sidecars.prepare(indexed, indexed_admission);
+  state.sidecars.publish(p3);
+  assert(state.sidecars.size() == 2U);
+}
+
+// Pass 18C1 (R18-02): the allocation-free V02 controller formatter must be
+// byte-identical to the previous std::ostringstream precision(17) record
+// (persisted in restarts), round-trip, and refuse an undersized buffer.
+std::string referenceV02Record(const cosmosim::core::V02ControlState& c) {
+  std::ostringstream text;
+  text.precision(17);
+  text << "module=chui_v02_joint_error_resource_control\n"
+       << "epoch=" << c.epoch << '\n'
+       << "chemistry_promotion_bias=" << c.chemistry_promotion_bias << '\n'
+       << "last_shadow_species_error=" << c.last_shadow_species_error << '\n'
+       << "last_shadow_samples=" << c.last_shadow_samples << '\n'
+       << "last_shadow_ion_error=" << c.last_shadow_ion_error << '\n'
+       << "last_shadow_ion_samples=" << c.last_shadow_ion_samples << '\n'
+       << "chemistry_detailed_rows=" << c.chemistry_detailed_rows << '\n'
+       << "chemistry_total_rows=" << c.chemistry_total_rows << '\n'
+       << "chemistry_promoted_last_interval=" << c.chemistry_promoted_last_interval << '\n'
+       << "last_headroom_bytes=" << c.last_headroom_bytes << '\n'
+       << "chemistry_growth_reserve_bytes=" << c.chemistry_growth_reserve_bytes << '\n'
+       << "optional_amr_budget_bytes=" << c.optional_amr_budget_bytes << '\n'
+       << "optional_amr_requests=" << c.optional_amr_requests << '\n'
+       << "optional_amr_admitted=" << c.optional_amr_admitted << '\n'
+       << "optional_benefit_floor=" << c.optional_benefit_floor << '\n';
+  return text.str();
+}
+
+void testV02ControllerRecordIsAllocationFreeAndByteIdentical() {
+  namespace core = cosmosim::core;
+  std::vector<core::V02ControlState> cases(4);
+  cases[1].epoch = 7U;
+  cases[1].chemistry_promotion_bias = 0.1;
+  cases[1].last_shadow_species_error = 1.0e-300;
+  cases[1].last_shadow_ion_error = 3.0 / 7.0;
+  cases[1].optional_benefit_floor = 1.25;
+  cases[1].chemistry_total_rows = 1000U;
+  cases[1].chemistry_detailed_rows = 999U;
+  cases[2].chemistry_promotion_bias = 123456789.123456789;
+  cases[2].optional_benefit_floor = 16.0;
+  cases[2].last_shadow_species_error = 2.2250738585072014e-308;
+  // Worst case: every unsigned field at its maximum width and long doubles.
+  constexpr std::uint64_t max = std::numeric_limits<std::uint64_t>::max();
+  cases[3].epoch = max;
+  cases[3].last_shadow_samples = max;
+  cases[3].last_shadow_ion_samples = max;
+  cases[3].chemistry_total_rows = max;
+  cases[3].chemistry_detailed_rows = max;
+  cases[3].chemistry_promoted_last_interval = max;
+  cases[3].last_headroom_bytes = max;
+  cases[3].chemistry_growth_reserve_bytes = max;
+  cases[3].optional_amr_budget_bytes = max;
+  cases[3].optional_amr_requests = max;
+  cases[3].optional_amr_admitted = max;
+  cases[3].chemistry_promotion_bias = 1.2345678901234567e-299;
+  cases[3].last_shadow_species_error = 1.7976931348623157e+308;
+  cases[3].last_shadow_ion_error = 9.8765432109876543e-301;
+  cases[3].optional_benefit_floor = 1.0000000000000002;
+  for (const auto& control : cases) {
+    std::array<char, core::k_v02_control_record_capacity_bytes> buffer{};
+    const std::size_t length = core::formatV02ControlRecord(control, buffer);
+    assert(std::string(buffer.data(), length) == referenceV02Record(control));
+    core::SimulationState state;
+    core::storeV02ControlState(state, control);
+    const core::ModuleSidecarBlock* block = state.sidecars.find(core::k_v02_control_module);
+    assert(block != nullptr && block->payload.size() == length);
+    assert(core::moduleSidecarBlockOwnedBytes(*block) <=
+           core::k_v02_control_record_heap_bound_bytes + sizeof(core::ModuleSidecarBlock));
+    const core::V02ControlState loaded = core::loadV02ControlState(state);
+    assert(loaded.epoch == control.epoch && loaded.optional_benefit_floor == control.optional_benefit_floor &&
+           loaded.last_shadow_ion_error == control.last_shadow_ion_error);
+  }
+  std::array<char, 64> small{};
+  bool refused = false;
+  try {
+    (void)core::formatV02ControlRecord(cases[3], small);
+  } catch (const std::length_error&) {
+    refused = true;
+  }
+  assert(refused);
 }
 
 int main() {
   testModuleSidecarRegistryStructuralAccounting();
+  testModuleSidecarRegistryEnforcedGrowthLimit();
+  testV02ControllerRecordIsAllocationFreeAndByteIdentical();
   static_assert(
       std::is_same_v<decltype(cosmosim::core::SimulationState{}.particles), cosmosim::core::ParticleSoa>,
       "SimulationState::particles must remain the authoritative persistent particle hot-lane owner");
