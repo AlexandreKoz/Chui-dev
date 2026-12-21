@@ -3,6 +3,7 @@
 #include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -24,19 +25,43 @@ constexpr std::size_t k_pending_flux_wire_bytes = 219U;
 constexpr std::size_t k_temporal_history_fixed_wire_bytes = 50U;
 constexpr std::size_t k_temporal_history_cell_wire_bytes = 128U;
 
+// Pass 17A2 (M16-02): the writer has three modes sharing one traversal of the
+// record, so the wire layout has exactly one definition:
+//  - owning: appends to an internal vector (legacy whole-record encode);
+//  - digest: counts the logical length and folds every byte into FNV-1a-64
+//    without storing anything (no allocation);
+//  - window: counts the logical position and stores only the bytes inside
+//    [window_begin, window_begin + window.size()) into caller-provided bounded
+//    storage (the fragment payload region of the one wire buffer).
 class WireWriter {
  public:
-  void u8(std::uint8_t value) { m_bytes.push_back(value); }
+  WireWriter() = default;
+
+  static WireWriter digest() {
+    WireWriter writer;
+    writer.m_mode = Mode::kDigest;
+    return writer;
+  }
+
+  static WireWriter window(std::size_t window_begin, std::span<std::uint8_t> window_bytes) {
+    WireWriter writer;
+    writer.m_mode = Mode::kWindow;
+    writer.m_window_begin = window_begin;
+    writer.m_window = window_bytes;
+    return writer;
+  }
+
+  void u8(std::uint8_t value) { put(value); }
 
   void u16(std::uint16_t value) {
     for (unsigned shift = 0; shift < 16U; shift += 8U) {
-      m_bytes.push_back(static_cast<std::uint8_t>((value >> shift) & 0xffU));
+      put(static_cast<std::uint8_t>((value >> shift) & 0xffU));
     }
   }
 
   void u32(std::uint32_t value) {
     for (unsigned shift = 0; shift < 32U; shift += 8U) {
-      m_bytes.push_back(static_cast<std::uint8_t>((value >> shift) & 0xffU));
+      put(static_cast<std::uint8_t>((value >> shift) & 0xffU));
     }
   }
 
@@ -44,7 +69,7 @@ class WireWriter {
 
   void u64(std::uint64_t value) {
     for (unsigned shift = 0; shift < 64U; shift += 8U) {
-      m_bytes.push_back(static_cast<std::uint8_t>((value >> shift) & 0xffULL));
+      put(static_cast<std::uint8_t>((value >> shift) & 0xffULL));
     }
   }
 
@@ -63,13 +88,44 @@ class WireWriter {
   }
 
   void bytes(std::span<const std::uint8_t> value) {
-    m_bytes.insert(m_bytes.end(), value.begin(), value.end());
+    if (m_mode == Mode::kOwning) {
+      m_bytes.insert(m_bytes.end(), value.begin(), value.end());
+      m_position += value.size();
+      return;
+    }
+    for (const std::uint8_t byte : value) put(byte);
   }
 
   [[nodiscard]] std::vector<std::uint8_t> take() && { return std::move(m_bytes); }
+  [[nodiscard]] std::uint64_t position() const noexcept { return m_position; }
+  [[nodiscard]] std::uint64_t digestValue() const noexcept { return m_digest; }
 
  private:
+  enum class Mode : std::uint8_t { kOwning, kDigest, kWindow };
+
+  void put(std::uint8_t value) {
+    switch (m_mode) {
+      case Mode::kOwning:
+        m_bytes.push_back(value);
+        break;
+      case Mode::kDigest:
+        m_digest = (m_digest ^ value) * k_fnv1a64_prime;
+        break;
+      case Mode::kWindow:
+        if (m_position >= m_window_begin && m_position - m_window_begin < m_window.size()) {
+          m_window[static_cast<std::size_t>(m_position - m_window_begin)] = value;
+        }
+        break;
+    }
+    ++m_position;
+  }
+
+  Mode m_mode = Mode::kOwning;
   std::vector<std::uint8_t> m_bytes;
+  std::uint64_t m_position = 0U;
+  std::uint64_t m_digest = k_fnv1a64_offset_basis;
+  std::uint64_t m_window_begin = 0U;
+  std::span<std::uint8_t> m_window{};
 };
 
 class WireReader {
@@ -627,9 +683,8 @@ PacketCapacityPlan planPacketCapacity(
   };
 }
 
-std::vector<std::uint8_t> encodeDmoParticleMigrationRecord(
-    const DmoParticleMigrationRecord& record) {
-  WireWriter out;
+namespace {
+void writeDmoParticleRecord(WireWriter& out, const DmoParticleMigrationRecord& record) {
   out.u32(k_dmo_particle_record_wire_version);
   out.u64(record.particle_id);
   out.u64(record.sfc_key);
@@ -640,6 +695,13 @@ std::vector<std::uint8_t> encodeDmoParticleMigrationRecord(
   out.f64(record.velocity_y_peculiar);
   out.f64(record.velocity_z_peculiar);
   out.f64(record.mass_code);
+}
+}  // namespace
+
+std::vector<std::uint8_t> encodeDmoParticleMigrationRecord(
+    const DmoParticleMigrationRecord& record) {
+  WireWriter out;
+  writeDmoParticleRecord(out, record);
   auto bytes = std::move(out).take();
   if (bytes.size() != dmoParticleMigrationWireBytes()) {
     throw std::logic_error("compact DMO migration wire size contract mismatch");
@@ -670,9 +732,8 @@ DmoParticleMigrationRecord decodeDmoParticleMigrationRecord(
   return record;
 }
 
-std::vector<std::uint8_t> encodeParticleMigrationRecord(
-    const core::ParticleMigrationRecord& record) {
-  WireWriter out;
+namespace {
+void writeParticleRecord(WireWriter& out, const core::ParticleMigrationRecord& record) {
   out.u32(k_particle_record_wire_version);
   out.u64(record.particle_id);
   out.u64(record.sfc_key);
@@ -711,6 +772,13 @@ std::vector<std::uint8_t> encodeParticleMigrationRecord(
 
   out.u64(static_cast<std::uint64_t>(record.module_sidecar_payloads.size()));
   for (const auto& payload : record.module_sidecar_payloads) appendModulePayload(out, payload);
+}
+}  // namespace
+
+std::vector<std::uint8_t> encodeParticleMigrationRecord(
+    const core::ParticleMigrationRecord& record) {
+  WireWriter out;
+  writeParticleRecord(out, record);
   return std::move(out).take();
 }
 
@@ -770,9 +838,8 @@ core::ParticleMigrationRecord decodeParticleMigrationRecord(
   return record;
 }
 
-std::vector<std::uint8_t> encodeAmrPatchMigrationRecord(
-    const core::AmrPatchMigrationRecord& record) {
-  WireWriter out;
+namespace {
+void writeAmrPatchRecord(WireWriter& out, const core::AmrPatchMigrationRecord& record) {
   out.u32(k_amr_patch_record_wire_version);
   appendAmrPatchFields(out, record.patch);
   out.u64(static_cast<std::uint64_t>(record.gas_cell_records.size()));
@@ -844,6 +911,13 @@ std::vector<std::uint8_t> encodeAmrPatchMigrationRecord(
       for (const double v : *lane) out.f64(v);
     }
   }
+}
+}  // namespace
+
+std::vector<std::uint8_t> encodeAmrPatchMigrationRecord(
+    const core::AmrPatchMigrationRecord& record) {
+  WireWriter out;
+  writeAmrPatchRecord(out, record);
   return std::move(out).take();
 }
 
@@ -1028,23 +1102,96 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
   return record;
 }
 
-std::vector<std::uint8_t> encodeFragment(
-    std::uint64_t record_sequence,
-    std::uint64_t record_total_bytes,
-    std::uint64_t fragment_offset,
-    std::span<const std::uint8_t> payload) {
-  if (fragment_offset > record_total_bytes ||
-      payload.size() > record_total_bytes - fragment_offset) {
+std::uint64_t fnv1a64(std::span<const std::uint8_t> bytes, std::uint64_t seed) noexcept {
+  std::uint64_t hash = seed;
+  for (const std::uint8_t byte : bytes) hash = (hash ^ byte) * k_fnv1a64_prime;
+  return hash;
+}
+
+namespace {
+
+template <typename TRecord, typename TWrite>
+[[nodiscard]] RecordWireDigest digestRecord(const TRecord& record, TWrite&& write) {
+  WireWriter out = WireWriter::digest();
+  write(out, record);
+  return RecordWireDigest{.bytes = out.position(), .fnv1a64 = out.digestValue()};
+}
+
+template <typename TRecord, typename TWrite>
+void encodeRecordRange(const TRecord& record, std::uint64_t offset, std::span<std::uint8_t> range,
+                       TWrite&& write) {
+  WireWriter out = WireWriter::window(core::checkedIntegralNarrow<std::size_t>(offset, "migration range offset"), range);
+  write(out, record);
+  if (offset > out.position() || range.size() > out.position() - offset) {
+    throw std::out_of_range("migration record range lies outside the record's logical wire image");
+  }
+}
+
+void writeFragmentHeader(WireWriter& out, std::uint64_t record_sequence, std::uint64_t record_total_bytes,
+                         std::uint64_t fragment_offset, std::uint64_t record_digest, std::size_t payload_bytes) {
+  if (fragment_offset > record_total_bytes || payload_bytes > record_total_bytes - fragment_offset) {
     throw std::invalid_argument("migration fragment lies outside encoded record extent");
   }
-  WireWriter out;
   out.u32(k_fragment_wire_version);
   out.u64(record_sequence);
   out.u64(record_total_bytes);
   out.u64(fragment_offset);
-  out.u32(core::checkedIntegralNarrow<std::uint32_t>(payload.size(), "migration fragment payload bytes"));
+  out.u64(record_digest);
+  out.u32(core::checkedIntegralNarrow<std::uint32_t>(payload_bytes, "migration fragment payload bytes"));
+}
+
+}  // namespace
+
+RecordWireDigest digestParticleMigrationRecord(const core::ParticleMigrationRecord& record) {
+  return digestRecord(record, writeParticleRecord);
+}
+RecordWireDigest digestAmrPatchMigrationRecord(const core::AmrPatchMigrationRecord& record) {
+  return digestRecord(record, writeAmrPatchRecord);
+}
+RecordWireDigest digestDmoParticleMigrationRecord(const DmoParticleMigrationRecord& record) {
+  return digestRecord(record, writeDmoParticleRecord);
+}
+
+void encodeParticleMigrationRecordRange(
+    const core::ParticleMigrationRecord& record, std::uint64_t offset, std::span<std::uint8_t> out) {
+  encodeRecordRange(record, offset, out, writeParticleRecord);
+}
+void encodeAmrPatchMigrationRecordRange(
+    const core::AmrPatchMigrationRecord& record, std::uint64_t offset, std::span<std::uint8_t> out) {
+  encodeRecordRange(record, offset, out, writeAmrPatchRecord);
+}
+void encodeDmoParticleMigrationRecordRange(
+    const DmoParticleMigrationRecord& record, std::uint64_t offset, std::span<std::uint8_t> out) {
+  encodeRecordRange(record, offset, out, writeDmoParticleRecord);
+}
+
+std::vector<std::uint8_t> encodeFragment(
+    std::uint64_t record_sequence,
+    std::uint64_t record_total_bytes,
+    std::uint64_t fragment_offset,
+    std::span<const std::uint8_t> payload,
+    std::uint64_t record_digest) {
+  WireWriter out;
+  writeFragmentHeader(out, record_sequence, record_total_bytes, fragment_offset, record_digest, payload.size());
   out.bytes(payload);
   return std::move(out).take();
+}
+
+std::span<std::uint8_t> prepareFragment(
+    std::vector<std::uint8_t>& buffer,
+    std::uint64_t record_sequence,
+    std::uint64_t record_total_bytes,
+    std::uint64_t fragment_offset,
+    std::uint64_t record_digest,
+    std::size_t payload_bytes) {
+  const std::size_t total = core::checkedSizeAdd(k_fragment_header_bytes, payload_bytes, "migration fragment bytes");
+  buffer.resize(total);
+  WireWriter header = WireWriter::window(0U, std::span<std::uint8_t>(buffer.data(), k_fragment_header_bytes));
+  writeFragmentHeader(header, record_sequence, record_total_bytes, fragment_offset, record_digest, payload_bytes);
+  if (header.position() != k_fragment_header_bytes) {
+    throw std::logic_error("migration fragment header size contract mismatch");
+  }
+  return std::span<std::uint8_t>(buffer.data() + k_fragment_header_bytes, payload_bytes);
 }
 
 FragmentView decodeFragment(std::span<const std::uint8_t> bytes) {
@@ -1056,6 +1203,7 @@ FragmentView decodeFragment(std::span<const std::uint8_t> bytes) {
   fragment.record_sequence = in.u64("fragment_record_sequence");
   fragment.record_total_bytes = in.u64("fragment_record_total_bytes");
   fragment.fragment_offset = in.u64("fragment_offset");
+  fragment.record_digest = in.u64("fragment_record_digest");
   const std::size_t payload_bytes = in.u32("fragment_payload_bytes");
   if (fragment.fragment_offset > fragment.record_total_bytes ||
       payload_bytes > fragment.record_total_bytes - fragment.fragment_offset) {
@@ -1064,6 +1212,79 @@ FragmentView decodeFragment(std::span<const std::uint8_t> bytes) {
   fragment.payload = in.remainingPayload(payload_bytes, "fragment_payload");
   if (!in.atEnd()) throw std::runtime_error("migration fragment has trailing bytes");
   return fragment;
+}
+
+bool InboundRecordAssembler::accept(const FragmentView& fragment) {
+  if (m_completed) throw std::logic_error("migration inbound record must be released before the next fragment");
+  if (!m_active) {
+    if (fragment.record_sequence != m_sequence) {
+      throw std::runtime_error(
+          "migration fragment record sequence is duplicated, reordered or foreign (expected " +
+          std::to_string(m_sequence) + ", received " + std::to_string(fragment.record_sequence) + ")");
+    }
+    if (m_sequence >= m_expected_records) {
+      throw std::runtime_error("migration fragment stream carries more records than were agreed");
+    }
+    if (fragment.fragment_offset != 0U) {
+      throw std::runtime_error("migration record stream is missing its leading fragment");
+    }
+    if (fragment.record_total_bytes == 0U ||
+        (m_max_record_bytes != 0U && fragment.record_total_bytes > m_max_record_bytes)) {
+      throw std::runtime_error("migration record fragment exceeds its agreed sequence or extent");
+    }
+    m_buffer.resize(core::checkedIntegralNarrow<std::size_t>(
+        fragment.record_total_bytes, "migration inbound record bytes"));
+    m_total_bytes = fragment.record_total_bytes;
+    m_digest = fragment.record_digest;
+    m_received_bytes = 0U;
+    m_active = true;
+  }
+  if (fragment.record_sequence != m_sequence || fragment.record_total_bytes != m_total_bytes ||
+      fragment.record_digest != m_digest) {
+    throw std::runtime_error("migration fragment sequence/extent/digest contract mismatch");
+  }
+  if (fragment.fragment_offset != m_received_bytes) {
+    throw std::runtime_error(
+        "migration fragment offset is duplicated, overlapping or leaves a gap (expected " +
+        std::to_string(m_received_bytes) + ", received " + std::to_string(fragment.fragment_offset) + ")");
+  }
+  if (fragment.payload.empty()) throw std::runtime_error("migration fragment carries no payload");
+  if (fragment.payload.size() > m_total_bytes - m_received_bytes) {
+    throw std::runtime_error("migration fragment exceeds inbound record assembly capacity");
+  }
+  std::copy(fragment.payload.begin(), fragment.payload.end(),
+            m_buffer.begin() + static_cast<std::ptrdiff_t>(m_received_bytes));
+  m_received_bytes += fragment.payload.size();
+  if (m_received_bytes != m_total_bytes) return false;
+  if (fnv1a64(std::span<const std::uint8_t>(m_buffer)) != m_digest) {
+    throw std::runtime_error("migration record failed its digest check: corrupt section rejected before decode");
+  }
+  m_completed = true;
+  return true;
+}
+
+std::span<const std::uint8_t> InboundRecordAssembler::completedRecord() const {
+  if (!m_completed) throw std::logic_error("migration inbound record is not complete");
+  return std::span<const std::uint8_t>(m_buffer);
+}
+
+void InboundRecordAssembler::releaseCompleted() {
+  if (!m_completed) throw std::logic_error("migration inbound record is not complete");
+  std::vector<std::uint8_t>().swap(m_buffer);
+  m_completed = false;
+  m_active = false;
+  ++m_sequence;
+  m_total_bytes = 0U;
+  m_received_bytes = 0U;
+  m_digest = 0U;
+}
+
+void InboundRecordAssembler::requireComplete() const {
+  if (m_active || m_completed || !m_buffer.empty() || m_sequence != m_expected_records) {
+    throw std::runtime_error("migration packet exchange ended with an incomplete record assembly (received " +
+                             std::to_string(m_sequence) + " of " + std::to_string(m_expected_records) +
+                             " records)");
+  }
 }
 
 std::size_t estimateParticleMigrationWireUpperBoundBytes(

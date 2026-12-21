@@ -97,6 +97,10 @@ std::uint64_t FailureCoordinator::failedRankCount(bool local_failed) const {
 void FailureCoordinator::rethrowCollectiveFailure(
     const std::exception_ptr& local_failure,
     std::string_view phase_name) const {
+  // Pass 17A1 (M16-01): never vote on a broken communicator.
+  if (parallel::isMpiCommunicatorFault(local_failure)) {
+    std::rethrow_exception(local_failure);
+  }
   const std::uint64_t failed_rank_count =
       failedRankCount(local_failure != nullptr);
   if (failed_rank_count == 0U) {

@@ -392,6 +392,21 @@ void accountModulePayloads(MemoryReportBuilder& builder, const ModuleSidecarRegi
              "module_sidecar." + block->module_name + ".particle_id_by_row",
              block->particle_id_by_row);
   }
+  // Pass 17A1 (M16-05/M16-06): registry buckets/nodes are retained heap; a
+  // rejected insertion keeps its grown bucket table, so it must be measured.
+  if (const std::uint64_t structure = registry.structuralOwnedBytes(); structure != 0U) {
+    builder.addEntry(MemoryEntry{.subsystem = MemorySubsystem::kSidecars,
+                                 .lifetime = MemoryLifetime::kPersistent,
+                                 .memory_class = defaultClassFor(MemorySubsystem::kSidecars,
+                                                                 MemoryLifetime::kPersistent),
+                                 .label = "module_sidecar.registry_structure",
+                                 .owned_capacity_bytes = structure,
+                                 .referenced_bytes = 0,
+                                 .high_water_bytes = structure,
+                                 .estimate_only = false,
+                                 .uncertainty_note =
+                                     "bucket array exact; nodes modelled as value_type plus two links"});
+  }
 }
 
 void accountWorkspace(MemoryReportBuilder& builder, const TransientStepWorkspace& workspace) {

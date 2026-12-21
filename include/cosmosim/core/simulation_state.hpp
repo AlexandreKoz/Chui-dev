@@ -619,6 +619,9 @@ class ModuleSidecarRegistry {
     PreparedBlock& operator=(const PreparedBlock&) = delete;
     [[nodiscard]] bool valid() const noexcept { return m_owner != nullptr; }
     [[nodiscard]] std::uint64_t ownedPayloadBytes() const;
+    // Structural bytes (node + heap node key) publish() adds to the
+    // registry's structuralOwnedBytes(); zero for an existing module.
+    [[nodiscard]] std::uint64_t structuralBytesOnPublish() const noexcept;
 
    private:
     friend class ModuleSidecarRegistry;
@@ -630,6 +633,24 @@ class ModuleSidecarRegistry {
   };
   [[nodiscard]] PreparedBlock prepare(ModuleSidecarBlock block);
   void publish(PreparedBlock& prepared) noexcept;
+
+  // Pass 17A1 (M16-05/M16-06): retained heap of the registry structure
+  // itself (bucket array when heap-allocated, one node per block modelled as
+  // value_type plus two links, heap node-key strings; the block's own
+  // payload/rows are reported per block). Accounted by
+  // collectSimulationMemoryReport as "module_sidecar.registry_structure", so
+  // bucket growth retained after a rejected prepare() is measured truth.
+  [[nodiscard]] std::uint64_t structuralOwnedBytes() const noexcept;
+  // Upper bound of the transient structural heap prepare() of a block named
+  // `module_name` can hold at once: old + new bucket arrays during the
+  // rehash, the staged node and its key/name strings. Zero for an existing
+  // module (prepare then allocates nothing in the registry). Callers lease
+  // this BEFORE prepare() and verify with checkPreparedStructuralGrowth().
+  [[nodiscard]] std::uint64_t insertionStructuralBoundBytes(std::string_view module_name) const noexcept;
+  // Throws MemoryAdmissionError when the structure retained after prepare()
+  // grew by more than `admitted_growth_bytes` relative to `structural_before`.
+  void checkPreparedStructuralGrowth(std::uint64_t structural_before,
+                                     std::uint64_t admitted_growth_bytes) const;
 
  private:
   BlockMap m_sidecars;

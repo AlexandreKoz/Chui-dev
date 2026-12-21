@@ -74,12 +74,35 @@ struct DecompositionWorkComponents {
 // face: three face-flux lanes and the edge EMF exchange. Memory: three face
 // lanes + three edge lanes per patch (f64). Measured runtime feedback
 // (applyRuntimeDecompositionFeedback) corrects the model when available.
+// Pass 17A2 (M16-07): provenance of the MHD patch cost factors. The
+// configuration-derived geometry heuristic is a deterministic cold start and
+// is labelled uncalibrated; kMeasured means ideal/non-ideal stage factors were
+// taken from measured per-accepted-interval stage counts of the previous
+// solver window. Neither is a calibrated timing model (Pass 25 scope).
+enum class DecompositionCostCalibration : std::uint8_t {
+  kUncalibratedColdStart = 0,
+  kMeasured = 1,
+};
+
 struct DecompositionMhdWorkModel {
   bool enabled = false;
+  // Units: stage evaluations per cell per accepted interval.
   double ideal_cell_factor = 2.0;
   double nonideal_stage_factor = 0.0;
   double face_comm_factor = 1.5;
+  DecompositionCostCalibration calibration = DecompositionCostCalibration::kUncalibratedColdStart;
 };
+
+// Pass 17A2 (M16-07): returns `cold_start` relabelled kMeasured with the
+// ideal and non-ideal stage factors replaced by measured stage counts per
+// accepted interval when `measurements` carry a usable MHD frame (accepted
+// intervals > 0 and ideal stage evaluations > 0); otherwise returns
+// `cold_start` unchanged (kUncalibratedColdStart). The communication factor
+// stays the cold-start value (no measured per-boundary-face traffic yet).
+struct DecompositionRuntimeMeasurements;
+[[nodiscard]] DecompositionMhdWorkModel resolveMeasuredMhdWorkModel(
+    const DecompositionMhdWorkModel& cold_start,
+    const DecompositionRuntimeMeasurements& measurements) noexcept;
 
 void addMhdPatchWorkComponents(DecompositionWorkComponents& components, std::uint32_t nx,
                                std::uint32_t ny, std::uint32_t nz,
@@ -521,6 +544,16 @@ struct DecompositionRuntimeMeasurements {
   double gpu_kernel_ms_recent = 0.0;
   double accelerator_occupancy_fraction_recent = 0.0;
   bool has_measurements = false;
+  // Pass 17A2 (M16-07): measured MHD stage/subcycle counts of the most recent
+  // accepted interval (rejected attempts included as cost). Producers publish
+  // actual counts only; zero/false leaves the cold-start model in force.
+  std::uint64_t mhd_accepted_intervals_recent = 0;
+  std::uint64_t mhd_ideal_stage_evaluations_recent = 0;
+  std::uint64_t mhd_rkl_stages_recent = 0;
+  std::uint64_t mhd_hall_subcycles_recent = 0;
+  std::uint64_t mhd_faces_solved_recent = 0;
+  std::uint64_t mhd_fallback_faces_recent = 0;
+  bool has_mhd_measurements = false;
   bool has_spatial_tree_work = false;
   // Decayed global work per local-target activation in fixed spatial bins.
   // One unit = one node visit or one actual leaf-pair evaluation. These are
@@ -1242,6 +1275,20 @@ struct DistributedExecutionTopology;
     const DistributedRestartState& restart_state,
     const DistributedExecutionTopology& runtime_topology);
 
+// Pass 17A1 (M16-01): an MPI call itself failed (communicator or process
+// fault), as distinct from a rank-local application exception or an
+// admission refusal. The communicator state is undefined after such a fault:
+// collective failure coordinators do NOT enter a further agreement for it
+// (that could hang), they rethrow it unchanged. CHUI makes no MPI
+// process-loss recovery claim; the run must terminate.
+class MpiCommunicatorFault : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+// True when `failure` holds an MpiCommunicatorFault.
+[[nodiscard]] bool isMpiCommunicatorFault(const std::exception_ptr& failure) noexcept;
+
 class MpiContext {
  public:
   MpiContext();
@@ -1272,7 +1319,9 @@ class MpiContext {
   // throw. All ranks must call this for the same phase. If any participant
   // failed, every participant throws before entering the following payload
   // communication; the first failing rank and its bounded diagnostic are
-  // propagated deterministically.
+  // propagated deterministically. A local MpiCommunicatorFault is rethrown
+  // without entering the agreement; a failing agreement collective throws
+  // MpiCommunicatorFault.
   void rethrowCollectivePreparationFailure(
       const std::exception_ptr& local_failure,
       std::string_view phase_name) const;

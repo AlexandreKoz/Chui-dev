@@ -28,6 +28,7 @@
 #include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/amr/amr_production_regrid.hpp"
 #include "cosmosim/amr/amr_patch_indexing.hpp"
+#include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/parallel/composition_exchange.hpp"
 #include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/adaptive_resource_control.hpp"
@@ -903,6 +904,23 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   }
   [[nodiscard]] std::uint64_t ghostExchangeBytesRecent() const noexcept override {
     return m_last_ghost_refresh.sent_bytes + m_last_ghost_refresh.received_bytes;
+  }
+  void contributeMhdWorkMeasurements(
+      parallel::DecompositionRuntimeMeasurements& measurements) const noexcept override {
+    if (!m_mhd) return;
+    const mhd::MhdLevelAdvanceResult& last = m_mhd->lastResult();
+    if (!last.accepted || last.ideal_stage_evaluations_attempted == 0U) return;
+    // Actual counts of the last accepted interval, rejected attempts included
+    // as cost (the *_attempted lanes).
+    measurements.mhd_accepted_intervals_recent = 1U;
+    measurements.mhd_ideal_stage_evaluations_recent = last.ideal_stage_evaluations_attempted;
+    measurements.mhd_rkl_stages_recent = last.transport_attempted.rkl_stage_count;
+    measurements.mhd_hall_subcycles_recent = last.transport_attempted.hall_subcycle_count;
+    measurements.mhd_faces_solved_recent = last.ideal_attempted.faces_solved;
+    measurements.mhd_fallback_faces_recent =
+        last.ideal_attempted.hlle_fallback_faces + last.ideal_attempted.first_order_faces;
+    measurements.has_mhd_measurements = true;
+    measurements.has_measurements = true;
   }
   [[nodiscard]] std::size_t remoteImportedGhostCount() const noexcept override {
     return m_last_remote_ghost_boundary_report.imported_ghosts;
@@ -5821,11 +5839,16 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       if (m_mhd != nullptr) m_mhd->discardRegridBinding(prior_mhd_binding);
       throw;
     }
+    // Pass 17A1 (M16-05): accepted-state boundary. Everything below is
+    // noexcept cache invalidation or non-authoritative diagnostics: a
+    // failure here can neither report the published regrid as rejected nor
+    // change collective order (no rank votes after publication).
+    static_assert(std::is_nothrow_copy_assignable_v<amr::ProductionAmrRegridSummary>);
     if (m_mhd != nullptr) m_mhd->invalidateHierarchyBinding();
     m_geometry_assurance.invalidate();
     m_last_regrid_summary = summary;
-    if (context.profiler_session != nullptr) {
-      context.profiler_session->recordEvent(core::RuntimeEvent{
+    (void)core::recordNonAuthoritativeEvent(context.profiler_session, [&]() {
+      return core::RuntimeEvent{
           .event_kind = "hydro.amr_automatic_regrid",
           .severity = core::RuntimeEventSeverity::kInfo,
           .subsystem = "hydro.amr",
@@ -5868,8 +5891,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
                        std::to_string(plan.refined_below_gravity_softening)},
                       {"skipped_not_quiescent", plan.skipped_not_quiescent ? "true" : "false"},
                       {"mass_change_code", std::to_string(summary.mass_change_code)},
-                      {"total_energy_change_code", std::to_string(summary.total_energy_change_code)}}});
-    }
+                      {"total_energy_change_code", std::to_string(summary.total_energy_change_code)}}};
+    });
   }
 
   struct HydroGeometryCacheKey {

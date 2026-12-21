@@ -219,9 +219,23 @@ std::uint64_t MpiContext::allreduceXorUint64(std::uint64_t local_value) const {
 }
 
 
+bool isMpiCommunicatorFault(const std::exception_ptr& failure) noexcept {
+  if (failure == nullptr) return false;
+  try {
+    std::rethrow_exception(failure);
+  } catch (const MpiCommunicatorFault&) {
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 void MpiContext::rethrowCollectivePreparationFailure(
     const std::exception_ptr& local_failure,
     std::string_view phase_name) const {
+  if (isMpiCommunicatorFault(local_failure)) {
+    std::rethrow_exception(local_failure);
+  }
 #if defined(COSMOSIM_ENABLE_MPI) && COSMOSIM_ENABLE_MPI
   if (m_is_enabled) {
     const int local_failed = local_failure != nullptr ? 1 : 0;
@@ -229,7 +243,7 @@ void MpiContext::rethrowCollectivePreparationFailure(
     if (MPI_Allreduce(
             &local_failed, &failed_count, 1, MPI_INT, MPI_SUM,
             MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error(
+      throw MpiCommunicatorFault(
           "MPI readiness Allreduce failed during collective preparation phase");
     }
     if (failed_count == 0) {
@@ -241,7 +255,7 @@ void MpiContext::rethrowCollectivePreparationFailure(
     if (MPI_Allreduce(
             &local_candidate, &failure_rank, 1, MPI_INT, MPI_MIN,
             MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error(
+      throw MpiCommunicatorFault(
           "MPI failure-rank Allreduce failed during collective preparation phase");
     }
 
@@ -267,7 +281,7 @@ void MpiContext::rethrowCollectivePreparationFailure(
         MPI_Bcast(
             message_buffer.data(), static_cast<int>(message_buffer.size()), MPI_CHAR,
             failure_rank, MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error(
+      throw MpiCommunicatorFault(
           "MPI diagnostic broadcast failed during collective preparation phase");
     }
     throw std::runtime_error(

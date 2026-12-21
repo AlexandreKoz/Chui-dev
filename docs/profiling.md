@@ -447,6 +447,24 @@ consumers needing lifetime counts must use severity totals/counters. Retained
 payload/string capacity is included in memory reports; prospective admission of
 each dynamic event payload remains a follow-up limitation.
 
+Pass 17A1 (MP12): diagnostics recorded after a collectively accepted state
+was published (automatic AMR regrid, runtime migration commit and rebalance
+decision events) go through `core::recordNonAuthoritativeEvent`. A failure to
+build or retain such an event is never thrown or voted on; it increments the
+saturating `ProfilerSession::droppedEventCount()`, emitted as
+`summary.dropped_event_count` in `operational_report.json` (additive field,
+report version unchanged) and cleared by `reset()`.
+
+Pass 17A2 (M16-07): every MHD runtime rebalance sets three non-authoritative
+counters describing the MHD decomposition cost model it used:
+`decomposition_mhd_cost_model_measured` (1 when the ideal and non-ideal
+stage factors came from the rank-agreed measured stage counts of the last
+accepted interval, 0 for the deterministic, explicitly uncalibrated cold start),
+and `decomposition_mhd_ideal_cell_factor_bits` /
+`decomposition_mhd_nonideal_stage_factor_bits` (IEEE-754 bit patterns; decode
+with `bit_cast<double>`). These are measured stage counts, not a calibrated
+timing model; no speedup is claimed.
+
 ## Frozen-source split/leaf/block sweeps
 
 `bench_tree_pm_sweep` and `python3 tools/treepm_sweep.py` provide external

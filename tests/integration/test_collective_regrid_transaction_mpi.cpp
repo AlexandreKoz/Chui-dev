@@ -291,6 +291,55 @@ void runCandidateRegridCase(const par::MpiContext& mpi) {
 }
 
 
+// Pass 17A1 (M16-05/M16-06): a controller block that does NOT yet exist is
+// inserted through the live registry's prepare(), which may grow the live
+// bucket table before agreement. A peer-agreed rejection at final accounting
+// keeps that grown table (it is retained heap): the governor baseline must
+// equal the measured report (which now includes the registry structure), no
+// lease may survive, the block must be absent and the lanes untouched. The
+// same runtime then retries and publishes. Also checks the borrowed growth
+// lease was unpinned (a pinned lease would terminate on release).
+void runControllerInsertionGrowthCase(const par::MpiContext& mpi) {
+  const int rank = mpi.worldRank();
+  auto state = makeState(rank, mpi.worldSize());
+  const auto initial = state;
+  const auto original_generation = state.cellIndexGeneration();
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{.hard_limit_bytes = 1U << 22U});
+  governor.setBaselineOwnedBytes(baseline(state));
+  const auto application = [&](core::SimulationState& candidate) {
+    if (!candidate.cells.mass_code.empty()) candidate.cells.mass_code[0] += 2.0;
+  };
+  const auto controller = [&](core::SimulationState& candidate) {
+    candidate.sidecars.upsert(controllerBlock(96U, std::byte{0x17}));
+  };
+  const std::array stages{wi::CandidateRegridStage("insertion apply", application)};
+  const wi::CandidateRegridStage controller_stage("insertion controller", controller);
+  const std::string fault = "regrid_final_accounting:" + std::to_string(std::max(1, mpi.worldSize()) - 1);
+  setenv("COSMOSIM_MPI_TEST_FAULT", fault.c_str(), 1);
+  bool refused = false;
+  try {
+    wi::runCandidateRegridTransaction(state, mpi, &governor, true, stages, controller_stage, k_controller);
+  } catch (const std::exception&) {
+    refused = true;
+  }
+  unsetenv("COSMOSIM_MPI_TEST_FAULT");
+  const auto snap = governor.snapshot();
+  const bool rolled_back = refused && sameCells(state, initial) && state.sidecars.find(k_controller) == nullptr &&
+      state.cellIndexGeneration() == original_generation && snap.baseline_owned_bytes == baseline(state) &&
+      snap.committed_bytes == 0U && snap.reserved_bytes == 0U;
+  require(mpi.allreduceMaxUint64(rolled_back ? 0U : 1U) == 0U,
+          "rejected controller insertion kept truthful baseline incl. retained registry growth", rank);
+
+  wi::runCandidateRegridTransaction(state, mpi, &governor, true, stages, controller_stage, k_controller);
+  const auto* block = state.sidecars.find(k_controller);
+  const auto after = governor.snapshot();
+  const bool published = block != nullptr && block->payload.size() == 96U &&
+      (state.cells.mass_code.empty() || state.cells.mass_code[0] == initial.cells.mass_code[0] + 2.0) &&
+      after.baseline_owned_bytes == baseline(state) && after.committed_bytes == 0U && after.reserved_bytes == 0U;
+  require(mpi.allreduceMaxUint64(published ? 0U : 1U) == 0U,
+          "same-runtime controller insertion retry published with exact baseline", rank);
+}
+
 #if COSMOSIM_ENABLE_HDF5
 // Two root leaves on separate ranks. Refine the right leaf first so the
 // second regrid must consume fine-side authority from a remote rank. The
@@ -469,6 +518,7 @@ int main(int argc, char** argv) {
     runControllerCase(mpi, "zero-work-rank controller rejection", size - 1, true);
     runControllerAdmissionRefusal(mpi);
     runCandidateRegridCase(mpi);
+    runControllerInsertionGrowthCase(mpi);
 #if COSMOSIM_ENABLE_HDF5
     if (size >= 2) runMagnetizedRegridCase(mpi);
 #endif

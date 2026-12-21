@@ -1645,6 +1645,7 @@ void TimeCoordinator::runRungZeroSegment(
     rebalance_measurements.hydro_face_fluxes_recent = hydro_profile.face_count;
     rebalance_measurements.hydro_wall_ms_recent = hydro_profile.total_ms;
     rebalance_measurements.ghost_exchange_bytes_recent += hydro_ghost_exchange_bytes;
+    m_hydro_amr.contributeMhdWorkMeasurements(rebalance_measurements);
     rebalance_measurements.has_measurements = rebalance_measurements.has_measurements ||
         hydro_profile.face_count > 0 || hydro_profile.total_ms > 0.0 ||
         hydro_ghost_exchange_bytes > 0;

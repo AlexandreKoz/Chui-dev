@@ -1,4 +1,5 @@
 #include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -285,6 +286,62 @@ void validateModuleSidecarBlock(const ModuleSidecarBlock& block) {
 void ModuleSidecarRegistry::upsert(ModuleSidecarBlock block) {
   validateModuleSidecarBlock(block);
   m_sidecars[block.module_name] = std::move(block);
+}
+
+namespace {
+// libstdc++ keeps a one-bucket table inline (no heap). Other bucket counts
+// are one heap pointer per bucket.
+[[nodiscard]] std::uint64_t registryBucketHeapBytes(std::size_t bucket_count) noexcept {
+  return bucket_count > 1U ? static_cast<std::uint64_t>(bucket_count) * sizeof(void*) : 0U;
+}
+[[nodiscard]] std::uint64_t heapStringBytes(std::size_t capacity) noexcept {
+  // Conservative: strings above the small-string capacity own capacity + 1.
+  return capacity > 15U ? static_cast<std::uint64_t>(capacity) + 1U : 0U;
+}
+}  // namespace
+
+std::uint64_t ModuleSidecarRegistry::structuralOwnedBytes() const noexcept {
+  constexpr std::uint64_t node_bytes = sizeof(BlockMap::value_type) + 2U * sizeof(void*);
+  std::uint64_t bytes = registryBucketHeapBytes(m_sidecars.bucket_count());
+  // The mapped block's own strings/payload belong to the block (payload and
+  // rows are reported per block); only the node and its key are structure,
+  // so swapping an existing block's contents never changes this value.
+  for (const auto& entry : m_sidecars) {
+    bytes += node_bytes + heapStringBytes(entry.first.capacity());
+  }
+  return bytes;
+}
+
+std::uint64_t ModuleSidecarRegistry::insertionStructuralBoundBytes(std::string_view module_name) const noexcept {
+  if (m_sidecars.find(module_name) != m_sidecars.end()) return 0U;
+  // reserve(size + 1): any conforming growth policy picks at most the next
+  // prime / power of two above max(current, ceil((size+1)/max_load)) or a
+  // doubling of the current count; three times that plus a small floor
+  // bounds both libstdc++ and libc++. The bound is enforced after the fact
+  // by checkPreparedStructuralGrowth().
+  const double load = std::max(m_sidecars.max_load_factor(), 1.0e-3F);
+  const auto needed = static_cast<std::uint64_t>(
+      std::ceil(static_cast<double>(m_sidecars.size() + 1U) / static_cast<double>(load)));
+  const std::uint64_t new_buckets =
+      3U * std::max<std::uint64_t>(m_sidecars.bucket_count(), needed) + 16U;
+  constexpr std::uint64_t node_bytes = sizeof(BlockMap::value_type) + 2U * sizeof(void*);
+  const std::uint64_t name_bytes = 2U * (heapStringBytes(module_name.size()) + module_name.size() + 1U);
+  return registryBucketHeapBytes(m_sidecars.bucket_count()) + new_buckets * sizeof(void*) +
+      node_bytes + name_bytes;
+}
+
+std::uint64_t ModuleSidecarRegistry::PreparedBlock::structuralBytesOnPublish() const noexcept {
+  if (!valid() || m_existing || m_node.empty()) return 0U;
+  return sizeof(BlockMap::value_type) + 2U * sizeof(void*) + heapStringBytes(m_node.key().capacity());
+}
+
+void ModuleSidecarRegistry::checkPreparedStructuralGrowth(
+    std::uint64_t structural_before, std::uint64_t admitted_growth_bytes) const {
+  const std::uint64_t now = structuralOwnedBytes();
+  if (now > structural_before && now - structural_before > admitted_growth_bytes) {
+    throw MemoryAdmissionError(
+        "module sidecar registry structure grew beyond its admitted insertion bound");
+  }
 }
 
 ModuleSidecarRegistry::PreparedBlock ModuleSidecarRegistry::prepare(ModuleSidecarBlock block) {

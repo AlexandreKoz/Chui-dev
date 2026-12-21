@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "cosmosim/core/memory_accounting.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/time_integration.hpp"
 
@@ -34,7 +36,50 @@ cosmosim::core::HierarchicalTimeBinScheduler makeMigrationScheduler(
   return scheduler;
 }
 
+// Pass 17A1 (M16-05/M16-06): registry structure is measured truth. A
+// rejected (prepared, never published) insertion may keep a grown bucket
+// table; it stays inside the admitted insertion bound and is visible in the
+// memory report. Publishing adds exactly structuralBytesOnPublish().
+void testModuleSidecarRegistryStructuralAccounting() {
+  namespace core = cosmosim::core;
+  core::SimulationState state;
+  assert(state.sidecars.structuralOwnedBytes() == 0U);  // inline single bucket
+  const auto report_before = core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state));
+  core::ModuleSidecarBlock block{};
+  block.module_name = "pass17a1_structural_registry_module_name";  // heap (> SSO) name
+  block.payload.assign(32U, std::byte{0x5a});
+  const std::uint64_t before = state.sidecars.structuralOwnedBytes();
+  const std::uint64_t bound = state.sidecars.insertionStructuralBoundBytes(block.module_name);
+  assert(bound > 0U);
+  {
+    auto prepared = state.sidecars.prepare(block);  // discarded unpublished
+    state.sidecars.checkPreparedStructuralGrowth(before, bound);
+    assert(prepared.structuralBytesOnPublish() > 0U);
+  }
+  assert(state.sidecars.find(block.module_name) == nullptr);
+  const std::uint64_t retained = state.sidecars.structuralOwnedBytes();
+  assert(retained >= before && retained - before <= bound);
+  const auto report_rejected = core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state));
+  assert(report_rejected == report_before + (retained - before));
+
+  auto prepared = state.sidecars.prepare(block);
+  const std::uint64_t on_publish = prepared.structuralBytesOnPublish();
+  const std::uint64_t pre_publish = state.sidecars.structuralOwnedBytes();
+  state.sidecars.publish(prepared);
+  assert(state.sidecars.structuralOwnedBytes() == pre_publish + on_publish);
+  // Existing module: no structural insertion cost, no growth allowance.
+  assert(state.sidecars.insertionStructuralBoundBytes(block.module_name) == 0U);
+  bool rejected = false;
+  try {
+    state.sidecars.checkPreparedStructuralGrowth(0U, 0U);
+  } catch (const core::MemoryAdmissionError&) {
+    rejected = true;
+  }
+  assert(rejected);
+}
+
 int main() {
+  testModuleSidecarRegistryStructuralAccounting();
   static_assert(
       std::is_same_v<decltype(cosmosim::core::SimulationState{}.particles), cosmosim::core::ParticleSoa>,
       "SimulationState::particles must remain the authoritative persistent particle hot-lane owner");
