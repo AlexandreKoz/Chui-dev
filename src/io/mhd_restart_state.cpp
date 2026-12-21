@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cosmosim/core/build_config.hpp"
+#include "io/internal/collective_hdf5_protocol.hpp"
 
 #if COSMOSIM_ENABLE_HDF5
 #include <hdf5.h>
@@ -36,7 +37,9 @@ class Handle {
   using Closer = herr_t (*)(hid_t);
   Handle(hid_t id, Closer closer) : m_id(id), m_closer(closer) {}
   ~Handle() {
-    if (m_id >= 0) {
+    // Pass 18C3 (R18-07): after a collective divergence the identifier is
+    // dropped instead of issuing a (collective) close.
+    if (m_id >= 0 && !internal::collectiveHdf5HandlesAbandoned()) {
       m_closer(m_id);
     }
   }
@@ -50,9 +53,10 @@ class Handle {
   // handle empty so the destructor does not close it a second time.
   [[nodiscard]] herr_t close() noexcept {
     if (m_id < 0) return 0;
-    const herr_t status = m_closer(m_id);
+    const hid_t id = m_id;
     m_id = -1;
-    return status;
+    if (internal::collectiveHdf5HandlesAbandoned()) return 0;
+    return m_closer(id);
   }
 
  private:
@@ -369,18 +373,24 @@ namespace {
 // rank enters the next collective metadata or data operation; every rank
 // then throws. The communicator is MPI_COMM_WORLD, the communicator the
 // snapshot file access property list is opened with (snapshot_hdf5.cpp).
+// Pass 18C3 (R18-07): one MIN-reduction of four lanes (any failed, all
+// failed, phase descriptor, its complement) also checks that every rank is at
+// the same phase. A failing agreement collective is a typed terminal
+// MpiCommunicatorFault.
 void agreeCollective(std::exception_ptr local, const char* phase) {
-  int flag = local != nullptr ? 1 : 0;
-  int any = 0;
-  if (MPI_Allreduce(&flag, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) != MPI_SUCCESS) {
-    fail(std::string("collective /MHD/FaceFlux agreement failed during ") + phase);
-  }
+  const internal::CollectiveVerdict verdict = internal::collectiveHdf5Vote(
+      local != nullptr,
+      internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), std::string_view(phase)));
   if (local != nullptr) std::rethrow_exception(local);
-  if (any != 0) {
+  if (verdict.descriptor_mismatch) {
+    fail(std::string("collective /MHD/FaceFlux phase sequence differs across ranks at ") + phase);
+  }
+  if (verdict.any_failed) {
     fail(std::string("collective /MHD/FaceFlux output rejected on a peer rank during ") + phase);
   }
 }
 
+// Local preparation step (no matched HDF5 call inside).
 template <typename F>
 void agreedStep(const char* phase, F&& step) {
   std::exception_ptr local;
@@ -390,6 +400,33 @@ void agreedStep(const char* phase, F&& step) {
     local = std::current_exception();
   }
   agreeCollective(local, phase);
+}
+
+// Pass 18C3 (R18-07): a step consisting of exactly ONE matched collective
+// HDF5 call. All ranks failed -> symmetric rejection (identical handle sets,
+// agreed RAII cleanup). Some ranks failed -> the collective HDF5 state
+// diverged: handles are abandoned on every rank and the typed terminal
+// CollectiveHdf5DivergenceFault is thrown (no further collective operation).
+template <typename F>
+void agreedCall(const char* phase, F&& step) {
+  bool failed = false;
+  std::exception_ptr local;
+  try {
+    step();
+  } catch (...) {
+    failed = true;
+    local = std::current_exception();
+  }
+  if (!failed && internal::collectiveHdf5StatusFaultArmed("mhd_io_matched_call")) failed = true;
+  const internal::CollectiveVerdict verdict = internal::collectiveHdf5Vote(
+      failed, internal::collectiveDescriptorMix(internal::collectiveDescriptorSeed(), std::string_view(phase)));
+  if (verdict.descriptor_mismatch || (verdict.any_failed && !verdict.all_failed)) {
+    internal::abandonDivergedCollectiveHdf5("collective /MHD/FaceFlux matched call", phase);
+  }
+  if (local != nullptr) std::rethrow_exception(local);
+  if (verdict.any_failed) {
+    fail(std::string("collective /MHD/FaceFlux matched call failed on every rank during ") + phase);
+  }
 }
 
 // Pass 17B (M16-08): test-only fault injection at LOCAL preparation points of
@@ -446,16 +483,16 @@ void collectiveStringAttribute(hid_t object, const char* name, const std::string
     if (!space->valid()) fail(std::string("cannot prepare dataspace for attribute ") + name);
     injectIoTestFault("mhd_io_attribute_preparation");
   });
-  agreedStep(name, [&]() {
+  agreedCall(name, [&]() {
     attribute.emplace(H5Acreate2(object, name, type->get(), space->get(), H5P_DEFAULT, H5P_DEFAULT), H5Aclose);
     if (!attribute->valid()) fail(std::string("cannot create attribute ") + name);
   });
-  agreedStep(name, [&]() {
+  agreedCall(name, [&]() {
     if (H5Awrite(attribute->get(), type->get(), padded.data()) < 0) {
       fail(std::string("cannot write attribute ") + name);
     }
   });
-  agreedStep(name, [&]() {
+  agreedCall(name, [&]() {
     if (attribute->close() < 0) fail(std::string("cannot close attribute ") + name);
   });
 }
@@ -468,17 +505,17 @@ void collectiveScalarAttribute(hid_t object, const char* name, T value) {
     space.emplace(H5Screate(H5S_SCALAR), H5Sclose);
     if (!space->valid()) fail(std::string("cannot prepare dataspace for attribute ") + name);
   });
-  agreedStep(name, [&]() {
+  agreedCall(name, [&]() {
     attribute.emplace(H5Acreate2(object, name, nativeType<T>(), space->get(), H5P_DEFAULT, H5P_DEFAULT),
                       H5Aclose);
     if (!attribute->valid()) fail(std::string("cannot create attribute ") + name);
   });
-  agreedStep(name, [&]() {
+  agreedCall(name, [&]() {
     if (H5Awrite(attribute->get(), nativeType<T>(), &value) < 0) {
       fail(std::string("cannot write attribute ") + name);
     }
   });
-  agreedStep(name, [&]() {
+  agreedCall(name, [&]() {
     if (attribute->close() < 0) fail(std::string("cannot close attribute ") + name);
   });
 }
@@ -564,7 +601,7 @@ void collectiveRows(hid_t dataset, std::uint64_t global_row_begin, std::uint64_t
       }
     });
     if (!readback) {
-      agreedStep(name, [&]() {
+      agreedCall(name, [&]() {
         if (H5Dwrite(dataset, nativeType<T>(), memory_space->get(), file_space->get(), transfer->get(),
                      source) < 0) {
           fail(std::string("collective write failed for ") + name);
@@ -574,12 +611,16 @@ void collectiveRows(hid_t dataset, std::uint64_t global_row_begin, std::uint64_t
     }
     // Readback into the reusable bounded buffer; the local equality verdict
     // is agreed BEFORE any rank proceeds to the next collective operation.
-    agreedStep(name, [&]() {
-      void* target = staging.readback.data();
+    void* target = staging.readback.data();
+    agreedCall(name, [&]() {
       if (H5Dread(dataset, nativeType<T>(), memory_space->get(), file_space->get(), transfer->get(),
                   target) < 0) {
         fail(std::string("collective readback failed for ") + name);
       }
+    });
+    // The local equality verdict (no HDF5 call) is agreed separately: a
+    // mismatch on one rank is a symmetric rejection, not a divergence.
+    agreedStep("readback verification", [&]() {
       injectIoTestFault("mhd_io_readback_verification");
       if (count != 0U && std::memcmp(target, source, static_cast<std::size_t>(count * row_bytes)) != 0) {
         fail(std::string("collective readback of ") + name + " disagrees with the written authority");
@@ -600,7 +641,7 @@ void collectiveRows(hid_t dataset, std::uint64_t global_row_begin, std::uint64_t
     if (!space->valid()) fail(std::string("cannot prepare dataspace of collective dataset ") + name);
     injectIoTestFault("mhd_io_dataset_preparation");
   });
-  agreedStep(name, [&]() {
+  agreedCall(name, [&]() {
     dataset.emplace(H5Dcreate2(group, name, type, space->get(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT),
                     H5Dclose);
     if (!dataset->valid()) fail(std::string("cannot create collective dataset ") + name);
@@ -647,6 +688,9 @@ void writeMhdFaceFluxGroupCollective(std::int64_t hdf5_file, const core::Magneti
   // A rejection on any rank therefore leaves every rank in the same place
   // and every rank throws; the caller (output_restart_runtime) does not
   // publish the .complete marker after a throw.
+  // Pass 18C3 (R18-07): handle-abandonment scope declared before every
+  // handle of this writer (nested in the snapshot writer's own scope).
+  internal::CollectiveHdf5Scope abandonment_scope;
   const hid_t file = static_cast<hid_t>(hdf5_file);
   const std::string path(group_path);
   const std::array<const core::AlignedVector<double>*, 3> lanes{
@@ -690,8 +734,8 @@ void writeMhdFaceFluxGroupCollective(std::int64_t hdf5_file, const core::Magneti
     // power-of-two shrink of the 2 x 4 MiB target the governor admits (node
     // contention included); stop at the irreducible one-row unit. The local
     // candidate is agreed below with a MIN so the piece size is identical on
-    // every rank. The lease held is 2 x local candidate >= the 2 x agreed
-    // bytes actually allocated (conservative, never an undercharge).
+    // every rank. The probe lease (2 x local candidate) is trimmed in place
+    // to exactly 2 x agreed piece before the buffers are allocated (Pass 18C3).
     std::uint64_t candidate = k_mhd_collective_stage_bytes;
     if (staging_governor != nullptr) {
       for (;;) {
@@ -725,9 +769,22 @@ void writeMhdFaceFluxGroupCollective(std::int64_t hdf5_file, const core::Magneti
     if (agreed_piece_bytes < k_mhd_collective_min_piece_bytes) {
       fail("collective /MHD/FaceFlux staging cannot admit one irreducible row on every rank");
     }
+    // Pass 18C3 (R18-08, M10-04): a rank whose own admitted candidate exceeds
+    // the agreed piece returns the unused balance NOW, in place (no
+    // release/reacquire gap): the held lease becomes exactly the two agreed
+    // buffers before they are allocated, so peers on a shared node regain the
+    // headroom and nothing is over- or under-charged.
+    if (staging_lease.valid()) {
+      staging_lease.shrinkTo(2U * agreed_piece_bytes);
+    }
     staging.piece_bytes = agreed_piece_bytes;
     staging.stage.assign(static_cast<std::size_t>(agreed_piece_bytes), 0U);
     staging.readback.assign(static_cast<std::size_t>(agreed_piece_bytes), 0U);
+    const std::uint64_t allocated =
+        static_cast<std::uint64_t>(staging.stage.capacity() + staging.readback.capacity());
+    if (staging_lease.valid() && allocated > staging_lease.bytes()) {
+      fail("collective /MHD/FaceFlux staging capacity exceeds its lease");
+    }
   });
   if (report != nullptr) {
     report->piece_bytes = agreed_piece_bytes;
@@ -756,15 +813,15 @@ void writeMhdFaceFluxGroupCollective(std::int64_t hdf5_file, const core::Magneti
   }
   if (parent_exists_min == 0) {
     std::optional<Handle> created;
-    agreedStep("parent group creation", [&]() {
+    agreedCall("parent group creation", [&]() {
       created.emplace(H5Gcreate2(file, parent.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT), H5Gclose);
       if (!created->valid()) fail("cannot create " + parent);
     });
-    agreedStep("parent group close", [&]() {
+    agreedCall("parent group close", [&]() {
       if (created->close() < 0) fail("cannot close " + parent);
     });
   }
-  agreedStep("group creation", [&]() {
+  agreedCall("group creation", [&]() {
     group.emplace(H5Gcreate2(file, path.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT), H5Gclose);
     if (!group->valid()) fail("cannot create " + path);
   });
@@ -872,11 +929,11 @@ void writeMhdFaceFluxGroupCollective(std::int64_t hdf5_file, const core::Magneti
   // returns to the caller's flush/close/publication protocol.
   for (std::optional<Handle>* handle : {&d_ids, &d_gen, &d_lvl, &d_dims, &d_org, &d_wid, &d_off[0], &d_flux[0],
                                          &d_off[1], &d_flux[1], &d_off[2], &d_flux[2]}) {
-    agreedStep("dataset close", [&]() {
+    agreedCall("dataset close", [&]() {
       if ((*handle)->close() < 0) fail("cannot close a collective /MHD/FaceFlux dataset");
     });
   }
-  agreedStep("group close", [&]() {
+  agreedCall("group close", [&]() {
     if (group->close() < 0) fail("cannot close " + path);
   });
 #endif

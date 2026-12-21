@@ -980,7 +980,7 @@ reason. Required/refused combinations:
 | `parallel.decomposition_runtime_rebalance_enabled` | any (pass 06: AMR patch migration carries the authoritative face fluxes, wire v6; development status, unvalidated) |
 | `numerics.hydro_shadow_enabled` | `false` |
 | `mhd_performance.optional_gpu_backend` | `false` |
-| `mhd_nonideal.coefficient_provider` | `constant` or `table` (`chemistry` refused) |
+| `mhd_nonideal.coefficient_provider` | `constant` or `table` (`chemistry` refused). Pass 19 (M07-09): `table` with an active Part-2 composition is admitted for `thermochemistry_backend = fixed_hybrid`/`fixed_detailed` (cell-local, stage-consistent μ = M_c/P from the composition lanes, carried through interior, ghost and coarse/fine coefficient samples) and `analytic_reference` (model constant μ = 0.59 amu); `equilibrium_primordial` + `table` stays refused (`MHD_UNSUPPORTED_PHYSICS`: species are equilibrium functions of the sampled T). Constant coefficients and composition-free runs are unchanged. No new key. |
 | `physics.thermochemistry_backend` | any (pass 06: Part-2 admitted; stage-consistent SSPRK2 composition transport with stage donors; sources act on the thermal specific energy only; development status, unvalidated) |
 | `observables.enabled`, `instruments.enabled` | `false` (pass 04, M04-02/M04-03: species-dependent products and publication inside `AnalysisHooks` before the global-step transaction commits) |
 | `neutrinos.method` | not `linear_response` (pass 04, M04-01: combined retry of the spectral history unvalidated; `background_only` and `transfer_ratio` are admitted) |

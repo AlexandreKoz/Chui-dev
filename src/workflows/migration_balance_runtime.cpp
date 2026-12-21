@@ -464,13 +464,29 @@ void compactStateToCurrentOwner(
   const parallel::DecompositionMhdWorkModel cold_start =
       makeWorkflowDecompositionConfig(config, mpi_context.worldSize()).mhd_work;
   if (!config.mhd.enabled) return cold_start;  // uniform: no collective for non-MHD runs
+  // Pass 18C2 (R18-06): aggregate by ACTUAL accepted work. A rank
+  // contributes only a usable frame (measured, at least one accepted
+  // interval and one ideal stage); idle / zero-work ranks contribute nothing
+  // instead of forcing the lane-wise minimum to zero (the Pass 17A2 MIN made
+  // a single idle rank select the cold start for the whole run). Sums of the
+  // contributors' accepted counts give the work-weighted factors; with no
+  // contributor every rank resolves the deterministic, explicitly
+  // uncalibrated cold start. Counts above 2^40 are not representable in the
+  // run-wide sum and are dropped locally (deterministic). No smoothing or
+  // learned calibration (Pass 25).
+  constexpr std::uint64_t k_count_limit = std::uint64_t{1} << 40U;
+  const bool contributes = measurements.has_mhd_measurements &&
+      measurements.mhd_accepted_intervals_recent != 0U && measurements.mhd_ideal_stage_evaluations_recent != 0U &&
+      measurements.mhd_accepted_intervals_recent < k_count_limit &&
+      measurements.mhd_ideal_stage_evaluations_recent < k_count_limit &&
+      measurements.mhd_rkl_stages_recent < k_count_limit && measurements.mhd_hall_subcycles_recent < k_count_limit;
   std::array<std::uint64_t, 5> lanes{
-      measurements.has_mhd_measurements ? 1U : 0U,
-      measurements.mhd_accepted_intervals_recent,
-      measurements.mhd_ideal_stage_evaluations_recent,
-      measurements.mhd_rkl_stages_recent,
-      measurements.mhd_hall_subcycles_recent};
-  mpi_context.allreduceMinUint64sInPlace(lanes);
+      contributes ? 1U : 0U,
+      contributes ? measurements.mhd_accepted_intervals_recent : 0U,
+      contributes ? measurements.mhd_ideal_stage_evaluations_recent : 0U,
+      contributes ? measurements.mhd_rkl_stages_recent : 0U,
+      contributes ? measurements.mhd_hall_subcycles_recent : 0U};
+  mpi_context.allreduceSumUint64sInPlace(lanes);
   parallel::DecompositionRuntimeMeasurements agreed;
   agreed.has_mhd_measurements = lanes[0] != 0U;
   agreed.mhd_accepted_intervals_recent = lanes[1];
@@ -2001,8 +2017,20 @@ void exchangeAndValidateAmrPatchPayloads(
     int world_rank,
     std::uint64_t step_index,
     core::ProfilerSession* profiler,
-    core::MemoryGovernor* memory_governor) {
+    core::MemoryGovernor* memory_governor,
+    std::uint64_t communication_cap_bytes = 0U) {
   const bool distributed = mpi_context.isEnabled() && mpi_context.worldSize() > 1;
+  // Pass 18C2 (R18-04): an explicit communication cap (the configured MHD
+  // per-rank cap for magnetized runs) bounds the directed exchange's
+  // transport rounds; zero keeps the governor-headroom sizing (non-MHD).
+  // The wire round is at most a quarter of the cap (send + receive round
+  // buffers + layout/metadata share the rest); agreed by the minimum.
+  std::size_t capped_round_limit = 0U;
+  if (distributed && communication_cap_bytes != 0U) {
+    const std::uint64_t quarter = communication_cap_bytes / 4U;
+    capped_round_limit = static_cast<std::size_t>(mpi_context.allreduceMinUint64(std::max<std::uint64_t>(
+        1U, std::min<std::uint64_t>(quarter, parallel::mpiTransportRoundLimitBytes()))));
+  }
   // Patch 53 (P0-52-01): owner-local validation is a guarded phase voted
   // before the directed exchange (local rethrow without MPI).
   std::vector<parallel::AmrPatchPayloadRecord> local_records;
@@ -2112,7 +2140,8 @@ void exchangeAndValidateAmrPatchPayloads(
         // transport rounds from the governor's remaining aggregate headroom,
         // and every staging/metadata allocation inside the exchange is
         // admitted against the same governor (previously ungoverned here).
-        0U,
+        // Pass 18C2: with an explicit cap the round limit derives from it.
+        capped_round_limit,
         step_index,
         parallel::AmrInterfaceTopologyOptions{},
         memory_governor);
@@ -2448,6 +2477,50 @@ struct CompactDmoMigrationCommitResult {
   return global_changes;
 }
 
+// Pass 18C1 (R18-01 / M16-05): post-publication accounting of the legacy
+// in-place and compact-DMO migration paths. Every rank has already
+// committed its new ownership when this runs, so nothing here may throw,
+// vote or communicate (a local throw would make a published migration look
+// retryable and desynchronize the next collective). The exact retained
+// measure is the primary path (legacy semantics preserved); if measuring or
+// the exact reconciliation fails, the lease is retained into the baseline
+// (MemoryReservation::retainInBaselineAfterPublication: a noexcept relabel,
+// conservative, never uncharged) and a non-authoritative warning is
+// recorded. Returns true when the exact path succeeded.
+bool reconcilePublishedMigrationAccounting(
+    core::MemoryReservation& reservation, const core::SimulationState& state,
+    const core::HierarchicalTimeBinScheduler& scheduler,
+    const core::HierarchicalTimeBinScheduler& gas_cell_scheduler,
+    std::uint64_t process_baseline_before, std::uint64_t transaction_baseline_before,
+    const parallel::MpiContext& mpi_context, core::ProfilerSession* profiler,
+    std::uint64_t step_index, std::string_view path) noexcept {
+  if (!reservation.valid()) return true;
+  try {
+    parallel::internal::injectMpiTestFault(mpi_context, "migration_postcommit_reconcile");
+    const std::array reports{core::collectSimulationMemoryReport(state),
+                             core::collectSchedulerMemoryReport(scheduler, gas_cell_scheduler)};
+    const std::uint64_t transaction_baseline_after =
+        core::memoryReportBaselineOwnedBytes(core::mergeMemoryReports(reports));
+    const std::uint64_t reconciled_process_baseline = core::checkedMemoryBytesAdd(
+        process_baseline_before - transaction_baseline_before, transaction_baseline_after,
+        "runtime migration retained-capacity baseline reconciliation");
+    reservation.reconcileBaselineOwnedAndRelease(reconciled_process_baseline);
+    return true;
+  } catch (...) {
+  }
+  reservation.retainInBaselineAfterPublication();
+  (void)core::recordNonAuthoritativeEvent(profiler, [&]() { return core::RuntimeEvent{
+      .event_kind = "parallel.migration.postcommit_accounting_fallback",
+      .severity = core::RuntimeEventSeverity::kWarning,
+      .subsystem = "parallel.domain_decomposition",
+      .step_index = step_index,
+      .message = "published migration retained its transaction lease in the baseline "
+                 "(exact retained-capacity measure unavailable after commit)",
+      .payload = {{"migration_representation", std::string(path)}},
+  }; });
+  return false;
+}
+
 [[nodiscard]] bool applyMeasuredRuntimeRebalancePlan(
     core::SimulationState& state,
     core::HierarchicalTimeBinScheduler& scheduler,
@@ -2467,10 +2540,9 @@ struct CompactDmoMigrationCommitResult {
   if (world_rank < 0 || world_rank >= mpi_context.worldSize()) {
     throw std::invalid_argument("runtime rebalance world_rank is outside MPI world");
   }
-  // Pass 17A2 (M16-07): rank-agreed MHD cost model. The measured frame is
-  // reduced with a lane-wise MIN so every rank resolves the identical model
-  // (any rank without a usable frame keeps the whole world on the
-  // deterministic, explicitly uncalibrated cold start).
+  // Pass 17A2 (M16-07) / 18C2 (R18-06): rank-agreed MHD cost model,
+  // aggregated over the ranks with actual accepted work (see
+  // agreeMeasuredMhdWorkModel); every rank resolves the identical model.
   const parallel::DecompositionMhdWorkModel agreed_mhd_work =
       agreeMeasuredMhdWorkModel(config, mpi_context, measurements, profiler);
   parallel::RuntimeRebalancePlan rebalance;
@@ -2843,18 +2915,10 @@ struct CompactDmoMigrationCommitResult {
           },
       }; });
     }
-    if (migration_reservation.valid()) {
-      const std::array reconciled_transaction_reports{
-          core::collectSimulationMemoryReport(state),
-          core::collectSchedulerMemoryReport(scheduler, gas_cell_scheduler)};
-      const std::uint64_t transaction_baseline_after =
-          core::memoryReportBaselineOwnedBytes(core::mergeMemoryReports(reconciled_transaction_reports));
-      const std::uint64_t non_transaction_baseline = process_baseline_before - transaction_baseline_before;
-      const std::uint64_t reconciled_process_baseline = core::checkedMemoryBytesAdd(
-          non_transaction_baseline, transaction_baseline_after,
-          "compact DMO migration retained-capacity baseline reconciliation");
-      migration_reservation.reconcileBaselineOwnedAndRelease(reconciled_process_baseline);
-    }
+    // Pass 18C1 (R18-01): published; accounting is infallible from here.
+    (void)reconcilePublishedMigrationAccounting(
+        migration_reservation, state, scheduler, gas_cell_scheduler, process_baseline_before,
+        transaction_baseline_before, mpi_context, profiler, step_index, "compact_homogeneous_dmo");
     return state.particleIndexGeneration() != particle_index_generation_before ||
         state.cellIndexGeneration() != cell_index_generation_before ||
         state.gasCellIdentityGeneration() != gas_identity_generation_before;
@@ -2889,6 +2953,12 @@ struct CompactDmoMigrationCommitResult {
   auto& working_state = migration_candidate ? *migration_candidate : state;
   auto& working_scheduler = particle_candidate ? *particle_candidate : scheduler;
   auto& working_gas_scheduler = gas_candidate ? *gas_candidate : gas_cell_scheduler;
+  // Pass 18C2 (R18-05): the accepted plan, per BEFORE row, for the exact
+  // proof (independent of the encoder). Admitted before allocation; lease
+  // declared first so it outlives the lanes.
+  core::MemoryReservation proof_plan_lease;
+  std::vector<std::uint32_t> proof_particle_destination;
+  std::vector<std::uint32_t> proof_patch_destination;
   MigrationExchangeStats particle_stats;
   MigrationExchangeStats patch_stats;
   std::size_t inbound_particle_count = 0U;
@@ -2999,6 +3069,25 @@ struct CompactDmoMigrationCommitResult {
         }
       }
 
+      if (migration_candidate) {
+        const auto plan_bytes = core::checkedMemoryBytesMultiply(
+            core::checkedMemoryBytesAdd(working_state.particles.size(), working_state.patches.size(),
+                                        "migration proof plan rows"),
+            sizeof(std::uint32_t), "migration proof plan bytes");
+        if (services.memory_governor != nullptr && plan_bytes != 0U) {
+          proof_plan_lease = services.memory_governor->reserve(
+              core::MemoryClass::kPhaseResident, plan_bytes, "parallel.migration.proof_plan");
+          proof_plan_lease.commit();
+        }
+        proof_particle_destination.assign(working_state.particles.size(), static_cast<std::uint32_t>(world_rank));
+        proof_patch_destination.assign(working_state.patches.size(), static_cast<std::uint32_t>(world_rank));
+        for (const auto& [local_index, target_rank] : outbound_target_by_local_index) {
+          proof_particle_destination[local_index] = static_cast<std::uint32_t>(target_rank);
+        }
+        for (const auto& [patch_index, target_rank] : outbound_patch_target_by_local_index) {
+          proof_patch_destination[patch_index] = static_cast<std::uint32_t>(target_rank);
+        }
+      }
       outbound_local_indices.reserve(outbound_target_by_local_index.size());
       for (const auto& [local_index, target_rank] : outbound_target_by_local_index) {
         (void)target_rank;
@@ -3178,7 +3267,11 @@ struct CompactDmoMigrationCommitResult {
     }
     exchangeAndValidateAmrPatchPayloads(
         working_state, mpi_context, world_rank, step_index,
-        migration_candidate ? nullptr : profiler, services.memory_governor);
+        migration_candidate ? nullptr : profiler, services.memory_governor,
+        config.mhd.enabled ? core::checkedMemoryBytesMultiply(
+                                 config.mhd.performance.mhd_comm_budget_mib_per_rank, 1024ULL * 1024ULL,
+                                 "MHD directed validation cap")
+                           : 0U);
     voteLocal("migration candidate local acceptance", [&]() {
       if (restore_compact_dmo_after_commit) {
         if (!working_state.compactHomogeneousDmoMetadata(static_cast<std::uint32_t>(world_rank))) {
@@ -3249,9 +3342,23 @@ struct CompactDmoMigrationCommitResult {
     // stable-ID coverage plus per-record field coverage for owned particles,
     // gas cells, patches and authoritative magnetic face records (collective,
     // bounded workspace, independent of the debug audit flag).
+    // Pass 18C2 (R18-05): exact (family, stable id, planned owner) bijection
+    // and canonical bit equality of every owned record, relocated or not,
+    // including both schedulers, species/module sidecars, composition,
+    // f64 faces and radiation moments, under the configured MHD cap.
+    constexpr std::uint64_t mib = 1024ULL * 1024ULL;
     (void)provePureMigrationExact(
-        state, working_state, mpi_context, services.memory_governor,
-        "magnetized runtime migration candidate");
+        state, working_state,
+        MigrationProofPlan{.particle_destination = proof_particle_destination,
+                           .patch_destination = proof_patch_destination},
+        MigrationProofSchedulers{.before_particles = &scheduler, .after_particles = &working_scheduler,
+                                 .before_gas = &gas_cell_scheduler, .after_gas = &working_gas_scheduler},
+        MigrationProofOptions{
+            .communication_cap_bytes = core::checkedMemoryBytesMultiply(
+                config.mhd.performance.mhd_comm_budget_mib_per_rank, mib, "MHD migration proof cap"),
+            .agreed_magnetic_provider_sha256 = magnetic_identity.coefficient_table_sha256,
+            .require_agreed_magnetic_provider = magnetic_identity.specified && magnetic_identity.enabled},
+        mpi_context, services.memory_governor, "magnetized runtime migration candidate");
   }
 
   const bool magnetic_transaction = migration_candidate.has_value();
@@ -3347,22 +3454,11 @@ struct CompactDmoMigrationCommitResult {
   if (magnetic_transaction) {
     return global_magnetic_change;
   }
-  if (migration_reservation.valid()) {
-    const std::array reconciled_transaction_reports{
-        core::collectSimulationMemoryReport(state),
-        core::collectSchedulerMemoryReport(scheduler, gas_cell_scheduler)};
-    const std::uint64_t transaction_baseline_after =
-        core::memoryReportBaselineOwnedBytes(
-            core::mergeMemoryReports(reconciled_transaction_reports));
-    const std::uint64_t non_transaction_baseline =
-        process_baseline_before - transaction_baseline_before;
-    const std::uint64_t reconciled_process_baseline =
-        core::checkedMemoryBytesAdd(
-            non_transaction_baseline, transaction_baseline_after,
-            "runtime migration retained-capacity baseline reconciliation");
-    migration_reservation.reconcileBaselineOwnedAndRelease(
-        reconciled_process_baseline);
-  }
+  // Pass 18C1 (R18-01): the legacy in-place commit is published on every
+  // rank; this accounting can neither throw nor vote (see helper).
+  (void)reconcilePublishedMigrationAccounting(
+      migration_reservation, state, scheduler, gas_cell_scheduler, process_baseline_before,
+      transaction_baseline_before, mpi_context, profiler, step_index, "generic_full_physics");
 
   const bool local_decomposition_changed =
       state.particleIndexGeneration() != particle_index_generation_before ||
@@ -3632,6 +3728,35 @@ struct StartupDecompositionWeight {
   return weight;
 }
 
+// Pass 18C1 (R18-01): exact identity of the startup ownership filter. Lanes:
+// particle count, particle-ID sum, sum of squares and xor; populated-patch
+// count (patches the startup planner assigns: cell_count > 0 and a valid
+// first cell), patch-ID sum and their cell-count sum. All arithmetic is
+// modulo 2^64, so disjoint per-rank subsets of the replicated pre-image sum
+// (and xor) exactly to it. noexcept: pure arithmetic over existing lanes.
+constexpr std::size_t k_startup_identity_lanes = 7U;
+[[nodiscard]] std::array<std::uint64_t, k_startup_identity_lanes> startupPartitionIdentityLanes(
+    const core::SimulationState& state) noexcept {
+  std::array<std::uint64_t, k_startup_identity_lanes> lanes{};
+  const std::size_t particles = std::min(state.particles.size(), state.particle_sidecar.particle_id.size());
+  lanes[0] = static_cast<std::uint64_t>(particles);
+  for (std::size_t i = 0; i < particles; ++i) {
+    const std::uint64_t id = state.particle_sidecar.particle_id[i];
+    lanes[1] += id;
+    lanes[2] += id * id;
+    lanes[3] ^= id;
+  }
+  const std::size_t patches = std::min({state.patches.size(), state.patches.cell_count.size(),
+                                        state.patches.first_cell.size(), state.patches.patch_id.size()});
+  for (std::size_t p = 0; p < patches; ++p) {
+    if (state.patches.cell_count[p] == 0U || state.patches.first_cell[p] >= state.cells.size()) continue;
+    lanes[4] += 1U;
+    lanes[5] += state.patches.patch_id[p];
+    lanes[6] += state.patches.cell_count[p];
+  }
+  return lanes;
+}
+
 void applyInitialGravityAwareDecomposition(
     core::SimulationState& state,
     const core::SimulationConfig& config,
@@ -3656,7 +3781,11 @@ void applyInitialGravityAwareDecomposition(
   // baseline-reconciled) at that lifetime boundary.
   core::MemoryReservation planner_reservation;
   std::exception_ptr planner_admission_failure;
+  // Pass 18C1 (R18-01): replicated pre-image identity (noexcept).
+  const std::array<std::uint64_t, k_startup_identity_lanes> replicated_identity =
+      startupPartitionIdentityLanes(state);
   try {
+    parallel::internal::injectMpiTestFault(services.mpi_context, "startup_planner_admission");
     if (services.memory_governor != nullptr) {
       const std::size_t entity_upper_bound = core::checkedSizeAdd(
           state.particles.size(), state.patches.size(),
@@ -3683,6 +3812,27 @@ void applyInitialGravityAwareDecomposition(
   FailureCoordinator(services).rethrowCollectiveFailure(
       planner_admission_failure,
       "startup compact decomposition memory admission");
+
+  // Pass 18C1 (R18-01): startup filtering is a removal-only filter of a
+  // REPLICATED initial state, computed independently on every rank. Agree
+  // that the input really is replicated (min == max of every identity lane,
+  // one pure collective) BEFORE anything is mutated; a disagreement is
+  // thrown on every rank with the state untouched.
+  {
+    std::array<std::uint64_t, 2U * k_startup_identity_lanes> extrema{};
+    for (std::size_t lane = 0; lane < k_startup_identity_lanes; ++lane) {
+      extrema[lane] = replicated_identity[lane];
+      extrema[k_startup_identity_lanes + lane] = ~replicated_identity[lane];
+    }
+    services.mpi_context.allreduceMinUint64sInPlace(extrema);
+    for (std::size_t lane = 0; lane < k_startup_identity_lanes; ++lane) {
+      if (extrema[lane] != ~extrema[k_startup_identity_lanes + lane]) {
+        throw std::runtime_error(
+            "startup ownership filtering requires a replicated initial state; ranks disagree on the "
+            "initial particle/patch identity (no state was modified)");
+      }
+    }
+  }
 
   // Pass 17A1 (M16-01/M16-05): everything below is rank-local (no MPI) and
   // mutates ownership in place. It is ONE local preparation followed by one
@@ -3791,24 +3941,49 @@ void applyInitialGravityAwareDecomposition(
     }
   }
 
-  parallel::recordDistributedProfiling(profiler, plan.metrics, 0, 0);
+  // Pass 18C1 (M16-05): startup diagnostics are non-authoritative; a
+  // failure to build or retain them is counted, never a startup failure.
   if (profiler != nullptr) {
-    profiler->recordEvent(core::RuntimeEvent{
-        .event_kind = "parallel.decomposition.work_weighted",
-        .severity = core::RuntimeEventSeverity::kInfo,
-        .subsystem = "parallel.domain_decomposition",
-        .message = "initial domain decomposition used explicit work-weight components",
-        .payload = {{"world_size", std::to_string(world_size)},
-                    {"item_count", std::to_string(records.size())},
-                    {"weighted_imbalance_ratio", std::to_string(plan.metrics.weighted_imbalance_ratio)},
-                    {"memory_imbalance_ratio", std::to_string(plan.metrics.memory_imbalance_ratio)}}});
+    try {
+      parallel::recordDistributedProfiling(profiler, plan.metrics, 0, 0);
+    } catch (...) {
+      profiler->noteDroppedEvent();
+    }
   }
+  (void)core::recordNonAuthoritativeEvent(profiler, [&]() { return core::RuntimeEvent{
+      .event_kind = "parallel.decomposition.work_weighted",
+      .severity = core::RuntimeEventSeverity::kInfo,
+      .subsystem = "parallel.domain_decomposition",
+      .message = "initial domain decomposition used explicit work-weight components",
+      .payload = {{"world_size", std::to_string(world_size)},
+                  {"item_count", std::to_string(records.size())},
+                  {"weighted_imbalance_ratio", std::to_string(plan.metrics.weighted_imbalance_ratio)},
+                  {"memory_imbalance_ratio", std::to_string(plan.metrics.memory_imbalance_ratio)}}}; });
   compactStateToCurrentOwner(state, world_rank);
   } catch (...) {
     placement_failure = std::current_exception();
   }
+  // Fail-closed, unpublished initialization: after an agreed failure here
+  // the filtered state is never run (the reference workflow propagates the
+  // exception out of startup; there is no startup retry), and a partially
+  // filtered state is not a candidate for one.
   FailureCoordinator(services).rethrowCollectiveFailure(
       placement_failure, "startup placement and owner compaction");
+
+  // Pass 18C1 (R18-01): exact partition proof. Every entity of the
+  // replicated pre-image is owned by exactly one rank after filtering (no
+  // losing/gaining-rank loss or duplication). Pure collectives on agreed
+  // inputs; a mismatch throws on every rank (fail-closed, unpublished).
+  std::array<std::uint64_t, k_startup_identity_lanes> filtered = startupPartitionIdentityLanes(state);
+  const std::uint64_t filtered_xor = services.mpi_context.allreduceXorUint64(filtered[3]);
+  filtered[3] = 0U;
+  services.mpi_context.allreduceSumUint64sInPlace(filtered);
+  filtered[3] = filtered_xor;
+  if (filtered != replicated_identity) {
+    throw std::runtime_error(
+        "startup ownership filtering lost or duplicated particles or populated AMR patches across ranks "
+        "(initialization abandoned unpublished)");
+  }
 }
 
 

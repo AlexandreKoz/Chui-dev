@@ -343,6 +343,7 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
     runtime.binding = binding;
     m_local.push_back(std::move(runtime));
   }
+  m_cell_values = m_config.particle_closure_lane ? 10U : 9U;
   buildTopology(std::move(remote_patches));
   const std::size_t slots =
       std::min<std::size_t>(m_config.batch_patches, std::max<std::size_t>(m_local.size(), 1U));
@@ -1139,6 +1140,11 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
     }
     const std::array<double, 9> v = packPrimitive(w);
     append(v);
+    if (m_cell_values == 10U) {
+      // Pass 19: x = P / M_c of the source cell (current stage closure).
+      const std::size_t cell = g.cellIndex(ui, uj, uk);
+      push(source.closure_particle[cell] / source.closure_mass[cell]);
+    }
   };
   const auto restricted_cell = [&](std::int64_t i0, std::int64_t j0, std::int64_t k0) {
     MhdConservedState sum{};
@@ -1148,6 +1154,22 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
           sum += gas.loadGas(g.cellIndex(static_cast<std::size_t>(i0 + di),
                                          static_cast<std::size_t>(j0 + dj),
                                          static_cast<std::size_t>(k0 + dk)));
+        }
+      }
+    }
+    // Pass 19: extensive restriction of the particle closure.
+    double particle_sum = 0.0;
+    double mass_sum = 0.0;
+    if (m_cell_values == 10U) {
+      for (std::int64_t dk = 0; dk < 2; ++dk) {
+        for (std::int64_t dj = 0; dj < 2; ++dj) {
+          for (std::int64_t di = 0; di < 2; ++di) {
+            const std::size_t cell = g.cellIndex(static_cast<std::size_t>(i0 + di),
+                                                 static_cast<std::size_t>(j0 + dj),
+                                                 static_cast<std::size_t>(k0 + dk));
+            particle_sum += source.closure_particle[cell];
+            mass_sum += source.closure_mass[cell];
+          }
         }
       }
     }
@@ -1184,6 +1206,9 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
     }
     const std::array<double, 9> v = packPrimitive(w);
     append(v);
+    if (m_cell_values == 10U) {
+      push(particle_sum / mass_sum);
+    }
   };
   const Box& box = item.dst_box;
   const auto scale = static_cast<std::int64_t>(item.scale);
@@ -1391,10 +1416,13 @@ void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slo
         for (std::int64_t k = item.dst_box.lo[2]; k < item.dst_box.hi[2]; ++k) {
           for (std::int64_t j = item.dst_box.lo[1]; j < item.dst_box.hi[1]; ++j) {
             for (std::int64_t i = item.dst_box.lo[0]; i < item.dst_box.hi[0]; ++i) {
-              primitives.store({static_cast<std::ptrdiff_t>(i), static_cast<std::ptrdiff_t>(j),
-                                static_cast<std::ptrdiff_t>(k)},
-                               unpackPrimitive(values + cursor));
-              cursor += 9U;
+              const MhdIndex3 cell{static_cast<std::ptrdiff_t>(i), static_cast<std::ptrdiff_t>(j),
+                                   static_cast<std::ptrdiff_t>(k)};
+              primitives.store(cell, unpackPrimitive(values + cursor));
+              if (m_cell_values == 10U) {
+                primitives.inverse_mu_amu[primitives.index(cell)] = values[cursor + 9U];
+              }
+              cursor += m_cell_values;
             }
           }
         }
@@ -1416,7 +1444,8 @@ void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slo
       }
       case ItemKind::kSampleCellDirect:
       case ItemKind::kSampleCellRestricted:
-        std::copy(values, values + 9, slot.cell_samples.data() + 9U * item.slot);
+        std::copy(values, values + m_cell_values,
+                  slot.cell_samples.data() + m_cell_values * item.slot);
         break;
       case ItemKind::kSampleFaceDirect:
         slot.face_samples[item.slot] = values[0];
@@ -1431,7 +1460,8 @@ void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slo
   // pressure stay positive by construction); a missing neighbour sample
   // (physical boundary or a two-level jump) gives a counted zero slope.
   for (const ProlongCell& recipe : plan.prolong_cells) {
-    const double* center = slot.cell_samples.data() + 9U * static_cast<std::size_t>(recipe.center);
+    const double* center =
+        slot.cell_samples.data() + m_cell_values * static_cast<std::size_t>(recipe.center);
     std::array<double, 9> value{};
     for (std::size_t lane = 0; lane < 9U; ++lane) {
       value[lane] = center[lane];
@@ -1443,8 +1473,8 @@ void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slo
         ++slot.slope_fallbacks;
         continue;
       }
-      const double* lower = slot.cell_samples.data() + 9U * static_cast<std::size_t>(minus);
-      const double* upper = slot.cell_samples.data() + 9U * static_cast<std::size_t>(plus);
+      const double* lower = slot.cell_samples.data() + m_cell_values * static_cast<std::size_t>(minus);
+      const double* upper = slot.cell_samples.data() + m_cell_values * static_cast<std::size_t>(plus);
       const double offset = 0.25 * static_cast<double>(recipe.half[axis]);
       for (std::size_t lane = 0; lane < 9U; ++lane) {
         value[lane] += offset * minmod(center[lane] - lower[lane], upper[lane] - center[lane]);
@@ -1457,6 +1487,13 @@ void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slo
       ++slot.slope_fallbacks;
     }
     primitives.store(recipe.dst, state);
+    if (m_cell_values == 10U) {
+      // Pass 19: the particle closure of a prolonged ghost is the coarse
+      // centre value (piecewise constant: no slope, so x stays a convex
+      // value of the coarse closure and the coefficient sample is the
+      // coarse cell's own composition).
+      primitives.inverse_mu_amu[primitives.index(recipe.dst)] = center[9];
+    }
   }
   for (const ProlongFace& recipe : plan.prolong_faces) {
     const double first = slot.face_samples[static_cast<std::size_t>(recipe.first)];
@@ -1487,8 +1524,54 @@ void MhdLevelStepper::prepareSlot(std::size_t patch_index, BatchSlot& slot, doub
     failure.scale_factor = scale_factor;
     throw MhdError(MhdErrorCode::kNonPositiveState, std::move(failure));
   }
+  if (m_cell_values == 10U) {
+    fillInteriorParticleClosure(patch_index, slot);
+  }
   fillExternalGhosts(patch_index, slot, scale_factor);
   MhdStepOperator::fillPhysicalGhosts(patch.boundary, slot.workspace);
+}
+
+void MhdLevelStepper::fillInteriorParticleClosure(std::size_t patch_index,
+                                                  BatchSlot& slot) const noexcept {
+  const PatchRuntime& patch = m_local[patch_index];
+  const MhdPatchGeometry& g = patch.binding.geometry;
+  MhdPrimitivePatch& primitives = slot.workspace.primitives;
+  for (std::size_t k = 0; k < g.nz; ++k) {
+    for (std::size_t j = 0; j < g.ny; ++j) {
+      for (std::size_t i = 0; i < g.nx; ++i) {
+        const std::size_t cell = g.cellIndex(i, j, k);
+        primitives.inverse_mu_amu[primitives.index(static_cast<std::ptrdiff_t>(i),
+                                                   static_cast<std::ptrdiff_t>(j),
+                                                   static_cast<std::ptrdiff_t>(k))] =
+            patch.closure_particle[cell] / patch.closure_mass[cell];
+      }
+    }
+  }
+}
+
+std::pair<std::span<double>, std::span<double>> MhdLevelStepper::particleClosureLanes(
+    std::size_t index) {
+  PatchRuntime& patch = m_local.at(index);
+  return {patch.closure_particle.span(), patch.closure_mass.span()};
+}
+
+void MhdLevelStepper::fillParticleClosureStart(const MhdLevelAdvanceOptions& options) {
+  if (m_cell_values != 10U) {
+    return;
+  }
+  collective("particle_closure_start", [&]() {
+    if (!options.particle_closure_start) {
+      throw MhdError(MhdErrorCode::kInvalidField,
+                     makeContext("mhd_level_stepper",
+                                 "particle-closure stepper requires a particle_closure_start "
+                                 "provider (cell-local mu would be unknown)"));
+    }
+    for (std::size_t index = 0; index < m_local.size(); ++index) {
+      PatchRuntime& patch = m_local[index];
+      options.particle_closure_start(index, patch.closure_particle.span(),
+                                     patch.closure_mass.span());
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1776,6 +1859,10 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       patch.emf.resize(g);
       patch.records.resize(g);
       patch.halo_import.resize(static_cast<std::size_t>(patch.halo.import_doubles), 0.0);
+      if (m_cell_values == 10U) {
+        patch.closure_particle.resize(cells, 0.0);
+        patch.closure_mass.resize(cells, 0.0);
+      }
     }
     if (mass_integrals && !m_allocated_mass_integrals) {
       for (auto& stage : patch.mass_integral) {
@@ -1868,9 +1955,12 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
     }
     for (const PatchRuntime& patch : m_local) {
       slot.workspace.resize(patch.binding.geometry, m_policy.reconstruction);
+      if (m_cell_values == 10U) {
+        slot.workspace.primitives.enableParticleClosureLane(true);  // follows later resizes
+      }
     }
-    if (slot.cell_samples.size() < 9U * static_cast<std::size_t>(max_cell_samples)) {
-      slot.cell_samples.resize(9U * static_cast<std::size_t>(max_cell_samples), 0.0);
+    if (slot.cell_samples.size() < m_cell_values * static_cast<std::size_t>(max_cell_samples)) {
+      slot.cell_samples.resize(m_cell_values * static_cast<std::size_t>(max_cell_samples), 0.0);
     }
     if (slot.face_samples.size() < static_cast<std::size_t>(max_face_samples)) {
       slot.face_samples.resize(static_cast<std::size_t>(max_face_samples), 0.0);
@@ -2654,7 +2744,8 @@ MhdLevelCapacityBreakdown MhdLevelStepper::measuredCapacity() const noexcept {
         patch.stage0_energy_integral.ownedCapacityBytes() +
         patch.yjm2_energy_integral.ownedCapacityBytes() +
         patch.energy_records_y0.ownedCapacityBytes() +
-        patch.rollback_energy_integral.ownedCapacityBytes();
+        patch.rollback_energy_integral.ownedCapacityBytes() +
+        patch.closure_particle.ownedCapacityBytes() + patch.closure_mass.ownedCapacityBytes();
     for (std::size_t axis = 0; axis < 3U; ++axis) {
       bytes += patch.rollback_faces[axis].ownedCapacityBytes() +
           patch.stage0_faces[axis].ownedCapacityBytes() + patch.yjm2_faces[axis].ownedCapacityBytes();
@@ -2732,6 +2823,7 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
   std::uint32_t max_cell_samples = 0U;
   std::uint32_t max_face_samples = 0U;
   std::size_t max_item_values = 0U;
+  std::size_t max_padded_cells = 0U;  // pass 19: inverse_mu_amu slot lane
   for (const PatchRuntime& patch : m_local) {
     const MhdPatchGeometry& geo = patch.binding.geometry;
     const std::size_t cells = geo.cellCount();
@@ -2764,6 +2856,9 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     if (mass_integrals) {
       resident += 2U * faces3;  // pass 06: per-stage accepted face mass integrals
     }
+    if (m_cell_values == 10U) {
+      resident += 2U * lane(cells);  // pass 19: particle-closure lanes (P, M_c)
+    }
     if (flux_integrals) {
       resident += 3U * gas_records;
       if (nonideal) {
@@ -2777,6 +2872,12 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     plan.active_cells += cells;
     slot_layout.maxWith(
         mhdStageWorkspaceLayout(geo, m_policy.reconstruction, /*owns_edge_outputs=*/false));
+    if (m_cell_values == 10U) {
+      const std::size_t ghost = m_policy.ghostCells();
+      max_padded_cells = std::max(max_padded_cells, (geo.nx + 2U * ghost) *
+                                                        (geo.ny + 2U * ghost) *
+                                                        (geo.nz + 2U * ghost));
+    }
     if (nonideal) {
       const auto counts = nonIdealSlotCounts(geo);
       for (std::size_t index = 0; index < counts.size(); ++index) {
@@ -2799,7 +2900,8 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     per_slot += count == 0U ? 0U : lane(count);
   }
   plan.slot_signal_bytes = slot_layout.signalBytes();
-  per_slot += lane(9U * static_cast<std::size_t>(max_cell_samples)) +
+  per_slot += lane(max_padded_cells) +
+      lane(m_cell_values * static_cast<std::size_t>(max_cell_samples)) +
       lane(static_cast<std::size_t>(max_face_samples)) + max_item_values * sizeof(double);
   plan.batch_patches = static_cast<std::uint32_t>(m_slots.size());
   plan.batch_scratch_bytes = per_slot * m_slots.size() + maxLocalExchangeValues() * sizeof(double);
@@ -2996,6 +3098,17 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
       }
       m_interval_rkl_stages = 0;
       m_interval_hall_subcycles = 0;
+      // Pass 19 (M07-09): every attempt restarts from the interval-start
+      // closure (M^n); the forecast and the first D/H halves sample it.
+      fillParticleClosureStart(options);
+      // Pass 19 (M07-09/M07-10): private post-ideal composition stage. The
+      // hook's own failures are collective; the agreement here additionally
+      // covers a rank-local failure raised after its last internal vote.
+      const auto post_ideal = [&]() {
+        if (options.post_ideal_stage) {
+          collective("post_ideal_stage", [&]() { options.post_ideal_stage(); });
+        }
+      };
       if (m_nonideal != nullptr) {
         forecastNonIdeal(attempt, attempt_transport, result, true);
         const MhdStageContext first_half = subIntervalContext(attempt, 0.0, 0.5);
@@ -3003,10 +3116,12 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
         diffusionHalf(first_half, attempt_transport, result);
         hallHalf(first_half, attempt_transport, result);
         idealSsprk2(attempt, attempt_ideal, result);
+        post_ideal();  // second H/D halves sample the post-ideal closure
         hallHalf(second_half, attempt_transport, result);
         diffusionHalf(second_half, attempt_transport, result);
       } else {
         idealSsprk2(attempt, attempt_ideal, result);
+        post_ideal();
       }
       validateAccepted(attempt.scale_factor_end, result);
       result.budget_end = levelBudget(attempt.scale_factor_end);
@@ -3120,6 +3235,7 @@ double MhdLevelStepper::estimateStableTimeStep(const MhdStageContext& interval,
       requireModeAdmitted(options);
       ensureAllocated(options);
     });
+    fillParticleClosureStart(options);  // pass 19: M^n closure for the forecast
     m_nonideal = options.nonideal;
     MhdTransportStageDiagnostics scratch_diagnostics{};
     MhdLevelAdvanceResult scratch{};

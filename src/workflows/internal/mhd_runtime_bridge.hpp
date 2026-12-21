@@ -19,7 +19,9 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,6 +39,7 @@
 #include "cosmosim/mhd/mhd_runtime_adapter.hpp"
 #include "cosmosim/mhd/mhd_transport.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/physics/composition_particle_closure.hpp"
 #include "cosmosim/physics/composition_transport.hpp"
 
 namespace cosmosim::workflows::internal {
@@ -183,8 +186,23 @@ class MhdRuntimeBridge {
   // COLLECTIVE kHydroUpdate for magnetized runs: one synchronized
   // D/H/I/H/D interval over [t, t + dt] at the timeline endpoints. On
   // rejection nothing is written and StageTransactionRejected is thrown.
+  //
+  // Pass 19 (M07-09/M07-10): with composition transport active the caller
+  // supplies the private composition owner. prepare() is entered by EVERY
+  // rank inside every stepper attempt, after the ideal SSPRK2 stage
+  // (MhdLevelAdvanceOptions::post_ideal_stage); it receives the attempt-end
+  // gas mass per dense row (exactly the mass the store will publish) and
+  // returns the prepared final lanes x rows delta (empty on a rank without
+  // composition). It must make every failure collective and must not write
+  // the sidecar. commit() is called once, after acceptance and the gas
+  // store, before the temperature refresh; it must not throw.
+  struct CompositionAttemptHooks {
+    std::function<std::span<const double>(std::span<const double> accepted_mass_by_row)> prepare;
+    std::function<void()> commit;
+  };
   void advance(core::StepContext& context, const MhdDomainSpec& domain,
-               double temperature_k_per_internal_energy_code);
+               double temperature_k_per_internal_energy_code,
+               const CompositionAttemptHooks* composition = nullptr);
 
   [[nodiscard]] const MhdRuntimeTelemetry& telemetry() const noexcept { return m_telemetry; }
   [[nodiscard]] const mhd::MhdLevelAdvanceResult& lastResult() const noexcept { return m_last; }
@@ -216,7 +234,18 @@ class MhdRuntimeBridge {
   // accepted MHD mass flux. COLLECTIVE-uniform value (the caller reduces the
   // composition flag first). Changing it forces a rebind, so the stepper is
   // re-admitted with (or without) the three face-mass integral lanes.
+  //
+  // Pass 19 (M07-09): with temperature-dependent (table) coefficients the
+  // single composition particle closure (physics::CompositionParticleClosure,
+  // built from the configuration so every rank agrees) is routed into the
+  // coefficient sampling: stored-species backends get the stepper's
+  // particle-closure lanes (cell-local, stage-consistent mu incl. ghosts),
+  // analytic_reference its constant mu; equilibrium_primordial stays refused
+  // (MHD_UNSUPPORTED_PHYSICS, no lane closure of mu(T)).
   void setCompositionTransport(bool enabled);
+  [[nodiscard]] const physics::CompositionParticleClosure& particleClosure() const noexcept {
+    return m_closure;
+  }
   // Rank-LOCAL, fallible (the caller agrees the failure before any
   // collective): one CompositionFluxAccumulator record per face transfer of
   // the LAST ACCEPTED interval - interior faces update both cells,
@@ -298,6 +327,15 @@ class MhdRuntimeBridge {
   void bindFaces(core::SimulationState& state);
   void loadGas(const core::SimulationState& state, double scale_factor);
   [[nodiscard]] mhd::MhdLevelAdvanceOptions advanceOptions() const;
+  // Pass 19: advanceOptions() plus the interval-start closure provider and
+  // (advance only) the post-ideal private composition hook.
+  [[nodiscard]] mhd::MhdLevelAdvanceOptions attemptOptions(const core::SimulationState& state,
+                                                           bool with_composition_hook);
+  void fillParticleClosure(const core::SimulationState& state, std::size_t index,
+                           std::span<const double> delta, std::span<double> particle,
+                           std::span<double> mass) const;
+  void runPostIdealComposition(const core::SimulationState& state);
+  void refreshMeanMolecularWeightCache(core::SimulationState& state) const noexcept;
   // Rank-LOCAL cache key only (stepper reuse); never sent on the wire.
   [[nodiscard]] std::uint64_t topologyFingerprint(const core::SimulationState& state) const;
   // COLLECTIVE: every rank must hold the same value or all ranks throw.
@@ -406,6 +444,16 @@ class MhdRuntimeBridge {
   std::vector<std::vector<mhd::MhdBoundaryFaceNeighbour>> m_face_neighbours;
   std::vector<RemoteCellIdentity> m_remote_cells;  // sorted (patch_id, cell)
   core::MemoryReservation m_composition_reservation{};
+  // Pass 19 (M07-09/M07-10): composition particle closure and the private
+  // in-attempt composition state of the current advance().
+  physics::CompositionParticleClosure m_closure{};
+  bool m_closure_lane = false;
+  const CompositionAttemptHooks* m_attempt_hooks = nullptr;
+  bool m_attempt_open = false;      // buildCompositionTransfers allowed (inside the hook)
+  bool m_attempt_prepared = false;  // a prepared composition awaits commit
+  // Attempt-end gas mass per dense row (lease declared before the buffer).
+  core::MemoryReservation m_accepted_mass_reservation{};
+  std::vector<double> m_accepted_mass;
 };
 
 }  // namespace cosmosim::workflows::internal

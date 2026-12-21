@@ -653,10 +653,11 @@ std::size_t MhdLevelStepper::itemValueCount(const Item& item) const {
   switch (item.kind) {
     case ItemKind::kGhostCellDirect:
     case ItemKind::kGhostCellRestricted:
-      return core::checkedSizeMultiply(9U, itemElementCount(item), "MHD halo cell values");
+      return core::checkedSizeMultiply(m_cell_values, itemElementCount(item),
+                                       "MHD halo cell values");
     case ItemKind::kSampleCellDirect:
     case ItemKind::kSampleCellRestricted:
-      return 9U;
+      return m_cell_values;  // pass 19: 10 with the particle-closure lane
     case ItemKind::kSampleFaceDirect:
       return 1U;
     case ItemKind::kGasRecordOwner:

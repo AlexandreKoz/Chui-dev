@@ -580,6 +580,61 @@ void testBorrowedTransferPinsLeaseLifetime() {
   assert(governor.snapshot().committed_bytes == 0U && pool.usedBytes() == 70U);
 }
 
+// Pass 18C1 (R18-01): a published transaction whose post-commit accounting
+// failed keeps its committed lease in the baseline (conservative; never
+// uncharged); accounted bytes are unchanged. A pending lease is released.
+void testRetainCommittedLeaseInBaselineAfterPublication() {
+  MemoryGovernor governor(MemoryGovernorPolicy{.hard_limit_bytes = 1U << 20U});
+  governor.setBaselineOwnedBytes(1000U);
+  auto committed = governor.reserve(MemoryClass::kPhaseResident, 500U, "unit.retain.committed");
+  committed.commit();
+  const auto before = governor.snapshot();
+  assert(before.committed_bytes == 500U);
+  committed.retainInBaselineAfterPublication();
+  const auto after = governor.snapshot();
+  assert(!committed.valid());
+  assert(after.baseline_owned_bytes == 1500U);
+  assert(after.committed_bytes == 0U);
+  assert(after.reserved_bytes == 0U);
+  assert(after.accounted_bytes == before.accounted_bytes);
+  committed.release();  // idempotent after retention
+  assert(governor.snapshot().baseline_owned_bytes == 1500U);
+
+  auto pending = governor.reserve(MemoryClass::kPhaseResident, 200U, "unit.retain.pending");
+  pending.retainInBaselineAfterPublication();
+  const auto released = governor.snapshot();
+  assert(released.reserved_bytes == 0U);
+  assert(released.committed_bytes == 0U);
+  assert(released.baseline_owned_bytes == 1500U);
+
+  cosmosim::core::MemoryReservation empty;
+  empty.retainInBaselineAfterPublication();  // no governor: no-op
+}
+
+// Pass 18C3 (R18-07): shrinkTo trims a held lease in place with no
+// release/reacquire gap; growth is a no-op; zero releases.
+void testShrinkHeldLeaseInPlace() {
+  MemoryGovernor governor(MemoryGovernorPolicy{.hard_limit_bytes = 1000U});
+  auto pending = governor.reserve(MemoryClass::kDiagnostic, 600U, "unit.shrink_pending");
+  pending.shrinkTo(250U);
+  assert(pending.bytes() == 250U);
+  assert(governor.snapshot().reserved_bytes == 250U);
+  pending.commit();
+  assert(governor.snapshot().committed_bytes == 250U);
+  pending.shrinkTo(400U);  // growth request: no-op
+  assert(pending.bytes() == 250U);
+  assert(governor.snapshot().committed_bytes == 250U);
+  pending.shrinkTo(100U);
+  assert(pending.bytes() == 100U);
+  assert(governor.snapshot().committed_bytes == 100U);
+  // Freed headroom is immediately admissible to another owner.
+  auto other = governor.reserve(MemoryClass::kDiagnostic, 900U, "unit.shrink_other");
+  other.release();
+  pending.shrinkTo(0U);
+  assert(pending.bytes() == 0U);
+  assert(governor.snapshot().committed_bytes == 0U);
+}
+
 int main() {
   testUnlimitedBudgetAccounting();
   testAdmissionBoundariesAndZeroByteReservation();
@@ -598,5 +653,7 @@ int main() {
   testValidatedBaselinePublicationIsTwoPhase();
   testPreparedBaselineTransferRetainsUnusedLease();
   testBorrowedTransferPinsLeaseLifetime();
+  testRetainCommittedLeaseInBaselineAfterPublication();
+  testShrinkHeldLeaseInPlace();
   return 0;
 }

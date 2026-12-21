@@ -318,6 +318,28 @@ void GasCompositionSidecar::scaleRow(std::size_t row, double factor) {
   }
 }
 
+void GasCompositionSidecar::normalizeRowWithinRoundoff(std::size_t row, double factor,
+                                                       double relative_tolerance) {
+  if (!roundoffNormalizationAdmissible(factor, relative_tolerance)) {
+    throw std::invalid_argument(
+        "GasCompositionSidecar::normalizeRowWithinRoundoff factor is not a round-off normalization");
+  }
+  if (row >= rowCount()) {
+    throw std::out_of_range("GasCompositionSidecar::normalizeRowWithinRoundoff row out of range");
+  }
+  for (std::size_t lane_index = 0; lane_index < m_lanes.size(); ++lane_index) {
+    if (!isSparseLane(lane_index)) m_lanes[lane_index][row] *= factor;
+  }
+  if (sparseStorageEnabled()) {
+    const std::size_t entry = sparseEntryForId(gas_cell_id[row]);
+    if (entry != m_sparse_gas_cell_id.size()) {
+      for (std::size_t sparse = 0; sparse < m_sparse_lane_count; ++sparse) {
+        m_sparse_values[entry * m_sparse_lane_count + sparse] *= factor;
+      }
+    }
+  }
+}
+
 std::vector<double> GasCompositionSidecar::packRow(std::size_t row) const {
   std::vector<double> payload;
   if (!enabled()) {

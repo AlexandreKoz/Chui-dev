@@ -54,12 +54,14 @@ class WireWriter {
   void u8(std::uint8_t value) { put(value); }
 
   void u16(std::uint16_t value) {
+    if (skipWindow(2U)) return;
     for (unsigned shift = 0; shift < 16U; shift += 8U) {
       put(static_cast<std::uint8_t>((value >> shift) & 0xffU));
     }
   }
 
   void u32(std::uint32_t value) {
+    if (skipWindow(4U)) return;
     for (unsigned shift = 0; shift < 32U; shift += 8U) {
       put(static_cast<std::uint8_t>((value >> shift) & 0xffU));
     }
@@ -68,6 +70,7 @@ class WireWriter {
   void i32(std::int32_t value) { u32(std::bit_cast<std::uint32_t>(value)); }
 
   void u64(std::uint64_t value) {
+    if (skipWindow(8U)) return;
     for (unsigned shift = 0; shift < 64U; shift += 8U) {
       put(static_cast<std::uint8_t>((value >> shift) & 0xffULL));
     }
@@ -93,6 +96,7 @@ class WireWriter {
       m_position += value.size();
       return;
     }
+    if (skipWindow(value.size())) return;
     for (const std::uint8_t byte : value) put(byte);
   }
 
@@ -102,6 +106,20 @@ class WireWriter {
 
  private:
   enum class Mode : std::uint8_t { kOwning, kDigest, kWindow };
+
+  // Pass 18C2 (M16-02 cursor work): in window mode a field that lies wholly
+  // before or after [window_begin, window_begin + size) only advances the
+  // logical position (O(1) per field instead of O(1) per byte). Bytes inside
+  // the window are produced exactly as before (byte-identical wire image).
+  [[nodiscard]] bool skipWindow(std::uint64_t bytes) noexcept {
+    if (m_mode != Mode::kWindow) return false;
+    const std::uint64_t window_end = m_window_begin + m_window.size();
+    if (m_position + bytes <= m_window_begin || m_position >= window_end) {
+      m_position += bytes;
+      return true;
+    }
+    return false;
+  }
 
   void put(std::uint8_t value) {
     switch (m_mode) {

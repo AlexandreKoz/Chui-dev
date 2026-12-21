@@ -14,6 +14,11 @@
 //  * pass 09: controller sidecars (present/absent, changed length) restored
 //    on every rank after a peer published; all-no-op controller-only
 //    publication; asymmetric controller snapshot headroom.
+//  * pass 18C1: controller-stage fault matrix (5 phases x {rank 0, last rank}
+//    x {controller absent, present}) with reachability, exact old-state and
+//    canonical-retry checks; real refusals (oversized record, unadmitted
+//    registry growth in the callback, skewed controller lease); magnetized
+//    controller and registry-prepare faults (HDF5 builds).
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -291,14 +296,14 @@ void runCandidateRegridCase(const par::MpiContext& mpi) {
 }
 
 
-// Pass 17A1 (M16-05/M16-06): a controller block that does NOT yet exist is
-// inserted through the live registry's prepare(), which may grow the live
-// bucket table before agreement. A peer-agreed rejection at final accounting
-// keeps that grown table (it is retained heap): the governor baseline must
-// equal the measured report (which now includes the registry structure), no
-// lease may survive, the block must be absent and the lanes untouched. The
-// same runtime then retries and publishes. Also checks the borrowed growth
-// lease was unpinned (a pinned lease would terminate on release).
+// Pass 17A1 (M16-05/M16-06), revised by Pass 18C1 (R18-02): a controller
+// block that does NOT yet exist is inserted through the live registry's
+// prepare(). Since 18C1 prepare() builds a PRIVATE replacement table and the
+// live bucket table is untouched until the noexcept publish(), so a
+// peer-agreed rejection at final accounting retains no registry growth at
+// all: the governor baseline must equal both the pre-transaction value and
+// the measured report, no lease may survive, the block must be absent and the
+// lanes untouched. The same runtime then retries and publishes.
 void runControllerInsertionGrowthCase(const par::MpiContext& mpi) {
   const int rank = mpi.worldRank();
   auto state = makeState(rank, mpi.worldSize());
@@ -338,6 +343,173 @@ void runControllerInsertionGrowthCase(const par::MpiContext& mpi) {
       after.baseline_owned_bytes == baseline(state) && after.committed_bytes == 0U && after.reserved_bytes == 0U;
   require(mpi.allreduceMaxUint64(published ? 0U : 1U) == 0U,
           "same-runtime controller insertion retry published with exact baseline", rank);
+}
+
+
+// Pass 18C1 (R18-01/R18-02, C3): controller-stage fault matrix and real
+// (non-injected) admission refusals. Every rejection must preserve the exact
+// old lanes, generation, controller payload bytes, registry structure,
+// governor baseline (equal to the pre-transaction value AND to the measured
+// report) and leave no lease; the injected diagnostic must be reached; the
+// same governor/state then retries and must reproduce a fault-free canonical
+// run of the same transaction exactly.
+struct RegridImage {
+  std::vector<double> mass;
+  std::vector<double> density;
+  std::uint64_t generation = 0U;
+  bool controller_present = false;
+  std::vector<std::byte> controller_payload;
+  std::uint64_t structure = 0U;
+  std::size_t modules = 0U;
+};
+
+RegridImage regridImage(const core::SimulationState& state) {
+  RegridImage image;
+  image.mass.assign(state.cells.mass_code.begin(), state.cells.mass_code.end());
+  image.density.assign(state.gas_cells.density_code.begin(), state.gas_cells.density_code.end());
+  image.generation = state.cellIndexGeneration();
+  if (const auto* block = state.sidecars.find(k_controller); block != nullptr) {
+    image.controller_present = true;
+    image.controller_payload.assign(block->payload.begin(), block->payload.end());
+  }
+  image.structure = state.sidecars.structuralOwnedBytes();
+  image.modules = state.sidecars.size();
+  return image;
+}
+
+bool sameImage(const RegridImage& a, const RegridImage& b, bool compare_generation) {
+  return a.mass == b.mass && a.density == b.density && (!compare_generation || a.generation == b.generation) &&
+         a.controller_present == b.controller_present && a.controller_payload == b.controller_payload &&
+         a.modules == b.modules;
+}
+
+enum class ControllerMode { kNormal, kOversizedRecordOnLastRank, kExtraModulesOnLastRank };
+
+void runControllerFaultMatrixCase(const par::MpiContext& mpi, const std::string& phase, int fault_rank,
+                                  bool controller_present, ControllerMode mode = ControllerMode::kNormal,
+                                  bool skewed_limit_on_last_rank = false) {
+  const int rank = mpi.worldRank();
+  const int size = std::max(1, mpi.worldSize());
+  const auto prepare_state = [&]() {
+    auto state = makeState(rank, size);
+    if (controller_present) state.sidecars.upsert(controllerBlock(40U, std::byte{0x5a}));
+    return state;
+  };
+  const auto application = [&](core::SimulationState& candidate) {
+    if (!candidate.cells.mass_code.empty()) candidate.cells.mass_code[0] += 3.0;
+  };
+  const auto normal_controller = [&](core::SimulationState& candidate) {
+    candidate.sidecars.upsert(controllerBlock(200U, std::byte{0x6b}));
+  };
+  const auto faulty_controller = [&](core::SimulationState& candidate) {
+    if (rank == size - 1 && mode == ControllerMode::kOversizedRecordOnLastRank) {
+      candidate.sidecars.upsert(controllerBlock(32U * 1024U, std::byte{0x6c}));
+      return;
+    }
+    if (rank == size - 1 && mode == ControllerMode::kExtraModulesOnLastRank) {
+      for (int extra = 0; extra < 64; ++extra) {
+        core::ModuleSidecarBlock block{};
+        block.module_name = "pass18c1_unadmitted_module_with_a_long_heap_allocated_name_" + std::to_string(extra);
+        candidate.sidecars.upsert(std::move(block));
+      }
+    }
+    normal_controller(candidate);
+  };
+  const std::array stages{wi::CandidateRegridStage("matrix apply", application)};
+  const wi::CandidateRegridStage canonical_controller("matrix controller", normal_controller);
+  const wi::CandidateRegridStage fault_controller("matrix controller", faulty_controller);
+
+  // Fault-free canonical result of the same transaction.
+  auto canonical_state = prepare_state();
+  {
+    core::MemoryGovernor governor(core::MemoryGovernorPolicy{.hard_limit_bytes = 1U << 22U});
+    governor.setBaselineOwnedBytes(baseline(canonical_state));
+    wi::runCandidateRegridTransaction(canonical_state, mpi, &governor, true, stages, canonical_controller,
+                                      k_controller);
+  }
+  const RegridImage canonical = regridImage(canonical_state);
+
+  auto state = prepare_state();
+  const std::uint64_t live = baseline(state);
+  std::uint64_t hard_limit = 1U << 22U;
+  if (skewed_limit_on_last_rank && rank == size - 1) {
+    // Candidate admission and copy fit; the >= 16 KiB controller envelope
+    // does not.
+    hard_limit = live + core::amrRegridOwnedBytes(state) + 4096U;
+  }
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{.hard_limit_bytes = hard_limit});
+  governor.setBaselineOwnedBytes(live);
+  const RegridImage before = regridImage(state);
+  const std::string label = phase + ":" + std::to_string(fault_rank) +
+      (controller_present ? " (controller present)" : " (controller absent)");
+  const bool injected = !phase.empty() && fault_rank >= 0;
+  if (injected) {
+    const std::string fault = phase + ":" + std::to_string(fault_rank);
+    setenv("COSMOSIM_MPI_TEST_FAULT", fault.c_str(), 1);
+  }
+  bool refused = false;
+  bool reached = false;
+  try {
+    wi::runCandidateRegridTransaction(state, mpi, &governor, true, stages, fault_controller, k_controller);
+  } catch (const std::exception& error) {
+    refused = true;
+    reached = std::string(error.what()).find("test-only injected MPI preparation failure at phase " + phase) !=
+        std::string::npos;
+  }
+  if (injected) unsetenv("COSMOSIM_MPI_TEST_FAULT");
+  require(mpi.allreduceMinUint64(refused ? 1U : 0U) == 1U, label + ": rejection agreed on every rank", rank);
+  if (injected) {
+    require(mpi.allreduceMaxUint64(reached ? 1U : 0U) == 1U, label + ": injected fault reached", rank);
+  }
+  const auto snap = governor.snapshot();
+  const RegridImage after = regridImage(state);
+  const bool exact = sameImage(after, before, true) && after.structure == before.structure &&
+      snap.baseline_owned_bytes == live && snap.baseline_owned_bytes == baseline(state) &&
+      snap.committed_bytes == 0U && snap.reserved_bytes == 0U;
+  require(mpi.allreduceMaxUint64(exact ? 0U : 1U) == 0U,
+          label + ": exact lanes, generation, controller bytes, registry structure, baseline, no lease", rank);
+
+  // Same state and governor retry (a skewed limit is lifted by retrying under
+  // the canonical controller on a governor with headroom).
+  core::MemoryGovernor retry_governor(core::MemoryGovernorPolicy{.hard_limit_bytes = 1U << 22U});
+  core::MemoryGovernor& active = skewed_limit_on_last_rank ? retry_governor : governor;
+  if (skewed_limit_on_last_rank) retry_governor.setBaselineOwnedBytes(baseline(state));
+  bool retried = false;
+  try {
+    wi::runCandidateRegridTransaction(state, mpi, &active, true, stages, canonical_controller, k_controller);
+    retried = true;
+  } catch (const std::exception& error) {
+    std::cerr << "[rank " << rank << "] retry after " << label << " failed: " << error.what() << "\n";
+  }
+  require(mpi.allreduceMinUint64(retried ? 1U : 0U) == 1U, label + ": same-runtime retry", rank);
+  const auto retry_snap = active.snapshot();
+  const RegridImage retry = regridImage(state);
+  const bool canonical_match = sameImage(retry, canonical, false) && retry.structure == canonical.structure &&
+      retry_snap.baseline_owned_bytes == baseline(state) && retry_snap.committed_bytes == 0U &&
+      retry_snap.reserved_bytes == 0U;
+  require(mpi.allreduceMaxUint64(canonical_match ? 0U : 1U) == 0U,
+          label + ": retry reproduced the canonical fault-free result with exact baseline", rank);
+}
+
+void runControllerFaultMatrix(const par::MpiContext& mpi) {
+  const int size = std::max(1, mpi.worldSize());
+  const std::array phases{"regrid_candidate_admission", "regrid_controller_prepare", "regrid_controller_record",
+                          "regrid_registry_prepare", "regrid_final_accounting"};
+  for (const char* phase : phases) {
+    for (const int fault_rank : {0, size - 1}) {
+      for (const bool present : {false, true}) {
+        runControllerFaultMatrixCase(mpi, phase, fault_rank, present);
+        if (size == 1) break;
+      }
+    }
+  }
+  // Real admission refusals (no injection) on one (the zero-work) rank.
+  for (const bool present : {false, true}) {
+    runControllerFaultMatrixCase(mpi, "oversized-record", -1, present, ControllerMode::kOversizedRecordOnLastRank);
+    runControllerFaultMatrixCase(mpi, "unadmitted-registry-growth", -1, present,
+                                 ControllerMode::kExtraModulesOnLastRank);
+    runControllerFaultMatrixCase(mpi, "skewed-controller-lease", -1, present, ControllerMode::kNormal, true);
+  }
 }
 
 #if COSMOSIM_ENABLE_HDF5
@@ -420,7 +592,7 @@ void runMagnetizedRegridCase(const par::MpiContext& mpi) {
   require(mpi.allreduceMaxUint64(wrong_provider_refused ? 0U : 1U) == 0U,
           "exact migration provider disagreement rejected by every rank", rank);
 
-  const auto attempt = [&](int owner, const char* fault) {
+  const auto attempt = [&](int owner, const char* fault, bool with_controller = false) {
     amr::ProductionAmrRegridPlan plan{};
     amr::ProductionAmrRegridIdWindow window{};
     failure = nullptr;
@@ -449,14 +621,22 @@ void runMagnetizedRegridCase(const par::MpiContext& mpi) {
       wi::validateMagnetizedTopologyConservation(state, candidate, mpi, 1.0, 1.0e-9);
     };
     const auto no_controller = [](core::SimulationState&) {};
+    const auto controller = [](core::SimulationState& candidate) {
+      candidate.sidecars.upsert(controllerBlock(72U, std::byte{0x3c}));
+    };
     const std::array stages{wi::CandidateRegridStage("fixture constrained apply", apply),
                             wi::CandidateRegridStage("fixture shared faces and conservation", validate)};
     const auto previous = bridge->checkpointRegridBinding();
     if (fault != nullptr) setenv("COSMOSIM_MPI_TEST_FAULT", fault, 1);
     bool rejected = false;
     try {
-      wi::runCandidateRegridTransaction(state, mpi, &governor, true, stages,
-          wi::CandidateRegridStage("unused controller", no_controller), {});
+      if (with_controller) {
+        wi::runCandidateRegridTransaction(state, mpi, &governor, true, stages,
+            wi::CandidateRegridStage("fixture controller", controller), k_controller);
+      } else {
+        wi::runCandidateRegridTransaction(state, mpi, &governor, true, stages,
+            wi::CandidateRegridStage("unused controller", no_controller), {});
+      }
     } catch (const std::exception& e) {
       if (fault == nullptr) std::cerr << "[rank " << rank << "] " << e.what() << '\n';
       bridge->discardRegridBinding(previous);
@@ -491,6 +671,54 @@ void runMagnetizedRegridCase(const par::MpiContext& mpi) {
       governor.snapshot().baseline_owned_bytes == baseline(state) && governor.snapshot().reserved_bytes == 0U;
   require(mpi.allreduceMaxUint64(retried ? 0U : 1U) == 0U,
           "same bridge retried remote authority and passed candidate conservation and divergence", rank);
+
+  // Pass 18C1 (C3): magnetized regrid with a controller record, faulted in
+  // the controller record and registry-prepare phases on the populated rank
+  // 0 and on the last rank (idle at np4). The plan is empty on every rank
+  // (controller-only transaction over the magnetized hierarchy, no ID window
+  // reuse). Exact old state, then retry.
+  const int size = std::max(1, mpi.worldSize());
+  constexpr int k_no_owner = -1;
+  for (const char* phase : {"regrid_controller_record", "regrid_registry_prepare"}) {
+    for (const int fault_rank : {0, size - 1}) {
+      const std::string fault = std::string(phase) + ":" + std::to_string(fault_rank);
+      const auto base = governor.snapshot().baseline_owned_bytes;
+      // The bridge owns committed hierarchy leases of its own; the
+      // transaction must leave them exactly as they were.
+      const auto bridge_committed = governor.snapshot().committed_bytes;
+      const auto gen = state.cellIndexGeneration();
+      const auto hierarchy = bridge->hierarchyEpoch();
+      const auto patches = state.patches.size();
+      const auto structure = state.sidecars.structuralOwnedBytes();
+      const auto* faces = state.magnetic_faces.face_flux_x_comoving.data();
+      const auto* old_block = state.sidecars.find(k_controller);
+      const std::vector<std::byte> old_payload = old_block != nullptr
+          ? std::vector<std::byte>(old_block->payload.begin(), old_block->payload.end()) : std::vector<std::byte>{};
+      const bool old_present = old_block != nullptr;
+      const bool faulted = attempt(k_no_owner, fault.c_str(), true);
+      const auto* now_block = state.sidecars.find(k_controller);
+      const bool exact = faulted && governor.snapshot().baseline_owned_bytes == base &&
+          governor.snapshot().baseline_owned_bytes == baseline(state) && governor.snapshot().reserved_bytes == 0U &&
+          governor.snapshot().committed_bytes == bridge_committed && state.cellIndexGeneration() == gen &&
+          bridge->hierarchyEpoch() == hierarchy && state.patches.size() == patches &&
+          state.sidecars.structuralOwnedBytes() == structure &&
+          state.magnetic_faces.face_flux_x_comoving.data() == faces && (now_block != nullptr) == old_present &&
+          (now_block == nullptr ||
+           std::vector<std::byte>(now_block->payload.begin(), now_block->payload.end()) == old_payload);
+      require(mpi.allreduceMaxUint64(exact ? 0U : 1U) == 0U,
+              "magnetized controller fault " + fault + " preserved exact state, faces, registry and baseline", rank);
+      const auto patches_before_retry = mpi.allreduceSumUint64(state.patches.size());
+      const bool again_rejected = attempt(k_no_owner, nullptr, true);
+      const auto* published = state.sidecars.find(k_controller);
+      const bool ok = !again_rejected && published != nullptr && published->payload.size() == 72U &&
+          governor.snapshot().baseline_owned_bytes == baseline(state) && governor.snapshot().reserved_bytes == 0U &&
+          governor.snapshot().committed_bytes == bridge_committed;
+      require(mpi.allreduceMaxUint64(ok ? 0U : 1U) == 0U,
+              "magnetized controller retry after " + fault + " published with exact baseline", rank);
+      require(mpi.allreduceSumUint64(state.patches.size()) == patches_before_retry,
+              "magnetized controller-only retry after " + fault + " kept the hierarchy", rank);
+    }
+  }
 }
 
 #endif  // COSMOSIM_ENABLE_HDF5
@@ -519,6 +747,7 @@ int main(int argc, char** argv) {
     runControllerAdmissionRefusal(mpi);
     runCandidateRegridCase(mpi);
     runControllerInsertionGrowthCase(mpi);
+    runControllerFaultMatrix(mpi);
 #if COSMOSIM_ENABLE_HDF5
     if (size >= 2) runMagnetizedRegridCase(mpi);
 #endif

@@ -442,6 +442,12 @@ int main(int argc, char** argv) {
       require(outcome.report.staging_capacity_bytes <= outcome.report.staging_reserved_bytes ||
                   g_rank != 0,
               "allocated staging covered by the held reservation");
+      // Pass 18C3 (R18-08): the held probe lease is trimmed in place to the
+      // AGREED piece (two buffers) on every rank - no over-hold on ranks whose
+      // own admission was larger, no release/reacquire gap.
+      require(outcome.report.staging_reserved_bytes == 2U * piece_min,
+              "held staging lease equals two agreed pieces (" +
+                  std::to_string(outcome.report.staging_reserved_bytes) + " bytes)");
       require(rootVerifyAndUnlink(path, size, sha, true), "adaptive staging exact readback");
     }
 

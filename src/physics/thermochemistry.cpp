@@ -219,15 +219,19 @@ double ThermochemistrySolver::meanMolecularWeight(double mass_density_cgs, doubl
 double ThermochemistrySolver::particleDensity(const ThermochemistryCellInput& input, const NetworkState& n,
                                               double n_e) const {
   double particles = n_e;
-  const std::size_t stored = std::max<std::size_t>(m_species_count, k_hybrid_species_count);
-  for (std::size_t s = 0; s < stored; ++s) particles += n[s];
+  // Pass 19 (M07-09, N05): only the light H/He species are counted as
+  // particles here. Carbon and oxygen nuclei are counted once by the element
+  // loop below; the detailed network's C+ and CO slots are NOT added again
+  // (before Pass 19 they were, which over-counted n_C+ + n_CO particles).
+  // CO merges one C and one O nucleus into one particle; C+ donates its
+  // electron through n_e. Result: n_C+ + n_CO + n_O,atomic, the
+  // physical count, identical to physics::CompositionParticleClosure.
+  for (std::size_t s = 0; s < k_hybrid_species_count; ++s) particles += n[s];
   for (std::size_t e = 2; e < k_chemical_element_count; ++e) {
     particles += input.gas_element_mass_fraction[e] * input.mass_density_cgs /
         (chemicalElementTable()[e].atomic_mass_amu * k_amu_g);
   }
   if (m_species_count >= k_detailed_species_count) {
-    // C+ and CO are stored; the generic count above already counted C and O
-    // nuclei as one particle each. CO merges one C and one O particle.
     particles -= n[idx(S::kCO)];
   }
   return particles;

@@ -7,16 +7,23 @@
 #include <exception>
 #include <stdexcept>
 
+#include "cosmosim/core/adaptive_resource_control.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "parallel/internal/distributed_memory_support.hpp"
 
 namespace cosmosim::workflows::internal {
 
 namespace {
-// Pass 17A1 (M16-06): admitted work for ONE fixed-format controller record
-// (V02: 15 numeric fields, <= ~1 KiB of text). The measured record must fit
-// a quarter of it (formatter growth, staged string, payload, live copy).
+// Pass 17A1 / 18C1 (M16-06, R18-02): admitted non-registry heap work of ONE
+// controller callback (formatter scratch, the block's name and payload).
+// The production V02 controller formats into a fixed buffer, so its heap
+// work is bounded at compile time by k_v02_control_record_heap_bound_bytes
+// (static_assert below). A generic callback must honour the same contract;
+// its produced record is verified against it before any further use.
 constexpr std::uint64_t k_controller_record_work_bound_bytes = 16U * 1024U;
+static_assert(core::k_v02_control_record_heap_bound_bytes + sizeof(core::ModuleSidecarBlock) <=
+                  k_controller_record_work_bound_bytes,
+              "the V02 controller record must fit the admitted controller work bound");
 }  // namespace
 
 void RegridPreImage::capture(const core::SimulationState& state, core::MemoryGovernor* governor) {
@@ -155,6 +162,10 @@ void collectiveStage(core::SimulationState& state, const parallel::MpiContext& m
   } catch (...) {
     failure = std::current_exception();
   }
+  // Pass 18C1 (R18-01): a broken communicator is terminal. Neither the vote
+  // nor the rollback agreement below may run on it; the typed fault ends the
+  // run and the partially applied state is never published or reused.
+  if (parallel::isMpiCommunicatorFault(failure)) std::rethrow_exception(failure);
   if (mpi.allreduceMaxUint64(failure != nullptr ? 1U : 0U) != 0U) {
     std::exception_ptr restore_failure;
     try {
@@ -244,6 +255,10 @@ void runCandidateRegridTransaction(
     core::MemoryGovernor* governor, bool topology_work,
     std::span<const CandidateRegridStage> stages,
     const CandidateRegridStage& controller, std::string_view controller_name) {
+  // Declaration order is the lifetime proof (destroyed in reverse): every
+  // lease outlives the storage it admits, and the publication token (which
+  // owns the controller lease once prepared) outlives the candidate and the
+  // prepared controller block.
   core::MemoryReservation clone_lease;
   core::MemoryReservation controller_lease;
   std::optional<core::PreparedBaselineCommit> publication;
@@ -252,8 +267,6 @@ void runCandidateRegridTransaction(
   std::uint64_t baseline_before = 0U;
   std::uint64_t old_lanes = 0U;
   bool baseline_includes_candidate = false;
-  std::uint64_t registry_growth = 0U;
-  bool registry_growth_published = false;
 
   const auto stage = [&](std::string_view name, const auto& fn) {
     std::exception_ptr failure;
@@ -303,94 +316,98 @@ void runCandidateRegridTransaction(
       std::uint64_t new_controller = 0U;
       std::uint64_t publish_structure = 0U;
       if (!controller_name.empty()) {
-        // Pass 17A1 (M16-06): the controller lease is an ENFORCED envelope:
-        // one fixed-format controller record's formatting work, plus the
-        // structural insertion bounds of the candidate registry and of the
-        // live registry (old + new bucket arrays and the staged node). Both
-        // are verified after the allocations below; exceeding either one is
-        // an agreed rejection of this stage, not an unaccounted allocation.
-        const std::uint64_t live_structure_before = state.sidecars.structuralOwnedBytes();
-        const std::uint64_t live_insertion_bound =
-            state.sidecars.insertionStructuralBoundBytes(controller_name);
+        // Pass 18C1 (R18-02): every controller-stage byte is admitted BEFORE
+        // it is allocated, and the live registry is never grown before the
+        // final vote:
+        //  * the lease covers record work + the candidate registry's
+        //    insertion bound + the live registry's insertion bound;
+        //  * the callback runs under an enforced StructuralGrowthLimit for
+        //    the candidate registry (bucket, node and key allocations are
+        //    refused before operator new once the bound is reached);
+        //  * the produced block is MOVED out of the private candidate (no
+        //    second payload copy);
+        //  * prepare(block, admitted) builds a PRIVATE replacement table
+        //    under the same kind of enforced limit; the live table changes
+        //    only in the noexcept publish() after global acceptance.
+        // A rejection anywhere therefore discards private storage only (the
+        // prepared block and candidate die before the lease is released) and
+        // the live registry keeps its exact pre-transaction bytes.
         const std::uint64_t candidate_insertion_bound =
             candidate->sidecars.insertionStructuralBoundBytes(controller_name);
+        const std::uint64_t live_insertion_bound =
+            state.sidecars.insertionStructuralBoundBytes(controller_name);
         const std::uint64_t envelope = core::checkedMemoryBytesAdd(
-            core::checkedMemoryBytesAdd(k_controller_record_work_bound_bytes, live_insertion_bound,
+            core::checkedMemoryBytesAdd(k_controller_record_work_bound_bytes, candidate_insertion_bound,
                                         "regrid controller envelope"),
-            candidate_insertion_bound, "regrid controller envelope");
+            live_insertion_bound, "regrid controller envelope");
         if (governor != nullptr) {
           controller_lease = governor->reserve(core::MemoryClass::kPhaseResident,
               envelope, "hydro.amr_regrid.controller_candidate");
           controller_lease.commit();
         }
-        controller(*candidate);
-        const auto* block = candidate->sidecars.find(controller_name);
-        if (block == nullptr) throw std::logic_error("regrid controller produced no candidate block");
-        // Formatter growth, staged string, payload vector and the live copy
-        // are each bounded by the measured record (<= 4 x its owned bytes).
-        const std::uint64_t record_bytes = core::moduleSidecarBlockOwnedBytes(*block);
-        if (record_bytes > k_controller_record_work_bound_bytes / 4U) {
+        {
+          core::ModuleSidecarRegistry::StructuralGrowthLimit limit(candidate_insertion_bound);
+          controller(*candidate);
+        }
+        parallel::internal::injectMpiTestFault(mpi, "regrid_controller_record");
+        std::optional<core::ModuleSidecarBlock> record = candidate->sidecars.take(controller_name);
+        if (!record.has_value()) throw std::logic_error("regrid controller produced no candidate block");
+        // Generic callback contract (the production V02 record is bounded at
+        // compile time, see the static_assert above).
+        if (core::moduleSidecarBlockOwnedBytes(*record) > k_controller_record_work_bound_bytes) {
           throw core::MemoryAdmissionError("regrid controller record exceeds its admitted work envelope");
+        }
+        if (state.sidecars.structuralAdmissionBytes(*record) > live_insertion_bound) {
+          throw core::MemoryAdmissionError(
+              "regrid controller record needs registry structure beyond its admitted bound");
         }
         if (const auto* old = state.sidecars.find(controller_name); old != nullptr) {
           old_controller = core::checkedMemoryBytesAdd(old->payload.capacity(),
               core::ownedCapacityBytesForContainer(old->particle_id_by_row), "old controller bytes");
         }
-        controller_block.emplace(state.sidecars.prepare(*block));
+        const std::uint64_t live_structure_before = state.sidecars.structuralOwnedBytes();
+        controller_block.emplace(state.sidecars.prepare(std::move(*record), live_insertion_bound));
+        parallel::internal::injectMpiTestFault(mpi, "regrid_registry_prepare");
+        // Invariant (verification, not admission): the live structure is
+        // untouched by prepare().
+        state.sidecars.checkPreparedStructuralGrowth(live_structure_before, 0U);
         new_controller = controller_block->ownedPayloadBytes();
         publish_structure = controller_block->structuralBytesOnPublish();
-        // A grown live bucket table is retained even if this regrid is
-        // rejected later: move exactly that growth into the baseline now,
-        // out of the admitted envelope, so the rollback baseline is truthful.
-        const std::uint64_t live_structure_after = state.sidecars.structuralOwnedBytes();
-        registry_growth = live_structure_after > live_structure_before
-            ? live_structure_after - live_structure_before : 0U;
-        if (governor != nullptr && registry_growth != 0U) {
-          auto growth = governor->prepareBaselineTransfer(core::checkedMemoryBytesAdd(
-              governor->snapshot().baseline_owned_bytes, registry_growth,
-              "retained registry bucket growth"), controller_lease);
-          growth.publish();
-          registry_growth_published = true;
-        }
-        // Checked after the growth was accounted: growth beyond the bound is
-        // an agreed rejection with a truthful (grown) rollback baseline.
-        state.sidecars.checkPreparedStructuralGrowth(live_structure_before, live_insertion_bound);
       }
       if (governor != nullptr) {
         const auto live = governor->snapshot().baseline_owned_bytes;
         const auto candidate_bytes = topology_work ? core::amrRegridOwnedBytes(*candidate) : 0U;
-        const auto expected_live = core::checkedMemoryBytesAdd(
-            core::checkedMemoryBytesAdd(baseline_before, candidate_bytes, "regrid capacity reconciliation"),
-            registry_growth_published ? registry_growth : 0U, "regrid capacity reconciliation");
+        const auto expected_live = core::checkedMemoryBytesAdd(baseline_before, candidate_bytes,
+                                                               "regrid capacity reconciliation");
         if (live != expected_live || old_lanes > live || old_controller > live - old_lanes) {
           throw std::logic_error("regrid candidate capacity does not match its retained baseline");
         }
         const auto final_baseline = core::checkedMemoryBytesAdd(
             core::checkedMemoryBytesAdd(live - old_lanes - old_controller, new_controller,
                                         "regrid committed baseline"),
-            publish_structure, "regrid committed registry node");
+            publish_structure, "regrid committed registry structure");
         parallel::internal::injectMpiTestFault(mpi, "regrid_final_accounting");
         publication.emplace(governor->prepareBaselineCommit(
             final_baseline, std::move(controller_lease)));
       }
     });
 
-    // Every rank has accepted. These moves dispose of the old lanes before
-    // their node charge is retired. No callback or allocation occurs here.
+    // Every rank has accepted. These moves dispose of the old lanes and the
+    // old registry table before their charge is retired. No callback,
+    // allocation, collective or fallible operation occurs here.
     if (topology_work) state.publishAmrRegridCandidate(std::move(*candidate));
     if (controller_block) state.sidecars.publish(*controller_block);
     controller_block.reset();
     candidate.reset();
     if (publication) publication->publish();
   } catch (...) {
+    // Private storage first (prepared registry table/node, candidate), then
+    // the token (cancelling returns its lease), then the baseline. The live
+    // registry was never grown, so the pre-transaction baseline is exact.
     controller_block.reset();
     candidate.reset();
     publication.reset();
-    // The live registry may retain a grown bucket table (already moved into
-    // the baseline above); every other candidate byte is gone.
-    if (baseline_includes_candidate) {
-      governor->retireCandidateBaseline(baseline_before + (registry_growth_published ? registry_growth : 0U));
-    }
+    if (baseline_includes_candidate) governor->retireCandidateBaseline(baseline_before);
     throw;
   }
 }

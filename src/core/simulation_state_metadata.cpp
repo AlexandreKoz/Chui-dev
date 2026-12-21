@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <new>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -269,7 +271,10 @@ void validateModuleSidecarBlock(const ModuleSidecarBlock& block) {
       block.payload.size() != stride * block.particle_id_by_row.size()) {
     throw std::invalid_argument("ModuleSidecarRegistry.upsert: particle-indexed payload size must equal row_stride_bytes * row_count");
   }
-  std::unordered_set<std::uint64_t> seen;
+  // Pass 18C1 (R18-02): validation scratch is registry structure work and is
+  // charged to an active StructuralGrowthLimit before it is allocated.
+  std::unordered_set<std::uint64_t, std::hash<std::uint64_t>, std::equal_to<>,
+                     detail::ModuleSidecarRegistryAllocator<std::uint64_t>> seen;
   seen.reserve(block.particle_id_by_row.size());
   for (const std::uint64_t particle_id : block.particle_id_by_row) {
     if (particle_id == 0U) {
@@ -283,9 +288,60 @@ void validateModuleSidecarBlock(const ModuleSidecarBlock& block) {
 
 }  // namespace
 
+namespace {
+// Pass 18C1 (R18-02): the one admission window of this thread (limits do not
+// nest). Plain pointer: the limit object owns its counters.
+thread_local ModuleSidecarRegistry::StructuralGrowthLimit* t_registry_growth_limit = nullptr;
+}  // namespace
+
+namespace detail {
+void* allocateModuleSidecarRegistryStorage(std::size_t bytes, std::size_t alignment) {
+  if (ModuleSidecarRegistry::StructuralGrowthLimit* limit = t_registry_growth_limit; limit != nullptr) {
+    // Admission BEFORE the allocation: a refused request obtains no memory.
+    const std::uint64_t remaining = limit->m_admitted_bytes - limit->m_charged_bytes;
+    if (static_cast<std::uint64_t>(bytes) > remaining) {
+      throw MemoryAdmissionError(
+          "module sidecar registry structure allocation exceeds its admitted growth limit");
+    }
+    limit->m_charged_bytes += static_cast<std::uint64_t>(bytes);
+  }
+  if (alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+    return ::operator new(bytes, std::align_val_t(alignment));
+  }
+  return ::operator new(bytes);
+}
+
+void deallocateModuleSidecarRegistryStorage(void* pointer, std::size_t bytes, std::size_t alignment) noexcept {
+  // Frees never refund an active limit (its charge is a monotone peak bound).
+  if (alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+    ::operator delete(pointer, bytes, std::align_val_t(alignment));
+  } else {
+    ::operator delete(pointer, bytes);
+  }
+}
+}  // namespace detail
+
+ModuleSidecarRegistry::StructuralGrowthLimit::StructuralGrowthLimit(std::uint64_t admitted_bytes)
+    : m_admitted_bytes(admitted_bytes) {
+  if (t_registry_growth_limit != nullptr) {
+    throw std::logic_error("module sidecar registry growth limits do not nest");
+  }
+  t_registry_growth_limit = this;
+}
+
+ModuleSidecarRegistry::StructuralGrowthLimit::~StructuralGrowthLimit() noexcept {
+  if (t_registry_growth_limit == this) t_registry_growth_limit = nullptr;
+}
+
 void ModuleSidecarRegistry::upsert(ModuleSidecarBlock block) {
   validateModuleSidecarBlock(block);
-  m_sidecars[block.module_name] = std::move(block);
+  const auto it = m_sidecars.find(std::string_view(block.module_name));
+  if (it != m_sidecars.end()) {
+    it->second = std::move(block);
+    return;
+  }
+  Key key(block.module_name.data(), block.module_name.size());
+  m_sidecars.emplace(std::move(key), std::move(block));
 }
 
 namespace {
@@ -312,27 +368,54 @@ std::uint64_t ModuleSidecarRegistry::structuralOwnedBytes() const noexcept {
   return bytes;
 }
 
+namespace {
+// Bucket count the private replacement table is sized to: never smaller
+// than the live table (so publication never shrinks the structure measure)
+// and enough for one more element at the maximum load factor.
+template <class Map>
+[[nodiscard]] std::size_t replacementBucketRequest(const Map& live) noexcept {
+  const double load = std::max(static_cast<double>(live.max_load_factor()), 1.0e-3);
+  const auto needed = static_cast<std::size_t>(std::ceil(static_cast<double>(live.size() + 1U) / load));
+  return std::max(live.bucket_count(), needed);
+}
+}  // namespace
+
 std::uint64_t ModuleSidecarRegistry::insertionStructuralBoundBytes(std::string_view module_name) const noexcept {
   if (m_sidecars.find(module_name) != m_sidecars.end()) return 0U;
-  // reserve(size + 1): any conforming growth policy picks at most the next
-  // prime / power of two above max(current, ceil((size+1)/max_load)) or a
-  // doubling of the current count; three times that plus a small floor
-  // bounds both libstdc++ and libc++. The bound is enforced after the fact
-  // by checkPreparedStructuralGrowth().
-  const double load = std::max(m_sidecars.max_load_factor(), 1.0e-3F);
-  const auto needed = static_cast<std::uint64_t>(
-      std::ceil(static_cast<double>(m_sidecars.size() + 1U) / static_cast<double>(load)));
-  const std::uint64_t new_buckets =
-      3U * std::max<std::uint64_t>(m_sidecars.bucket_count(), needed) + 16U;
-  constexpr std::uint64_t node_bytes = sizeof(BlockMap::value_type) + 2U * sizeof(void*);
-  const std::uint64_t name_bytes = 2U * (heapStringBytes(module_name.size()) + module_name.size() + 1U);
-  return registryBucketHeapBytes(m_sidecars.bucket_count()) + new_buckets * sizeof(void*) +
-      node_bytes + name_bytes;
+  // rehash(n): any conforming policy picks at most the next prime / power of
+  // two above n (< 2n + small); three times n plus a floor of 16 slots bounds
+  // libstdc++ and libc++. The bound is ENFORCED by the structure allocator.
+  const std::uint64_t new_buckets = 3U * static_cast<std::uint64_t>(replacementBucketRequest(m_sidecars)) + 16U;
+  constexpr std::uint64_t node_bytes = sizeof(BlockMap::value_type) + 4U * sizeof(void*);
+  const std::uint64_t key_bytes = heapStringBytes(module_name.size()) + 16U;
+  return new_buckets * sizeof(void*) + node_bytes + key_bytes;
+}
+
+std::uint64_t ModuleSidecarRegistry::structuralAdmissionBytes(const ModuleSidecarBlock& block) const noexcept {
+  std::uint64_t bytes = insertionStructuralBoundBytes(block.module_name);
+  if (block.isParticleIndexed()) {
+    // unordered_set<uint64_t> duplicate scan: bucket array (3n + 16 slots)
+    // and n nodes of at most four words each.
+    const std::uint64_t rows = block.particle_id_by_row.size();
+    const std::uint64_t limit = std::numeric_limits<std::uint64_t>::max() / 64U;
+    if (rows >= limit) return std::numeric_limits<std::uint64_t>::max();
+    bytes += (3U * rows + 16U) * sizeof(void*) + rows * 4U * sizeof(void*);
+  }
+  return bytes;
 }
 
 std::uint64_t ModuleSidecarRegistry::PreparedBlock::structuralBytesOnPublish() const noexcept {
   if (!valid() || m_existing || m_node.empty()) return 0U;
-  return sizeof(BlockMap::value_type) + 2U * sizeof(void*) + heapStringBytes(m_node.key().capacity());
+  const std::uint64_t replacement = registryBucketHeapBytes(m_replacement.bucket_count());
+  const std::uint64_t live = registryBucketHeapBytes(m_owner_bucket_count_at_prepare);
+  return (replacement > live ? replacement - live : 0U) + sizeof(BlockMap::value_type) +
+      2U * sizeof(void*) + heapStringBytes(m_node.key().capacity());
+}
+
+std::uint64_t ModuleSidecarRegistry::PreparedBlock::privateStructuralBytes() const noexcept {
+  if (!valid() || m_existing || m_node.empty()) return 0U;
+  return registryBucketHeapBytes(m_replacement.bucket_count()) + sizeof(BlockMap::value_type) +
+      2U * sizeof(void*) + heapStringBytes(m_node.key().capacity());
 }
 
 void ModuleSidecarRegistry::checkPreparedStructuralGrowth(
@@ -353,16 +436,26 @@ ModuleSidecarRegistry::PreparedBlock ModuleSidecarRegistry::prepare(ModuleSideca
     prepared.m_existing = true;
     prepared.m_block = std::move(block);
   } else {
-    // Reserve the bucket table for one more element (may rehash: this is the
-    // only point that can reallocate the table, and it happens BEFORE any
-    // visible block changes; rehash keeps every element and its address).
-    m_sidecars.reserve(m_sidecars.size() + 1U);
-    BlockMap scratch;
-    scratch.emplace(block.module_name, std::move(block));
-    prepared.m_node = scratch.extract(scratch.begin());
+    // Pass 18C1 (R18-02): the live table is NOT touched. A private table is
+    // sized for size()+1 (it may allocate; this is the only structure
+    // allocation besides the node and key) and is swapped in by publish().
+    prepared.m_owner_bucket_count_at_prepare = m_sidecars.bucket_count();
+    prepared.m_replacement.max_load_factor(m_sidecars.max_load_factor());
+    prepared.m_replacement.rehash(replacementBucketRequest(m_sidecars));
+    // The node is built in the (already sized, empty) private table and
+    // extracted again, so no scratch table and no extra rehash is needed.
+    Key key(block.module_name.data(), block.module_name.size());
+    const auto staged = prepared.m_replacement.emplace(std::move(key), std::move(block)).first;
+    prepared.m_node = prepared.m_replacement.extract(staged);
   }
   prepared.m_size_at_prepare = m_sidecars.size();
   return prepared;
+}
+
+ModuleSidecarRegistry::PreparedBlock ModuleSidecarRegistry::prepare(
+    ModuleSidecarBlock block, std::uint64_t admitted_structural_bytes) {
+  StructuralGrowthLimit limit(admitted_structural_bytes);
+  return prepare(std::move(block));
 }
 
 void ModuleSidecarRegistry::publish(PreparedBlock& prepared) noexcept {
@@ -376,11 +469,30 @@ void ModuleSidecarRegistry::publish(PreparedBlock& prepared) noexcept {
     if (prepared.m_node.empty() || m_sidecars.find(std::string_view(prepared.m_node.key())) != m_sidecars.end()) {
       std::terminate();
     }
-    // Bucket count was reserved for size()+1: node insertion cannot rehash
-    // and allocates nothing (the node owns its storage).
-    (void)m_sidecars.insert(std::move(prepared.m_node));
+    // The private table was sized for size()+1 elements: relinking every
+    // live node (each owns its storage) and inserting the staged node cannot
+    // rehash and allocates nothing. Element addresses are preserved. The
+    // bucket count is verified so a contract violation terminates rather
+    // than publishing a partially relinked registry.
+    BlockMap& replacement = prepared.m_replacement;
+    const std::size_t buckets = replacement.bucket_count();
+    while (!m_sidecars.empty()) {
+      (void)replacement.insert(m_sidecars.extract(m_sidecars.begin()));
+    }
+    (void)replacement.insert(std::move(prepared.m_node));
+    if (replacement.bucket_count() != buckets) std::terminate();
+    // The old (now empty) live table moves into the prepared block and its
+    // bucket array is freed when the prepared block is destroyed.
+    m_sidecars.swap(replacement);
   }
   prepared.m_owner = nullptr;
+}
+
+std::optional<ModuleSidecarBlock> ModuleSidecarRegistry::take(std::string_view module_name) noexcept {
+  const auto it = m_sidecars.find(module_name);
+  if (it == m_sidecars.end()) return std::nullopt;
+  auto node = m_sidecars.extract(it);
+  return std::optional<ModuleSidecarBlock>(std::move(node.mapped()));
 }
 
 void ModuleSidecarRegistry::clear() noexcept {

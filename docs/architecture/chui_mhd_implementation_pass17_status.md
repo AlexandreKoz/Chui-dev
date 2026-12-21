@@ -38,6 +38,18 @@ The MPI preset build is the first real MPI compile and link of the 17A1/17A2 MPI
 No MPI test regressed. No 17A-specific multi-rank fixture exists, so those paths stay
 IMPLEMENTED_UNVALIDATED for MPI.
 
+> **Erratum (2026-12-21, Pass 18C1; the original sentence above is kept as historical
+> text).** The fixture-inventory claim above is wrong. Commit `6d8d28e` (17A1) added
+> `tests/integration/test_migration_failure_boundaries_mpi.cpp`, registered as
+> `integration_migration_failure_boundaries_mpi_np2` and `_np4` (`CMakeLists.txt`, MPI builds
+> only). It is a 17A1 multi-rank fixture for M16-01/05/06: compact-DMO
+> `migration_control_local_sizing` / `migration_control_after_exchange` faults on the
+> populated rank and on a zero-work rank, followed by a same-runtime retry. Both tests were
+> part of the 441-test `mpi-hdf5-fftw-debug` list and passed at the Pass 18C1 baseline
+> (`329e3b4`). The 17B "no new failures" statement still applies only relative to
+> `6d8d28e`, and this erratum does not widen it. The Pass 18C1 fixture extensions and
+> evidence are in `chui_mhd_implementation_pass18c1_status.md`.
+
 ## Unresolved inherited IDs (explicit)
 
 | ID | Remaining work | Owner pass |

@@ -634,6 +634,31 @@ Status: source-implemented in pass 02, UNVALIDATED (no build or run).
   agrees the parent-group branch, and negotiates its staging piece size
   (rank-wide MIN of the largest admitted power-of-two shrink of 4 MiB per
   buffer, floor one 24-byte row); the bytes written are unchanged.
+  Pass 18C3 (R18-07/R18-08, M16-08/M16-09; value semantics and fail-closed
+  admission only, NO layout, name or version change; science v6/v7, set
+  marker v2/v3 and checkpoint v25/v26/v27/v28 unchanged):
+  (a) `/Header` `CHUIPeakStagingBytes`, `CHUILogicalBytesWritten` and
+  `CHUIChunkWriteCount` are MEASURED and, in a collective single file,
+  FILE-GLOBAL: peak = MAX over ranks of the per-rank governed chunk-staging
+  peak (staged rows x bytes per row); logical bytes = SUM over ranks of the
+  payload bytes each rank wrote into its disjoint `/PartTypeN` hyperslabs
+  (rows x row width x element size; metadata, attributes and `/MHD/FaceFlux`
+  are not counted); chunk count = SUM over ranks of the per-dataset hyperslab
+  writes. A serial or per-member file reports its own values. Earlier source
+  versions wrote rank-local estimates into the shared attribute, which a
+  collective metadata write cannot carry consistently; readers that only
+  display the values are unaffected.
+  (b) The producer chunk staging is governed (`kDiagnostic`,
+  `io.snapshot.chunk_staging`, charged before allocation, lease outlives the
+  buffers) and adaptive: the staged row count halves from
+  `SnapshotIoPolicy::chunk_particle_count` down to one row under pressure;
+  HDF5 dataset chunking is unchanged. A refused single row is an agreed,
+  non-terminal refusal.
+  (c) A collective single-file science snapshot of an RT-enabled run is
+  REFUSED at preflight on every rank (the `/Radiation/Moments` group is a
+  rank-local codec that cannot be written into a shared file collectively);
+  use `output.snapshot_layout = sharded` for RT runs. Earlier source versions
+  entered the rank-local writer on the shared file. Non-RT runs are unaffected.
 
 ## CHUI-RT-BH-AGN-REF-v1 (pass 01, UNVALIDATED)
 

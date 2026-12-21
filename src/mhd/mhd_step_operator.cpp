@@ -682,6 +682,7 @@ void MhdStepOperator::fillGhostPrimitives(const MhdPatchBoundary& boundary,
   const auto g = static_cast<std::ptrdiff_t>(primitives.ghost);
   std::array<MhdDoubleArray*, 3> velocity{&primitives.vx, &primitives.vy, &primitives.vz};
   std::array<MhdDoubleArray*, 3> field{&primitives.bx, &primitives.by, &primitives.bz};
+  const bool closure_lane = primitives.hasParticleClosureLane();
   // Sequential axis passes over the full padded range: a corner ghost is
   // finalized by the last axis pass, which reads values already produced by the
   // earlier passes (or by the level stepper for neighbour sides).
@@ -727,6 +728,11 @@ void MhdStepOperator::fillGhostPrimitives(const MhdPatchBoundary& boundary,
                                        &primitives.vz, &primitives.pressure, &primitives.bx,
                                        &primitives.by, &primitives.bz, &primitives.metal}) {
             (*lane)[to] = (*lane)[from];
+          }
+          // Pass 19: the particle closure (scalar, even under reflection) of
+          // a physical ghost is that of its mirrored/periodic source cell.
+          if (closure_lane) {
+            primitives.inverse_mu_amu[to] = primitives.inverse_mu_amu[from];
           }
           if (wall) {
             // Wall-normal velocity odd (zero mass/energy flux), wall-normal

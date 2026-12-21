@@ -374,34 +374,59 @@ mhd::MhdLevelAdvanceOptions MhdRuntimeBridge::advanceOptions() const {
 }
 
 void MhdRuntimeBridge::setCompositionTransport(bool enabled) {
-  // Corrective pass 04 (A03-04): a temperature-dependent coefficient table
-  // samples T = mu m_p P / (k_B rho) with the Part-1 REFERENCE mean molecular
-  // weight bound at construction, while an active composition sidecar
-  // (Part-2 thermochemistry, ionization) gives every cell its own mu and the
-  // gas thermodynamic refresh already uses that cell-local mu. The two
-  // temperatures disagree for ionized/molecular gas, so the coefficient table
-  // would be sampled at the wrong (rho, T) point. Until the cell-local mu is
-  // carried through the MHD primitive cache including ghosts, the exact
-  // combination is refused (the flag is collective, so every rank refuses
-  // together, before any mutation). Constant coefficients do not depend on T
-  // and stay admitted.
-  if (enabled && m_temperature_dependent_coefficients) {
-    fail("admission",
-         "MHD_UNSUPPORTED_PHYSICS: mhd_nonideal.coefficient_provider=table samples "
-         "temperature with the reference mean molecular weight, but the active gas composition "
-         "makes mu cell-local; temperature-dependent coefficients with composition are refused "
-         "until the authoritative cell-local mu is routed into the coefficient evaluation "
-         "(audit A03-04)");
+  // Corrective pass 04 (A03-04) refused table coefficients with an active
+  // composition because T was sampled with the Part-1 reference mu. Pass 19
+  // (M07-09) routes the single composition particle closure into the
+  // coefficient sampling instead. The closure is built from the
+  // configuration, so the verdict and the stepper layout (halo values per
+  // cell) are identical on every rank (the flag itself is collective).
+  physics::CompositionParticleClosure closure{};
+  bool lane = false;
+  double model_mu_proton_masses = hydro::k_part1_reference_mean_molecular_weight;
+  if (enabled) {
+    closure = physics::CompositionParticleClosure::makeFromConfig(m_config.physics);
+    if (m_temperature_dependent_coefficients) {
+      switch (closure.kind()) {
+        case physics::CompositionParticleClosureKind::kStoredSpecies:
+          lane = true;  // cell-local, stage-consistent mu through the stepper lanes
+          break;
+        case physics::CompositionParticleClosureKind::kAnalyticConstant:
+          // One model constant for every cell: the same mu the analytic
+          // thermochemistry commit writes into the mu cache.
+          model_mu_proton_masses = closure.constantMeanMolecularWeightAmu() *
+              (1.66053906660e-24 / 1.67262192369e-24);
+          break;
+        case physics::CompositionParticleClosureKind::kUnsupported:
+          fail("admission",
+               "MHD_UNSUPPORTED_PHYSICS: mhd_nonideal.coefficient_provider=table with an active gas "
+               "composition requires a stage-consistent particle closure: " + closure.refusal());
+        case physics::CompositionParticleClosureKind::kReferenceNoComposition:
+          fail("admission",
+               "MHD_UNSUPPORTED_PHYSICS: composition transport requested but the configuration "
+               "selects no Part-2 composition model");
+      }
+    }
   }
-  if (enabled == m_composition_transport) {
+  if (m_rate != nullptr && m_rate->properties().mean_molecular_weight != model_mu_proton_masses) {
+    mhd::MhdPhysicalPropertyModel properties = m_rate->properties();
+    properties.mean_molecular_weight = model_mu_proton_masses;
+    m_rate = std::make_unique<mhd::MhdNonIdealRateOperator>(
+        m_provider.get(), properties, m_policy.stiffness, m_config.mhd.nonideal.ohmic_enabled,
+        m_config.mhd.nonideal.hall_enabled, m_config.mhd.nonideal.ambipolar_enabled);
+  }
+  m_closure = std::move(closure);
+  if (enabled == m_composition_transport && lane == m_closure_lane) {
     return;
   }
   m_composition_transport = enabled;
-  // Re-admission with (or without) the face-mass lanes at the next bind.
+  m_closure_lane = lane;
+  // Re-admission with (or without) the face-mass / closure lanes at the next bind.
   m_stepper.reset();
   m_face_neighbours.clear();
   m_remote_cells.clear();
   m_composition_reservation.release();
+  m_accepted_mass_reservation.release();
+  std::vector<double>().swap(m_accepted_mass);
 }
 
 std::uint64_t MhdRuntimeBridge::topologyFingerprint(const core::SimulationState& state) const {
@@ -515,17 +540,17 @@ void MhdRuntimeBridge::buildDirectory(const core::SimulationState& state,
           "MHD row-map bytes");
       row_map_reservation = m_governor->reserve(core::MemoryClass::kPersistentCache, row_bytes,
                                                 "mhd_runtime.row_maps");
+      // Pass 18C1 (R18-01): commit() is fallible; it belongs to the local
+      // stage BEFORE the agreement, never between the agreement and the
+      // directory allgather (a local throw there would leave peers inside
+      // the collective).
+      directory_reservation.commit();
+      row_map_reservation.commit();
     }
   } catch (...) {
     failure = std::current_exception();
   }
   m_mpi.rethrowCollectivePreparationFailure(failure, "MHD directory and row-map admission");
-  if (directory_reservation.pending()) {
-    directory_reservation.commit();
-  }
-  if (row_map_reservation.pending()) {
-    row_map_reservation.commit();
-  }
   const std::vector<std::uint8_t> gathered =
       m_transport.size() > 1 ? m_mpi.allgatherBytesBounded(local_bytes) : local_bytes;
   std::uint64_t directory_digest = 0U;
@@ -1256,6 +1281,7 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     stepper_config.hierarchy_epoch = m_hierarchy_epoch;
     stepper_config.topology_governor = m_governor;
     stepper_config.comm_budget_bytes = m_config.mhd.performance.mhd_comm_budget_mib_per_rank * k_mib;
+    stepper_config.particle_closure_lane = m_closure_lane;  // pass 19
     m_stepper = std::make_unique<mhd::MhdLevelStepper>(m_policy, m_level_domain, std::move(bindings),
                                                        m_remote, stepper_config);
   } catch (...) {
@@ -1329,7 +1355,7 @@ double MhdRuntimeBridge::stableTimeStep(core::SimulationState& state,
   interval.scale_factor_end = a;
   interval.comoving_coordinates = cosmological;
   try {
-    return m_stepper->estimateStableTimeStep(interval, advanceOptions());
+    return m_stepper->estimateStableTimeStep(interval, attemptOptions(state, false));
   } catch (const mhd::MhdError& error) {
     throw core::StageTransactionRejected(rejectionKindFor(error.code()),
                                          std::string("MHD timestep candidate: ") + error.what());
@@ -1337,8 +1363,23 @@ double MhdRuntimeBridge::stableTimeStep(core::SimulationState& state,
 }
 
 void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& domain,
-                               double temperature_k_per_internal_energy_code) {
+                               double temperature_k_per_internal_energy_code,
+                               const CompositionAttemptHooks* composition) {
   core::SimulationState& state = context.state;
+  if (m_composition_transport && (composition == nullptr || !composition->prepare || !composition->commit)) {
+    fail("composition", "composition transport is active but no private composition owner was supplied");
+  }
+  // Pass 19: the private composition of THIS call (reset on every exit).
+  struct AttemptScope {
+    MhdRuntimeBridge& bridge;
+    ~AttemptScope() {
+      bridge.m_attempt_hooks = nullptr;
+      bridge.m_attempt_open = false;
+      bridge.m_attempt_prepared = false;
+    }
+  } attempt_scope{*this};
+  m_attempt_hooks = m_composition_transport ? composition : nullptr;
+  m_attempt_prepared = false;
   ensureMagneticState(state, context.integrator_state, domain);
   const core::CosmologicalStepFactors& step = context.timeline_step;
   mhd::MhdStageContext interval{};
@@ -1364,7 +1405,7 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
   loadGas(state, interval.scale_factor);
   ++m_telemetry.attempted_intervals;
   try {
-    m_last = m_stepper->advance(interval, advanceOptions());
+    m_last = m_stepper->advance(interval, attemptOptions(state, m_composition_transport));
   } catch (const mhd::MhdError& error) {
     m_telemetry.communication_peak_bytes = std::max(m_telemetry.communication_peak_bytes,
         m_stepper->attemptedCommunicationPeakBytes());
@@ -1462,6 +1503,9 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
   }
   std::exception_ptr failure;
   try {
+    if (m_composition_transport && !m_attempt_prepared) {
+      fail("composition", "accepted interval has no prepared private composition");
+    }
     hydro::GasThermodynamicRefreshPolicy policy{};
     policy.adiabatic_index = m_policy.gamma_adiabatic;
     policy.density_floor_code = 0.0;
@@ -1477,6 +1521,17 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
           mhd::makeMagneticFaceView(state.magnetic_faces, adapter, patch.face_record);
       mhd::storeMhdGasToState(state, patch.geometry, patch.rows, patch.gas, view,
                               interval.scale_factor_end, m_policy.gamma_adiabatic);
+    }
+    // Pass 19 (M07-10): the composition prepared INSIDE the accepted attempt
+    // (validated against exactly the mass just stored) is committed here,
+    // noexcept, and the derived mu cache is re-derived from the committed
+    // lanes before the temperature refresh reads it (no stale mu).
+    if (m_composition_transport) {
+      m_attempt_hooks->commit();
+      m_attempt_prepared = false;
+      refreshMeanMolecularWeightCache(state);
+    }
+    for (const LocalPatch& patch : m_patches) {
       for (const std::uint32_t row : patch.rows) {
         (void)hydro::refreshGasThermodynamicCell(state, row, policy);
       }
@@ -1531,6 +1586,126 @@ void appendWord(std::vector<std::uint8_t>& bytes, std::uint64_t word) {
 }
 
 }  // namespace
+
+mhd::MhdLevelAdvanceOptions MhdRuntimeBridge::attemptOptions(const core::SimulationState& state,
+                                                             bool with_composition_hook) {
+  mhd::MhdLevelAdvanceOptions options = advanceOptions();
+  if (m_closure_lane) {
+    options.particle_closure_start = [this, &state](std::size_t index, std::span<double> particle,
+                                                    std::span<double> mass) {
+      fillParticleClosure(state, index, {}, particle, mass);
+    };
+  }
+  if (with_composition_hook) {
+    options.post_ideal_stage = [this, &state]() { runPostIdealComposition(state); };
+  }
+  return options;
+}
+
+void MhdRuntimeBridge::fillParticleClosure(const core::SimulationState& state, std::size_t index,
+                                           std::span<const double> delta,
+                                           std::span<double> particle,
+                                           std::span<double> mass) const {
+  const LocalPatch& patch = m_patches.at(index);
+  const core::GasCompositionSidecar& sidecar = state.gas_composition;
+  if (particle.size() != patch.rows.size() || mass.size() != patch.rows.size()) {
+    fail("composition", "particle-closure lanes do not match the bound patch");
+  }
+  if (!sidecar.enabled() || !m_closure.matchesLayout(sidecar.descriptor())) {
+    fail("composition",
+         "particle closure: the composition sidecar is absent or does not match the configured layout");
+  }
+  for (std::size_t cell = 0; cell < patch.rows.size(); ++cell) {
+    const physics::CompositionParticleSample sample = m_closure.sample(sidecar, patch.rows[cell], delta);
+    if (!sample.valid) {
+      fail("composition", "particle closure undefined for gas row " + std::to_string(patch.rows[cell]) +
+                              " (non-positive composition mass or particle content); no fallback mu");
+    }
+    particle[cell] = sample.particle_content_code;
+    mass[cell] = sample.composition_mass_code;
+  }
+}
+
+void MhdRuntimeBridge::runPostIdealComposition(const core::SimulationState& state) {
+  m_attempt_prepared = false;
+  std::exception_ptr failure;
+  try {
+    if (m_attempt_hooks == nullptr) {
+      fail("composition", "post-ideal composition stage without a private composition owner");
+    }
+    // Attempt-end gas mass per dense row, computed exactly as
+    // storeMhdGasToState publishes it (rho_c * V); rows outside the bound
+    // patches keep their stored mass. Admitted before the first allocation.
+    const std::size_t rows = state.cells.size();
+    if (m_accepted_mass.capacity() < rows) {
+      const std::uint64_t bytes = core::checkedMemoryBytesMultiply(
+          static_cast<std::uint64_t>(rows), sizeof(double), "MHD accepted composition mass");
+      if (m_governor != nullptr) {
+        m_accepted_mass_reservation.release();
+        m_accepted_mass_reservation = m_governor->reserve(
+            core::MemoryClass::kPhaseResident, bytes, "mhd.composition_transport.accepted_mass");
+        m_accepted_mass_reservation.commit();
+      }
+      std::vector<double>().swap(m_accepted_mass);
+      m_accepted_mass.reserve(rows);
+    }
+    m_accepted_mass.assign(state.cells.mass_code.begin(), state.cells.mass_code.end());
+    for (const LocalPatch& patch : m_patches) {
+      const double volume = patch.geometry.cellVolume();
+      for (std::size_t cell = 0; cell < patch.rows.size(); ++cell) {
+        m_accepted_mass.at(patch.rows[cell]) = patch.gas.loadGas(cell).rho_comoving * volume;
+      }
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD post-ideal composition mass");
+  struct OpenScope {
+    bool& open;
+    ~OpenScope() { open = false; }
+  } open_scope{m_attempt_open};
+  m_attempt_open = true;
+  const std::span<const double> delta = m_attempt_hooks->prepare(m_accepted_mass);  // collective
+  m_attempt_open = false;
+  failure = nullptr;
+  try {
+    if (m_closure_lane) {
+      for (std::size_t index = 0; index < m_patches.size(); ++index) {
+        const auto lanes = m_stepper->particleClosureLanes(index);
+        fillParticleClosure(state, index, delta, lanes.first, lanes.second);
+      }
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  m_mpi.rethrowCollectivePreparationFailure(failure, "MHD post-ideal particle closure");
+  m_attempt_prepared = true;
+}
+
+void MhdRuntimeBridge::refreshMeanMolecularWeightCache(core::SimulationState& state) const noexcept {
+  core::GasCompositionSidecar& sidecar = state.gas_composition;
+  if (!sidecar.enabled() || !m_closure.matchesLayout(sidecar.descriptor())) {
+    return;
+  }
+  // mean_molecular_weight is a DERIVED cache (amu; NaN = unknown). After
+  // transport the committed lanes define it: stored-species closure M_c / P,
+  // analytic model constant, otherwise unknown (equilibrium_primordial: the
+  // next chemistry commit re-derives it; the refresh then uses the Part-1
+  // reference convention instead of a stale value).
+  for (const LocalPatch& patch : m_patches) {
+    for (const std::uint32_t row : patch.rows) {
+      if (row >= sidecar.mean_molecular_weight.size()) continue;
+      double mu = std::numeric_limits<double>::quiet_NaN();
+      if (m_closure.kind() == physics::CompositionParticleClosureKind::kStoredSpecies) {
+        const physics::CompositionParticleSample sample = m_closure.sample(sidecar, row);
+        if (sample.valid) mu = sample.composition_mass_code / sample.particle_content_code;
+      } else if (m_closure.kind() == physics::CompositionParticleClosureKind::kAnalyticConstant) {
+        mu = m_closure.constantMeanMolecularWeightAmu();
+      }
+      sidecar.mean_molecular_weight[row] = mu;
+    }
+  }
+}
 
 void MhdRuntimeBridge::resolveCompositionNeighbours(const core::SimulationState& state) {
   m_face_neighbours.clear();
@@ -1670,8 +1845,10 @@ std::unique_ptr<physics::CompositionFluxAccumulator> MhdRuntimeBridge::buildComp
   using Side = physics::CompositionFluxAccumulator::ResolvedSide;
   using Kind = mhd::MhdBoundaryFaceNeighbour::Kind;
   remote_cell_owner.clear();
-  if (!m_composition_transport || m_stepper == nullptr || !m_last.accepted) {
-    fail("composition", "composition transfers requested without an accepted magnetized interval");
+  // Pass 19: only inside the post-ideal hook of an attempt (the stage face
+  // mass integrals of that attempt are complete; nothing is published yet).
+  if (!m_composition_transport || m_stepper == nullptr || !m_attempt_open) {
+    fail("composition", "composition transfers requested outside the post-ideal attempt stage");
   }
   if (m_face_neighbours.size() != m_patches.size()) {
     fail("composition", "composition neighbour maps are not bound to the current hierarchy");

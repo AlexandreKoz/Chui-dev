@@ -65,9 +65,25 @@ struct MhdPrimitivePatch {
   MhdDoubleArray by;
   MhdDoubleArray bz;
   MhdDoubleArray metal;
+  // Pass 19 (M07-09): OPTIONAL padded lane of the stage-consistent particle
+  // closure x = P / M_c = 1 / mu_amu (particles per atomic mass unit of
+  // composition mass; physics::CompositionParticleClosure). Empty (zero
+  // capacity) unless enableParticleClosureLane(true) - only a level stepper
+  // configured with particle_closure_lane (temperature-dependent coefficients
+  // with an active composition) allocates it. When present, coefficient
+  // sampling uses the cell-local mu_mp = (1 / x) m_u / m_p for every sampled
+  // cell, ghosts included; when absent the property model's single
+  // mean_molecular_weight applies. Not part of load()/store().
+  MhdDoubleArray inverse_mu_amu;
 
   void resize(std::size_t patch_nx, std::size_t patch_ny, std::size_t patch_nz,
               std::size_t ghost_cells);
+  // Pass 19: (de)allocate inverse_mu_amu to the current padded extent
+  // (released to zero capacity when disabled). Call after resize().
+  void enableParticleClosureLane(bool enabled);
+  [[nodiscard]] bool hasParticleClosureLane() const noexcept {
+    return !inverse_mu_amu.empty() && inverse_mu_amu.size() == px * py * pz;
+  }
   [[nodiscard]] std::size_t index(std::ptrdiff_t i, std::ptrdiff_t j,
                                   std::ptrdiff_t k) const noexcept {
     const auto pi = static_cast<std::size_t>(i + static_cast<std::ptrdiff_t>(ghost));

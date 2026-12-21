@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "cosmosim/core/gas_composition_sidecar.hpp"
 #include "cosmosim/hydro/hydro_core_solver.hpp"
 
 namespace cosmosim::core {
@@ -68,6 +69,12 @@ namespace cosmosim::physics {
 // transport defect or an unbudgeted floor and is REJECTED by
 // validatePrepared() before mutation (never hidden by normalization).
 inline constexpr double k_composition_reconcile_tolerance = 1.0e-10;
+// Pass 19 (M07-10): admissible |factor - 1| of a round-off normalization.
+// The strict check bounds |comp - mass| / max(comp, mass) by the reconcile
+// tolerance, so mass / comp - 1 <= tol / (1 - tol) < 2 tol.
+inline constexpr double k_composition_normalization_band = 2.0 * k_composition_reconcile_tolerance;
+static_assert(k_composition_normalization_band == core::GasCompositionSidecar::k_roundoff_normalization_band,
+              "composition round-off band must match the core sidecar default");
 // Negative transported values above -1e-12 x cell mass are clipped to zero
 // and ACCOUNTED; anything more negative is rejected by validatePrepared().
 inline constexpr double k_composition_clip_tolerance = 1.0e-12;
@@ -80,6 +87,13 @@ struct CompositionTransportCommitReport {
   // round-off negatives to zero; counted per value).
   double positivity_clipped_mass_code = 0.0;
   std::uint64_t positivity_clipped_values = 0U;
+  // Pass 19 (M07-10): legacy (non-strict) rows whose accepted hydro mass
+  // exceeds the tracked composition beyond the round-off normalization band
+  // (mass created without composition). The row is NOT scaled up (scaleRow
+  // keeps its [0, 1] withdrawal contract); the gap is ledgered here. Always
+  // zero in strict mode (rejected by validatePrepared before mutation).
+  double unreconciled_gain_mass_code = 0.0;
+  std::uint64_t unreconciled_gain_rows = 0U;
 };
 
 class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
@@ -184,6 +198,24 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   [[nodiscard]] std::span<const double> retainedDelta() const noexcept { return m_retained; }
   // Add scale * delta to the prepared delta (before validatePrepared).
   void addScaledDelta(std::span<const double> delta, double scale);
+  // Pass 19 (M07-09/M07-10, private stage sequence): donor fractions of LOCAL
+  // donors are evaluated on sidecar + base (lanes x rows, row-major by lane)
+  // instead of the sidecar alone, so stage B can use the PRIVATE stage-A state
+  // M^(1) = M^n + D_A without an intermediate sidecar commit. The span must
+  // stay valid until prepareDeferred()/prepare() returns. Empty = sidecar.
+  void setStageBaseDelta(std::span<const double> base) noexcept { m_base = base; }
+  // Pass 19: accepted hydro mass per dense row used by validatePrepared()
+  // (strict check, legacy prevalidation) and commit() reconciliation instead
+  // of state.cells.mass_code, so a transport prepared INSIDE an MHD attempt
+  // (before publication) is checked against the attempt's end mass. The span
+  // must stay valid until commit(). Empty = state.cells.mass_code.
+  void setAcceptedGasMass(std::span<const double> mass_by_row) noexcept { m_accepted_mass = mass_by_row; }
+  // Pass 19: the prepared (not yet committed) delta, valid after
+  // validatePrepared() and until commit()/the next prepare.
+  [[nodiscard]] std::span<const double> preparedDelta() const noexcept {
+    return m_prepared ? std::span<const double>(m_delta) : std::span<const double>{};
+  }
+  [[nodiscard]] bool prepared() const noexcept { return m_prepared; }
 
   [[nodiscard]] std::size_t recordCount() const noexcept { return m_records.size(); }
   void reserve(std::size_t records) { m_records.reserve(records); }
@@ -227,6 +259,9 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   bool m_strict = false;
   std::vector<double> m_element_change;
   std::vector<double> m_retained;
+  std::span<const double> m_base;
+  std::span<const double> m_accepted_mass;
+  [[nodiscard]] double acceptedMass(const core::SimulationState& state, std::size_t row) const noexcept;
 };
 
 }  // namespace cosmosim::physics

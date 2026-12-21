@@ -1,3 +1,75 @@
+## 2026-12-21 — MHD Pass 19: stage-local composition/mu remaining gaps (OPEN / PARTIAL)
+
+See `docs/architecture/chui_mhd_implementation_pass19_status.md` §7.2 and §10. M07-09 is closed at source
+and stepper level; M07-10 (stage-local/conservation) is closed at source level and NOT_RUN in production.
+- **NOT_RUN.** The production composition hook end to end
+  (`MhdRuntimeBridge::runPostIdealComposition`, the `hydro_amr_runtime` hooks, distributed donors on
+  sidecar + D_A) is not exercised. It needs `integration_mhd_production_lifecycle` (MP02 budget) and
+  `integration_mhd_amr_mpi_restarts` (`:138`) to pass first. The same holds for real-MPI 1/2/4
+  table + composition, an HDF5 table fixture with composition, and fault/retry through the hook.
+- **OPEN.** The legacy (non-MHD) hydro composition commit does not refresh the persisted mu cache.
+- **OPEN.** `table` + `equilibrium_primordial` stays refused; it needs an implicit T/mu(T) closure.
+- **OPEN (pre-existing, masked).** `unit_hydro_shadow_c04_final` now passes `:258` and fails at
+  `:282` (remote donor face count).
+- **OPEN (pre-existing).** `unit_thermochemistry_backends` `:145` and `unit_composition_transport`
+  `:129` fail identically at baseline.
+- **Pass 21 / 23 / 25 needs.**
+  - Pass 21 (tiles): per-tile closure lanes.
+  - Pass 23: an extensive ΣP/ΣM_c closure for any face- or edge-centred coefficient.
+  - Pass 25: qualification on a real table, with MPI 1/2/4 and retry.
+
+## 2026-12-21 — MHD Pass 18C3: production collective HDF5 remaining gaps (OPEN / PARTIAL)
+
+See `docs/architecture/chui_mhd_implementation_pass18c3_status.md` §7. M16-08 and M16-09 are NOT closed.
+- **OPEN (M16-08 / M10-04).** No MHD v7 production-snapshot fixture through the collective
+  writer: face output on/off with a non-empty provider, exact f64 face readback, SHA on/off, reload
+  and config-mismatch rejection. Only the helper fixture covers `/MHD/FaceFlux`.
+- **BLOCKED (pre-existing).** The full MHD runtime lifecycle at 1/2/4 ranks is blocked by the MP02
+  budget failure (`integration_mhd_production_lifecycle`) and the Pass 23 prolongation failure
+  (`integration_mhd_amr_mpi_restarts`).
+- **OPEN (checkpoint).** Per-rank checkpoint files are published before the `FailureCoordinator`
+  agreement. An asymmetric failure can leave a partial set for that step. Set-level reload rejection
+  was not re-verified.
+- **OPEN (pre-existing, not I/O).** `integration_runtime_app_mpi_restart_smoke_two_rank`: the
+  off-cadence endpoint writes no checkpoint.
+- **OPEN.** Collective RT `/Radiation/Moments` is refused (fail-closed). There is no cross-rank
+  node-pressure negotiation for staging. The alias-link and non-attribute call-divergence fault
+  points are not exercised.
+
+## 2026-12-21 — MHD Pass 18C2: direct-decode migration, aggregate cap and regrid flux acceptance (OPEN / PARTIAL)
+
+See `docs/architecture/chui_mhd_implementation_pass18c2_status.md` §4.3, §5, §6 and §7.
+- **OPEN (R18-03 / M16-02 / M16-03).** The production magnetized migration path still holds the
+  per-peer native record populations (`outbound_records_by_rank`), the inbound native records and
+  the `InboundRecordAssembler` full-record assembly. The typed-section decoder into preadmitted
+  candidate lanes is not implemented.
+- **P (R18-04).** Several items remain:
+  - the geometry-assurance root gather;
+  - the fixed 64 MiB `validateExactGlobalOwnershipPartition` envelope (debug audit only);
+  - the conservative outbound-image admission;
+  - no single aggregate lease over all comm-induced storage.
+- **OPEN (R18-06, Pass 23).** Per-parent exterior-face flux, shared-boundary cover and mixed
+  refine/derefine acceptance.
+- **OPEN.** There is no driver-level magnetized migration fixture (`applyMeasuredRuntimeRebalancePlan`
+  with MHD enabled over 2/4 ranks).
+- **Pass 25.** Work-model calibration.
+
+## 2026-12-21 — MHD Pass 18C1: residual failure-boundary and registry items (OPEN / PARTIAL)
+
+See `docs/architecture/chui_mhd_implementation_pass18c1_status.md` §5.
+- **OPEN.** No fixture reaches the magnetized migration driver faults (`migration_candidate_build`,
+  `migration_final_accounting`); this needs a magnetized multi-rank migration fixture after the
+  18C2 decoder redesign.
+- **P.** A generic (non-V02) regrid controller payload is size-checked only after allocation. The
+  production V02 record is allocation-free and bounded at compile time.
+- **OPEN.** In `source_runtime.cpp`, the star-formation `report_reservation.commit()` runs after its
+  vote.
+- **Source only.** The terminal communicator-fault paths have no safe in-process injection.
+- **P.** The startup partition check uses identity moments (xor and wrapping sums), not the exact
+  (family, ID, owner) bijection; that is R18-05, owned by 18C2.
+- **Unchanged.** The legacy in-place migration's post-commit validation failures are agreed but
+  terminal for the run, which is the legacy semantics.
+
 ## 2026-12-21 — MHD Pass 17B: collective HDF5 failure boundaries, adaptive face-flux staging, always-agreed provider SHA, race-free fixture (BUILT AND RUN: HDF5 + MPI; PARTIAL)
 
 Ledgers: `docs/architecture/chui_mhd_implementation_pass17b_status.md` and the consolidated

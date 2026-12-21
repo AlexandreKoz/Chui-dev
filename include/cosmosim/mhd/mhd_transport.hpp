@@ -262,6 +262,13 @@ struct MhdPhysicalPropertyModel {
                                                    double pressure_comoving_code,
                                                    double b_comoving_magnitude_code,
                                                    double scale_factor) const;
+  // Pass 19 (M07-09): the same transform with an explicit cell-local mean
+  // molecular weight in proton masses (stage-consistent composition
+  // closure). A non-finite or non-positive value yields closure_valid=false.
+  [[nodiscard]] MhdCellPhysicalProperties evaluateWithMeanMolecularWeight(
+      double rho_comoving_code, double pressure_comoving_code,
+      double b_comoving_magnitude_code, double scale_factor,
+      double mean_molecular_weight_proton_masses) const;
   [[nodiscard]] double pressureUnitCgs() const;
   [[nodiscard]] double fieldCodeToGauss(double b_physical_code) const;
 };
@@ -342,6 +349,8 @@ class MhdNonIdealRateOperator {
   }
   [[nodiscard]] bool hallEnabled() const noexcept { return m_enable_hall; }
   [[nodiscard]] const MhdStiffnessLimits& limits() const noexcept { return m_limits; }
+  // Pass 19: the bound unit/mu property model (single model mu).
+  [[nodiscard]] const MhdPhysicalPropertyModel& properties() const noexcept { return m_properties; }
 
   // Evaluate physical properties and provider coefficients on cells -1..n of
   // the stage state and convert them exactly once to comoving code units
