@@ -1,5 +1,6 @@
 #include "cosmosim/physics/composition_transport.hpp"
 
+#include <exception>
 #include <limits>
 
 #include <algorithm>
@@ -387,6 +388,34 @@ void CompositionFluxAccumulator::validatePrepared(const core::SimulationState& s
       throw std::runtime_error(
           "composition transport: accumulated positivity clipping exceeds the round-off budget (strict)");
     }
+  } else if (!m_intermediate) {
+    // Pass 19 (M07-10): legacy (non-strict) mode keeps its historical
+    // withdrawal reconciliation (scaleRow, factor < 1) but a GAIN beyond the
+    // round-off band - accepted hydro mass created without composition - is
+    // refused HERE, before any mutation, instead of reaching the noexcept
+    // commit (where scaleRow(> 1) used to terminate the process). The
+    // comparison uses exactly the commit's row mass (clipped lanes) and the
+    // accepted gas mass, so commit() can never see an inadmissible gain
+    // unless the caller changes the accepted mass in between (contract).
+    for (std::size_t row = 0; row < rows; ++row) {
+      double comp = 0.0;
+      for (std::uint32_t l = 0; l < d.element_lane_count; ++l) {
+        comp += std::max(sidecar.value(d.element_lane_begin + l, row) + m_delta[(d.element_lane_begin + l) * rows + row], 0.0);
+      }
+      for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) {
+        comp += std::max(sidecar.value(d.dust_lane_begin + l, row) + m_delta[(d.dust_lane_begin + l) * rows + row], 0.0);
+      }
+      const double mass = acceptedMass(state, row);
+      if (!(comp > 0.0) || !(mass > 0.0)) continue;  // historical legacy skip (commit skips identically)
+      const double factor = mass / comp;
+      if (factor > 1.0 && !core::GasCompositionSidecar::roundoffNormalizationAdmissible(
+                              factor, k_composition_normalization_band)) {
+        throw std::runtime_error(
+            "composition transport: accepted gas mass of row " + std::to_string(row) +
+            " exceeds the transported element+dust mass beyond the round-off band (factor " +
+            std::to_string(factor) + "); mass created without composition is not budgeted (fail closed)");
+      }
+    }
   }
   m_prepared = true;
 }
@@ -534,20 +563,14 @@ CompositionTransportCommitReport CompositionFluxAccumulator::commit(core::Simula
       const double factor = mass / comp;
       // Pass 19 (M07-10): factor <= 1 is the scaleRow withdrawal ([0, 1]
       // contract unchanged); factor > 1 is admitted only as the bounded
-      // round-off normalization. The admissibility test is noexcept and
-      // decides BEFORE any sidecar call, so neither call can throw here
-      // (strict mode: validatePrepared() already bounded rel by the
-      // reconcile tolerance, i.e. factor - 1 < band). A legacy (non-strict)
-      // GAIN beyond the band - hydro mass created without composition, e.g.
-      // a density floor - is NOT fabricated into composition: the row is
-      // left unchanged and the gap is ledgered (the legacy validate runs
-      // before the hydro mass is final, so it cannot be prevalidated).
+      // round-off normalization. validatePrepared() refused every larger
+      // gain (strict: reconcile tolerance; legacy: the band) against the
+      // same accepted mass, so reaching an inadmissible gain here means the
+      // caller changed the accepted mass after validation: a contract
+      // violation that must not be published or normalized away.
       if (!(factor <= 1.0) &&
           !core::GasCompositionSidecar::roundoffNormalizationAdmissible(factor, k_composition_normalization_band)) {
-        report.unreconciled_gain_mass_code += mass - comp;
-        ++report.unreconciled_gain_rows;
-        ++report.reconciled_rows;  // legacy mismatch ledger (> tolerance)
-        continue;
+        std::terminate();  // contract violation: accepted mass changed after validatePrepared()
       }
       for (std::uint32_t l = 0; l < d.element_lane_count; ++l) {
         if (l < m_element_change.size()) {
@@ -560,10 +583,16 @@ CompositionTransportCommitReport CompositionFluxAccumulator::commit(core::Simula
           m_element_change[slot] += sidecar.value(d.dust_lane_begin + l, row) * (factor - 1.0);
         }
       }
+      for (std::uint32_t l = 0; l < d.species_lane_count; ++l) {
+        report.reconciled_species_mass_code += sidecar.value(d.species_lane_begin + l, row) * (factor - 1.0);
+      }
       if (factor <= 1.0) {
         sidecar.scaleRow(row, factor);
+        report.withdrawn_mass_code += mass - comp;
       } else {
         sidecar.normalizeRowWithinRoundoff(row, factor, k_composition_normalization_band);
+        report.roundoff_normalized_mass_code += mass - comp;
+        ++report.roundoff_normalized_rows;
       }
       report.reconciled_mass_code += mass - comp;
       if (rel > k_composition_reconcile_tolerance) ++report.reconciled_rows;  // legacy ledger

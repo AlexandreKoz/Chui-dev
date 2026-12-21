@@ -1,5 +1,27 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-21 — MHD Pass 19 gap closure after adversarial audit (BUILT AND RUN: MPI + HDF5 + FFTW debug; PARTIAL, uncommitted)
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass19_status.md` §12.
+- **Fail closed again.** A legacy composition gain beyond the round-off band is refused in
+  `CompositionFluxAccumulator::validatePrepared` before mutation (the `0d9f692` ledgering of such gains
+  is removed). The regrid fixture now validates in production order. Fixed-grid hydro passes the
+  accepted mass explicitly. The commit report records withdrawn, round-off and species mass.
+- **Production attempt object.** `workflows/internal/mhd_composition_attempt` replaces the in-runtime
+  lambda; a stage-B failure no longer leaves the stage-A lease held.
+- **New tests.**
+  - `integration_mhd_composition_production_path`: real bridge and HDF5 table. Its cases pass only with
+    the MP02 admission bypassed; the committed test reports BLOCKED (exit 77).
+  - Real-MPI np2/np4 closure-lane test in `integration_mhd_level_stepper_mpi`: PASS, matches serial
+    within 1e-13, with a halo fault and retry.
+  - Ladder/dust and mu-refresh unit checks: PASS.
+- **mu cache.** `CompositionParticleClosure::refreshMeanMolecularWeight` is now also called after the
+  legacy hydro composition commits; fixed-grid also recomputes the temperature mirror.
+- **Refusal.** Multi-rank `table` + composition is refused.
+- **Reproducibility impact.** Legacy hydro runs with composition now refresh mu (and, on fixed grids,
+  the temperature mirror) after transport. This can change bits of T and of downstream chemistry
+  relative to `0d9f692`.
+
 ## 2026-12-21 — MHD Pass 19: stage-local thermochemistry, molecular weight and composition transport (BUILT AND RUN: MPI + HDF5 + FFTW debug; PARTIAL)
 
 Ledger: `docs/architecture/chui_mhd_implementation_pass19_status.md`.

@@ -1,6 +1,7 @@
 # CHUI MHD — Pass 19 status: stage-local thermochemistry, molecular weight and composition transport
 
-Date: 2026-12-21. Base: `329e3b4` plus the uncommitted Pass 18C1/18C2/18C3 work.
+Date: 2026-12-21. Base: `329e3b4`. Passes 18C1–18C3 and 19 were committed together as `0d9f692` (PR #163).
+The gap-closure work after the adversarial audit (§12) is uncommitted on top of `0d9f692`.
 Scope: M07-09, plus the stage-local and conservation part of M07-10 (R18-09; REF §8.1, §9, N05/N06;
 compatibility amendment R5).
 
@@ -23,9 +24,9 @@ Out of scope, and unchanged: chemical networks, EOS, R-UCT/curl/energy (Pass 23)
 | Single composition particle closure `physics::CompositionParticleClosure` (M_c, P, mu, electrons) | SOURCE; unit oracle PASS |
 | Particle double count in `ThermochemistrySolver::particleDensity` (C+ and CO counted on top of the C/O nuclei) | **confirmed defect**, fixed; closure census PASS. The thermochemistry unit test fails at baseline and still fails, so it is not usable as evidence |
 | Cell-local, stage-consistent mu in every MHD coefficient sample (interior, one-layer padded ghosts, same-level local/remote/periodic, coarse/fine, open/reflecting, corners) | SOURCE; stepper oracle PASS (serial and two in-process ranks) |
-| Table coefficients + active composition | refusal **lifted** for `fixed_hybrid`/`fixed_detailed` (cell-local lane) and `analytic_reference` (constant 0.59 amu); **kept** for `equilibrium_primordial` |
-| Private SSPRK2 composition inside every MHD attempt; commit after acceptance (noexcept); old after-advance stage A/B commit removed | SOURCE; stepper hook/rollback PASS; production bridge path **NOT_RUN** (see §7) |
-| Stale mu cache after transport | re-derived from the committed lanes (stored species: M_c/P; analytic: constant; otherwise NaN) |
+| Table coefficients + active composition | refusal **lifted on a single rank** for `fixed_hybrid`/`fixed_detailed` (cell-local lane) and `analytic_reference` (constant 0.59 amu); **kept** for `equilibrium_primordial`; **added** for multi-rank runs (§12). Production use is still blocked by MP02 (§12) |
+| Private SSPRK2 composition inside every MHD attempt; commit after acceptance (noexcept); old after-advance stage A/B commit removed | SOURCE; stepper hook/rollback PASS; production bridge path observed PASS **only with the MP02 admission locally disabled**; the committed test reports BLOCKED (§12) |
+| Stale mu cache after transport | re-derived from the committed lanes (stored species: M_c/P; analytic: constant; otherwise NaN) on the MHD path and, since §12, on the legacy hydro paths |
 | `scaleRow` [0,1] contract vs round-off reconciliation (historical `unit_amr_production_regrid` abort) | **confirmed defect**, fixed with a named, bounded `normalizeRowWithinRoundoff`; `unit_amr_production_regrid` **PASS** (aborted at baseline) |
 | Memory: closure lanes and private deltas planned and leased before allocation; no change for disabled, constant or no-composition runs | SOURCE; plan/measured stepper check PASS |
 
@@ -156,7 +157,7 @@ Notation: per local cell N, per padded slot cell N_p, rows R, lanes L.
 What is new compared with Pass 06: the two composition delta buffers are now live during the second H/D halves, not
 afterwards. This adds to that phase's high-water mark; it is leased.
 
-`integration_mhd_production_lifecycle` fails the MP02 budget at baseline already, so no new MP02 evidence is available.
+`integration_mhd_production_lifecycle` fails the MP02 budget at baseline already. §12 has the MP02 measurements taken since.
 
 ## 6. `scaleRow` and mu-invalidation audit
 
@@ -174,12 +175,12 @@ afterwards. This adds to that phase's high-water mark; it is leased.
 **Fix in `commit`:**
 - factor ≤ 1 → `scaleRow`;
 - factor within the band → normalize;
-- a legacy (non-strict) gain beyond the band (mass created without composition) is **not** fabricated: the row is
-  unchanged and the gap is ledgered in `unreconciled_gain_rows`/`unreconciled_gain_mass_code`.
+- a legacy (non-strict) gain beyond the band is **refused in `validatePrepared`, before any mutation** (§12; this
+  supersedes the original Pass 19 ledgering of such gains, which accepted them silently).
 
-The admissibility test is noexcept and runs before any sidecar call. A legacy prevalidation in `validatePrepared` was
-rejected: the legacy hydro validates before its mass is final, as the regrid test shows. Strict mode is unchanged and
-still rejects beyond the tolerance before mutation.
+The original Pass 19 text said a legacy prevalidation was impossible because "the legacy hydro validates before its mass
+is final". That was wrong: only the regrid **fixture** validated before its mass update. Production stores the mass
+first (fixed-grid: the accepted mass is now handed to the accumulator explicitly). See §12.
 
 `HydroShadowReference` mirrors the same rule. `unit_hydro_shadow_c04_final` now passes the assertion at :258 that fails
 at baseline. It then fails at :282, a remote-donor-face count that is computed before reconciliation and is independent
@@ -192,7 +193,8 @@ of this change. That is a pre-existing failure masked at baseline (hypothesis; O
 | thermochemistry commit | writes mu |
 | supernova feedback | NaN |
 | MHD composition commit | now re-derives (this pass) |
-| legacy (non-MHD) hydro composition commit | does **not** refresh mu (OPEN: out of the MHD scope; recorded) |
+| legacy (non-MHD) hydro composition commit | re-derives mu since §12 (fixed-grid also recomputes the temperature mirror) |
+| migration unpack, AMR new rows, restart load | NaN (unknown) until the next chemistry commit; documented convention, see §12 |
 
 ## 7. Evidence
 
@@ -280,8 +282,10 @@ All changes are additive; existing callers compile unchanged.
   `k_roundoff_normalization_band`. `scaleRow` is unchanged.
 - `physics::CompositionFluxAccumulator`: adds `setStageBaseDelta`, `setAcceptedGasMass`, `preparedDelta` and
   `prepared`.
-- `physics::CompositionTransportCommitReport`: adds `unreconciled_gain_mass_code` and `unreconciled_gain_rows`.
-  **Behaviour:** a legacy gain beyond the band is ledgered instead of terminating.
+- `physics::CompositionTransportCommitReport`: the `unreconciled_gain_*` fields of `0d9f692` were removed (§12). It adds
+  `withdrawn_mass_code`, `roundoff_normalized_mass_code`, `roundoff_normalized_rows` and
+  `reconciled_species_mass_code`. **Behaviour:** a legacy gain beyond the band is refused in `validatePrepared`.
+- `physics::CompositionParticleClosure::refreshMeanMolecularWeight` (§12).
 - New header `physics/composition_particle_closure.hpp`.
 - `mhd::MhdPrimitivePatch`: adds the optional `inverse_mu_amu` lane, `enableParticleClosureLane` and
   `hasParticleClosureLane`.
@@ -304,8 +308,7 @@ All changes are additive; existing callers compile unchanged.
   fault injection through the production hook. The pre-existing lifecycle and restart fixture failures (MP02 budget;
   `:138`) must be fixed first.
 
-OPEN items:
-- the legacy hydro mu refresh;
+OPEN items (see §12 for the updated list):
 - `unit_hydro_shadow_c04_final:282`;
 - the thermochemistry backend test failure (pre-existing);
 - `equilibrium_primordial` + table (needs an implicit T(mu(T)) closure).
@@ -334,3 +337,195 @@ OPEN items:
 - `docs/configuration.md`
 - `docs/repair_state_recap.md`, `docs/repair_open_issues.md`
 - `tools/ctx/doc_routes.json`
+
+## 12. Gap closure after the adversarial audit (2026-12-21, uncommitted on top of `0d9f692`)
+
+The audit of `0d9f692` found nine gaps (G1–G9 below). This section records what changed and what was observed. The
+status vocabulary is the one at the top of this ledger.
+
+### 12.1 Fail-closed legacy reconciliation (G2)
+
+- **Root cause.** The 1.0016 gain seen in `unit_amr_production_regrid` came from fixture (b), which called
+  `validatePrepared` before it updated `cells.mass_code`. In production the mass is stored first. With the fixture in
+  production order, the real commit factor is round-off.
+- **Change.** `CompositionFluxAccumulator::validatePrepared` (legacy, non-intermediate mode) refuses a row whose accepted
+  mass exceeds its transported element+dust mass beyond `k_composition_normalization_band`. It throws before any
+  mutation. If `commit` still reaches such a row, the accepted mass changed after validation, which is a contract
+  violation, so it calls `std::terminate`. The `unreconciled_gain_*` ledger is removed. `HydroShadowReference` throws
+  instead of skipping the row.
+- **Fixed-grid hydro.** The accepted mass of owned rows (from the conserved state, before the primitive store) is passed
+  to `setAcceptedGasMass` before `prepare`. The 8 B/row array is charged to the existing
+  `hydro.composition_transport.delta_buffer` reservation (checked arithmetic).
+- **Record of species/charge changes (G7).** One factor per row scales every lane. Species ratios, charge per unit mass
+  and the closure mu are therefore invariant. The report now carries `withdrawn_mass_code`,
+  `roundoff_normalized_mass_code`/`_rows` and `reconciled_species_mass_code`.
+- **Unit evidence (PASS):**
+  - a beyond-band gain throws and leaves the sidecar unchanged;
+  - a gain of 1 + 2^-52 is normalized;
+  - `testReconciliationKeepsSpeciesRatios`: the HII/H ratio, closure mu and electron/mass ratio stay invariant under a
+    0.5 withdrawal.
+
+### 12.2 Production MHD composition path (G1, G4)
+
+- **Attempt object.** The per-attempt SSPRK2 composition logic moved from a lambda in `hydro_amr_runtime.cpp` to
+  `workflows/internal/mhd_composition_attempt.{hpp,cpp}` (`MhdCompositionAttempt`), so a test can drive the same code.
+  - **Defect found and fixed:** when stage B failed, the stage-A lease (1,802,240 B in the fixture) stayed held. `prepare`
+    now resets on any failure.
+- **New test `integration_mhd_composition_production_path`.** It uses the real `MhdRuntimeBridge`, a synthetic HDF5 table
+  with η_ohm ∝ T, the core-element hybrid backend, a 16³ patch and a circular Alfvén field. Cases:
+  - `equilibrium_primordial` refusal;
+  - contact discontinuity: conservation, strict row closure, mu cache equal to the closure, the T formula, He fraction
+    at the interface;
+  - uniform-fraction invariance;
+  - negative control against the analytic constant mu: y/z flux difference 1.05e-6 against a maximum of 7.6e-4;
+  - stage-0 and stage-1 fault injection: bitwise rollback, zero leases, retry bitwise equal to a clean run;
+  - composition + **constant** coefficients regression (no lane).
+- **Observed.**
+  - All six cases PASS with the MP02 admission check locally disabled. That bypass was a temporary edit and has been
+    removed from the source.
+  - With the check in place, the contact case is refused with `MHD_MEMORY_BUDGET_EXCEEDED` (MP02). The test then prints
+    `BLOCKED (MP02, Pass 21)` and exits 77, which CTest reports as Skipped.
+  - **This is not a PASS of the production path.**
+- **MP02 measurements (resident + external + scratch, B per active cell; limit 512):**
+
+| Configuration | Patch | B/cell |
+|---|---|---|
+| no composition (lifecycle) | 4³ | 1836 |
+| no composition | 16³ | 662 |
+| no composition | 32³ | 552 |
+| composition + lane | 16³ | 749.5 |
+| composition + lane | 32³ | 631 |
+| non-ideal, lane off (`integration_mhd_level_stepper_mpi`, 32×24×24) | — | 542.1 (uniform) / 541.7 (mixed) |
+| non-ideal, lane on (same) | — | 574.4 / 574.1 |
+
+  Scratch scales as ((n+4)/n)³. Composition adds the face-mass integrals (Pass 06) and the lane adds about 16 B/cell
+  resident plus the slot lane. The fitted asymptote with composition is about 536 B/cell, above 512 at **any** whole-patch
+  size. Non-ideal MHD at 32×24×24 is already above MP02 without the lane. **BLOCKED on Pass 21 (tiles).** The budget is
+  not enlarged: `mhd_scratch_max_bytes_per_active_cell` stays capped at 512.
+- **Multi-rank refusal (new).** `MhdRuntimeBridge::setCompositionTransport` refuses table + composition when
+  `worldSize() > 1` with `MHD_UNSUPPORTED_PHYSICS`. The distributed stage-consistent completion (remote donors on
+  sidecar + D_A) has no fixture that reaches it. Composition + constant coefficients on several ranks stays admitted, as
+  before Pass 19. Its new in-attempt staging is unverified (**OPEN**).
+- **`integration_mhd_amr_mpi_restarts:138`.** `prolongPatch` reports "prolongation produced a non-positive fine thermal
+  energy even with the zero-slope magnetic split". This is CT/energy consistency, identical at baseline: **Pass 23**.
+  The test cannot reach the composition hook.
+
+### 12.3 Fixtures (G3, G9)
+
+- **`integration_mhd_level_stepper_mpi` (real MPI), new `testClosureLane` (uniform and mixed coarse/fine rows).** It uses
+  an η_ohm ∝ T provider, alternating two-composition closure per patch, and B_y = 0.2 sin 2πx (nonzero current).
+  - The lane changes the result against the frozen model mu by 9.3e-7 (uniform) and 1.5e-6 (mixed), which shows the
+    check is not vacuous.
+  - Distributed owned leaves match the serial lane run within 1e-13.
+  - A rank-0 fault at `exchange.halo.consume_later` rejects on all ranks, leaves state bitwise unchanged, and the retry
+    succeeds.
+  - Lane admission is refused collectively by MP02 (table above), so the comparison runs unadmitted. The refusal is
+    asserted to be rank-consistent.
+  - np2 **PASS**, np4 **PASS**. np1 fails at the earlier `testBudgets` MP02 admission, which is pre-existing and
+    identical since `329e3b4`. `testClosureLane` returns early on one rank by design (the serial run is the reference).
+- **`unit_composition_particle_closure`:**
+  - `testLadderAndDustWeights`: C,O ladders, k electrons per nucleus, the C+ species electron owned by the ladder, dust
+    adding mass without particles; independent census; the no-ladder control donates the C+ electron.
+  - `testMeanMolecularWeightRefresh`.
+  - PASS.
+- **Variable-coefficient manufactured/refinement sequence (N06):** NOT_RUN. No independent manufactured solution with
+  variable η and expansion exists in the tree, and the spec's order ≥ 1.8 needs the Pass 23 R-UCT/energy consistency.
+  The test sources that cover N05/N06 are registered below. No order is claimed.
+
+### 12.4 mu cache (G6)
+
+- `CompositionParticleClosure::refreshMeanMolecularWeight(sidecar, rows)` is the single re-derivation:
+  - stored species: M_c/P, or NaN when the row's closure is invalid;
+  - analytic: the constant;
+  - other kinds: untouched, returns false.
+- `MhdRuntimeBridge` uses it after its store-time commit. The legacy hydro commits use it too: fixed-grid, single-rank
+  AMR, and distributed AMR (final stage only).
+- The fixed-grid path also recomputes the temperature mirror of owned rows from the refreshed mu.
+- **OPEN:** the AMR temperature mirror is written by the scatter/reflux policy before the commit. It lags by one sweep;
+  the mu cache itself does not.
+- Writers that leave NaN (unknown), by convention: supernova feedback, migration unpack, AMR new rows, restart load. The
+  restart payload does not carry mu. Until the next chemistry commit, consumers use their documented fallbacks:
+  - temperature refresh: the Part-1 0.59;
+  - thermochemistry, dust and SGS: 1.22.
+- The MHD coefficient sampling never reads the cache; it uses the closure lane.
+
+### 12.5 Ledger items (G8)
+
+- **Stage scale factor.** Every coefficient evaluation takes the scale factor of its stage:
+  - explicit substeps: `sub.scale_factor` (start) and `sub.scale_factor_end`;
+  - RKL diffusion: `a_mid`;
+  - the property model converts with rho, p ∝ a^-3 and B ∝ a^-2. The unit T(a) check covers a = 1, 0.5 and 0.125.
+- **Table coordinates.** The coordinates are log10 ρ_phys [g cm^-3], log10 T [K] and log10 B [G] (B = 0 is a separate
+  zero-field branch). Values outside the axes are refused, not extrapolated. The provenance string carries the file
+  SHA-256, `composition_id` and `grain_model_id`, and `expected_sha256` is checked at load.
+- **N05/N06 source registration:**
+  - N05 (variable η table, no extrapolation, hash admission): the table provider unit tests and the new production-path
+    test (η ∝ T inside the table axes; out-of-range refusal is covered only by the provider unit tests);
+  - N06 (combined D+H+I manufactured order): not registered as runnable (see 12.3).
+  - Neither is qualified. Qualification needs Pass 23 (consistency) and Pass 25 (campaign).
+- **MP03 (owned-state/communication cap).** The lane adds 8 B per remote ghost cell to the halo import, inside the
+  existing round cap (`exchangeStreaming` limits). The real-MPI lane test runs with the 64 KiB small budget. No MP03
+  qualification is claimed.
+
+### 12.6 Focused run after the gap closure
+
+Command (MPI/HDF5/FFTW debug preset, root override for Open MPI):
+
+```bash
+ctest -R "composition|closure|mhd|hydro_shadow|amr_production_regrid|thermochem|gas_composition|hydro_amr" -j6
+```
+
+- Result: 36 tests, 22 PASS, 1 Skipped (`integration_mhd_composition_production_path`, exit 77, MP02), 13 FAIL.
+- Every failing test is in the pre-existing list of §7.1.
+- Messages checked this round:
+  - `unit_composition_transport:129` (hydro face-record count);
+  - `unit_hydro_shadow_c04_final:282`;
+  - `unit_thermochemistry_backends:145`, identical at `329e3b4`;
+  - `integration_mhd_ideal_reference:88`;
+  - `unit_mhd_uct_face_consistency` (periodic face planes);
+  - `integration_mhd_amr_mpi_restarts:138`;
+  - `integration_mhd_level_stepper_mpi_1_rank` (MP02);
+  - `integration_mhd_production_lifecycle` (MP02);
+  - `integration_hydro_shadow_c04_mpi_{two,four}_rank` (collective snapshot publication abort).
+- `integration_mhd_nonideal_reference` and `integration_mhd_hierarchy_runtime` timed out at the 120 s CTest limit
+  under `-j6`.
+- `integration_hydro_shadow_c04_workflow_strang`:
+  - at `329e3b4`: aborts at the `scaleRow` [0,1] throw;
+  - at `0d9f692` and with this gap work: fails later, at snapshot validation ("non-positive value in Masses").
+  - The same message at `0d9f692` (built separately and run from a clean output directory) shows the gap work did not
+    cause it. It is a downstream failure that the baseline abort hid. Root cause not investigated (**OPEN**).
+  - Stale `integration_outputs/` from earlier runs gives a different, misleading message ("refusing to overwrite a
+    committed science snapshot"); remove the directory first.
+
+### 12.7 Remaining OPEN / BLOCKED
+
+- **BLOCKED (Pass 21):** MP02 for composition MHD and for non-ideal MHD on these fixture patches. Until then the
+  production path is verified only with the admission bypassed.
+- **OPEN:**
+  - multi-rank table + composition (refused) and multi-rank constant + composition (admitted, unverified);
+  - AMR temperature-mirror lag (12.4);
+  - restart/migration mu = NaN gap (12.4);
+  - `unit_hydro_shadow_c04_final:282`;
+  - `unit_composition_transport:129`;
+  - `unit_thermochemistry_backends:145`;
+  - `integration_hydro_shadow_c04_workflow_strang` snapshot Masses validation (exposed after the `scaleRow` fix);
+  - `equilibrium_primordial` + table.
+- **Pass 23:** `:138` prolongation energy; N06 order.
+- **Pass 25:** qualification on a real table with real MPI 1/2/4 once Passes 21 and 23 land.
+
+### 12.8 Files touched by the gap closure
+
+- **New:**
+  - `src/workflows/internal/mhd_composition_attempt.{hpp,cpp}`
+  - `tests/integration/test_mhd_composition_production_path.cpp`
+- **Modified:**
+  - `CMakeLists.txt`
+  - `include/cosmosim/physics/composition_transport.hpp`, `src/physics/composition_transport.cpp`
+  - `include/cosmosim/physics/composition_particle_closure.hpp`, `src/physics/composition_particle_closure.cpp`
+  - `src/hydro/hydro_shadow_reference.cpp`
+  - `src/workflows/hydro_amr_runtime.cpp`
+  - `src/workflows/internal/mhd_runtime_bridge.{hpp,cpp}`
+  - `tests/unit/test_composition_particle_closure.cpp`, `tests/unit/test_amr_production_regrid.cpp`
+  - `tests/integration/test_mhd_level_stepper_mpi.cpp`
+  - `docs/configuration.md`, `docs/repair_state_recap.md`, `docs/repair_open_issues.md`
+  - this ledger and the 18C1/18C2/18C3 ledger status lines

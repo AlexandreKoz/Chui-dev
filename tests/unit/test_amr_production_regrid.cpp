@@ -264,8 +264,10 @@ void testDistributedCompositionAccumulator() {
     const double lane1_before = state.gas_composition.value(1U, 1U);
     accumulator.prepareDeferred(state);
     CHUI_REQUIRE(accumulator.outboundRemoteCorrections().empty());
-    accumulator.validatePrepared(state);
+    // Production order: the accepted hydro mass is final before
+    // validatePrepared() (Pass 19 legacy gain check uses it).
     state.cells.mass_code[1] += 1.0e-3;
+    accumulator.validatePrepared(state);
     (void)accumulator.commit(state);
     // Reconciliation rescales by (m + dm)/(m + dm) == 1 here.
     CHUI_REQUIRE(close(state.gas_composition.value(0U, 1U), lane0_before + 1.0e-3, 1.0e-12));
@@ -288,8 +290,8 @@ void testDistributedCompositionAccumulator() {
     accumulator.prepareDeferred(fresh);
     const auto& outbound = accumulator.outboundRemoteCorrections();
     CHUI_REQUIRE(outbound.size() == 1U && outbound[0].gas_cell_id == 8888U);
+    fresh.cells.mass_code[1] -= dm;  // accepted hydro mass first (production order)
     accumulator.validatePrepared(fresh);
-    fresh.cells.mass_code[1] -= dm;
     (void)accumulator.commit(fresh);
     for (std::size_t l = 0; l < lanes; ++l) {
       const double local_change = fresh.gas_composition.value(l, 1U) - local_before[l];

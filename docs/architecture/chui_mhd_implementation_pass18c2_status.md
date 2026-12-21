@@ -1,7 +1,7 @@
 # CHUI MHD — Pass 18C2 status: exact ownership/state proof, bounded proof stream, cap plumbing
 
 **Date:** 2026-12-21. Branch `claude/pensive-knuth-eech0b`; base `329e3b4`, plus the uncommitted 18C1
-worktree (see `chui_mhd_implementation_pass18c1_status.md`). Uncommitted, waiting for owner review
+worktree (see `chui_mhd_implementation_pass18c1_status.md`). Committed with 18C1/18C3/19 as `0d9f692` (PR #163) at the owner's request
 (not committed or pushed).
 
 **Scope requested:**

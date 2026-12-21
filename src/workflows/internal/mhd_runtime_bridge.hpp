@@ -246,6 +246,8 @@ class MhdRuntimeBridge {
   [[nodiscard]] const physics::CompositionParticleClosure& particleClosure() const noexcept {
     return m_closure;
   }
+  // True when coefficient sampling reads the stepper particle-closure lanes.
+  [[nodiscard]] bool particleClosureLaneActive() const noexcept { return m_closure_lane; }
   // Rank-LOCAL, fallible (the caller agrees the failure before any
   // collective): one CompositionFluxAccumulator record per face transfer of
   // the LAST ACCEPTED interval - interior faces update both cells,

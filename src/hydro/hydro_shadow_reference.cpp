@@ -273,10 +273,11 @@ class ShadowCompositionSink final : public HydroFaceMassFluxSink {
       const double mass = private_state.loadCell(row).mass_density_comoving * volume;
       if (!(comp > 0.0) || !(mass > 0.0) || !std::isfinite(mass)) continue;
       if (comp != mass) {
-        // Pass 19 (M07-10): same rule as the production commit. A withdrawal
-        // uses scaleRow ([0, 1]); a gain is admitted only as bounded round-off
-        // normalization; a larger gain (mass created without composition) is
-        // left unreconciled, exactly like the legacy production commit.
+        // Pass 19 (M07-10): same rule as the production accumulator. A
+        // withdrawal uses scaleRow ([0, 1]); a gain is admitted only as the
+        // bounded round-off normalization; a larger gain (mass created without
+        // composition) is refused, exactly as production validatePrepared()
+        // refuses it. This private reference state is not authoritative.
         const double factor = mass / comp;
         if (factor <= 1.0) {
           m_composition.scaleRow(row, factor);
@@ -285,7 +286,9 @@ class ShadowCompositionSink final : public HydroFaceMassFluxSink {
           m_composition.normalizeRowWithinRoundoff(
               row, factor, core::GasCompositionSidecar::k_roundoff_normalization_band);
         } else {
-          continue;
+          throw std::runtime_error(
+              "hydro shadow composition: gas mass exceeds the transported composition beyond the "
+              "round-off band (mass created without composition is not reconciled)");
         }
         reconciled_mass_code += mass - comp;
       }

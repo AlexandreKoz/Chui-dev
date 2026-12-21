@@ -87,13 +87,18 @@ struct CompositionTransportCommitReport {
   // round-off negatives to zero; counted per value).
   double positivity_clipped_mass_code = 0.0;
   std::uint64_t positivity_clipped_values = 0U;
-  // Pass 19 (M07-10): legacy (non-strict) rows whose accepted hydro mass
-  // exceeds the tracked composition beyond the round-off normalization band
-  // (mass created without composition). The row is NOT scaled up (scaleRow
-  // keeps its [0, 1] withdrawal contract); the gap is ledgered here. Always
-  // zero in strict mode (rejected by validatePrepared before mutation).
-  double unreconciled_gain_mass_code = 0.0;
-  std::uint64_t unreconciled_gain_rows = 0U;
+  // Pass 19 (M07-10): reconciliation ledger split by direction. Withdrawals
+  // (factor < 1) use scaleRow; gains (factor > 1) are admitted only as the
+  // bounded round-off normalization (anything larger is refused by
+  // validatePrepared() before mutation, strict or legacy). Each reconciled
+  // row is scaled by ONE factor across every lane, so species/ionization
+  // ratios (and therefore charge per unit mass and the particle closure mu)
+  // are invariant; the signed species-lane mass change is recorded here and
+  // the element/dust changes enter the element budget.
+  double withdrawn_mass_code = 0.0;            // <= 0, sum over factor < 1 rows
+  double roundoff_normalized_mass_code = 0.0;  // >= 0, sum over factor > 1 rows
+  std::uint64_t roundoff_normalized_rows = 0U;
+  double reconciled_species_mass_code = 0.0;   // signed species-lane change
 };
 
 class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {

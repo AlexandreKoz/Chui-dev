@@ -38,6 +38,7 @@
 #include "cosmosim/core/retained_capacity_transaction.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/physics/agn/agn_refinement_queue.hpp"
+#include "cosmosim/physics/composition_particle_closure.hpp"
 #include "cosmosim/physics/cooling_heating.hpp"
 #include "cosmosim/physics/stellar_population.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
@@ -61,6 +62,7 @@
 #include "workflows/internal/particle_ghost_runtime.hpp"
 #include "workflows/internal/mpi_stage_collective_decision.hpp"
 #include "workflows/internal/mhd_runtime_bridge.hpp"
+#include "workflows/internal/mhd_composition_attempt.hpp"
 #include "workflows/internal/collective_regrid_transaction.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/core/stage_transaction.hpp"
@@ -78,34 +80,14 @@ namespace {
 
 constexpr double k_gamma_adiabatic = 5.0 / 3.0;
 
+// M01 sparse-row admission before commit (shared with the MHD attempt).
+using internal::admitCompositionSparseActivation;
 
 // Final-closure predictive AMR wire record.  Positions are deliberately the
 // only distributed payload: every rank resolves them against its own leaf
 // patches, so a star predicted to cross a decomposition boundary refines the
 // destination rank as well as the source rank.  This keeps the prediction
 // independent of MPI ownership without introducing a second patch authority.
-// M01: composition transport may turn implicit adaptive-sparse rows into
-// explicit ones (a transported C+/CO/ion value that no longer equals its
-// implicit default). That retained growth is admitted against the canonical
-// memory class BEFORE commit, exactly as the source stage does; a refusal is
-// a MemoryAdmissionError raised before any canonical mutation.
-void admitCompositionSparseActivation(core::SimulationState& state,
-                                      const physics::CompositionFluxAccumulator& flux,
-                                      core::MemoryGovernor* governor,
-                                      std::string_view owner_label) {
-  auto& composition = state.gas_composition;
-  if (!composition.sparseStorageEnabled()) return;
-  const std::size_t activate = flux.sparseRowsToActivate(state);
-  if (activate == 0U) return;
-  core::RetainedCapacityTransaction sparse_capacity(
-      [&composition] { return composition.ownedCapacityBytes(); });
-  composition.planSparseRowCapacity(
-      sparse_capacity,
-      core::checkedSizeAdd(composition.sparseActiveRowCount(), activate,
-                           "transport sparse composition row capacity"));
-  sparse_capacity.execute(governor, core::MemoryClass::kCanonicalPersistent, owner_label);
-}
-
 struct PredictiveRefinementPoint {
   double x_comoving = 0.0;
   double y_comoving = 0.0;
@@ -1152,9 +1134,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       // Part-2 thermochemistry sources under MHD are ADMITTED since pass 06
       // (sources act on the thermal energy in the Strang halves); the
       // composition update itself is the stage-consistent SSPRK2 law below
-      // (stage donors, not stage-0 donors). Corrective pass 04 (A03-04):
-      // table coefficients together with composition are refused in
-      // MhdRuntimeBridge::setCompositionTransport.
+      // (stage donors, not stage-0 donors). Pass 19: table coefficients with
+      // composition use the cell-local particle closure (see
+      // MhdRuntimeBridge::setCompositionTransport for the admitted backends).
       const bool composition_transport =
           m_mpi_context.allreduceMaxUint64(context.state.gas_composition.enabled() ? 1U : 0U) != 0U;
       m_mhd->setCompositionTransport(composition_transport);
@@ -1169,109 +1151,26 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       //            donor responses evaluated on sidecar + D_A);
       //   M^{n+1} = M^n + D_A/2 + D_B, strict against the attempt-end mass.
       // A rejected/retried attempt simply discards both accumulators.
-      struct MhdCompositionAttempt {
-        core::MemoryReservation stage_a_reservation;  // declared before what it covers
-        core::MemoryReservation stage_b_reservation;
-        std::unique_ptr<physics::CompositionFluxAccumulator> stage_a;
-        std::unique_ptr<physics::CompositionFluxAccumulator> stage_b;
-        std::vector<std::pair<std::uint64_t, int>> remote_owner;
-        void reset() noexcept {
-          stage_b.reset();
-          stage_a.reset();
-          std::vector<std::pair<std::uint64_t, int>>().swap(remote_owner);
-          stage_b_reservation.release();
-          stage_a_reservation.release();
-        }
-      } attempt;
-      internal::MhdRuntimeBridge::CompositionAttemptHooks hooks{};
+      // (internal::MhdCompositionAttempt; the distributed completion is this
+      // runtime's directed composition exchange, deferred: no commit there.)
       const bool distributed = m_mpi_context.isEnabled() && m_mpi_context.worldSize() > 1;
-      hooks.prepare = [&](std::span<const double> accepted_mass) -> std::span<const double> {
-        attempt.reset();
-        for (std::size_t stage = 0; stage < 2U; ++stage) {
-          std::unique_ptr<physics::CompositionFluxAccumulator> flux;
-          core::MemoryReservation reservation;
-          std::exception_ptr composition_failure;
-          try {
-            if (context.state.gas_composition.enabled()) {
-              // Per stage: one lanes x rows delta buffer plus the face
-              // transfer records (at most six per cell; 48 B bounds the
-              // record layout). Both stages stay live until commit.
-              const std::uint64_t delta_bytes = physics::CompositionFluxAccumulator::deltaBufferBytes(
-                  context.state.gas_composition.laneCount(), context.state.cells.size());
-              const std::uint64_t record_bound = core::checkedMemoryBytesMultiply(
-                  static_cast<std::uint64_t>(context.state.cells.size()), 6U * 48U,
-                  "MHD composition transfer record bound");
-              const std::uint64_t stage_bytes = core::checkedMemoryBytesAdd(
-                  delta_bytes, record_bound, "MHD composition stage buffers");
-              if (m_memory_governor != nullptr) {
-                reservation = m_memory_governor->reserve(
-                    core::MemoryClass::kPhaseResident, stage_bytes,
-                    stage == 0U ? "mhd.composition_transport.stage_a_buffers"
-                                : "mhd.composition_transport.stage_b_buffers");
-                reservation.commit();
-              }
-              flux = m_mhd->buildCompositionTransfers(context.state, attempt.remote_owner, stage);
-              flux->setIntermediateCommit(stage == 0U);
-              // Pass 09 (M07-10): strict stage-B conservation.
-              flux->setStrictConservation(true);
-              if (stage == 1U) {
-                flux->setStageBaseDelta(attempt.stage_a->preparedDelta());
-                flux->setAcceptedGasMass(accepted_mass);
-              }
-              if (flux->ownedCapacityBytes() > stage_bytes) {
-                throw std::runtime_error("MHD composition transfer buffers exceed their admitted bound");
-              }
-            }
-          } catch (...) {
-            composition_failure = std::current_exception();
-          }
-          m_mpi_context.rethrowCollectivePreparationFailure(composition_failure,
-                                                            "MHD composition transfer records");
-          const std::span<const double> stage_a_delta =
-              stage == 1U && attempt.stage_a != nullptr ? attempt.stage_a->preparedDelta()
-                                                        : std::span<const double>{};
-          if (distributed) {
-            completeDistributedCompositionTransport(context, flux.get(), attempt.remote_owner,
-                                                    stage_a_delta, +0.5,
-                                                    /*intermediate=*/stage == 0U,
-                                                    /*donor_base_delta=*/stage_a_delta,
-                                                    /*defer_commit=*/true);
-          } else {
-            composition_failure = nullptr;
-            try {
-              if (flux != nullptr) {
-                flux->prepareDeferred(context.state);
-                if (!stage_a_delta.empty()) flux->addScaledDelta(stage_a_delta, +0.5);
-                flux->validatePrepared(context.state);
-                if (stage == 1U) {
-                  admitCompositionSparseActivation(context.state, *flux, m_memory_governor,
-                                                   "mhd.composition_transport.adaptive_chemistry_rows");
-                }
-              }
-            } catch (...) {
-              composition_failure = std::current_exception();
-            }
-            m_mpi_context.rethrowCollectivePreparationFailure(composition_failure,
-                                                              "MHD composition validation");
-          }
-          if (stage == 0U) {
-            attempt.stage_a = std::move(flux);
-            attempt.stage_a_reservation = std::move(reservation);
-          } else {
-            attempt.stage_b = std::move(flux);
-            attempt.stage_b_reservation = std::move(reservation);
-          }
-        }
-        return attempt.stage_b != nullptr ? attempt.stage_b->preparedDelta() : std::span<const double>{};
-      };
-      hooks.commit = [&]() noexcept {
-        if (attempt.stage_b != nullptr) {
-          m_last_composition_transport = attempt.stage_b->commit(context.state);
-        }
-      };
+      internal::MhdCompositionAttempt attempt(
+          context.state, *m_mhd, m_memory_governor, m_mpi_context,
+          distributed ? internal::MhdCompositionAttempt::DistributedCompletion(
+                            [this, &context](physics::CompositionFluxAccumulator* flux,
+                                             const internal::MhdCompositionAttempt::RemoteOwnerMap& owners,
+                                             std::span<const double> stage_a_delta, bool intermediate) {
+                              completeDistributedCompositionTransport(context, flux, owners, stage_a_delta, +0.5,
+                                                                      intermediate,
+                                                                      /*donor_base_delta=*/stage_a_delta,
+                                                                      /*defer_commit=*/true);
+                            })
+                      : internal::MhdCompositionAttempt::DistributedCompletion{});
+      const internal::MhdRuntimeBridge::CompositionAttemptHooks hooks = attempt.hooks();
       m_mhd->advance(context, magnetizedDomain(context.state), m_temperature_k_per_internal_energy_code,
                      composition_transport ? &hooks : nullptr);
       if (composition_transport) {
+        if (attempt.committed()) m_last_composition_transport = attempt.lastCommit();
         attempt.reset();
         (void)physics::synchronizeMetalMirrorFromComposition(context.state, std::span<const std::uint32_t>{});
       }
@@ -1577,13 +1476,22 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     // committed inside the same StageTransaction as the hydro state.
     std::unique_ptr<physics::CompositionFluxAccumulator> composition_flux;
     core::MemoryReservation composition_transport_reservation;
+    // Pass 19 (M07-10): the accepted (staged post-hydro) cell mass the
+    // composition is validated and reconciled against; the composition is
+    // prepared before the hydro store, so state.cells.mass_code is still the
+    // step-start mass there. Charged with the delta buffer.
+    std::vector<double> composition_accepted_mass;
     if (context.state.gas_composition.enabled()) {
       composition_flux = std::make_unique<physics::CompositionFluxAccumulator>(context.state);
       if (m_memory_governor != nullptr) {
         composition_transport_reservation = m_memory_governor->reserve(
             core::MemoryClass::kPhaseResident,
-            physics::CompositionFluxAccumulator::deltaBufferBytes(
-                context.state.gas_composition.laneCount(), context.state.cells.size()),
+            core::checkedMemoryBytesAdd(
+                physics::CompositionFluxAccumulator::deltaBufferBytes(
+                    context.state.gas_composition.laneCount(), context.state.cells.size()),
+                core::checkedMemoryBytesMultiply(static_cast<std::uint64_t>(context.state.cells.size()),
+                                                 sizeof(double), "hydro composition accepted mass"),
+                "hydro composition transport buffers"),
             "hydro.composition_transport.delta_buffer");
       }
       source_context.face_mass_flux_sink = composition_flux.get();
@@ -1804,6 +1712,23 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       // Composition deltas use the step-start sidecar and need the
       // post-hydro mass only for reconciliation inside commit().
       try {
+        // The accepted mass of a row is exactly what the store below writes
+        // (rho_comoving * V of the staged conserved state, owned rows only).
+        composition_accepted_mass.assign(context.state.cells.mass_code.begin(),
+                                         context.state.cells.mass_code.end());
+        for (std::size_t cell_index = 0; cell_index < context.state.cells.size(); ++cell_index) {
+          if (internal::gasCellOwnerRankForLocalRow(context.state, static_cast<std::uint32_t>(cell_index),
+                                                    particle_row_by_id, "composition accepted mass") != world_rank) {
+            continue;
+          }
+          if (cell_index >= m_geometry_row_by_dense_row.size()) {
+            throw std::out_of_range("composition accepted mass: dense row is outside Cartesian geometry map");
+          }
+          composition_accepted_mass[cell_index] =
+              m_conserved.loadCell(m_geometry_row_by_dense_row[cell_index]).mass_density_comoving *
+              m_geometry.cell_volume_comoving;
+        }
+        composition_flux->setAcceptedGasMass(composition_accepted_mass);
         composition_flux->prepare(context.state);
         admitCompositionSparseActivation(
             context.state, *composition_flux, m_memory_governor,
@@ -1894,6 +1819,27 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     }
     if (composition_flux != nullptr) {
       m_last_composition_transport = composition_flux->commit(context.state);
+      // Pass 19 gap G5: transport changed the lanes, so the derived mu cache
+      // and the temperature mirror written above (with the pre-transport mu)
+      // are re-derived for the owned rows from the committed composition.
+      if (m_composition_closure.refreshMeanMolecularWeight(context.state.gas_composition)) {
+        for (std::size_t cell_index = 0; cell_index < context.state.cells.size(); ++cell_index) {
+          if (internal::gasCellOwnerRankForLocalRow(context.state, static_cast<std::uint32_t>(cell_index),
+                                                    particle_row_by_id,
+                                                    "hydro callback composition temperature refresh") !=
+              world_rank) {
+            continue;
+          }
+          double temperature_factor = m_temperature_k_per_internal_energy_code;
+          const double mu_amu = context.state.gas_composition.mean_molecular_weight[cell_index];
+          if (std::isfinite(mu_amu) && mu_amu > 0.0) {
+            temperature_factor *= mu_amu * (1.66053906660e-24 / 1.67262192369e-24) /
+                hydro::k_part1_reference_mean_molecular_weight;
+          }
+          context.state.gas_cells.temperature_code[cell_index] =
+              temperature_factor * context.state.gas_cells.internal_energy_code[cell_index];
+        }
+      }
       // Z is a derived mirror of element (+dust) inventory when composition
       // is authoritative: the hydro passive metal lane is overwritten.
       (void)physics::synchronizeMetalMirrorFromComposition(context.state, std::span<const std::uint32_t>{});
@@ -4741,6 +4687,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
           context.state, *composition_flux, m_memory_governor,
           "hydro.amr.adaptive_chemistry_rows");
       m_last_composition_transport = composition_flux->commit(context.state);
+      (void)m_composition_closure.refreshMeanMolecularWeight(context.state.gas_composition);
       (void)physics::synchronizeMetalMirrorFromComposition(context.state, std::span<const std::uint32_t>{});
     }
     m_communication_high_water_bytes = std::max(
@@ -5065,6 +5012,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       const physics::CompositionTransportCommitReport report = composition_flux->commit(context.state);
       if (!intermediate) {
         m_last_composition_transport = report;
+        (void)m_composition_closure.refreshMeanMolecularWeight(context.state.gas_composition);
         (void)physics::synchronizeMetalMirrorFromComposition(context.state, std::span<const std::uint32_t>{});
       }
     }
@@ -6259,6 +6207,12 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   double m_cooling_temperature_per_energy_k = 0.0;
   double m_cooling_helium_mass_fraction = 0.24;
   physics::CompositionTransportCommitReport m_last_composition_transport{};
+  // Pass 19 gap G5: rank-invariant closure used to re-derive the derived
+  // mean_molecular_weight cache after every legacy hydro composition commit
+  // (transport changes the lanes; a stale mu would feed the thermochemistry
+  // temperature, dust/SGS and output until the next chemistry commit).
+  physics::CompositionParticleClosure m_composition_closure =
+      physics::CompositionParticleClosure::makeFromConfig(m_config.physics);
   SourceRuntime* m_source_runtime = nullptr;  // non-owning, composition lifetime
   std::unique_ptr<physics::EffectiveIsmThermodynamicClosure> m_effective_ism_closure;
   std::unique_ptr<physics::EffectiveIsmEnergyRelaxationSource> m_effective_ism_energy_source;

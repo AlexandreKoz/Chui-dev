@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-21. Branch `claude/pensive-knuth-eech0b`; base `329e3b4`, plus the uncommitted 18C1
 and 18C2 worktree (`chui_mhd_implementation_pass18c1_status.md`, `..._pass18c2_status.md`).
-Uncommitted, waiting for owner review (not committed or pushed).
+Committed with 18C1/18C2/19 as `0d9f692` (PR #163) at the owner's request.
 
 **Scope requested:** R18-07, R18-08; the remaining M16-08/M16-09, M07-03, M10-04, M12-04/M12-05 and
 the G08/MP08 source items.
