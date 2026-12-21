@@ -1,3 +1,27 @@
+## 2026-12-21 — MHD Pass 17B: collective HDF5 failure boundaries, adaptive face-flux staging, always-agreed provider SHA, race-free fixture (BUILT AND RUN: HDF5 + MPI; PARTIAL)
+
+Ledgers: `docs/architecture/chui_mhd_implementation_pass17b_status.md` and the consolidated
+`docs/architecture/chui_mhd_implementation_pass17_status.md`.
+- M16-08 PARTIAL.
+  - Done: the face-flux collective writer agrees every HDF5 call: string and scalar
+    attributes (create, write, close), dataset create, parent-probe branch (a negative
+    `H5Lexists` is a failure), pieces, readback and closes.
+  - Done: staging is adaptive, governor-held, ≤ 8 MiB per rank, with a one-row minimum and
+    coherent irreducible rejection.
+  - Done: the collective snapshot's fapl preparation, `H5Fcreate`, `H5Fflush` and `H5Fclose`
+    statuses are agreed.
+  - Done: the provider SHA is agreed independent of `output_face_flux`.
+  - OPEN: per-operation agreement and fault fixture for the collective snapshot
+    header/particle sections; shrink the held lease to the agreed piece.
+- M16-09: the helper fixture race is FIXED and PASSES at np1–np4, with stress and concurrent
+  runs.
+  - OPEN: production-workflow fixtures (v26/v25/v27/v28, v7 face on/off, v6).
+  - `mhd_amr_mpi_restarts:138` is numerical (Pass 23); `mhd_production_lifecycle` is MP02
+    memory. Neither is I/O; both are PRE-EXISTING.
+- Evidence:
+  - `test-hdf5-debug`: 257 tests, 30 failed, none new.
+  - `test-mpi-hdf5-fftw-debug`: 441 tests, 48 failed, none new; 2 fixed.
+
 ## 2026-12-21 — MHD Pass 17A2: bounded migration stream, exact pure-migration proof, governed directed proof, measured cost hooks (BUILT, CPU RUN; MPI BLOCKED)
 
 Ledger: `docs/architecture/chui_mhd_implementation_pass17a2_status.md`.

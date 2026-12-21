@@ -594,9 +594,15 @@ bool maybeWriteOutputs(
           layout.terminal_owner = mpi.worldRank() == std::max(1, mpi.worldSize()) - 1;
           layout.valid = true;
           snapshot_payload.mhd_face_flux_layout = layout;
-          snapshot_payload.mhd_coefficient_table_sha256 =
-              agreeMagneticMigrationIdentity(state, config, mpi).coefficient_table_sha256;
         }
+        // Pass 17B (M16-08/C3): the shared science header always carries the
+        // run-agreed provider identity, independent of the optional face-flux
+        // datasets (output_face_flux defaults to false). Every rank, empty
+        // ranks included, reaches this agreement; an inconsistent SHA across
+        // ranks is rejected by the agreement itself. A genuine constant/no-
+        // table provider agrees on the empty identity.
+        snapshot_payload.mhd_coefficient_table_sha256 =
+            agreeMagneticMigrationIdentity(state, config, services.mpi_context).coefficient_table_sha256;
       }
     }
     if (collective_single_file) {

@@ -1,5 +1,24 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-21 — MHD Pass 17B: collective HDF5 safety and provider provenance (BUILT AND RUN: HDF5 + MPI; PARTIAL)
+
+Uncommitted, on top of `6d8d28e`. Ledger:
+`docs/architecture/chui_mhd_implementation_pass17b_status.md`. There is no solver, schema
+version, config-key, cap or tolerance change.
+- `writeMhdFaceFluxGroupCollective` follows the pattern: local preparation, then one
+  collective HDF5 call, then an agreed status.
+  - Staging is negotiated (MIN across ranks of the governor-admitted piece, 24 B to 4 MiB per
+    buffer).
+  - New optional `MhdFaceFluxCollectiveWriteReport*` parameter.
+- `writeScienceSnapshotHdf5` agrees the collective file lifecycle; header/particle sections
+  are still OPEN.
+- The science header `CoefficientTableSha256` is always run-agreed, including with face
+  flux off.
+- `test_mhd_face_flux_collective_mpi` is rewritten:
+  - unique agreed path, root-only unlink after agreement, exact data;
+  - six fault phases with retry and a no-leak check;
+  - adaptive and irreducible staging cases.
+
 ## 2026-12-21 — MHD Pass 17A2: bounded migration stream and exact pure-migration proof (BUILT AND RUN on CPU; MPI BLOCKED)
 
 On the uncommitted 17A1 worktree over `257017c`. Ledger:

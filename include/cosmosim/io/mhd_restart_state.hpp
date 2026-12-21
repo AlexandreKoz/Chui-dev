@@ -118,11 +118,32 @@ struct MhdFaceFluxCollectiveLayout {
 // the local patch count. When staging_governor is non-null the staging is
 // admitted (MemoryClass::kCommunication) before allocation. Source-compatible
 // extension: the governor parameter defaults to nullptr.
+//
+// Pass 17B (M16-08): every collectively matched HDF5 call (group, attribute
+// create/write/close, dataspace-then-dataset create, each transfer) runs in
+// its own agreed step: local preparation is agreed before it and its status
+// after it. The parent-group branch is agreed (a negative H5Lexists is an
+// error, never "missing"). Staging is ADAPTIVE: each rank admits the largest
+// power-of-two shrink of 2 x 4 MiB the governor grants (down to one 24-byte
+// row per buffer), the piece size is the MIN over ranks, and a rank that
+// cannot admit the irreducible unit makes every rank reject before any file
+// metadata is touched. mhdFaceFluxCollectiveStagingBytes() is therefore the
+// MAXIMUM (8 MiB); the optional report returns the negotiated piece size,
+// allocated capacity and held reservation. Migration note: the new trailing
+// `report` parameter defaults to nullptr (source compatible).
+struct MhdFaceFluxCollectiveWriteReport {
+  std::uint64_t piece_bytes = 0U;              // rank-agreed bytes per staging buffer
+  std::uint64_t staging_capacity_bytes = 0U;   // stage + readback capacity actually allocated
+  std::uint64_t staging_reserved_bytes = 0U;   // governor lease held (>= capacity)
+};
 void writeMhdFaceFluxGroupCollective(std::int64_t hdf5_file, const core::MagneticFaceSoa& faces,
                                      const MhdRestartGroupMetadata& metadata,
                                      const MhdFaceFluxCollectiveLayout& layout,
                                      std::string_view group_path = "/MHD/FaceFlux",
-                                     core::MemoryGovernor* staging_governor = nullptr);
+                                     core::MemoryGovernor* staging_governor = nullptr,
+                                     MhdFaceFluxCollectiveWriteReport* report = nullptr);
+// Maximum owned collective staging (2 x 4 MiB); the actual negotiated amount
+// may be smaller (see MhdFaceFluxCollectiveWriteReport).
 [[nodiscard]] std::uint64_t mhdFaceFluxCollectiveStagingBytes() noexcept;
 
 // Read and FULLY validate /state/mhd into a fresh MagneticFaceSoa (version,

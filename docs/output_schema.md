@@ -622,6 +622,18 @@ Status: source-implemented in pass 02, UNVALIDATED (no build or run).
   (c) The collective writer agrees every metadata/data operation across ranks
   and stages metadata row-wise through 2 x 4 MiB reusable buffers; a rejected
   write never reaches the `.complete` publication.
+  Pass 17B (M16-08, value semantics only, NO layout or version change):
+  (a) the collective `/Header` `CoefficientTableSha256` is the run-agreed
+  provider identity whether or not `mhd.io.output_face_flux` is enabled
+  (previously it was agreed only when the optional face-flux group was
+  written, so the default `false` could carry an empty-rank value); a genuine
+  constant/no-table provider still writes the empty identity, and ranks that
+  disagree are rejected before the write. (b) The collective `/MHD/FaceFlux`
+  writer runs each matched HDF5 call (attribute create/write/close,
+  dataspace-then-dataset create, transfers, closes) in its own agreed step,
+  agrees the parent-group branch, and negotiates its staging piece size
+  (rank-wide MIN of the largest admitted power-of-two shrink of 4 MiB per
+  buffer, floor one 24-byte row); the bytes written are unchanged.
 
 ## CHUI-RT-BH-AGN-REF-v1 (pass 01, UNVALIDATED)
 
