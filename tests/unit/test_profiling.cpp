@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <string>
 #include <system_error>
 
@@ -254,6 +255,33 @@ void testScopeMacroAndEscapedOperationalFields() {
   std::error_code cleanup_error;
   std::filesystem::remove(path, cleanup_error);
 }
+// Pass 17A1 (M16-05/MP12): a failing post-commit diagnostic is counted,
+// never thrown and never silently lost; the counter is reported and reset.
+void testNonAuthoritativeEventDropsAreCounted() {
+  cosmosim::core::ProfilerSession session(true);
+  const bool recorded = cosmosim::core::recordNonAuthoritativeEvent(&session, [] {
+    return cosmosim::core::RuntimeEvent{
+        .event_kind = "unit.accepted", .subsystem = "unit", .message = "accepted"};
+  });
+  assert(recorded && session.events().size() == 1U && session.droppedEventCount() == 0U);
+  const bool dropped = cosmosim::core::recordNonAuthoritativeEvent(
+      &session, []() -> cosmosim::core::RuntimeEvent { throw std::bad_alloc(); });
+  assert(!dropped && session.events().size() == 1U && session.droppedEventCount() == 1U);
+  assert(!cosmosim::core::recordNonAuthoritativeEvent(nullptr, []() -> cosmosim::core::RuntimeEvent {
+    throw std::bad_alloc();
+  }));
+  const auto path = cosmosim::test_support::TestTempWorkspace::uniqueProcessLocalPath(
+      "cosmosim_operational_drops_unit.json");
+  cosmosim::core::writeOperationalReportJson(session, path, "unit_profiling", "cafef00d");
+  std::ifstream in(path);
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  in.close();
+  assert(text.find("\"dropped_event_count\": 1") != std::string::npos);
+  std::error_code cleanup_error;
+  std::filesystem::remove(path, cleanup_error);
+  session.reset();
+  assert(session.droppedEventCount() == 0U);
+}
 
 }  // namespace
 
@@ -265,5 +293,6 @@ int main() {
   testOperationalReportIncludesMemoryAccounting();
   testOpenMpThreadLocalAggregation();
   testScopeMacroAndEscapedOperationalFields();
+  testNonAuthoritativeEventDropsAreCounted();
   return 0;
 }

@@ -189,7 +189,13 @@ class MemoryReservation final {
   // or unaccounted gap when phase allocations become retained cache/state.
   void reconcileBaselineOwnedAndRelease(std::uint64_t baseline_owned_bytes);
   // Explicit release is idempotent. Destruction after release is harmless.
+  // Pass 17A1 (M16-06): while a PreparedBaselineTransfer borrows this
+  // reservation it is pinned; releasing, moving from/into or destroying a
+  // pinned reservation is a lifetime contract violation and terminates
+  // (these operations are noexcept and a silent release would let the
+  // prepared token publish against freed accounting).
   void release() noexcept;
+  [[nodiscard]] bool pinnedByPreparedTransfer() const noexcept { return m_pinned_by_transfer; }
 
  private:
   friend class MemoryGovernor;
@@ -211,11 +217,18 @@ class MemoryReservation final {
   std::uint64_t m_bytes = 0U;
   State m_state = State::kInert;
   std::uint16_t m_owner_slot = 0U;
+  bool m_pinned_by_transfer = false;
 };
 
 // Prepared under the governor lock after every replacement allocation is
 // admitted. While live it excludes other baseline publications, but normal
 // reservations can proceed. Publish only after the replaced storage is gone.
+// Pass 17A1 (M16-06) lifetime contract: a token from prepareBaselineCommit
+// owns its replacement lease and releases it when cancelled (destroyed
+// unpublished); declare the token BEFORE the protected candidate storage so
+// the storage is destroyed first. A token from prepareBaselineTransfer
+// borrows and pins its lease; the lease must outlive the token (enforced:
+// see MemoryReservation::release) and is unpinned on publish or cancel.
 class PreparedBaselineCommit {
  public:
   PreparedBaselineCommit() noexcept = default;
@@ -299,7 +312,9 @@ class MemoryGovernor final {
   [[nodiscard]] PreparedBaselineCommit prepareBaselineCommit(
       std::uint64_t baseline_owned_bytes, MemoryReservation&& replacement = {});
   // Transfer only the net growth. The borrowed lease retains its unused
-  // balance for still-live workspace and must outlive the token.
+  // balance for still-live workspace and must outlive the token; it is
+  // pinned until the token is published or destroyed. A lease that is
+  // already pinned by another token is rejected (std::logic_error).
   [[nodiscard]] PreparedBaselineCommit prepareBaselineTransfer(
       std::uint64_t baseline_owned_bytes, MemoryReservation& replacement);
   // Candidate scope cleanup after its private allocations have been freed.
@@ -329,7 +344,7 @@ class MemoryGovernor final {
   friend class MemoryReservation;
   friend class PreparedBaselineCommit;
   void publishPreparedCommit(PreparedBaselineCommit& prepared) noexcept;
-  void cancelPreparedCommit() noexcept;
+  void cancelPreparedCommit(PreparedBaselineCommit& prepared) noexcept;
   void requireBaselinePublicationAvailableLocked() const;
   void validateCommitCoverageLocked(std::uint64_t baseline_owned_bytes,
                                     const MemoryReservation& replacement);

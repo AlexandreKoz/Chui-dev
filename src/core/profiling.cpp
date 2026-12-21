@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -649,6 +650,18 @@ std::array<std::uint64_t, 4U> ProfilerSession::eventSeverityTotals() const {
   return m_event_severity_totals;
 }
 
+void ProfilerSession::noteDroppedEvent() noexcept {
+  std::uint64_t current = m_dropped_event_count.load(std::memory_order_relaxed);
+  while (current != std::numeric_limits<std::uint64_t>::max() &&
+         !m_dropped_event_count.compare_exchange_weak(
+             current, current + 1U, std::memory_order_relaxed)) {
+  }
+}
+
+std::uint64_t ProfilerSession::droppedEventCount() const noexcept {
+  return m_dropped_event_count.load(std::memory_order_relaxed);
+}
+
 MemoryReport ProfilerSession::retainedEventMemoryReport() const {
   std::lock_guard lock(m_registration_mutex);
   std::uint64_t bytes = ownedCapacityBytesForContainer(m_recent_events);
@@ -717,6 +730,7 @@ void ProfilerSession::reset() {
   m_recent_events.clear();
   m_recent_event_cursor = 0U;
   m_event_severity_totals = {};
+  m_dropped_event_count.store(0, std::memory_order_relaxed);
   m_merged_nodes.clear();
   m_merged_nodes.push_back(makeProfileNode("root"));
   m_merged_events.clear();
@@ -833,6 +847,7 @@ void writeOperationalReportJson(
     out << "    \"retained_event_count\": " << events.size() << ",\n";
     out << "    \"evicted_event_count\": " << event_count - events.size() << ",\n";
     out << "    \"recent_event_limit\": " << ProfilerSession::k_recent_event_limit << ",\n";
+    out << "    \"dropped_event_count\": " << session.droppedEventCount() << ",\n";
     out << "    \"warning_count\": " << warning_count << ",\n";
     out << "    \"error_count\": " << error_count << ",\n";
     out << "    \"fatal_count\": " << fatal_count << ",\n";

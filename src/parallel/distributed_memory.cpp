@@ -4463,6 +4463,25 @@ RuntimeRebalancePlan buildCompactDistributedRuntimeRebalancePlan(
 
 
 
+DecompositionMhdWorkModel resolveMeasuredMhdWorkModel(
+    const DecompositionMhdWorkModel& cold_start,
+    const DecompositionRuntimeMeasurements& measurements) noexcept {
+  if (!cold_start.enabled || !measurements.has_mhd_measurements ||
+      measurements.mhd_accepted_intervals_recent == 0U ||
+      measurements.mhd_ideal_stage_evaluations_recent == 0U) {
+    return cold_start;
+  }
+  const double intervals = static_cast<double>(measurements.mhd_accepted_intervals_recent);
+  DecompositionMhdWorkModel measured = cold_start;
+  measured.ideal_cell_factor =
+      static_cast<double>(measurements.mhd_ideal_stage_evaluations_recent) / intervals;
+  measured.nonideal_stage_factor =
+      (static_cast<double>(measurements.mhd_rkl_stages_recent) +
+       static_cast<double>(measurements.mhd_hall_subcycles_recent)) / intervals;
+  measured.calibration = DecompositionCostCalibration::kMeasured;
+  return measured;
+}
+
 void addMhdPatchWorkComponents(DecompositionWorkComponents& components, std::uint32_t nx,
                                std::uint32_t ny, std::uint32_t nz,
                                const DecompositionMhdWorkModel& model) noexcept {

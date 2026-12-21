@@ -13,6 +13,7 @@
 #include "workflows/internal/amr_geometry_assurance.hpp"
 #include "workflows/internal/amr_migration_payload.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
+#include "workflows/internal/migration_exact_proof.hpp"
 #include "workflows/internal/migration_wire.hpp"
 #include "workflows/internal/mhd_runtime_bridge.hpp"
 #include "workflows/internal/runtime_decomposition_source_storage.hpp"
@@ -455,6 +456,45 @@ void compactStateToCurrentOwner(
   return decomposition_config;
 }
 
+[[nodiscard]] parallel::DecompositionMhdWorkModel agreeMeasuredMhdWorkModel(
+    const core::SimulationConfig& config,
+    const parallel::MpiContext& mpi_context,
+    const parallel::DecompositionRuntimeMeasurements& measurements,
+    core::ProfilerSession* profiler) {
+  const parallel::DecompositionMhdWorkModel cold_start =
+      makeWorkflowDecompositionConfig(config, mpi_context.worldSize()).mhd_work;
+  if (!config.mhd.enabled) return cold_start;  // uniform: no collective for non-MHD runs
+  std::array<std::uint64_t, 5> lanes{
+      measurements.has_mhd_measurements ? 1U : 0U,
+      measurements.mhd_accepted_intervals_recent,
+      measurements.mhd_ideal_stage_evaluations_recent,
+      measurements.mhd_rkl_stages_recent,
+      measurements.mhd_hall_subcycles_recent};
+  mpi_context.allreduceMinUint64sInPlace(lanes);
+  parallel::DecompositionRuntimeMeasurements agreed;
+  agreed.has_mhd_measurements = lanes[0] != 0U;
+  agreed.mhd_accepted_intervals_recent = lanes[1];
+  agreed.mhd_ideal_stage_evaluations_recent = lanes[2];
+  agreed.mhd_rkl_stages_recent = lanes[3];
+  agreed.mhd_hall_subcycles_recent = lanes[4];
+  const parallel::DecompositionMhdWorkModel model = parallel::resolveMeasuredMhdWorkModel(cold_start, agreed);
+  if (profiler != nullptr) {
+    // Non-authoritative provenance: a counter failure is counted, never thrown.
+    try {
+      profiler->counters().setCount(
+          "decomposition_mhd_cost_model_measured",
+          model.calibration == parallel::DecompositionCostCalibration::kMeasured ? 1U : 0U);
+      profiler->counters().setCount("decomposition_mhd_ideal_cell_factor_bits",
+                                    std::bit_cast<std::uint64_t>(model.ideal_cell_factor));
+      profiler->counters().setCount("decomposition_mhd_nonideal_stage_factor_bits",
+                                    std::bit_cast<std::uint64_t>(model.nonideal_stage_factor));
+    } catch (...) {
+      profiler->noteDroppedEvent();
+    }
+  }
+  return model;
+}
+
 [[nodiscard]] std::uint64_t declaredMajorTaskTransientReserveBytes(
     const core::SimulationConfig& config) {
   const std::uint64_t hydro_cells = config.numerics.hydro_active_batch_max_cells == 0U
@@ -691,12 +731,22 @@ struct MigrationPacketBounds {
   std::span<const std::uint64_t> max_outbound_record;
 };
 
-template <typename TRecord, typename TEncode, typename TDecode>
+// Pass 17A2 (M16-02): the sender streams each record as checked byte ranges
+// produced directly from the native record (OutboundRecordStream: no
+// per-peer encoded image), written in place into one bounded per-peer wire
+// buffer whose capacity is reserved once. The receiver verifies sequence,
+// offset, extent, agreed count and the whole-record digest before decoding
+// (InboundRecordAssembler). OPEN (named in the 17A2 ledger): the receiver
+// still assembles one logical record per peer before decoding into a native
+// record, and the native outbound/inbound record populations still exist;
+// decoding sections directly into preadmitted candidate lanes is not done.
+template <typename TRecord, typename TDigest, typename TEncodeRange, typename TDecode>
 [[nodiscard]] MigrationExchangeResult<TRecord> exchangeRuntimeMigrationPayloads(
     const parallel::MpiContext& mpi_context,
     const std::vector<std::vector<TRecord>>& records_by_rank,
     std::string_view phase_name,
-    TEncode&& encode_record,
+    TDigest&& digest_record,
+    TEncodeRange&& encode_record_range,
     TDecode&& decode_record, MigrationPacketBounds bounds) {
   const int world_size = mpi_context.worldSize();
   if (world_size <= 0) throw std::invalid_argument("migration packet exchange requires positive MPI world size");
@@ -711,23 +761,10 @@ template <typename TRecord, typename TEncode, typename TDecode>
     throw std::runtime_error("runtime migration packet exchange requires MPI for world_size > 1");
   }
 #if COSMOSIM_ENABLE_MPI
-  struct OutboundCursor {
-    std::size_t record_index = 0U;
-    std::size_t fragment_offset = 0U;
-    std::vector<std::uint8_t> encoded_record;
-  };
-  struct InboundAssembly {
-    std::uint64_t record_sequence = 0U;
-    std::uint64_t total_bytes = 0U;
-    std::size_t received_bytes = 0U;
-    std::vector<std::uint8_t> encoded_record;
-    bool active = false;
-  };
-
   const auto rank_count = static_cast<std::size_t>(world_size);
-  std::size_t fragment_payload_limit = 0U;
-  std::vector<OutboundCursor> outbound;
-  std::vector<InboundAssembly> inbound_assembly;
+  migration_wire::PacketCapacityPlan packet_plan{};
+  std::vector<migration_wire::OutboundRecordStream> outbound;
+  std::vector<migration_wire::InboundRecordAssembler> inbound_assembly;
   MigrationExchangeResult<TRecord> result;
   std::vector<std::vector<std::uint8_t>> send_payloads;
   std::vector<std::uint64_t> outbound_counts;
@@ -738,16 +775,21 @@ template <typename TRecord, typename TEncode, typename TDecode>
         (!bounds.max_outbound_record.empty() && bounds.max_outbound_record.size() != rank_count)) {
       throw std::invalid_argument("migration packet tables do not match MPI world size");
     }
-    fragment_payload_limit = migration_wire::planPacketCapacity(
+    packet_plan = migration_wire::planPacketCapacity(
         bounds.round_bytes == 0U ? parallel::mpiTransportRoundLimitBytes() : bounds.round_bytes,
-        rank_count).fragment_payload_bytes;
+        rank_count);
     outbound_counts.resize(rank_count);
     for (std::size_t peer = 0U; peer < rank_count; ++peer) {
       outbound_counts[peer] = records_by_rank[peer].size();
     }
     outbound.resize(rank_count);
-    inbound_assembly.resize(rank_count);
+    inbound_assembly.reserve(rank_count);
     send_payloads.resize(rank_count);
+    // One bounded wire buffer per peer, reserved once; fragments are written
+    // in place and never reallocate it.
+    for (std::size_t peer = 0U; peer < rank_count; ++peer) {
+      if (!records_by_rank[peer].empty()) send_payloads[peer].reserve(packet_plan.per_peer_packet_bytes);
+    }
   } catch (...) {
     preparation_failure = std::current_exception();
   }
@@ -757,9 +799,12 @@ template <typename TRecord, typename TEncode, typename TDecode>
   preparation_failure = nullptr;
   try {
     std::size_t total = 0U;
-    for (const auto count : inbound_counts) {
+    for (std::size_t peer = 0U; peer < rank_count; ++peer) {
+      const auto count = inbound_counts[peer];
       total = core::checkedSizeAdd(total, core::checkedIntegralNarrow<std::size_t>(
           count, "migration expected record count"), "migration received record capacity");
+      inbound_assembly.emplace_back(
+          count, bounds.max_inbound_record.empty() ? 0U : bounds.max_inbound_record[peer]);
     }
     result.records.reserve(total);
   } catch (...) {
@@ -769,18 +814,15 @@ template <typename TRecord, typename TEncode, typename TDecode>
 
   const auto localHasPending = [&]() {
     for (std::size_t peer = 0; peer < rank_count; ++peer) {
-      if (outbound[peer].record_index < records_by_rank[peer].size()) return true;
+      if (outbound[peer].pending(records_by_rank[peer].size())) return true;
     }
     return false;
   };
   const auto assemblyCapacityBytes = [&]() {
     std::uint64_t total = 0U;
     for (const auto& assembly : inbound_assembly) {
-      total = core::checkedMemoryBytesAdd(
-          total,
-          core::checkedIntegralNarrow<std::uint64_t>(
-              assembly.encoded_record.capacity(), "migration record assembly capacity"),
-          "migration record assembly aggregate capacity");
+      total = core::checkedMemoryBytesAdd(total, assembly.capacityBytes(),
+                                          "migration record assembly aggregate capacity");
     }
     return total;
   };
@@ -801,37 +843,19 @@ template <typename TRecord, typename TEncode, typename TDecode>
       for (auto& payload : send_payloads) payload.clear();
       for (std::size_t peer = 0; peer < rank_count; ++peer) {
         auto& cursor = outbound[peer];
-        if (cursor.record_index >= records_by_rank[peer].size()) continue;
-        if (cursor.encoded_record.empty()) {
-          cursor.encoded_record = encode_record(records_by_rank[peer][cursor.record_index]);
-          cursor.fragment_offset = 0U;
-          if (cursor.encoded_record.empty() || (!bounds.max_outbound_record.empty() &&
-              cursor.encoded_record.size() > bounds.max_outbound_record[peer])) {
-            throw std::runtime_error("migration record encoder exceeded its agreed extent");
-          }
-        }
-        const std::size_t remaining = cursor.encoded_record.size() - cursor.fragment_offset;
-        const std::size_t fragment_bytes = std::min(fragment_payload_limit, remaining);
-        send_payloads[peer] = migration_wire::encodeFragment(
-            static_cast<std::uint64_t>(cursor.record_index),
-            static_cast<std::uint64_t>(cursor.encoded_record.size()),
-            static_cast<std::uint64_t>(cursor.fragment_offset),
-            std::span<const std::uint8_t>(
-                cursor.encoded_record.data() + cursor.fragment_offset,
-                fragment_bytes));
+        const auto& peer_records = records_by_rank[peer];
+        if (!cursor.pending(peer_records.size())) continue;
+        cursor.emitFragment(
+            std::span<const TRecord>(peer_records), packet_plan.fragment_payload_bytes,
+            bounds.max_outbound_record.empty() ? 0U : bounds.max_outbound_record[peer],
+            digest_record, encode_record_range, send_payloads[peer]);
         result.stats.wire_bytes_sent = core::checkedMemoryBytesAdd(
             result.stats.wire_bytes_sent,
             core::checkedIntegralNarrow<std::uint64_t>(
                 send_payloads[peer].size(), "migration packet sent bytes"),
             "migration cumulative wire bytes sent");
-        cursor.fragment_offset = core::checkedSizeAdd(
-            cursor.fragment_offset, fragment_bytes, "migration outbound fragment progress");
-        if (cursor.fragment_offset == cursor.encoded_record.size()) {
-          decltype(cursor.encoded_record)().swap(cursor.encoded_record);
-          ++cursor.record_index;
-          cursor.fragment_offset = 0U;
-        }
       }
+      parallel::internal::injectMpiTestFault(mpi_context, "migration_stream_send");
       result.stats.packet_send_capacity_bytes = std::max(
           result.stats.packet_send_capacity_bytes, payloadCapacityBytes(send_payloads));
     } catch (...) {
@@ -851,44 +875,13 @@ template <typename TRecord, typename TEncode, typename TDecode>
             result.stats.wire_bytes_received,
             core::checkedIntegralNarrow<std::uint64_t>(payload.size(), "migration packet received bytes"),
             "migration cumulative wire bytes received");
-        const migration_wire::FragmentView fragment = migration_wire::decodeFragment(payload);
         auto& assembly = inbound_assembly[peer];
-        if (!assembly.active) {
-          if (fragment.fragment_offset != 0U ||
-              fragment.record_sequence != assembly.record_sequence ||
-              fragment.record_sequence >= inbound_counts[peer] ||
-              (!bounds.max_inbound_record.empty() &&
-               fragment.record_total_bytes > bounds.max_inbound_record[peer])) {
-            throw std::runtime_error("migration record fragment exceeds its agreed sequence or extent");
-          }
-          assembly.active = true;
-          assembly.total_bytes = fragment.record_total_bytes;
-          assembly.received_bytes = 0U;
-          assembly.encoded_record.resize(core::checkedIntegralNarrow<std::size_t>(
-              fragment.record_total_bytes, "migration inbound record bytes"));
-        }
-        if (fragment.record_sequence != assembly.record_sequence ||
-            fragment.record_total_bytes != assembly.total_bytes ||
-            fragment.fragment_offset != assembly.received_bytes) {
-          throw std::runtime_error("migration fragment sequence/offset contract mismatch");
-        }
-        if (fragment.payload.size() > assembly.encoded_record.size() - assembly.received_bytes) {
-          throw std::runtime_error("migration fragment exceeds inbound record assembly capacity");
-        }
-        std::copy(
-            fragment.payload.begin(), fragment.payload.end(),
-            assembly.encoded_record.begin() + static_cast<std::ptrdiff_t>(assembly.received_bytes));
-        assembly.received_bytes = core::checkedSizeAdd(
-            assembly.received_bytes, fragment.payload.size(), "migration inbound fragment progress");
-        if (assembly.received_bytes == assembly.encoded_record.size()) {
-          result.records.push_back(decode_record(std::span<const std::uint8_t>(assembly.encoded_record)));
-          decltype(assembly.encoded_record)().swap(assembly.encoded_record);
-          assembly.active = false;
-          ++assembly.record_sequence;
-          assembly.total_bytes = 0U;
-          assembly.received_bytes = 0U;
+        if (assembly.accept(migration_wire::decodeFragment(payload))) {
+          result.records.push_back(decode_record(assembly.completedRecord()));
+          assembly.releaseCompleted();
         }
       }
+      parallel::internal::injectMpiTestFault(mpi_context, "migration_stream_receive");
       result.stats.record_assembly_capacity_bytes = std::max(
           result.stats.record_assembly_capacity_bytes, assemblyCapacityBytes());
       const std::uint64_t packet_capacity = core::checkedMemoryBytesAdd(
@@ -909,19 +902,18 @@ template <typename TRecord, typename TEncode, typename TDecode>
 
   std::exception_ptr completion_failure;
   try {
-    for (std::size_t peer = 0U; peer < rank_count; ++peer) {
-      const auto& assembly = inbound_assembly[peer];
-      if (assembly.active || !assembly.encoded_record.empty() ||
-          assembly.record_sequence != inbound_counts[peer]) {
-        throw std::runtime_error("migration packet exchange ended with an incomplete record assembly");
-      }
-    }
+    for (const auto& assembly : inbound_assembly) assembly.requireComplete();
   } catch (...) {
     completion_failure = std::current_exception();
   }
   mpi_context.rethrowCollectivePreparationFailure(completion_failure, phase_name);
   return result;
 #else
+  (void)digest_record;
+  (void)encode_record_range;
+  (void)decode_record;
+  (void)bounds;
+  (void)phase_name;
   throw std::runtime_error("runtime migration packet exchange requires an MPI-enabled build");
 #endif
 }
@@ -1048,7 +1040,8 @@ struct CompactDmoExchangeResult {
             static_cast<std::uint64_t>(cursor.encoded_record.size()),
             static_cast<std::uint64_t>(cursor.fragment_offset),
             std::span<const std::uint8_t>(cursor.encoded_record.data() + cursor.fragment_offset,
-                                          fragment_bytes));
+                                          fragment_bytes),
+            migration_wire::fnv1a64(std::span<const std::uint8_t>(cursor.encoded_record)));
         result.stats.wire_bytes_sent = core::checkedMemoryBytesAdd(
             result.stats.wire_bytes_sent,
             core::checkedIntegralNarrow<std::uint64_t>(send_payloads[peer].size(),
@@ -1105,6 +1098,10 @@ struct CompactDmoExchangeResult {
         assembly.received_bytes = core::checkedSizeAdd(assembly.received_bytes, fragment.payload.size(),
                                                         "compact DMO inbound fragment progress");
         if (assembly.received_bytes == assembly.encoded_record.size()) {
+          if (migration_wire::fnv1a64(std::span<const std::uint8_t>(assembly.encoded_record)) !=
+              fragment.record_digest) {
+            throw std::runtime_error("compact DMO record failed its digest check before decode");
+          }
           const auto record = migration_wire::decodeDmoParticleMigrationRecord(assembly.encoded_record);
           if (!std::isfinite(record.position_x_comoving) || !std::isfinite(record.position_y_comoving) ||
               !std::isfinite(record.position_z_comoving) || !std::isfinite(record.velocity_x_peculiar) ||
@@ -1171,7 +1168,10 @@ MigrationExchangeResult<core::ParticleMigrationRecord> exchangeRuntimeParticleMi
       records_by_rank,
       "particle migration bounded packet exchange",
       [](const core::ParticleMigrationRecord& record) {
-        return migration_wire::encodeParticleMigrationRecord(record);
+        return migration_wire::digestParticleMigrationRecord(record);
+      },
+      [](const core::ParticleMigrationRecord& record, std::uint64_t offset, std::span<std::uint8_t> out) {
+        migration_wire::encodeParticleMigrationRecordRange(record, offset, out);
       },
       [](std::span<const std::uint8_t> bytes) {
         return migration_wire::decodeParticleMigrationRecord(bytes);
@@ -1187,7 +1187,10 @@ MigrationExchangeResult<core::AmrPatchMigrationRecord> exchangeRuntimeAmrPatchMi
       records_by_rank,
       "AMR patch migration bounded packet exchange",
       [](const core::AmrPatchMigrationRecord& record) {
-        return migration_wire::encodeAmrPatchMigrationRecord(record);
+        return migration_wire::digestAmrPatchMigrationRecord(record);
+      },
+      [](const core::AmrPatchMigrationRecord& record, std::uint64_t offset, std::span<std::uint8_t> out) {
+        migration_wire::encodeAmrPatchMigrationRecordRange(record, offset, out);
       },
       [](std::span<const std::uint8_t> bytes) {
         return migration_wire::decodeAmrPatchMigrationRecord(bytes);
@@ -1259,10 +1262,51 @@ struct MigrationAdmissionPlan {
             send_values.data(), 1, MPI_UINT64_T,
             recv_values.data(), 1, MPI_UINT64_T,
             MPI_COMM_WORLD) != MPI_SUCCESS) {
-    throw std::runtime_error(std::string(phase_name) + " MPI_Alltoall failed");
+    throw parallel::MpiCommunicatorFault(std::string(phase_name) + " MPI_Alltoall failed");
   }
   return recv_values;
 #else
+  throw std::runtime_error("migration control exchange requires an MPI-enabled build");
+#endif
+}
+
+// Pass 17A1 (M16-01): one agreed logical control collective. `send` and
+// `recv` hold `lane_count` u64 lanes per peer (peer-major) and were sized by
+// the caller during its local preparation, BEFORE the caller's matched
+// preparation vote. This function performs no allocation and no rank-local
+// fallible work: the extent check depends only on the world size and lane
+// count, which every rank shares, so it fails symmetrically; an MPI failure
+// is reported as an MpiCommunicatorFault (never voted on). Zero-work ranks
+// participate with zero lanes.
+void exchangeMigrationControlLanes(
+    const parallel::MpiContext& mpi_context,
+    std::span<const std::uint64_t> send,
+    std::span<std::uint64_t> recv,
+    std::size_t lane_count,
+    std::string_view phase_name) {
+  const int world_size = mpi_context.worldSize();
+  const std::size_t expected = static_cast<std::size_t>(std::max(world_size, 0)) * lane_count;
+  if (world_size <= 0 || lane_count == 0U || send.size() != expected || recv.size() != expected) {
+    throw std::invalid_argument("migration control lane exchange extent mismatch");
+  }
+  if (world_size == 1) {
+    std::copy(send.begin(), send.end(), recv.begin());
+    return;
+  }
+  if (!mpi_context.isEnabled()) {
+    throw std::runtime_error("migration control exchange requires MPI when world size exceeds one");
+  }
+#if COSMOSIM_ENABLE_MPI
+  if (lane_count > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    throw std::invalid_argument("migration control lane count exceeds the MPI count range");
+  }
+  if (MPI_Alltoall(send.data(), static_cast<int>(lane_count), MPI_UINT64_T,
+                   recv.data(), static_cast<int>(lane_count), MPI_UINT64_T,
+                   MPI_COMM_WORLD) != MPI_SUCCESS) {
+    throw parallel::MpiCommunicatorFault(std::string(phase_name) + " MPI_Alltoall failed");
+  }
+#else
+  (void)phase_name;
   throw std::runtime_error("migration control exchange requires an MPI-enabled build");
 #endif
 }
@@ -1329,22 +1373,51 @@ struct MigrationAdmissionPlan {
   const std::size_t rank_count = static_cast<std::size_t>(mpi_context.worldSize());
   MigrationAdmissionPlan plan;
   plan.representation = MigrationTransactionRepresentation::kCompactHomogeneousDmo;
-  plan.outbound_particle_count_by_rank.assign(rank_count, 0U);
-  plan.outbound_particle_record_capacity_count_by_rank.assign(rank_count, 0U);
-  plan.outbound_patch_count_by_rank.assign(rank_count, 0U);
-  for (const auto& intent : rebalance.particle_migrations) {
-    if (intent.old_owner_rank != world_rank || intent.new_owner_rank == world_rank) continue;
-    if (intent.new_owner_rank < 0 || intent.new_owner_rank >= mpi_context.worldSize() ||
-        intent.item_index >= state.particles.size() ||
-        state.particle_sidecar.particle_id[intent.item_index] != intent.particle_id) {
-      throw std::runtime_error("compact DMO migration intent failed authoritative local-row validation");
+  // Pass 17A1 (M16-01): stage 1, rank-local validation and every allocation,
+  // followed by one matched vote. Formerly a local validation throw reached
+  // the outer coordinator while peers voted inside the count exchange, and
+  // the post-exchange population check threw while peers entered the SFC
+  // reductions.
+  std::uint64_t local_nonuniform_sfc = 0U;
+  std::uint64_t local_uniform_sfc = 0U;
+  std::exception_ptr local_failure;
+  try {
+    parallel::internal::injectMpiTestFault(mpi_context, "migration_control_local_sizing");
+    plan.outbound_particle_count_by_rank.assign(rank_count, 0U);
+    plan.outbound_particle_record_capacity_count_by_rank.assign(rank_count, 0U);
+    plan.outbound_patch_count_by_rank.assign(rank_count, 0U);
+    plan.inbound_particle_count_by_rank.assign(rank_count, 0U);
+    for (const auto& intent : rebalance.particle_migrations) {
+      if (intent.old_owner_rank != world_rank || intent.new_owner_rank == world_rank) continue;
+      if (intent.new_owner_rank < 0 || intent.new_owner_rank >= mpi_context.worldSize() ||
+          intent.item_index >= state.particles.size() ||
+          state.particle_sidecar.particle_id[intent.item_index] != intent.particle_id) {
+        throw std::runtime_error("compact DMO migration intent failed authoritative local-row validation");
+      }
+      auto& count = plan.outbound_particle_count_by_rank[static_cast<std::size_t>(intent.new_owner_rank)];
+      count = core::checkedMemoryBytesAdd(count, 1U, "compact DMO outbound count");
     }
-    auto& count = plan.outbound_particle_count_by_rank[static_cast<std::size_t>(intent.new_owner_rank)];
-    count = core::checkedMemoryBytesAdd(count, 1U, "compact DMO outbound count");
+    local_nonuniform_sfc = state.homogeneousDmoSfcKeyIsUniform() ? 0U : 1U;
+    local_uniform_sfc = state.homogeneousDmoSfcKeyIsUniform() ? state.homogeneousDmoUniformSfcKey() : 0U;
+  } catch (...) {
+    local_failure = std::current_exception();
   }
-  plan.inbound_particle_count_by_rank = exchangeMigrationControlU64(
-      mpi_context, plan.outbound_particle_count_by_rank,
-      "compact DMO particle-count admission exchange");
+  mpi_context.rethrowCollectivePreparationFailure(local_failure, "compact DMO migration local sizing");
+
+  // Stage 2, pure collectives only (no allocation or local throw between
+  // them): the count exchange into the preallocated lane and the SFC-key
+  // agreement. The min/max pair is evaluated unconditionally so every rank
+  // issues the same collective sequence.
+  exchangeMigrationControlLanes(mpi_context, plan.outbound_particle_count_by_rank,
+                                plan.inbound_particle_count_by_rank, 1U,
+                                "compact DMO particle-count admission exchange");
+  const bool any_nonuniform_sfc = mpi_context.allreduceSumUint64(local_nonuniform_sfc) != 0U;
+  const std::uint64_t min_uniform_sfc = mpi_context.allreduceMinUint64(local_uniform_sfc);
+  const std::uint64_t max_uniform_sfc = mpi_context.allreduceMaxUint64(local_uniform_sfc);
+
+  // Stage 3, rank-local post-processing; reaches the outer packet-sizing
+  // coordinator after the same collective sequence on every rank.
+  parallel::internal::injectMpiTestFault(mpi_context, "migration_control_after_exchange");
   plan.outbound_particle_count = sumU64(plan.outbound_particle_count_by_rank,
                                          "compact DMO outbound particle count");
   plan.inbound_particle_count = sumU64(plan.inbound_particle_count_by_rank,
@@ -1357,13 +1430,7 @@ struct MigrationAdmissionPlan {
   const std::uint64_t final_rows = core::checkedMemoryBytesAdd(
       local_rows - plan.outbound_particle_count, plan.inbound_particle_count,
       "compact DMO final particle rows");
-
-  const std::uint64_t local_nonuniform_sfc = state.homogeneousDmoSfcKeyIsUniform() ? 0U : 1U;
-  const bool any_nonuniform_sfc = mpi_context.allreduceSumUint64(local_nonuniform_sfc) != 0U;
-  const std::uint64_t local_uniform_sfc = state.homogeneousDmoSfcKeyIsUniform()
-      ? state.homogeneousDmoUniformSfcKey() : 0U;
-  const bool uniform_key_disagreement = !any_nonuniform_sfc &&
-      mpi_context.allreduceMinUint64(local_uniform_sfc) != mpi_context.allreduceMaxUint64(local_uniform_sfc);
+  const bool uniform_key_disagreement = !any_nonuniform_sfc && min_uniform_sfc != max_uniform_sfc;
   plan.candidate_requires_sfc_lane = any_nonuniform_sfc || uniform_key_disagreement;
 
   const std::uint64_t bytes_per_candidate = sizeof(double) * 7U + sizeof(std::uint64_t) +
@@ -1450,8 +1517,25 @@ struct MigrationAdmissionPlan {
   plan.representation = MigrationTransactionRepresentation::kGenericFullPhysics;
   std::vector<std::uint64_t> send_wire, send_dynamic_heap, send_max_record_wire,
       send_state_bytes, send_patch_particle_upper_bound;
+  // Pass 17A1 (M16-01): every buffer the control exchange and its unpacking
+  // need is allocated HERE, inside the local preparation that the single
+  // matched vote below covers. Between that vote and the outer packet-sizing
+  // coordinator there is exactly one collective and no allocation.
+  constexpr std::size_t k_control_lanes = 7U;
+  std::vector<std::uint64_t> control_send, control_recv, recv_patch_counts, recv_wire,
+      recv_dynamic_heap, recv_max_record_wire, recv_state_bytes, recv_patch_particle_upper_bound;
   std::exception_ptr local_sizing_failure;
   try {
+    parallel::internal::injectMpiTestFault(mpi_context, "migration_control_local_sizing");
+    const std::size_t control_extent = core::checkedSizeMultiply(
+        rank_count, k_control_lanes, "migration control lane extent");
+    control_send.resize(control_extent);
+    control_recv.resize(control_extent);
+    plan.inbound_particle_count_by_rank.resize(rank_count);
+    for (auto* lane : {&recv_patch_counts, &recv_wire, &recv_dynamic_heap, &recv_max_record_wire,
+                       &recv_state_bytes, &recv_patch_particle_upper_bound}) {
+      lane->resize(rank_count);
+    }
     plan.outbound_particle_count_by_rank.resize(rank_count);
     plan.outbound_particle_record_capacity_count_by_rank.resize(rank_count);
     plan.outbound_patch_count_by_rank.resize(rank_count);
@@ -1592,28 +1676,43 @@ struct MigrationAdmissionPlan {
         "AMR plus particle outbound state bytes");
     send_max_record_wire[target] = std::max(send_max_record_wire[target], max_particle_wire);
     }
+    for (std::size_t peer = 0; peer < rank_count; ++peer) {
+      std::uint64_t* const lanes = control_send.data() + peer * k_control_lanes;
+      lanes[0] = plan.outbound_particle_count_by_rank[peer];
+      lanes[1] = plan.outbound_patch_count_by_rank[peer];
+      lanes[2] = send_wire[peer];
+      lanes[3] = send_dynamic_heap[peer];
+      lanes[4] = send_max_record_wire[peer];
+      lanes[5] = send_state_bytes[peer];
+      lanes[6] = send_patch_particle_upper_bound[peer];
+    }
   } catch (...) {
     local_sizing_failure = std::current_exception();
   }
   mpi_context.rethrowCollectivePreparationFailure(
       local_sizing_failure, "migration admission local physical sizing");
 
-  const std::vector<std::uint64_t> recv_particle_counts = exchangeMigrationControlU64(
-      mpi_context, plan.outbound_particle_count_by_rank, "particle migration count admission exchange");
-  plan.inbound_particle_count_by_rank = recv_particle_counts;
-  const std::vector<std::uint64_t> recv_patch_counts = exchangeMigrationControlU64(
-      mpi_context, plan.outbound_patch_count_by_rank, "AMR migration count admission exchange");
-  const std::vector<std::uint64_t> recv_wire = exchangeMigrationControlU64(
-      mpi_context, send_wire, "migration wire-byte admission exchange");
-  const std::vector<std::uint64_t> recv_dynamic_heap = exchangeMigrationControlU64(
-      mpi_context, send_dynamic_heap, "migration dynamic-heap admission exchange");
-  std::vector<std::uint64_t> recv_max_record_wire = exchangeMigrationControlU64(
-      mpi_context, send_max_record_wire, "migration max-record admission exchange");
-  const std::vector<std::uint64_t> recv_state_bytes = exchangeMigrationControlU64(
-      mpi_context, send_state_bytes, "migration state-byte admission exchange");
-  const std::vector<std::uint64_t> recv_patch_particle_upper_bound = exchangeMigrationControlU64(
-      mpi_context, send_patch_particle_upper_bound,
-      "AMR-induced particle-count admission exchange");
+  // The only collective of this function. Formerly seven exchanges with an
+  // allocating copy (inbound counts) and checked arithmetic between them, so
+  // a rank-local throw after the first exchange reached the outer
+  // coordinator while peers entered the next exchange (M16-01).
+  exchangeMigrationControlLanes(mpi_context, control_send, control_recv, k_control_lanes,
+                                "migration admission control exchange");
+  // Post-collective local work. Any throw from here on reaches the outer
+  // "migration packet sizing" coordinator, which every rank enters after the
+  // same single collective.
+  parallel::internal::injectMpiTestFault(mpi_context, "migration_control_after_exchange");
+  for (std::size_t peer = 0; peer < rank_count; ++peer) {
+    const std::uint64_t* const lanes = control_recv.data() + peer * k_control_lanes;
+    plan.inbound_particle_count_by_rank[peer] = lanes[0];
+    recv_patch_counts[peer] = lanes[1];
+    recv_wire[peer] = lanes[2];
+    recv_dynamic_heap[peer] = lanes[3];
+    recv_max_record_wire[peer] = lanes[4];
+    recv_state_bytes[peer] = lanes[5];
+    recv_patch_particle_upper_bound[peer] = lanes[6];
+  }
+  const std::vector<std::uint64_t>& recv_particle_counts = plan.inbound_particle_count_by_rank;
 
   plan.outbound_particle_count = sumU64(plan.outbound_particle_count_by_rank, "outbound particle migration count");
   plan.inbound_particle_count = sumU64(recv_particle_counts, "inbound particle migration count");
@@ -1881,6 +1980,21 @@ void recordRuntimeRebalanceDecision(
                   {"target_memory_imbalance_ratio", std::to_string(rebalance.target_decomposition.metrics.memory_imbalance_ratio)}}});
 }
 
+// Pass 17A1 (M16-05/MP12): decision records are diagnostics; a failure to
+// build or retain one is counted, never thrown (a local throw would leave
+// this rank's collective sequence while peers continue).
+void recordRebalanceDecisionNonAuthoritative(
+    core::ProfilerSession* profiler,
+    const parallel::RuntimeRebalancePlan& rebalance,
+    std::uint64_t step_index) noexcept {
+  if (profiler == nullptr) return;
+  try {
+    recordRuntimeRebalanceDecision(profiler, rebalance, step_index);
+  } catch (...) {
+    profiler->noteDroppedEvent();
+  }
+}
+
 void exchangeAndValidateAmrPatchPayloads(
     core::SimulationState& state,
     const parallel::MpiContext& mpi_context,
@@ -1981,8 +2095,10 @@ void exchangeAndValidateAmrPatchPayloads(
                 core::checkedSizeAdd(remote_cell_keys.capacity(), required,
                                      "directed AMR validation key coexistence"),
                 sizeof(RemoteCellKey), "directed AMR validation key bytes");
+            // Pass 17A2 (M16-03): these keys are communication-induced
+            // receive storage, not diagnostics.
             core::MemoryReservation grown = memory_governor->reserve(
-                core::MemoryClass::kDiagnostic,
+                core::MemoryClass::kCommunication,
                 static_cast<std::uint64_t>(coexistence_bytes),
                 "migration.amr_validation.remote_cell_keys");
             grown.commit();
@@ -1992,8 +2108,14 @@ void exchangeAndValidateAmrPatchPayloads(
             remote_cell_keys.reserve(required);
           }
         },
+        // Pass 17A2 (M16-03): round limit 0 lets the exchange size its
+        // transport rounds from the governor's remaining aggregate headroom,
+        // and every staging/metadata allocation inside the exchange is
+        // admitted against the same governor (previously ungoverned here).
         0U,
-        step_index);
+        step_index,
+        parallel::AmrInterfaceTopologyOptions{},
+        memory_governor);
     diagnostics = directed.diagnostics;
 
     std::exception_ptr decode_failure;
@@ -2345,6 +2467,12 @@ struct CompactDmoMigrationCommitResult {
   if (world_rank < 0 || world_rank >= mpi_context.worldSize()) {
     throw std::invalid_argument("runtime rebalance world_rank is outside MPI world");
   }
+  // Pass 17A2 (M16-07): rank-agreed MHD cost model. The measured frame is
+  // reduced with a lane-wise MIN so every rank resolves the identical model
+  // (any rank without a usable frame keeps the whole world on the
+  // deterministic, explicitly uncalibrated cold start).
+  const parallel::DecompositionMhdWorkModel agreed_mhd_work =
+      agreeMeasuredMhdWorkModel(config, mpi_context, measurements, profiler);
   parallel::RuntimeRebalancePlan rebalance;
   core::MemoryReservation decomposition_reservation;
   // G2.2: with load rebalance disabled only the octet-family co-location
@@ -2495,7 +2623,7 @@ struct CompactDmoMigrationCommitResult {
     try {
       source_storage.emplace(state, world_rank, active_particle_indices);
       source_view = source_storage->view();
-      source_view.mhd_work = makeWorkflowDecompositionConfig(config, mpi_context.worldSize()).mhd_work;
+      source_view.mhd_work = agreed_mhd_work;
       for (std::size_t particle = 0; particle < source_view.particle_count; ++particle) {
         const std::uint32_t species = source_view.particleSpeciesTag(particle);
         if (species >= source_view.particle_memory_bytes_by_species.size()) {
@@ -2531,6 +2659,7 @@ struct CompactDmoMigrationCommitResult {
     };
     parallel::DecompositionConfig decomposition_config =
         makeWorkflowDecompositionConfig(config, mpi_context.worldSize());
+    decomposition_config.mhd_work = agreed_mhd_work;
     std::exception_ptr decomposition_envelope_failure;
     try {
       applyMemoryAwareDecompositionEnvelope(
@@ -2556,7 +2685,7 @@ struct CompactDmoMigrationCommitResult {
   if (!rebalance.should_rebalance) {
     exchangeAndValidateAmrPatchPayloads(
         state, mpi_context, world_rank, step_index, profiler, services.memory_governor);
-    recordRuntimeRebalanceDecision(profiler, rebalance, step_index);
+    recordRebalanceDecisionNonAuthoritative(profiler, rebalance, step_index);
     return false;
   }
 
@@ -2688,9 +2817,10 @@ struct CompactDmoMigrationCommitResult {
     FailureCoordinator(services).rethrowCollectiveFailure(
         compact_failure, "compact homogeneous-DMO migration transaction");
 
-    recordRuntimeRebalanceDecision(profiler, rebalance, step_index);
-    if (profiler != nullptr) {
-      profiler->recordEvent(core::RuntimeEvent{
+    // Pass 17A1 (M16-05): committed; diagnostics are non-authoritative.
+    recordRebalanceDecisionNonAuthoritative(profiler, rebalance, step_index);
+    {
+      (void)core::recordNonAuthoritativeEvent(profiler, [&]() { return core::RuntimeEvent{
           .event_kind = "parallel.decomposition.runtime_migration_commit",
           .severity = core::RuntimeEventSeverity::kWarning,
           .subsystem = "parallel.domain_decomposition",
@@ -2711,7 +2841,7 @@ struct CompactDmoMigrationCommitResult {
               {"wire_bytes_received", std::to_string(compact_result.exchange_stats.wire_bytes_received)},
               {"physical_exchange_rounds", std::to_string(compact_result.exchange_stats.physical_exchange_rounds)},
           },
-      });
+      }; });
     }
     if (migration_reservation.valid()) {
       const std::array reconciled_transaction_reports{
@@ -3114,6 +3244,14 @@ struct CompactDmoMigrationCommitResult {
       magnetic_failure = std::current_exception();
     }
     mpi_context.rethrowCollectivePreparationFailure(magnetic_failure, "migration mass and energy acceptance");
+    // Pass 17A2 (M16-04): aggregate mass/energy and shared-face agreement do
+    // not prove that a pure migration preserved the state. Mandatory exact
+    // stable-ID coverage plus per-record field coverage for owned particles,
+    // gas cells, patches and authoritative magnetic face records (collective,
+    // bounded workspace, independent of the debug audit flag).
+    (void)provePureMigrationExact(
+        state, working_state, mpi_context, services.memory_governor,
+        "magnetized runtime migration candidate");
   }
 
   const bool magnetic_transaction = migration_candidate.has_value();
@@ -3152,10 +3290,10 @@ struct CompactDmoMigrationCommitResult {
     clone_lease.release();
   }
 
-  const auto record_diagnostics = [&]() {
-    recordRuntimeRebalanceDecision(profiler, rebalance, step_index);
-    if (profiler != nullptr && (outbound_particle_count != 0U || inbound_particle_count != 0U)) {
-      profiler->recordEvent(core::RuntimeEvent{
+  const auto record_diagnostics = [&]() noexcept {
+    recordRebalanceDecisionNonAuthoritative(profiler, rebalance, step_index);
+    if (outbound_particle_count != 0U || inbound_particle_count != 0U) {
+      (void)core::recordNonAuthoritativeEvent(profiler, [&]() { return core::RuntimeEvent{
           .event_kind = "parallel.decomposition.runtime_migration_commit",
           .severity = core::RuntimeEventSeverity::kWarning,
           .subsystem = "parallel.domain_decomposition",
@@ -3196,19 +3334,19 @@ struct CompactDmoMigrationCommitResult {
               {"current_memory_imbalance_ratio", std::to_string(rebalance.current_metrics.memory_imbalance_ratio)},
               {"target_memory_imbalance_ratio", std::to_string(rebalance.target_decomposition.metrics.memory_imbalance_ratio)},
           },
-      });
+      }; });
     }
   };
+  // Pass 17A1 (M16-05/MP12): the accepted state is published before this
+  // point on both paths (candidate move for the magnetized transaction, the
+  // in-place commit stage otherwise). Diagnostics are non-authoritative:
+  // a construction/recording failure is counted on the session's saturating
+  // dropped-event counter, never voted on (a vote here could report a
+  // committed migration as rejected) and never rethrown.
+  record_diagnostics();
   if (magnetic_transaction) {
-    // Profiling is outside the ownership protocol. A resource error in the
-    // event recorder cannot report an accepted topology as a rejected move.
-    try {
-      record_diagnostics();
-    } catch (...) {
-    }
     return global_magnetic_change;
   }
-  voteLocal("runtime migration diagnostics", record_diagnostics);
   if (migration_reservation.valid()) {
     const std::array reconciled_transaction_reports{
         core::collectSimulationMemoryReport(state),
@@ -3546,6 +3684,16 @@ void applyInitialGravityAwareDecomposition(
       planner_admission_failure,
       "startup compact decomposition memory admission");
 
+  // Pass 17A1 (M16-01/M16-05): everything below is rank-local (no MPI) and
+  // mutates ownership in place. It is ONE local preparation followed by one
+  // matched agreement, so a rank-local failure (allocation, planner, profiler
+  // event, compaction) aborts startup on every rank together instead of
+  // leaving peers in the next startup collective. Startup placement filters
+  // a replicated initial state: no magnetic authority crosses ranks here, so
+  // no candidate transaction is needed; a failed startup is abandoned.
+  std::exception_ptr placement_failure;
+  try {
+  parallel::internal::injectMpiTestFault(services.mpi_context, "startup_placement_local");
   const StartupDensityOccupancyGrids grids =
       buildStartupDensityOccupancyGrids(state, config);
 
@@ -3656,6 +3804,11 @@ void applyInitialGravityAwareDecomposition(
                     {"memory_imbalance_ratio", std::to_string(plan.metrics.memory_imbalance_ratio)}}});
   }
   compactStateToCurrentOwner(state, world_rank);
+  } catch (...) {
+    placement_failure = std::current_exception();
+  }
+  FailureCoordinator(services).rethrowCollectiveFailure(
+      placement_failure, "startup placement and owner compaction");
 }
 
 

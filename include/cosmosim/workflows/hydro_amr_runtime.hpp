@@ -15,6 +15,10 @@ namespace cosmosim::core {
 struct MemoryReport;
 }  // namespace cosmosim::core
 
+namespace cosmosim::parallel {
+struct DecompositionRuntimeMeasurements;
+}  // namespace cosmosim::parallel
+
 namespace cosmosim::physics {
 class EffectiveMultiphaseEosTable;
 }  // namespace cosmosim::physics
@@ -48,6 +52,12 @@ class HydroAmrRuntime {
   lastHydroCflDiagnostics() const noexcept = 0;
   [[nodiscard]] virtual std::uint64_t
   ghostExchangeBytesRecent() const noexcept = 0;
+  // Pass 17A2 (M16-07): publish measured MHD stage/subcycle counts of the most
+  // recent accepted interval into the load-balance frame. Default: no MHD
+  // owner, nothing published (the decomposition stays on the labelled
+  // uncalibrated cold start). Implementations publish actual counts only.
+  virtual void contributeMhdWorkMeasurements(
+      parallel::DecompositionRuntimeMeasurements& /*measurements*/) const noexcept {}
   [[nodiscard]] virtual std::size_t
   remoteImportedGhostCount() const noexcept = 0;
   [[nodiscard]] virtual std::size_t

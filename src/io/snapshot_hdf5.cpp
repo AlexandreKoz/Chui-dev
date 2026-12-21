@@ -149,6 +149,14 @@ class Hdf5Handle {
 
   [[nodiscard]] hid_t get() const { return m_handle; }
   [[nodiscard]] bool valid() const { return m_handle >= 0; }
+  // Pass 17B (M16-08): explicit file close whose status the collective
+  // writer agrees across ranks (the destructor path cannot report it).
+  [[nodiscard]] herr_t closeFileChecked() {
+    if (m_handle < 0) return 0;
+    const herr_t status = H5Fclose(m_handle);
+    m_handle = -1;
+    return status;
+  }
 
  private:
   void close() {
@@ -1288,25 +1296,58 @@ void writeScienceSnapshotHdf5(
   SnapshotWriteMetrics write_metrics;
   {
   Hdf5Handle file_access;
+  // Pass 17B (M16-08): in a collective single file the local file-access
+  // preparation is agreed before the collective H5Fcreate, and the create,
+  // flush and close statuses are agreed after each call, so a local failure
+  // at these boundaries never leaves a peer inside a collective call.
+  // (Header/particle metadata between create and flush is OPEN: see the
+  // Pass 17B ledger.)
+  const auto agree_collective_boundary = [&payload](std::exception_ptr local, const char* phase) {
 #if COSMOSIM_ENABLE_MPI && COSMOSIM_HDF5_PARALLEL
-  if (payload.collective_single_file) {
-    file_access = Hdf5Handle(H5Pcreate(H5P_FILE_ACCESS));
-    if (!file_access.valid() ||
-        H5Pset_fapl_mpio(file_access.get(), MPI_COMM_WORLD, MPI_INFO_NULL) < 0 ||
-        H5Pset_all_coll_metadata_ops(file_access.get(), 1) < 0 ||
-        H5Pset_coll_metadata_write(file_access.get(), 1) < 0) {
-      throw std::runtime_error(
-          "failed configuring Parallel-HDF5 MPI-IO/collective-metadata file access");
+    if (payload.collective_single_file) {
+      int flag = local != nullptr ? 1 : 0;
+      int any = 0;
+      if (MPI_Allreduce(&flag, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) != MPI_SUCCESS) {
+        throw std::runtime_error(std::string("collective snapshot agreement failed during ") + phase);
+      }
+      if (local != nullptr) std::rethrow_exception(local);
+      if (any != 0) {
+        throw std::runtime_error(std::string("collective snapshot rejected on a peer rank during ") + phase);
+      }
+      return;
     }
-  }
+#else
+    static_cast<void>(payload);
 #endif
+    if (local != nullptr) std::rethrow_exception(local);
+  };
+  std::exception_ptr boundary_failure;
+  try {
+#if COSMOSIM_ENABLE_MPI && COSMOSIM_HDF5_PARALLEL
+    if (payload.collective_single_file) {
+      file_access = Hdf5Handle(H5Pcreate(H5P_FILE_ACCESS));
+      if (!file_access.valid() ||
+          H5Pset_fapl_mpio(file_access.get(), MPI_COMM_WORLD, MPI_INFO_NULL) < 0 ||
+          H5Pset_all_coll_metadata_ops(file_access.get(), 1) < 0 ||
+          H5Pset_coll_metadata_write(file_access.get(), 1) < 0) {
+        throw std::runtime_error(
+            "failed configuring Parallel-HDF5 MPI-IO/collective-metadata file access");
+      }
+    }
+#endif
+  } catch (...) {
+    boundary_failure = std::current_exception();
+  }
+  agree_collective_boundary(boundary_failure, "file access preparation");
   Hdf5Handle file(H5Fcreate(
       write_path.string().c_str(), H5F_ACC_TRUNC,
       H5P_DEFAULT, file_access.valid() ? file_access.get() : H5P_DEFAULT));
+  boundary_failure = nullptr;
   if (!file.valid()) {
-    throw std::runtime_error(
-        "failed creating snapshot file: " + write_path.string());
+    boundary_failure = std::make_exception_ptr(std::runtime_error(
+        "failed creating snapshot file: " + write_path.string()));
   }
+  agree_collective_boundary(boundary_failure, "file creation");
 
   const auto& schema = scienceSnapshotSchemaMap();
   const auto& shared_names = sharedIoContractNames();
@@ -2218,8 +2259,24 @@ void writeScienceSnapshotHdf5(
   writeScalarUint64Attribute(header_group.get(), "CHUIPeakStagingBytes", write_metrics.peak_staging_bytes);
   writeScalarUint64Attribute(header_group.get(), "CHUILogicalBytesWritten", write_metrics.logical_bytes_written);
   writeScalarUint64Attribute(header_group.get(), "CHUIChunkWriteCount", write_metrics.chunk_write_count);
+  boundary_failure = nullptr;
   if (H5Fflush(file.get(), H5F_SCOPE_GLOBAL) < 0) {
-    throw std::runtime_error("failed to flush snapshot file");
+    boundary_failure = std::make_exception_ptr(std::runtime_error("failed to flush snapshot file"));
+  }
+  agree_collective_boundary(boundary_failure, "file flush");
+  if (payload.collective_single_file) {
+    // Close the remaining function-scope groups (reverse creation order),
+    // then the file itself; the file-close status is agreed.
+    provenance_group = Hdf5Handle();
+    units_group = Hdf5Handle();
+    parameters_group = Hdf5Handle();
+    config_group = Hdf5Handle();
+    header_group = Hdf5Handle();
+    boundary_failure = nullptr;
+    if (file.closeFileChecked() < 0) {
+      boundary_failure = std::make_exception_ptr(std::runtime_error("failed to close snapshot file"));
+    }
+    agree_collective_boundary(boundary_failure, "file close");
   }
   }  // close all HDF5 identifiers before filesystem publication
   if (transaction) {

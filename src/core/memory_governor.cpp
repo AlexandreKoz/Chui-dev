@@ -292,17 +292,21 @@ MemoryReservation::~MemoryReservation() noexcept {
   release();
 }
 
-MemoryReservation::MemoryReservation(MemoryReservation&& other) noexcept
-    : m_governor(std::exchange(other.m_governor, nullptr)),
-      m_memory_class(other.m_memory_class),
-      m_bytes(std::exchange(other.m_bytes, 0U)),
-      m_state(std::exchange(other.m_state, State::kInert)),
-      m_owner_slot(std::exchange(other.m_owner_slot, std::uint16_t{0U})) {}
+MemoryReservation::MemoryReservation(MemoryReservation&& other) noexcept {
+  // A pinned lease is borrowed by a live prepared transfer (M16-06).
+  if (other.m_pinned_by_transfer) std::terminate();
+  m_governor = std::exchange(other.m_governor, nullptr);
+  m_memory_class = other.m_memory_class;
+  m_bytes = std::exchange(other.m_bytes, 0U);
+  m_state = std::exchange(other.m_state, State::kInert);
+  m_owner_slot = std::exchange(other.m_owner_slot, std::uint16_t{0U});
+}
 
 MemoryReservation& MemoryReservation::operator=(MemoryReservation&& other) noexcept {
   if (this == &other) {
     return *this;
   }
+  if (m_pinned_by_transfer || other.m_pinned_by_transfer) std::terminate();
   release();
   m_governor = std::exchange(other.m_governor, nullptr);
   m_memory_class = other.m_memory_class;
@@ -352,6 +356,10 @@ void MemoryReservation::reconcileBaselineOwnedAndRelease(
     throw std::logic_error(
         "MemoryReservation.reconcileBaselineOwnedAndRelease requires one live committed reservation");
   }
+  if (m_pinned_by_transfer) {
+    throw std::logic_error(
+        "MemoryReservation.reconcileBaselineOwnedAndRelease on a lease pinned by a prepared transfer");
+  }
   m_governor->reconcileBaselineAndReleaseCommittedReservation(
       m_memory_class, m_bytes, baseline_owned_bytes, m_owner_slot);
   m_state = State::kReleased;
@@ -360,6 +368,7 @@ void MemoryReservation::reconcileBaselineOwnedAndRelease(
 }
 
 void MemoryReservation::release() noexcept {
+  if (m_pinned_by_transfer) std::terminate();
   if (m_governor == nullptr || m_state == State::kInert || m_state == State::kReleased) {
     m_state = State::kReleased;
     m_governor = nullptr;
@@ -702,7 +711,7 @@ PreparedBaselineCommit::PreparedBaselineCommit(PreparedBaselineCommit&& other) n
       m_borrowed_replacement(std::exchange(other.m_borrowed_replacement, nullptr)) {}
 
 PreparedBaselineCommit::~PreparedBaselineCommit() noexcept {
-  if (m_governor != nullptr) m_governor->cancelPreparedCommit();
+  if (m_governor != nullptr) m_governor->cancelPreparedCommit(*this);
 }
 
 void PreparedBaselineCommit::publish() noexcept {
@@ -743,9 +752,13 @@ PreparedBaselineCommit MemoryGovernor::prepareBaselineCommit(
 PreparedBaselineCommit MemoryGovernor::prepareBaselineTransfer(
     std::uint64_t baseline_owned_bytes, MemoryReservation& replacement) {
   std::lock_guard lock(m_mutex);
+  if (replacement.m_pinned_by_transfer) {
+    throw std::logic_error("baseline transfer lease is already pinned by another prepared transfer");
+  }
   validateCommitCoverageLocked(baseline_owned_bytes, replacement);
   PreparedBaselineCommit token(*this, baseline_owned_bytes, {});
   token.m_borrowed_replacement = &replacement;
+  replacement.m_pinned_by_transfer = true;
   m_baseline_commit_pending = true;
   return token;
 }
@@ -769,7 +782,10 @@ void MemoryGovernor::publishPreparedCommit(PreparedBaselineCommit& prepared) noe
   if (!borrowed) {
     replacement.m_state = MemoryReservation::State::kReleased;
     replacement.m_governor = nullptr;
+  } else {
+    replacement.m_pinned_by_transfer = false;
   }
+  prepared.m_borrowed_replacement = nullptr;
   // Move the held node charge directly. Only the net decrease is returned.
   releaseNodePoolBytesLocked(covered - next);
   m_baseline_owned_bytes = next;
@@ -777,9 +793,16 @@ void MemoryGovernor::publishPreparedCommit(PreparedBaselineCommit& prepared) noe
   prepared.m_governor = nullptr;
 }
 
-void MemoryGovernor::cancelPreparedCommit() noexcept {
+void MemoryGovernor::cancelPreparedCommit(PreparedBaselineCommit& prepared) noexcept {
   std::lock_guard lock(m_mutex);
+  // A borrowed lease is unpinned but keeps its full balance: cancellation
+  // returns nothing until the protected storage (and its lease) dies.
+  if (prepared.m_borrowed_replacement != nullptr) {
+    prepared.m_borrowed_replacement->m_pinned_by_transfer = false;
+    prepared.m_borrowed_replacement = nullptr;
+  }
   m_baseline_commit_pending = false;
+  prepared.m_governor = nullptr;
 }
 
 void MemoryGovernor::retireCandidateBaseline(std::uint64_t previous_baseline) noexcept {

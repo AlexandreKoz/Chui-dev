@@ -126,6 +126,11 @@ class ProfilerSession {
   [[nodiscard]] const std::vector<RuntimeEvent>& events() const;
   // Lifetime totals include evicted details; call at a quiescent boundary.
   [[nodiscard]] std::array<std::uint64_t, 4U> eventSeverityTotals() const;
+  // Pass 17A1 (MP12): a diagnostic event that could not be constructed or
+  // retained (allocation or formatting failure) is counted here instead of
+  // being silently discarded. Saturating at UINT64_MAX, lock-free, noexcept.
+  void noteDroppedEvent() noexcept;
+  [[nodiscard]] std::uint64_t droppedEventCount() const noexcept;
   [[nodiscard]] MemoryReport retainedEventMemoryReport() const;
   void setMemoryReport(MemoryReport report);
   [[nodiscard]] const MemoryReport* memoryReport() const noexcept;
@@ -169,6 +174,7 @@ class ProfilerSession {
   std::vector<SequencedEvent> m_recent_events;
   std::size_t m_recent_event_cursor = 0U;
   std::array<std::uint64_t, 4U> m_event_severity_totals{};
+  std::atomic<std::uint64_t> m_dropped_event_count{0};
   mutable std::vector<ProfileNode> m_merged_nodes;
   mutable std::vector<RuntimeEvent> m_merged_events;
   std::optional<MemoryReport> m_memory_report;
@@ -187,6 +193,25 @@ class ScopedProfile {
   ProfilerSession* m_session = nullptr;
   bool m_active = false;
 };
+
+// Pass 17A1 (M16-05/MP12): non-authoritative diagnostic recording for code
+// that runs after a collectively accepted state was published. `make` builds
+// the RuntimeEvent (it may allocate); any exception from construction or
+// recording is swallowed and counted with noteDroppedEvent(). Diagnostics
+// never vote, never throw and never alter the accepted state or collective
+// order. Returns true when the event was recorded. A null session records
+// nothing and drops nothing.
+template <class MakeEvent>
+bool recordNonAuthoritativeEvent(ProfilerSession* session, MakeEvent&& make) noexcept {
+  if (session == nullptr) return false;
+  try {
+    session->recordEvent(make());
+    return true;
+  } catch (...) {
+    session->noteDroppedEvent();
+    return false;
+  }
+}
 
 void writeProfilerReportJson(const ProfilerSession& session, const std::filesystem::path& output_path);
 void writeProfilerReportCsv(const ProfilerSession& session, const std::filesystem::path& output_path);

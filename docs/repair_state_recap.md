@@ -1,5 +1,72 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-21 — MHD Pass 17B: collective HDF5 safety and provider provenance (BUILT AND RUN: HDF5 + MPI; PARTIAL)
+
+Uncommitted, on top of `6d8d28e`. Ledger:
+`docs/architecture/chui_mhd_implementation_pass17b_status.md`. There is no solver, schema
+version, config-key, cap or tolerance change.
+- `writeMhdFaceFluxGroupCollective` follows the pattern: local preparation, then one
+  collective HDF5 call, then an agreed status.
+  - Staging is negotiated (MIN across ranks of the governor-admitted piece, 24 B to 4 MiB per
+    buffer).
+  - New optional `MhdFaceFluxCollectiveWriteReport*` parameter.
+- `writeScienceSnapshotHdf5` agrees the collective file lifecycle; header/particle sections
+  are still OPEN.
+- The science header `CoefficientTableSha256` is always run-agreed, including with face
+  flux off.
+- `test_mhd_face_flux_collective_mpi` is rewritten:
+  - unique agreed path, root-only unlink after agreement, exact data;
+  - six fault phases with retry and a no-leak check;
+  - adaptive and irreducible staging cases.
+
+## 2026-12-21 — MHD Pass 17A2: bounded migration stream and exact pure-migration proof (BUILT AND RUN on CPU; MPI BLOCKED)
+
+On the uncommitted 17A1 worktree over `257017c`. Ledger:
+`docs/architecture/chui_mhd_implementation_pass17a2_status.md`. No solver, persisted-schema,
+config-key, cap or tolerance change. Only the transient migration fragment wire moved
+v1 → v2, adding a record digest.
+- Migration wire: one record-layout definition traversed in owning, digest and window modes.
+  `OutboundRecordStream` emits checked ranges in place, without an encoded image.
+  `InboundRecordAssembler` enforces sequence, offset, extent, count and digest before decode.
+- Magnetized migration candidates must pass `provePureMigrationExact`: exact ID coverage and
+  field-fingerprint coverage, voted collectively.
+- The directed AMR validation exchange is governor-admitted. Its remote keys are classed as communication.
+- MHD decomposition cost uses measured, rank-agreed stage counts when available.
+  Otherwise it uses the cold start, labelled `kUncalibratedColdStart`.
+- Evidence:
+  - `cmake --preset cpu-only-debug` and `cmake --build --preset build-cpu-debug -j4`: PASS.
+  - `ctest --preset test-cpu-debug -j4 --timeout 600`: 240 tests, 28 failed, 4 skipped. Every failure is in the known baseline set. The new `unit_migration_stream` passes.
+  - MPI branches compile-checked only against a stub.
+- Open work is listed in the ledger: candidate-lane decoder, full live-set preadmission, regrid G07/boundary flux, MPI fixtures, D20-05.
+
+## 2026-12-21 — MHD Pass 17A1: matched distributed failure boundaries and candidate publication (BUILT AND RUN on CPU; MPI BLOCKED)
+
+Repair mode on `257017c` (branch `claude/trusting-planck-vkt1xg`); ledger
+`docs/architecture/chui_mhd_implementation_pass17a1_status.md`. No solver, schema, config
+key or cap change.
+- Migration admission control: one preallocated `MPI_Alltoall` between matched stages
+  replaces seven exchanges with an allocating copy between them (M16-01); same for the
+  compact-DMO plan. Startup placement/compaction now has a matched agreement.
+  `parallel::MpiCommunicatorFault` is rethrown, never voted on.
+- Postcommit diagnostics (regrid, migration commit, rebalance decisions) are
+  non-authoritative; drops are counted (`ProfilerSession::droppedEventCount`,
+  `operational_report.json` `summary.dropped_event_count`).
+- Governor: borrowed transfers pin their lease (misuse terminates). The sidecar registry
+  structure is report-accounted, and retained bucket growth is moved into the baseline on
+  rejection. The regrid controller lease is an enforced envelope.
+- Evidence (this container): baseline unmodified tree, `ctest --preset test-cpu-debug -j4
+  --timeout 600`, 238 tests, 30 failed, 4 skipped. The two extra failures versus the
+  2026-12-20 report are environmental: `rsync` is missing, and `integration_configure_presets`
+  fails only under `-j4` load. Final tree: 239 tests (+ `integration_collective_regrid_transaction_serial`),
+  29 failed, 4 skipped; every failure is in the baseline set; `integration_pm_in_place_fft_layout`
+  times out depending on load. Targeted `unit_memory_governor`, `unit_profiling`,
+  `unit_simulation_state`, `unit_parallel_distributed_memory`, `unit_runtime_services`,
+  `integration_collective_regrid_transaction_serial` all PASS.
+- BLOCKED: every MPI/HDF5 preset and test, because `mpi.h`/`mpiexec`/HDF5 are not installed
+  and installation was not authorized. This includes `integration_migration_failure_boundaries_mpi_np{2,4}`
+  and `integration_collective_regrid_transaction_mpi_np{2,4}`. MPI branches were only
+  syntax-checked against a stub header.
+
 ## 2026-12-20 — cpu-only-debug compile break in bounded all-to-all transport repaired (BUILT AND RUN)
 
 - `src/parallel/distributed_memory_transport.cpp`, `exchangeStreamingAlltoallSpans`: the

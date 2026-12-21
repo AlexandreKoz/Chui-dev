@@ -1,3 +1,54 @@
+## 2026-12-21 — MHD Pass 17B: collective HDF5 failure boundaries, adaptive face-flux staging, always-agreed provider SHA, race-free fixture (BUILT AND RUN: HDF5 + MPI; PARTIAL)
+
+Ledgers: `docs/architecture/chui_mhd_implementation_pass17b_status.md` and the consolidated
+`docs/architecture/chui_mhd_implementation_pass17_status.md`.
+- M16-08 PARTIAL.
+  - Done: the face-flux collective writer agrees every HDF5 call: string and scalar
+    attributes (create, write, close), dataset create, parent-probe branch (a negative
+    `H5Lexists` is a failure), pieces, readback and closes.
+  - Done: staging is adaptive, governor-held, ≤ 8 MiB per rank, with a one-row minimum and
+    coherent irreducible rejection.
+  - Done: the collective snapshot's fapl preparation, `H5Fcreate`, `H5Fflush` and `H5Fclose`
+    statuses are agreed.
+  - Done: the provider SHA is agreed independent of `output_face_flux`.
+  - OPEN: per-operation agreement and fault fixture for the collective snapshot
+    header/particle sections; shrink the held lease to the agreed piece.
+- M16-09: the helper fixture race is FIXED and PASSES at np1–np4, with stress and concurrent
+  runs.
+  - OPEN: production-workflow fixtures (v26/v25/v27/v28, v7 face on/off, v6).
+  - `mhd_amr_mpi_restarts:138` is numerical (Pass 23); `mhd_production_lifecycle` is MP02
+    memory. Neither is I/O; both are PRE-EXISTING.
+- Evidence:
+  - `test-hdf5-debug`: 257 tests, 30 failed, none new.
+  - `test-mpi-hdf5-fftw-debug`: 441 tests, 48 failed, none new; 2 fixed.
+
+## 2026-12-21 — MHD Pass 17A2: bounded migration stream, exact pure-migration proof, governed directed proof, measured cost hooks (BUILT, CPU RUN; MPI BLOCKED)
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass17a2_status.md`.
+- M16-02 PARTIAL.
+  - Done: the sender streams digest-checked byte ranges straight from native records (no per-peer encoded image; one reserved wire buffer per peer). The receiver rejects duplicate, missing, overlong, reordered, spliced and corrupt fragments before decode (fragment wire v2, transient only).
+  - OPEN: decoding sections directly into preadmitted candidate lanes; removing the native record populations and the one-record inbound assembly; tightening admission's obsolete outbound-image budget.
+- M16-03 PARTIAL.
+  - Done: the directed AMR proof is governor-admitted and headroom-sized; its remote keys are `kCommunication`.
+  - OPEN: joint preadmission of the full physical live set; geometry-assurance gather and directory bounding.
+- M16-04 PARTIAL.
+  - Done: an exact global stable-ID bijection plus per-record field coverage (particles, gas cells, patches, magnetic face records) and provider identity, mandatory for magnetized migration candidates.
+  - OPEN: regrid parent-boundary flux and G07 ≤1e-9; scheduler, radiation and species coverage inside the proof; the non-magnetized path is still debug-gated.
+- M16-07 hooks IMPLEMENTED. Measured, rank-agreed MHD stage factors, with a labelled uncalibrated cold start. Calibration and smoothing remain Pass 25.
+- NOT ADDED: real-driver 2/4-rank migration/regrid fault fixtures, because no MPI is available to validate them. The stream fault points `migration_stream_send` and `migration_stream_receive` exist for them.
+- D20-05 still BLOCKED on the owner unit decision.
+
+## 2026-12-21 — MHD Pass 17A1: distributed failure boundaries and candidate publication (BUILT, CPU RUN; MPI BLOCKED)
+
+Ledger: `docs/architecture/chui_mhd_implementation_pass17a1_status.md`.
+- M16-01 IMPLEMENTED_UNVALIDATED. Migration admission (generic and compact-DMO) now uses one preallocated control exchange between matched stages, and startup placement has a matched agreement. `MpiCommunicatorFault` is never voted on. Driver-level fixture `integration_migration_failure_boundaries_mpi_np{2,4}` is NOT_RUN: no MPI in the validation container.
+- M16-05 PARTIAL. Postcommit regrid/migration diagnostics are non-authoritative, with a saturating dropped-event counter. Still open:
+  - the legacy non-magnetic `reconcileBaselineOwnedAndRelease` after the in-place commit;
+  - per-callback audit of nested regrid stages (MHD acceptance, radiation remap, RMHD);
+  - the geometry-assurance root gather allocation seam (17A2/M16-03).
+- M16-06 (transaction scope) IMPLEMENTED_UNVALIDATED. Borrowed transfers are pinned. Registry structure is measured and bounded, and retained bucket growth is accounted on rejection. The controller lease is an enforced envelope. Migration record/proof capacity estimates are 17A2.
+- D20-05 still BLOCKED on the owner unit decision; the touched proofs keep `box_size_*_mpc_comoving`.
+
 ## Stabilization campaign II — 2026-12-08 (BUILT AND RUN)
 
 The remaining failures are classified in

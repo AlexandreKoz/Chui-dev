@@ -531,6 +531,55 @@ void testPreparedBaselineTransferRetainsUnusedLease() {
   assert(governor.snapshot().committed_bytes == 0U && pool.usedBytes() == 55U);
 }
 
+// Pass 17A1 (M16-06): a borrowed transfer pins its lease for the token's
+// whole life. Double borrowing and reconciliation of a pinned lease are
+// refused without changing accounting; cancellation (destroying an
+// unpublished token, also a moved-from token) unpins and returns nothing;
+// publish unpins and moves only the net growth. (Move/release/destroy of a
+// pinned lease terminate by contract; not exercised in-process.)
+void testBorrowedTransferPinsLeaseLifetime() {
+  cosmosim::core::ProcessLocalNodeMemoryPool pool(200U);
+  MemoryGovernor governor(MemoryGovernorPolicy{.hard_limit_bytes = 400U});
+  governor.attachNodePool(&pool);
+  governor.setBaselineOwnedBytes(50U);
+  auto lease = governor.reserve(MemoryClass::kPhaseResident, 30U, "test.pinned");
+  lease.commit();
+  assert(!lease.pinnedByPreparedTransfer());
+  {
+    auto token = governor.prepareBaselineTransfer(70U, lease);
+    assert(lease.pinnedByPreparedTransfer());
+    bool double_borrow_refused = false;
+    try {
+      (void)governor.prepareBaselineTransfer(60U, lease);
+    } catch (const std::logic_error&) {
+      double_borrow_refused = true;
+    }
+    assert(double_borrow_refused && lease.pinnedByPreparedTransfer());
+    bool reconcile_refused = false;
+    try {
+      lease.reconcileBaselineOwnedAndRelease(80U);
+    } catch (const std::logic_error&) {
+      reconcile_refused = true;
+    }
+    assert(reconcile_refused && lease.committed() && lease.bytes() == 30U);
+    auto moved = std::move(token);  // the pin follows the live token
+    assert(lease.pinnedByPreparedTransfer());
+  }
+  // Cancelled: nothing transferred, nothing released, pin gone.
+  assert(!lease.pinnedByPreparedTransfer() && lease.bytes() == 30U);
+  assert(governor.snapshot().baseline_owned_bytes == 50U);
+  assert(governor.snapshot().committed_bytes == 30U && pool.usedBytes() == 80U);
+  {
+    auto token = governor.prepareBaselineTransfer(70U, lease);
+    token.publish();
+    assert(!lease.pinnedByPreparedTransfer());
+  }
+  assert(lease.bytes() == 10U && governor.snapshot().baseline_owned_bytes == 70U);
+  assert(pool.usedBytes() == 80U);
+  lease.release();
+  assert(governor.snapshot().committed_bytes == 0U && pool.usedBytes() == 70U);
+}
+
 int main() {
   testUnlimitedBudgetAccounting();
   testAdmissionBoundariesAndZeroByteReservation();
@@ -548,5 +597,6 @@ int main() {
   testConcurrentControlPlaneReservations();
   testValidatedBaselinePublicationIsTwoPhase();
   testPreparedBaselineTransferRetainsUnusedLease();
+  testBorrowedTransferPinsLeaseLifetime();
   return 0;
 }
