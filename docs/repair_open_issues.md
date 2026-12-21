@@ -1,3 +1,22 @@
+## 2026-12-21 — MHD Pass 19 gap closure after adversarial audit (OPEN / BLOCKED)
+
+See `docs/architecture/chui_mhd_implementation_pass19_status.md` §12 (uncommitted on top of `0d9f692`).
+- **BLOCKED (Pass 21).** Whole-patch composition MHD exceeds MP02 (512 B/active cell) at any patch size
+  (fitted asymptote about 536 B/cell; non-ideal 32×24×24 is already 542 B/cell without the lane).
+  `integration_mhd_composition_production_path` passes all cases only with the admission locally
+  bypassed; the committed test reports BLOCKED and exits 77 (Skipped).
+- **OPEN.** Multi-rank `table` + composition is now refused (`MHD_UNSUPPORTED_PHYSICS`) until the
+  distributed completion is fixture-verified. Multi-rank constant coefficients + composition stays
+  admitted and is unverified.
+- **OPEN.** The AMR temperature mirror lags the post-transport mu by one sweep (the mu cache itself is
+  refreshed). Migration, AMR new rows and restart leave mu = NaN until the next chemistry commit.
+- **OPEN (pre-existing).** `unit_composition_transport:129`, `unit_hydro_shadow_c04_final:282`,
+  `unit_thermochemistry_backends:145`; `integration_mhd_amr_mpi_restarts:138` (Pass 23 prolongation
+  energy); `integration_mhd_level_stepper_mpi_1_rank` and `integration_mhd_production_lifecycle` (MP02).
+- **OPEN (exposed).** `integration_hydro_shadow_c04_workflow_strang` now fails at snapshot validation
+  ("non-positive value in Masses"), identically at `0d9f692`; at `329e3b4` it aborted earlier at `scaleRow`.
+- **NOT_RUN.** N06 variable-coefficient manufactured order (needs Pass 23).
+
 ## 2026-12-21 — MHD Pass 19: stage-local composition/mu remaining gaps (OPEN / PARTIAL)
 
 See `docs/architecture/chui_mhd_implementation_pass19_status.md` §7.2 and §10. M07-09 is closed at source

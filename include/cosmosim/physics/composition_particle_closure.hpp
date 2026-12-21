@@ -104,6 +104,16 @@ class CompositionParticleClosure {
   [[nodiscard]] double laneWeight(std::size_t lane, std::uint8_t chemistry_tag) const noexcept;
   [[nodiscard]] bool rowTagged() const noexcept { return m_row_tagged; }
 
+  // Re-derive the DERIVED mean_molecular_weight cache (amu) of `rows` (all
+  // rows when empty) from the committed lanes after a composition commit:
+  // M_c / P for stored-species closures (NaN for a row whose closure is
+  // invalid), the model constant for kAnalyticConstant. Returns false and
+  // leaves the cache untouched for kinds without a lane closure
+  // (equilibrium_primordial: the next chemistry commit re-derives it; no
+  // composition) or when the sidecar layout does not match.
+  bool refreshMeanMolecularWeight(core::GasCompositionSidecar& sidecar,
+                                  std::span<const std::uint32_t> rows = {}) const noexcept;
+
  private:
   CompositionParticleClosureKind m_kind = CompositionParticleClosureKind::kReferenceNoComposition;
   std::string m_refusal;

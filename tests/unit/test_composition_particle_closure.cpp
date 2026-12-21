@@ -15,7 +15,8 @@
 //    scaleRow keeps its [0, 1] contract (1 + 2^-52 still throws);
 //  * CompositionFluxAccumulator: stage-base donors (M^(1) = M^n + D_A
 //    without a sidecar commit), accepted-mass strict validation, legacy
-//    gain beyond the band ledgered instead of terminating.
+//    gain beyond the band refused in validatePrepared (fail closed);
+//  * metal-ion ladder electrons and dust weights (gap G3).
 
 #include <cmath>
 #include <cstdint>
@@ -34,6 +35,7 @@
 #include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/physics/composition_particle_closure.hpp"
 #include "cosmosim/physics/composition_transport.hpp"
+#include "cosmosim/physics/metal_ion_network.hpp"
 
 namespace {
 
@@ -334,7 +336,7 @@ void testAccumulatorStageBaseAndLedger() {
   strict.prepare(state);  // validates (strict) against accepted mass
   CHUI_REQUIRE(state.cells.mass_code[0] == 1.0);
   const ph::CompositionTransportCommitReport report = strict.commit(state);
-  CHUI_REQUIRE(report.unreconciled_gain_rows == 0U);
+  CHUI_REQUIRE(report.roundoff_normalized_rows == 0U);
   CHUI_REQUIRE(close(sidecar.value(h, 0), 1.0 - dm, 1.0e-14));
   CHUI_REQUIRE(close(sidecar.value(h, 1), dm, 1.0e-14));
   // Strict mode rejects an accepted mass inconsistent with the transport.
@@ -346,28 +348,189 @@ void testAccumulatorStageBaseAndLedger() {
   bool rejected = false;
   try { wrong.prepare(state); } catch (const std::runtime_error&) { rejected = true; }
   CHUI_REQUIRE(rejected);
-  // Legacy (non-strict) commit with hydro mass created beyond the band
-  // (density floor): no termination, no fabricated composition, ledgered.
+  // Legacy (non-strict) accepted mass created beyond the band (density
+  // floor): refused by validatePrepared() BEFORE any mutation (fail closed),
+  // never fabricated into composition and never reaching the noexcept commit.
   const double h0 = sidecar.value(h, 0);
+  const double he0 = sidecar.value(he, 0);
+  state.cells.mass_code[1] = sidecar.value(h, 1) + sidecar.value(he, 1);  // row 1 consistent
+  state.cells.mass_code[0] = 2.0 * (h0 + he0);
   ph::CompositionFluxAccumulator legacy(state);
-  legacy.prepare(state);  // no records: zero delta
-  state.cells.mass_code[0] = 2.0 * (sidecar.value(h, 0) + sidecar.value(he, 0));
-  const ph::CompositionTransportCommitReport ledger = legacy.commit(state);
-  CHUI_REQUIRE(ledger.unreconciled_gain_rows >= 1U);
-  CHUI_REQUIRE(ledger.unreconciled_gain_mass_code > 0.0);
-  CHUI_REQUIRE(sidecar.value(h, 0) == h0);
+  bool legacy_rejected = false;
+  try { legacy.prepare(state); } catch (const std::runtime_error&) { legacy_rejected = true; }
+  CHUI_REQUIRE(legacy_rejected);
+  CHUI_REQUIRE(sidecar.value(h, 0) == h0 && sidecar.value(he, 0) == he0);
   // Round-off gain inside the band (the historical unit_amr_production_regrid
-  // abort, factor 1 + 2^-52): normalized, no throw.
+  // abort, factor 1 + 2^-52): normalized, no throw, ledgered as a gain.
+  const double comp0 = h0 + he0;
+  state.cells.mass_code[0] = comp0 * 1.0000000000000002;
   ph::CompositionFluxAccumulator roundoff(state);
   roundoff.prepare(state);
-  const double comp0 = sidecar.value(h, 0) + sidecar.value(he, 0);
-  state.cells.mass_code[0] = comp0 * 1.0000000000000002;
   const ph::CompositionTransportCommitReport normalized = roundoff.commit(state);
-  CHUI_REQUIRE(normalized.unreconciled_gain_rows == 0U);
+  CHUI_REQUIRE(normalized.roundoff_normalized_rows == 1U);
+  CHUI_REQUIRE(normalized.roundoff_normalized_mass_code > 0.0 && normalized.withdrawn_mass_code == 0.0);
   CHUI_REQUIRE(close(sidecar.value(h, 0) + sidecar.value(he, 0), state.cells.mass_code[0], 1.0e-15));
 }
 
+// Legacy withdrawal / round-off gain on a hybrid row: one factor per row, so
+// species/element ratios (ionization fraction, charge per unit mass) and the
+// particle-closure mu are invariant; the signed species change is recorded.
+void testReconciliationKeepsSpeciesRatios() {
+  const core::PhysicsConfig physics = physicsFor(core::ThermochemistryBackendMode::kFixedHybrid);
+  const ph::CompositionLayout layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(physics));
+  core::SimulationState state = makeState(1, layout);
+  auto& sidecar = state.gas_composition;
+  (void)fillLightRow(sidecar, layout, 0, 1.0);
+  const ph::CompositionParticleClosure closure = ph::CompositionParticleClosure::makeFromConfig(physics);
+  const auto composition_mass = [&]() {
+    const auto& d = sidecar.descriptor();
+    double m = 0.0;
+    for (std::uint32_t l = 0; l < d.element_lane_count; ++l) m += sidecar.value(d.element_lane_begin + l, 0);
+    for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) m += sidecar.value(d.dust_lane_begin + l, 0);
+    return m;
+  };
+  const auto species_mass = [&]() {
+    const auto& d = sidecar.descriptor();
+    double m = 0.0;
+    for (std::uint32_t l = 0; l < d.species_lane_count; ++l) m += sidecar.value(d.species_lane_begin + l, 0);
+    return m;
+  };
+  const std::uint32_t hii = layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHII));
+  const std::uint32_t h = layout.elementLane(ChemicalElement::kH);
+  const ph::CompositionParticleSample before = closure.sample(sidecar, 0);
+  CHUI_REQUIRE(before.valid);
+  const double ratio_before = sidecar.value(hii, 0) / sidecar.value(h, 0);
+  const double comp1 = composition_mass();
+  const double species1 = species_mass();
+  state.cells.mass_code[0] = 0.5 * comp1;
+  ph::CompositionFluxAccumulator withdrawal(state);
+  withdrawal.prepare(state);
+  const ph::CompositionTransportCommitReport withdrawn = withdrawal.commit(state);
+  CHUI_REQUIRE(withdrawn.roundoff_normalized_rows == 0U);
+  CHUI_REQUIRE(close(withdrawn.withdrawn_mass_code, -0.5 * comp1, 1.0e-14));
+  CHUI_REQUIRE(close(withdrawn.reconciled_species_mass_code, -0.5 * species1, 1.0e-14));
+  CHUI_REQUIRE(close(sidecar.value(hii, 0) / sidecar.value(h, 0), ratio_before, 1.0e-14));
+  const ph::CompositionParticleSample after = closure.sample(sidecar, 0);
+  const double mu_before = before.composition_mass_code / before.particle_content_code;
+  const double mu_after = after.composition_mass_code / after.particle_content_code;
+  CHUI_REQUIRE(close(mu_after, mu_before, 1.0e-14));
+  CHUI_REQUIRE(close(after.electron_content_code / after.composition_mass_code,
+                     before.electron_content_code / before.composition_mass_code, 1.0e-14));
+}
+
 }  // namespace
+
+// Pass 19 gap G3: metal-ion ladders and dust. With C and O ladders, stage k
+// of element X donates k electrons per nucleus (k M_k / A_X); the C+ species
+// electron is owned by the carbon ladder (its lane weight drops to zero);
+// dust lanes add composition mass but no particles.
+void testLadderAndDustWeights() {
+  core::PhysicsConfig physics = physicsFor(core::ThermochemistryBackendMode::kFixedDetailed);
+  physics.chemistry_metal_ion_elements = "C,O";
+  physics.dust_model = core::DustModelConfig::kTwoReservoirV1;
+  const ph::CompositionLayout layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(physics));
+  CHUI_REQUIRE(layout.descriptor().dust_lane_count == 2U);
+  core::SimulationState state = makeState(1, layout);
+  auto& sidecar = state.gas_composition;
+  const ph::CompositionParticleClosure closure = ph::CompositionParticleClosure::makeFromConfig(physics);
+  CHUI_REQUIRE(closure.kind() == ph::CompositionParticleClosureKind::kStoredSpecies);
+  CHUI_REQUIRE(closure.matchesLayout(sidecar.descriptor()));
+  const RowOracle light = fillLightRow(sidecar, layout, 0, 1.0);
+  const double a_c = elementMass(ChemicalElement::kC);
+  const double a_o = elementMass(ChemicalElement::kO);
+  const double old_c = 1.0e-3 * static_cast<double>(static_cast<int>(ChemicalElement::kC));
+  const double old_o = 1.0e-3 * static_cast<double>(static_cast<int>(ChemicalElement::kO));
+  const double n_c = 3.0e-4;
+  const double n_o = 5.0e-4;
+  const double n_co = 0.5e-4;
+  sidecar.setValue(layout.elementLane(ChemicalElement::kC), 0, n_c * a_c);
+  sidecar.setValue(layout.elementLane(ChemicalElement::kO), 0, n_o * a_o);
+  sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCO)), 0,
+                   n_co * speciesMass(ChemicalSpecies::kCO));
+  const std::uint32_t cii = layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII));
+  sidecar.setValue(cii, 0, 1.0e-4 * speciesMass(ChemicalSpecies::kCII));
+  // Ladder stage masses (nuclei mass per stage): C stages 0..2, O stage 3.
+  const ph::MetalIonElementSet ions = ph::MetalIonElementSet::parse("C,O");
+  const std::size_t c_offset = ions.stageOffset(ph::MetalIonElement::kC);
+  const std::size_t o_offset = ions.stageOffset(ph::MetalIonElement::kO);
+  const double c_stage[3] = {1.0e-4 * a_c, 1.5e-4 * a_c, 0.5e-4 * a_c};
+  for (std::size_t k = 0; k < 3; ++k) sidecar.setValue(layout.ionStageLane(c_offset + k), 0, c_stage[k]);
+  sidecar.setValue(layout.ionStageLane(o_offset + 0), 0, 4.0e-4 * a_o);
+  sidecar.setValue(layout.ionStageLane(o_offset + 3), 0, 1.0e-4 * a_o);
+  const double dust_silicate = 2.0e-3;
+  const double dust_carbon = 1.0e-3;
+  sidecar.setValue(layout.dustLane(0), 0, dust_silicate);
+  sidecar.setValue(layout.dustLane(1), 0, dust_carbon);
+  // Independent census: nuclei (CO counted once), ladder electrons, no C+
+  // species electron, no dust particles.
+  const double ladder_electrons = (1.0 * c_stage[1] + 2.0 * c_stage[2]) / a_c + 3.0 * 1.0e-4;
+  const double expected_particles =
+      light.particles - old_c / a_c - old_o / a_o + (n_c + n_o - n_co) + ladder_electrons;
+  const double expected_mass = light.mass - old_c - old_o + n_c * a_c + n_o * a_o + dust_silicate + dust_carbon;
+  const ph::CompositionParticleSample sample = closure.sample(sidecar, 0);
+  CHUI_REQUIRE(sample.valid);
+  CHUI_REQUIRE(close(sample.composition_mass_code, expected_mass, 1.0e-13));
+  CHUI_REQUIRE(close(sample.particle_content_code, expected_particles, 1.0e-12));
+  // Lane weights: dust 0, C+ 0 (ladder-owned), O stage 3 carries 3 / A_O.
+  CHUI_REQUIRE(closure.laneWeight(layout.dustLane(0), 0U) == 0.0);
+  CHUI_REQUIRE(closure.laneWeight(layout.dustLane(1), 0U) == 0.0);
+  CHUI_REQUIRE(closure.laneWeight(cii, 0U) == 0.0);
+  CHUI_REQUIRE(close(closure.laneWeight(layout.ionStageLane(o_offset + 3), 0U), 3.0 / a_o, 1.0e-15));
+  CHUI_REQUIRE(closure.laneWeight(layout.ionStageLane(c_offset + 0), 0U) == 0.0);
+  // Moving C+ species mass changes nothing (ladder ownership); moving dust
+  // mass changes M_c but not P.
+  sidecar.setValue(cii, 0, 2.0e-4 * speciesMass(ChemicalSpecies::kCII));
+  sidecar.addValue(layout.dustLane(0), 0, 1.0e-3);
+  const ph::CompositionParticleSample moved = closure.sample(sidecar, 0);
+  CHUI_REQUIRE(moved.particle_content_code == sample.particle_content_code);
+  CHUI_REQUIRE(close(moved.composition_mass_code, expected_mass + 1.0e-3, 1.0e-13));
+  // Without ladders the same C+ mass DOES donate its electron.
+  core::PhysicsConfig no_ladder = physicsFor(core::ThermochemistryBackendMode::kFixedDetailed);
+  const ph::CompositionLayout plain = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(no_ladder));
+  const ph::CompositionParticleClosure plain_closure = ph::CompositionParticleClosure::makeFromConfig(no_ladder);
+  CHUI_REQUIRE(close(plain_closure.laneWeight(plain.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII)), 0U),
+                     1.0 / speciesMass(ChemicalSpecies::kCII), 1.0e-15));
+}
+
+// Pass 19 gap G5: the derived mu cache is re-derived from the committed
+// lanes (stored species: M_c / P; analytic: the constant; equilibrium:
+// untouched, re-derived by the next chemistry commit).
+void testMeanMolecularWeightRefresh() {
+  const core::PhysicsConfig physics = physicsFor(core::ThermochemistryBackendMode::kFixedHybrid);
+  const ph::CompositionLayout layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(physics));
+  core::SimulationState state = makeState(3, layout);
+  auto& sidecar = state.gas_composition;
+  const auto closure = ph::CompositionParticleClosure::makeFromConfig(physics);
+  const RowOracle r0 = fillLightRow(sidecar, layout, 0, 1.0);
+  (void)fillLightRow(sidecar, layout, 1, 0.5);
+  sidecar.addValue(layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHII)), 1, 0.05);
+  sidecar.addValue(layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHI)), 1, -0.05);
+  // Row 2 is emptied: invalid closure -> NaN, never a stale or default mu.
+  for (std::size_t l = 0; l < sidecar.laneCount(); ++l) sidecar.setValue(l, 2, 0.0);
+  for (std::size_t row = 0; row < 3; ++row) sidecar.mean_molecular_weight[row] = 7.0;
+  const std::uint32_t only_row0[] = {0U};
+  CHUI_REQUIRE(closure.refreshMeanMolecularWeight(sidecar, only_row0));
+  CHUI_REQUIRE(close(sidecar.mean_molecular_weight[0], r0.mass / r0.particles, 1.0e-13));
+  CHUI_REQUIRE(sidecar.mean_molecular_weight[1] == 7.0);
+  CHUI_REQUIRE(closure.refreshMeanMolecularWeight(sidecar));
+  const ph::CompositionParticleSample s1 = closure.sample(sidecar, 1);
+  CHUI_REQUIRE(sidecar.mean_molecular_weight[1] == s1.composition_mass_code / s1.particle_content_code);
+  CHUI_REQUIRE(sidecar.mean_molecular_weight[1] != sidecar.mean_molecular_weight[0]);
+  CHUI_REQUIRE(std::isnan(sidecar.mean_molecular_weight[2]));
+  // A closure of another layout refuses and leaves the cache untouched.
+  const auto other = ph::CompositionParticleClosure::makeFromConfig(
+      physicsFor(core::ThermochemistryBackendMode::kFixedDetailed));
+  sidecar.mean_molecular_weight[0] = 7.0;
+  CHUI_REQUIRE(!other.refreshMeanMolecularWeight(sidecar));
+  CHUI_REQUIRE(sidecar.mean_molecular_weight[0] == 7.0);
+  // equilibrium_primordial: no lane closure; untouched.
+  const core::PhysicsConfig eq = physicsFor(core::ThermochemistryBackendMode::kEquilibriumPrimordial);
+  const ph::CompositionLayout eq_layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(eq));
+  core::SimulationState eq_state = makeState(1, eq_layout);
+  eq_state.gas_composition.mean_molecular_weight[0] = 1.1;
+  CHUI_REQUIRE(!ph::CompositionParticleClosure::makeFromConfig(eq).refreshMeanMolecularWeight(eq_state.gas_composition));
+  CHUI_REQUIRE(eq_state.gas_composition.mean_molecular_weight[0] == 1.1);
+}
 
 int main() {
   // cosmosim_physics references hydro symbols without a declared link edge
@@ -378,5 +541,8 @@ int main() {
   testKindsAndTemperature();
   testRoundoffNormalization();
   testAccumulatorStageBaseAndLedger();
+  testReconciliationKeepsSpeciesRatios();
+  testLadderAndDustWeights();
+  testMeanMolecularWeightRefresh();
   return 0;
 }

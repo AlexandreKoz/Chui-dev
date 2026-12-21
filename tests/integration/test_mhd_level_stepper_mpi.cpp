@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -18,8 +20,10 @@
 #include "../support/test_require.hpp"
 #include "../unit/mhd/mhd_test_fixtures.hpp"
 #include "workflows/internal/mhd_runtime_bridge.hpp"
+#include "cosmosim/core/units.hpp"
 #include "cosmosim/mhd/mhd_initial_conditions.hpp"
 #include "cosmosim/mhd/mhd_level_stepper.hpp"
+#include "cosmosim/mhd/mhd_transport.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 
 namespace {
@@ -67,7 +71,8 @@ struct Row {
   std::vector<MhdGasStateSoa> gas;
   std::vector<MhdFaceFluxStorage> faces;
 
-  explicit Row(std::array<std::int32_t, 4> owners, bool mixed = false) {
+  // `current` adds B_y = a sin(2 pi x) (from A_z) so Ohmic diffusion acts.
+  explicit Row(std::array<std::int32_t, 4> owners, bool mixed = false, bool current = false) {
     if (mixed) {
       domain.cells = {80, 24, 24};
       // The level-1 leaf covers base cells [32,48), with one coarse leaf
@@ -97,7 +102,13 @@ struct Row {
       g.origin_x_comoving = static_cast<double>(spec.origin[0]) * g.dx_comoving;
       gas.emplace_back(g.cellCount());
       faces.emplace_back(g);
-      (void)seedFaceFlux(g, {0.1, 0.05, 0.02}, {}, faces[p].fluxX(), faces[p].fluxY(),
+      MhdEdgePotential potential{};
+      if (current) {
+        potential = [](MhdAxis axis, std::array<double, 3> start, double length) {
+          return axis == MhdAxis::kZ ? 0.2 * std::cos(k_two_pi * start[0]) / k_two_pi * length : 0.0;
+        };
+      }
+      (void)seedFaceFlux(g, {0.1, 0.05, 0.02}, potential, faces[p].fluxX(), faces[p].fluxY(),
                          faces[p].fluxZ());
       for (std::size_t k = 0; k < g.nz; ++k) {
         for (std::size_t j = 0; j < g.ny; ++j) {
@@ -359,6 +370,171 @@ void testRefusalAndRetry(const MpiContext& mpi, MpiMhdHaloTransport& transport) 
              "epoch mismatch failed to reject collectively");
 }
 
+// Pass 19 gap G3: real-MPI particle-closure lane. A temperature-dependent
+// Ohmic provider (eta proportional to T) makes the per-cell closure mu enter
+// the induction update; patches alternate between two compositions so every
+// rank boundary (and, in the mixed row, the coarse/fine interface) carries
+// the closure through the halo. Owned leaves must match a serial lane run.
+class TemperatureOhmicProvider final : public MhdCoefficientProvider {
+ public:
+  [[nodiscard]] MhdCoefficientProviderKind kind() const noexcept override {
+    return MhdCoefficientProviderKind::kConstant;
+  }
+  [[nodiscard]] std::string provenanceId() const override { return "test_temperature_ohmic"; }
+  void validateAdmission() const override {}
+  [[nodiscard]] MhdTransportCoefficients evaluate(std::size_t,
+                                                  const MhdCellPhysicalProperties& p) const override {
+    MhdTransportCoefficients c{};
+    c.eta_ohmic_phys_cgs = 1.0e-3 * p.temperature_k / m_reference_temperature_k;
+    c.valid = true;
+    return c;
+  }
+  double m_reference_temperature_k = 1.0;
+};
+
+cosmosim::core::UnitSystem cgsUnits() {
+  cosmosim::core::UnitSystem units{};
+  units.length_unit = "cm";
+  units.mass_unit = "g";
+  units.velocity_unit = "cm/s";
+  units.length_si_per_code = 1.0e-2;
+  units.mass_si_per_code = 1.0e-3;
+  units.velocity_si_per_code = 1.0e-2;
+  return units;
+}
+
+struct LaneFixture {
+  cosmosim::core::UnitSystem units = cgsUnits();
+  TemperatureOhmicProvider provider;
+  MhdPhysicalPropertyModel properties{};
+  std::unique_ptr<MhdNonIdealRateOperator> rate;
+  LaneFixture() {
+    // T of the mean state (rho = 1, p = 0.6) at mu = 1 amu, so eta ~ 1e-3.
+    provider.m_reference_temperature_k = 1.66053906660e-24 * 0.6 / 1.380649e-16;
+    properties.units = &units;
+    properties.mean_molecular_weight = 0.6;
+    rate = std::make_unique<MhdNonIdealRateOperator>(&provider, properties, MhdStiffnessLimits{},
+                                                     true, false, false);
+  }
+};
+
+// Patch 200 + 2k: mu = 0.6 amu (P = 1, M_c = 0.6); odd ids: mu = 1.25 amu.
+MhdLevelAdvanceOptions laneOptions(const LaneFixture& f, MhdLevelStepper& stepper, bool lane) {
+  MhdLevelAdvanceOptions options{};
+  options.nonideal = f.rate.get();
+  if (lane) {
+    options.particle_closure_start = [&stepper](std::size_t index, std::span<double> p,
+                                                std::span<double> m) {
+      const bool even = (stepper.binding(index).patch_id % 2U) == 0U;
+      std::fill(p.begin(), p.end(), even ? 1.0 : 0.8);
+      std::fill(m.begin(), m.end(), even ? 0.6 : 1.0);
+    };
+  }
+  return options;
+}
+
+void testClosureLane(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool mixed) {
+  const int rank = transport.rank();
+  const int world = transport.size();
+  if (world == 1) return;  // the serial lane run is the reference
+  const auto owners = ownersFor(world);
+  const LaneFixture f;
+  MhdLevelStepperConfig serial_config{};
+  serial_config.particle_closure_lane = true;
+  Row reference(owners, mixed, true);
+  MhdLevelStepper serial(MhdNumericsPolicy{}, reference.domain, reference.bindings(0, true), {},
+                         serial_config);
+  const auto serial_options = laneOptions(f, serial, true);
+  const double dt = 0.25 * serial.estimateStableTimeStep(
+      cosmosim::mhd::test::isolatedInterval(0.0, 1.0), serial_options);
+  const auto interval = cosmosim::mhd::test::isolatedInterval(0.0, dt);
+  CHUI_REQUIRE(serial.advance(interval, serial_options).accepted);
+
+  // Non-vacuity: the same interval with the frozen model mu differs.
+  Row frozen(owners, mixed, true);
+  MhdLevelStepper frozen_stepper(MhdNumericsPolicy{}, frozen.domain, frozen.bindings(0, true));
+  CHUI_REQUIRE(frozen_stepper.advance(interval, laneOptions(f, frozen_stepper, false)).accepted);
+  double lane_effect = 0.0;
+  for (std::size_t p = 0; p < reference.patches.size(); ++p) {
+    lane_effect = std::max(lane_effect, maxDifference(reference.leaf(p), frozen.leaf(p)));
+  }
+  requireAll(mpi, lane_effect > 1.0e-10, "closure lane has no effect on the induction update");
+  if (rank == 0) std::cout << "lane effect vs frozen mu: " << lane_effect << '\n';
+
+  MemoryGovernor governor(MemoryGovernorPolicy{.hard_limit_bytes = k_governor_limit});
+  {
+    // MP02 admission of the lane + non-ideal mode on these 32 x 24 x 24
+    // leaves: report the plan and whether the collective admission passes.
+    // Refusal is the documented whole-patch MP02 blocker (Pass 21), so the
+    // numerical comparison below runs on an unadmitted stepper.
+    Row row(owners, mixed, true);
+    auto config = configFor(transport, governor, k_small_budget);
+    config.particle_closure_lane = true;
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, row.domain, row.bindings(rank), row.remote(rank), config);
+    const auto options = laneOptions(f, stepper, true);
+    auto off_config = configFor(transport, governor, k_small_budget);
+    MhdLevelStepper off(MhdNumericsPolicy{}, row.domain, row.bindings(rank), row.remote(rank), off_config);
+    const auto plan_on = stepper.planMemory(options);
+    const auto plan_off = off.planMemory(laneOptions(f, off, false));
+    std::uint64_t cells = 0U;
+    for (std::size_t p = 0; p < row.patches.size(); ++p) {
+      if (row.patches[p].owner == rank) cells += row.faces[p].geometry().cellCount();
+    }
+    bool refused = false;
+    try {
+      stepper.admitMemory(governor, options);
+    } catch (const MhdError& error) {
+      refused = error.code() == MhdErrorCode::kMemoryBudgetExceeded;
+    }
+    requireAll(mpi, refused == (mpi.allreduceMaxUint64(refused ? 1U : 0U) != 0U),
+               "lane admission outcome differs between ranks");
+    if (rank == 0 && cells > 0U) {
+      const auto per_cell = [&](const MhdLevelMemoryPlan& plan) {
+        return static_cast<double>(plan.level_resident_bytes + plan.batch_scratch_bytes) /
+               static_cast<double>(cells);
+      };
+      std::cout << "lane MP02 (" << (mixed ? "mixed" : "uniform") << ", np" << world
+                << "): resident+scratch B/cell lane-off " << per_cell(plan_off) << ", lane-on "
+                << per_cell(plan_on) << ", admission " << (refused ? "REFUSED" : "ADMITTED") << '\n';
+    }
+  }
+  governor.setBaselineOwnedBytes(0U);
+  requireAll(mpi, governor.snapshot().accounted_bytes == 0U, "refused lane admission leaked coverage");
+  {
+    Row row(owners, mixed, true);
+    const Row before(owners, mixed, true);
+    auto config = configFor(transport, governor, k_small_budget);
+    config.require_memory_admission = false;
+    config.particle_closure_lane = true;
+    bool inject = false;
+    config.test_fault_injection = [&](std::string_view seam) {
+      if (inject && rank == 0 && seam == "exchange.halo.consume_later") {
+        throw std::runtime_error("injected lane halo failure");
+      }
+    };
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, row.domain, row.bindings(rank), row.remote(rank), config);
+    const auto options = laneOptions(f, stepper, true);
+    // A rank-local halo failure after earlier fragments rejects on every
+    // rank and leaves canonical state bitwise unchanged.
+    inject = true;
+    bool rejected = false;
+    try {
+      (void)stepper.advance(interval, options);
+    } catch (const MhdError&) {
+      rejected = true;
+    }
+    requireAll(mpi, rejected && localDifference(row, before, rank) == 0.0,
+               "lane halo failure changed canonical state or stranded a rank");
+    inject = false;
+    const auto result = stepper.advance(interval, options);
+    requireAll(mpi, result.accepted, "lane interval was not accepted after retry");
+    requireAll(mpi, localDifference(row, reference, rank) <= 1.0e-13,
+               "distributed lane owned-leaf difference from serial exceeds 1e-13");
+  }
+  governor.setBaselineOwnedBytes(0U);
+  requireAll(mpi, governor.snapshot().accounted_bytes == 0U, "lane stepper leaked reservations");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -373,6 +549,8 @@ int main(int argc, char** argv) {
       testBudgets(mpi, transport, false);
       testBudgets(mpi, transport, true);
       testRefusalAndRetry(mpi, transport);
+      testClosureLane(mpi, transport, false);
+      testClosureLane(mpi, transport, true);
     } catch (const std::exception& error) {
       std::cerr << "rank " << transport.rank() << ": " << error.what() << '\n';
       exit_code = 1;

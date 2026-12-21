@@ -1,7 +1,7 @@
 # CHUI MHD — Pass 18C1 status: distributed failure boundaries and transactional registry memory
 
-**Date:** 2026-12-21. Branch `claude/pensive-knuth-eech0b`; base `329e3b4`. Uncommitted worktree
-change, waiting for owner review (not committed or pushed).
+**Date:** 2026-12-21. Branch `claude/pensive-knuth-eech0b`; base `329e3b4`. Written as an uncommitted worktree
+change; later committed with 18C2/18C3/19 as `0d9f692` (PR #163) at the owner's request.
 
 **Scope:** R18-01 and R18-02 from the independent Pass 18 audit, plus the residual IDs M16-01/05/06,
 M07-01/02/08/11, M10-01/02/03/09 and M12-03/06, as far as they concern failure boundaries and

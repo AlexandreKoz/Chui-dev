@@ -1,6 +1,8 @@
 #include "cosmosim/physics/composition_particle_closure.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #include "cosmosim/physics/baryon_composition.hpp"
@@ -129,6 +131,32 @@ CompositionParticleClosure CompositionParticleClosure::make(
     closure.m_electron_detailed = closure.m_electron_hybrid;
   }
   return closure;
+}
+
+bool CompositionParticleClosure::refreshMeanMolecularWeight(core::GasCompositionSidecar& sidecar,
+                                                            std::span<const std::uint32_t> rows) const noexcept {
+  if (!sidecar.enabled() || !matchesLayout(sidecar.descriptor())) return false;
+  if (m_kind != CompositionParticleClosureKind::kStoredSpecies &&
+      m_kind != CompositionParticleClosureKind::kAnalyticConstant) {
+    return false;
+  }
+  const std::size_t count = std::min(sidecar.rowCount(), sidecar.mean_molecular_weight.size());
+  const auto refresh = [&](std::size_t row) {
+    if (row >= count) return;
+    double mu = m_constant_mu_amu;
+    if (m_kind == CompositionParticleClosureKind::kStoredSpecies) {
+      const CompositionParticleSample s = sample(sidecar, row);
+      mu = s.valid ? s.composition_mass_code / s.particle_content_code
+                   : std::numeric_limits<double>::quiet_NaN();
+    }
+    sidecar.mean_molecular_weight[row] = mu;
+  };
+  if (rows.empty()) {
+    for (std::size_t row = 0; row < count; ++row) refresh(row);
+  } else {
+    for (const std::uint32_t row : rows) refresh(row);
+  }
+  return true;
 }
 
 double CompositionParticleClosure::laneWeight(std::size_t lane, std::uint8_t chemistry_tag) const noexcept {

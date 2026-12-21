@@ -405,6 +405,16 @@ void MhdRuntimeBridge::setCompositionTransport(bool enabled) {
                "MHD_UNSUPPORTED_PHYSICS: composition transport requested but the configuration "
                "selects no Part-2 composition model");
       }
+      // Pass 19: the multi-rank stage-B donor path (remote donor responses on
+      // sidecar + D_A, deferred validation) has no production fixture yet;
+      // until it does, T-dependent coefficients with composition are refused
+      // on more than one rank (rank-invariant verdict).
+      if (m_mpi.isEnabled() && m_mpi.worldSize() > 1) {
+        fail("admission",
+             "MHD_UNSUPPORTED_PHYSICS: mhd_nonideal.coefficient_provider=table with an active gas "
+             "composition is admitted on a single rank only (distributed stage-consistent "
+             "composition closure not yet fixture-verified; Pass 19 ledger)");
+      }
     }
   }
   if (m_rate != nullptr && m_rate->properties().mean_molecular_weight != model_mu_proton_masses) {
@@ -1693,16 +1703,11 @@ void MhdRuntimeBridge::refreshMeanMolecularWeightCache(core::SimulationState& st
   // next chemistry commit re-derives it; the refresh then uses the Part-1
   // reference convention instead of a stale value).
   for (const LocalPatch& patch : m_patches) {
+    if (m_closure.refreshMeanMolecularWeight(sidecar, patch.rows)) continue;
     for (const std::uint32_t row : patch.rows) {
-      if (row >= sidecar.mean_molecular_weight.size()) continue;
-      double mu = std::numeric_limits<double>::quiet_NaN();
-      if (m_closure.kind() == physics::CompositionParticleClosureKind::kStoredSpecies) {
-        const physics::CompositionParticleSample sample = m_closure.sample(sidecar, row);
-        if (sample.valid) mu = sample.composition_mass_code / sample.particle_content_code;
-      } else if (m_closure.kind() == physics::CompositionParticleClosureKind::kAnalyticConstant) {
-        mu = m_closure.constantMeanMolecularWeightAmu();
+      if (row < sidecar.mean_molecular_weight.size()) {
+        sidecar.mean_molecular_weight[row] = std::numeric_limits<double>::quiet_NaN();
       }
-      sidecar.mean_molecular_weight[row] = mu;
     }
   }
 }

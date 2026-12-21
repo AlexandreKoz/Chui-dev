@@ -800,6 +800,7 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/amr_geometry_assurance.cpp
   src/workflows/internal/gravity_scratch_admission.cpp
   src/workflows/internal/mhd_runtime_bridge.cpp
+  src/workflows/internal/mhd_composition_attempt.cpp
   src/workflows/internal/collective_regrid_transaction.cpp
   src/workflows/internal/rt_bh_agn_bridge.cpp
   src/workflows/internal/gravity_force_endpoint.cpp
@@ -1468,6 +1469,16 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_integration_mhd_production_lifecycle PRIVATE cosmosim_all)
   add_test(NAME integration_mhd_production_lifecycle COMMAND test_integration_mhd_production_lifecycle)
   set_tests_properties(integration_mhd_production_lifecycle PROPERTIES SKIP_RETURN_CODE 77 LABELS "mhd;integration")
+
+  # Pass 19 (M07-09/M07-10): production composition owner through the bridge
+  # (table + cell-local mu lane, faults/retry, negative control, constant
+  # coefficient regression, equilibrium_primordial refusal). Single rank.
+  add_executable(test_integration_mhd_composition_production_path
+    tests/integration/test_mhd_composition_production_path.cpp)
+  target_include_directories(test_integration_mhd_composition_production_path PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(test_integration_mhd_composition_production_path PRIVATE cosmosim_all)
+  add_test(NAME integration_mhd_composition_production_path COMMAND test_integration_mhd_composition_production_path)
+  set_tests_properties(integration_mhd_composition_production_path PROPERTIES SKIP_RETURN_CODE 77 LABELS "mhd;integration")
 
   # Pass 04 (NOT_RUN): R-UCT face-consistent edge EMF (M03-08).
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
