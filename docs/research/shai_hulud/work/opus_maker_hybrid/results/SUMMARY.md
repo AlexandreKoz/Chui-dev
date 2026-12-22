@@ -17,6 +17,22 @@ Ratios causal hybrid / lean N-body on the same sample lattice (4 samples per cel
 | local | 512 | 2.5 | 2.24 | 3.46 | 1.001 | 1.015 | 0.999 | 3.385 | 0.07 | 0.663 (0.632-0.677, n=3) | 0.676 | FAIL |
 | local | 512 | 3.0 | 2.73 | 3.75 | 1.000 | 1.007 | 1.001 | 1.233 | 0.11 | 0.693 (0.680-0.707, n=3) | 0.700 | FAIL |
 
+## Runs made after the first verdict (addendum 1 and post hoc variants), ratios to N-body 1024 at t = 3
+
+| arm | x | p | density | force | released |
+|---|---|---|---|---|---|
+| local/pm256/v1tol0.0625_n256s4 | 2.12 | 1.76 | 1.000 | 1.013 | 0.54 |
+| local/pm256/v2tol0.0625_n256s4 | 2.21 | 1.94 | 1.000 | 1.013 | 0.61 |
+| local/pm256/v2tol0.25_n256s4 | 4.22 | 4.34 | 1.000 | 1.077 | 0.49 |
+| local/pm256/v2tol1.0_n256s4 | 6.88 | 10.42 | 1.002 | 1.147 | 0.28 |
+| stress/pm256/v1tol0.0625_n256s4 | 0.91 | 0.98 | 1.000 | 1.000 | 0.99 |
+| stress/pm256/v2tol0.0625_n256s4 | 0.90 | 0.97 | 1.000 | 1.000 | 0.99 |
+| stress/pm256/v2tol0.25_n256s4 | 0.83 | 1.01 | 1.000 | 0.999 | 0.91 |
+| stress/pm256/v2tol1.0_n256s4 | 0.83 | 1.24 | 1.000 | 0.999 | 0.85 |
+| web/pm256/causal_n256s4 | 2.05 | 2.88 | 1.000 | 1.006 | 0.99 |
+| web/pm256/nbody_N1024 | 1.00 | 1.00 | 1.000 | 1.000 | - |
+| web/pm256/sheet_n256s4 | 207.53 | 2125.00 | 4.083 | 14.884 | 0.00 |
+
 ## All arms at t = 3
 
 | arm | x_rms | p_rms | density | force | f(x,p) | released | state MB | wall s (median) | peak RSS MB | incr MB |

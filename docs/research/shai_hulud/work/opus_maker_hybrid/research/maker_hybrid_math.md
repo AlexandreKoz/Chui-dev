@@ -150,10 +150,14 @@ constant phase, and the defect η is the *whole* ripple, independent of the degr
 
 - η ≈ ripple for h ≥ Δ, a plateau; it falls only for h < Δ/2 (MEASURED: `force_ripple.json`; 1.2e-6, 1.6e-7, 2.0e-8 for local at
   PM 64, 128, 256 with n = n_g: third order in Δ, as the lemma says; n = 2n_g gains 2.8x, 4n_g 19x);
-- this explains Call 1's "n ≈ N_p/2 independent of spline degree": the sheet must resolve the mesh, not the flow;
+- this is consistent with Call 1's "n ≈ N_p/2 independent of spline degree": the sheet must resolve the mesh, not only the flow;
 - a smoother gather at equal force resolution removes it (`exp04 swap`): the early error of the local sheet drops 10x.
 
 The ripple is itself an artifact of the mesh force; the hybrid is being asked to reproduce it because the N-body reference contains it.
+
+*Does it decide the outcome?* Let Q = rms ripple defect / rms quadrature error of the N-body acceleration, from the IC formula alone (`exp04 criterion`). At PM 256² Q = 0.76, 11, 20 for
+stress, web, local; the measured x ratios are 0.83, 2.05, 6.1. The order and the failure for Q ≫ 1 are right (`web` was predicted in advance), but the predicted size for `web`
+(3 to 6) was wrong: Q ignores that a larger ripple also triggers earlier release, which stops the source in (★). As a complete explanation: CONJECTURE.
 
 ## 7. Cost law
 
@@ -204,7 +208,7 @@ orientation determinants (quadratic) and cell indices (chamber functions). C¹: 
 (`test_chamber_polynomial`: along a line inside a chamber a degree-11 fit is exact to round-off, a degree-10 fit is not.)
 
 *Explicit small instance.* One particle of mass 1 on a 1D grid, x = (j₀+t)Δ: ρ_j = Δ⁻¹B_3(t−(j−j₀)), φ = 𝒢ρ, a(t) = −Δ⁻¹Σφ_jB_3'(t−(j−j₀)): by symmetry of
-𝒢 this is −½ d/dt of the quadratic form ρᵀ𝒢ρ, a polynomial of degree 5 in t on (0,1) (the mesh self-force).
+𝒢 this is −½ d/dt of the quadratic form ρᵀ𝒢ρ (that is −dU/dx, U = ½Δρᵀ𝒢ρ), a polynomial of degree 5 in t on (0,1) (the mesh self-force).
 
 *Limits.* This is not a global polynomial system: the chamber changes about once per step per particle, the arrangement has O(N) hyperplanes, and
 the degree says nothing about stability. For part (b) the nodal force is a[μ](x_a), **not** −∂H/∂x_a / m_a: the hybrid's sheet part is a polynomial system but
@@ -216,5 +220,5 @@ reversible; no entropy or GENERIC structure is involved: the information lost at
 Lagrangian phase-space elements/sheets: Abel, Hahn & Kaehler 2012; Hahn & Angulo 2016 (adaptively refined phase-space element method, with refinement by
 deviation of tracers from the interpolant, the ancestor of the sentinels used here); Sousbie & Colombi 2016 (ColDICE). Hybrid sheet/N-body with release to
 particles in halos: Stücker, Hahn, Angulo & White 2020. L² stability of Vlasov–Poisson by optimal transport: Loeper 2006; mean-field limits with
-regularized kernels: Lazarovici & Pickl 2017. PM window functions: Hockney & Eastwood. References are cited from memory; the publisher sites are outside this
-session's network policy except where `alternative_release.md` says otherwise.
+regularized kernels: Lazarovici & Pickl 2017. PM window functions: Hockney & Eastwood. Verified on arXiv this session (title and abstract level): 1111.3944, 1501.01959,
+1509.07720, 1909.00008, math/0504140, 1502.04608, 1002.3162, astro-ph/0406617. Hockney & Eastwood is cited from memory.

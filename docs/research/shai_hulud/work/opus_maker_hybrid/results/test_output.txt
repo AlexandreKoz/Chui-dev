@@ -1,0 +1,69 @@
+# actual output, 2026-12-22, core source hash 029ebf48d9dfde80
+## python experiments/smoke.py
+......................................................                   [100%]
+54 passed in 6.59s
+stress: t = 3, released 1.00 in 35 events; rms distance to N-body: hybrid 2.9e-07, never-released sheet 1.5e-05; ledger (0, 65536); OK
+local: t = 3, released 0.67 in 27 events; rms distance to N-body: hybrid 7.1e-07, never-released sheet 5.0e-05; ledger (21504, 44032); OK
+smoke OK (6 s after tests)
+exit 0
+
+## python -m pytest -v tests
+tests/test_bounds.py::test_force_operator_is_lipschitz_in_label_l2[0-0.3-0.001] PASSED [  1%]
+tests/test_bounds.py::test_force_operator_is_lipschitz_in_label_l2[1-0.05-0.001] PASSED [  3%]
+tests/test_bounds.py::test_force_operator_is_lipschitz_in_label_l2[2-0.02-1e-05] PASSED [  5%]
+tests/test_bounds.py::test_force_operator_is_lipschitz_in_label_l2[3-0.3-0.03] PASSED [  7%]
+tests/test_bounds.py::test_force_ripple_symbol PASSED                    [  9%]
+tests/test_bounds.py::test_chamber_polynomial PASSED                     [ 11%]
+tests/test_carrier.py::test_prefilter_symbol_bound PASSED                [ 12%]
+tests/test_carrier.py::test_quintic_reproduction[0] PASSED               [ 14%]
+tests/test_carrier.py::test_quintic_reproduction[1] PASSED               [ 16%]
+tests/test_carrier.py::test_quintic_reproduction[2] PASSED               [ 18%]
+tests/test_carrier.py::test_quintic_reproduction[3] PASSED               [ 20%]
+tests/test_carrier.py::test_quintic_reproduction[4] PASSED               [ 22%]
+tests/test_carrier.py::test_quintic_reproduction[5] PASSED               [ 24%]
+tests/test_carrier.py::test_carrier_convergence_order PASSED             [ 25%]
+tests/test_carrier.py::test_locality_bitwise PASSED                      [ 27%]
+tests/test_carrier.py::test_kernels_match_frozen PASSED                  [ 29%]
+tests/test_carrier.py::test_lean_nbody_matches_frozen_nbody PASSED       [ 31%]
+tests/test_hybrid.py::test_all_release_is_the_particle_method PASSED     [ 33%]
+tests/test_hybrid.py::test_all_release_with_identical_atoms_reproduces_nbody_to_roundoff PASSED [ 35%]
+tests/test_hybrid.py::test_zero_release_and_noop_requests PASSED         [ 37%]
+tests/test_hybrid.py::test_partial_release_event_identities PASSED       [ 38%]
+tests/test_hybrid.py::test_repeated_and_foreign_requests PASSED          [ 40%]
+tests/test_hybrid.py::test_release_does_not_touch_retained_tiles PASSED  [ 42%]
+tests/test_hybrid.py::test_dead_geometry_is_unread PASSED                [ 44%]
+tests/test_hybrid.py::test_ghosts_carry_no_mass PASSED                   [ 46%]
+tests/test_hybrid.py::test_failure_injection_rolls_back[release-sampled] PASSED [ 48%]
+tests/test_hybrid.py::test_failure_injection_rolls_back[release-validated] PASSED [ 50%]
+tests/test_hybrid.py::test_failure_injection_rolls_back[refine-sampled] PASSED [ 51%]
+tests/test_hybrid.py::test_failure_injection_rolls_back[refine-validated] PASSED [ 53%]
+tests/test_hybrid.py::test_corrupted_sample_is_refused PASSED            [ 55%]
+tests/test_hybrid.py::test_budget_denial_leaves_state PASSED             [ 57%]
+tests/test_hybrid.py::test_restart_across_release_is_bitwise PASSED      [ 59%]
+tests/test_hybrid.py::test_release_order_is_deterministic PASSED         [ 61%]
+tests/test_hybrid.py::test_interface_after_evolution PASSED              [ 62%]
+tests/test_hybrid.py::test_refinement_ownership_and_invariance PASSED    [ 64%]
+tests/test_hybrid.py::test_refinement_needs_the_parent_carrier PASSED    [ 66%]
+tests/test_hybrid.py::test_common_field_solve_counts PASSED              [ 68%]
+tests/test_hybrid.py::test_against_frozen_sheet PASSED                   [ 70%]
+tests/test_packets.py::test_moments_and_certificate PASSED               [ 72%]
+tests/test_packets.py::test_exact_for_affine_sheet_states PASSED         [ 74%]
+tests/test_packets.py::test_affine_hamiltonian_exact_in_discrete_time PASSED [ 75%]
+tests/test_packets.py::test_deposit_equals_atoms_and_hessian_is_the_derivative PASSED [ 77%]
+tests/test_packets.py::test_packet_run_with_k1_is_nbody PASSED           [ 79%]
+tests/test_policy.py::test_policy_reads_state_only PASSED                [ 81%]
+tests/test_policy.py::test_policy_is_deterministic_and_restartable PASSED [ 83%]
+tests/test_policy.py::test_release_is_one_way PASSED                     [ 85%]
+tests/test_policy.py::test_budget_partial_release_takes_the_largest_defects PASSED [ 87%]
+tests/test_policy.py::test_look_ahead_is_second_order_drift PASSED       [ 88%]
+tests/test_policy.py::test_sentinel_measures_the_carrier_defect PASSED   [ 90%]
+tests/test_policy.py::test_time_to_caustic_and_folds PASSED              [ 92%]
+tests/test_policy.py::test_proximity_sees_folds_of_both_owners PASSED    [ 94%]
+tests/test_policy.py::test_scoring_labels[stress] PASSED                 [ 96%]
+tests/test_policy.py::test_scoring_labels[local] PASSED                  [ 98%]
+tests/test_policy.py::test_stream_count PASSED                           [100%]
+============================== 54 passed in 6.17s ==============================
+
+## frozen package regression suite (unchanged)
+.......................................................................  [100%]
+71 passed in 9.49s
