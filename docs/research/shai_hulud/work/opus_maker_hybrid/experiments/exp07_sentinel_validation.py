@@ -3,7 +3,7 @@ on the exact initial data and move in the run's OWN field.  Per tile: true rms /
 sentinel defect now, and the look-ahead value against the true defect 0.2 later.  A classical truncation monitor
 (sixth differences of the nodal displacement) is listed for contrast.
 
-usage: exp07_sentinel_validation.py IC N -> results/sentinel_<ic>_n<N>.json (PM 128)"""
+usage: exp07_sentinel_validation.py IC N [PHASE] -> results/sentinel_<ic>_n<N>.json (PM 128)"""
 import sys
 
 import numpy as np
@@ -14,6 +14,7 @@ from maker import policy as P
 from maker.hybrid import Hybrid
 from maker.ics import make_ic
 from maker.nbody import lattice_state
+from maker.sheet_level import SENT_CELLS
 
 NG, NS, DT = 128, 512, 0.01
 
@@ -33,9 +34,9 @@ def truncation_monitor(s):
     return out.reshape(s.nb, 8, s.nb, 8).max(axis=(1, 3)).ravel() * NG
 
 
-def main(icn, n):
+def main(icn, n, phase=0.5):
     ic, nt = make_ic(icn), n // 8
-    h, tr = Hybrid(ic, n, NG, NS // n), lattice_state(ic, NS, 0.5)
+    h, tr = Hybrid(ic, n, NG, NS // n, sent=[1 + phase, 6 - phase] if phase != 0.5 else SENT_CELLS), lattice_state(ic, NS, 0.5)
     rows, ahead = [], {}
     for k in range(1, 301):
         phi, kap = h.f.phi_pad.copy(), DT if h._lag else 0.5 * DT
@@ -61,8 +62,8 @@ def main(icn, n):
         if k % 50 == 0:
             print(icn, n, {a: (round(b, 3) if isinstance(b, float) and abs(b) > 1e-2 else b) for a, b in r.items() if not isinstance(b, list)},
                   [round(v, 2) for v in r["look_ahead_ratio_q05_50_95"]], flush=True)
-    common.save(f"sentinel_{icn}_n{n}.json", dict(meta=common.metadata(), ic=icn, ng=NG, n=n, n_side=NS, rows=rows))
+    common.save(f"sentinel_{icn}_n{n}" + ("" if phase == 0.5 else f"_phase{phase}") + ".json", dict(phase=phase, meta=common.metadata(), ic=icn, ng=NG, n=n, n_side=NS, rows=rows))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]))
+    main(sys.argv[1], int(sys.argv[2]), *(float(v) for v in sys.argv[3:]))

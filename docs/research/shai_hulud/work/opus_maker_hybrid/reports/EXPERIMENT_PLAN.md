@@ -83,3 +83,26 @@ at PM 128 and will be reported next to the verdict.
 - P5. `tight` buys p accuracy at a measurable cost.
 
 The original Gate B of Call 1 stays FAILED; this gate is a different, new gate.
+
+---
+
+# ADDENDUM 1 — a prediction for a second held-out IC (written after the first verdict, before any reference, sheet or hybrid run of `web`)
+
+First verdict: `stress` PASS, `local` FAIL on position accuracy. Post hoc analysis attributes the failure to the ripple of the PM
+force, which nodes spaced by h ≥ Δ cannot represent (Lemma 5). It suggests an a-priori number, computed from the IC formula alone:
+
+    Q = rms carrier defect of one PM acceleration / rms quadrature error of the N-body acceleration   (linear state at t = 1)
+        (`exp04_force_regularity.py criterion` -> results/ripple_criterion.json)
+
+| IC | Q at PM 128 / 256 / 512 | measured x_rms ratio hybrid/N-body |
+|---|---|---|
+| stress | 2.3 / 0.76 / 0.52 | 1.06 / 0.83 / 1.11 |
+| local | 66 / 20 / 5.9 | 13.6 / 6.1 / 2.7 |
+| **web** (unseen) | 39 / 11 / 2.9 | **predicted below** |
+
+`web`: random phases, all modes |k| <= 4, seed 2026, linear rms over-density 0.12 (only N-body runs at PM 128 were looked at, to check
+that it collapses: 72% multistream mass at t = 3). The policy is the frozen one, unchanged.
+
+**Prediction** (log-log interpolation of the `local` column in Q): x_rms ratio at PM 256, t = 3 about 4.4, accepted range 3 to 6.
+Hence **gate A fails** although the wall ratio is expected in 0.70 to 0.80. Density error ratio 1.00 ± 0.02.
+If instead A passes, the ripple explanation is refuted. Stage: `web` (N-body 1024, sheet, causal; PM 256; reference 4096²).

@@ -3,6 +3,8 @@
 "stress"  the frozen domain-wide three-mode collapse of Call 1 (calibration pattern);
 "local"   two compact anisotropic, off-grid over-densities in a nearly uniform box
           (held-out pattern, localized collapse).
+"web"     random-phase superposition of all modes |k| <= 4 (second held-out pattern, chosen after the first
+          verdict and before any sheet or hybrid run of it).
 """
 from __future__ import annotations
 
@@ -43,9 +45,38 @@ class LocalizedIC:
         return q + g, g.copy(), chi + 0.5 * np.sum(g * g, axis=-1)
 
 
+class WebIC:
+    """chi = sum_k A_k cos(2 pi k.q + theta_k) over half the modes with 1 <= |k| <= 4; A_k |k|^2 Rayleigh distributed with a
+    flat spectrum of the over-density, theta_k uniform, scaled to a linear rms over-density `rms` at t = 0."""
+
+    periods = np.zeros(2)
+
+    def __init__(self, seed=2026, rms=0.12):
+        rng = np.random.default_rng(seed)
+        ks = [(a, b) for a in range(0, 5) for b in range(-4, 5) if 0 < a * a + b * b <= 16 and (a > 0 or b > 0)]
+        self.k = np.array(ks, dtype=float)
+        d = rng.rayleigh(size=len(ks))
+        self.th = rng.uniform(0, 2 * np.pi, len(ks))
+        d *= rms / np.sqrt(0.5 * np.sum(d ** 2))
+        self.A = d / (4 * np.pi ** 2 * (self.k ** 2).sum(1))
+
+    def __call__(self, q):
+        chi, g0, g1 = 0.0, 0.0, 0.0
+        for (a, b), A, th in zip(self.k, self.A, self.th):
+            ph = 2 * np.pi * (a * q[..., 0] + b * q[..., 1]) + th
+            chi = chi + A * np.cos(ph)
+            s = 2 * np.pi * A * np.sin(ph)
+            g0 = g0 - a * s
+            g1 = g1 - b * s
+        g = np.stack([g0, g1], axis=-1)
+        return q + g, g.copy(), chi + 0.5 * np.sum(g * g, axis=-1)
+
+
 def make_ic(name):
     if name == "stress":
         return GrowingModeIC()
     if name == "local":
         return LocalizedIC()
+    if name == "web":
+        return WebIC()
     raise ValueError(name)

@@ -14,7 +14,7 @@ import numba
 import numpy as np
 
 from . import kernels as K
-from .sheet_level import NODE_OFFS, SENT_CELLS, dilate, eval_matrix
+from .sheet_level import NODE_OFFS, dilate, eval_matrix
 
 _FM = {"contract", "nsz"}
 
@@ -149,13 +149,13 @@ def predicted_defect(run, level, tau, now=False):
     """Sentinel defect [PM cells] of every active tile of a level at look-ahead tau (and, for diagnostics,
     at tau = 0 if `now`).  Look-ahead: one drift with the half-kicked momentum, x + tau (p + tau a / 2)."""
     s, ng = run.levels[level], run.f.ng
-    M = eval_matrix(SENT_CELLS)
+    M = eval_matrix(s.sent)
     out = np.empty((s.n_active, 2, 2, 2))
     res = []
     for tt in ((0.0, tau) if now else (tau,)):
         D, E = s.D.copy(), s.E.copy()
         K.push_nodes(run.f.phi_pad, D, s.tI, s.tJ, s.h, NODE_OFFS, 0.5 * tt, tt)
-        K.push_nodes(run.f.phi_pad, E, s.aI, s.aJ, s.h, SENT_CELLS, 0.5 * tt, tt)
+        K.push_nodes(run.f.phi_pad, E, s.aI, s.aJ, s.h, s.sent, 0.5 * tt, tt)
         tile_points(D[:, :2], s.nbr, s.taps, M, M, out)
         res.append(np.sqrt(((E[:, :2] - out) ** 2).sum(axis=1)).max(axis=(1, 2)) * ng)
     return res if now else res[0]

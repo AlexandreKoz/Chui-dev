@@ -50,7 +50,7 @@ def build(s):
         pol = FixedTime(p["fixed"])
     else:
         pol = frozen_causal(s["ng"], s["n"] * s["sub"], **p["causal"])
-    return Hybrid(ic, s["n"], s["ng"], s["sub"], policy=pol, max_level=s.get("max_level", 0))
+    return Hybrid(ic, s["n"], s["ng"], s["sub"], policy=pol, max_level=s.get("max_level", 0), **({"sent": s["sent"]} if "sent" in s else {}))
 
 
 def warmup(s):

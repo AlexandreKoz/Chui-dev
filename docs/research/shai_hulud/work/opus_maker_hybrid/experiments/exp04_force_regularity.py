@@ -7,7 +7,7 @@ part swap:   an intervention.  Force A: PM 128.  Force B: PM 256 whose Green fun
              ~ 2^3 to 2^4 smaller.  Same sample lattice (512), same nodes (128), same absolute tolerance,
              own N = 1024 reference for each force.
 
-usage: exp04_force_regularity.py ripple | swap IC"""
+usage: exp04_force_regularity.py ripple | criterion | swap IC [A|B]"""
 import sys
 
 import numpy as np
@@ -54,6 +54,49 @@ def ripple():
     common.save("force_ripple.json", out)
 
 
+def criterion():
+    """A-priori number  Q = (rms ripple defect of the sheet) / (rms quadrature error of the N-body force), both for one force
+    evaluation on the linear-theory state x = q + e^t grad chi at t = 1 (IC formula only; no run, no reference)."""
+    out = dict(meta=common.metadata(), rows=[])
+    for icn in ("stress", "local", "web"):
+        ic = make_ic(icn)
+        zel = lambda q, g=np.exp(1.0): (q + g * (ic(q)[0] - q), None)
+        for ng in (128, 256, 512):
+            n = 4 * ng
+            fs = []
+            for m in (n, 2 * n):
+                f = K.Field(ng)
+                f.begin()
+                for a in range(0, m, 64):
+                    q = np.stack(np.meshgrid((np.arange(a, a + 64) + 0.5) / m, (np.arange(m) + 0.5) / m, indexing="ij"), -1).reshape(-1, 2)
+                    K.deposit_particles(f.rho_pad, np.concatenate([zel(q)[0], np.zeros_like(q)], 1), 1 / m ** 2)
+                f.finish()
+                fs.append(f)
+            rng = np.random.default_rng(1)
+            q = rng.uniform(size=(200000, 2))
+            x = zel(q)[0]
+            a, b = np.empty_like(x), np.empty_like(x)
+            K.gather_points(fs[0].phi_pad, x, a)
+            K.gather_points(fs[1].phi_pad, x, b)
+            quad = float(np.sqrt(((a - b) ** 2).sum(1).mean()))
+            s = SheetLevel(ng, 4)
+            s._index(np.ones((s.nb, s.nb), dtype=bool))
+            f = fs[0]
+            D = accel_at(f, zel, s, s.tI, s.tJ, NODE_OFFS)
+            M = eval_matrix(s.us)
+            tot = 0.0
+            for c in range(0, s.n_active, 512):
+                sl = slice(c, c + 512)
+                nt = len(s.aI[sl])
+                v = np.empty((nt, 2, s.nq, s.nq))
+                tile_points(D, s.nbr[sl], s.taps, M, M, v)
+                tot += float(((v - accel_at(f, zel, s, s.aI[sl], s.aJ[sl], s.us)) ** 2).sum())
+            eta = float(np.sqrt(tot / n ** 2))
+            out["rows"].append(dict(ic=icn, ng=ng, ripple=eta, quadrature=quad, Q=eta / quad))
+            print(icn, ng, "ripple %.2e quadrature %.2e Q %.2f" % (eta, quad, eta / quad), flush=True)
+    common.save("ripple_criterion.json", out)
+
+
 def smooth(r, ng_ref):
     """Multiply the Green function so that the total deposit+gather window matches PCS on the ng_ref grid
     to leading order: sinc^8(k D / 2) = exp(-k^2 D^2 / 3 + ...)."""
@@ -65,12 +108,14 @@ def smooth(r, ng_ref):
     return r
 
 
-def swap(icn):
+def swap(icn, only=None):
     ic = make_ic(icn)
-    out = dict(meta=common.metadata(), ic=icn, forces={})
+    fn = f"force_swap_{icn}.json"
     for name, ng, tf in (("A_pm128", 128, 1.0), ("B_pm256_window128", 256, 0.125)):
+        if only and not name.startswith(only):
+            continue
         arms = dict(ref=lambda: LeanNBody(ic, 1024, ng), nbody=lambda: LeanNBody(ic, 512, ng), sheet=lambda: Hybrid(ic, 128, ng, 4))
-        for q in (1, 16):
+        for q in (1, 16, 64, 256):
             arms[f"causal_tol/{q}"] = lambda q=q: Hybrid(ic, 128, ng, 4, policy=frozen_causal(ng, 512, tol_factor=tf / q))
         res, R = {}, {}
         for a, make in arms.items():
@@ -97,8 +142,10 @@ def swap(icn):
                 res[a]["released_final"], res[a]["released_time_mean"] = getattr(r, "released_fraction", lambda: 1.0)(), acc
                 print(icn, name, a, "x_rms t=1,2,3:", " ".join("%.2e" % res[a][t]["x_rms"] for t in ("1.0", "2.0", "3.0")),
                       "released %.2f mean %.2f" % (res[a]["released_final"], acc), flush=True)
+        out = common.load(fn, dict(ic=icn, forces={}))
+        out["meta"] = common.metadata()
         out["forces"][name] = res
-    common.save(f"force_swap_{icn}.json", out)
+        common.save(fn, out)
 
 
 def midpoint(R):
@@ -118,4 +165,4 @@ def midpoint(R):
 
 
 if __name__ == "__main__":
-    ripple() if sys.argv[1] == "ripple" else swap(sys.argv[2])
+    dict(ripple=ripple, criterion=criterion, swap=swap)[sys.argv[1]](*sys.argv[2:4])

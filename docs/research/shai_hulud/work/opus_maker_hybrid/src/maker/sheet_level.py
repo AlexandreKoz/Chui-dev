@@ -11,7 +11,7 @@ tile and its eight neighbours, so (Lemma L1) the represented sheet on a tile is 
 nine tiles only.  Every node is a massless characteristic of the common field and never reads the
 carrier.  Consequently a tile outside `live` can be deleted without changing any deposited sample.
 
-Each active tile also carries 2 x 2 `sentinels`: massless characteristics at cell midpoints.  The
+Each active tile also carries 2 x 2 `sentinels`: massless characteristics at the cell coordinates `sent`.  The
 difference sentinel - carrier is the accumulated interpolation defect of the tile in the run's own
 field, measured, not modelled, and without any reference solution.
 
@@ -23,7 +23,10 @@ import numpy as np
 from . import kernels as K
 
 B = 8
-SENT_CELLS = np.array([1.5, 5.5])            # sentinel labels in cell units inside a tile
+SENT_CELLS = np.array([1.5, 5.5])            # sentinel labels in cell units inside a tile (pre-registered policy)
+# Midpoints are blind to the PM force ripple where the sheet is hardly deformed and h = Delta: it is odd about nodes and
+# midpoints.  Off-symmetry phases see it (post hoc, used by the policy "v2").
+SENT_CELLS_V2 = np.array([1.3, 5.7])
 NODE_OFFS = np.arange(8.0)
 
 
@@ -44,11 +47,12 @@ def eval_matrix(u):
 
 
 class SheetLevel:
-    def __init__(self, n, sub):
+    def __init__(self, n, sub, sent=SENT_CELLS):
         if n % B or n // B < 3 or (n & (n - 1)):
             raise ValueError("n must be a power of two with at least 3 tiles per dimension")
         self.n, self.nb, self.h, self.sub = int(n), int(n) // B, 1.0 / n, int(sub)
         self.nq = B * self.sub
+        self.sent = np.asarray(sent, dtype=float)
         self.us = (np.arange(self.nq) + 0.5) / self.sub
         self.W = np.ascontiguousarray(K.bspline5_weights((np.arange(self.sub) + 0.5) / self.sub).T)
         self.taps = K.fir_taps()
@@ -76,11 +80,11 @@ class SheetLevel:
         return len(self.tI)
 
     @classmethod
-    def from_ic(cls, ic, n, sub):
-        s = cls(n, sub)
+    def from_ic(cls, ic, n, sub, sent=SENT_CELLS):
+        s = cls(n, sub, sent)
         s._index(np.ones((s.nb, s.nb), dtype=bool))
         s.D = s.evaluate_ic(ic, s.tI, s.tJ, NODE_OFFS)
-        s.E = s.evaluate_ic(ic, s.aI, s.aJ, SENT_CELLS)
+        s.E = s.evaluate_ic(ic, s.aI, s.aJ, s.sent)
         return s
 
     def evaluate_ic(self, ic, I, J, offs, chunk=256):
@@ -99,7 +103,7 @@ class SheetLevel:
         """New instance with ownership `active`.  Nodes of tiles that stay live are copied bit for bit.
         new_tiles = (I, J, D, E): nodal and sentinel data of tiles that must become live (refinement)."""
         s = object.__new__(SheetLevel)
-        s.__dict__.update(n=self.n, nb=self.nb, h=self.h, sub=self.sub, nq=self.nq, us=self.us, W=self.W, taps=self.taps)
+        s.__dict__.update(n=self.n, nb=self.nb, h=self.h, sub=self.sub, nq=self.nq, us=self.us, W=self.W, taps=self.taps, sent=self.sent)
         s._index(active)
         src = self.slot[s.tI, s.tJ]
         s.D = np.empty((len(s.tI), 4, B, B))
@@ -127,7 +131,7 @@ class SheetLevel:
     # -- dynamics ---------------------------------------------------------------------------------
     def push(self, phi, kappa, dt):
         K.push_nodes(phi, self.D, self.tI, self.tJ, self.h, NODE_OFFS, kappa, dt)
-        K.push_nodes(phi, self.E, self.aI, self.aJ, self.h, SENT_CELLS, kappa, dt)
+        K.push_nodes(phi, self.E, self.aI, self.aJ, self.h, self.sent, kappa, dt)
 
     def deposit(self, rho, mass, sel=None):
         nbr, aI, aJ = (self.nbr, self.aI, self.aJ) if sel is None else (self.nbr[sel], self.aI[sel], self.aJ[sel])

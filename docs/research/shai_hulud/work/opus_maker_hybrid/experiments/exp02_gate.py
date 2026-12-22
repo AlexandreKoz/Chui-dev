@@ -51,6 +51,13 @@ for _ic in ("stress", "local"):
     STAGES[f"core_{_ic}"] = core(_ic, 256, 1024)                # extra timing repeats of the three decisive arms
     STAGES[f"dt_{_ic}"] = core(_ic, 128, 512, dt=0.005)
 
+V2 = [1.3, 5.7]                                                  # POST HOC: off-symmetry sentinel phases
+for _ic in ("stress", "local"):
+    STAGES[f"v2cal_{_ic}"] = [hy(_ic, 256, 256, 4, dict(causal=dict(tol_factor=f)), f"v2tol{f}", sent=V2) for f in (1.0, 0.25, 0.0625)]
+    STAGES[f"v1tol_{_ic}"] = [hy(_ic, 256, 256, 4, dict(causal=dict(tol_factor=0.0625)), "v1tol0.0625")]
+
+STAGES["web"] = core("web", 256, 1024)                            # EXPERIMENT_PLAN addendum 1
+
 
 def path(mode, s, r=None):
     s = {"dt": 0.01, "T": 3.0, **s}

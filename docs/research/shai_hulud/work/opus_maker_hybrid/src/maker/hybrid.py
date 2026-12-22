@@ -28,15 +28,15 @@ class Swarm:
 
 
 class Hybrid:
-    def __init__(self, ic, n, ng, sub, policy=None, max_level=0, byte_budget=None, validate="local"):
+    def __init__(self, ic, n, ng, sub, policy=None, max_level=0, byte_budget=None, validate="local", sent=SENT_CELLS):
         self.f = K.Field(ng)
         self.n_side = n * sub                                   # samples per dimension of the label lattice
         self.mass = 1.0 / float(self.n_side) ** 2               # mass of every sample and particle
-        self.levels = [SheetLevel.from_ic(ic, n, sub)] if ic is not None else []
+        self.levels = [SheetLevel.from_ic(ic, n, sub, sent)] if ic is not None else []
         for l in range(1, max_level + 1):
             if sub % (1 << l):
                 raise ValueError("sub must be divisible by 2^max_level (common sample lattice)")
-            self.levels.append(SheetLevel(n << l, sub >> l))
+            self.levels.append(SheetLevel(n << l, sub >> l, sent))
         self.swarms = []
         self.policy = policy
         self.byte_budget, self.validate = byte_budget, validate
@@ -217,7 +217,7 @@ class Hybrid:
             nI, nJ = (v.astype(np.int64) for v in np.nonzero(live & (c.slot < 0)))
             aI, aJ = (v.astype(np.int64) for v in np.nonzero(act & ~c.active))
             Dn = self._child_data(s, c, nI, nJ, NODE_OFFS)
-            En = self._child_data(s, c, aI, aJ, SENT_CELLS)
+            En = self._child_data(s, c, aI, aJ, c.sent)
             # nodes that coincide with parent nodes take the parent's exact characteristic
             par = s.slot[nI // 2, nJ // 2]
             for r in range(0, 8, 2):
@@ -352,7 +352,7 @@ class Hybrid:
         for i, w in enumerate(self.swarms):
             arr[f"z{i}"], arr[f"I{i}"], arr[f"J{i}"] = w.z, w.I, w.J
         meta = dict(schema="maker_hybrid_checkpoint_v1", ng=self.f.ng, n_side=self.n_side, t=self.t, step=self.step_count, lag=self._lag, dt=self._dt,
-                    levels=[[s.n, s.sub] for s in self.levels], swarms=[[w.level, w.nq, w.event] for w in self.swarms], journal=self.journal,
+                    levels=[[s.n, s.sub, s.sent.tolist()] for s in self.levels], swarms=[[w.level, w.nq, w.event] for w in self.swarms], journal=self.journal,
                     work=self.work, cpu=self.cpu, byte_budget=self.byte_budget, validate=self.validate, solves=self.f.n_solves,
                     policy=self.policy.state() if self.policy is not None else None)
         np.savez(path, meta=json.dumps(meta), **arr)
@@ -363,11 +363,11 @@ class Hybrid:
             m = json.loads(str(zf["meta"]))
             if m["schema"] != "maker_hybrid_checkpoint_v1":
                 raise ValueError("unknown checkpoint schema")
-            n, sub = m["levels"][0]
+            n, sub, sent = m["levels"][0]
             run = cls(None, n, m["ng"], sub, policy=policy, byte_budget=m["byte_budget"], validate=m["validate"])
             run.levels = []
-            for l, (nl, sl) in enumerate(m["levels"]):
-                s = SheetLevel(nl, sl)
+            for l, (nl, sl, sent) in enumerate(m["levels"]):
+                s = SheetLevel(nl, sl, sent)
                 s._index(zf[f"active{l}"].copy())
                 s.D, s.E = zf[f"D{l}"].copy(), zf[f"E{l}"].copy()
                 run.levels.append(s)
