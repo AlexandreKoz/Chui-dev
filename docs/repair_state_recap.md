@@ -14,6 +14,9 @@ Production defects fixed (each is a bug fix; no configuration key or persisted s
   lacked the N(E) normalization; the disk receives the exact opposite of the applied torque; round-off can no
   longer leave negative internal energy.
 - **Cosmic rays.** Particles can enter empty momentum bins, and a bin that drains within a step does so exactly.
+- **Sharded snapshots.** Readback verification no longer rejects a shard that holds only gas for "missing"
+  gravity-softening lanes, which snapshots store for non-gas types only. Multi-rank fixtures select the
+  sharded layout in MPI + serial-HDF5 builds, where the single-file layout fails closed by design.
 - **Gravity without FFTW.** The diagnostic DFT runs axis by axis: same transform, O(N^4) instead of O(N^6).
 
 Fixtures were corrected where they violated a production contract (leaf tiling, positive masses, complete

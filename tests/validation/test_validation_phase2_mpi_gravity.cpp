@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../support/multirank_snapshot_layout.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/core/build_config.hpp"
 
@@ -637,7 +638,7 @@ void testRestartRoundtripContinuationContract(int world_size, int world_rank) {
   stream << "enable_star_formation = false\n";
   stream << "enable_feedback = false\n";
   stream << "enable_stellar_evolution = false\n\n";
-  stream << "[output]\n";
+  stream << "[output]\n" << cosmosim::test_support::k_multirank_snapshot_layout;
   stream << "run_name = validation_phase2_restart\n";
   stream << "output_directory = integration_outputs\n";
   stream << "output_stem = snapshot\n";

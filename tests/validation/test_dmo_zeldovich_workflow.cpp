@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../support/multirank_snapshot_layout.hpp"
 #include "cosmosim/analysis/diagnostics.hpp"
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/cosmology.hpp"
@@ -370,7 +371,7 @@ void requireOrThrow(bool condition, const std::string& message) {
   stream << "[analysis]\n";
   stream << "power_spectrum_mesh_n = " << k_power_spectrum_mesh_n << "\n";
   stream << "power_spectrum_bin_count = " << k_power_spectrum_bin_count << "\n\n";
-  stream << "[output]\n";
+  stream << "[output]\n" << cosmosim::test_support::k_multirank_snapshot_layout;
   stream << "run_name = " << run_name << "\n";
   stream << "output_directory = validation_outputs\n";
   stream << "output_stem = snapshot\n";

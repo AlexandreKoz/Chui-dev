@@ -6,6 +6,7 @@
 #include <sstream>
 #include <string>
 
+#include "../support/multirank_snapshot_layout.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
@@ -50,7 +51,7 @@ std::string configText(int world_size, std::string_view run_name) {
   stream << "enable_black_hole_agn = false\n";
   stream << "enable_tracers = false\n";
   stream << "enable_metal_diffusion = false\n\n";
-  stream << "[output]\n";
+  stream << "[output]\n" << cosmosim::test_support::k_multirank_snapshot_layout;
   stream << "run_name = " << run_name << '\n';
   stream << "output_directory = integration_outputs\n";
   stream << "output_stem = snapshot\n";

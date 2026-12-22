@@ -117,12 +117,16 @@ namespace cosmosim::workflows::internal {
   const bool expected_has_softening_mask =
       expected.particle_sidecar.has_gravity_softening_override.size() ==
       expected.particles.size();
-  if (expected_has_softening !=
-          (restored.state.particle_sidecar.gravity_softening_comoving.size() ==
-           restored.state.particles.size()) ||
-      expected_has_softening_mask !=
-          (restored.state.particle_sidecar.has_gravity_softening_override.size() ==
-           restored.state.particles.size())) {
+  // Snapshots carry softening lanes on non-gas particle types only, so a shard
+  // holding nothing but gas (or no particle) has no lane whose presence could
+  // be compared.
+  if (expected_non_gas_particle_count != 0U &&
+      (expected_has_softening !=
+           (restored.state.particle_sidecar.gravity_softening_comoving.size() ==
+            restored.state.particles.size()) ||
+       expected_has_softening_mask !=
+           (restored.state.particle_sidecar.has_gravity_softening_override.size() ==
+            restored.state.particles.size()))) {
     return fail("snapshot gravity-softening sidecar presence mismatch");
   }
 

@@ -25,6 +25,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../support/multirank_snapshot_layout.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/core/build_config.hpp"
@@ -60,7 +61,7 @@ constexpr std::size_t k_n = 8U;
   s << "[physics]\nenable_cooling = false\nenable_star_formation = false\nenable_feedback = false\n";
   s << "enable_stellar_evolution = false\nenable_black_hole_agn = false\nenable_tracers = false\n";
   s << "enable_metal_diffusion = false\n\n";
-  s << "[output]\nrun_name = " << run_name << "\noutput_directory = integration_outputs\n";
+  s << "[output]\n" << cosmosim::test_support::k_multirank_snapshot_layout << "run_name = " << run_name << "\noutput_directory = integration_outputs\n";
   s << "output_stem = snapshot\nrestart_stem = restart\nsnapshot_interval_steps = 1\nwrite_restarts = true\n\n";
   s << "[parallel]\nmpi_ranks_expected = " << world_size << "\ndecomposition_runtime_rebalance_enabled = false\n";
   return s.str();

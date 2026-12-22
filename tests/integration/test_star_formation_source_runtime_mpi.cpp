@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "../support/multirank_snapshot_layout.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
@@ -52,7 +53,7 @@ std::string configText(int world_size, std::string_view run_name) {
             "sf_min_remaining_gas_mass_code = 1.0\n"
             "sf_stochastic_spawning = false\n"
             "sf_random_seed = 424242\n\n";
-  stream << "[output]\nrun_name = " << run_name
+  stream << "[output]\n" << cosmosim::test_support::k_multirank_snapshot_layout << "run_name = " << run_name
          << "\noutput_directory = integration_outputs\noutput_stem = snapshot\n"
             "restart_stem = restart\nsnapshot_interval_steps = 1\nwrite_restarts = true\n\n";
   stream << "[parallel]\nmpi_ranks_expected = " << world_size
