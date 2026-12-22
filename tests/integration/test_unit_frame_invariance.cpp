@@ -24,6 +24,8 @@
 
 #include <hdf5.h>
 
+#include "cosmosim/core/build_config.hpp"
+
 #include "../support/multirank_snapshot_layout.hpp"
 #include "../support/test_require.hpp"
 #include "../support/test_temp_workspace.hpp"
