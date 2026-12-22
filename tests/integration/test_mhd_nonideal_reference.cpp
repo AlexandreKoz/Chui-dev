@@ -171,11 +171,10 @@ void testOhmicDecay() {
 }
 
 // N03/N04: Hall whistler on a weak guide field (Alfven frequency negligible):
-// B_y + i B_z rotates at omega = eta_H k^2 with a sense fixed by sign(eta_H);
+// the transverse mode rotates at omega = eta_H k^2 with a sense fixed by sign(eta_H);
 // total energy is conserved and the discrete J.E_H work vanishes.
-double whistlerRotation(double eta_hall, double* hall_work, double* energy_drift,
+double whistlerRotation(std::int64_t cells, double eta_hall, double* hall_work, double* energy_drift,
                         std::uint64_t* rate_evaluations) {
-  const std::int64_t cells = 128;
   const cosmosim::core::UnitSystem units = cgsUnits();
   const double delta = 1.0e-5;
   TestLevel level({cells, 4, 4}, {cells, 4, 4}, {1.0 / cells, 0.25, 0.25},
@@ -190,7 +189,7 @@ double whistlerRotation(double eta_hall, double* hall_work, double* energy_drift
   MhdLevelStepper stepper = level.makeStepper(MhdNumericsPolicy{});
   const MhdConservationBudget begin = stepper.levelBudget(1.0);
   const Mode initial = fieldMode(level, cells);
-  const double end_time = 0.25;
+  const double end_time = 0.125;  // phase speed is a rate: a longer run only costs subcycles
   double time = 0.0;
   double work = 0.0;
   std::uint64_t evaluations = 0U;
@@ -208,9 +207,13 @@ double whistlerRotation(double eta_hall, double* hall_work, double* energy_drift
   const MhdConservationBudget end = stepper.levelBudget(1.0);
   *hall_work = work;
   *energy_drift = std::abs(end.energy_total - begin.energy_total) / begin.energy_total;
-  // Rotation of the transverse field vector at the first Fourier mode.
-  const std::complex<double> circular_initial = initial.by + std::complex<double>(0.0, 1.0) * initial.bz;
-  const std::complex<double> circular_final = final_mode.by + std::complex<double>(0.0, 1.0) * final_mode.bz;
+  // Rotation of the transverse field vector at the first Fourier mode. The
+  // seeded wave B = delta (0, sin kx, cos kx) has a single helicity: its e^{+ikx}
+  // coefficient lives in B_y - i B_z, while B_y + i B_z is empty (its phase
+  // would be the phase of roundoff).
+  const std::complex<double> circular_initial = initial.by - std::complex<double>(0.0, 1.0) * initial.bz;
+  const std::complex<double> circular_final = final_mode.by - std::complex<double>(0.0, 1.0) * final_mode.bz;
+  CHUI_REQUIRE(std::abs(circular_initial) > 0.9 * delta && std::abs(circular_final) > 0.9 * delta);
   return std::arg(circular_final / circular_initial) / end_time;
 }
 
@@ -219,7 +222,7 @@ void testHallWhistler() {
   double work = 0.0;
   double drift = 0.0;
   std::uint64_t evaluations = 0U;
-  const double omega = whistlerRotation(eta_hall, &work, &drift, &evaluations);
+  const double omega = whistlerRotation(128, eta_hall, &work, &drift, &evaluations);
   const double expected = eta_hall * k_two_pi * k_two_pi;
   CHUI_REQUIRE(std::abs(std::abs(omega) - expected) <= 0.02 * expected);  // N03 phase speed
   CHUI_REQUIRE(drift <= 1e-12);                                            // N04 energy
@@ -230,13 +233,16 @@ void testHallWhistler() {
   const double joule_scale = eta_hall * k_two_pi * k_two_pi * 1.0e-10 *
       static_cast<double>(std::max<std::uint64_t>(1U, evaluations));
   CHUI_REQUIRE(std::isfinite(work) && std::abs(work) <= 0.05 * joule_scale);
+  // Polarity reversal compares two runs of the same resolution (64 cells: the
+  // subcycled cost grows as N^3 and the comparison is resolution-independent).
+  const double omega_forward = whistlerRotation(64, eta_hall, &work, &drift, &evaluations);
   double work_reversed = 0.0;
   double drift_reversed = 0.0;
   std::uint64_t evaluations_reversed = 0U;
   const double omega_reversed =
-      whistlerRotation(-eta_hall, &work_reversed, &drift_reversed, &evaluations_reversed);
-  CHUI_REQUIRE(omega * omega_reversed < 0.0);  // polarity reversal with sign(eta_H)
-  CHUI_REQUIRE(std::abs(std::abs(omega_reversed) - std::abs(omega)) <= 1e-6 * expected);
+      whistlerRotation(64, -eta_hall, &work_reversed, &drift_reversed, &evaluations_reversed);
+  CHUI_REQUIRE(omega_forward * omega_reversed < 0.0 && omega_forward * omega > 0.0);  // polarity reversal with sign(eta_H)
+  CHUI_REQUIRE(std::abs(std::abs(omega_reversed) - std::abs(omega_forward)) <= 1e-6 * expected);
 }
 
 // N06/N07 smoke: all three terms with a stiff Ohmic coefficient (RKL2 path),
@@ -467,15 +473,25 @@ void testTableProvider() {
 
 }  // namespace
 
-int main() {
+// "ohmic" (N01) and "hall" (N03/N04) are registered as separate CTest entries:
+// they dominate the run time of unoptimized builds.
+int main(int argc, char** argv) {
+  const std::string selection = argc > 1 ? argv[1] : "";
+  if (selection == "ohmic") {
+    testOhmicDecay();
+    return 0;
+  }
+  if (selection == "hall") {
+    testHallWhistler();
+    return 0;
+  }
+  CHUI_REQUIRE(selection.empty());
   testRkl2Recurrence();
   testCoefficientUnitConversion();
   testProviderAdmission();
   testZeroFieldNonIdeal();
   testStiffnessCap();
   testCombinedStrang();
-  testOhmicDecay();
-  testHallWhistler();
 #if COSMOSIM_ENABLE_HDF5
   testTableProvider();
 #endif

@@ -125,12 +125,16 @@ struct Fixture {
   f.local_ghost_rows.assign(slots, core::kInvalidGasCellRow);
   for (std::size_t slot = 0; slot < slots; ++slot) {
     f.provenance[slot] = h::hydroShadowDefaultGhostProvenance(f.geometry, slot);
-    const auto& ghost = f.geometry.ghost_cells[slot];
+    auto& ghost = f.geometry.ghost_cells[slot];
     if (ghost.axis == h::HydroFaceAxis::kX && ghost.side == h::HydroFaceSide::kLower &&
         ghost.transverse_axis == 3U && ghost.source_real_cell < k_cells) {
       f.provenance[slot] = h::HydroShadowGhostProvenance::kImportedSameLevelRemote;
       f.ghost_ids[slot] = k_remote_id_base + slot;
       f.local_ghost_rows[slot] = static_cast<std::uint32_t>(ghost.source_real_cell);
+      // An import is a ghost row with its own flux target; a periodic slot is
+      // wrapped onto its real source cell by the solver (never a ghost donor).
+      ghost.boundary_kind = h::HydroBoundaryKind::kImportedMpi;
+      ghost.mutation_rights = h::HydroGhostMutationRights::kReadOnlyImported;
       f.marked_slots.push_back(slot);
     }
   }

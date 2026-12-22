@@ -165,8 +165,8 @@ int main() {
   // C04-05: the optional diagnostic never changes the evolved state.
   assert(disabled.final_state_digest == enabled.final_state_digest);
   assert(disabled.completed_steps == enabled.completed_steps);
-  if (!enabled.profiler_json_path.empty() && std::filesystem::exists(enabled.profiler_json_path)) {
-    std::ifstream in(enabled.profiler_json_path);
+  if (!enabled.operational_report_json_path.empty() && std::filesystem::exists(enabled.operational_report_json_path)) {
+    std::ifstream in(enabled.operational_report_json_path);
     const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     assert(json.find("hydro.shadow_reference") != std::string::npos);
     assert(payloadSum(json, "completed_patches") >= 1U);

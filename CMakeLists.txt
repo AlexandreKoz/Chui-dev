@@ -1432,12 +1432,26 @@ if(COSMOSIM_ENABLE_TESTS)
     tests/integration/test_mhd_ideal_reference.cpp)
   target_link_libraries(test_integration_mhd_ideal_reference PRIVATE cosmosim_mhd)
   add_test(NAME integration_mhd_ideal_reference COMMAND test_integration_mhd_ideal_reference)
+  # The convergence studies dominate unoptimized builds; separate entries keep
+  # every case inside its own budget and let CTest run them concurrently.
+  foreach(cosmosim_mhd_case IN ITEMS alfven oblique)
+    add_test(NAME integration_mhd_ideal_reference_${cosmosim_mhd_case}
+      COMMAND test_integration_mhd_ideal_reference ${cosmosim_mhd_case})
+    set_tests_properties(integration_mhd_ideal_reference_${cosmosim_mhd_case} PROPERTIES
+      TIMEOUT 1800 LABELS "mhd;integration")
+  endforeach()
 
   add_executable(test_integration_mhd_nonideal_reference
     tests/integration/test_mhd_nonideal_reference.cpp)
   # cosmosim_io carries the HDF5 include/link interface for the table fixture.
   target_link_libraries(test_integration_mhd_nonideal_reference PRIVATE cosmosim_mhd cosmosim_io)
   add_test(NAME integration_mhd_nonideal_reference COMMAND test_integration_mhd_nonideal_reference)
+  foreach(cosmosim_mhd_case IN ITEMS ohmic hall)
+    add_test(NAME integration_mhd_nonideal_reference_${cosmosim_mhd_case}
+      COMMAND test_integration_mhd_nonideal_reference ${cosmosim_mhd_case})
+    set_tests_properties(integration_mhd_nonideal_reference_${cosmosim_mhd_case} PROPERTIES
+      TIMEOUT 1800 LABELS "mhd;integration")
+  endforeach()
 
   add_executable(test_integration_mhd_amr_mpi_restarts
     tests/integration/test_mhd_amr_mpi_restarts.cpp)

@@ -50,15 +50,21 @@ MhdEdgePotential profilePotential(const Profile& profile, double amplitude) {
   const std::size_t d = profile.direction;
   const std::size_t t1 = (d + 1U) % 3U;
   const std::size_t t2 = (d + 2U) % 3U;
+  // The two periodic boundary planes are ONE logical face set and must carry
+  // bit-identical fluxes: evaluate the node at x = L as the node at x = 0
+  // (sin(2 pi) is not exactly sin(0) in floating point).
+  const auto wrapped = [length = profile.length](double x) {
+    return std::abs(x - length) < 1.0e-9 * length ? 0.0 : x;
+  };
   return [=](MhdAxis axis, std::array<double, 3> start, double length) {
     const std::size_t along = mhdAxisIndex(axis);
     double value = 0.0;
     if (along == t1) {  // A_t1 = -amp cos(k x_d)/k (constant along the edge)
-      value += -amplitude * std::cos(k * start[d]) / k * length;
+      value += -amplitude * std::cos(k * wrapped(start[d])) / k * length;
     } else if (along == t2) {  // A_t2 = -amp sin(k x_d)/k
-      value += -amplitude * std::sin(k * start[d]) / k * length;
+      value += -amplitude * std::sin(k * wrapped(start[d])) / k * length;
       if (profile.oblique) {  // + 0.3 amp sin(k x_t1)/k: B_d gains a t1-dependent part
-        value += 0.3 * amplitude * std::sin(k * start[t1]) / k * length;
+        value += 0.3 * amplitude * std::sin(k * wrapped(start[t1])) / k * length;
       }
     }
     return value;
