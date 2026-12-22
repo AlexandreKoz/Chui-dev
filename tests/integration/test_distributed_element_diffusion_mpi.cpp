@@ -106,7 +106,11 @@ core::SimulationState makeState(int rank, int world_size, Decomposition decompos
     state.cells.mass_code[row] = 1.0;
     state.gas_cells.gas_cell_id[row] = 500U + g;
     state.gas_cells.density_code[row] = 1.0;
+    // The directed patch exchange admits only complete thermodynamic states.
     state.gas_cells.internal_energy_code[row] = 1.0;
+    state.gas_cells.pressure_code[row] = 2.0 / 3.0;
+    state.gas_cells.temperature_code[row] = 2.0 / 3.0;
+    state.gas_cells.sound_speed_code[row] = 1.0540925533894598;  // sqrt(gamma P / rho)
     state.gas_cells.metal_mass_code[row] = 0.001 + 0.004 * static_cast<double>(g);
     identities.push_back(core::GasCellIdentityRecord{
         .gas_cell_id = 500U + g, .parent_particle_id = std::nullopt, .owning_patch_id = 100U + g,

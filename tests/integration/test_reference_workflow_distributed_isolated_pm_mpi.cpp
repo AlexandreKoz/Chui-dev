@@ -86,7 +86,11 @@ int main() {
       buildConfigText(world_size, 64ULL * 1024ULL * 1024ULL),
       "test_reference_workflow_distributed_isolated_pm_mpi");
   cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
-  const auto report = runner.run(cosmosim::workflows::ReferenceWorkflowOptions{.write_outputs = false});
+  // The physical timestep limit exceeds the whole interval, so a run without an
+  // explicit cap reaches the endpoint in one step. Two steps are required to
+  // exercise the second isolated PM refresh.
+  const auto report = runner.run(cosmosim::workflows::ReferenceWorkflowOptions{
+      .dt_time_code = 0.01, .write_outputs = false});
   assert(report.completed_steps == 2);
   assert(report.world_size == world_size);
   assert(report.treepm_pm_grid_nx == 12);

@@ -2187,6 +2187,14 @@ void TimeCoordinator::runHierarchicalSegment(
       store.armed = true;
     } catch (...) { begin_failure = std::current_exception(); }
     FailureCoordinator(m_services).rethrowCollectiveFailure(begin_failure, "multirate PM cycle transaction begin");
+    // Opening the transaction may grow gravity-owned retained capacity (the
+    // bounded cadence journals, the neutrino journal). Publish it before the
+    // rung-membership transaction measures retained bytes, as after the
+    // synchronized bootstrap (repair register B-10). Collective.
+    std::exception_ptr reconcile_failure;
+    try { reconcile_runtime(); } catch (...) { reconcile_failure = std::current_exception(); }
+    FailureCoordinator(m_services).rethrowCollectiveFailure(
+        reconcile_failure, "multirate PM cycle transaction memory reconciliation");
     return true;
   };
   // Transactional rollback to the cycle opening. Every rank executes it (the

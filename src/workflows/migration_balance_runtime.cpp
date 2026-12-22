@@ -3141,6 +3141,11 @@ bool reconcilePublishedMigrationAccounting(
           throw std::runtime_error("runtime rebalance particle migration packing returned an unexpected record count");
         }
         records[0].owning_rank = static_cast<std::uint32_t>(target_rank);
+        // Gas cells travel only in the AMR patch payload (keyed by gas_cell_id
+        // and patch_id); the commit below preserves gas-cell state and rejects
+        // the parent-particle copy that the generic packer attaches.
+        records[0].has_gas_cell_fields = false;
+        records[0].gas_cell_fields = {};
         outbound_records_by_rank[static_cast<std::size_t>(target_rank)].push_back(std::move(records[0]));
       }
 

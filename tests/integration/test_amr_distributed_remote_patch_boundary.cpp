@@ -136,7 +136,8 @@ void testRemoteCoarseGhostProducesRemoteRefluxRegister() {
           .density_floor = 1.0e-12,
           .pressure_floor = 1.0e-12,
           .state_time_code = 0.0,
-          .ghost_fill_time_code = 0.0},
+          .ghost_fill_time_code = 0.0,
+          .active_batch_policy = solver.requiredWorkspaceFeatures({})},
       cosmosim::amr::DistributedAmrHydroExchange{
           .local_rank = 1,
           .ghost_hydro_epoch = 7,

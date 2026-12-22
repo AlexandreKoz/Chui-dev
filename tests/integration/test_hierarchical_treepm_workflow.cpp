@@ -45,16 +45,12 @@ core::FrozenConfig config(int rung,int ranks) {
        << "snapshot_interval_steps = 1\n";
   return core::loadFrozenConfigFromString(text.str(),"hierarchical_treepm_qualification");
 }
-// skewed: rank 0 owns almost every particle, ranks 1..P-2 own one each and
-// rank P-1 owns none (empty rank) -- uneven-ownership MPI fixture.
-core::SimulationState initialState(int rank,int ranks,bool skewed=false) {
+// Every rank supplies the same complete population: fresh startup placement is
+// a removal-only filter of a replicated initial state.
+core::SimulationState initialState() {
   core::SimulationState state;
   std::vector<std::uint32_t> indices;
-  const auto owner=[&](std::uint32_t i) {
-    if (!skewed) return static_cast<int>(i%static_cast<unsigned>(ranks));
-    return static_cast<int>(i)<ranks-2 ? static_cast<int>(i)+1 : 0;
-  };
-  for (std::uint32_t i=0;i<64U;++i) if (owner(i)==rank) indices.push_back(i);
+  for (std::uint32_t i=0;i<64U;++i) indices.push_back(i);
   state.resizeParticles(indices.size());
   const double pi=std::acos(-1.0);
   for (std::size_t row=0;row<indices.size();++row) {
@@ -62,7 +58,7 @@ core::SimulationState initialState(int rank,int ranks,bool skewed=false) {
     const double x=(static_cast<double>(i%4U)+0.5)/4.0;
     state.particle_sidecar.particle_id[row]=1001U+i;
     state.particle_sidecar.species_tag[row]=static_cast<std::uint32_t>(core::ParticleSpecies::kDarkMatter);
-    state.particle_sidecar.owning_rank[row]=static_cast<std::uint32_t>(rank);
+    state.particle_sidecar.owning_rank[row]=0U;
     state.particles.position_x_comoving[row]=x+0.001*std::sin(2*pi*x);
     state.particles.position_y_comoving[row]=(static_cast<double>((i/4U)%4U)+0.5)/4.0;
     state.particles.position_z_comoving[row]=(static_cast<double>(i/16U)+0.5)/4.0;
@@ -95,6 +91,27 @@ double phaseError(const core::SimulationState& value,const core::SimulationState
     for (std::size_t axis=0;axis<3U;++axis) e2+=std::pow((vu[axis]-ru[axis])/100.0,2);
   }
   return e2;
+}
+// Complete population in ID order on every rank, for comparing runs whose
+// ownership differs. Each row has one owner, so the sums are exact copies.
+core::SimulationState gatherById(const parallel::MpiContext& mpi,const core::SimulationState& local) {
+  std::vector<double> lanes(7U*64U,0.0);
+  auto global=initialState();
+  const auto lane_of=[](core::ParticleSoa& p) {
+    return std::array{&p.position_x_comoving,&p.position_y_comoving,&p.position_z_comoving,&p.velocity_x_peculiar,
+                      &p.velocity_y_peculiar,&p.velocity_z_peculiar,&p.mass_code};
+  };
+  auto owned=local.particles;
+  const auto source=lane_of(owned),target=lane_of(global.particles);
+  for (std::size_t row=0;row<local.particles.size();++row) {
+    const auto slot=static_cast<std::size_t>(local.particle_sidecar.particle_id[row]-1001U);
+    for (std::size_t lane=0;lane<7U;++lane) lanes.at(64U*lane+slot)=(*source[lane])[row];
+  }
+  mpi.allreduceSumDoublesInPlace(lanes);
+  for (std::size_t lane=0;lane<7U;++lane) {
+    for (std::size_t slot=0;slot<64U;++slot) (*target[lane])[slot]=lanes[64U*lane+slot];
+  }
+  return global;
 }
 void assertSynchronized(const io::RestartReadResult& checkpoint,unsigned rung) {
   const auto& time=checkpoint.integrator_state;
@@ -220,7 +237,7 @@ void testLegacyRestartConfigurationCompatibility(
 
 void run(int rank,int ranks,std::uint64_t token) {
   auto scratch=test_support::TestTempWorkspace::createMpiShared("hierarchical_treepm_workflow",token,rank==0);
-  const auto initial=initialState(rank,ranks);
+  const auto initial=initialState();
   parallel::MpiContext mpi;
   const auto hierarchical_config=config(2,ranks),global_config=config(0,ranks);
   workflows::ReferenceWorkflowRunner hierarchical(hierarchical_config),global(global_config);
@@ -238,6 +255,20 @@ void run(int rank,int ranks,std::uint64_t token) {
     return std::pair{report,io::readRestartCheckpointHdf5(report.restart_path)};
   };
   auto reference=execute(global,"global_fine",2.5e-6);
+  // The softened pair, not dt, limits every run at the default
+  // gravity_timestep_eta = 0.2, and "global_fine" does not resolve it either.
+  // Accuracy is therefore measured against a global KDK run that refines the
+  // particle criterion itself; the ladders below refine eta together with dt.
+  const auto with_eta=[](std::string text,const std::string& eta) {
+    const std::string key="\ngravity_timestep_eta = ";
+    const auto position=text.find(key);
+    require(position!=std::string::npos);
+    text.replace(position,text.find('\n',position+1U)-position,key+eta);
+    return text;
+  };
+  workflows::ReferenceWorkflowRunner global_resolved(core::loadFrozenConfigFromString(
+      with_eta(global_config.normalized_text,"0.02"),"global_resolved_eta"));
+  auto resolved=execute(global_resolved,"global_resolved",2.5e-7);
   auto coarse=execute(hierarchical,"hierarchical_coarse",2e-5);
   auto refined=execute(hierarchical,"hierarchical_refined",1e-5);
   auto replay=execute(hierarchical,"hierarchical_replay",2e-5);
@@ -248,8 +279,8 @@ void run(int rank,int ranks,std::uint64_t token) {
   assertSynchronized(reference.second,0U);assertSynchronized(coarse.second,2U);
   assertSynchronized(refined.second,2U);
   require(coarse.first.final_state_digest==replay.first.final_state_digest);
-  const double coarse_error=mpi.allreduceSumDouble(phaseError(coarse.second.state,reference.second.state));
-  const double refined_error=mpi.allreduceSumDouble(phaseError(refined.second.state,reference.second.state));
+  const double coarse_error=mpi.allreduceSumDouble(phaseError(coarse.second.state,resolved.second.state));
+  const double refined_error=mpi.allreduceSumDouble(phaseError(refined.second.state,resolved.second.state));
   // This is a workflow qualification, not an independent force-accuracy
   // benchmark.  The dedicated multirate-convergence and Ewald suites own the
   // absolute numerical-accuracy gates.  Here we require the hierarchical
@@ -450,8 +481,8 @@ void run(int rank,int ranks,std::uint64_t token) {
       require(outcome->second.integrator_state.current_time_code==4e-5);
       assertSynchronized(outcome->second,2U);
     }
-    const double multirate_coarse_error=mpi.allreduceSumDouble(phaseError(multirate_coarse.second.state,reference.second.state));
-    const double multirate_refined_error=mpi.allreduceSumDouble(phaseError(multirate_refined.second.state,reference.second.state));
+    const double multirate_coarse_error=mpi.allreduceSumDouble(phaseError(multirate_coarse.second.state,resolved.second.state));
+    const double multirate_refined_error=mpi.allreduceSumDouble(phaseError(multirate_refined.second.state,resolved.second.state));
     require(multirate_refined_error<=multirate_coarse_error+1e-18);
     require(std::sqrt(multirate_refined_error/64.0)<1e-3);
     const std::uint64_t multirate_refreshes=refreshes(multirate_refined.first);
@@ -531,20 +562,25 @@ void run(int rank,int ranks,std::uint64_t token) {
     require(multirate_long.second.integrator_state.current_time_code==4e-5);
     require(multirate_long.first.hierarchical_block_records.back().pm_cycle_end_time_code==4e-5);
 
-    // (5) Convergence under refinement (M = 4): error against the fine global
-    // reference and splitting error against exact hierarchical at the same dt.
+    // (5) Convergence under refinement (M = 4): error against the resolved
+    // global reference and splitting error against exact hierarchical at the
+    // same resolution. dt alone never binds here, so eta is refined with it.
     std::array<double,3> global_error{},splitting_error{};
     const std::array<double,3> ladder{1e-5,5e-6,2.5e-6};
+    const std::array<const char*,3> eta_ladder{"0.2","0.1","0.05"};
     for (std::size_t level=0;level<ladder.size();++level) {
       const std::string suffix=std::to_string(level);
-      auto mr=execute(multirate4,("multirate4_convergence_"+suffix).c_str(),ladder[level]);
-      auto ex=execute(hierarchical,("exact_convergence_"+suffix).c_str(),ladder[level]);
+      const auto level_text=with_eta(hierarchical_config.normalized_text,eta_ladder[level]);
+      workflows::ReferenceWorkflowRunner mr_level(multirate_config_with(4,level_text,"multirate_m4_convergence"));
+      workflows::ReferenceWorkflowRunner ex_level(core::loadFrozenConfigFromString(level_text,"exact_convergence"));
+      auto mr=execute(mr_level,("multirate4_convergence_"+suffix).c_str(),ladder[level]);
+      auto ex=execute(ex_level,("exact_convergence_"+suffix).c_str(),ladder[level]);
       check_blocks(mr.first);
-      global_error[level]=mpi.allreduceSumDouble(phaseError(mr.second.state,reference.second.state));
+      global_error[level]=mpi.allreduceSumDouble(phaseError(mr.second.state,resolved.second.state));
       splitting_error[level]=mpi.allreduceSumDouble(phaseError(mr.second.state,ex.second.state));
     }
     for (std::size_t level=1;level<ladder.size();++level) {
-      require(global_error[level]<=global_error[level-1U]+1e-18);
+      require(global_error[level]<global_error[level-1U]);
       // Below roundoff the splitting error carries no order information.
       if (splitting_error[level-1U]>1e-24) require(splitting_error[level]<splitting_error[level-1U]);
     }
@@ -771,17 +807,25 @@ void run(int rank,int ranks,std::uint64_t token) {
     }
 
     // (9) Rollback with every source-history cache enabled: identical-source
-    // tree reuse, certified topology refit, residual lookups, SIMD leaves and
-    // the (remote, under MPI) group walk; the sparse LET graph is reused
-    // automatically. Rollback forces a full tree build, so a replay with
+    // tree reuse, certified topology refit, the Gaussian pair lookup and the
+    // (remote, under MPI) group walk; the sparse LET graph is reused
+    // automatically. The group walk excludes SIMD leaves and the full residual
+    // lookup, which (3) covers with rollbacks through multirate4_optimized. Rollback forces a full tree build, so a replay with
     // forced rejections keeps the uninterrupted schedule and agrees to
     // roundoff (summation order may differ from the refitted original).
     if (has_multi_block_cycle) {
       auto stress_text=optimized_text;
-      const std::string from="treepm_group_walk_enabled = false";
-      const auto position=stress_text.find(from);
-      require(position!=std::string::npos);
-      stress_text.replace(position,from.size(),"treepm_group_walk_enabled = true");
+      for (const auto& [from,to] : {
+               std::pair<std::string,std::string>{"treepm_group_walk_enabled = false","treepm_group_walk_enabled = true"},
+               {"treepm_adaptive_acceptance_enabled = false","treepm_adaptive_acceptance_enabled = true"},
+               {"treepm_gaussian_pair_lookup_enabled = false","treepm_gaussian_pair_lookup_enabled = true"},
+               {"treepm_adaptive_error_estimator = residual_derivative","treepm_adaptive_error_estimator = relative_monopole"},
+               {"treepm_full_residual_lookup_enabled = true","treepm_full_residual_lookup_enabled = false"},
+               {"treepm_leaf_simd_enabled = true","treepm_leaf_simd_enabled = false"}}) {
+        const auto position=stress_text.find(from);
+        require(position!=std::string::npos);
+        stress_text.replace(position,from.size(),to);
+      }
       workflows::ReferenceWorkflowRunner stress(multirate_config_with(4,stress_text,"multirate_m4_cache_stress"));
       auto plain=execute(stress,"multirate4_cache_stress_plain",5e-6);
       auto rejected=execute(stress,"multirate4_cache_stress_rejected",5e-6,nullptr,0U,4U,
@@ -797,14 +841,23 @@ void run(int rank,int ranks,std::uint64_t token) {
       require(replay.first.final_state_digest==rejected.first.final_state_digest);
     }
 
-    // (10) Highly skewed ownership (rank 0 owns nearly everything, the last
-    // rank owns nothing) with forced rollbacks: same physical trajectory as
+    // (10) Highly skewed ownership (with all decomposition weights at zero the
+    // startup planner gives every rank but the last a single particle; it never
+    // leaves a rank empty) with forced rollbacks: same physical trajectory as
     // the balanced run to roundoff, identical schedule on every rank, no
     // collective divergence (owner timeout on the _np2/_np4 registrations).
     if (has_multi_block_cycle) {
-      const auto skewed=initialState(rank,ranks,true);
-      auto skewed_run=execute(multirate4,"multirate4_skewed_rollback",5e-6,nullptr,0U,2U,
-          [&](workflows::ReferenceWorkflowOptions& options) { options.initial_state_override=&skewed; });
+      auto skewed_text=hierarchical_config.normalized_text;
+      for (const std::string weight : {"particle_count","tree_interaction","pm_mesh","active_fraction",
+                                       "memory_pressure","generic_work"}) {
+        const std::string key="\ndecomposition_"+weight+"_weight = ";
+        const auto position=skewed_text.find(key);
+        require(position!=std::string::npos);
+        skewed_text.replace(position,skewed_text.find('\n',position+1U)-position,key+"0");
+      }
+      workflows::ReferenceWorkflowRunner skewed(multirate_config_with(4,skewed_text,"multirate_m4_skewed"));
+      auto skewed_run=execute(skewed,"multirate4_skewed_rollback",5e-6,nullptr,0U,2U);
+      require(skewed_run.first.local_particle_count==(rank==ranks-1 ? 65U-static_cast<unsigned>(ranks) : 1U));
       check_blocks(skewed_run.first);
       require(skewed_run.first.multirate_forced_test_rollbacks>0U);
       require(skewed_run.first.hierarchical_block_records.size()==full4.records.size());
@@ -815,9 +868,9 @@ void run(int rank,int ranks,std::uint64_t token) {
         require(a.opens_pm_cycle==b.opens_pm_cycle && a.closes_pm_cycle==b.closes_pm_cycle);
       }
       require(skewed_run.second.integrator_state.current_time_code==4e-5);
-      require(mpi.allreduceSumDouble(phaseError(skewed_run.second.state,full4.last.second.state))<1e-18);
+      require(phaseError(gatherById(mpi,skewed_run.second.state),gatherById(mpi,full4.last.second.state))<1e-18);
       // Scheduler-preparation caches are rank-local: one identity-row build
-      // and one mass scan per rank (empty rank included), rollbacks keep them.
+      // and one mass scan per rank, rollbacks keep them.
       require(skewed_run.first.hierarchical_identity_row_rebuilds==1U);
       require(skewed_run.first.hierarchical_mass_max_scans==1U);
     }

@@ -76,7 +76,7 @@ namespace {
   state.particles.position_x_comoving[0] = 0.5;
   state.particles.position_y_comoving[0] = 0.5;
   state.particles.position_z_comoving[0] = 0.5;
-  state.particles.mass_code[0] = 0.0;
+  state.particles.mass_code[0] = 1.0e-12;  // snapshots require positive masses
   state.particle_sidecar.particle_id[0] = 1U;
   state.particle_sidecar.sfc_key[0] = 1U;
   state.particle_sidecar.species_tag[0] = static_cast<std::uint32_t>(core::ParticleSpecies::kDarkMatter);
