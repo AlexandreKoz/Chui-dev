@@ -1,5 +1,18 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-22 — unit, Hubble and frame contract (BUILT AND RUN)
+
+Configured lengths are comoving and h-free and are converted to code units in one place (ADR-UNITS-001). Eight defects
+were fixed, one of them partially. Findings, equations, evidence and limits:
+`docs/repair/unit_frame_contract_20261222.md`; contract: `docs/units_cosmology_provenance.md`.
+
+- The six two-rank star-formation and effective-ISM tests that failed on the box contract pass.
+- `integration_configure_presets` and `integration_core_dependency_direction` both reconfigure the build tree and
+  raced under `ctest -j`; they now share a resource lock.
+- **Reproducibility impact.** Box and softening values of Mpc decks are bitwise unchanged. Results change for other
+  length units, external-gas ICs (first step), legacy Schmidt star formation at a != 1, and star-forming runs with a
+  per-species softening. No schema change.
+
 ## 2026-12-22 — all-preset build and test repair (BUILT AND RUN)
 
 Production defects fixed (each is a bug fix; no configuration key or persisted schema changed):
@@ -35,7 +48,7 @@ thermodynamic state, MP02 leaf size, checkpoint cadence, convergence reference).
 **Evidence.** Every configure preset was built and its complete ctest suite run (OpenMPI, GCC 13, no GPU):
 - 0 failures: `base`, `cpu-only-debug`, `cpu-only-release{,-native,-lto,-native-lto}`, `hdf5-{debug,release}`,
   `pm-hdf5-fftw-debug`, `python-debug`, `mpi-release`, `cuda-{debug,release}`. `cpu-debug` aliases `cpu-only-debug`.
-- 6 failures, the box-size contract tests: `mpi-hdf5-fftw-debug`, `mpi-serial-hdf5-fftw-debug`,
+- 6 failures, the box-size contract tests (fixed by the entry above): `mpi-hdf5-fftw-debug`, `mpi-serial-hdf5-fftw-debug`,
   `mpi-hdf5-fftw-release{,-native,-lto,-native-lto}`, `mpi-cuda-hdf5-fftw-debug`.
 - `asan-debug`: no sanitizer report; its one real failure (the installed-package consumer lacked the sanitizer
   link flags) was fixed and that test rerun alone, not the whole suite.
