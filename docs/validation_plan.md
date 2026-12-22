@@ -1,5 +1,13 @@
 # Validation plan
 
+## 2026-12-22 — unit, Hubble and frame conventions
+
+`integration_unit_frame_invariance_{conventions,dmo,gas,star_formation,radiation,zoom,isolated}` and
+`_{dmo,gas}_mpi_two_rank`: one external IC at h = 0.674 and a = 0.1 (a = 1 for `isolated`) run with `length_unit = mpc`
+and `kpc`. Acceptance: all physical quantities agree to 1e-10, restart 2+2 equals 4 steps digest for digest,
+snapshot round trip. New length-dependent physics should add a variant here: tests at h = 1 or a = 1 cannot
+detect a wrong power of either. Measured values: [audit record](repair/unit_frame_contract_20261222.md).
+
 ## 2026-11-04 final-design closure — owner-run only
 
 New or extended tests (all NOT RUN):

@@ -1551,3 +1551,17 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
   configuration keys and the numerical methods. Configurations keep binding
   files by path and SHA-256; reproducibility impact: none for runs that stage
   the registered bytes.
+
+## 2026-12-22 — ADR-UNITS-001: configured lengths are comoving and h-free; one conversion to code units
+
+* Context: `cosmology.box_size_*` was stored in Mpc and consumed as a code length, which is correct only for
+  `length_unit = mpc`.
+* Decision (owner): keep the typed config in Mpc and kpc and convert at the point of use through
+  `core::boxSizeCode`, `core::comovingMpcToCode` and `core::comovingKpcToCode`. Hubble convention, frame and code
+  normalization stay separate operations. Cosmological modes refuse `coordinate_frame = physical`.
+* Alternatives rejected: storing the box in code units (it would change normalized configs, hashes and restart
+  compatibility of Mpc runs) and accepting `mpc/h` input (a second Hubble convention inside the config).
+* Public interface: the three `core` functions, `workflows::assignSpeciesSoftening` and the neutrino
+  `code_length_mpc` parameter are additive. No schema change.
+* Consequence: Mpc runs keep bitwise identical box and softening values; other units change results. See
+  `docs/repair/unit_frame_contract_20261222.md`.
