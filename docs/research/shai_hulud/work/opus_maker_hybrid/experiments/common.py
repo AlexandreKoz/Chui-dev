@@ -43,11 +43,11 @@ def metadata(**extra):
     return m
 
 
-def save(name, obj):
+def save(name, obj, indent=1):
     os.makedirs(RESULTS, exist_ok=True)
     path = os.path.join(RESULTS, name)
     with open(path + ".tmp", "w") as f:
-        json.dump(obj, f, indent=1, default=float)
+        json.dump(obj, f, indent=indent, default=float, separators=None if indent else (",", ":"))
         f.write("\n")
     os.replace(path + ".tmp", path)
 

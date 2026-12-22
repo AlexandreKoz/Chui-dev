@@ -48,6 +48,7 @@ for _ic in ("stress", "local"):
     STAGES[f"density_{_ic}"] = [nb(_ic, 256, 256), nb(_ic, 256, 2048), hy(_ic, 256, 64, 4, C), hy(_ic, 256, 128, 4, C), hy(_ic, 256, 128, 8, C),
                                 hy(_ic, 256, 512, 4, C), hy(_ic, 256, 256, 2, C), hy(_ic, 256, 256, 8, C)]
     STAGES[f"fine_{_ic}"] = core(_ic, 512, 2048)
+    STAGES[f"core_{_ic}"] = core(_ic, 256, 1024)                # extra timing repeats of the three decisive arms
     STAGES[f"dt_{_ic}"] = core(_ic, 128, 512, dt=0.005)
 
 
@@ -72,30 +73,46 @@ def launch(mode, s, r=None):
     print((q.stdout.strip() or "FAILED " + json.dumps(s) + q.stderr[-1500:]), flush=True)
 
 
-def summary():
+def rounded(o):
+    """Seven significant digits: compact files."""
+    if isinstance(o, float):
+        return float(f"{o:.7g}")
+    if isinstance(o, dict):
+        return {k: rounded(v) for k, v in o.items()}
+    return [rounded(v) for v in o] if isinstance(o, list) else o
+
+
+def summary(prefix="gate", only=None):
+    """prefix, only: file name prefix and source hash filter (the pre-registered campaign and later code live apart)."""
     for mode in ("score", "time"):
         out = {}
         for p in sorted(glob.glob(os.path.join(common.DATA, "arms", mode, "*.json"))):
             with open(p) as f:
                 d = json.load(f)
             key = os.path.basename(p)[:-5].replace("__", "/")
+            if only and d["meta"]["source_sha256_16"] != only:
+                continue
             d.pop("tag"), d.pop("mode")
             d["meta"] = {k: d["meta"][k] for k in ("source_sha256_16", "timestamp")}
             if "journal" in d:
                 ev = [e for e in d.pop("journal") if e["status"] == "committed"]
+                per = {}
+                for e in ev:                                     # released tiles per 0.1 time unit and trigger class
+                    per.setdefault(f"{e['t']:.1f}", {}).setdefault(e["kind"] + ":" + e["reason"], 0)
+                    per[f"{e['t']:.1f}"][e["kind"] + ":" + e["reason"]] += e["tiles"]
                 d["events"] = dict(n=len(ev), first=ev[0]["t"] if ev else None, last=ev[-1]["t"] if ev else None,
                                    max_deposit_residual=max([e.get("deposit_residual", 0.0) for e in ev], default=None),
-                                   released=[[round(e["t"], 3), e["kind"][:3], e["tiles"], e["reason"]] for e in ev])
+                                   tiles_by_time=per)
                 d.pop("policy_history")
             out[key] = d
         if out:
-            common.save(f"gate_{mode}.json", dict(meta=common.metadata(), arms=out))
+            common.save(f"{prefix}_{mode}.json", rounded(dict(meta=common.metadata(), arms=out)), indent=None)
             print(mode, len(out), "arms")
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "summary":
-        summary()
+        summary(*sys.argv[2:])
     elif sys.argv[1] == "score":
         with ThreadPoolExecutor(int(sys.argv[3]) if len(sys.argv) > 3 else 1) as ex:
             list(ex.map(lambda s: launch("score", s), STAGES[sys.argv[2]]))
