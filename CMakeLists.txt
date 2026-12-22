@@ -1465,7 +1465,10 @@ if(COSMOSIM_ENABLE_TESTS)
     tests/integration/test_mhd_hierarchy_runtime.cpp)
   target_link_libraries(test_integration_mhd_hierarchy_runtime PRIVATE cosmosim_mhd Threads::Threads)
   add_test(NAME integration_mhd_hierarchy_runtime COMMAND test_integration_mhd_hierarchy_runtime)
-  set_tests_properties(integration_mhd_hierarchy_runtime PROPERTIES LABELS "mhd;integration")
+  # 65-115 s in unoptimized builds: too close to the 120 s default to tell a hang
+  # from a loaded machine.
+  set_tests_properties(integration_mhd_hierarchy_runtime PROPERTIES TIMEOUT 1800 LABELS "mhd;integration")
+  set_tests_properties(integration_mhd_ideal_reference PROPERTIES TIMEOUT 1800)
 
   # Pass 19 (M07-09): composition particle closure through the level stepper.
   add_executable(test_integration_mhd_particle_closure_lane

@@ -198,7 +198,9 @@ PYBIND11_MODULE(_cosmosim, module) {
 
   py::class_<DiagnosticsEngine>(module, "DiagnosticsEngine")
       .def(py::init<SimulationConfig>())
-      .def("compute_run_health", &DiagnosticsEngine::computeRunHealth)
+      .def("compute_run_health", [](const DiagnosticsEngine& engine, const SimulationState& state) {
+        return engine.computeRunHealth(state);
+      })
       .def("compute_gas_xy_projection_density", [](const DiagnosticsEngine& engine, const SimulationState& state, std::size_t grid_n) {
         return engine.computeGasXyProjectionDensity(state, grid_n);
       })
