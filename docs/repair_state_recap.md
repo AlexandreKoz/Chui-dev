@@ -1,5 +1,28 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-22 — all-preset build and test repair (BUILT AND RUN)
+
+Production defects fixed (each is a bug fix; no configuration key or persisted schema changed):
+- **Migration.** Runtime particle packing no longer attaches gas-cell payloads. Gas cells travel only in AMR
+  patch payloads, and the commit refused the duplicates.
+- **Memory accounting.** Opening a multirate PM cycle publishes the retained capacity it grows (register B-10
+  pattern).
+- **MHD.** Unmagnetized PPM stencils keep B exactly zero. The magnetised-shock potential had the wrong sign.
+- **Thermochemistry.** Exactly electron-free cells get a trace H+/e- pair; before, they could never ionize.
+- **Composition transport.** Self-connected periodic faces are an exact null transfer.
+- **Dust, radio, black holes, supernovae.** Sputtering temperature factor inverted; synchrotron absorption
+  lacked the N(E) normalization; the disk receives the exact opposite of the applied torque; round-off can no
+  longer leave negative internal energy.
+- **Cosmic rays.** Particles can enter empty momentum bins, and a bin that drains within a step does so exactly.
+- **Gravity without FFTW.** The diagnostic DFT runs axis by axis: same transform, O(N^4) instead of O(N^6).
+
+Fixtures were corrected where they violated a production contract (leaf tiling, positive masses, complete
+thermodynamic state, MP02 leaf size, checkpoint cadence, convergence reference). Remaining failures are listed in
+`docs/repair_open_issues.md`.
+
+**Reproducibility impact.** Results change for runs that use the physics above. Multi-rank migration runs that
+previously aborted now proceed. FFTW-less forces change at round-off level.
+
 ## 2026-12-21 — MHD Pass 19 gap closure after adversarial audit (BUILT AND RUN: MPI + HDF5 + FFTW debug; PARTIAL, uncommitted)
 
 Ledger: `docs/architecture/chui_mhd_implementation_pass19_status.md` §12.

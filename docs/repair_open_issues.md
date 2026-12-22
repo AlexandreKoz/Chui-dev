@@ -1,3 +1,19 @@
+## 2026-12-22 — all-preset build and test repair: remaining items (OPEN)
+
+- **P0 OWNER DECISION (unchanged): box-size unit contract.** `cosmology.box_size_*` is stored in Mpc and used
+  as a code length. Decks with `length_unit = kpc` then see a box 1000 times too small, and the leaf-tiling
+  proof refuses them. Six two-rank tests fail in every MPI + HDF5 + FFTW build and are deliberately not masked:
+  `integration_star_formation_{source_runtime,empty_rank,id_registry,restart_source_runtime}_mpi_two_rank`,
+  `integration_star_formation_one_vs_two_rank_equivalence`, `integration_effective_ism_eos_hash_mpi_two_rank`.
+- **BLOCKED (Pass 21, unchanged).** `integration_mhd_composition_production_path` exits 77: composition MHD
+  exceeds MP02.
+- **CLOSED** by the 2026-12-22 repair (details in `docs/repair_state_recap.md`): the Pass 19 "OPEN
+  (pre-existing)" and "OPEN (exposed)" test lists below, and the campaign II items on MHD references, shadow
+  C04 snapshots, extended-physics assertions, the hierarchical TreePM workflow, the eight-rank phase-2 gravity
+  migration and the runtime-app MPI restart smoke.
+- **OPEN (cost).** Neutral gas near 1e4 K now ionizes, so its first source interval can need about 1e3 stiff
+  substeps per cell while the electron avalanche is resolved.
+
 ## 2026-12-21 — MHD Pass 19 gap closure after adversarial audit (OPEN / BLOCKED)
 
 See `docs/architecture/chui_mhd_implementation_pass19_status.md` §12 (uncommitted on top of `0d9f692`).
