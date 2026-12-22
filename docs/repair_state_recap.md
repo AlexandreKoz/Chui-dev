@@ -16,6 +16,9 @@ Production defects fixed (each is a bug fix; no configuration key or persisted s
 - **Cosmic rays.** Particles can enter empty momentum bins, and a bin that drains within a step does so exactly.
 - **Python bindings.** `compute_run_health` did not compile after `computeRunHealth` gained a view overload;
   the binding selects the state overload and the smoke test calls it.
+- **CUDA linkage.** `cosmosim_core` links the CUDA runtime publicly in CUDA builds, because its header
+  `core/device_buffer.hpp` calls it inline. No GPU was available: device execution stays NOT_RUN, and
+  `integration_pm_cuda_smoke` returns early without a device.
 - **Sharded snapshots.** Readback verification no longer rejects a shard that holds only gas for "missing"
   gravity-softening lanes, which snapshots store for non-gas types only. Multi-rank fixtures select the
   sharded layout in MPI + serial-HDF5 builds, where the single-file layout fails closed by design.

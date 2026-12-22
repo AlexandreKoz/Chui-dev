@@ -939,6 +939,9 @@ if(COSMOSIM_ENABLE_FFTW)
 endif()
 
 if(COSMOSIM_ENABLE_CUDA)
+  # core/device_buffer.hpp calls the CUDA runtime inline, so every consumer of
+  # the core headers needs it, not only the gravity backend.
+  target_link_libraries(cosmosim_core PUBLIC CUDA::cudart)
   target_link_libraries(cosmosim_gravity PUBLIC CUDA::cufft CUDA::cudart)
 endif()
 
