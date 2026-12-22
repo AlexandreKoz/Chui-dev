@@ -471,6 +471,7 @@ std::unique_ptr<NeutrinoSpectralSource> NeutrinoSpectralSource::fromConfig(const
   settings.k_min_h_mpc = nu.response_k_min_h_mpc;
   settings.k_max_h_mpc = nu.response_k_max_h_mpc;
   settings.hubble_param = config.cosmology.hubble_param;
+  settings.code_length_mpc = 1.0 / core::comovingMpcToCode(config, 1.0);
   settings.omega_baryon = config.cosmology.omega_baryon;
   return std::make_unique<NeutrinoSpectralSource>(background, spectral::BoltzmannTransferSet(std::move(epochs)),
                                                   settings, mpi, governor);
@@ -489,7 +490,7 @@ double NeutrinoSpectralSource::superconformalTimeSi(double scale_factor) const {
 
 std::size_t NeutrinoSpectralSource::binIndex(double k_pm) const noexcept {
   if (!(k_pm > 0.0)) return k_no_bin;
-  const double ln_k = std::log(k_pm / m_settings.hubble_param);
+  const double ln_k = std::log(k_pm / (m_settings.hubble_param * m_settings.code_length_mpc));
   if (ln_k < m_bin_ln_edges.front() || ln_k >= m_bin_ln_edges.back()) return k_no_bin;
   const double width = (m_bin_ln_edges.back() - m_bin_ln_edges.front()) / static_cast<double>(m_bin_k_h_mpc.size());
   const auto bin = static_cast<std::size_t>((ln_k - m_bin_ln_edges.front()) / width);
@@ -497,8 +498,8 @@ std::size_t NeutrinoSpectralSource::binIndex(double k_pm) const noexcept {
 }
 
 void NeutrinoSpectralSource::requireWavenumberDomain(double k_min_pm, double k_max_pm) const {
-  const double lo = k_min_pm / m_settings.hubble_param;
-  const double hi = k_max_pm / m_settings.hubble_param;
+  const double lo = k_min_pm / (m_settings.hubble_param * m_settings.code_length_mpc);
+  const double hi = k_max_pm / (m_settings.hubble_param * m_settings.code_length_mpc);
   if (lo < m_settings.k_min_h_mpc || hi > m_settings.k_max_h_mpc) {
     throw std::runtime_error("PM mesh wavenumbers [" + std::to_string(lo) + ", " + std::to_string(hi) +
                              "] h/Mpc exceed neutrinos.response_k_min/max_h_mpc [" +
@@ -696,7 +697,7 @@ void NeutrinoSpectralSource::computeLinearResponse(double a, std::span<const dou
 }
 
 double NeutrinoSpectralSource::multiplier(double k_pm) const noexcept {
-  const double ln_k = std::log(k_pm / m_settings.hubble_param);
+  const double ln_k = std::log(k_pm / (m_settings.hubble_param * m_settings.code_length_mpc));
   const std::size_t bins = m_bin_k_h_mpc.size();
   const double ln_first = std::log(m_bin_k_h_mpc.front());
   const double ln_last = std::log(m_bin_k_h_mpc.back());

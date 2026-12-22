@@ -128,6 +128,22 @@ void testTransferRatio() {
   source.finalizeObservation({}, {});
   const double f = source.densityFraction(0.5);
   CHUI_REQUIRE(closeRel(source.multiplier(0.674 * 0.1), 1.0 + f * 0.25, 1.0e-12));
+  // The PM wavenumber is comoving 1/code length: k[h/Mpc] = k_code / (h * L_code[Mpc]).
+  // The same physical mode expressed in 1/kpc must stay inside the same domain.
+  nu::NeutrinoSourceSettings kpc_settings = settings;
+  kpc_settings.code_length_mpc = 1.0e-3;
+  nu::NeutrinoSpectralSource kpc_source(bg, syntheticSet(bg, 49.0, 0.0, 0.25, 0.0), kpc_settings, nullptr, nullptr);
+  kpc_source.beginSolve(0.5);
+  kpc_source.finalizeObservation({}, {});
+  CHUI_REQUIRE(closeRel(kpc_source.multiplier(0.674 * 0.1 * 1.0e-3), 1.0 + f * 0.25, 1.0e-12));
+  kpc_source.requireWavenumberDomain(0.674 * 0.01 * 1.0e-3, 0.674 * 0.5 * 1.0e-3);
+  bool kpc_threw = false;
+  try {
+    kpc_source.requireWavenumberDomain(0.674 * 0.01, 0.674 * 0.5);  // 1/Mpc values are 1000x too large here
+  } catch (const std::runtime_error&) {
+    kpc_threw = true;
+  }
+  CHUI_REQUIRE(kpc_threw);
   bool threw = false;
   try {
     source.requireWavenumberDomain(0.674 * 1.0e-4, 0.674 * 0.5);  // below k_min

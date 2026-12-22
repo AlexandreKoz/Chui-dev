@@ -221,26 +221,27 @@ void syncTimeBinsFromSchedulers(
       config.numerics.gravity_softening_star_kpc_comoving > 0.0 ||
       config.numerics.gravity_softening_black_hole_kpc_comoving > 0.0 ||
       config.numerics.gravity_softening_tracer_kpc_comoving > 0.0;
-  values.epsilon_comoving_by_species.fill(config.numerics.gravity_softening_kpc_comoving * 1.0e-3);
+  values.epsilon_comoving_by_species.fill(
+      core::comovingKpcToCode(config, config.numerics.gravity_softening_kpc_comoving));
   values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kDarkMatter)] =
       (config.numerics.gravity_softening_dark_matter_kpc_comoving > 0.0)
-      ? (config.numerics.gravity_softening_dark_matter_kpc_comoving * 1.0e-3)
+      ? core::comovingKpcToCode(config, config.numerics.gravity_softening_dark_matter_kpc_comoving)
       : values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kDarkMatter)];
   values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)] =
       (config.numerics.gravity_softening_gas_kpc_comoving > 0.0)
-      ? (config.numerics.gravity_softening_gas_kpc_comoving * 1.0e-3)
+      ? core::comovingKpcToCode(config, config.numerics.gravity_softening_gas_kpc_comoving)
       : values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)];
   values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kStar)] =
       (config.numerics.gravity_softening_star_kpc_comoving > 0.0)
-      ? (config.numerics.gravity_softening_star_kpc_comoving * 1.0e-3)
+      ? core::comovingKpcToCode(config, config.numerics.gravity_softening_star_kpc_comoving)
       : values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kStar)];
   values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kBlackHole)] =
       (config.numerics.gravity_softening_black_hole_kpc_comoving > 0.0)
-      ? (config.numerics.gravity_softening_black_hole_kpc_comoving * 1.0e-3)
+      ? core::comovingKpcToCode(config, config.numerics.gravity_softening_black_hole_kpc_comoving)
       : values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kBlackHole)];
   values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kTracer)] =
       (config.numerics.gravity_softening_tracer_kpc_comoving > 0.0)
-      ? (config.numerics.gravity_softening_tracer_kpc_comoving * 1.0e-3)
+      ? core::comovingKpcToCode(config, config.numerics.gravity_softening_tracer_kpc_comoving)
       : values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kTracer)];
   return values;
 }
@@ -570,7 +571,7 @@ enum class SchedulerElementFamily {
     throw std::invalid_argument("gas-cell timestep criteria view has mismatched extents");
   }
   const auto species_softening = speciesSofteningByTag(config);
-  const double global_softening = config.numerics.gravity_softening_kpc_comoving * 1.0e-3;
+  const double global_softening = core::comovingKpcToCode(config, config.numerics.gravity_softening_kpc_comoving);
   const core::UnitSystem runtime_units = core::makeUnitSystem(
       config.units.length_unit,
       config.units.mass_unit,
@@ -772,6 +773,7 @@ enum class SchedulerElementFamily {
     }
   };
   if (element_family == SchedulerElementFamily::kGasCells) {
+    const std::array<double, 3> hydro_domain_extent_code = core::hydroDomainExtentCode(config);
     for_each_requested_element([&](std::uint32_t cell_index) {
       const std::uint32_t gas_index = view.gas_cells.gas_particle_index_by_cell[cell_index];
       if (gas_index != std::numeric_limits<std::uint32_t>::max() && gas_index >= particle_count) {
@@ -793,7 +795,7 @@ enum class SchedulerElementFamily {
           .coordinate_frame = config.units.coordinate_frame,
           .scale_factor = gravity_scale_factor,
           .stability_rule = core::hydroCflStabilityRuleFor(config),
-          .active_axis = core::activeHydroAxes(cell_widths, core::hydroDomainExtentCode(config)),
+          .active_axis = core::activeHydroAxes(cell_widths, hydro_domain_extent_code),
       };
       // G1.2: under recursive subcycling the coarse interval is bounded by
       // r^(L - L_min) times the cell's own CFL step (it is subcycled).
@@ -2580,9 +2582,10 @@ void TimeCoordinator::runHierarchicalSegment(
     double coarse_dt = mpi.allreduceMinDouble(local_min) * static_cast<double>(periods);
     const double speed_max = -mpi.allreduceMinDouble(-local_speed_max);
     const double acceleration_max = -mpi.allreduceMinDouble(-local_acceleration_max);
-    const double dx = config.cosmology.box_size_x_mpc_comoving / config.numerics.treepm_pm_grid_nx;
-    const double dy = config.cosmology.box_size_y_mpc_comoving / config.numerics.treepm_pm_grid_ny;
-    const double dz = config.cosmology.box_size_z_mpc_comoving / config.numerics.treepm_pm_grid_nz;
+    const std::array<double, 3> box_size_code = core::boxSizeCode(config);
+    const double dx = box_size_code[0] / config.numerics.treepm_pm_grid_nx;
+    const double dy = box_size_code[1] / config.numerics.treepm_pm_grid_ny;
+    const double dz = box_size_code[2] / config.numerics.treepm_pm_grid_nz;
     const double split_scale = config.numerics.treepm_asmth_cells*std::cbrt(dx*dy*dz);
     // Collective in both modes so every rank issues identical reductions.
     const double global_mass_sum = mpi.allreduceSumDouble(local_mass_sum);
@@ -2596,8 +2599,8 @@ void TimeCoordinator::runHierarchicalSegment(
       // interval only needs the typical (mass-weighted RMS) particle to move
       // a fraction of min(r_s, mean interparticle spacing). Fast particles in
       // dense regions keep their own fine rungs for the short-range force.
-      const double box_volume = config.cosmology.box_size_x_mpc_comoving *
-          config.cosmology.box_size_y_mpc_comoving * config.cosmology.box_size_z_mpc_comoving;
+      const double box_volume = box_size_code[0] *
+          box_size_code[1] * box_size_code[2];
       const double mean_spacing = global_particle_count > 0.0
           ? std::cbrt(box_volume / global_particle_count) : split_scale;
       const double speed_rms_comoving = global_mass_sum > 0.0

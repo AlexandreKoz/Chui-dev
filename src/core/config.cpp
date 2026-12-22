@@ -6294,6 +6294,17 @@ using internal::roundTripDoubleToString;
   // below.  Supplying competing endpoint families without selecting an
   // authority is ambiguous and therefore fails closed.
   const ModePolicy resolved_mode_policy = buildModePolicy(frozen.config.mode);
+  // One representation per mode: cosmological modes drift, kick and store
+  // comoving coordinates. With coordinate_frame=physical the CFL limiter and the
+  // density-based sources would read the same lanes as physical, which agrees
+  // with gravity only at a = 1.
+  if (resolved_mode_policy.cosmological_comoving_frame &&
+      frozen.config.units.coordinate_frame == CoordinateFrame::kPhysical) {
+    throw ConfigError(
+        "units.coordinate_frame=physical is not valid for the cosmological modes cosmo_cube and zoom_in, "
+        "whose state is comoving; set units.coordinate_frame=comoving (all lengths are then comoving, and the "
+        "two frames coincide only at a = 1)");
+  }
   if (!entries.contains("numerics.integrator_time_variable")) {
     if (!resolved_mode_policy.cosmological_comoving_frame) {
       frozen.config.numerics.integrator_time_variable =
@@ -6482,6 +6493,22 @@ FrozenConfig loadFrozenConfigFromString(
     const ParseOptions& options) {
   const auto entries = parseEntries(config_text);
   return normalizeValidateFreeze(entries, config_text, source_name, options);
+}
+
+double comovingMpcToCode(const SimulationConfig& config, double length_mpc_comoving) {
+  const UnitSystem units = makeUnitSystem(
+      config.units.length_unit, config.units.mass_unit, config.units.velocity_unit);
+  return length_mpc_comoving * (constants::k_megaparsec_si / units.length_si_per_code);
+}
+
+double comovingKpcToCode(const SimulationConfig& config, double length_kpc_comoving) {
+  return comovingMpcToCode(config, length_kpc_comoving * 1.0e-3);
+}
+
+std::array<double, 3> boxSizeCode(const SimulationConfig& config) {
+  return {comovingMpcToCode(config, config.cosmology.box_size_x_mpc_comoving),
+          comovingMpcToCode(config, config.cosmology.box_size_y_mpc_comoving),
+          comovingMpcToCode(config, config.cosmology.box_size_z_mpc_comoving)};
 }
 
 DerivedRuntimeConfig deriveRuntimeConfig(const FrozenConfig& frozen_config) {

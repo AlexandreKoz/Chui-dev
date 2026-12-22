@@ -4163,7 +4163,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
             .coordinate_frame = m_config.units.coordinate_frame,
             .scale_factor = cfl_scale_factor,
             .stability_rule = core::hydroCflStabilityRuleFor(m_config),
-            .active_axis = core::activeHydroAxes(widths, core::hydroDomainExtentCode(m_config)),
+            .active_axis = core::activeHydroAxes(widths, m_hydro_domain_extent_code),
         };
         const core::HydroCflDiagnostics diagnostics = core::makeHydroCflDiagnostics(
             row, input, 0.4, level_dt, context.state.gas_cells.gas_cell_id[row], p.patch_id[patch]);
@@ -4209,9 +4209,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   [[nodiscard]] internal::MhdDomainSpec magnetizedDomain(const core::SimulationState& state) {
     amr::ProductionAmrHydroOptions options{};
     options.physical_boundary_kind = hydroBoundaryKindFromModePolicy(m_mode_policy.hydro_boundary);
-    options.periodic_box_extent_comoving = {m_config.cosmology.box_size_x_mpc_comoving,
-                                            m_config.cosmology.box_size_y_mpc_comoving,
-                                            m_config.cosmology.box_size_z_mpc_comoving};
+    options.periodic_box_extent_comoving = core::boxSizeCode(m_config);
     const auto [origin, extent] =
         globalAmrHierarchyDomain(state, options, "MHD leaf-hierarchy domain");
     internal::MhdDomainSpec domain{};
@@ -4372,10 +4370,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         .riemann_solver_kind = hydroRiemannSolverKindFromConfig(m_config),
         // Patch coordinates share the comoving coordinate frame of the
         // configured box (same convention as the fixed-grid layout).
-        .periodic_box_extent_comoving = {
-            m_config.cosmology.box_size_x_mpc_comoving,
-            m_config.cosmology.box_size_y_mpc_comoving,
-            m_config.cosmology.box_size_z_mpc_comoving},
+        .periodic_box_extent_comoving = core::boxSizeCode(m_config),
         .thermodynamic_cache = amrThermodynamicCachePolicy(update.scale_factor, source_context.redshift),
         // P1-HYDRO-02: CTU needs the edge stencil ghost block (same config
         // authority as the solver's integration scheme, rank-uniform).
@@ -6083,7 +6078,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         .stability_rule = core::hydroCflStabilityRuleFor(m_config),
         .active_axis = core::activeHydroAxes(
             {m_geometry.cell_width_x_comoving, m_geometry.cell_width_y_comoving, m_geometry.cell_width_z_comoving},
-            core::hydroDomainExtentCode(m_config)),
+            m_hydro_domain_extent_code),
     };
     const auto patch_identity = patchIdentityForCellRow(state, cell_index);
     return core::makeHydroCflDiagnostics(
@@ -6166,6 +6161,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   }
 
   const core::SimulationConfig& m_config;
+  // Immutable: evaluated once because the CFL guards read it per cell.
+  const std::array<double, 3> m_hydro_domain_extent_code = core::hydroDomainExtentCode(m_config);
   const core::ModePolicy& m_mode_policy;
   const parallel::MpiContext& m_mpi_context;
   core::MemoryGovernor* m_memory_governor = nullptr;

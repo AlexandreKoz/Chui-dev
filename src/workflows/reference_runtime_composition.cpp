@@ -272,11 +272,11 @@ namespace {
       inputs.mode_policy.gravity_boundary ==
       core::GravityBoundaryModel::kPeriodicPoisson;
   const double box_size_x =
-      inputs.config.cosmology.box_size_x_mpc_comoving;
+      core::boxSizeCode(inputs.config)[0];
   const double box_size_y =
-      inputs.config.cosmology.box_size_y_mpc_comoving;
+      core::boxSizeCode(inputs.config)[1];
   const double box_size_z =
-      inputs.config.cosmology.box_size_z_mpc_comoving;
+      core::boxSizeCode(inputs.config)[2];
 
   return RuntimeModuleDescriptor{
       .module_id = "drift",

@@ -1368,6 +1368,17 @@ class ConfigError : public std::runtime_error {
     const std::string& source_name,
     const ParseOptions& options = {});
 
+// Configured comoving lengths are stored in Mpc or kpc, as their names state;
+// runtime coordinates use units.length_unit. These are the only conversions
+// between the two. For length_unit = mpc the value is returned unchanged.
+// The result is a comoving length, like the stored positions it is compared
+// with: no scale factor is applied (consumers that need a proper length multiply
+// by a). It contains no factor of h either: configured lengths are h-free
+// ("mpc/h" is rejected) and h^-1 units exist only at the IC and snapshot boundary.
+[[nodiscard]] double comovingMpcToCode(const SimulationConfig& config, double length_mpc_comoving);
+[[nodiscard]] double comovingKpcToCode(const SimulationConfig& config, double length_kpc_comoving);
+[[nodiscard]] std::array<double, 3> boxSizeCode(const SimulationConfig& config);
+
 [[nodiscard]] DerivedRuntimeConfig deriveRuntimeConfig(const FrozenConfig& frozen_config);
 [[nodiscard]] std::string serializeDerivedRuntimeConfig(const DerivedRuntimeConfig& derived_config);
 

@@ -80,7 +80,8 @@ struct NeutrinoSourceSettings {
   std::size_t history_capacity = 4096U;
   double k_min_h_mpc = 0.0;
   double k_max_h_mpc = 0.0;
-  double hubble_param = 0.0;           // converts PM k [1/Mpc] -> [h/Mpc]
+  double hubble_param = 0.0;           // converts k [1/Mpc] -> [h/Mpc]
+  double code_length_mpc = 1.0;        // converts PM k [1/code length] -> [1/Mpc]
   double omega_baryon = 0.0;
 };
 

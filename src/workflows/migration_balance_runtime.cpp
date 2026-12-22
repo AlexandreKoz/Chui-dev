@@ -420,11 +420,11 @@ void compactStateToCurrentOwner(
   parallel::DecompositionConfig decomposition_config;
   decomposition_config.world_size = world_size;
   decomposition_config.domain_x_min_comov = 0.0;
-  decomposition_config.domain_x_max_comov = config.cosmology.box_size_x_mpc_comoving;
+  decomposition_config.domain_x_max_comov = core::boxSizeCode(config)[0];
   decomposition_config.domain_y_min_comov = 0.0;
-  decomposition_config.domain_y_max_comov = config.cosmology.box_size_y_mpc_comoving;
+  decomposition_config.domain_y_max_comov = core::boxSizeCode(config)[1];
   decomposition_config.domain_z_min_comov = 0.0;
-  decomposition_config.domain_z_max_comov = config.cosmology.box_size_z_mpc_comoving;
+  decomposition_config.domain_z_max_comov = core::boxSizeCode(config)[2];
   decomposition_config.owned_particle_weight = 0.0;
   decomposition_config.active_target_weight = 0.0;
   decomposition_config.remote_tree_interaction_weight = 0.0;
@@ -3315,9 +3315,7 @@ bool reconcilePublishedMigrationAccounting(
     AmrGeometryAssurance geometry;
     const auto domain = geometry.assure(working_state, mpi_context, services.memory_governor,
         {.require_explicit_geometry = true, .periodic = mode.hydro_boundary == core::BoundaryCondition::kPeriodic,
-         .periodic_box_extent_comoving = {config.cosmology.box_size_x_mpc_comoving,
-                                          config.cosmology.box_size_y_mpc_comoving,
-                                          config.cosmology.box_size_z_mpc_comoving}},
+         .periodic_box_extent_comoving = core::boxSizeCode(config)},
         "magnetized migration candidate leaf tiling");
     std::exception_ptr magnetic_failure;
     try {
@@ -3492,10 +3490,10 @@ constexpr std::size_t k_startup_density_grid = 16;
 }
 
 [[nodiscard]] std::size_t startupDensityCellIndex(
-    const core::SimulationConfig& config, double x, double y, double z) {
-  const double box_x = config.cosmology.box_size_x_mpc_comoving;
-  const double box_y = config.cosmology.box_size_y_mpc_comoving;
-  const double box_z = config.cosmology.box_size_z_mpc_comoving;
+    const std::array<double, 3>& box_size_code, double x, double y, double z) {
+  const double box_x = box_size_code[0];
+  const double box_y = box_size_code[1];
+  const double box_z = box_size_code[2];
   const std::size_t ix = (box_x > 0.0)
       ? std::min<std::size_t>(
             k_startup_density_grid - 1U,
@@ -3521,8 +3519,8 @@ constexpr std::size_t k_startup_density_grid = 16;
 }
 
 [[nodiscard]] std::size_t startupPmXIndex(
-    const core::SimulationConfig& config, double x, std::size_t pm_x_bins) {
-  const double box_x = config.cosmology.box_size_x_mpc_comoving;
+    const std::array<double, 3>& box_size_code, double x, std::size_t pm_x_bins) {
+  const double box_x = box_size_code[0];
   if (box_x <= 0.0 || pm_x_bins == 0) {
     return std::size_t{0};
   }
@@ -3536,6 +3534,7 @@ struct StartupDensityOccupancyGrids {
   std::vector<std::uint32_t> active_occupancy;
   std::vector<std::uint32_t> gas_occupancy;
   std::vector<std::uint32_t> pm_x_occupancy;
+  std::array<double, 3> box_size_code{};
 };
 
 [[nodiscard]] StartupDensityOccupancyGrids buildStartupDensityOccupancyGrids(
@@ -3544,6 +3543,7 @@ struct StartupDensityOccupancyGrids {
   constexpr std::size_t k_grid_cells =
       k_startup_density_grid * k_startup_density_grid * k_startup_density_grid;
   StartupDensityOccupancyGrids grids;
+  grids.box_size_code = core::boxSizeCode(config);
   grids.occupancy.assign(k_grid_cells, 0U);
   grids.active_occupancy.assign(k_grid_cells, 0U);
   grids.gas_occupancy.assign(k_grid_cells, 0U);
@@ -3551,7 +3551,7 @@ struct StartupDensityOccupancyGrids {
       static_cast<std::size_t>(std::max(config.numerics.treepm_pm_grid_nx, 1)), 0U);
   for (std::size_t particle_index = 0; particle_index < state.particles.size(); ++particle_index) {
     const std::size_t cell = startupDensityCellIndex(
-        config,
+        grids.box_size_code,
         state.particles.position_x_comoving[particle_index],
         state.particles.position_y_comoving[particle_index],
         state.particles.position_z_comoving[particle_index]);
@@ -3564,7 +3564,7 @@ struct StartupDensityOccupancyGrids {
       ++grids.gas_occupancy[cell];
     }
     ++grids.pm_x_occupancy[startupPmXIndex(
-        config, state.particles.position_x_comoving[particle_index],
+        grids.box_size_code, state.particles.position_x_comoving[particle_index],
         grids.pm_x_occupancy.size())];
   }
   return grids;
@@ -3625,12 +3625,12 @@ struct StartupDecompositionWeight {
   const double y = state.particles.position_y_comoving[particle_index];
   const double z = state.particles.position_z_comoving[particle_index];
   weight.sfc_key = parallel::sfcKeyForPosition(x, y, z, decomposition_config);
-  const std::size_t density_cell = startupDensityCellIndex(config, x, y, z);
+  const std::size_t density_cell = startupDensityCellIndex(grids.box_size_code, x, y, z);
   const std::uint32_t local_density = grids.occupancy[density_cell];
   const std::uint32_t local_active = grids.active_occupancy[density_cell];
   const std::uint32_t local_gas = grids.gas_occupancy[density_cell];
   const std::uint32_t pm_load =
-      grids.pm_x_occupancy[startupPmXIndex(config, x, grids.pm_x_occupancy.size())];
+      grids.pm_x_occupancy[startupPmXIndex(grids.box_size_code, x, grids.pm_x_occupancy.size())];
   const std::uint32_t species_tag = state.particleSpeciesTag(particle_index);
   double amr_patch_cost = 0.0;
   if (species_tag == static_cast<std::uint32_t>(core::ParticleSpecies::kGas) &&
@@ -4020,7 +4020,7 @@ void MigrationBalanceRuntime::initializeOwnership(
     throw std::invalid_argument(
         "initial ownership requires a nonzero PM x extent and world size");
   }
-  const double box_size_x = m_config.cosmology.box_size_x_mpc_comoving;
+  const double box_size_x = core::boxSizeCode(m_config)[0];
   for (std::size_t index = 0; index < state.particles.size(); ++index) {
     double wrapped_x = state.particles.position_x_comoving[index];
     if (box_size_x > 0.0) {

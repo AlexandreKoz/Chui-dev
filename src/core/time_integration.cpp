@@ -3182,10 +3182,8 @@ HydroCflStabilityRule hydroCflStabilityRuleFor(const SimulationConfig& config) n
       : HydroCflStabilityRule::kDimensionSummed;
 }
 
-std::array<double, 3> hydroDomainExtentCode(const SimulationConfig& config) noexcept {
-  return {config.cosmology.box_size_x_mpc_comoving,
-          config.cosmology.box_size_y_mpc_comoving,
-          config.cosmology.box_size_z_mpc_comoving};
+std::array<double, 3> hydroDomainExtentCode(const SimulationConfig& config) {
+  return boxSizeCode(config);
 }
 
 double computeDirectionalCflTimeStep(const DirectionalCflTimeStepInput& input, double c_cfl) {

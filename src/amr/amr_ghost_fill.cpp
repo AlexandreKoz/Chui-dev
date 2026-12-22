@@ -555,6 +555,16 @@ void selectSourceCells(
     });
   }
 
+  // A deep periodic layer can wrap around the box back into the target itself
+  // (patch plus neighbours thinner than the stencil). The leaves tile the box,
+  // so the target is the only source and its real cell is the exact value.
+  if (selection.cells.empty() && any_relation && containsPoint(target_patch, probe)) {
+    const std::size_t source_cell = cellContainingPoint(target_patch, probe);
+    requireSourceCellAvailable(target, source_cell);
+    selection.cells.push_back(SelectedSourceCell{.patch = &target, .cell = source_cell});
+    return;
+  }
+
   validateAndOrderFineSourceCoverage(target_patch, ghost, layer, frame, selection);
   return;
 }
