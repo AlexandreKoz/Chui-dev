@@ -2873,6 +2873,9 @@ if(COSMOSIM_ENABLE_TESTS)
     @ONLY)
   add_test(NAME integration_core_dependency_direction
            COMMAND ${CMAKE_COMMAND} -P "${CMAKE_BINARY_DIR}/test_core_dependency_direction.cmake")
+  # Both reconfigure this build tree; concurrent runs corrupt each other's try_compile probes.
+  set_tests_properties(integration_configure_presets integration_core_dependency_direction
+    PROPERTIES RESOURCE_LOCK cosmosim_build_tree_configure)
 
   configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_ic_decomposition_structure.cmake.in"
