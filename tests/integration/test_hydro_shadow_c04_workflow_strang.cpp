@@ -150,6 +150,8 @@ namespace {
 int main() {
   using namespace cosmosim;
   const std::filesystem::path root = std::filesystem::path("integration_outputs") / "c04_workflow_strang";
+  // Committed snapshots are never overwritten: drop this fixture's previous run.
+  std::filesystem::remove_all(root);
   const core::SimulationState initial = makeState();
   const auto run = [&](std::string_view name, bool shadow) {
     const auto frozen = core::loadFrozenConfigFromString(deck(name, shadow), "test_hydro_shadow_c04_workflow_strang");
