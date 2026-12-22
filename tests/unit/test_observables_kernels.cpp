@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -430,27 +431,36 @@ void testFitsStream() {
   for (std::size_t i = 0; i < values.size(); ++i) values[i] = 0.25 * static_cast<double>(i) - 1.0;
   o::FitsImage resident = image;
   resident.data = values;
-  o::writeFitsImage("pass04_resident.fits", resident);
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+      ("chui_observables_fits_" + std::to_string(std::random_device{}()));
+  std::filesystem::create_directories(dir);
+  const std::string resident_path = (dir / "resident.fits").string();
+  const std::string stream_path = (dir / "stream.fits").string();
+  const std::string abandoned_path = (dir / "abandoned.fits").string();
+  o::writeFitsImage(resident_path, resident);
   {
-    o::FitsStreamWriter writer("pass04_stream.fits", image);
+    o::FitsStreamWriter writer(stream_path, image);
     writer.append(std::span<const double>(values).subspan(0, 5));
     writer.append(std::span<const double>(values).subspan(5));
     writer.finish();
     std::vector<double> back(4);
-    o::readFitsDoubles("pass04_stream.fits", writer.headerBytes(), 6, back);
+    o::readFitsDoubles(stream_path, writer.headerBytes(), 6, back);
     for (std::size_t i = 0; i < 4U; ++i) CHUI_REQUIRE(back[i] == values[6 + i]);
   }
-  std::ifstream r("pass04_resident.fits", std::ios::binary);
-  std::ifstream t("pass04_stream.fits", std::ios::binary);
+  std::ifstream r(resident_path, std::ios::binary);
+  std::ifstream t(stream_path, std::ios::binary);
   const std::string rb((std::istreambuf_iterator<char>(r)), std::istreambuf_iterator<char>());
   const std::string tb((std::istreambuf_iterator<char>(t)), std::istreambuf_iterator<char>());
   CHUI_REQUIRE(rb == tb);
   {
-    o::FitsStreamWriter abandoned("pass04_abandoned.fits", image);
+    o::FitsStreamWriter abandoned(abandoned_path, image);
     abandoned.append(std::span<const double>(values).subspan(0, 3));
   }
-  CHUI_REQUIRE(!std::filesystem::exists("pass04_abandoned.fits") &&
-               !std::filesystem::exists("pass04_abandoned.fits.partial"));
+  CHUI_REQUIRE(!std::filesystem::exists(abandoned_path) &&
+               !std::filesystem::exists(abandoned_path + ".partial"));
+  r.close();
+  t.close();
+  std::filesystem::remove_all(dir);
 }
 
 // Corrective pass 04 (A01-02): the plan refuses before allocation when one
