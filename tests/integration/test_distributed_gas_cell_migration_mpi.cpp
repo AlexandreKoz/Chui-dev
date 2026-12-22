@@ -21,18 +21,28 @@
 
 namespace {
 
+// Patch 9001 (one unit cube, parentless gas) and patch 9002 (two unit cubes,
+// every cell sharing parent particle 5001) tile the 3x1x1 periodic box. Four
+// cells per unit length keep every extent wider than the PPM stencil.
+constexpr std::uint16_t k_unit_cells = 4U;
+constexpr std::uint32_t k_parentless_cells = 64U;
+constexpr std::uint32_t k_shared_parent_cells = 128U;
+constexpr std::uint32_t k_cell_count = k_parentless_cells + k_shared_parent_cells;
+
 std::string configText(int world_size) {
   std::ostringstream stream;
   stream << "schema_version = 1\n\n";
   stream << "[mode]\n";
   stream << "mode = cosmo_cube\n";
   stream << "ic_file = generated\n\n";
+  // Periodic AMR hydro requires the leaves to tile the whole box.
+  stream << "[cosmology]\nbox_size_x = 3.0\nbox_size_y = 1.0\nbox_size_z = 1.0\n\n";
   stream << "[numerics]\n";
   stream << "time_begin_code = 0.01\n";
   stream << "time_end_code = 0.0103\n";
   stream << "max_global_steps = 2\n";
   stream << "hierarchical_max_rung = 0\n";
-  stream << "treepm_pm_grid = 8\n";
+  stream << "treepm_pm_grid_nx = 24\ntreepm_pm_grid_ny = 8\ntreepm_pm_grid_nz = 8\n";
   stream << "treepm_asmth_cells = 1.25\n";
   // This ownership test uses a deliberately small mesh; keep r_cut < L/2.
   stream << "treepm_rcut_cells = 3.9\n";
@@ -68,7 +78,7 @@ cosmosim::core::SimulationState makeState() {
   namespace core = cosmosim::core;
   core::SimulationState state;
   state.resizeParticles(2);
-  state.resizeCells(3);
+  state.resizeCells(k_cell_count);
   state.resizePatches(2);
   state.metadata.run_name = "distributed_gas_cell_migration_mpi";
   state.metadata.snapshot_stem = "snapshot";
@@ -84,7 +94,7 @@ cosmosim::core::SimulationState makeState() {
       static_cast<std::uint32_t>(core::ParticleSpecies::kGas),
       static_cast<std::uint32_t>(core::ParticleSpecies::kDarkMatter)};
   state.particle_sidecar.owning_rank = {0U, 0U};
-  state.particles.position_x_comoving = {0.75, 0.25};
+  state.particles.position_x_comoving = {2.0, 0.25};
   state.particles.position_y_comoving = {0.50, 0.50};
   state.particles.position_z_comoving = {0.50, 0.50};
   state.particles.mass_code = {2.0, 4.0};
@@ -92,58 +102,50 @@ cosmosim::core::SimulationState makeState() {
 
   state.patches.patch_id = {9001U, 9002U};
   state.patches.level = {0, 0};
-  state.patches.first_cell = {0U, 1U};
-  state.patches.cell_count = {1U, 2U};
+  state.patches.first_cell = {0U, k_parentless_cells};
+  state.patches.cell_count = {k_parentless_cells, k_shared_parent_cells};
   state.patches.owning_rank = {0U, 0U};
-  state.patches.origin_x_comoving = {0.0, 0.65};
-  state.patches.origin_y_comoving = {0.45, 0.45};
-  state.patches.origin_z_comoving = {0.45, 0.45};
-  state.patches.extent_x_comoving = {0.1, 0.2};
-  state.patches.extent_y_comoving = {0.1, 0.1};
-  state.patches.extent_z_comoving = {0.1, 0.1};
-  state.patches.cell_dim_x = {1U, 2U};
-  state.patches.cell_dim_y = {1U, 1U};
-  state.patches.cell_dim_z = {1U, 1U};
+  state.patches.origin_x_comoving = {0.0, 1.0};
+  state.patches.origin_y_comoving = {0.0, 0.0};
+  state.patches.origin_z_comoving = {0.0, 0.0};
+  state.patches.extent_x_comoving = {1.0, 2.0};
+  state.patches.extent_y_comoving = {1.0, 1.0};
+  state.patches.extent_z_comoving = {1.0, 1.0};
+  state.patches.cell_dim_x = {k_unit_cells, 2U * k_unit_cells};
+  state.patches.cell_dim_y = {k_unit_cells, k_unit_cells};
+  state.patches.cell_dim_z = {k_unit_cells, k_unit_cells};
 
-  struct CellSeed {
-    std::uint64_t gas_cell_id;
-    std::optional<std::uint64_t> parent_particle_id;
-    std::uint64_t patch_id;
-    std::uint32_t patch_index;
-    double x;
-    double density;
-  };
-  const std::array<CellSeed, 3> cells{{
-      {8001U, std::nullopt, 9001U, 0U, 0.05, 1.0},
-      {8002U, 5001U, 9002U, 1U, 0.70, 1.2},
-      {8003U, 5001U, 9002U, 1U, 0.80, 0.9},
-  }};
   std::vector<core::GasCellIdentityRecord> records;
-  records.reserve(cells.size());
-  for (std::uint32_t row = 0; row < cells.size(); ++row) {
-    const CellSeed& seed = cells[row];
-    state.cells.center_x_comoving[row] = seed.x;
-    state.cells.center_y_comoving[row] = 0.5;
-    state.cells.center_z_comoving[row] = 0.5;
-    const double cell_dx = state.patches.extent_x_comoving[seed.patch_index] /
-        static_cast<double>(state.patches.cell_dim_x[seed.patch_index]);
-    const double cell_dy = state.patches.extent_y_comoving[seed.patch_index] /
-        static_cast<double>(state.patches.cell_dim_y[seed.patch_index]);
-    const double cell_dz = state.patches.extent_z_comoving[seed.patch_index] /
-        static_cast<double>(state.patches.cell_dim_z[seed.patch_index]);
+  records.reserve(k_cell_count);
+  for (std::uint32_t row = 0; row < k_cell_count; ++row) {
+    const std::uint32_t patch = row < k_parentless_cells ? 0U : 1U;
+    const std::uint32_t local = row - state.patches.first_cell[patch];
+    const std::uint32_t nx = state.patches.cell_dim_x[patch];
+    const std::uint32_t ny = state.patches.cell_dim_y[patch];
+    const double cell_dx = state.patches.extent_x_comoving[patch] / static_cast<double>(nx);
+    const double cell_dy = state.patches.extent_y_comoving[patch] / static_cast<double>(ny);
+    const double cell_dz = state.patches.extent_z_comoving[patch] /
+        static_cast<double>(state.patches.cell_dim_z[patch]);
+    state.cells.center_x_comoving[row] =
+        state.patches.origin_x_comoving[patch] + (static_cast<double>(local % nx) + 0.5) * cell_dx;
+    state.cells.center_y_comoving[row] = (static_cast<double>((local / nx) % ny) + 0.5) * cell_dy;
+    state.cells.center_z_comoving[row] = (static_cast<double>(local / (nx * ny)) + 0.5) * cell_dz;
+    // Three unit cubes with distinct density and pressure.
+    const auto cube = static_cast<std::size_t>(state.cells.center_x_comoving[row]);
+    const double density = std::array{1.0, 1.2, 0.9}[cube];
     const double cell_volume = cell_dx * cell_dy * cell_dz;
-    state.cells.mass_code[row] = seed.density * cell_volume;
-    state.cells.patch_index[row] = seed.patch_index;
-    state.gas_cells.density_code[row] = seed.density;
-    state.gas_cells.pressure_code[row] = 1.0 + 0.1 * static_cast<double>(row);
+    state.cells.mass_code[row] = density * cell_volume;
+    state.cells.patch_index[row] = patch;
+    state.gas_cells.density_code[row] = density;
+    state.gas_cells.pressure_code[row] = 1.0 + 0.1 * static_cast<double>(cube);
     state.gas_cells.internal_energy_code[row] = 2.5;
     state.gas_cells.temperature_code[row] = 1.0;
     state.gas_cells.sound_speed_code[row] = 1.0;
     state.gas_cells.metal_mass_code[row] = 0.02 * state.cells.mass_code[row];
     records.push_back(core::GasCellIdentityRecord{
-        .gas_cell_id = seed.gas_cell_id,
-        .parent_particle_id = seed.parent_particle_id,
-        .owning_patch_id = seed.patch_id,
+        .gas_cell_id = 8001U + row,
+        .parent_particle_id = patch == 0U ? std::nullopt : std::optional<std::uint64_t>{5001U},
+        .owning_patch_id = state.patches.patch_id[patch],
         .local_cell_row = row,
     });
   }
@@ -191,7 +193,7 @@ int main() {
 
   const bool has_parentless = first_restart.state.gas_cell_identity.findByGasCellId(8001U) != nullptr;
   const bool has_shared_parent =
-      first_restart.state.gas_cell_identity.rowsForParentParticleId(5001U).size() == 2U;
+      first_restart.state.gas_cell_identity.rowsForParentParticleId(5001U).size() == k_shared_parent_cells;
   const std::uint64_t global_parentless = cosmosim::parallel::MpiContext{}.allreduceSumUint64(has_parentless ? 1U : 0U);
   const std::uint64_t global_shared_parent =
       cosmosim::parallel::MpiContext{}.allreduceSumUint64(has_shared_parent ? 1U : 0U);
@@ -210,7 +212,7 @@ int main() {
 
   const std::uint64_t local_cell_count = resumed_restart.state.cells.size();
   const std::uint64_t global_cell_count = cosmosim::parallel::MpiContext{}.allreduceSumUint64(local_cell_count);
-  assert(global_cell_count == 3U);
+  assert(global_cell_count == k_cell_count);
   double local_metal_mass = 0.0;
   for (const double metal_mass_code : resumed_restart.state.gas_cells.metal_mass_code) {
     local_metal_mass += metal_mass_code;

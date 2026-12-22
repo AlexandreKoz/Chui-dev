@@ -3010,84 +3010,87 @@ class PmSolver::Impl {
   }
 
 #if !COSMOSIM_ENABLE_FFTW
+  // Diagnostic DFTs for builds without FFTW. The 3-D kernel is a product of
+  // per-axis phases, so each transform applies the direct 1-D sum axis by axis:
+  // the same discrete transform as the triple sum at O(N^4) instead of O(N^6).
+  // exp(+-2 pi i m / n) for m in [0, n); indexing with (k * x) mod n keeps the
+  // phase argument in one period.
+  [[nodiscard]] static std::vector<std::complex<double>> dftPhases(std::size_t n, bool forward) {
+    std::vector<std::complex<double>> phases(n);
+    const double sign = forward ? -1.0 : 1.0;
+    for (std::size_t m = 0; m < n; ++m) {
+      const double phase = sign * 2.0 * k_pi * static_cast<double>(m) / static_cast<double>(n);
+      phases[m] = {std::cos(phase), std::sin(phase)};
+    }
+    return phases;
+  }
+
+  // In-place unnormalized 1-D DFTs of length n over `outer` blocks of `stride`
+  // interleaved lines: element m of line (o, i) is field[(o * n + m) * stride + i].
+  static void naiveAxisDft(std::span<std::complex<double>> field, std::size_t outer, std::size_t n,
+                           std::size_t stride, bool forward) {
+    const std::vector<std::complex<double>> phases = dftPhases(n, forward);
+    std::vector<std::complex<double>> line(n);
+    for (std::size_t o = 0; o < outer; ++o) {
+      for (std::size_t i = 0; i < stride; ++i) {
+        for (std::size_t x = 0; x < n; ++x) {
+          line[x] = field[(o * n + x) * stride + i];
+        }
+        for (std::size_t k = 0; k < n; ++k) {
+          std::complex<double> acc(0.0, 0.0);
+          for (std::size_t x = 0; x < n; ++x) {
+            acc += line[x] * phases[(k * x) % n];
+          }
+          field[(o * n + k) * stride + i] = acc;
+        }
+      }
+    }
+  }
+
   void naiveComplexDft(std::span<std::complex<double>> field, bool forward) {
     const std::size_t nx = m_isolated_workspace.nx;
     const std::size_t ny = m_isolated_workspace.ny;
     const std::size_t nz = m_isolated_workspace.nz;
-    const std::size_t total = nx * ny * nz;
-    std::vector<std::complex<double>> out(total, {0.0, 0.0});
-    const double sign = forward ? -1.0 : 1.0;
-    for (std::size_t kx = 0; kx < nx; ++kx) {
-      for (std::size_t ky = 0; ky < ny; ++ky) {
-        for (std::size_t kz = 0; kz < nz; ++kz) {
-          std::complex<double> acc(0.0, 0.0);
-          for (std::size_t x = 0; x < nx; ++x) {
-            for (std::size_t y = 0; y < ny; ++y) {
-              for (std::size_t z = 0; z < nz; ++z) {
-                const double phase = sign * 2.0 * k_pi *
-                    (static_cast<double>(kx * x) / static_cast<double>(nx) +
-                     static_cast<double>(ky * y) / static_cast<double>(ny) +
-                     static_cast<double>(kz * z) / static_cast<double>(nz));
-                const std::complex<double> euler(std::cos(phase), std::sin(phase));
-                acc += field[(x * ny + y) * nz + z] * euler;
-              }
-            }
-          }
-          out[(kx * ny + ky) * nz + kz] = acc;
-        }
-      }
-    }
+    naiveAxisDft(field, nx * ny, nz, 1U, forward);
+    naiveAxisDft(field, nx, ny, nz, forward);
+    naiveAxisDft(field, 1U, nx, ny * nz, forward);
     if (!forward) {
-      const double inv_total = 1.0 / static_cast<double>(total);
-      for (auto& v : out) {
+      const double inv_total = 1.0 / static_cast<double>(nx * ny * nz);
+      for (auto& v : field) {
         v *= inv_total;
       }
     }
-    std::copy(out.begin(), out.end(), field.begin());
   }
 
-  // Diagnostic naive DFTs. The FFT working set is in place (the real view
-  // aliases `fourier`), so each transform first stages its input in a
-  // transient copy; this fallback exists only for small non-FFTW test meshes.
+  // The FFT working set is in place (the real view aliases `fourier`, one
+  // padded real row per half-spectrum row), so each z row is staged before its
+  // alias is overwritten.
   void naiveForwardDft() {
     if (!activePlan().layout.ownsFullDomain()) {
       throw std::logic_error(
           "PM solver naiveForwardDft requires full-domain ownership; distributed PM is unavailable without FFTW/MPI");
     }
     auto& plan = activePlan();
-    const std::size_t stride = plan.real_z_stride;
-    std::vector<double> real(m_shape.cellCount());
-    {
-      const auto view = plan.realView();
-      for (std::size_t row = 0; row < m_shape.nx * m_shape.ny; ++row) {
-        std::copy_n(view.begin() + static_cast<std::ptrdiff_t>(row * stride), m_shape.nz,
-                    real.begin() + static_cast<std::ptrdiff_t>(row * m_shape.nz));
+    const std::size_t nz = m_shape.nz;
+    const std::size_t nz_complex = nz / 2U + 1U;
+    const auto real = plan.realView();
+    const std::span<std::complex<double>> fourier(plan.fourier);
+    const std::vector<std::complex<double>> phases = dftPhases(nz, /*forward=*/true);
+    std::vector<double> row_values(nz);
+    for (std::size_t row = 0; row < m_shape.nx * m_shape.ny; ++row) {
+      for (std::size_t z = 0; z < nz; ++z) {
+        row_values[z] = real[row * plan.real_z_stride + z];
       }
-    }
-    auto& fourier = plan.fourier;
-    const std::size_t nz_complex = m_shape.nz / 2U + 1U;
-    for (std::size_t ix = 0; ix < m_shape.nx; ++ix) {
-      for (std::size_t iy = 0; iy < m_shape.ny; ++iy) {
-        for (std::size_t iz = 0; iz < nz_complex; ++iz) {
-          std::complex<double> acc(0.0, 0.0);
-          for (std::size_t x = 0; x < m_shape.nx; ++x) {
-            for (std::size_t y = 0; y < m_shape.ny; ++y) {
-              for (std::size_t z = 0; z < m_shape.nz; ++z) {
-                const double phase = -2.0 * k_pi *
-                    (static_cast<double>(ix * x) / static_cast<double>(m_shape.nx) +
-                     static_cast<double>(iy * y) / static_cast<double>(m_shape.ny) +
-                     static_cast<double>(iz * z) / static_cast<double>(m_shape.nz));
-                const std::complex<double> euler(std::cos(phase), std::sin(phase));
-                const std::size_t rindex = (x * m_shape.ny + y) * m_shape.nz + z;
-                acc += real[rindex] * euler;
-              }
-            }
-          }
-          const std::size_t cindex = (ix * m_shape.ny + iy) * nz_complex + iz;
-          fourier[cindex] = acc;
+      for (std::size_t iz = 0; iz < nz_complex; ++iz) {
+        std::complex<double> acc(0.0, 0.0);
+        for (std::size_t z = 0; z < nz; ++z) {
+          acc += row_values[z] * phases[(iz * z) % nz];
         }
+        fourier[row * nz_complex + iz] = acc;
       }
     }
+    naiveAxisDft(fourier, m_shape.nx, m_shape.ny, nz_complex, /*forward=*/true);
+    naiveAxisDft(fourier, 1U, m_shape.nx, m_shape.ny * nz_complex, /*forward=*/true);
   }
 
   void naiveInverseDft() {
@@ -3096,36 +3099,27 @@ class PmSolver::Impl {
           "PM solver naiveInverseDft requires full-domain ownership; distributed PM is unavailable without FFTW/MPI");
     }
     auto& plan = activePlan();
-    const std::vector<std::complex<double>> fourier(plan.fourier.begin(), plan.fourier.end());
-    auto real = plan.realView();
-    const std::size_t stride = plan.real_z_stride;
-    const std::size_t total = m_shape.cellCount();
-    std::fill(real.begin(), real.end(), 0.0);
-    const std::size_t nz_complex = m_shape.nz / 2U + 1U;
-
-    for (std::size_t x = 0; x < m_shape.nx; ++x) {
-      for (std::size_t y = 0; y < m_shape.ny; ++y) {
-        for (std::size_t z = 0; z < m_shape.nz; ++z) {
-          std::complex<double> acc(0.0, 0.0);
-          for (std::size_t ix = 0; ix < m_shape.nx; ++ix) {
-            for (std::size_t iy = 0; iy < m_shape.ny; ++iy) {
-              for (std::size_t iz = 0; iz < nz_complex; ++iz) {
-                const double phase = 2.0 * k_pi *
-                    (static_cast<double>(ix * x) / static_cast<double>(m_shape.nx) +
-                     static_cast<double>(iy * y) / static_cast<double>(m_shape.ny) +
-                     static_cast<double>(iz * z) / static_cast<double>(m_shape.nz));
-                const std::complex<double> euler(std::cos(phase), std::sin(phase));
-                const std::size_t cindex = (ix * m_shape.ny + iy) * nz_complex + iz;
-                if (iz == 0 || (m_shape.nz % 2U == 0U && iz == m_shape.nz / 2U)) {
-                  acc += fourier[cindex] * euler;
-                } else {
-                  acc += fourier[cindex] * euler + std::conj(fourier[cindex]) * std::conj(euler);
-                }
-              }
-            }
-          }
-          real[(x * m_shape.ny + y) * stride + z] = acc.real() / static_cast<double>(total);
+    const std::size_t nz = m_shape.nz;
+    const std::size_t nz_complex = nz / 2U + 1U;
+    const auto real = plan.realView();
+    const std::span<std::complex<double>> fourier(plan.fourier);
+    naiveAxisDft(fourier, 1U, m_shape.nx, m_shape.ny * nz_complex, /*forward=*/false);
+    naiveAxisDft(fourier, m_shape.nx, m_shape.ny, nz_complex, /*forward=*/false);
+    const std::vector<std::complex<double>> phases = dftPhases(nz, /*forward=*/false);
+    const double inv_total = 1.0 / static_cast<double>(m_shape.cellCount());
+    std::vector<std::complex<double>> row_values(nz_complex);
+    for (std::size_t row = 0; row < m_shape.nx * m_shape.ny; ++row) {
+      for (std::size_t iz = 0; iz < nz_complex; ++iz) {
+        row_values[iz] = fourier[row * nz_complex + iz];
+      }
+      for (std::size_t z = 0; z < plan.real_z_stride; ++z) {
+        double acc = 0.0;
+        for (std::size_t iz = 0; z < nz && iz < nz_complex; ++iz) {
+          // Interior planes stand for themselves and their conjugate mirror.
+          const bool self_conjugate = iz == 0U || (nz % 2U == 0U && iz == nz / 2U);
+          acc += (self_conjugate ? 1.0 : 2.0) * (row_values[iz] * phases[(iz * z) % nz]).real();
         }
+        real[row * plan.real_z_stride + z] = acc * inv_total;
       }
     }
   }
