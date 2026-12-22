@@ -1,0 +1,132 @@
+{
+ "status": "frozen",
+ "source_sha256_16": "6fde105051a211c6",
+ "policy": {
+  "tau": 0.2,
+  "interval": 5,
+  "ms_lead": 0.3,
+  "ms_dil": 2,
+  "seed": 0.3,
+  "refine": false,
+  "tol": "2.56e-3 (ng/N_s)^4 PM cells"
+ },
+ "gate": {
+  "x_ratio": 1.25,
+  "rho_ratio": 1.1,
+  "force_ratio": 1.1,
+  "wall_ratio": 0.8,
+  "mem_penalty": 1.05,
+  "mem_ratio": 0.7,
+  "time_penalty": 1.05,
+  "tie": [
+   0.95,
+   1.05
+  ],
+  "conditional_wall": 0.9,
+  "conditional_mem": 0.85,
+  "secondary_p_ratio": 1.25,
+  "horizon": 3.0
+ },
+ "stages": {
+  "screen_stress": [
+   "stress/pm128/nbody_N512",
+   "stress/pm128/sheet_n128s4",
+   "stress/pm128/causal_n128s4",
+   "stress/pm128/nbody_N256",
+   "stress/pm128/nbody_N768",
+   "stress/pm128/nbody_N1024",
+   "stress/pm128/fixed0.5_n128s4",
+   "stress/pm128/fixed1.0_n128s4",
+   "stress/pm128/fixed1.5_n128s4",
+   "stress/pm128/fixed2.0_n128s4",
+   "stress/pm128/fixed2.5_n128s4",
+   "stress/pm128/sheet_n256s2",
+   "stress/pm128/causal_n64s8",
+   "stress/pm128/tight_n128s4",
+   "stress/pm128/defect_only_n128s4",
+   "stress/pm128/geometry_only_n128s4",
+   "stress/pm128/refine_n128s4"
+  ],
+  "main_stress": [
+   "stress/pm256/nbody_N1024",
+   "stress/pm256/sheet_n256s4",
+   "stress/pm256/causal_n256s4",
+   "stress/pm256/nbody_N512",
+   "stress/pm256/nbody_N768",
+   "stress/pm256/nbody_N1536",
+   "stress/pm256/sheet_n512s2",
+   "stress/pm256/fixed2.0_n256s4",
+   "stress/pm256/tight_n256s4"
+  ],
+  "density_stress": [
+   "stress/pm256/nbody_N256",
+   "stress/pm256/nbody_N2048",
+   "stress/pm256/causal_n64s4",
+   "stress/pm256/causal_n128s4",
+   "stress/pm256/causal_n128s8",
+   "stress/pm256/causal_n512s4",
+   "stress/pm256/causal_n256s2",
+   "stress/pm256/causal_n256s8"
+  ],
+  "fine_stress": [
+   "stress/pm512/nbody_N2048",
+   "stress/pm512/sheet_n512s4",
+   "stress/pm512/causal_n512s4"
+  ],
+  "dt_stress": [
+   "stress/pm128/nbody_N512_dt0.005",
+   "stress/pm128/sheet_n128s4_dt0.005",
+   "stress/pm128/causal_n128s4_dt0.005"
+  ],
+  "screen_local": [
+   "local/pm128/nbody_N512",
+   "local/pm128/sheet_n128s4",
+   "local/pm128/causal_n128s4",
+   "local/pm128/nbody_N256",
+   "local/pm128/nbody_N768",
+   "local/pm128/nbody_N1024",
+   "local/pm128/fixed0.5_n128s4",
+   "local/pm128/fixed1.0_n128s4",
+   "local/pm128/fixed1.5_n128s4",
+   "local/pm128/fixed2.0_n128s4",
+   "local/pm128/fixed2.5_n128s4",
+   "local/pm128/sheet_n256s2",
+   "local/pm128/causal_n64s8",
+   "local/pm128/tight_n128s4",
+   "local/pm128/defect_only_n128s4",
+   "local/pm128/geometry_only_n128s4",
+   "local/pm128/refine_n128s4"
+  ],
+  "main_local": [
+   "local/pm256/nbody_N1024",
+   "local/pm256/sheet_n256s4",
+   "local/pm256/causal_n256s4",
+   "local/pm256/nbody_N512",
+   "local/pm256/nbody_N768",
+   "local/pm256/nbody_N1536",
+   "local/pm256/sheet_n512s2",
+   "local/pm256/fixed2.0_n256s4",
+   "local/pm256/tight_n256s4"
+  ],
+  "density_local": [
+   "local/pm256/nbody_N256",
+   "local/pm256/nbody_N2048",
+   "local/pm256/causal_n64s4",
+   "local/pm256/causal_n128s4",
+   "local/pm256/causal_n128s8",
+   "local/pm256/causal_n512s4",
+   "local/pm256/causal_n256s2",
+   "local/pm256/causal_n256s8"
+  ],
+  "fine_local": [
+   "local/pm512/nbody_N2048",
+   "local/pm512/sheet_n512s4",
+   "local/pm512/causal_n512s4"
+  ],
+  "dt_local": [
+   "local/pm128/nbody_N512_dt0.005",
+   "local/pm128/sheet_n128s4_dt0.005",
+   "local/pm128/causal_n128s4_dt0.005"
+  ]
+ }
+}
