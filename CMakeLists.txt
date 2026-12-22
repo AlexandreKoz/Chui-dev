@@ -3308,6 +3308,29 @@ if(COSMOSIM_ENABLE_TESTS)
   endif()
 
   cosmosim_apply_test_target_defaults()
+  # Distributed PM exists only on FFTW-MPI. In MPI builds without FFTW these
+  # multi-rank fixtures verify the documented fail-closed refusal instead: any
+  # other failure, a missing refusal or a hang still fails the test.
+  if(COSMOSIM_ENABLE_MPI AND NOT COSMOSIM_ENABLE_FFTW)
+    foreach(cosmosim_refusal_test IN ITEMS
+        integration_reference_workflow_distributed_treepm_mpi_two_rank
+        integration_reference_workflow_distributed_isolated_pm_mpi_two_rank
+        integration_pm_periodic_mode_mpi_two_rank
+        integration_pm_zero_width_slab_mpi_four_rank
+        integration_tree_pm_coupling_periodic_mpi_two_rank
+        integration_tree_pm_coupling_periodic_mpi_three_rank
+        integration_tree_pm_coupling_periodic_mpi_four_rank
+        integration_tree_pm_coupling_periodic_mpi_eight_rank
+        integration_dmo_empty_rank_smoke_mpi_np4
+        integration_dmo_empty_rank_smoke_mpi_np8)
+      if(TEST ${cosmosim_refusal_test})
+        set_tests_properties(${cosmosim_refusal_test} PROPERTIES PASS_REGULAR_EXPRESSION
+          "requires? COSMOSIM_ENABLE_FFTW=ON and COSMOSIM_ENABLE_MPI=ON|requires a production FFT backend")
+        cosmosim_append_test_labels(${cosmosim_refusal_test} fail_closed_without_fftw)
+      endif()
+    endforeach()
+  endif()
+
   cosmosim_apply_test_defaults()
 endif()
 

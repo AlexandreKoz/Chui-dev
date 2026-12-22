@@ -726,6 +726,9 @@ New source coverage, **not executed**:
   Accuracy is measured against a resolved global-step reference; the convergence
   ladder refines the binding timestep criterion (`eta`) together with `dt`, and
   the skewed-ownership case compares particles by ID, not by local row.
+- MPI builds without FFTW (`mpi-release`): distributed PM does not exist, so ten multi-rank PM/TreePM tests
+  (label `fail_closed_without_fftw`) check the refusal message instead of forces. A pass there is no gravity
+  evidence.
 - `validation_hierarchical_dmo_growth_single_rank`, `_mpi_np2`, `_mpi_np4`, and
   `validation_hierarchical_dmo_rank_equivalence`: existing Zel'dovich fixture,
   growth/power refinement at its six fundamental modes and stable-ID physical
