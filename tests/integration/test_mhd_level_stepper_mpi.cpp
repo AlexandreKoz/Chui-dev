@@ -75,12 +75,17 @@ struct Row {
   explicit Row(std::array<std::int32_t, 4> owners, bool mixed = false, bool current = false) {
     if (mixed) {
       domain.cells = {80, 24, 24};
-      // The level-1 leaf covers base cells [32,48), with one coarse leaf
-      // on each side. All extents leave enough room under the default MP02
-      // per-cell budget while retaining periodic edges and mixed-level faces.
+      // The level-1 region covers base cells [32,48), with one coarse leaf on
+      // each side. It is tiled by four leaves of the coarse leaf size: a batch
+      // slot is sized by the largest local leaf, so equal leaves keep every
+      // ownership split (including one rank owning all of them) within the
+      // default MP02 per-cell budget.
       patches = {{owners[0], 0, {0, 0, 0}, {32, 24, 24}},
-                 {owners[1], 1, {64, 0, 0}, {32, 48, 48}},
-                 {owners[0], 0, {48, 0, 0}, {32, 24, 24}}};
+                 {owners[1], 1, {64, 0, 0}, {32, 24, 24}},
+                 {owners[0], 0, {48, 0, 0}, {32, 24, 24}},
+                 {owners[1], 1, {64, 24, 0}, {32, 24, 24}},
+                 {owners[1], 1, {64, 0, 24}, {32, 24, 24}},
+                 {owners[1], 1, {64, 24, 24}, {32, 24, 24}}};
     } else {
       domain.cells = {128, 24, 24};
       for (std::size_t p = 0; p < owners.size(); ++p) {
@@ -100,6 +105,8 @@ struct Row {
       g.dy_comoving = 1.0 / (refinement * static_cast<double>(domain.cells[1]));
       g.dz_comoving = 1.0 / (refinement * static_cast<double>(domain.cells[2]));
       g.origin_x_comoving = static_cast<double>(spec.origin[0]) * g.dx_comoving;
+      g.origin_y_comoving = static_cast<double>(spec.origin[1]) * g.dy_comoving;
+      g.origin_z_comoving = static_cast<double>(spec.origin[2]) * g.dz_comoving;
       gas.emplace_back(g.cellCount());
       faces.emplace_back(g);
       MhdEdgePotential potential{};
@@ -114,7 +121,8 @@ struct Row {
         for (std::size_t j = 0; j < g.ny; ++j) {
           for (std::size_t i = 0; i < g.nx; ++i) {
             const std::array<double, 3> x{g.origin_x_comoving + (i + 0.5) * g.dx_comoving,
-                                          (j + 0.5) * g.dy_comoving, (k + 0.5) * g.dz_comoving};
+                                          g.origin_y_comoving + (j + 0.5) * g.dy_comoving,
+                                          g.origin_z_comoving + (k + 0.5) * g.dz_comoving};
             const GasPrimitive w = profile(x);
             const std::array<double, 3> b = faces[p].cellFieldComoving(i, j, k);
             MhdConservedState state{};

@@ -99,37 +99,45 @@ restart_stem = restart
 enabled = true
 )";
 
-// One 4^3 root leaf on the unit periodic box (production-AMR coverage).
-core::SimulationState makeRoot() {
+// Leaf edge of the fixtures that bind a governed bridge: smaller leaves exceed
+// the MP02 per-active-cell budget (ghost-zone overhead) and are refused.
+constexpr std::uint16_t k_governed_leaf = 32U;
+constexpr std::uint32_t k_governed_cells = 32U * 32U * 32U;
+constexpr std::uint64_t k_first_cell_id = 100U;
+
+// One n^3 root leaf on the unit periodic box (production-AMR coverage).
+core::SimulationState makeRoot(std::uint16_t n = 4U) {
+  const std::uint32_t cells = static_cast<std::uint32_t>(n) * n * n;
+  const double width = 1.0 / static_cast<double>(n);
   core::SimulationState state;
-  state.resizeCells(64U);
+  state.resizeCells(cells);
   state.resizePatches(1U);
   const amr::PatchDescriptor root{.patch_id = 1U, .parent_patch_id = 0U, .level = 0U,
                                   .morton_key = 1U, .origin_comov = {0.0, 0.0, 0.0},
-                                  .extent_comov = {1.0, 1.0, 1.0}, .cell_dims = {4U, 4U, 4U}};
+                                  .extent_comov = {1.0, 1.0, 1.0}, .cell_dims = {n, n, n}};
   amr::writePatchDescriptorToStateRow(state, 0U, root);
   state.patches.first_cell[0] = 0U;
-  state.patches.cell_count[0] = 64U;
+  state.patches.cell_count[0] = cells;
   state.patches.owning_rank[0] = 0;
   std::vector<core::GasCellIdentityRecord> records;
-  for (std::uint32_t row = 0; row < 64U; ++row) {
-    const std::size_t i = row % 4U;
-    const std::size_t j = (row / 4U) % 4U;
-    const std::size_t k = row / 16U;
-    const double rho = 1.0 + 0.1 * static_cast<double>(i);
+  for (std::uint32_t row = 0; row < cells; ++row) {
+    const std::size_t i = row % n;
+    const std::size_t j = (row / n) % n;
+    const std::size_t k = row / (static_cast<std::uint32_t>(n) * n);
+    const double rho = 1.0 + 0.4 * width * static_cast<double>(i);
     const double pressure = 1.0;
-    state.cells.center_x_comoving[row] = 0.125 + 0.25 * static_cast<double>(i);
-    state.cells.center_y_comoving[row] = 0.125 + 0.25 * static_cast<double>(j);
-    state.cells.center_z_comoving[row] = 0.125 + 0.25 * static_cast<double>(k);
+    state.cells.center_x_comoving[row] = width * (static_cast<double>(i) + 0.5);
+    state.cells.center_y_comoving[row] = width * (static_cast<double>(j) + 0.5);
+    state.cells.center_z_comoving[row] = width * (static_cast<double>(k) + 0.5);
     state.cells.patch_index[row] = 0U;
-    state.cells.mass_code[row] = rho / 64.0;
-    state.gas_cells.gas_cell_id[row] = 100U + row;
+    state.cells.mass_code[row] = rho / static_cast<double>(cells);
+    state.gas_cells.gas_cell_id[row] = k_first_cell_id + row;
     state.gas_cells.density_code[row] = rho;
     state.gas_cells.pressure_code[row] = pressure;
     state.gas_cells.internal_energy_code[row] = pressure / ((k_gamma - 1.0) * rho);
     state.gas_cells.velocity_x_peculiar[row] = 0.05;
     state.gas_cells.sound_speed_code[row] = std::sqrt(k_gamma * pressure / rho);
-    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + row,
+    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = k_first_cell_id + row,
                                                   .parent_particle_id = std::nullopt,
                                                   .owning_patch_id = 1U, .local_cell_row = row});
   }
@@ -191,15 +199,24 @@ std::uint64_t stateBaseline(const core::SimulationState& state) {
 // Corrective pass 04 (A03-01/A03-02): the governed process baseline must
 // equal the measured SimulationState capacity after every committed
 // operation (the fixture starts from equality and owns no other retained
-// state), no pending reservation may survive, and the operation must not
+// state), and the operation must not
 // leak committed leases: committed bytes may only be the bridge's bind-time
 // leases (row map, staging, stepper), never more than before the operation.
+// The only legal pending reservation is the admission of a bound stepper,
+// which it commits when its first interval allocates (stepper_bound); a
+// regrid drops the stepper, so nothing may stay pending after one.
 void requireGovernorOwnsState(const core::MemoryGovernor& governor, const core::SimulationState& state,
-                              std::uint64_t committed_bound = std::numeric_limits<std::uint64_t>::max()) {
+                              std::uint64_t committed_bound = std::numeric_limits<std::uint64_t>::max(),
+                              bool stepper_bound = false) {
   const core::MemoryGovernorSnapshot snapshot = governor.snapshot();
   CHUI_REQUIRE(snapshot.baseline_owned_bytes == stateBaseline(state));
-  CHUI_REQUIRE(snapshot.reserved_bytes == 0U);
+  CHUI_REQUIRE((snapshot.reserved_bytes != 0U) == stepper_bound);
   CHUI_REQUIRE(snapshot.committed_bytes <= committed_bound);
+}
+
+amr::ProductionAmrRegridIdWindow firstRefinementWindow() {
+  return amr::rankStripedAmrRegridIdWindow(1U, k_first_cell_id + k_governed_cells - 1U, 0, 1, 8U,
+                                           8U * k_governed_cells);
 }
 
 void testMagnetizedRegridThroughBridge() {
@@ -208,7 +225,7 @@ void testMagnetizedRegridThroughBridge() {
       "initial_field_uniform_b_x_comoving = 0.5\n"
       "initial_field_amplitude_comoving = 0.1\n"
       "initial_field_length_comoving = 1.0");
-  core::SimulationState state = makeRoot();
+  core::SimulationState state = makeRoot(k_governed_leaf);
   const cosmosim::parallel::MpiContext mpi;
   // A03-01: production regrid admission requires the process governor; the
   // fixture uses a real one whose baseline is the actual state capacity
@@ -219,7 +236,7 @@ void testMagnetizedRegridThroughBridge() {
   core::IntegratorState integrator{};
   const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, core::BoundaryCondition::kPeriodic};
   bridge.ensureMagneticState(state, integrator, domain, /*allow_seed=*/true);
-  requireGovernorOwnsState(governor, state);
+  requireGovernorOwnsState(governor, state, std::numeric_limits<std::uint64_t>::max(), /*stepper_bound=*/true);
   CHUI_REQUIRE(state.magnetic_faces.patches.size() == 1U);
   const core::MagneticFaceSoa original = state.magnetic_faces;
   const std::array<double, 2> before = totals(state, 1.0);
@@ -229,11 +246,11 @@ void testMagnetizedRegridThroughBridge() {
   refine.kind = amr::AmrRegridOperationKind::kRefine;
   refine.patch = amr::patchDescriptorFromStateRow(state, 0U);
   refine.new_patch_ids = 8U;
-  refine.new_gas_cell_ids = 512U;
+  refine.new_gas_cell_ids = 8U * k_governed_cells;
   plan.operations.push_back(refine);
   plan.required_patch_ids = 8U;
-  plan.required_gas_cell_ids = 512U;
-  const auto window = amr::rankStripedAmrRegridIdWindow(1U, 163U, 0, 1, 8U, 512U);
+  plan.required_gas_cell_ids = 8U * k_governed_cells;
+  const auto window = firstRefinementWindow();
   amr::ProductionAmrHydroOptions options{};
   options.adiabatic_index = k_gamma;
   options.regrid_memory_governor = &governor;
@@ -267,13 +284,13 @@ void testMagnetizedRegridThroughBridge() {
   amr::ProductionAmrRegridPlan deplan{};
   amr::ProductionAmrRegridOperation derefine{};
   derefine.kind = amr::AmrRegridOperationKind::kDerefine;
-  derefine.patch = amr::patchDescriptorFromStateRow(core::SimulationState{makeRoot()}, 0U);
-  derefine.new_gas_cell_ids = 64U;
+  derefine.patch = amr::patchDescriptorFromStateRow(core::SimulationState{makeRoot(k_governed_leaf)}, 0U);
+  derefine.new_gas_cell_ids = k_governed_cells;
   deplan.operations.push_back(derefine);
-  deplan.required_gas_cell_ids = 64U;
+  deplan.required_gas_cell_ids = k_governed_cells;
   std::uint64_t max_cell = 0U;
   for (const auto id : state.gas_cells.gas_cell_id) max_cell = std::max(max_cell, id);
-  const auto dewindow = amr::rankStripedAmrRegridIdWindow(9U, max_cell, 0, 1, 0U, 64U);
+  const auto dewindow = amr::rankStripedAmrRegridIdWindow(9U, max_cell, 0, 1, 0U, k_governed_cells);
   const std::uint64_t committed_before_derefine = governor.snapshot().committed_bytes;
   (void)bridge.applyMagnetizedRegridPlan(state, deplan, dewindow, options, 1.0);
   CHUI_REQUIRE(state.patches.size() == 1U && state.magnetic_faces.patches.size() == 1U);
@@ -296,7 +313,7 @@ void testTwoRefinementsInOnePlan() {
   const core::FrozenConfig frozen = seededConfig(
       "initial_field_seed = uniform\ninitial_field_uniform_b_x_comoving = 0.4\n"
       "initial_field_uniform_b_z_comoving = 0.1");
-  core::SimulationState state = makeRoot();
+  core::SimulationState state = makeRoot(k_governed_leaf);
   const cosmosim::parallel::MpiContext mpi;
   core::MemoryGovernor governor(core::MemoryGovernorPolicy{});
   governor.setBaselineOwnedBytes(stateBaseline(state));
@@ -313,13 +330,13 @@ void testTwoRefinementsInOnePlan() {
     refine.kind = amr::AmrRegridOperationKind::kRefine;
     refine.patch = amr::patchDescriptorFromStateRow(state, 0U);
     refine.new_patch_ids = 8U;
-    refine.new_gas_cell_ids = 512U;
+    refine.new_gas_cell_ids = 8U * k_governed_cells;
     plan.operations.push_back(refine);
     plan.required_patch_ids = 8U;
-    plan.required_gas_cell_ids = 512U;
+    plan.required_gas_cell_ids = 8U * k_governed_cells;
     const std::uint64_t committed_before_first = governor.snapshot().committed_bytes;
     (void)bridge.applyMagnetizedRegridPlan(
-        state, plan, amr::rankStripedAmrRegridIdWindow(1U, 163U, 0, 1, 8U, 512U), options, 1.0);
+        state, plan, firstRefinementWindow(), options, 1.0);
     requireGovernorOwnsState(governor, state, committed_before_first);
   }
   (void)bridge.stableTimeStep(state, integrator, domain, false);  // rebind
@@ -329,19 +346,19 @@ void testTwoRefinementsInOnePlan() {
     refine.kind = amr::AmrRegridOperationKind::kRefine;
     refine.patch = amr::patchDescriptorFromStateRow(state, p);
     refine.new_patch_ids = 8U;
-    refine.new_gas_cell_ids = 512U;  // 8 ratio-two children x 4^3 cells
+    refine.new_gas_cell_ids = 8U * k_governed_cells;  // 8 ratio-two children x k_governed_leaf^3 cells
     plan.operations.push_back(refine);
   }
   plan.required_patch_ids = 16U;
-  plan.required_gas_cell_ids = 1024U;
+  plan.required_gas_cell_ids = 16U * k_governed_cells;
   std::uint64_t max_patch = 0U;
   for (const auto id : state.patches.patch_id) max_patch = std::max(max_patch, id);
   std::uint64_t max_cell = 0U;
   for (const auto id : state.gas_cells.gas_cell_id) max_cell = std::max(max_cell, id);
   const std::uint64_t committed_before_second = governor.snapshot().committed_bytes;
   const auto summary = bridge.applyMagnetizedRegridPlan(
-      state, plan, amr::rankStripedAmrRegridIdWindow(max_patch, max_cell, 0, 1, 16U, 1024U), options,
-      1.0);
+      state, plan, amr::rankStripedAmrRegridIdWindow(max_patch, max_cell, 0, 1, 16U, 16U * k_governed_cells),
+      options, 1.0);
   CHUI_REQUIRE(summary.applied_refinements == 2U);
   CHUI_REQUIRE(state.magnetic_faces.patches.size() == 6U + 16U);
   requireGovernorOwnsState(governor, state, committed_before_second);
@@ -353,7 +370,7 @@ void testTwoRefinementsInOnePlan() {
 void testMagnetizedRegridRejectedOnLowHeadroom() {
   const core::FrozenConfig frozen = seededConfig(
       "initial_field_seed = uniform\ninitial_field_uniform_b_x_comoving = 0.3");
-  core::SimulationState state = makeRoot();
+  core::SimulationState state = makeRoot(k_governed_leaf);
   const cosmosim::parallel::MpiContext mpi;
   core::MemoryGovernor sizing(core::MemoryGovernorPolicy{});
   sizing.setBaselineOwnedBytes(stateBaseline(state));
@@ -365,8 +382,9 @@ void testMagnetizedRegridRejectedOnLowHeadroom() {
                                    core::BoundaryCondition::kPeriodic};
     seed_bridge.ensureMagneticState(state, integrator, domain, true);
     (void)seed_bridge.stableTimeStep(state, integrator, domain, false);
-    // Bind-time leases (row map, staging, stepper) the limited bridge needs.
-    bind_leases = sizing.snapshot().committed_bytes;
+    // Bind-time leases (row map, staging, and the stepper admission, which
+    // stays pending until its first interval) the limited bridge needs.
+    bind_leases = sizing.snapshot().committed_bytes + sizing.snapshot().reserved_bytes;
   }
   const std::uint64_t live = stateBaseline(state);
   // Room for the live state and the bind leases plus 1 KiB: the regrid's
@@ -378,22 +396,23 @@ void testMagnetizedRegridRejectedOnLowHeadroom() {
   const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, core::BoundaryCondition::kPeriodic};
   (void)bridge.stableTimeStep(state, integrator, domain, false);  // bind, never reseed
   const core::MagneticFaceSoa faces_before = state.magnetic_faces;
+  const std::uint64_t pending_before = governor.snapshot().reserved_bytes;
   amr::ProductionAmrRegridPlan plan{};
   amr::ProductionAmrRegridOperation refine{};
   refine.kind = amr::AmrRegridOperationKind::kRefine;
   refine.patch = amr::patchDescriptorFromStateRow(state, 0U);
   refine.new_patch_ids = 8U;
-  refine.new_gas_cell_ids = 512U;
+  refine.new_gas_cell_ids = 8U * k_governed_cells;
   plan.operations.push_back(refine);
   plan.required_patch_ids = 8U;
-  plan.required_gas_cell_ids = 512U;
+  plan.required_gas_cell_ids = 8U * k_governed_cells;
   amr::ProductionAmrHydroOptions options{};
   options.adiabatic_index = k_gamma;
   options.regrid_memory_governor = &governor;
   bool refused = false;
   try {
     (void)bridge.applyMagnetizedRegridPlan(
-        state, plan, amr::rankStripedAmrRegridIdWindow(1U, 163U, 0, 1, 8U, 512U), options, 1.0);
+        state, plan, firstRefinementWindow(), options, 1.0);
   } catch (const std::exception&) {
     refused = true;
   }
@@ -401,7 +420,7 @@ void testMagnetizedRegridRejectedOnLowHeadroom() {
   CHUI_REQUIRE(state.patches.size() == 1U && state.magnetic_faces.patches.size() == 1U);
   CHUI_REQUIRE(state.magnetic_faces.face_flux_x_comoving == faces_before.face_flux_x_comoving);
   CHUI_REQUIRE(governor.snapshot().baseline_owned_bytes == live);
-  CHUI_REQUIRE(governor.snapshot().reserved_bytes == 0U);
+  CHUI_REQUIRE(governor.snapshot().reserved_bytes == pending_before);
   // A bridge without the shared governor is refused (A03-02 ownership).
   amr::ProductionAmrHydroOptions foreign = options;
   core::MemoryGovernor other(core::MemoryGovernorPolicy{});
@@ -409,7 +428,7 @@ void testMagnetizedRegridRejectedOnLowHeadroom() {
   refused = false;
   try {
     (void)bridge.applyMagnetizedRegridPlan(
-        state, plan, amr::rankStripedAmrRegridIdWindow(1U, 163U, 0, 1, 8U, 512U), foreign, 1.0);
+        state, plan, firstRefinementWindow(), foreign, 1.0);
   } catch (const std::runtime_error&) {
     refused = true;
   }
