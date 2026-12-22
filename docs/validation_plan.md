@@ -723,6 +723,9 @@ New source coverage, **not executed**:
   epochs, endpoint safety and malformed drift identity rejection.
 - `integration_hierarchical_treepm_workflow` (plus `_np2`, `_np4`): full production
   workflow global-reference refinement, replay, PM endpoints, restart and mass.
+  Accuracy is measured against a resolved global-step reference; the convergence
+  ladder refines the binding timestep criterion (`eta`) together with `dt`, and
+  the skewed-ownership case compares particles by ID, not by local row.
 - `validation_hierarchical_dmo_growth_single_rank`, `_mpi_np2`, `_mpi_np4`, and
   `validation_hierarchical_dmo_rank_equivalence`: existing Zel'dovich fixture,
   growth/power refinement at its six fundamental modes and stable-ID physical
@@ -946,8 +949,10 @@ Test sources (registered in CMake, NOT yet executed):
 `tests/unit/mhd/test_mhd_discrete_complex.cpp` (G02, CT signs, seeds, MP01/MP02/MP09),
 `tests/unit/mhd/test_mhd_riemann_reconstruction.cpp` (HLLD/HLLE, PLM/PPM),
 `tests/unit/mhd/test_mhd_memory_governance.cpp` (MP02/MP05/MP06/MP07/MP11),
-`tests/integration/test_mhd_ideal_reference.cpp` (G01, G03, G04, G05, I01, I03, I09),
-`tests/integration/test_mhd_nonideal_reference.cpp` (N01, N03, N04, N05, N06/N07 smoke, RKL2),
+`tests/integration/test_mhd_ideal_reference.cpp` (G01, G03, G04, G05, I01, I03, I09; the convergence
+studies run as `integration_mhd_ideal_reference_alfven` and `_oblique`),
+`tests/integration/test_mhd_nonideal_reference.cpp` (N01, N03, N04, N05, N06/N07 smoke, RKL2;
+the dispersion/decay studies run as `integration_mhd_nonideal_reference_ohmic` and `_hall`),
 `tests/integration/test_mhd_amr_mpi_restarts.cpp` (G07, register coverage, v26 codec, config/capability guards),
 benchmark runner `bench/mhd/bench_mhd_reference_suite.cpp` (BP01-BP10; external
 comparisons reported `not_evaluated`). Tolerances are the specification's; no
@@ -1051,7 +1056,7 @@ Ledger: `docs/architecture/chui_extended_physics_corrective_pass04_state.md`.
 
 | Target | New cases | Gate / finding |
 |---|---|---|
-| `integration_mhd_production_lifecycle` | real-governor regrid (baseline == state capacity after each op), two refinements in one plan, low-headroom refusal before mutation, foreign-governor refusal | A03-01, A03-02 |
+| `integration_mhd_production_lifecycle` | real-governor regrid (baseline == state capacity after each op), two refinements in one plan, low-headroom refusal before mutation, foreign-governor refusal; 32³ leaves, admitted by the unchanged MP02 cap | A03-01, A03-02 |
 | `unit_cosmological_background` | cosmic-time inverse vs forward integral (1e-10), flat closed-form parity, a-authority vs code-time deck equivalence with photons/neutrinos | A01-01 |
 | `unit_observables_kernels` | memory plan (row batching, refusal, overflow), channel-integrated narrow line EW conservation, common-mean forest power/permutation/undefined zero mean, kSZ screening, correlated T/Q/U + PSD admission, streamed FITS byte equality and partial removal | A01-02/05/06/13 |
 | `unit_instrument_rime` | streamed vs resident RIME (1e-12), exact channel-batch invariance, multichannel OSKAR single-file refusal, per-channel spectral export with disjoint lines | A01-02/03 |

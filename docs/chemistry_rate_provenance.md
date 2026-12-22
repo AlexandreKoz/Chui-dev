@@ -92,7 +92,9 @@ Both Ferland fits are exposed only as cross-check functions.
 charge neutrality, clamped ≥ 0. Every reaction's net change balances H, He,
 C, O nuclei and charge in integer arithmetic (`validateNetworkManifest`).
 Collisional ionization debits χ × rate to `chemical_cooling`. The binding
-ledger is state-based (`bindingEnergyDensity`). Metal electrons enter the
+ledger is state-based (`bindingEnergyDensity`). Exactly electron-free cells get a trace
+H⁺/e⁻ pair (1e-10 per H, binding energy debited from the thermal energy): every
+collisional channel is ∝ n_e, so neutral gas could otherwise never ionize. Metal electrons enter the
 detailed network only through C⁺; other donors are omitted and named.
 
 ### Photo-rates R07–R09 (data + Rahmati 2013, primary)

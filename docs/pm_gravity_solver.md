@@ -8,7 +8,8 @@ This document defines the **operational contract** for `cosmosim::gravity::PmSol
 - Assignment/interpolation kernel: runtime-selectable `CIC` or `TSC`, with matched deposit/gather semantics.
 - Backend policy:
   - `COSMOSIM_ENABLE_FFTW=ON`: FFTW-backed production path.
-  - `COSMOSIM_ENABLE_FFTW=OFF`: fallback `naive_dft` for bring-up/small tests, not production-grade TreePM.
+  - `COSMOSIM_ENABLE_FFTW=OFF`: fallback `naive_dft` for bring-up/small tests, not production-grade TreePM. It evaluates the direct
+    sum axis by axis (the 3-D kernel is separable), so a transform costs O(N⁴), not O(N log N).
 
 ## Mathematical contract
 
