@@ -13,6 +13,13 @@ were fixed, one of them partially. Findings, equations, evidence and limits:
   length units, external-gas ICs (first step), legacy Schmidt star formation at a != 1, and star-forming runs with a
   per-species softening. No schema change.
 
+**Evidence.** Every configure preset was built and its complete ctest suite run (OpenMPI, GCC 13, no GPU):
+- 0 failures in the full run: every preset except the two below, including `asan-debug` (no sanitizer report).
+- `mpi-hdf5-fftw-debug`, 463 tests: 1 failure, `integration_source_package_completeness` (missing include in the new
+  unit test). Fixed; that test was rerun alone and passes.
+- `mpi-hdf5-fftw-release`, 463 tests: 2 failures, the build-tree race above. Fixed; both rerun together and pass.
+- `integration_mhd_composition_production_path` skips (MP02 memory limit). CUDA device code stays NOT_RUN.
+
 ## 2026-12-22 — all-preset build and test repair (BUILT AND RUN)
 
 Production defects fixed (each is a bug fix; no configuration key or persisted schema changed):
