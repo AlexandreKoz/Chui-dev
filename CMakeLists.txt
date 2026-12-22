@@ -506,7 +506,7 @@ if(NOT COSMOSIM_BUILD_TYPE_UPPER STREQUAL "" AND DEFINED CMAKE_CXX_FLAGS_${COSMO
 endif()
 string(STRIP "${COSMOSIM_EFFECTIVE_CXX_FLAGS}" COSMOSIM_EFFECTIVE_CXX_FLAGS)
 if(COSMOSIM_ENABLE_NATIVE_CPU)
-  string(APPEND COSMOSIM_EFFECTIVE_CXX_FLAGS " -march=native")
+  string(APPEND COSMOSIM_EFFECTIVE_CXX_FLAGS " -march=native -ffp-contract=off")
 endif()
 string(REPLACE "\\" "\\\\" COSMOSIM_EFFECTIVE_CXX_FLAGS_ESCAPED "${COSMOSIM_EFFECTIVE_CXX_FLAGS}")
 string(REPLACE "\"" "\\\"" COSMOSIM_EFFECTIVE_CXX_FLAGS_ESCAPED "${COSMOSIM_EFFECTIVE_CXX_FLAGS_ESCAPED}")
@@ -3549,7 +3549,12 @@ foreach(_cosmosim_host_target IN LISTS _cosmosim_host_targets)
   get_target_property(_cosmosim_host_type ${_cosmosim_host_target} TYPE)
   if(_cosmosim_host_type MATCHES "^(STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY|EXECUTABLE)$")
     if(COSMOSIM_ENABLE_NATIVE_CPU)
-      target_compile_options(${_cosmosim_host_target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-march=native>")
+      # -march=native exposes FMA, and GCC contracts a*b+c by default. The bitwise
+      # record-order and direct-sum contracts require separately rounded operations,
+      # so native builds keep the portable arithmetic.
+      target_compile_options(${_cosmosim_host_target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-march=native>"
+        "$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>")
     endif()
     # Reuse the already checked IPO mechanism for final executable links too.
     if(COSMOSIM_ENABLE_LTO AND _cosmosim_host_type STREQUAL "EXECUTABLE")
