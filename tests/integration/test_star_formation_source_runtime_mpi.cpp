@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "../support/multirank_snapshot_layout.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
@@ -25,7 +26,7 @@ std::string configText(int world_size, std::string_view run_name) {
   std::ostringstream stream;
   stream << "schema_version = 1\n\n";
   stream << "[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
-            "coordinate_frame = physical\n\n";
+            "coordinate_frame = comoving\n\n";
   stream << "[mode]\nmode = cosmo_cube\nic_file = generated\nhydro_boundary = periodic\n"
             "gravity_boundary = periodic\n\n";
   stream << "[cosmology]\nbox_size_x = 1.0\nbox_size_y = 1.0\nbox_size_z = 1.0\n\n";
@@ -39,20 +40,20 @@ std::string configText(int world_size, std::string_view run_name) {
             "sf_effective_t_star_at_threshold = 1.0e-9 code\n"
             "sf_effective_n_h_threshold = 0.13 cm^-3\n"
             "sf_star_particle_mass_policy = fixed\n"
-            // The intentionally extreme effective-ISM gas density yields a bounded expected
-            // conversion of ~5e13 code mass in the one-step fixture. One
+            // The dense cell holds rho * V = 1e15 * 0.5 = 5e14 code mass, so the
+            // sf_max_fractional_mass_conversion = 0.25 cap is 1.25e14. One
             // deterministic star must be able to represent that mass without
             // violating the production particle-mass/count guard.
-            "sf_target_star_particle_mass_code = 5.0e13\n"
+            "sf_target_star_particle_mass_code = 1.25e14\n"
             "sf_min_star_particle_mass_code = 1.0\n"
-            "sf_max_star_particle_mass_code = 1.0e14\n"
+            "sf_max_star_particle_mass_code = 2.5e14\n"
             "sf_max_spawn_particles_per_cell_step = 1\n"
             "sf_max_fractional_mass_conversion = 0.25\n"
             "sf_min_remaining_gas_fraction = 0.01\n"
             "sf_min_remaining_gas_mass_code = 1.0\n"
             "sf_stochastic_spawning = false\n"
             "sf_random_seed = 424242\n\n";
-  stream << "[output]\nrun_name = " << run_name
+  stream << "[output]\n" << cosmosim::test_support::k_multirank_snapshot_layout << "run_name = " << run_name
          << "\noutput_directory = integration_outputs\noutput_stem = snapshot\n"
             "restart_stem = restart\nsnapshot_interval_steps = 1\nwrite_restarts = true\n\n";
   stream << "[parallel]\nmpi_ranks_expected = " << world_size

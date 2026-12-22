@@ -243,7 +243,9 @@ Portable `cpu-only-release` and `mpi-hdf5-fftw-release` remain unchanged.
 Each has optional `-native`, `-lto` and `-native-lto` configure/build/test variants,
 for example `mpi-hdf5-fftw-release-native-lto` and
 `build-mpi-hdf5-fftw-release-native-lto`. `COSMOSIM_ENABLE_NATIVE_CPU=ON` checks
-GCC/Clang support and applies `-march=native` to C++ targets only. These are
+GCC/Clang support and applies `-march=native -ffp-contract=off` to C++ targets
+only: fused multiply-add would otherwise change rounding relative to the portable
+build and break bitwise order-independence contracts. These are
 host-specific experiments; use the portable variant for heterogeneous nodes.
 LTO uses existing `COSMOSIM_ENABLE_LTO`/IPO capability checks. No fast-math
 option is added. Compare builds with identical normalized scientific settings,

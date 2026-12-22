@@ -135,10 +135,9 @@ struct DirectionalCflTimeStepInput {
 // muscl_hancock: dimension-summed). Single mapping used by TimeCoordinator
 // and the hydro accepted-step guard.
 [[nodiscard]] HydroCflStabilityRule hydroCflStabilityRuleFor(const SimulationConfig& config) noexcept;
-// Configured domain extent in the stored coordinate frame
-// (cosmology.box_size_{x,y,z}_mpc_comoving, the convention of the gravity
-// domain and the fixed-grid layout).
-[[nodiscard]] std::array<double, 3> hydroDomainExtentCode(const SimulationConfig& config) noexcept;
+// Configured domain extent in code length units (core::boxSizeCode). It builds
+// a unit system: evaluate it once per loop, not per cell.
+[[nodiscard]] std::array<double, 3> hydroDomainExtentCode(const SimulationConfig& config);
 
 struct HydroCflDiagnostics {
   std::uint32_t local_row = 0;

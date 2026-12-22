@@ -257,9 +257,9 @@ CartesianGasCellLayoutBuildResult buildCartesianGasCellRowLayout(
       result.diagnostic = "gas-cell centers do not form a complete Cartesian product; missing or duplicate physical occupancy";
       return result;
     }
-    const auto dx = uniformSpacing(x_coordinates, config.cosmology.box_size_x_mpc_comoving, &diagnostic, "x");
-    const auto dy = uniformSpacing(y_coordinates, config.cosmology.box_size_y_mpc_comoving, &diagnostic, "y");
-    const auto dz = uniformSpacing(z_coordinates, config.cosmology.box_size_z_mpc_comoving, &diagnostic, "z");
+    const auto dx = uniformSpacing(x_coordinates, core::boxSizeCode(config)[0], &diagnostic, "x");
+    const auto dy = uniformSpacing(y_coordinates, core::boxSizeCode(config)[1], &diagnostic, "y");
+    const auto dz = uniformSpacing(z_coordinates, core::boxSizeCode(config)[2], &diagnostic, "z");
     if (!dx.has_value() || !dy.has_value() || !dz.has_value()) {
       result.diagnostic = std::move(diagnostic);
       return result;

@@ -58,6 +58,9 @@ bool luSolve(Mat a, Vec& b, std::size_t m) {
   return x * x * (3.0 - 2.0 * x);
 }
 
+// H+ per H atom given to exactly electron-free cells (see advanceCell).
+constexpr double k_trace_ionization_seed = 1.0e-10;
+
 // Chemical potential energy of a state relative to neutral atoms [erg cm^-3].
 // With the C02 carbon ladder active the C ionization potential belongs to
 // the ladder ledger (metal_ion_potential_delta_erg): the kCII lane is then
@@ -579,6 +582,18 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
     }
   }
   x[w_index] = 1.0;
+  if (network && x[idx(S::kHI)] > 0.0 && totalElectronDensity(input, n_begin) == 0.0) {
+    // Exactly electron-free gas is a spurious fixed point: every collisional
+    // ionization channel of the network is proportional to n_e, so neutral
+    // initial conditions could never ionize at any temperature. Seed a trace
+    // H+ + e- pair (H nuclei and charge conserved, binding energy taken from
+    // the thermal energy); recombination removes it in cold gas.
+    const double seed = std::min(k_trace_ionization_seed * x[idx(S::kHI)],
+                                 1.0e-6 * rho * u_scale / (13.598 * k_ev * n_h));
+    x[idx(S::kHI)] -= seed;
+    x[idx(S::kHII)] += seed;
+    x[w_index] -= seed * n_h * 13.598 * k_ev / (rho * u_scale);
+  }
   double t_begin = 0.0;
   if (network) {
     t_begin = temperature_of(n_begin, u_scale);

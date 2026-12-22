@@ -1,5 +1,70 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-22 — unit, Hubble and frame contract (BUILT AND RUN)
+
+Configured lengths are comoving and h-free and are converted to code units in one place (ADR-UNITS-001). Eight defects
+were fixed, one of them partially. Findings, equations, evidence and limits:
+`docs/repair/unit_frame_contract_20261222.md`; contract: `docs/units_cosmology_provenance.md`.
+
+- The six two-rank star-formation and effective-ISM tests that failed on the box contract pass.
+- `integration_configure_presets` and `integration_core_dependency_direction` both reconfigure the build tree and
+  raced under `ctest -j`; they now share a resource lock.
+- **Reproducibility impact.** Box and softening values of Mpc decks are bitwise unchanged. Results change for other
+  length units, external-gas ICs (first step), legacy Schmidt star formation at a != 1, and star-forming runs with a
+  per-species softening. No schema change.
+
+**Evidence.** Every configure preset was built and its complete ctest suite run (OpenMPI, GCC 13, no GPU):
+- 0 failures in the full run: every preset except the two below, including `asan-debug` (no sanitizer report).
+- `mpi-hdf5-fftw-debug`, 463 tests: 1 failure, `integration_source_package_completeness` (missing include in the new
+  unit test). Fixed; that test was rerun alone and passes.
+- `mpi-hdf5-fftw-release`, 463 tests: 2 failures, the build-tree race above. Fixed; both rerun together and pass.
+- `integration_mhd_composition_production_path` skips (MP02 memory limit). CUDA device code stays NOT_RUN.
+
+## 2026-12-22 — all-preset build and test repair (BUILT AND RUN)
+
+Production defects fixed (each is a bug fix; no configuration key or persisted schema changed):
+- **Migration.** Runtime particle packing no longer attaches gas-cell payloads. Gas cells travel only in AMR
+  patch payloads, and the commit refused the duplicates.
+- **Memory accounting.** Opening a multirate PM cycle publishes the retained capacity it grows (register B-10
+  pattern).
+- **MHD.** Unmagnetized PPM stencils keep B exactly zero. The magnetised-shock potential had the wrong sign.
+- **Thermochemistry.** Exactly electron-free cells get a trace H+/e- pair; before, they could never ionize.
+- **Composition transport.** Self-connected periodic faces are an exact null transfer.
+- **Dust, radio, black holes, supernovae.** Sputtering temperature factor inverted; synchrotron absorption
+  lacked the N(E) normalization; the disk receives the exact opposite of the applied torque; round-off can no
+  longer leave negative internal energy.
+- **Cosmic rays.** Particles can enter empty momentum bins, and a bin that drains within a step does so exactly.
+- **Python bindings.** `compute_run_health` did not compile after `computeRunHealth` gained a view overload;
+  the binding selects the state overload and the smoke test calls it.
+- **Native builds.** `COSMOSIM_ENABLE_NATIVE_CPU` now adds `-ffp-contract=off`. Implicit fused multiply-add broke the
+  bitwise record-order contract of composition transport and the near-cancelling tree-versus-direct-sum check
+  (nine tests in `cpu-only-release-native`). Reproducibility impact: native results change at rounding level; portable
+  builds are unaffected. The speed cost of disabling contraction was not measured.
+- **CUDA linkage.** `cosmosim_core` links the CUDA runtime publicly in CUDA builds, because its header
+  `core/device_buffer.hpp` calls it inline. No GPU was available: device execution stays NOT_RUN, and
+  `integration_pm_cuda_smoke` returns early without a device.
+- **Sharded snapshots.** Readback verification no longer rejects a shard that holds only gas for "missing"
+  gravity-softening lanes, which snapshots store for non-gas types only. Multi-rank fixtures select the
+  sharded layout in MPI + serial-HDF5 builds, where the single-file layout fails closed by design.
+- **Gravity without FFTW.** The diagnostic DFT runs axis by axis: same transform, O(N^4) instead of O(N^6).
+
+Fixtures were corrected where they violated a production contract (leaf tiling, positive masses, complete
+thermodynamic state, MP02 leaf size, checkpoint cadence, convergence reference). Remaining failures are listed in
+`docs/repair_open_issues.md`.
+
+**Evidence.** Every configure preset was built and its complete ctest suite run (OpenMPI, GCC 13, no GPU):
+- 0 failures: `base`, `cpu-only-debug`, `cpu-only-release{,-native,-lto,-native-lto}`, `hdf5-{debug,release}`,
+  `pm-hdf5-fftw-debug`, `python-debug`, `mpi-release`, `cuda-{debug,release}`. `cpu-debug` aliases `cpu-only-debug`.
+- 6 failures, the box-size contract tests (fixed by the entry above): `mpi-hdf5-fftw-debug`, `mpi-serial-hdf5-fftw-debug`,
+  `mpi-hdf5-fftw-release{,-native,-lto,-native-lto}`, `mpi-cuda-hdf5-fftw-debug`.
+- `asan-debug`: no sanitizer report; its one real failure (the installed-package consumer lacked the sanitizer
+  link flags) was fixed and that test rerun alone, not the whole suite.
+- LTO and release builds emit GCC 13 `-Wstringop-overflow` diagnostics inside `std::vector` growth. ASan does not
+  reproduce them; they are treated as false positives.
+
+**Reproducibility impact.** Results change for runs that use the physics above. Multi-rank migration runs that
+previously aborted now proceed. FFTW-less forces change at round-off level.
+
 ## 2026-12-21 — MHD Pass 19 gap closure after adversarial audit (BUILT AND RUN: MPI + HDF5 + FFTW debug; PARTIAL, uncommitted)
 
 Ledger: `docs/architecture/chui_mhd_implementation_pass19_status.md` §12.

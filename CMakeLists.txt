@@ -506,7 +506,7 @@ if(NOT COSMOSIM_BUILD_TYPE_UPPER STREQUAL "" AND DEFINED CMAKE_CXX_FLAGS_${COSMO
 endif()
 string(STRIP "${COSMOSIM_EFFECTIVE_CXX_FLAGS}" COSMOSIM_EFFECTIVE_CXX_FLAGS)
 if(COSMOSIM_ENABLE_NATIVE_CPU)
-  string(APPEND COSMOSIM_EFFECTIVE_CXX_FLAGS " -march=native")
+  string(APPEND COSMOSIM_EFFECTIVE_CXX_FLAGS " -march=native -ffp-contract=off")
 endif()
 string(REPLACE "\\" "\\\\" COSMOSIM_EFFECTIVE_CXX_FLAGS_ESCAPED "${COSMOSIM_EFFECTIVE_CXX_FLAGS}")
 string(REPLACE "\"" "\\\"" COSMOSIM_EFFECTIVE_CXX_FLAGS_ESCAPED "${COSMOSIM_EFFECTIVE_CXX_FLAGS_ESCAPED}")
@@ -939,6 +939,9 @@ if(COSMOSIM_ENABLE_FFTW)
 endif()
 
 if(COSMOSIM_ENABLE_CUDA)
+  # core/device_buffer.hpp calls the CUDA runtime inline, so every consumer of
+  # the core headers needs it, not only the gravity backend.
+  target_link_libraries(cosmosim_core PUBLIC CUDA::cudart)
   target_link_libraries(cosmosim_gravity PUBLIC CUDA::cufft CUDA::cudart)
 endif()
 
@@ -1432,12 +1435,26 @@ if(COSMOSIM_ENABLE_TESTS)
     tests/integration/test_mhd_ideal_reference.cpp)
   target_link_libraries(test_integration_mhd_ideal_reference PRIVATE cosmosim_mhd)
   add_test(NAME integration_mhd_ideal_reference COMMAND test_integration_mhd_ideal_reference)
+  # The convergence studies dominate unoptimized builds; separate entries keep
+  # every case inside its own budget and let CTest run them concurrently.
+  foreach(cosmosim_mhd_case IN ITEMS alfven oblique)
+    add_test(NAME integration_mhd_ideal_reference_${cosmosim_mhd_case}
+      COMMAND test_integration_mhd_ideal_reference ${cosmosim_mhd_case})
+    set_tests_properties(integration_mhd_ideal_reference_${cosmosim_mhd_case} PROPERTIES
+      TIMEOUT 1800 LABELS "mhd;integration")
+  endforeach()
 
   add_executable(test_integration_mhd_nonideal_reference
     tests/integration/test_mhd_nonideal_reference.cpp)
   # cosmosim_io carries the HDF5 include/link interface for the table fixture.
   target_link_libraries(test_integration_mhd_nonideal_reference PRIVATE cosmosim_mhd cosmosim_io)
   add_test(NAME integration_mhd_nonideal_reference COMMAND test_integration_mhd_nonideal_reference)
+  foreach(cosmosim_mhd_case IN ITEMS ohmic hall)
+    add_test(NAME integration_mhd_nonideal_reference_${cosmosim_mhd_case}
+      COMMAND test_integration_mhd_nonideal_reference ${cosmosim_mhd_case})
+    set_tests_properties(integration_mhd_nonideal_reference_${cosmosim_mhd_case} PROPERTIES
+      TIMEOUT 1800 LABELS "mhd;integration")
+  endforeach()
 
   add_executable(test_integration_mhd_amr_mpi_restarts
     tests/integration/test_mhd_amr_mpi_restarts.cpp)
@@ -1451,7 +1468,10 @@ if(COSMOSIM_ENABLE_TESTS)
     tests/integration/test_mhd_hierarchy_runtime.cpp)
   target_link_libraries(test_integration_mhd_hierarchy_runtime PRIVATE cosmosim_mhd Threads::Threads)
   add_test(NAME integration_mhd_hierarchy_runtime COMMAND test_integration_mhd_hierarchy_runtime)
-  set_tests_properties(integration_mhd_hierarchy_runtime PROPERTIES LABELS "mhd;integration")
+  # 65-115 s in unoptimized builds: too close to the 120 s default to tell a hang
+  # from a loaded machine.
+  set_tests_properties(integration_mhd_hierarchy_runtime PROPERTIES TIMEOUT 1800 LABELS "mhd;integration")
+  set_tests_properties(integration_mhd_ideal_reference PROPERTIES TIMEOUT 1800)
 
   # Pass 19 (M07-09): composition particle closure through the level stepper.
   add_executable(test_integration_mhd_particle_closure_lane
@@ -2619,6 +2639,33 @@ if(COSMOSIM_ENABLE_TESTS)
     cosmosim_mark_runtime_truth_test(
       integration_initial_condition_manifest_runtime
       integration hdf5 ic manifest runtime_truth)
+
+    # One external IC at h != 1 and a != 1, run with length_unit = mpc and kpc.
+    add_executable(test_integration_unit_frame_invariance
+      tests/integration/test_unit_frame_invariance.cpp)
+    target_link_libraries(test_integration_unit_frame_invariance PRIVATE cosmosim_all)
+    foreach(unit_frame_variant IN ITEMS conventions dmo gas star_formation radiation zoom isolated)
+      add_test(
+        NAME integration_unit_frame_invariance_${unit_frame_variant}
+        COMMAND test_integration_unit_frame_invariance ${unit_frame_variant})
+      cosmosim_mark_runtime_truth_test(
+        integration_unit_frame_invariance_${unit_frame_variant}
+        integration hdf5 ic units restart snapshot reproducibility)
+    endforeach()
+    if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_FFTW)
+      foreach(unit_frame_variant IN ITEMS dmo gas)
+        add_test(
+          NAME integration_unit_frame_invariance_${unit_frame_variant}_mpi_two_rank
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_unit_frame_invariance>
+                  ${unit_frame_variant} ${MPIEXEC_POSTFLAGS})
+        cosmosim_mark_runtime_truth_test(
+          integration_unit_frame_invariance_${unit_frame_variant}_mpi_two_rank
+          integration mpi hdf5 ic units restart snapshot reproducibility)
+        set_tests_properties(
+          integration_unit_frame_invariance_${unit_frame_variant}_mpi_two_rank PROPERTIES PROCESSORS 2)
+      endforeach()
+    endif()
   endif()
 
   add_executable(test_unit_transactional_file tests/unit/test_transactional_file.cpp)
@@ -2826,6 +2873,9 @@ if(COSMOSIM_ENABLE_TESTS)
     @ONLY)
   add_test(NAME integration_core_dependency_direction
            COMMAND ${CMAKE_COMMAND} -P "${CMAKE_BINARY_DIR}/test_core_dependency_direction.cmake")
+  # Both reconfigure this build tree; concurrent runs corrupt each other's try_compile probes.
+  set_tests_properties(integration_configure_presets integration_core_dependency_direction
+    PROPERTIES RESOURCE_LOCK cosmosim_build_tree_configure)
 
   configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_ic_decomposition_structure.cmake.in"
@@ -3291,6 +3341,29 @@ if(COSMOSIM_ENABLE_TESTS)
   endif()
 
   cosmosim_apply_test_target_defaults()
+  # Distributed PM exists only on FFTW-MPI. In MPI builds without FFTW these
+  # multi-rank fixtures verify the documented fail-closed refusal instead: any
+  # other failure, a missing refusal or a hang still fails the test.
+  if(COSMOSIM_ENABLE_MPI AND NOT COSMOSIM_ENABLE_FFTW)
+    foreach(cosmosim_refusal_test IN ITEMS
+        integration_reference_workflow_distributed_treepm_mpi_two_rank
+        integration_reference_workflow_distributed_isolated_pm_mpi_two_rank
+        integration_pm_periodic_mode_mpi_two_rank
+        integration_pm_zero_width_slab_mpi_four_rank
+        integration_tree_pm_coupling_periodic_mpi_two_rank
+        integration_tree_pm_coupling_periodic_mpi_three_rank
+        integration_tree_pm_coupling_periodic_mpi_four_rank
+        integration_tree_pm_coupling_periodic_mpi_eight_rank
+        integration_dmo_empty_rank_smoke_mpi_np4
+        integration_dmo_empty_rank_smoke_mpi_np8)
+      if(TEST ${cosmosim_refusal_test})
+        set_tests_properties(${cosmosim_refusal_test} PROPERTIES PASS_REGULAR_EXPRESSION
+          "requires? COSMOSIM_ENABLE_FFTW=ON and COSMOSIM_ENABLE_MPI=ON|requires a production FFT backend")
+        cosmosim_append_test_labels(${cosmosim_refusal_test} fail_closed_without_fftw)
+      endif()
+    endforeach()
+  endif()
+
   cosmosim_apply_test_defaults()
 endif()
 
@@ -3506,7 +3579,12 @@ foreach(_cosmosim_host_target IN LISTS _cosmosim_host_targets)
   get_target_property(_cosmosim_host_type ${_cosmosim_host_target} TYPE)
   if(_cosmosim_host_type MATCHES "^(STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY|EXECUTABLE)$")
     if(COSMOSIM_ENABLE_NATIVE_CPU)
-      target_compile_options(${_cosmosim_host_target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-march=native>")
+      # -march=native exposes FMA, and GCC contracts a*b+c by default. The bitwise
+      # record-order and direct-sum contracts require separately rounded operations,
+      # so native builds keep the portable arithmetic.
+      target_compile_options(${_cosmosim_host_target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-march=native>"
+        "$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>")
     endif()
     # Reuse the already checked IPO mechanism for final executable links too.
     if(COSMOSIM_ENABLE_LTO AND _cosmosim_host_type STREQUAL "EXECUTABLE")

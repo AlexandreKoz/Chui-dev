@@ -310,16 +310,19 @@ BhSpinIntervalResult evolveBhSpinInterval(const BhSpinIntervalInputs& in) {
         const double w = jjn * std::min(h / tau, in.max_alignment_step);
         V3 djlt{};
         for (std::size_t q = 0; q < 3; ++q) djlt[q] = -w * (sp * c1[q] + cp * c2v[q]);
-        for (std::size_t q = 0; q < 3; ++q) {
-          j[q] += djlt[q];
-          jd[q] -= djlt[q];
-          out.disk_torque_reaction_code[q] -= djlt[q];
-        }
+        for (std::size_t q = 0; q < 3; ++q) j[q] += djlt[q];
         // Restore |J| exactly (the explicit rotation step lengthens it at
         // second order in w); the length change is not a physical torque.
         const double jnew = norm(j);
         if (jnew > 0.0) {
           for (std::size_t q = 0; q < 3; ++q) j[q] *= jjn / jnew;
+        }
+        // The disk receives the opposite of the rotation actually applied to
+        // the hole, so J_bh + J_disk is conserved exactly by the torque.
+        for (std::size_t q = 0; q < 3; ++q) {
+          const double applied = j[q] - jj[q];
+          jd[q] -= applied;
+          out.disk_torque_reaction_code[q] -= applied;
         }
       }
     }

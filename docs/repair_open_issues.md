@@ -1,3 +1,29 @@
+## 2026-12-22 — unit and frame audit: remaining items (OPEN)
+
+- **OPEN: step retry without a hierarchical force endpoint.** With gas or `hierarchical_max_rung = 0` (all MHD
+  decks), a rejected global step cannot roll gravity back; the run stops with an explicit error instead of retrying.
+- **OPEN: non-cubic diagnostics.** Power spectrum, FOF and density slices use only `box_size_x`.
+- **OPEN (naming): `*_mpc_comoving` fields of the PM and TreePM options hold code lengths.**
+- **OPEN (risk): absolute code floors** (1e-12, 1e-14) are not unit-invariant.
+- **NOT_RUN:** paired unit checks for refined AMR, ionizing radiation, cooling, black holes and neutrinos (source
+  inspection only); repetition of the CHUI-AREPO comparison runs (ICs not in the repository).
+
+Details: `docs/repair/unit_frame_contract_20261222.md`.
+
+## 2026-12-22 — all-preset build and test repair: remaining items (OPEN)
+
+- **CLOSED (owner decision: convert from Mpc): box-size unit contract.** ADR-UNITS-001; audit record
+  `docs/repair/unit_frame_contract_20261222.md`. The six two-rank star-formation and effective-ISM tests that
+  failed on it pass.
+- **BLOCKED (Pass 21, unchanged).** `integration_mhd_composition_production_path` exits 77: composition MHD
+  exceeds MP02.
+- **CLOSED** by the 2026-12-22 repair (details in `docs/repair_state_recap.md`): the Pass 19 "OPEN
+  (pre-existing)" and "OPEN (exposed)" test lists below, and the campaign II items on MHD references, shadow
+  C04 snapshots, extended-physics assertions, the hierarchical TreePM workflow, the eight-rank phase-2 gravity
+  migration and the runtime-app MPI restart smoke.
+- **OPEN (cost).** Neutral gas near 1e4 K now ionizes, so its first source interval can need about 1e3 stiff
+  substeps per cell while the electron avalanche is resolved.
+
 ## 2026-12-21 — MHD Pass 19 gap closure after adversarial audit (OPEN / BLOCKED)
 
 See `docs/architecture/chui_mhd_implementation_pass19_status.md` §12 (uncommitted on top of `0d9f692`).
@@ -138,7 +164,7 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass17a1_status.md`.
   - per-callback audit of nested regrid stages (MHD acceptance, radiation remap, RMHD);
   - the geometry-assurance root gather allocation seam (17A2/M16-03).
 - M16-06 (transaction scope) IMPLEMENTED_UNVALIDATED. Borrowed transfers are pinned. Registry structure is measured and bounded, and retained bucket growth is accounted on rejection. The controller lease is an enforced envelope. Migration record/proof capacity estimates are 17A2.
-- D20-05 still BLOCKED on the owner unit decision; the touched proofs keep `box_size_*_mpc_comoving`.
+- D20-05 (decision taken 2026-12-22, ADR-UNITS-001) was BLOCKED on the owner unit decision; the touched proofs keep `box_size_*_mpc_comoving`.
 
 ## Stabilization campaign II — 2026-12-08 (BUILT AND RUN)
 
@@ -146,7 +172,7 @@ The remaining failures are classified in
 `docs/architecture/chui_stabilization_campaign_ii_20261208.md`, §9 (inventory) and §18 (open defects).
 Resolved since campaign I: the owner decisions (A: leaf tiling; B: adaptive chemistry requires detailed storage), AMR ghost coverage, MHD MP02 estimator vs fixtures, IC collective constants, Voigt accuracy, Python/rsync test environment, CI gating.
 
-- P0 OWNER DECISION: box-size unit contract. `cosmology.box_size_*` is stored in Mpc but 143 sites in 27 files use it as a code length; this blocks 7 MPI SF/AMR tests.
+- P0 OWNER DECISION (CLOSED 2026-12-22, ADR-UNITS-001): box-size unit contract. `cosmology.box_size_*` is stored in Mpc but 143 sites in 27 files use it as a code length; this blocks 7 MPI SF/AMR tests.
 - MHD:
   - magnetised-shock IC (`integration_mhd_hierarchy_runtime:1474`);
   - Hall dispersion (`integration_mhd_nonideal_reference:224`);

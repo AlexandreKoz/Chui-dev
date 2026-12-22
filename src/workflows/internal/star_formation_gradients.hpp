@@ -159,7 +159,13 @@ class StarFormationNeighborIndex {
         }
         // Separation along the axis with the periodic minimum image.
         double dxc = nb_coordinate - center[axis];
-        if (m_periodic && m_box[axis] > 0.0) dxc -= m_box[axis] * std::round(dxc / m_box[axis]);
+        if (m_periodic && m_box[axis] > 0.0) {
+          dxc -= m_box[axis] * std::round(dxc / m_box[axis]);
+          // Two cells across the box: the one neighbour is exactly half a box
+          // away through both faces, where the minimum image is ambiguous.
+          // The neighbour lies on the side of the face it was found through.
+          if (side * dxc < 0.0) dxc += side * m_box[axis];
+        }
         if (side < 0) { r_minus = 0U; u_minus = nb_velocity; x_minus = dxc; }
         else { r_plus = 0U; u_plus = nb_velocity; x_plus = dxc; }
       }

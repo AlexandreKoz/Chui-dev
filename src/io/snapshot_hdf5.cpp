@@ -2173,11 +2173,11 @@ void writeScienceSnapshotHdf5(
           u642[j] = identity->owning_patch_id;
 
           double sfr_code = 0.0;
+          const double a = std::max(state.metadata.scale_factor, 1.0e-12);
+          const double density_phys = config.units.coordinate_frame == core::CoordinateFrame::kComoving
+              ? state.gas_cells.density_code[gas_row] / (a * a * a)
+              : state.gas_cells.density_code[gas_row];
           if (effective_eos_table.has_value()) {
-            const double a = std::max(state.metadata.scale_factor, 1.0e-12);
-            const double density_phys = config.units.coordinate_frame == core::CoordinateFrame::kComoving
-                ? state.gas_cells.density_code[gas_row] / (a * a * a)
-                : state.gas_cells.density_code[gas_row];
             const auto equilibrium = effective_eos_table->lookup(density_phys);
             if (equilibrium.above_threshold && equilibrium.valid &&
                 state.gas_cells.internal_energy_code[gas_row] <=
@@ -2201,12 +2201,12 @@ void writeScienceSnapshotHdf5(
           } else if (
               config.physics.enable_star_formation &&
               config.physics.star_formation_model == core::StarFormationModelKind::kLegacySchmidtThreshold &&
-              state.gas_cells.density_code[gas_row] >= config.physics.sf_density_threshold_code &&
+              density_phys >= config.physics.sf_density_threshold_code &&
               state.gas_cells.temperature_code[gas_row] <= config.physics.sf_temperature_threshold_k) {
             const double g_code = core::newtonGravitationalConstantCode(units);
             const double t_ff = std::sqrt(
                 3.0 * 3.14159265358979323846 /
-                (32.0 * g_code * std::max(state.gas_cells.density_code[gas_row], 1.0e-30)));
+                (32.0 * g_code * std::max(density_phys, 1.0e-30)));
             sfr_code = config.physics.sf_epsilon_ff * gas_mass / std::max(t_ff, 1.0e-30);
           }
           d3[j] = conversion.starFormationRateCodeToStored(sfr_code);

@@ -121,7 +121,7 @@ inline constexpr char k_stochastic_seed_algorithm[] = "stochastic_fourier_closed
 // Pass 05 (M03-10): magnetized shock seed (Brio & Wu 1988 orientation): the
 // tangential field reverses across the plane x = x_interface,
 //   B_y = +b for x < x_interface,  B_y = -b for x >= x_interface,
-// from A_z(x) = -b |x - x_interface| (B_y = -dA_z/dx). A_z is constant along
+// from A_z(x) = +b |x - x_interface| (B_y = -dA_z/dx). A_z is constant along
 // z-edges, so every edge integral A_z(x_start) L is exact and bitwise
 // additive (power-of-two edge halves). The normal guide field B_x and any
 // net B_z come from the uniform part of seedFaceFlux. The gas left/right

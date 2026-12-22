@@ -1,11 +1,14 @@
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "cosmosim/core/cuda_runtime.hpp"
 #include "cosmosim/core/device_buffer.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
@@ -123,6 +126,20 @@ void testRuntimeAccountingCoversAllPersistentLanesAndWorkspaceCapacity() {
 
 void testDeviceBufferPreservesHistoricalHighWaterAcrossShrink() {
   cosmosim::core::DeviceBufferDouble buffer;
+  const auto cuda = cosmosim::core::queryCudaRuntime();
+  if (cuda.build_enabled && !cuda.runtime_available) {
+    // CUDA build on a host without a device: allocation must fail closed and
+    // leave the buffer unchanged. The accounting below needs a device.
+    std::fprintf(stderr, "no CUDA device (%s): checking the refused allocation only\n", cuda.diagnostic.c_str());
+    bool refused = false;
+    try {
+      buffer.resize(64U);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    assert(refused && buffer.size() == 0U && buffer.highWaterSize() == 0U && buffer.data() == nullptr);
+    return;
+  }
   buffer.resize(64U);
   assert(buffer.size() == 64U);
   assert(buffer.highWaterSize() == 64U);

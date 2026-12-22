@@ -25,6 +25,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../support/multirank_snapshot_layout.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/core/build_config.hpp"
@@ -60,7 +61,7 @@ constexpr std::size_t k_n = 8U;
   s << "[physics]\nenable_cooling = false\nenable_star_formation = false\nenable_feedback = false\n";
   s << "enable_stellar_evolution = false\nenable_black_hole_agn = false\nenable_tracers = false\n";
   s << "enable_metal_diffusion = false\n\n";
-  s << "[output]\nrun_name = " << run_name << "\noutput_directory = integration_outputs\n";
+  s << "[output]\n" << cosmosim::test_support::k_multirank_snapshot_layout << "run_name = " << run_name << "\noutput_directory = integration_outputs\n";
   s << "output_stem = snapshot\nrestart_stem = restart\nsnapshot_interval_steps = 1\nwrite_restarts = true\n\n";
   s << "[parallel]\nmpi_ranks_expected = " << world_size << "\ndecomposition_runtime_rebalance_enabled = false\n";
   return s.str();
@@ -92,7 +93,7 @@ constexpr std::size_t k_n = 8U;
   state.particles.position_x_comoving[0] = 0.5;
   state.particles.position_y_comoving[0] = 0.5;
   state.particles.position_z_comoving[0] = 0.5;
-  state.particles.mass_code[0] = 0.0;
+  state.particles.mass_code[0] = 1.0e-12;  // snapshots require positive masses
   state.particle_sidecar.particle_id[0] = 1U;
   state.particle_sidecar.sfc_key[0] = 1U;
   state.particle_sidecar.species_tag[0] = static_cast<std::uint32_t>(core::ParticleSpecies::kDarkMatter);
@@ -216,8 +217,8 @@ int main() {
   assert(off.final_state_digest == on.final_state_digest);
   assert(off.final_state_digest == refused.final_state_digest);
   assert(off.final_state_digest == asymmetric.final_state_digest);
-  if (world_rank == 0 && std::filesystem::exists(on.profiler_json_path)) {
-    std::ifstream in(on.profiler_json_path);
+  if (world_rank == 0 && std::filesystem::exists(on.operational_report_json_path)) {
+    std::ifstream in(on.operational_report_json_path);
     const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const auto keys = payloadValues(json, "selected_region_keys");
     const auto steps = payloadValues(json, "epoch_step_index");
@@ -231,13 +232,13 @@ int main() {
     for (const auto& value : payloadValues(json, "skipped_endpoint_unavailable")) assert(value == "0");
     for (const auto& value : payloadValues(json, "cone_excluded_cells")) assert(value == "0");
   }
-  if (world_rank == 0 && std::filesystem::exists(refused.profiler_json_path)) {
-    std::ifstream in(refused.profiler_json_path);
+  if (world_rank == 0 && std::filesystem::exists(refused.operational_report_json_path)) {
+    std::ifstream in(refused.operational_report_json_path);
     const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     for (const auto& value : payloadValues(json, "completed_patches")) assert(value == "0");
   }
-  if (world_rank == 0 && std::filesystem::exists(asymmetric.profiler_json_path)) {
-    std::ifstream in(asymmetric.profiler_json_path);
+  if (world_rank == 0 && std::filesystem::exists(asymmetric.operational_report_json_path)) {
+    std::ifstream in(asymmetric.operational_report_json_path);
     const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const auto keys = payloadValues(json, "selected_region_keys");
     const auto steps = payloadValues(json, "epoch_step_index");

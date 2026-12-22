@@ -548,6 +548,18 @@ Distributed-memory determinism contract (infrastructure scope):
 
 - `length_unit`, `mass_unit`, `velocity_unit`, `coordinate_frame`
 
+`length_unit` sets the code length and the unit of bare box and softening numbers. `cosmology.box_size*` and
+`numerics.gravity_softening*` are comoving, h-free lengths; the runtime converts them to code units, so a deck gives
+the same physical box with `mpc` and `kpc`. `mpc/h` and `kpc/h` are rejected: divide by h yourself. Zoom-region
+keys are bare comoving Mpc whatever `length_unit` is. Keys ending in `_code` are never converted.
+`coordinate_frame = physical` is refused in `cosmo_cube` and `zoom_in`. Full contract and scaling table:
+[`units_cosmology_provenance.md`](units_cosmology_provenance.md).
+
+Migration (2026-12-22): decks with `length_unit = kpc` previously used the Mpc number of the box as a code length
+and now get the configured box. Do not resume their old restarts. With
+`star_formation_model = legacy_schmidt_threshold`, `sf_density_threshold_code` is a physical density
+(`rho_com / a^3`); results change where a != 1.
+
 The three unit strings define one `core::UnitSystem` and its derived code-time
 unit `T_code=L_code/V_code`. Production gravity derives
 
@@ -973,7 +985,7 @@ reason. Required/refused combinations:
 
 | Predicate | Requirement |
 |---|---|
-| `numerics.global_step_max_retries` | `>= 1` (the global-step transaction owns MHD retries) |
+| `numerics.global_step_max_retries` | `>= 1` (the global-step transaction owns MHD retries; until the gravity rollback of gas runs exists, a rejected step stops the run with an explicit error) |
 | `numerics.hierarchical_max_rung` | `0` (one synchronized interval for all leaves) |
 | `numerics.amr_time_stepping`, `mhd_amr.distributed_subcycling` | `synchronized`, `false` (tier `mhd_ref_amr_subcycled` not implemented) |
 | `numerics.amr_regrid_mode` | any (pass 06: `automatic` applies every refine/derefine as one gas + magnetic transaction, `MhdRuntimeBridge::applyMagnetizedRegridPlan`; patch dimensions must be even; development status, unvalidated) |

@@ -324,7 +324,8 @@ MhdEdgePotential magnetizedShockPotential(double b_tangential, double x_interfac
     if (axis != MhdAxis::kZ) {
       return 0.0;
     }
-    return -b_tangential * std::abs(start[0] - x_interface) * length;
+    // B_y = -dA_z/dx: +b for x < x_interface, -b for x > x_interface.
+    return b_tangential * std::abs(start[0] - x_interface) * length;
   };
 }
 

@@ -658,7 +658,7 @@ PowerSpectrumEstimate DiagnosticsEngine::computePowerSpectrumEstimateImpl(
     }
   }
 
-  const double box_size_code = m_config.cosmology.box_size_mpc_comoving;
+  const double box_size_code = core::comovingMpcToCode(m_config, m_config.cosmology.box_size_mpc_comoving);
   if (!std::isfinite(box_size_code) || box_size_code <= 0.0) {
     throw std::invalid_argument("power spectrum estimate requires a finite positive box size");
   }
@@ -887,7 +887,7 @@ PowerSpectrumEstimate DiagnosticsEngine::computePowerSpectrumEstimateReferenceDi
     throw std::overflow_error("power spectrum mesh size overflows size_t");
   }
 
-  const double box_size_code = m_config.cosmology.box_size_mpc_comoving;
+  const double box_size_code = core::comovingMpcToCode(m_config, m_config.cosmology.box_size_mpc_comoving);
   if (!std::isfinite(box_size_code) || box_size_code <= 0.0) {
     throw std::invalid_argument("power spectrum estimate requires a finite positive box size");
   }
@@ -1175,7 +1175,7 @@ std::vector<double> DiagnosticsEngine::computeGasXySliceDensity(
     const GasDiagnosticsView& gas_cells,
     std::size_t grid_n) const {
   auto accumulation = accumulateGasXySliceDensity(
-      gas_cells, grid_n, m_config.cosmology.box_size_mpc_comoving);
+      gas_cells, grid_n, core::comovingMpcToCode(m_config, m_config.cosmology.box_size_mpc_comoving));
   for (std::size_t i = 0; i < accumulation.density_sum.size(); ++i) {
     if (accumulation.sample_count[i] != 0U) {
       accumulation.density_sum[i] /=
@@ -1194,7 +1194,7 @@ std::vector<double> DiagnosticsEngine::computeGasXySliceDensity(
 std::vector<double> DiagnosticsEngine::computeGasXyProjectionDensity(
     const GasDiagnosticsView& gas_cells,
     std::size_t grid_n) const {
-  const double box = m_config.cosmology.box_size_mpc_comoving;
+  const double box = core::comovingMpcToCode(m_config, m_config.cosmology.box_size_mpc_comoving);
   const double cell_size = box / static_cast<double>(grid_n);
 
   std::vector<double> projection(grid_n * grid_n, 0.0);
@@ -1330,7 +1330,7 @@ DiagnosticsBundle DiagnosticsEngine::generateBundle(
     bundle.quicklook_grid_n = static_cast<std::size_t>(m_config.analysis.quicklook_grid_n);
     auto slice_accumulation = accumulateGasXySliceDensity(
         view.gas_cells, bundle.quicklook_grid_n,
-        m_config.cosmology.box_size_mpc_comoving);
+        core::comovingMpcToCode(m_config, m_config.cosmology.box_size_mpc_comoving));
     bundle.xy_slice_sample_count = std::move(slice_accumulation.sample_count);
     bundle.xy_slice_density_code = std::move(slice_accumulation.density_sum);
     for (std::size_t i = 0; i < bundle.xy_slice_density_code.size(); ++i) {

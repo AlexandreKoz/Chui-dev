@@ -89,6 +89,32 @@ void testPeriodicWrap() {
   assert(std::abs(g.velocity[0][0] - expected) < 1.0e-12);
 }
 
+// Two cells across the periodic box: both faces of a cell see the same
+// neighbour, half a box away on either side. The central difference is exactly
+// zero and available, not NaN (which made such cells ineligible forever).
+void testTwoCellPeriodicAxis() {
+  const auto state = makeState({{0, 0.0, 2.0, 1}, {0, 2.0, 2.0, 1}}, linear);
+  const StarFormationNeighborIndex index(state, true, {4.0, 1.0, 1.0}, {});
+  for (std::uint32_t row = 0; row < 2U; ++row) {
+    const auto g = index.velocityGradient(row, 1.0);
+    assert(g.valid && !g.used_one_sided);
+    assert(g.velocity[0][0] == 0.0);
+  }
+}
+
+// Two cells across a periodic box: both faces of a cell see the same neighbour,
+// exactly half a box away. The central difference is exactly zero, and it is
+// available: the ambiguous minimum image must not turn it into NaN.
+void testPeriodicTwoCellAxis() {
+  const auto state = makeState({{0, 0.0, 1.0, 1}, {0, 1.0, 1.0, 1}}, linear);
+  const StarFormationNeighborIndex index(state, true, {2.0, 1.0, 1.0}, {});
+  for (std::uint32_t row = 0; row < 2U; ++row) {
+    const auto g = index.velocityGradient(row, 1.0);
+    assert(g.valid && !g.used_one_sided);
+    assert(g.velocity[0][0] == 0.0);
+  }
+}
+
 void testCoarseFineInterface() {
   // Level-0 cells at 0.5 and 1.5 (width 1); level-1 cells at 2.25, 2.75 (width 0.5).
   const auto state = makeState({{0, 0.0, 1.0, 2}, {1, 2.0, 0.5, 2}}, linear);
@@ -206,6 +232,8 @@ int main() {
   testFinerNeighbourBlock();
   testAcrossSameLevelPatchBoundary();
   testPeriodicWrap();
+  testPeriodicTwoCellAxis();
+  testTwoCellPeriodicAxis();
   testCoarseFineInterface();
   testMissingRemoteNeighbourIsUnavailable();
   return 0;

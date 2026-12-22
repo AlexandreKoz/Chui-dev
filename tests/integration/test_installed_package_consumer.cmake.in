@@ -28,12 +28,21 @@ set(consumer_mpi_compiler_arg)
 if(NOT "@MPI_CXX_COMPILER@" STREQUAL "")
   set(consumer_mpi_compiler_arg "-DMPI_CXX_COMPILER=@MPI_CXX_COMPILER@")
 endif()
+# Sanitizer-instrumented archives link only into an instrumented executable.
+# Every other build keeps testing the package with the consumer's own flags.
+set(consumer_sanitizer_args)
+if("@CMAKE_CXX_FLAGS@" MATCHES "-fsanitize=")
+  set(consumer_sanitizer_args
+    "-DCMAKE_CXX_FLAGS=@CMAKE_CXX_FLAGS@"
+    "-DCMAKE_EXE_LINKER_FLAGS=@CMAKE_EXE_LINKER_FLAGS@")
+endif()
 execute_process(
   COMMAND "@CMAKE_COMMAND@" -S "${consumer}" -B "${consumer_build}"
           "-DCMAKE_PREFIX_PATH=${prefix}"
           "-DCMAKE_C_COMPILER=@CMAKE_C_COMPILER@"
           "-DCMAKE_CXX_COMPILER=@CMAKE_CXX_COMPILER@"
           ${consumer_mpi_compiler_arg}
+          ${consumer_sanitizer_args}
           "-DHDF5_PREFER_PARALLEL=ON"
   RESULT_VARIABLE configure_result
   OUTPUT_VARIABLE configure_stdout

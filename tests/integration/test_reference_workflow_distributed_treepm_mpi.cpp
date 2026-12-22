@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../support/multirank_snapshot_layout.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/workflows/runtime_module_registry.hpp"
@@ -73,7 +74,7 @@ std::string buildConfigText(
   stream << "enable_star_formation = false\n";
   stream << "enable_feedback = false\n";
   stream << "enable_stellar_evolution = false\n\n";
-  stream << "[output]\n";
+  stream << "[output]\n" << cosmosim::test_support::k_multirank_snapshot_layout;
   stream << "run_name = " << run_name << "\n";
   stream << "output_directory = integration_outputs\n";
   stream << "output_stem = snapshot\n";

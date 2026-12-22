@@ -164,6 +164,9 @@ void runInterval(core::SimulationState& state, const r::RadiationRuntime& rt, do
     CHUI_REQUIRE(std::abs(after.he[row] - before.he[row]) <= 1.0e-13 * before.he[row]);
   }
   const double n_after = photonCount(state, s);
+  // RSLA source contract (C02-12): the moments are credited with c_hat/c of
+  // the physical emission; the absorbed count is the loss of the same moments.
+  emitted *= s.coupling.c_hat_code / s.coupling.c_code;
   const double budget = n_after - n_before - emitted + rep.photons_absorbed_count;
   CHUI_REQUIRE(std::abs(budget) <= 1.0e-9 * (n_before + emitted));
   CHUI_REQUIRE(rep.photoheating_erg >= rep.photo_pressure_work_erg);

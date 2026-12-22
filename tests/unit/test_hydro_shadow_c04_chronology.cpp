@@ -43,7 +43,11 @@ namespace p = cosmosim::physics;
 
 constexpr double k_gamma = 5.0 / 3.0;
 constexpr std::size_t k_cells = 512U;
-constexpr double k_interval_seconds = 3.15576e13;  // ~1 Myr accepted interval
+// ~10^4 yr accepted interval: every cell ionizes measurably from its trace
+// electrons in a few stiff substeps. Resolving the whole electron avalanche
+// (~1 Myr) needs ~10^3 substeps per cell and replay, which is a chemistry
+// problem and not what these chronology fixtures check.
+constexpr double k_interval_seconds = 3.15576e11;
 constexpr double k_velocity_si_per_code = 1.0e3;   // km/s code velocity
 
 p::ThermochemistryUnitBridge units() {

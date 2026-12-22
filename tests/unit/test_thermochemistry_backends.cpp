@@ -127,8 +127,11 @@ void testHybridConservationOnIonizingTrajectory() {
   config.allow_unqualified_rates = true;
   config.backend = ThermochemistryBackend::kFixedHybrid;
   const ThermochemistrySolver solver(config);
-  // Neutral gas suddenly at ~2e5 K: collisional ionization + cooling.
-  ThermochemistryCellInput input = primordialInput(0.1, uFromTemperature(2.0e5, 1.22));
+  // Neutral gas suddenly at 1e6 K: collisional ionization + cooling. The
+  // initial heat must pay for the ionization AND the accompanying line losses:
+  // from 2e5 K (28 eV per H) about 19 eV per H is radiated, x_HII peaks at
+  // 0.42 and recombines to 0.24 within this 1 Myr interval.
+  ThermochemistryCellInput input = primordialInput(0.1, uFromTemperature(1.0e6, 1.22));
   const double n_h = 0.1;
   const double n_he = input.species_cm3[idx(S::kHeI)];
   ThermochemistryCellOutput out;

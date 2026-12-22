@@ -268,26 +268,27 @@ gravity::TreePmCoordinator makeRuntimeAwareTreePmCoordinator(
       config.numerics.gravity_softening_star_kpc_comoving > 0.0 ||
       config.numerics.gravity_softening_black_hole_kpc_comoving > 0.0 ||
       config.numerics.gravity_softening_tracer_kpc_comoving > 0.0;
-  values.epsilon_comoving_by_species.fill(config.numerics.gravity_softening_kpc_comoving * 1.0e-3);
+  values.epsilon_comoving_by_species.fill(
+      core::comovingKpcToCode(config, config.numerics.gravity_softening_kpc_comoving));
   values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kDarkMatter)] =
       (config.numerics.gravity_softening_dark_matter_kpc_comoving > 0.0)
-      ? (config.numerics.gravity_softening_dark_matter_kpc_comoving * 1.0e-3)
+      ? core::comovingKpcToCode(config, config.numerics.gravity_softening_dark_matter_kpc_comoving)
       : values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kDarkMatter)];
   values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)] =
       (config.numerics.gravity_softening_gas_kpc_comoving > 0.0)
-      ? (config.numerics.gravity_softening_gas_kpc_comoving * 1.0e-3)
+      ? core::comovingKpcToCode(config, config.numerics.gravity_softening_gas_kpc_comoving)
       : values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)];
   values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kStar)] =
       (config.numerics.gravity_softening_star_kpc_comoving > 0.0)
-      ? (config.numerics.gravity_softening_star_kpc_comoving * 1.0e-3)
+      ? core::comovingKpcToCode(config, config.numerics.gravity_softening_star_kpc_comoving)
       : values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kStar)];
   values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kBlackHole)] =
       (config.numerics.gravity_softening_black_hole_kpc_comoving > 0.0)
-      ? (config.numerics.gravity_softening_black_hole_kpc_comoving * 1.0e-3)
+      ? core::comovingKpcToCode(config, config.numerics.gravity_softening_black_hole_kpc_comoving)
       : values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kBlackHole)];
   values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kTracer)] =
       (config.numerics.gravity_softening_tracer_kpc_comoving > 0.0)
-      ? (config.numerics.gravity_softening_tracer_kpc_comoving * 1.0e-3)
+      ? core::comovingKpcToCode(config, config.numerics.gravity_softening_tracer_kpc_comoving)
       : values.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kTracer)];
   return values;
 }
@@ -330,13 +331,15 @@ void maybeInitializeParticleSofteningFromSpeciesPolicy(
     return;
   }
   const auto by_species = speciesSofteningByTag(config);
+  const double global_softening_code =
+      core::comovingKpcToCode(config, config.numerics.gravity_softening_kpc_comoving);
   state.particle_sidecar.gravity_softening_comoving.resize(state.particles.size(), 0.0);
   for (std::size_t i = 0; i < state.particles.size(); ++i) {
     const std::size_t species_tag = static_cast<std::size_t>(state.particleSpeciesTag(i));
     if (species_tag < by_species.epsilon_comoving_by_species.size()) {
       state.particle_sidecar.gravity_softening_comoving[i] = by_species.epsilon_comoving_by_species[species_tag];
     } else {
-      state.particle_sidecar.gravity_softening_comoving[i] = config.numerics.gravity_softening_kpc_comoving * 1.0e-3;
+      state.particle_sidecar.gravity_softening_comoving[i] = global_softening_code;
     }
   }
 }
@@ -473,22 +476,25 @@ class GravityRuntimeImpl final : public GravityRuntime {
             static_cast<std::size_t>(config.numerics.treepm_pm_grid_nx),
             static_cast<std::size_t>(config.numerics.treepm_pm_grid_ny),
             static_cast<std::size_t>(config.numerics.treepm_pm_grid_nz)}),
-        m_mesh_spacing_x_mpc_comoving(
-            config.cosmology.box_size_x_mpc_comoving / static_cast<double>(m_pm_grid_shape.nx)),
-        m_mesh_spacing_y_mpc_comoving(
-            config.cosmology.box_size_y_mpc_comoving / static_cast<double>(m_pm_grid_shape.ny)),
-        m_mesh_spacing_z_mpc_comoving(
-            config.cosmology.box_size_z_mpc_comoving / static_cast<double>(m_pm_grid_shape.nz)),
+        m_mesh_spacing_x_code(
+            core::boxSizeCode(config)[0] / static_cast<double>(m_pm_grid_shape.nx)),
+        m_mesh_spacing_y_code(
+            core::boxSizeCode(config)[1] / static_cast<double>(m_pm_grid_shape.ny)),
+        m_mesh_spacing_z_code(
+            core::boxSizeCode(config)[2] / static_cast<double>(m_pm_grid_shape.nz)),
         m_tree_pm_coordinator(makeRuntimeAwareTreePmCoordinator(
             config, m_pm_grid_shape, services)),
         m_zoom_region_path(std::move(zoom_region_path)) {
     if (!m_pm_grid_shape.isValid()) {
       throw std::runtime_error("numerics.treepm_pm_grid_n{xyz} must all be > 0");
     }
-    m_tree_pm_options.pm_options.box_size_x_mpc_comoving = config.cosmology.box_size_x_mpc_comoving;
-    m_tree_pm_options.pm_options.box_size_y_mpc_comoving = config.cosmology.box_size_y_mpc_comoving;
-    m_tree_pm_options.pm_options.box_size_z_mpc_comoving = config.cosmology.box_size_z_mpc_comoving;
-    m_tree_pm_options.pm_options.box_size_mpc_comoving = config.cosmology.box_size_x_mpc_comoving;
+    // The PM solver is unit-agnostic: despite their names its box fields share
+    // the code length unit of the positions and of G.
+    m_code_length_mpc = 1.0 / core::comovingMpcToCode(config, 1.0);
+    m_tree_pm_options.pm_options.box_size_x_mpc_comoving = core::boxSizeCode(config)[0];
+    m_tree_pm_options.pm_options.box_size_y_mpc_comoving = core::boxSizeCode(config)[1];
+    m_tree_pm_options.pm_options.box_size_z_mpc_comoving = core::boxSizeCode(config)[2];
+    m_tree_pm_options.pm_options.box_size_mpc_comoving = core::boxSizeCode(config)[0];
     m_tree_pm_options.pm_options.scale_factor = 1.0;
     const core::UnitSystem runtime_units = core::makeUnitSystem(
         config.units.length_unit,
@@ -571,14 +577,14 @@ class GravityRuntimeImpl final : public GravityRuntime {
         m_gravitational_constant_code;
     m_tree_pm_options.tree_options.softening.kernel = gravity::TreeSofteningKernel::kPlummer;
     m_tree_pm_options.tree_options.softening.epsilon_comoving =
-        config.numerics.gravity_softening_kpc_comoving * 1.0e-3;
+        core::comovingKpcToCode(config, config.numerics.gravity_softening_kpc_comoving);
     m_tree_pm_species_softening = speciesSofteningByTag(config);
     m_tree_pm_options.split_policy = gravity::makeTreePmSplitPolicyFromMeshSpacing(
         config.numerics.treepm_asmth_cells,
         config.numerics.treepm_rcut_cells,
         std::cbrt(
-            m_mesh_spacing_x_mpc_comoving * m_mesh_spacing_y_mpc_comoving *
-            m_mesh_spacing_z_mpc_comoving));
+            m_mesh_spacing_x_code * m_mesh_spacing_y_code *
+            m_mesh_spacing_z_code));
     m_tree_pm_options.enable_zoom_long_range_correction =
         config.mode.zoom_long_range_strategy ==
         core::ZoomLongRangeStrategy::kGlobalCoarsePlusFocusedHighResCorrection;
@@ -586,14 +592,18 @@ class GravityRuntimeImpl final : public GravityRuntime {
         static_cast<std::size_t>(std::max(config.mode.zoom_focused_pm_grid_nx, 0)),
         static_cast<std::size_t>(std::max(config.mode.zoom_focused_pm_grid_ny, 0)),
         static_cast<std::size_t>(std::max(config.mode.zoom_focused_pm_grid_nz, 0))};
-    m_tree_pm_options.zoom_region_center_x_comoving = config.mode.zoom_region_center_x_mpc_comoving;
-    m_tree_pm_options.zoom_region_center_y_comoving = config.mode.zoom_region_center_y_mpc_comoving;
-    m_tree_pm_options.zoom_region_center_z_comoving = config.mode.zoom_region_center_z_mpc_comoving;
-    m_tree_pm_options.zoom_region_radius_comoving = config.mode.zoom_region_radius_mpc_comoving;
+    m_tree_pm_options.zoom_region_center_x_comoving =
+        core::comovingMpcToCode(config, config.mode.zoom_region_center_x_mpc_comoving);
+    m_tree_pm_options.zoom_region_center_y_comoving =
+        core::comovingMpcToCode(config, config.mode.zoom_region_center_y_mpc_comoving);
+    m_tree_pm_options.zoom_region_center_z_comoving =
+        core::comovingMpcToCode(config, config.mode.zoom_region_center_z_mpc_comoving);
+    m_tree_pm_options.zoom_region_radius_comoving =
+        core::comovingMpcToCode(config, config.mode.zoom_region_radius_mpc_comoving);
     m_tree_pm_options.zoom_contamination_radius_comoving =
         config.mode.zoom_contamination_radius_mpc_comoving > 0.0
-        ? config.mode.zoom_contamination_radius_mpc_comoving
-        : config.mode.zoom_region_radius_mpc_comoving;
+        ? core::comovingMpcToCode(config, config.mode.zoom_contamination_radius_mpc_comoving)
+        : core::comovingMpcToCode(config, config.mode.zoom_region_radius_mpc_comoving);
     m_tree_pm_options.tree_exchange_batch_bytes = config.numerics.treepm_tree_exchange_batch_bytes;
     m_tree_pm_options.pm_options.routing_exchange_batch_bytes =
         config.numerics.treepm_pm_exchange_batch_bytes;
@@ -1016,11 +1026,11 @@ class GravityRuntimeImpl final : public GravityRuntime {
     parallel::DecompositionConfig refit_config;
     refit_config.world_size = std::max(mpi_context.worldSize(), 1);
     refit_config.domain_x_min_comov = 0.0;
-    refit_config.domain_x_max_comov = m_config.cosmology.box_size_x_mpc_comoving;
+    refit_config.domain_x_max_comov = core::boxSizeCode(m_config)[0];
     refit_config.domain_y_min_comov = 0.0;
-    refit_config.domain_y_max_comov = m_config.cosmology.box_size_y_mpc_comoving;
+    refit_config.domain_y_max_comov = core::boxSizeCode(m_config)[1];
     refit_config.domain_z_min_comov = 0.0;
-    refit_config.domain_z_max_comov = m_config.cosmology.box_size_z_mpc_comoving;
+    refit_config.domain_z_max_comov = core::boxSizeCode(m_config)[2];
     parallel::TopDomainGeometryRefitDiagnostics refit_diagnostics;
     std::exception_ptr refit_failure;
     std::vector<parallel::TopDomainLeaf> refreshed;
@@ -2101,9 +2111,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
     }
     if (m_tree_pm_options.enable_zoom_long_range_correction) {
       ensureZoomMembershipLoaded(context.state);
-      const double box_size_x = m_config.cosmology.box_size_x_mpc_comoving;
-      const double box_size_y = m_config.cosmology.box_size_y_mpc_comoving;
-      const double box_size_z = m_config.cosmology.box_size_z_mpc_comoving;
+      const auto [box_size_x, box_size_y, box_size_z] = core::boxSizeCode(m_config);
       m_source_is_high_res.assign(m_local_source_x.size(), 0U);
       m_active_is_high_res.assign(active_source_indices.size(), 0U);
       for (std::size_t i = 0; i < m_local_source_x.size(); ++i) {
@@ -2390,10 +2398,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
           m_tree_pm_species_softening.enabled
           ? m_tree_pm_species_softening.epsilon_comoving_by_species[
                 static_cast<std::size_t>(core::ParticleSpecies::kDarkMatter)]
-          : m_config.numerics.gravity_softening_kpc_comoving * 1.0e-3;
+          : core::comovingKpcToCode(m_config, m_config.numerics.gravity_softening_kpc_comoving);
     } else {
       m_tree_pm_options.tree_options.softening.epsilon_comoving =
-          m_config.numerics.gravity_softening_kpc_comoving * 1.0e-3;
+          core::comovingKpcToCode(m_config, m_config.numerics.gravity_softening_kpc_comoving);
     }
 
     const gravity::GravitySourceSnapshot source_snapshot{
@@ -2626,11 +2634,11 @@ class GravityRuntimeImpl final : public GravityRuntime {
                           m_config.numerics.treepm_tree_relative_force_acceleration_floor)},
                       {"relative_mac_previous_force_available",
                           relative_mac_cache_compatible ? "true" : "false"},
-                      {"mesh_spacing_x_mpc_comoving", formatRuntimeDouble(m_mesh_spacing_x_mpc_comoving)},
-                      {"mesh_spacing_y_mpc_comoving", formatRuntimeDouble(m_mesh_spacing_y_mpc_comoving)},
-                      {"mesh_spacing_z_mpc_comoving", formatRuntimeDouble(m_mesh_spacing_z_mpc_comoving)},
-                      {"split_scale_mpc_comoving", formatRuntimeDouble(m_tree_pm_options.split_policy.split_scale_comoving)},
-                      {"cutoff_radius_mpc_comoving", formatRuntimeDouble(m_tree_pm_options.split_policy.cutoff_radius_comoving)},
+                      {"mesh_spacing_x_mpc_comoving", formatRuntimeDouble(m_code_length_mpc * m_mesh_spacing_x_code)},
+                      {"mesh_spacing_y_mpc_comoving", formatRuntimeDouble(m_code_length_mpc * m_mesh_spacing_y_code)},
+                      {"mesh_spacing_z_mpc_comoving", formatRuntimeDouble(m_code_length_mpc * m_mesh_spacing_z_code)},
+                      {"split_scale_mpc_comoving", formatRuntimeDouble(m_code_length_mpc * m_tree_pm_options.split_policy.split_scale_comoving)},
+                      {"cutoff_radius_mpc_comoving", formatRuntimeDouble(m_code_length_mpc * m_tree_pm_options.split_policy.cutoff_radius_comoving)},
                       {"softening_policy", describeSofteningPolicy(m_config, &context.state)},
                       {"softening_kernel", "plummer"},
                       {"softening_epsilon_kpc_comoving", formatRuntimeDouble(m_config.numerics.gravity_softening_kpc_comoving)},
@@ -3585,9 +3593,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
     const bool periodic_sources =
         m_tree_pm_options.pm_options.boundary_condition ==
         gravity::PmBoundaryCondition::kPeriodic;
-    const double box_size_x = m_config.cosmology.box_size_x_mpc_comoving;
-    const double box_size_y = m_config.cosmology.box_size_y_mpc_comoving;
-    const double box_size_z = m_config.cosmology.box_size_z_mpc_comoving;
+    const auto [box_size_x, box_size_y, box_size_z] = core::boxSizeCode(m_config);
     const bool compact_policy_proves_species_and_owner = state.hasHomogeneousDmoMetadata();
     for (std::size_t row = 0; row < particle_count; ++row) {
       if (!compact_policy_proves_species_and_owner &&
@@ -3821,9 +3827,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
     const bool periodic_sources =
         m_tree_pm_options.pm_options.boundary_condition ==
         gravity::PmBoundaryCondition::kPeriodic;
-    const double box_size_x = m_config.cosmology.box_size_x_mpc_comoving;
-    const double box_size_y = m_config.cosmology.box_size_y_mpc_comoving;
-    const double box_size_z = m_config.cosmology.box_size_z_mpc_comoving;
+    const auto [box_size_x, box_size_y, box_size_z] = core::boxSizeCode(m_config);
     const bool has_softening_values =
         !state.particle_sidecar.gravity_softening_comoving.empty();
     const bool has_softening_masks =
@@ -4136,9 +4140,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
   parallel::DistributedExecutionTopology m_runtime_topology{};
   std::uint64_t m_pm_update_cadence_steps = 1;
   gravity::PmGridShape m_pm_grid_shape{};
-  double m_mesh_spacing_x_mpc_comoving = 0.0;
-  double m_mesh_spacing_y_mpc_comoving = 0.0;
-  double m_mesh_spacing_z_mpc_comoving = 0.0;
+  double m_code_length_mpc = 1.0;  // reporting only: event fields named *_mpc_*
+  double m_mesh_spacing_x_code = 0.0;
+  double m_mesh_spacing_y_code = 0.0;
+  double m_mesh_spacing_z_code = 0.0;
   double m_gravitational_constant_code = 0.0;
   std::string m_pm_assignment_scheme = "unknown";
   std::string m_pm_backend = "unknown";
@@ -4267,6 +4272,21 @@ void initializeGravityState(
     core::SimulationState& state,
     const core::SimulationConfig& config) {
   maybeInitializeParticleSofteningFromSpeciesPolicy(state, config);
+}
+
+void assignSpeciesSoftening(
+    core::SimulationState& state,
+    const core::SimulationConfig& config,
+    std::span<const std::uint32_t> particle_rows) {
+  if (state.particle_sidecar.gravity_softening_comoving.empty()) {
+    return;  // no per-particle lane: readers resolve the species policy
+  }
+  const auto by_species = speciesSofteningByTag(config);
+  for (const std::uint32_t row : particle_rows) {
+    if (state.particle_sidecar.hasGravitySofteningOverride(row)) continue;
+    state.particle_sidecar.gravity_softening_comoving.at(row) =
+        by_species.epsilon_comoving_by_species.at(state.particleSpeciesTag(row));
+  }
 }
 
 std::string describeGravitySofteningPolicy(

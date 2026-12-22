@@ -3,6 +3,8 @@
 
 #include "cosmosim/cosmic_rays/cosmic_ray_spectrum.hpp"
 
+#include "internal/cosmic_ray_bin_evacuation.hpp"
+
 #include <algorithm>
 #include <stdexcept>
 
@@ -146,10 +148,17 @@ CrPowerLawBin reconstructPowerLaw(double lo, double hi, double number, double en
   constexpr double k_q_abs = 80.0;
   double a = std::min(q_min, -k_q_abs);
   double b = std::max(q_max, k_q_abs);
-  if (target > mean_t(a) || target < mean_t(b)) {
-    // Representable only by a distribution sharper than |q| = 80 at an
-    // edge: realizable but not by this family; refused explicitly.
-    bin.realizable = false;
+  const bool sharper_at_hi = target > mean_t(a);
+  if (sharper_at_hi || target < mean_t(b)) {
+    // Realizable, but sharper than any |q| <= 80 member at an edge: the state
+    // of every initially empty bin right after particles cross that edge.
+    // Refusing it would make momentum transport into empty bins impossible,
+    // so the limiting slope is used with the exact number. The conserved
+    // (N, E) of the bin are untouched; only the shape (pressure, edge flux,
+    // in-bin work) carries the O(1/80) width of the limit. Counted.
+    bin.clamped = true;
+    bin.q = sharper_at_hi ? a : b;
+    bin.f0 = number / powerLawNumber(lo, hi, bin.q, 1.0);
     return bin;
   }
   if (target >= mean_t(q_min)) {
@@ -294,22 +303,51 @@ bool advanceMomentumSpace(CrSpectralState& state, std::size_t cell, const CrMome
     if (a > 0.0 && e > 0U) f_up = f_in_bin(e - 1U, p);      // flow upward from the bin below the edge
     phi_n[e] = k_four_pi * p * p * f_up * a;
     phi_e[e] = kinetic(p, rest) * phi_n[e];
+    if (!internal::edgeTransferRepresentable(dt * phi_n[e], dt * phi_e[e])) phi_n[e] = phi_e[e] = 0.0;
   }
   std::vector<double> new_n(nb);
   std::vector<double> new_e(nb, 0.0);
   double work_total = 0.0;
-  for (std::size_t b = 0; b < nb; ++b) {
-    new_n[b] = state.number(b)[cell] + dt * (phi_n[b] - phi_n[b + 1U]);
-    if (power_law) {
+  std::vector<double> work_in_bin(nb, 0.0);
+  std::vector<char> evacuated(nb, 0);
+  if (power_law) {
+    for (std::size_t b = 0; b < nb; ++b) {
       const double lo = grid.edges[b];
       const double hi = grid.edges[b + 1U];
-      const double work = recon[b].f0 > 0.0
+      work_in_bin[b] = recon[b].f0 > 0.0
           ? k_four_pi * integrateLog(lo, hi, [&](double p) {
               return p * p * f_in_bin(b, p) * rest * p / std::sqrt(1.0 + p * p) * rate(p);
             })
           : 0.0;
-      new_e[b] = state.energy(b)[cell] + dt * (phi_e[b] - phi_e[b + 1U] + work);
-      work_total += dt * work;
+      const double n = state.number(b)[cell];
+      const double e = state.energy(b)[cell];
+      const double t_lo = kinetic(lo, rest);
+      const double t_hi = kinetic(hi, rest);
+      if (internal::binEvacuates(lo, hi, n, e, dt * work_in_bin[b], rate(lo), rate(hi), t_lo, t_hi, dt)) {
+        const bool down = rate(lo) < 0.0;
+        const std::size_t edge = down ? b : b + 1U;
+        const double t_edge = down ? t_lo : t_hi;
+        phi_n[edge] = (down ? -n : n) / dt;
+        phi_e[edge] = t_edge * phi_n[edge];
+        work_in_bin[b] = (n * t_edge - e) / dt;
+        evacuated[b] = 1;
+      }
+    }
+  }
+  for (std::size_t b = 0; b < nb; ++b) {
+    if (evacuated[b] != 0) {
+      // Only the inflow through the upwind edge remains (exact zero otherwise).
+      const double in = rate(grid.edges[b]) < 0.0 ? -phi_n[b + 1U] : phi_n[b];
+      const double in_e = rate(grid.edges[b]) < 0.0 ? -phi_e[b + 1U] : phi_e[b];
+      new_n[b] = dt * in;
+      new_e[b] = dt * in_e;
+      work_total += dt * work_in_bin[b];
+      continue;
+    }
+    new_n[b] = state.number(b)[cell] + dt * (phi_n[b] - phi_n[b + 1U]);
+    if (power_law) {
+      new_e[b] = state.energy(b)[cell] + dt * (phi_e[b] - phi_e[b + 1U] + work_in_bin[b]);
+      work_total += dt * work_in_bin[b];
       if (new_e[b] < 0.0) return false;
     }
     if (new_n[b] < 0.0) return false;

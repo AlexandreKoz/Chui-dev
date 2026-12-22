@@ -118,8 +118,11 @@ void testNonuniformTransferIdentity() {
 void testGasTransferTransaction() {
   const MhdPatchGeometry parent = parentGeometry();
   MhdFaceFluxStorage faces(parent);
+  // Amplitude is per mode (closed-form v2 semantics): 0.02 gives a peak
+  // magnetic energy density of 0.21, well below the total energy 2.0 set below
+  // (0.2 gave a peak of 20.9, i.e. a parent state with negative thermal energy).
   (void)seedFaceFlux(parent, {0.0, 0.0, 0.0},
-                     stochasticSeedPotential({2.0, 1.2, 2.0}, 2, 0.2, -1.0, 5U), faces.fluxX(),
+                     stochasticSeedPotential({2.0, 1.2, 2.0}, 2, 0.02, -1.0, 5U), faces.fluxX(),
                      faces.fluxY(), faces.fluxZ());
   MhdGasStateSoa gas(parent.cellCount());
   for (std::size_t cell = 0; cell < parent.cellCount(); ++cell) {

@@ -22,6 +22,11 @@ class BindingsSmokeTest(unittest.TestCase):
         mass = state.mass_code()
         self.assertAlmostEqual(float(mass.sum()), 20.0)
 
+        health = cosmosim.DiagnosticsEngine(config).compute_run_health(state)
+        self.assertEqual(health.particle_count, 8)
+        self.assertTrue(health.unique_particle_ids_ok)
+        self.assertEqual(health.non_finite_particles, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

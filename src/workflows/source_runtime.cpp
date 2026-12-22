@@ -55,6 +55,7 @@
 #include "workflows/internal/amr_migration_payload.hpp"
 #include "workflows/internal/amr_geometry_assurance.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/workflows/gravity_runtime.hpp"
 #include "cosmosim/workflows/hydro_shadow_chronology.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
@@ -1172,8 +1173,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     // CHUI Part 2: resolve the thermochemistry model, its data products and
     // the composition layout ONCE (never in cell loops). Missing production
     // data stops construction with SourceModelUnavailableError.
-    m_box_extent_comoving = {config.cosmology.box_size_x_mpc_comoving, config.cosmology.box_size_y_mpc_comoving,
-                             config.cosmology.box_size_z_mpc_comoving};
+    m_box_extent_comoving = core::boxSizeCode(config);
     if (config.physics.enable_stellar_evolution &&
         config.physics.stellar_population_model != core::StellarPopulationModelConfig::kLegacyTable) {
       physics::SspConfig ssp;
@@ -2633,6 +2633,10 @@ class SourceRuntimeImpl final : public SourceRuntime {
           context.state.particle_sidecar.last_drift_scale_factor[particle_index] =
               source_evaluation_scale_factor;
         }
+        assignSpeciesSoftening(
+            context.state, m_full_config,
+            std::span<const std::uint32_t>(context.state.star_particles.particle_index)
+                .last(static_cast<std::size_t>(local_spawned_particles)));
         internal::synchronizeParentParticleCompatibilityMirrors(
             context.state, m_world_rank, "SourceRuntime star-formation batch");
         if (context.newly_created_particle_ids != nullptr) {
@@ -2757,6 +2761,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
           context.state, m_world_rank, "SourceRuntime BH accretion/seeding batch");
     }
     if (!black_hole_report.seeded_particle_ids.empty()) {
+      assignSpeciesSoftening(context.state, m_full_config, context.state.black_holes.particle_index);
       if (context.newly_created_particle_ids != nullptr) {
         context.newly_created_particle_ids->insert(
             context.newly_created_particle_ids->end(),
@@ -5645,8 +5650,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
   std::unique_ptr<internal::RtBhAgnSourceBridge> m_rt_bh_agn;
   // Pass 02 (A14): last committed AGN adequacy requests (x, y, z, radius).
   [[nodiscard]] static std::array<double, 3> boxExtentForRtBhAgnBridge(const core::SimulationConfig& config) {
-    return {config.cosmology.box_size_x_mpc_comoving, config.cosmology.box_size_y_mpc_comoving,
-            config.cosmology.box_size_z_mpc_comoving};
+    return core::boxSizeCode(config);
   }
   core::PhysicsConfig m_physics_config{};
   physics::BaryonicDataProducts m_baryonic_data{};

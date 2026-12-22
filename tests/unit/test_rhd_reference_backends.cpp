@@ -237,10 +237,11 @@ void testStellarTable() {
   }
   CHUI_REQUIRE(threw);
   // Pass 04 v03 (M02) workspace formula: 12 lanes of nvalues (u, ustar,
-  // rate), offsets, 6 x groups scratch; coupled modes add GasConst once,
+  // rate), offsets, 9 x groups scratch (6 scalars + one 3-vector per group),
+  // one comoving volume per hydro patch (pass 02 D04); coupled modes add GasConst once,
   // GasVar twice, the patch map and the commit staging.
   {
-    const std::uint64_t base = 12U * 100U * 8U + 11U * 8U + 6U * 2U * 8U;
+    const std::uint64_t base = 12U * 100U * 8U + 11U * 8U + 9U * 2U * 8U + 3U * 8U;
     CHUI_REQUIRE(r::radiationIntervalWorkspaceBytes(100, 10, r::RadiationCouplingModel::kNone, 0U, 2U, 3U) == base);
     const std::uint64_t grey = base + 10U * (4U + 16U + 2U * 8U * 4U) + 3U * 64U + 10U * (40U + 4U);
     CHUI_REQUIRE(r::radiationIntervalWorkspaceBytes(100, 10, r::RadiationCouplingModel::kGreyThermalReference, 0U, 2U,

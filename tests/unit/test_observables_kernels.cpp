@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -270,7 +271,9 @@ void testResonantLymanAlpha() {
   const auto geometry = cosmosim::lightcone::LeafGeometry::uniformGrid({4, 4, 4}, {0, 0, 0}, {1, 1, 1},
                                                                      cosmosim::lightcone::RayBoundary::kOpen);
   const std::size_t cells = geometry.cellCount();
-  std::vector<double> n_hi(cells, 1.0), temp(cells, 1.0e4), zero(cells, 0.0), dust(cells, 1.0e-16);
+  // sigma_0(1e4 K) = 5.9e-18 m^2 and 1e16 m per unit length: n_HI = 1e3 m^-3
+  // gives a line-centre depth of about 30 from the centre to a face.
+  std::vector<double> n_hi(cells, 1.0e3), temp(cells, 1.0e4), zero(cells, 0.0), dust(cells, 1.0e-16);
   o::ResonantMedium medium{n_hi, temp, zero, zero, zero, dust, 1.0e16, 0.0};
   o::ResonantSettings settings;
   settings.packets = 2000;
@@ -354,8 +357,11 @@ void testForestEnsembleEstimator() {
   const auto ba = run_order({saturated, dim, bright});
   CHUI_REQUIRE(closeRel(ab.mean_flux, (0.9 + 0.3 + 0.0) / 3.0, 1.0e-12));
   CHUI_REQUIRE(ab.power_defined && ba.power_defined);
+  // Modes above m = 1 are analytically zero (round-off power), so the
+  // permutation tolerance is relative to the peak power of the spectrum.
+  const double peak = *std::max_element(ab.power_m_per_s.begin(), ab.power_m_per_s.end());
   for (std::size_t m = 0; m < ab.power_m_per_s.size(); ++m) {
-    CHUI_REQUIRE(closeRel(ab.power_m_per_s[m], ba.power_m_per_s[m], 1.0e-12));
+    CHUI_REQUIRE(std::abs(ab.power_m_per_s[m] - ba.power_m_per_s[m]) <= 1.0e-12 * peak);
   }
   // Common mean: the m = 1 mode of each skewer has amplitude 0.05/<F>; the
   // per-skewer statistic would instead weight 0.05/0.9 and 0.05/0.3.
@@ -425,27 +431,36 @@ void testFitsStream() {
   for (std::size_t i = 0; i < values.size(); ++i) values[i] = 0.25 * static_cast<double>(i) - 1.0;
   o::FitsImage resident = image;
   resident.data = values;
-  o::writeFitsImage("pass04_resident.fits", resident);
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+      ("chui_observables_fits_" + std::to_string(std::random_device{}()));
+  std::filesystem::create_directories(dir);
+  const std::string resident_path = (dir / "resident.fits").string();
+  const std::string stream_path = (dir / "stream.fits").string();
+  const std::string abandoned_path = (dir / "abandoned.fits").string();
+  o::writeFitsImage(resident_path, resident);
   {
-    o::FitsStreamWriter writer("pass04_stream.fits", image);
+    o::FitsStreamWriter writer(stream_path, image);
     writer.append(std::span<const double>(values).subspan(0, 5));
     writer.append(std::span<const double>(values).subspan(5));
     writer.finish();
     std::vector<double> back(4);
-    o::readFitsDoubles("pass04_stream.fits", writer.headerBytes(), 6, back);
+    o::readFitsDoubles(stream_path, writer.headerBytes(), 6, back);
     for (std::size_t i = 0; i < 4U; ++i) CHUI_REQUIRE(back[i] == values[6 + i]);
   }
-  std::ifstream r("pass04_resident.fits", std::ios::binary);
-  std::ifstream t("pass04_stream.fits", std::ios::binary);
+  std::ifstream r(resident_path, std::ios::binary);
+  std::ifstream t(stream_path, std::ios::binary);
   const std::string rb((std::istreambuf_iterator<char>(r)), std::istreambuf_iterator<char>());
   const std::string tb((std::istreambuf_iterator<char>(t)), std::istreambuf_iterator<char>());
   CHUI_REQUIRE(rb == tb);
   {
-    o::FitsStreamWriter abandoned("pass04_abandoned.fits", image);
+    o::FitsStreamWriter abandoned(abandoned_path, image);
     abandoned.append(std::span<const double>(values).subspan(0, 3));
   }
-  CHUI_REQUIRE(!std::filesystem::exists("pass04_abandoned.fits") &&
-               !std::filesystem::exists("pass04_abandoned.fits.partial"));
+  CHUI_REQUIRE(!std::filesystem::exists(abandoned_path) &&
+               !std::filesystem::exists(abandoned_path + ".partial"));
+  r.close();
+  t.close();
+  std::filesystem::remove_all(dir);
 }
 
 // Corrective pass 04 (A01-02): the plan refuses before allocation when one

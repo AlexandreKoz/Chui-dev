@@ -574,6 +574,73 @@ run_name = ownership
   CHUI_REQUIRE(reparsed.provenance.config_hash_hex == frozen.provenance.config_hash_hex);
 }
 
+// Configured lengths are comoving and h-free, stored in Mpc/kpc. The code-unit
+// accessors change the length unit only: no factor of h, no scale factor.
+void testConfiguredLengthsConvertToCodeUnits() {
+  const auto load = [](const std::string& length_unit, const std::string& hubble,
+                       const std::string& a_begin, const std::string& box) {
+    return cosmosim::core::loadFrozenConfigFromString(
+        "[units]\nlength_unit = " + length_unit +
+        "\n[mode]\nmode = zoom_in\n[cosmology]\nhubble_param = " + hubble +
+        "\nbox_size_x = " + box + "\nbox_size_y = 0.36 mpc\nbox_size_z = 320 kpc\n"
+        "[numerics]\na_begin = " + a_begin + "\ngravity_softening = 0.5 kpc\n",
+        "length_units").config;
+  };
+  const auto close = [](double lhs, double rhs) {
+    return std::abs(lhs - rhs) <= 1.0e-12 * std::abs(rhs);
+  };
+  const auto mpc = load("mpc", "0.7", "0.02", "400 kpc");
+  const auto mpc_box = cosmosim::core::boxSizeCode(mpc);
+  CHUI_REQUIRE(mpc_box[0] == mpc.cosmology.box_size_x_mpc_comoving);  // bitwise identity
+  CHUI_REQUIRE(mpc_box[1] == mpc.cosmology.box_size_y_mpc_comoving);
+  CHUI_REQUIRE(mpc_box[2] == mpc.cosmology.box_size_z_mpc_comoving);
+  CHUI_REQUIRE(cosmosim::core::comovingKpcToCode(mpc, 0.5) == 0.5 * 1.0e-3);
+
+  const auto kpc = load("kpc", "0.7", "0.02", "400 kpc");
+  const auto kpc_box = cosmosim::core::boxSizeCode(kpc);
+  CHUI_REQUIRE(close(kpc_box[0], 400.0));
+  CHUI_REQUIRE(close(kpc_box[1], 360.0));
+  CHUI_REQUIRE(close(kpc_box[2], 320.0));
+  CHUI_REQUIRE(close(cosmosim::core::comovingKpcToCode(
+      kpc, kpc.numerics.gravity_softening_kpc_comoving), 0.5));
+
+  // Neither h nor the epoch may enter.
+  const auto other = load("kpc", "0.5", "0.5", "400 kpc");
+  CHUI_REQUIRE(cosmosim::core::boxSizeCode(other) == kpc_box);
+
+  for (const std::string unit : {"mpc/h", "kpc/h", "h^-1mpc"}) {
+    bool threw = false;
+    try {
+      (void)load("mpc", "0.7", "0.02", "400 " + unit);
+    } catch (const cosmosim::core::ConfigError&) {
+      threw = true;
+    }
+    CHUI_REQUIRE(threw);
+  }
+}
+
+// Cosmological state is comoving; physical coordinates belong to isolated runs.
+void testCosmologicalModesRejectPhysicalFrame() {
+  const auto accepted = [](const std::string& mode, const std::string& frame) {
+    try {
+      (void)cosmosim::core::loadFrozenConfigFromString(
+          "[units]\ncoordinate_frame = " + frame + "\n[mode]\nmode = " + mode +
+              "\n[numerics]\ntreepm_enable_window_deconvolution = false\n",
+          "coordinate_frame_by_mode");
+      return true;
+    } catch (const cosmosim::core::ConfigError& error) {
+      CHUI_REQUIRE(std::string(error.what()).find("coordinate_frame") != std::string::npos);
+      return false;
+    }
+  };
+  for (const std::string mode : {"cosmo_cube", "zoom_in"}) {
+    CHUI_REQUIRE(accepted(mode, "comoving"));
+    CHUI_REQUIRE(!accepted(mode, "physical"));
+  }
+  CHUI_REQUIRE(accepted("isolated_galaxy", "physical"));
+  CHUI_REQUIRE(accepted("isolated_galaxy", "comoving"));
+}
+
 void testDerivedRuntimeConfigOwnership() {
   const std::string text = R"(
 [mode]
@@ -1794,6 +1861,8 @@ int main() {
   testDebugExactDecompositionAuditConfig();
   testConfigNormalizationHashDeterminism();
   testConfigRuntimeOwnership();
+  testConfiguredLengthsConvertToCodeUnits();
+  testCosmologicalModesRejectPhysicalFrame();
   testDerivedRuntimeConfigOwnership();
   testUrlsWindowsPathsAndQuotedHashesAreNotTruncated();
   testDeprecatedAliasesAndCanonicalCollision();

@@ -273,3 +273,11 @@ collective calls in version 3. The non-routing identity is
 10 * distributed_id_audit_round_count + mpi_bcast_call_count`, where the Bcast
 term remains explicit for chunked metadata. Runtime validation of both formulas
 remains part of the dependency-complete np1/np2/np4 acceptance matrix.
+
+## Box comparison and derived gas state
+
+- The header `BoxSize` and `cosmology.box_size` are compared in comoving, h-free Mpc. The header value uses the
+  declared source length unit, Hubble exponent and frame (divide by a when the source is physical).
+- After an external IC is loaded, pressure, temperature and sound speed are computed from density and internal
+  energy before the first timestep is chosen. Before 2026-12-22 they were zero at that point, so the first step of an
+  external-gas run now differs. Restarts are unaffected: they carry the derived state.

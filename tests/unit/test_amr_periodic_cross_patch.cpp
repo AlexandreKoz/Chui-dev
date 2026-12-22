@@ -54,13 +54,14 @@ struct CellInit {
   double metal_fraction = 0.0;
 };
 
-// patch_count root patches of k_cells / patch_count cells each, tiling x in
+// patch_count root patches of cells.size() / patch_count cells each, tiling x in
 // [0, 1); y, z are single-cell spanning axes (in-patch wrap).
 core::SimulationState makeTiledState(std::uint32_t patch_count, const std::vector<CellInit>& cells) {
-  const std::uint32_t per_patch = k_cells / patch_count;
-  const double dx = 1.0 / static_cast<double>(k_cells);
+  const std::uint32_t total_cells = static_cast<std::uint32_t>(cells.size());
+  const std::uint32_t per_patch = total_cells / patch_count;
+  const double dx = 1.0 / static_cast<double>(total_cells);
   core::SimulationState state;
-  state.resizeCells(k_cells);
+  state.resizeCells(total_cells);
   state.resizePatches(patch_count);
   std::vector<core::GasCellIdentityRecord> records;
   for (std::uint32_t p = 0; p < patch_count; ++p) {
@@ -77,7 +78,7 @@ core::SimulationState makeTiledState(std::uint32_t patch_count, const std::vecto
     state.patches.cell_count[p] = per_patch;
     state.patches.owning_rank[p] = 0;
   }
-  for (std::uint32_t row = 0; row < k_cells; ++row) {
+  for (std::uint32_t row = 0; row < total_cells; ++row) {
     const std::uint32_t patch = row / per_patch;
     const CellInit& init = cells.at(row);
     state.cells.center_x_comoving[row] = (static_cast<double>(row) + 0.5) * dx;
@@ -222,6 +223,30 @@ void testDeepGhostLayersGiveFullPpmStencils() {
                amr::amrHydroGeometryCapacity(descriptors.front(), 3U).retained_bytes);
 }
 
+// Two one-cell patches tile the box: ghost layer 1 is the neighbour, layer 2
+// wraps back into the target patch itself. The result must equal the same two
+// cells in one patch, where the wrap is purely in-patch.
+void testDeepLayerWrapsIntoTheTargetPatchItself() {
+  const std::vector<CellInit> cells{
+      CellInit{.rho = 1.0, .u = 0.3, .pressure = 1.0, .metal_fraction = 0.01},
+      CellInit{.rho = 1.5, .u = 0.1, .pressure = 1.2, .metal_fraction = 0.03}};
+  for (const auto scheme : {hy::HydroReconstructionScheme::kPiecewiseConstant,
+                            hy::HydroReconstructionScheme::kPiecewiseLinear,
+                            hy::HydroReconstructionScheme::kPiecewiseParabolic}) {
+    core::SimulationState reference = makeTiledState(1U, cells);
+    core::SimulationState split = makeTiledState(2U, cells);
+    advance(reference, periodicOptions(scheme), 0.02);
+    advance(split, periodicOptions(scheme), 0.02);
+    for (std::uint32_t row = 0; row < 2U; ++row) {
+      CHUI_REQUIRE(reference.gas_cells.density_code[row] != cells[row].rho);
+      CHUI_REQUIRE(relativeDifference(split.gas_cells.density_code[row], reference.gas_cells.density_code[row]) < 1.0e-12);
+      CHUI_REQUIRE(relativeDifference(split.gas_cells.velocity_x_peculiar[row], reference.gas_cells.velocity_x_peculiar[row]) < 1.0e-12);
+      CHUI_REQUIRE(relativeDifference(split.gas_cells.pressure_code[row], reference.gas_cells.pressure_code[row]) < 1.0e-12);
+      CHUI_REQUIRE(relativeDifference(split.gas_cells.metal_mass_code[row], reference.gas_cells.metal_mass_code[row]) < 1.0e-12);
+    }
+  }
+}
+
 void testUntiledPeriodicBoxFailsClosed() {
   std::vector<CellInit> cells(k_cells);
   core::SimulationState state = makeTiledState(2U, cells);
@@ -284,6 +309,7 @@ int main() {
   testPeriodicConstantStateUnderTilings();
   testTranslatedContactCrossesPatchWrap();
   testDeepGhostLayersGiveFullPpmStencils();
+  testDeepLayerWrapsIntoTheTargetPatchItself();
   testUntiledPeriodicBoxFailsClosed();
   testDistributedPlannerSeesWrappedPeer();
   return 0;

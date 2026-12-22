@@ -634,7 +634,9 @@ StarFormationCellOutcome StarFormationModel::evaluateCell(
   }
 
   if (m_config.model == core::StarFormationModelKind::kLegacySchmidtThreshold) {
-    if (cell.gas_density_code < m_config.density_threshold_code) {
+    // The threshold and the free-fall time are physical: rho_phys = rho_com / a^3.
+    const double physical_density_code = physicalDensityCode(cell.gas_density_code, scale_factor);
+    if (physical_density_code < m_config.density_threshold_code) {
       outcome.rejection_reason = StarFormationRejectionReason::kLegacyDensity;
       return outcome;
     }
@@ -646,9 +648,9 @@ StarFormationCellOutcome StarFormationModel::evaluateCell(
       outcome.rejection_reason = StarFormationRejectionReason::kNotConverging;
       return outcome;
     }
-    outcome.physical_density_code = cell.gas_density_code;
-    outcome.physical_cell_scale_code =
-        finitePositive(cell.cell_volume_code) ? std::cbrt(cell.cell_volume_code) : 0.0;
+    outcome.physical_density_code = physical_density_code;
+    outcome.physical_cell_scale_code = finitePositive(cell.cell_volume_code)
+        ? physicalCellScaleCode(cell.cell_volume_code, scale_factor) : 0.0;
   } else if (m_config.model == core::StarFormationModelKind::kAdaptiveBoundJeans) {
     if (cell.gas_cell_id == 0U) {
       outcome.rejection_reason = StarFormationRejectionReason::kInvalidState;

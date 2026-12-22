@@ -466,7 +466,7 @@ HaloCatalog FofHaloFinder::buildCatalogFromView(
     return catalog;
   }
 
-  const double box_size_comov = config.cosmology.box_size_mpc_comoving;
+  const double box_size_comov = core::comovingMpcToCode(config, config.cosmology.box_size_mpc_comoving);
   if (!std::isfinite(box_size_comov) || box_size_comov <= 0.0) {
     throw std::invalid_argument("FOF requires a finite positive periodic box size");
   }

@@ -83,12 +83,12 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
   // particle masses, not a physics parameter); rank partials combine by
   // sums and a minimum. Emitted as profiler event analysis.zoom_contamination
   // and counters; positions/radius use the comoving code length convention of
-  // the TreePM zoom options (config values in Mpc comoving).
+  // the TreePM zoom options (config Mpc values are converted to code length).
   void reportZoomContamination(const core::StepContext& context, std::uint64_t step) {
     if (m_config.mode.mode != core::SimulationMode::kZoomIn) return;
     const double radius = m_config.mode.zoom_contamination_radius_mpc_comoving > 0.0
-        ? m_config.mode.zoom_contamination_radius_mpc_comoving
-        : m_config.mode.zoom_region_radius_mpc_comoving;
+        ? core::comovingMpcToCode(m_config, m_config.mode.zoom_contamination_radius_mpc_comoving)
+        : core::comovingMpcToCode(m_config, m_config.mode.zoom_region_radius_mpc_comoving);
     if (!(radius > 0.0)) return;  // rank-uniform (configuration)
     constexpr double k_high_res_mass_tolerance = 1.0e-6;
     const core::SimulationState& state = context.state;
@@ -118,11 +118,11 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
       if (std::isfinite(global_min_mass)) {
         report = analysis::zoomContaminationDiagnostics(
             x, y, z, mass,
-            {m_config.mode.zoom_region_center_x_mpc_comoving, m_config.mode.zoom_region_center_y_mpc_comoving,
-             m_config.mode.zoom_region_center_z_mpc_comoving},
+            {core::comovingMpcToCode(m_config, m_config.mode.zoom_region_center_x_mpc_comoving),
+             core::comovingMpcToCode(m_config, m_config.mode.zoom_region_center_y_mpc_comoving),
+             core::comovingMpcToCode(m_config, m_config.mode.zoom_region_center_z_mpc_comoving)},
             radius, global_min_mass, k_high_res_mass_tolerance, true,
-            {m_config.cosmology.box_size_x_mpc_comoving, m_config.cosmology.box_size_y_mpc_comoving,
-             m_config.cosmology.box_size_z_mpc_comoving});
+            core::boxSizeCode(m_config));
       }
     } catch (...) {
       failure = std::current_exception();

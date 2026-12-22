@@ -23,6 +23,14 @@ struct RuntimeServices;
 
 // Gravity-owned startup normalization and diagnostic policy description.
 // These are called by the composition lifecycle before the first gravity task.
+// Sets the per-particle softening lane of particles created during a run from
+// the species policy (rows with an explicit override are kept). Without it the
+// lane is zero and the gravity timestep of the new particle collapses.
+void assignSpeciesSoftening(
+    core::SimulationState& state,
+    const core::SimulationConfig& config,
+    std::span<const std::uint32_t> particle_rows);
+
 void initializeGravityState(
     core::SimulationState& state,
     const core::SimulationConfig& config);

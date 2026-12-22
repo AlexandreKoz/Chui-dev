@@ -141,6 +141,12 @@ void CompositionFluxAccumulator::recordFaceMassTransfer(
     }
   }
   if (record.update_owner == 0U && record.update_neighbor == 0U) return;
+  // A periodic axis one cell wide connects a cell to itself: the transfer
+  // leaves and re-enters the same row, an exact null for every lane.
+  if (record.update_owner != 0U && record.update_neighbor != 0U && record.owner_row != k_unresolved &&
+      record.owner_row == record.neighbor_row) {
+    return;
+  }
   const std::uint32_t donor = mass_transfer_code >= 0.0 ? record.owner_row : record.neighbor_row;
   const std::uint64_t donor_remote = mass_transfer_code >= 0.0 ? record.owner_remote_id : record.neighbor_remote_id;
   if (donor == k_unresolved && donor_remote == 0U) {

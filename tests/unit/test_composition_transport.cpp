@@ -278,8 +278,8 @@ void testResolvedTransfersFromMhdProducer() {
   accumulator.recordResolvedTransfer(Side{2U, 0U, true}, Side{3U, 0U, true}, fine);
   accumulator.recordResolvedTransfer(Side{0U, 0U, true}, Side{0U, 0U, false}, open);
   state.cells.mass_code[0] -= interior + open;
-  state.cells.mass_code[1] += interior + shared;
-  state.cells.mass_code[2] += -shared - fine;
+  state.cells.mass_code[1] += interior - shared;  // shared < 0: mass moves 2 -> 1
+  state.cells.mass_code[2] += shared - fine;
   state.cells.mass_code[3] += fine;
   accumulator.prepare(state);
   const ph::CompositionTransportCommitReport report = accumulator.commit(state);
@@ -333,10 +333,12 @@ void testStageConsistentCompositionWithFlowReversal() {
   stage_b.recordResolvedTransfer(Side{0U, 0U, true}, Side{1U, 0U, true}, -m1);
   stage_b.prepareDeferred(state);
   stage_b.addScaledDelta(stage_a.retainedDelta(), -0.5);
-  stage_b.validatePrepared(state);
   // Hydro mass of the accepted SSPRK2 update: m0/2 + m1 net back to cell 0.
+  // Production order: the accepted hydro state precedes validatePrepared,
+  // which checks the prepared composition against that accepted mass.
   state.cells.mass_code[0] += -0.5 * m0 + m1;
   state.cells.mass_code[1] += 0.5 * m0 - m1;
+  stage_b.validatePrepared(state);
   const ph::CompositionTransportCommitReport report = stage_b.commit(state);
   CHUI_REQUIRE(report.max_relative_mismatch < 1.0e-12);
   CHUI_REQUIRE(std::abs(state.gas_composition.value(o_lane, 0) - expected0) <=

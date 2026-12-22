@@ -570,8 +570,12 @@ std::vector<std::uint32_t> MechanicalFeedbackDeposition::commit(core::Simulation
         core::GasCompositionLayoutDescriptor::k_no_lane;
     // Without an SGS reservoir the SGS share is thermal (never lost).
     const double thermal = d.thermal_energy + (sgs_lane ? 0.0 : d.sgs_energy) + closure_thermal;
-    state.gas_cells.internal_energy_code[row] =
+    const double internal_energy =
         (m_old * state.gas_cells.internal_energy_code[row] + thermal) / m_new;
+    // The closure can remove exactly all available thermal energy; round-off
+    // of that cancellation must not leave a negative internal energy.
+    state.gas_cells.internal_energy_code[row] =
+        m_config.step_start_reference ? std::max(internal_energy, 0.0) : internal_energy;
     state.gas_cells.density_code[row] *= m_new / std::max(m_old, 1.0e-300);
     state.cells.mass_code[row] = m_new;
     if (composition) {
@@ -797,6 +801,9 @@ FeedbackSourceBudget mergeAssociationMembers(
     double x = leader.position_comoving[c] + (mass > 0.0 ? weighted_offset[c] / mass : plain_offset[c] / n);
     if (periodic && box_extent_comoving[c] > 0.0) {
       x -= box_extent_comoving[c] * std::floor(x / box_extent_comoving[c]);
+      // A centroid a rounding error below the lower face wraps to exactly the
+      // extent; the canonical interval is half open [0, extent).
+      if (x >= box_extent_comoving[c]) x = 0.0;
     }
     group.position_comoving[c] = x;
     group.velocity_peculiar[c] = mass > 0.0 ? momentum[c] / mass : velocity_sum[c] / n;

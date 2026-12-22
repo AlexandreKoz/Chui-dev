@@ -906,6 +906,16 @@ bool MhdStepOperator::reconstructCell(const MhdPrimitivePatch& primitives,
     primitive_lower[m] = w[2][m] + back_lower[m];
     primitive_upper[m] = w[2][m] + back_upper[m];
   }
+  // Unmagnetized stencil: the degenerate basis carries an arbitrary transverse
+  // polarization (beta = 1/sqrt(2)), so independently limited fast and slow
+  // amplitudes cancel in B_t only to roundoff. B = 0 must stay exactly zero.
+  const bool unmagnetized = bn == 0.0 && std::all_of(w.begin(), w.end(), [](const Vector7& cell_state) {
+    return cell_state[5] == 0.0 && cell_state[6] == 0.0;
+  });
+  if (unmagnetized) {
+    primitive_lower[5] = primitive_lower[6] = 0.0;
+    primitive_upper[5] = primitive_upper[6] = 0.0;
+  }
   // Passive metal fraction: scalar bounded PPM (advected with the entropy
   // wave); limitParabola keeps it within the neighbouring cell means.
   const std::pair<double, double> metal = reconstructPpmScalar(

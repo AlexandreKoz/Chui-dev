@@ -76,7 +76,7 @@ namespace {
   state.particles.position_x_comoving[0] = 0.5;
   state.particles.position_y_comoving[0] = 0.5;
   state.particles.position_z_comoving[0] = 0.5;
-  state.particles.mass_code[0] = 0.0;
+  state.particles.mass_code[0] = 1.0e-12;  // snapshots require positive masses
   state.particle_sidecar.particle_id[0] = 1U;
   state.particle_sidecar.sfc_key[0] = 1U;
   state.particle_sidecar.species_tag[0] = static_cast<std::uint32_t>(core::ParticleSpecies::kDarkMatter);
@@ -150,6 +150,8 @@ namespace {
 int main() {
   using namespace cosmosim;
   const std::filesystem::path root = std::filesystem::path("integration_outputs") / "c04_workflow_strang";
+  // Committed snapshots are never overwritten: drop this fixture's previous run.
+  std::filesystem::remove_all(root);
   const core::SimulationState initial = makeState();
   const auto run = [&](std::string_view name, bool shadow) {
     const auto frozen = core::loadFrozenConfigFromString(deck(name, shadow), "test_hydro_shadow_c04_workflow_strang");
@@ -165,8 +167,8 @@ int main() {
   // C04-05: the optional diagnostic never changes the evolved state.
   assert(disabled.final_state_digest == enabled.final_state_digest);
   assert(disabled.completed_steps == enabled.completed_steps);
-  if (!enabled.profiler_json_path.empty() && std::filesystem::exists(enabled.profiler_json_path)) {
-    std::ifstream in(enabled.profiler_json_path);
+  if (!enabled.operational_report_json_path.empty() && std::filesystem::exists(enabled.operational_report_json_path)) {
+    std::ifstream in(enabled.operational_report_json_path);
     const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     assert(json.find("hydro.shadow_reference") != std::string::npos);
     assert(payloadSum(json, "completed_patches") >= 1U);
