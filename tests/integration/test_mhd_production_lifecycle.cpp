@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -707,6 +708,88 @@ void testCertifiedFaceFluxImportAndFaceFluxOutput() {
 }
 #endif
 
+// The same magnetized interval at a = 0.1 with one code length = 1 Mpc and
+// = 1 kpc (scale = 1000). Mass and velocity units are fixed, so lengths scale
+// by s, densities and pressures by s^-3, B_code by s^-3/2 and times by s.
+struct ScaledInterval {
+  core::SimulationState state;
+  double dt = 0.0;
+};
+
+ScaledInterval runScaledInterval(double s) {
+  const double volume = s * s * s;
+  const double field = 1.0 / std::sqrt(volume);
+  std::ostringstream seed;
+  seed.precision(17);
+  seed << "initial_field_seed = circular_alfven\ninitial_field_uniform_b_x_comoving = " << 0.5 * field
+       << "\ninitial_field_amplitude_comoving = " << 0.1 * field
+       << "\ninitial_field_length_comoving = " << s;
+  const core::FrozenConfig frozen = seededConfig(seed.str());
+  ScaledInterval result{.state = makeRoot(k_governed_leaf)};
+  core::SimulationState& state = result.state;
+  state.patches.extent_x_comoving[0] *= s;
+  state.patches.extent_y_comoving[0] *= s;
+  state.patches.extent_z_comoving[0] *= s;
+  for (std::size_t row = 0; row < state.cells.size(); ++row) {
+    state.cells.center_x_comoving[row] *= s;
+    state.cells.center_y_comoving[row] *= s;
+    state.cells.center_z_comoving[row] *= s;
+    state.gas_cells.density_code[row] /= volume;
+    state.gas_cells.pressure_code[row] /= volume;
+  }
+  const cosmosim::parallel::MpiContext mpi;
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{});
+  governor.setBaselineOwnedBytes(stateBaseline(state));
+  core::UnitSystem units{};
+  units.length_si_per_code /= s;
+  wi::MhdRuntimeBridge bridge(frozen.config, mpi, &governor, units);
+  const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {s, s, s}, core::BoundaryCondition::kPeriodic};
+  core::IntegratorState integrator{};
+  integrator.current_scale_factor = 0.1;
+  bridge.ensureMagneticState(state, integrator, domain, /*allow_seed=*/true);
+  result.dt = 0.5 * bridge.stableTimeStep(state, integrator, domain, /*cosmological=*/true);
+  integrator.dt_time_code = result.dt;
+  core::StepContext context{.state = state, .integrator_state = integrator};
+  context.timeline_step.cosmological = true;
+  context.timeline_step.dt_time_code = result.dt;
+  context.timeline_step.scale_factor_begin = 0.1;
+  context.timeline_step.scale_factor_end = 0.1005;
+  // a_dot / a of this interval, a rate: scales by 1/s through dt.
+  context.timeline_step.hubble_begin_code = 0.005 / result.dt;
+  context.timeline_step.hubble_end_code = 0.005 / result.dt;
+  bridge.advance(context, domain, 1.0);
+  return result;
+}
+
+void testIntervalIsUnitInvariantAtHighRedshift() {
+  constexpr double s = 1000.0;
+  constexpr double volume = s * s * s;
+  const ScaledInterval mpc = runScaledInterval(1.0);
+  const ScaledInterval kpc = runScaledInterval(s);
+  const auto close = [](double a, double b, double scale) { return std::abs(a - b) <= 1.0e-12 * scale; };
+  CHUI_REQUIRE(close(kpc.dt / s, mpc.dt, mpc.dt));
+  const auto& a = mpc.state.gas_cells;
+  const auto& b = kpc.state.gas_cells;
+  bool moved = false;
+  for (std::size_t row = 0; row < mpc.state.cells.size(); ++row) {
+    CHUI_REQUIRE(close(b.density_code[row] * volume, a.density_code[row], a.density_code[row]));
+    CHUI_REQUIRE(close(b.pressure_code[row] * volume, a.pressure_code[row], a.pressure_code[row]));
+    CHUI_REQUIRE(close(b.velocity_x_peculiar[row], a.velocity_x_peculiar[row], a.sound_speed_code[row]));
+    CHUI_REQUIRE(close(b.velocity_y_peculiar[row], a.velocity_y_peculiar[row], a.sound_speed_code[row]));
+    CHUI_REQUIRE(close(b.velocity_z_peculiar[row], a.velocity_z_peculiar[row], a.sound_speed_code[row]));
+    moved = moved || std::abs(a.velocity_y_peculiar[row]) > 1.0e-6;
+  }
+  CHUI_REQUIRE(moved);
+  // Face flux = B * area: s^-3/2 * s^2 = s^1/2.
+  const auto& fa = mpc.state.magnetic_faces.face_flux_y_comoving;
+  const auto& fb = kpc.state.magnetic_faces.face_flux_y_comoving;
+  CHUI_REQUIRE(fa.size() == fb.size() && !fa.empty());
+  double largest = 0.0;
+  for (const double value : fa) largest = std::max(largest, std::abs(value));
+  CHUI_REQUIRE(largest > 0.0);
+  for (std::size_t i = 0; i < fa.size(); ++i) CHUI_REQUIRE(close(fb[i] / std::sqrt(s), fa[i], largest));
+}
+
 }  // namespace
 
 int main() {
@@ -721,6 +804,7 @@ int main() {
   testMagnetizedRegridRejectedOnLowHeadroom();
   testMagneticPatchMigrationCommit();
   testCertifiedFaceFluxImportAndFaceFluxOutput();
+  testIntervalIsUnitInvariantAtHighRedshift();
   return 0;
 #endif
 }

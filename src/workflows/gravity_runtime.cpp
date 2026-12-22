@@ -4274,6 +4274,21 @@ void initializeGravityState(
   maybeInitializeParticleSofteningFromSpeciesPolicy(state, config);
 }
 
+void assignSpeciesSoftening(
+    core::SimulationState& state,
+    const core::SimulationConfig& config,
+    std::span<const std::uint32_t> particle_rows) {
+  if (state.particle_sidecar.gravity_softening_comoving.empty()) {
+    return;  // no per-particle lane: readers resolve the species policy
+  }
+  const auto by_species = speciesSofteningByTag(config);
+  for (const std::uint32_t row : particle_rows) {
+    if (state.particle_sidecar.hasGravitySofteningOverride(row)) continue;
+    state.particle_sidecar.gravity_softening_comoving.at(row) =
+        by_species.epsilon_comoving_by_species.at(state.particleSpeciesTag(row));
+  }
+}
+
 std::string describeGravitySofteningPolicy(
     const core::SimulationConfig& config,
     const core::SimulationState& state) {

@@ -619,6 +619,28 @@ void testConfiguredLengthsConvertToCodeUnits() {
   }
 }
 
+// Cosmological state is comoving; physical coordinates belong to isolated runs.
+void testCosmologicalModesRejectPhysicalFrame() {
+  const auto accepted = [](const std::string& mode, const std::string& frame) {
+    try {
+      (void)cosmosim::core::loadFrozenConfigFromString(
+          "[units]\ncoordinate_frame = " + frame + "\n[mode]\nmode = " + mode +
+              "\n[numerics]\ntreepm_enable_window_deconvolution = false\n",
+          "coordinate_frame_by_mode");
+      return true;
+    } catch (const cosmosim::core::ConfigError& error) {
+      CHUI_REQUIRE(std::string(error.what()).find("coordinate_frame") != std::string::npos);
+      return false;
+    }
+  };
+  for (const std::string mode : {"cosmo_cube", "zoom_in"}) {
+    CHUI_REQUIRE(accepted(mode, "comoving"));
+    CHUI_REQUIRE(!accepted(mode, "physical"));
+  }
+  CHUI_REQUIRE(accepted("isolated_galaxy", "physical"));
+  CHUI_REQUIRE(accepted("isolated_galaxy", "comoving"));
+}
+
 void testDerivedRuntimeConfigOwnership() {
   const std::string text = R"(
 [mode]
@@ -1840,6 +1862,7 @@ int main() {
   testConfigNormalizationHashDeterminism();
   testConfigRuntimeOwnership();
   testConfiguredLengthsConvertToCodeUnits();
+  testCosmologicalModesRejectPhysicalFrame();
   testDerivedRuntimeConfigOwnership();
   testUrlsWindowsPathsAndQuotedHashesAreNotTruncated();
   testDeprecatedAliasesAndCanonicalCollision();

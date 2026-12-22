@@ -46,8 +46,10 @@
 #include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/gravity/tree_pm_coupling.hpp"
+#include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
 #include "cosmosim/io/io_contract.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
+#include "cosmosim/physics/effective_multiphase_ism.hpp"
 #include "cosmosim/io/snapshot_hdf5.hpp"
 
 namespace cosmosim::workflows {
@@ -792,6 +794,25 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
                     std::max(mpi_context.worldRank(), 0)),
             });
     traceRuntimePhase("runtime_composition_complete");
+    if (config.mode.ic_convention != core::InitialConditionConvention::kGenerated &&
+        options.initial_state_override == nullptr && !restoring_from_restart) {
+      // An external IC carries density and internal energy only. Pressure, sound
+      // speed and temperature are derived caches: without them the first CFL step
+      // ignores the sound speed and the first MPI ghost exchange is refused.
+      std::optional<physics::EffectiveIsmThermodynamicClosure> closure;
+      if (runtime_composition.effective_eos_table != nullptr) {
+        closure.emplace(runtime_composition.effective_eos_table);
+      }
+      const double scale_factor = mode_policy.cosmological_comoving_frame ? config.numerics.a_begin : 1.0;
+      (void)hydro::refreshAllGasThermodynamics(state, hydro::GasThermodynamicRefreshPolicy{
+          .density_floor_code = config.numerics.hydro_density_floor_code,
+          .pressure_floor_code = config.numerics.hydro_pressure_floor_code,
+          .scale_factor = scale_factor,
+          .redshift = std::max(0.0, 1.0 / scale_factor - 1.0),
+          .closure = closure.has_value() ? &*closure : nullptr,
+          .temperature_k_per_internal_energy_code = hydro::temperatureKelvinPerInternalEnergyCode(
+              5.0 / 3.0, runtime_units.velocity_si_per_code)});
+    }
     console_reporter.emitRuntimePhase(
         "runtime_composition_ready", "solver/runtime modules frozen and instantiated");
     if (restoring_from_restart) {

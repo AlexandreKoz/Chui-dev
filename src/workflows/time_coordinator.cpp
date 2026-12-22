@@ -1275,8 +1275,27 @@ void TimeCoordinator::runRungZeroSegment(
         retry_point.cells.emplace(gas_cell_scheduler);
         retry_point.pending = pending_output;
         retry_point.layout_certificate = layoutCertificate();
-        m_gravity.captureTransactionalForceEndpoint(state, retry_point.layout_certificate, retry_point.force_endpoint);
+        // Only the gas-free hierarchical driver keeps a complete row-aligned
+        // force endpoint. Without one the step still runs; a rejection that
+        // would need it is refused below instead of retried.
+        if (m_gravity.hierarchicalEndpointForceReusable(state, integrator_state)) {
+          m_gravity.captureTransactionalForceEndpoint(
+              state, retry_point.layout_certificate, retry_point.force_endpoint);
+        }
+        const std::uint64_t gravity_bytes_before =
+            core::memoryReportBaselineOwnedBytes(m_gravity.memoryReport());
         m_gravity.beginCycleTransaction();
+        if (m_services.memory_governor != nullptr) {
+          // The transaction journal is retained gravity storage: account it now,
+          // or the first gravity admission of a small run sees a stale baseline.
+          const std::uint64_t gravity_bytes_after =
+              core::memoryReportBaselineOwnedBytes(m_gravity.memoryReport());
+          if (gravity_bytes_after > gravity_bytes_before) {
+            m_services.memory_governor->setBaselineOwnedBytes(core::checkedMemoryBytesAdd(
+                m_services.memory_governor->snapshot().baseline_owned_bytes,
+                gravity_bytes_after - gravity_bytes_before, "gravity transaction journal baseline"));
+          }
+        }
         // G1.6: source-controller state outside SimulationState.
         m_source.captureRollbackCheckpoint();
       } catch (...) {
@@ -1531,6 +1550,11 @@ void TimeCoordinator::runRungZeroSegment(
               std::string(any_illegal != 0U ? "illegal model downgrade / resource / invalid-state rejection"
                                              : "retry limit exhausted") +
               "): " + rejection_reason);
+        }
+        if (m_services.mpi_context.allreduceMaxUint64(retry_point.force_endpoint.valid ? 0U : 1U) != 0U) {
+          throw std::runtime_error(
+              "global step rejected and not retryable (no transactional force endpoint exists for this run: "
+              "gravity rollback covers gas-free hierarchical runs only): " + rejection_reason);
         }
         std::exception_ptr restore_failure;
         try {

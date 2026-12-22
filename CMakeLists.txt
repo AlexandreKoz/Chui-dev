@@ -2639,6 +2639,33 @@ if(COSMOSIM_ENABLE_TESTS)
     cosmosim_mark_runtime_truth_test(
       integration_initial_condition_manifest_runtime
       integration hdf5 ic manifest runtime_truth)
+
+    # One external IC at h != 1 and a != 1, run with length_unit = mpc and kpc.
+    add_executable(test_integration_unit_frame_invariance
+      tests/integration/test_unit_frame_invariance.cpp)
+    target_link_libraries(test_integration_unit_frame_invariance PRIVATE cosmosim_all)
+    foreach(unit_frame_variant IN ITEMS conventions dmo gas star_formation radiation zoom isolated)
+      add_test(
+        NAME integration_unit_frame_invariance_${unit_frame_variant}
+        COMMAND test_integration_unit_frame_invariance ${unit_frame_variant})
+      cosmosim_mark_runtime_truth_test(
+        integration_unit_frame_invariance_${unit_frame_variant}
+        integration hdf5 ic units restart snapshot reproducibility)
+    endforeach()
+    if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_FFTW)
+      foreach(unit_frame_variant IN ITEMS dmo gas)
+        add_test(
+          NAME integration_unit_frame_invariance_${unit_frame_variant}_mpi_two_rank
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_unit_frame_invariance>
+                  ${unit_frame_variant} ${MPIEXEC_POSTFLAGS})
+        cosmosim_mark_runtime_truth_test(
+          integration_unit_frame_invariance_${unit_frame_variant}_mpi_two_rank
+          integration mpi hdf5 ic units restart snapshot reproducibility)
+        set_tests_properties(
+          integration_unit_frame_invariance_${unit_frame_variant}_mpi_two_rank PROPERTIES PROCESSORS 2)
+      endforeach()
+    endif()
   endif()
 
   add_executable(test_unit_transactional_file tests/unit/test_transactional_file.cpp)

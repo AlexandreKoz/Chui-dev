@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -47,10 +48,44 @@ void checkEveryStarFormingProfileSelectsModel(const std::filesystem::path& confi
   }
 }
 
+// The decks of the earlier CHUI-AREPO cosmological comparison runs: 10 h^-1 Mpc
+// comoving boxes, h = 0.67742, one code length = 1 comoving Mpc. Their code
+// lengths must stay bitwise what they were before configured lengths were
+// converted explicitly.
+void checkArepoComparisonDeck(const std::filesystem::path& path, double softening_kpc) {
+  std::ifstream stream(path);
+  std::ostringstream text;
+  text << stream.rdbuf();
+  std::string deck = text.str();
+  const std::size_t threads = deck.find("omp_threads = ");
+  assert(threads != std::string::npos);
+  deck.replace(threads, deck.find('\n', threads) - threads, "omp_threads = 1");
+  const auto config = cosmosim::core::loadFrozenConfigFromString(deck, path.filename().string()).config;
+  assert(config.units.coordinate_frame == cosmosim::core::CoordinateFrame::kComoving);
+  assert(config.cosmology.hubble_param == 0.67742);
+  assert(config.mode.ic_bridge_source_length_unit_to_si == 3.0856775814913673e22);
+  assert(config.mode.ic_bridge_length_hubble_exponent == -1.0);
+  assert(config.mode.ic_bridge_length_scale_factor_exponent == 0.0);
+  assert(config.mode.ic_bridge_mass_hubble_exponent == -1.0);
+  assert(config.mode.ic_bridge_velocity_convention ==
+         cosmosim::core::InitialConditionVelocityConvention::kGadgetArepoStoredPeculiar);
+  for (const double length : cosmosim::core::boxSizeCode(config)) {
+    assert(length == 14.761890702961235);
+    assert(length * config.cosmology.hubble_param == 10.0);
+  }
+  assert(cosmosim::core::comovingKpcToCode(config, config.numerics.gravity_softening_kpc_comoving) ==
+         config.numerics.gravity_softening_kpc_comoving * 1.0e-3);
+  assert(std::abs(config.numerics.gravity_softening_kpc_comoving - softening_kpc) < 1.0e-12);
+}
+
 }  // namespace
 
 int main() {
   const std::filesystem::path source_dir = COSMOSIM_SOURCE_DIR;
+  checkArepoComparisonDeck(source_dir / "configs/chui_firstlight_32_smoke.param.txt", 15.0);
+  checkArepoComparisonDeck(source_dir / "configs/treepm_evolved_snapshot_fast.param.txt", 15.0);
+  checkArepoComparisonDeck(
+      source_dir / "configs/performance/dmo_128_pm256_performance_unqualified.param.txt", 3.0);
   checkEveryStarFormingProfileSelectsModel(source_dir / "configs");
   checkExample(source_dir / "configs/cosmo_cube.param.txt", cosmosim::core::SimulationMode::kCosmoCube);
 #ifdef _OPENMP
