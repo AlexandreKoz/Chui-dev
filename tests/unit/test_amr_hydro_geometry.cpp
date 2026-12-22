@@ -7,6 +7,7 @@
 
 #include "cosmosim/amr/amr_hydro_geometry.hpp"
 #include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/hydro/hydro_boundary_conditions.hpp"
 #include "cosmosim/hydro/hydro_core_solver.hpp"
 #include "cosmosim/hydro/hydro_reconstruction.hpp"
 #include "cosmosim/hydro/hydro_riemann.hpp"
@@ -236,6 +237,8 @@ void testHydroSolverAdvancesPatchThroughAdapter() {
   const auto view = cosmosim::amr::buildAmrHydroPatchGeometry(state, makeDescriptor());
   cosmosim::hydro::HydroConservedStateSoa conserved =
       cosmosim::amr::loadAmrHydroConservedState(state, view, 1.4);
+  // The slope stencil of every cell of a 2^3 patch reaches the ghosts.
+  cosmosim::hydro::fillHydroBoundaryGhostCells(conserved, view.geometry, 1.4);
   const cosmosim::hydro::HydroConservedState before = conserved.loadCell(0);
 
   const std::vector<std::size_t> active_cells{0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U};

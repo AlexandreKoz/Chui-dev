@@ -245,6 +245,9 @@ void testStepStartReferenceClosesEnergyForSharedCells() {
   std::vector<std::uint32_t> rows(27);
   for (std::uint32_t r = 0; r < 27; ++r) rows[r] = r;
   dep.setCandidates(state, rows);
+  // Hot medium: the overlapping stencils add coherent momentum, whose kinetic
+  // cross terms are drawn from the thermal reservoir of the shared cells.
+  for (double& u : state.gas_cells.internal_energy_code) u = 1.0e8;
   const auto energy = [](const core::SimulationState& s) {
     double e = 0.0;
     for (std::size_t r = 0; r < s.cells.size(); ++r) {
@@ -264,7 +267,22 @@ void testStepStartReferenceClosesEnergyForSharedCells() {
   // Total energy change = sum of per-source budgets (thermal + kinetic) when
   // every cross term was closed into thermal energy.
   CHUI_REQUIRE(l.kinetic_cross_term_unclosed_code == 0.0);
-  CHUI_REQUIRE(close(energy(state) - e0, expected, 1.0e-10));
+  CHUI_REQUIRE(l.kinetic_cross_term_to_thermal_code != 0.0);
+  CHUI_REQUIRE(std::abs(energy(state) - e0 - expected) <= 1.0e-10 * expected);
+
+  // Cold medium: the shared cells cannot absorb the cross terms. The thermal
+  // floor holds and the excess is ledgered exactly, never silent.
+  core::SimulationState cold = makeCube();
+  ph::MechanicalFeedbackDeposition strong(config, testUnits());
+  strong.setCandidates(cold, rows);
+  const double cold0 = energy(cold);
+  strong.stage(cold, testSource(7U, {1.3, 1.6, 1.4}));
+  strong.stage(cold, testSource(8U, {1.5, 1.5, 1.6}));
+  (void)strong.commit(cold);
+  const auto& s = strong.ledger();
+  CHUI_REQUIRE(s.kinetic_cross_term_unclosed_code > 0.0);
+  CHUI_REQUIRE(close(energy(cold) - cold0, s.energy_budget_code + s.kinetic_cross_term_unclosed_code, 1.0e-10));
+  for (const double u : cold.gas_cells.internal_energy_code) CHUI_REQUIRE(u >= 0.0);
 }
 
 void testWindTable() {

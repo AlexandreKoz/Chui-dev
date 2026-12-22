@@ -446,10 +446,11 @@ void testA07QuoteFillReceipt() {
   bool threw = false;
   try {
     (void)r::fillAgnRadiationSources(s, plan2, frac, frame, box, 0.5, exchange, small);
-  } catch (const std::length_error&) {
-    threw = true;
+  } catch (const p::BhCollectiveFailure& failure) {
+    // The rank-local length_error is agreed by the collective stage (E02).
+    threw = std::string(failure.what()).find("capacity was not reserved") != std::string::npos;
   }
-  CHUI_REQUIRE(threw);
+  CHUI_REQUIRE(threw && small.empty());
 }
 
 r::RadiationRuntimeSettings greyVacuumSettings(double extent, c::RtBoundaryConfig boundary, double c_hat_fraction) {
@@ -475,7 +476,12 @@ void testD05AcceptedBoundaryLedger() {
   const double vol = std::pow(1.0 / 16.0, 3);
   double e0 = 0.0;
   for (std::size_t i = 0; i < s.radiation.energy_density_comoving.size(); ++i) {
-    s.radiation.energy_density_comoving[i] = 1.0;  // uniform: only the boundary loses energy
+    s.radiation.energy_density_comoving[i] = 1.0;
+    // Radially diverging sub-luminal flux (|G| <= 0.87 c_hat E): with G = 0 the
+    // zero-gradient ghosts leave a uniform field static and nothing is lost.
+    s.radiation.flux_x_comoving[i] = s.cells.center_x_comoving[i] - 0.5;
+    s.radiation.flux_y_comoving[i] = s.cells.center_y_comoving[i] - 0.5;
+    s.radiation.flux_z_comoving[i] = s.cells.center_z_comoving[i] - 0.5;
     e0 += vol;
   }
   const r::RadiationRuntime runtime(rs);

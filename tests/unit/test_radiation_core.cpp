@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "cosmosim/core/simulation_state.hpp"
@@ -291,8 +292,13 @@ void testCoupledPhotochemistryMultigroupLedger() {
   }
   const double events = res.events_cm3[0] + res.events_cm3[1] + res.events_cm3[2];
   CHUI_REQUIRE(events > 0.0 && std::abs(removed - events) <= 1.0e-12 * events);
-  CHUI_REQUIRE(close(x0[0] - cell.absorber_cm3[0], res.events_cm3[0], 1.0e-12));
-  CHUI_REQUIRE(close(x0[1] - cell.absorber_cm3[1], res.events_cm3[1], 1.0e-12));
+  // The differences below cancel most digits of the stored totals; each bound
+  // adds the round-off (4 ulp) of the minuend to the relative tolerance.
+  constexpr double k_ulp4 = 4.0 * std::numeric_limits<double>::epsilon();
+  for (std::size_t s = 0; s < 2U; ++s) {
+    CHUI_REQUIRE(std::abs((x0[s] - cell.absorber_cm3[s]) - res.events_cm3[s]) <=
+                 1.0e-12 * res.events_cm3[s] + k_ulp4 * x0[s]);
+  }
   CHUI_REQUIRE(std::abs((cell.absorber_cm3[2] - x0[2]) - (res.events_cm3[1] - res.events_cm3[2])) <= 1.0e-12 * x0[2]);
   for (double v : cell.absorber_cm3) CHUI_REQUIRE(v >= 0.0);
   const double closure = res.photoheating_erg_cm3 + res.ionization_energy_erg_cm3 + res.representation_energy_erg_cm3;
@@ -301,7 +307,7 @@ void testCoupledPhotochemistryMultigroupLedger() {
     double dg = 0.0;
     for (std::size_t gr = 0; gr < 3U; ++gr) dg += g_before[gr][i] - g[gr][i];
     const double expect = dg / (k.c_hat_code * k.c_hat_code);
-    CHUI_REQUIRE(std::abs((cell.momentum_code[i] - p0[i]) - expect) <= 1.0e-12 * std::abs(expect) + 1.0e-30);
+    CHUI_REQUIRE(std::abs((cell.momentum_code[i] - p0[i]) - expect) <= 1.0e-12 * std::abs(expect) + k_ulp4 * std::abs(p0[i]) + 1.0e-30);
   }
   CHUI_REQUIRE(res.pressure_work_erg_cm3 <= res.photoheating_erg_cm3 || res.photoheating_erg_cm3 == 0.0);
 }

@@ -14,7 +14,9 @@
 //     bisection on the monotone mean kinetic energy <T>(q) = e/n with q in the
 //     declared [q_min, q_max]. Corrective pass 04 (A01-12): a ratio outside
 //     that diagnostic range is reconstructed exactly with an extended slope
-//     (|q| <= 80) and COUNTED; unrealizable pairs (N = 0 with E > 0, mean
+//     (|q| <= 80) and COUNTED; a realizable mean closer to a bin edge than the
+//     |q| = 80 member (e.g. a newly populated bin) takes that limiting slope
+//     with the exact number, also COUNTED; unrealizable pairs (N = 0 with E > 0, mean
 //     energy outside the bin) are reported and refused, never clamped. Recalled lead: Girichidis et al. 2020
 //     (MNRAS 491, 993) for the n/e power-law scheme; Miniati 2001 (COMPASS).
 // Momentum-space transport for dp~/dt = A(p~) (adiabatic -div u / 3 p~,
@@ -54,7 +56,9 @@ struct CrPowerLawBin {
   double q = 0.0;
   double f0 = 0.0;   // f at the lower edge
   // Corrective pass 04 (A01-12): slope outside the configured diagnostic
-  // [q_min, q_max]; (N, E) are still reconstructed EXACTLY (never clamped).
+  // [q_min, q_max]. (N, E) are still reconstructed EXACTLY while |q| <= 80; a
+  // realizable mean closer to a bin edge than that uses the limiting slope
+  // with exact N (the stored E is never modified).
   bool clamped = false;
   // False for N = 0 with E > 0, a mean kinetic energy outside the bin, or a
   // non-finite/negative moment: no distribution on the bin has these moments.

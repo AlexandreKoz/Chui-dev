@@ -66,7 +66,12 @@ void testRefusals() {
   CHUI_REQUIRE(rejects(base + "amr_regrid_mode = sometimes\n"));
   CHUI_REQUIRE(rejects(base + "global_step_max_retries = 99\n"));
   CHUI_REQUIRE(rejects(base + "global_step_max_retries = 2\nhierarchical_max_rung = 2\n"));
-  const std::string galaxy = "[mode]\nmode = isolated_galaxy\n[physics]\nuv_background_model = none\n";
+  // Isolated gravity refuses the default window deconvolution; the baseline
+  // deck must load, otherwise every refusal below would hold vacuously.
+  const std::string galaxy =
+      "[mode]\nmode = isolated_galaxy\n[numerics]\ntreepm_enable_window_deconvolution = false\n"
+      "[physics]\nuv_background_model = none\n";
+  CHUI_REQUIRE(!rejects(galaxy));
   // associations need a radius and a Part 2 population model
   CHUI_REQUIRE(rejects(galaxy + "ssp_clustered_associations = true\n"));
   // wind table needs a path + checksum and a Part 2 population model
@@ -94,6 +99,7 @@ void testPhysicsIndicatorKeys() {
   // Cooling length supports both the legacy provider and Part-2 chemistry;
   // disabling cooling remains an explicit configuration error.
   CHUI_REQUIRE(!rejects(base + "amr_refine_cooling_length_cells = 4\n[physics]\nthermochemistry_backend = fixed_hybrid\n"
+                               "metal_species_mode = core_elements\n"
                                "thermochemistry_allow_unqualified_rates = true\nuv_background_model = none\n"));
   CHUI_REQUIRE(rejects(base + "amr_refine_cooling_length_cells = 4\n[physics]\nenable_cooling = false\n"));
   // Species interfaces need a composition network backend.
@@ -116,7 +122,12 @@ void testPatch58DataPolicyKeys() {
   CHUI_REQUIRE(frozen.normalized_text.find("\nssp_wind_table_compatibility = strict\n") != std::string::npos);
   const auto reparsed = co::loadFrozenConfigFromString(frozen.normalized_text, "p58_defaults_reparse");
   CHUI_REQUIRE(reparsed.normalized_text == frozen.normalized_text);
-  const std::string galaxy = "[mode]\nmode = isolated_galaxy\n[physics]\nuv_background_model = none\n";
+  // Isolated gravity refuses the default window deconvolution; the baseline
+  // deck must load, otherwise every refusal below would hold vacuously.
+  const std::string galaxy =
+      "[mode]\nmode = isolated_galaxy\n[numerics]\ntreepm_enable_window_deconvolution = false\n"
+      "[physics]\nuv_background_model = none\n";
+  CHUI_REQUIRE(!rejects(galaxy));
   CHUI_REQUIRE(rejects(galaxy + "ssp_yield_table_coverage = edge_clamp_research\n"));
   CHUI_REQUIRE(rejects(galaxy + "ssp_wind_table_compatibility = approximate_research\n"));
   CHUI_REQUIRE(rejects(galaxy + "ssp_yield_table_coverage = extrapolate\n"));

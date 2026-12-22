@@ -123,17 +123,17 @@ void testStartRefusalAndLateValidationPreserveParent() {
   requireNoLeases(tight, bytes_before);
 
   // First new level-1 patch succeeds; second patch's last cell is invalid.
-  state.gas_cells.density_code[5] = -1.0;
+  state.gas_cells.velocity_x_peculiar[5] = std::numeric_limits<double>::quiet_NaN();
   core::MemoryGovernor governor;
   governor.setBaselineOwnedBytes(baseline(state));
   bool invalid = false;
   try {
     amr::captureAmrTemporalBoundaryHistoryStartForLevel(state, patches, 1, 0.0, k_gamma, &governor);
-  } catch (const std::invalid_argument&) { invalid = true; }
+  } catch (const std::runtime_error&) { invalid = true; }
   CHUI_REQUIRE(invalid);
   before.requireUnchanged(state);
   requireNoLeases(governor, baseline(state));
-  state.gas_cells.density_code[5] = 1.0;
+  state.gas_cells.velocity_x_peculiar[5] = 0.0;
   auto duplicate = patches;
   duplicate.push_back(patches[1]);
   bool duplicate_rejected = false;
@@ -153,15 +153,15 @@ void testEndFailurePreservesEveryLevel() {
   const HistorySnapshot before(state);
   core::MemoryGovernor governor;
   governor.setBaselineOwnedBytes(baseline(state));
-  state.gas_cells.density_code[5] = -1.0;
+  state.gas_cells.velocity_x_peculiar[5] = std::numeric_limits<double>::quiet_NaN();
   bool failed = false;
   try {
     amr::captureAmrTemporalBoundaryHistoryEndForLevel(state, patches, 1, 0.5, k_gamma, &governor);
-  } catch (const std::invalid_argument&) { failed = true; }
+  } catch (const std::runtime_error&) { failed = true; }
   CHUI_REQUIRE(failed);
   before.requireUnchanged(state);
   requireNoLeases(governor, baseline(state));
-  state.gas_cells.density_code[5] = 1.0;
+  state.gas_cells.velocity_x_peculiar[5] = 0.0;
   auto changed_geometry = patches;
   changed_geometry[2].origin_comov[0] += 0.1;
   failed = false;

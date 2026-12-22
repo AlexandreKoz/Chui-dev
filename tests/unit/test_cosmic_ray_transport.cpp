@@ -441,6 +441,31 @@ void testSpectralMomentumFluxTransport() {
     CHUI_REQUIRE(!cr::advanceSpectralTwoMomentMomentum(grid, state, ws.rate, radiative, 1.0e6, ws, ledger));
     CHUI_REQUIRE(state.number(donor)[0] == n0 && ledger.number_lost_low == lost);
   }
+  {
+    // A donor narrowed to within one step's drift of its downwind edge moves
+    // whole into the next bin (the Euler edge flux would overdraw it): N, the
+    // directed flux and the ledgered energy budget stay exact.
+    cr::CrSpectralTwoMomentState state(grid_p, settings, 1, nullptr);
+    const double p_edge = grid_p.edges[2];
+    const double t_edge = (std::sqrt(1.0 + p_edge * p_edge) - 1.0) * rest;
+    const double n0 = 3.0;
+    const double e0 = n0 * t_edge * (1.0 + 1.0e-3);
+    state.number(2)[0] = n0;
+    state.energy(2)[0] = e0;
+    state.numberFlux(2)[0] = {0.3 * n0, 0.0, 0.0};
+    state.energyFlux(2)[0] = {0.3 * e0, 0.0, 0.0};
+    Medium m(1);
+    cr::CrSpectralWorkspace ws(1, state.bins(), nullptr);
+    cr::CrSpectralLedger ledger;
+    cr::crCenteredMomentumRates(grid, state, m.view(), ws);
+    const std::vector<double> radiative{0.02};
+    CHUI_REQUIRE(cr::advanceSpectralTwoMomentMomentum(grid, state, ws.rate, radiative, 0.5, ws, ledger));
+    CHUI_REQUIRE(state.number(2)[0] == 0.0 && state.energy(2)[0] == 0.0);
+    CHUI_REQUIRE(closeRel(state.number(1)[0], n0, 1.0e-14));
+    CHUI_REQUIRE(closeRel(state.numberFlux(1)[0][0], 0.3 * n0, 1.0e-14));
+    CHUI_REQUIRE(closeRel(e0 + ledger.radiative, state.energy(1)[0], 1.0e-14));
+    CHUI_REQUIRE(ledger.radiative < 0.0 && ledger.number_lost_low == 0.0);
+  }
   // Compression (A > 0) and expansion (A < 0) in one periodic 4-cell flow
   // u = (0.2, 0, -0.2, 0): cell 1 converges, cell 3 diverges.
   cr::CrGrid four;

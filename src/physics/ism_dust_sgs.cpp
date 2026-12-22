@@ -246,7 +246,7 @@ void advanceDustCell(core::GasCompositionSidecar& sidecar, const CompositionLayo
   const double z_rel = (metals / mass) / solarMetalMassFraction();
   const double t = std::max(temperature_k, 1.0);
   const double n_h = std::max(n_h_cm3, 0.0);
-  const double tau_sp = config.sputtering_timescale_ref_s / std::max(n_h / 1.0e-3, 1.0e-300) /
+  const double tau_sp = config.sputtering_timescale_ref_s / std::max(n_h / 1.0e-3, 1.0e-300) *
       (std::pow(2.0e6 / t, 2.5) + 1.0);
   const double tau_acc = (z_rel > 0.0 && n_h > 0.0)
       ? config.accretion_timescale_ref_s / ((n_h / 100.0) * std::sqrt(t / 50.0) * z_rel)

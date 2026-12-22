@@ -85,8 +85,13 @@ s::BoltzmannTransferSet syntheticSet(const c::LambdaCdmBackground& bg, double z_
 void testCharacteristicFunction() {
   CHUI_REQUIRE(closeRel(nu::fermiDiracCharacteristicFunction(0.0), 1.0, 1.0e-12));
   const double x2_mean = 22.5 * k::k_zeta_5 / (1.5 * k::k_zeta_3);
+  // <x^4> = Gamma(7) eta(7) / (Gamma(3) eta(3)), eta(7) = (63/64) zeta(7).
+  // The quartic term is 3.3e-8 at y = 0.01.
+  constexpr double k_zeta_7 = 1.0083492773819228;
+  const double x4_mean = 720.0 * (63.0 / 64.0) * k_zeta_7 / (1.5 * k::k_zeta_3);
   const double y = 0.01;
-  CHUI_REQUIRE(std::abs(nu::fermiDiracCharacteristicFunction(y) - (1.0 - y * y * x2_mean / 6.0)) < 1.0e-8);
+  CHUI_REQUIRE(std::abs(nu::fermiDiracCharacteristicFunction(y) -
+                        (1.0 - y * y * x2_mean / 6.0 + y * y * y * y * x4_mean / 120.0)) < 1.0e-10);
   for (double yy = 0.05; yy < 50.0; yy *= 1.21) {
     CHUI_REQUIRE(std::abs(nu::fermiDiracCharacteristicFunction(yy) - nu::fermiDiracCharacteristicFunctionQuadrature(yy)) <
                  2.0e-7);
@@ -494,9 +499,9 @@ void testSpeciesSpectra() {
 // restore the opening state bitwise (journal rows pre-reserved, no
 // allocation in the noexcept rollback); (b) a corrupt sidecar (inconsistent
 // history lengths, trailing bytes) is refused and leaves the live history
-// bitwise unchanged; (c) first-use restart inside a rejected attempt: the
-// restored history is rolled back to the pre-restore state and a second
-// attempt restores it again identically. NOT_RUN.
+// bitwise unchanged; (c) restart authority (A02-01/A02-03): a restore inside
+// an open transaction is refused without touching the state; history restored
+// before the first attempt survives a rejected attempt bitwise.
 void testTransactionScopeAllMethodsAndSafeRestore() {
   const c::LambdaCdmBackground bg(neutrinoBackground(1.0));
   nu::NeutrinoSourceSettings settings;
@@ -546,7 +551,7 @@ void testTransactionScopeAllMethodsAndSafeRestore() {
     CHUI_REQUIRE(refused);
     CHUI_REQUIRE(source.serialize().payload == live.payload);
   }
-  // (c) first-use restore inside a rejected attempt
+  // (c) restore is a pre-transaction startup operation
   {
     nu::NeutrinoSpectralSource writer = make();
     refresh(writer, 0.020, 1.0);
@@ -555,14 +560,22 @@ void testTransactionScopeAllMethodsAndSafeRestore() {
     nu::NeutrinoSpectralSource resumed = make();
     const c::ModuleSidecarBlock empty = resumed.serialize();
     resumed.beginTransaction();
-    resumed.restore(checkpoint);
-    refresh(resumed, 0.024, 1.2);
+    bool refused = false;
+    try {
+      resumed.restore(checkpoint);
+    } catch (const std::logic_error&) {
+      refused = true;
+    }
+    CHUI_REQUIRE(refused);
     resumed.rollbackTransaction();
     CHUI_REQUIRE(resumed.serialize().payload == empty.payload);
-    resumed.beginTransaction();
     resumed.restore(checkpoint);
     CHUI_REQUIRE(resumed.serialize().payload == checkpoint.payload);
-    resumed.commitTransaction();
+    resumed.beginTransaction();
+    refresh(resumed, 0.024, 1.2);
+    CHUI_REQUIRE(resumed.serialize().payload != checkpoint.payload);
+    resumed.rollbackTransaction();
+    CHUI_REQUIRE(resumed.serialize().payload == checkpoint.payload);
   }
 }
 

@@ -6,6 +6,8 @@
 
 #include "cosmosim/cosmic_rays/cosmic_ray_spectral_two_moment.hpp"
 
+#include "internal/cosmic_ray_bin_evacuation.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -564,6 +566,7 @@ struct CellOutcome {
     if (a > 0.0 && e > 0U) f_up = f_in(e - 1U, p);  // upward from the bin below
     phi_n[e] = k_four_pi * p * p * f_up * a;
     phi_e[e] = kineticOf(p, rest) * phi_n[e];
+    if (!internal::edgeTransferRepresentable(dt * phi_n[e], dt * phi_e[e])) phi_n[e] = phi_e[e] = 0.0;
   }
   for (std::size_t b = 0; b < nb; ++b) {
     const double lo = grid.edges[b];
@@ -573,14 +576,36 @@ struct CellOutcome {
               })
                           : 0.0;
   }
+  // The slopes are consumed: q becomes the evacuation flag of each bin.
+  std::span<double> evacuated = q;
+  for (std::size_t b = 0; b < nb; ++b) {
+    const double lo = grid.edges[b];
+    const double hi = grid.edges[b + 1U];
+    const double t_lo = kineticOf(lo, rest);
+    const double t_hi = kineticOf(hi, rest);
+    evacuated[b] = 0.0;
+    if (!internal::binEvacuates(lo, hi, in[b], in[nb + b], dt * work[b], rate(lo), rate(hi), t_lo, t_hi, dt)) continue;
+    const bool down = rate(lo) < 0.0;
+    const std::size_t edge = down ? b : b + 1U;
+    const double t_edge = down ? t_lo : t_hi;
+    phi_n[edge] = (down ? -in[b] : in[b]) / dt;
+    phi_e[edge] = t_edge * phi_n[edge];
+    work[b] = (in[b] * t_edge - in[nb + b]) / dt;
+    evacuated[b] = 1.0;
+  }
   const auto drift = [&](std::size_t b, std::size_t axis, bool energy) {
     const double m = energy ? in[nb + b] : in[b];
     if (!(m > 0.0)) return 0.0;
     return (energy ? in[(5U + axis) * nb + b] : in[(2U + axis) * nb + b]) / m;
   };
   for (std::size_t b = 0; b < nb; ++b) {
-    const double n_new = in[b] + dt * (phi_n[b] - phi_n[b + 1U]);
-    const double e_new = in[nb + b] + dt * (phi_e[b] - phi_e[b + 1U] + work[b]);
+    // An evacuated bin keeps only the inflow through its upwind edge.
+    const bool empty = evacuated[b] != 0.0;
+    const double up = rate(grid.edges[b]) < 0.0 ? 0.0 : 1.0;  // 1: inflow at the lower edge
+    const double n_new = empty ? dt * (up * phi_n[b] - (1.0 - up) * phi_n[b + 1U])
+                               : in[b] + dt * (phi_n[b] - phi_n[b + 1U]);
+    const double e_new = empty ? dt * (up * phi_e[b] - (1.0 - up) * phi_e[b + 1U])
+                               : in[nb + b] + dt * (phi_e[b] - phi_e[b + 1U] + work[b]);
     if (!crBinRealizable(grid.edges[b], grid.edges[b + 1U], n_new, e_new, rest)) return false;
     out[b] = n_new;
     out[nb + b] = e_new;
@@ -592,9 +617,11 @@ struct CellOutcome {
         if (a > 0.0) return e > 0U ? phi * drift(e - 1U, axis, energy) : 0.0;
         return e < nb ? phi * drift(e, axis, energy) : 0.0;
       };
-      const double fn = in[(2U + axis) * nb + b] + dt * (edge_flux(b, false) - edge_flux(b + 1U, false));
-      const double fe = in[(5U + axis) * nb + b] +
-                        dt * (edge_flux(b, true) - edge_flux(b + 1U, true) + work[b] * drift(b, axis, true));
+      const double fn = empty ? dt * (up * edge_flux(b, false) - (1.0 - up) * edge_flux(b + 1U, false))
+                              : in[(2U + axis) * nb + b] + dt * (edge_flux(b, false) - edge_flux(b + 1U, false));
+      const double fe = empty ? dt * (up * edge_flux(b, true) - (1.0 - up) * edge_flux(b + 1U, true))
+                              : in[(5U + axis) * nb + b] + dt * (edge_flux(b, true) - edge_flux(b + 1U, true) +
+                                                                 work[b] * drift(b, axis, true));
       if (!std::isfinite(fn) || !std::isfinite(fe)) return false;
       out[(2U + axis) * nb + b] = fn;
       out[(5U + axis) * nb + b] = fe;

@@ -270,7 +270,9 @@ void testResonantLymanAlpha() {
   const auto geometry = cosmosim::lightcone::LeafGeometry::uniformGrid({4, 4, 4}, {0, 0, 0}, {1, 1, 1},
                                                                      cosmosim::lightcone::RayBoundary::kOpen);
   const std::size_t cells = geometry.cellCount();
-  std::vector<double> n_hi(cells, 1.0), temp(cells, 1.0e4), zero(cells, 0.0), dust(cells, 1.0e-16);
+  // sigma_0(1e4 K) = 5.9e-18 m^2 and 1e16 m per unit length: n_HI = 1e3 m^-3
+  // gives a line-centre depth of about 30 from the centre to a face.
+  std::vector<double> n_hi(cells, 1.0e3), temp(cells, 1.0e4), zero(cells, 0.0), dust(cells, 1.0e-16);
   o::ResonantMedium medium{n_hi, temp, zero, zero, zero, dust, 1.0e16, 0.0};
   o::ResonantSettings settings;
   settings.packets = 2000;
@@ -354,8 +356,11 @@ void testForestEnsembleEstimator() {
   const auto ba = run_order({saturated, dim, bright});
   CHUI_REQUIRE(closeRel(ab.mean_flux, (0.9 + 0.3 + 0.0) / 3.0, 1.0e-12));
   CHUI_REQUIRE(ab.power_defined && ba.power_defined);
+  // Modes above m = 1 are analytically zero (round-off power), so the
+  // permutation tolerance is relative to the peak power of the spectrum.
+  const double peak = *std::max_element(ab.power_m_per_s.begin(), ab.power_m_per_s.end());
   for (std::size_t m = 0; m < ab.power_m_per_s.size(); ++m) {
-    CHUI_REQUIRE(closeRel(ab.power_m_per_s[m], ba.power_m_per_s[m], 1.0e-12));
+    CHUI_REQUIRE(std::abs(ab.power_m_per_s[m] - ba.power_m_per_s[m]) <= 1.0e-12 * peak);
   }
   // Common mean: the m = 1 mode of each skewer has amplitude 0.05/<F>; the
   // per-skewer statistic would instead weight 0.05/0.9 and 0.05/0.3.

@@ -44,7 +44,10 @@ void injectCosmicRays(CrSpectralState& state, std::size_t cell, double energy, c
   for (std::size_t b = 0; b < nb; ++b) {
     const double lo = std::max(grid.edges[b], spec.p_min);
     const double hi = std::min(grid.edges[b + 1U], spec.p_max);
-    if (!(hi > lo)) continue;
+    // An overlap of a few ulps is a round-off artifact of a spectrum limit
+    // that coincides with a grid edge: its N and E are pure cancellation
+    // noise and would store an unrealizable moment pair.
+    if (!(hi > lo * (1.0 + 1.0e-12))) continue;
     // f = (p / lo)^-alpha * lo^-alpha (unit normalization p^-alpha).
     const double f0 = std::pow(lo, -spec.alpha);
     raw_n[b] = powerLawNumber(lo, hi, spec.alpha, f0);

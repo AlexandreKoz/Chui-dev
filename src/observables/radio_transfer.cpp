@@ -292,7 +292,10 @@ double synchrotronPowerLawEmissivity(double c_m3, double p, double nu, double b,
 double synchrotronPowerLawAbsorption(double c_m3, double p, double nu, double b, double sin_alpha) {
   const double c_cgs = c_m3 * 1.0e-6;
   const double bs = b * 1.0e4 * sin_alpha;
-  const double alpha = std::sqrt(3.0) * std::pow(k_q_esu, 3) / (8.0 * k::k_pi * k_me_cgs) *
+  // Rybicki & Lightman (1979) eq. 6.53 is written for N(E) = C_E E^-p, while
+  // c_m3 normalizes N(gamma) = C gamma^-p: C_E = C (m_e c^2)^(p-1).
+  const double energy_normalization = std::pow(k_me_cgs * k_c_cgs * k_c_cgs, p - 1.0);
+  const double alpha = energy_normalization * std::sqrt(3.0) * std::pow(k_q_esu, 3) / (8.0 * k::k_pi * k_me_cgs) *
                        std::pow(3.0 * k_q_esu / (2.0 * k::k_pi * std::pow(k_me_cgs, 3) * std::pow(k_c_cgs, 5)), p / 2.0) *
                        c_cgs * std::pow(bs, (p + 2.0) / 2.0) * std::tgamma((3.0 * p + 2.0) / 12.0) *
                        std::tgamma((3.0 * p + 22.0) / 12.0) * std::pow(nu, -(p + 4.0) / 2.0);

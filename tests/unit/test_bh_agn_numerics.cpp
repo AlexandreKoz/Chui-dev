@@ -103,10 +103,11 @@ void testSupplyClosures() {
 }
 
 void testFrictionLimits() {
-  // Small-X series continuity with the closed form.
-  const double a = p::chandrasekharBracket(0.0499999);
-  const double b = p::chandrasekharBracket(0.0500001);
-  CHUI_REQUIRE(close(a, b, 1.0e-5));
+  // Small-X series continuity with the closed form. The bracket scales as
+  // X^3, so X^3 is divided out (1.2e-5 of genuine variation over the gap).
+  const double a = p::chandrasekharBracket(0.0499999) / std::pow(0.0499999, 3);
+  const double b = p::chandrasekharBracket(0.0500001) / std::pow(0.0500001, 3);
+  CHUI_REQUIRE(close(a, b, 1.0e-7));
   CHUI_REQUIRE(p::chandrasekharBracket(0.0) == 0.0);
   CHUI_REQUIRE(close(p::chandrasekharBracket(30.0), 1.0, 1.0e-12));
   // Resolved strong-scattering radius: zero correction.
