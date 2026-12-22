@@ -32,6 +32,16 @@ Fixtures were corrected where they violated a production contract (leaf tiling, 
 thermodynamic state, MP02 leaf size, checkpoint cadence, convergence reference). Remaining failures are listed in
 `docs/repair_open_issues.md`.
 
+**Evidence.** Every configure preset was built and its complete ctest suite run (OpenMPI, GCC 13, no GPU):
+- 0 failures: `base`, `cpu-only-debug`, `cpu-only-release{,-native,-lto,-native-lto}`, `hdf5-{debug,release}`,
+  `pm-hdf5-fftw-debug`, `python-debug`, `mpi-release`, `cuda-{debug,release}`. `cpu-debug` aliases `cpu-only-debug`.
+- 6 failures, the box-size contract tests: `mpi-hdf5-fftw-debug`, `mpi-serial-hdf5-fftw-debug`,
+  `mpi-hdf5-fftw-release{,-native,-lto,-native-lto}`, `mpi-cuda-hdf5-fftw-debug`.
+- `asan-debug`: no sanitizer report; its one real failure (the installed-package consumer lacked the sanitizer
+  link flags) was fixed and that test rerun alone, not the whole suite.
+- LTO and release builds emit GCC 13 `-Wstringop-overflow` diagnostics inside `std::vector` growth. ASan does not
+  reproduce them; they are treated as false positives.
+
 **Reproducibility impact.** Results change for runs that use the physics above. Multi-rank migration runs that
 previously aborted now proceed. FFTW-less forces change at round-off level.
 
