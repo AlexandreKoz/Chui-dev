@@ -146,6 +146,16 @@ writer never deletes the previous valid checkpoint before publishing its replace
 Same-world-size rank-local restart remains the documented distributed continuation topology;
 science snapshot topology is independent and may be multifile.
 
+### Restart set declaration and marker (MHD Pass 20C)
+
+Multi-rank restart files add `restart_set.*` lines to the provenance `derived_runtime_state` and are accepted only with
+the sidecar `<restart_stem>_<step>.complete` (`schema=chui_restart_set_v1`). Datasets, schema versions (v25-v28) and
+serial files are unchanged. Contract: `docs/restart_checkpointing.md`, "Set acceptance of multi-rank checkpoints".
+
+Science snapshots: `chui_science_snapshot_v7` is unchanged. Runtime verification now expects the v7 identity for a
+magnetized run (it expected v6 and refused every such snapshot), and particle/gas chunk staging is at most 8 MiB per
+rank.
+
 ## H1 workflow force-cache restart note
 
 Restart schema v20 added `/gravity_force_cache`, containing the particle and gas-cell acceleration triplets consumed by the next KDK pre-kick, plus the persisted `IntegratorState::pm_refresh_enabled` policy bit. Schema v21 retains that contract. The ReferenceWorkflow writes a valid cache only at a restart-safe completed boundary and verifies it on read. Direct low-level checkpoint callers may write an explicitly invalid/empty cache, but those artifacts do not constitute exact `ReferenceWorkflow` continuation proof.

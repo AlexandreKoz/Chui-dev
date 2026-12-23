@@ -675,6 +675,7 @@ add_library(cosmosim_io STATIC
   src/io/collective_hdf5_protocol.cpp
   src/io/snapshot_hdf5.cpp
   src/io/restart_checkpoint.cpp
+  src/io/restart_set.cpp
   src/io/mhd_restart_state.cpp)
 add_library(cosmosim_analysis STATIC
   src/analysis/diagnostics.cpp
@@ -810,6 +811,7 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/gravity_force_endpoint.cpp
   src/workflows/migration_balance_runtime.cpp
   src/workflows/output_restart_runtime.cpp
+  src/workflows/internal/restart_set_commit.cpp
   src/workflows/particle_ghost_runtime.cpp
   src/workflows/reference_runtime_composition.cpp
   src/workflows/restart_verification.cpp
@@ -1199,6 +1201,21 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_collective_regrid_transaction_mpi_np${chui_regrid_np}
         PROPERTIES LABELS "extended_physics;mpi;distributed;amr;integration")
     endforeach()
+    # Pass 20C (R20-07): magnetized v7/v26 through the production output
+    # caller and set-level restart admission.
+    if(COSMOSIM_ENABLE_HDF5)
+      add_executable(test_integration_mhd_output_set_mpi tests/integration/test_mhd_output_set_mpi.cpp)
+      target_include_directories(test_integration_mhd_output_set_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+      target_link_libraries(test_integration_mhd_output_set_mpi PRIVATE cosmosim_all)
+      foreach(chui_output_np IN ITEMS 1 2 4)
+        add_test(
+          NAME integration_mhd_output_set_mpi_np${chui_output_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_output_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_mhd_output_set_mpi> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(integration_mhd_output_set_mpi_np${chui_output_np}
+          PROPERTIES LABELS "mhd;mpi;io;integration")
+      endforeach()
+    endif()
     # Pass 09 (M07-03, NOT RUN): collective single-file /MHD/FaceFlux.
     if(COSMOSIM_HDF5_PARALLEL)
       add_executable(test_integration_mhd_face_flux_collective_mpi

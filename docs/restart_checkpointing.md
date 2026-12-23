@@ -175,6 +175,52 @@ Finalization uses a direct rename of the temp artifact (no pre-remove step), so 
 restart path is never explicitly deleted before replacement. This preserves atomic replace
 behavior on filesystems where `rename` is atomic.
 
+## Set acceptance of multi-rank checkpoints (`chui_restart_set_v1`, MHD Pass 20C)
+
+A run with more than one rank writes one file per rank. Those files are one checkpoint only if the **set** was
+accepted. The order, collective over all ranks, is:
+
+1. **Preflight.** Rank 0 refuses if the step's marker already exists (an accepted set is never overwritten). Every rank
+   refuses if a complete checkpoint without a set declaration already has its final name.
+2. **Stage and verify.** Each rank writes `<final>.staged`, closes it and stream-verifies it against the live payload.
+   A mismatch stops the checkpoint; nothing takes a final name.
+3. **Agree.** The ranks exchange member size, payload SHA-256, epoch, schema and configuration hash. There must be
+   exactly one member per world rank with one common identity.
+4. **Publish members.** Each staged file is renamed to its final name.
+5. **Publish the marker.** Rank 0 transactionally writes `<shared run directory>/<restart_stem>_<step>.complete`. This
+   is the single commit point. Multi-file rename is not atomic and is not claimed to be.
+6. **Accept.** Every rank checks its member against the marker the way a restart does.
+
+A failure on any rank before step 6 completes removes only that attempt's files (marker first) and throws on every rank;
+earlier accepted sets are untouched and the same runtime may retry. A terminal communicator fault removes only the local
+staged file and votes no further. A process death can leave staged or member files without a marker; they are not a
+checkpoint.
+
+Each member declares its set inside the integrity-protected `provenance.derived_runtime_state` (lines
+`restart_set.contract`, `generation_id`, `member_count`, `member_index`, `marker`). No HDF5 schema version changes.
+The marker is `key=value` text ending in `set_digest_sha256`; member paths are relative to the marker, and each member
+names the marker relative to itself, so a run tree can be moved as a whole.
+
+`readRestartCheckpointHdf5` refuses a declaring member unless its marker is intact and agrees with it
+(`RESTART_SET_NOT_ACCEPTED`, `RESTART_SET_INCOMPLETE`, `RESTART_SET_MISMATCH`, `RESTART_SET_MALFORMED`): every listed
+member must exist with its listed size, and the file being read must be the listed member with the listed payload
+digest. Another member's payload is verified by the rank that reads it. On success `RestartReadResult::restart_set`
+holds the receipt. Resume validation then requires all ranks to hold the same set digest, their own member index and
+`member_count == world size`, or none to hold a receipt. `RestartReadPolicy::require_accepted_set = false` reads an
+unaccepted member for inspection only; it carries no receipt and must not be resumed from.
+
+Compatibility and limits:
+
+- Serial checkpoints are unchanged (no declaration, no marker, same-step overwrite allowed). The file is now staged and
+  verified before it replaces the previous one.
+- Multi-rank checkpoints written before this contract have no declaration and keep their previous admission. Older
+  executables ignore the declaration, so they cannot enforce it.
+- All members must be on a filesystem that every rank can read, under the shared run directory's layout. Node-local
+  checkpoint storage now fails at acceptance.
+- A resumed run that reaches a step whose accepted set already exists in the same directory stops with an explicit
+  refusal. Use a new run directory or remove the marker deliberately.
+- There is no automatic discovery of the newest accepted set; the caller still names the member files.
+
 ## Integrity and provenance
 
 - `restartPayloadIntegrityHash` hashes state+integrator+scheduler+config text/hash+provenance and first validates that derived particle `time_bin` mirrors match scheduler `bin_index` authority. For gas cells with a local parent particle, derived cell `time_bin` mirrors are validated through the parent scheduler entry; parentless gas-cell time-bin mirrors remain cell-local diagnostics until a future cell scheduler authority is introduced. Restart validation also requires hydro patch descriptors to cover every gas-cell row exactly once and requires each cell's `patch_index` to agree with the serialized patch range. H1 Cartesian CFL metadata remains derived from persistent cell centers/config and is not serialized as a scratch cache.

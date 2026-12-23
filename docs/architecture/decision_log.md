@@ -1597,3 +1597,16 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
   checks; charging the whole migration plan to the communication cap (it would refuse realistic sizes).
 * Public interface: additive, see `docs/architecture/chui_mhd_implementation_pass20b_status.md` §5. No schema or
   configuration change.
+
+## 2026-12-23 — ADR-RESTART-SET-001: a marker, not file names, makes a multi-rank checkpoint
+
+Context: each rank renamed its restart file to the final name before the world had agreed, so a failure on one rank left
+a partial set that readers accepted member by member.
+
+Decision: members are staged and verified, then published, and rank 0 writes one completion marker as the commit point.
+Each member declares the set inside its integrity-protected provenance text, so no HDF5 schema version changes. Readers
+refuse a declaring member without a matching marker. An accepted set is never overwritten.
+
+Consequences: multi-rank checkpoints need a filesystem shared by all ranks. Serial and earlier files are unchanged.
+Older executables cannot enforce the rule. The I/O module owns the contract (`cosmosim/io/restart_set.hpp`); the
+collective ordering is workflow-internal (`src/workflows/internal/restart_set_commit.*`). No new dependency direction.

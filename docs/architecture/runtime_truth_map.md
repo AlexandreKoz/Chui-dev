@@ -495,6 +495,10 @@ This document is a code-first runtime-state ownership audit. It was compiled fro
 
 - Authoritative restart payload: `RestartWritePayload` (state + integrator + scheduler + provenance + normalized config + distributed gravity state).
 - On-disk groups: `/state`, `/integrator`, `/scheduler`, `/distributed_gravity`, plus root hash/schema attributes.
+- Multi-rank checkpoint existence (MHD Pass 20C): the set marker `<restart_stem>_<step>.complete` is the one authority
+  that the rank files form a checkpoint. The `restart_set.*` provenance lines are the member's claim, never acceptance.
+  Written only by `workflows::internal::commitRestartCheckpoint`; never overwritten; checked by the reader
+  (`io::verifyRestartSetMember`) and by resume validation. `RestartReadResult::restart_set` is a transient receipt.
 
 ### Mutation paths
 

@@ -33,8 +33,12 @@ namespace cosmosim::workflows::internal {
   const auto fail = [](std::string detail) {
     return SnapshotRoundtripVerification{.ok = false, .detail = std::move(detail)};
   };
-  if (restored.report.schema_name != io::gadgetArepoSchemaMap().schema_name ||
-      restored.report.schema_version != io::gadgetArepoSchemaMap().schema_version) {
+  // A magnetized run writes chui_science_snapshot_v7 (Pass 20C): expecting the
+  // non-magnetic identity here refused every production MHD snapshot.
+  if (restored.report.schema_name != (config.mhd.enabled ? io::k_science_snapshot_mhd_schema_name
+                                                         : io::gadgetArepoSchemaMap().schema_name) ||
+      restored.report.schema_version != (config.mhd.enabled ? io::k_science_snapshot_mhd_schema_version
+                                                            : io::gadgetArepoSchemaMap().schema_version)) {
     return fail("snapshot schema identity mismatch");
   }
   if (restored.report.file_kind != io::sharedIoContractNames().science_snapshot_file_kind ||

@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/build_config.hpp"
@@ -37,6 +38,7 @@
 #include "cosmosim/io/snapshot_hdf5.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "workflows/internal/output_verification.hpp"
+#include "workflows/internal/restart_set_commit.hpp"
 
 namespace cosmosim::workflows::internal {
 namespace {
@@ -721,8 +723,10 @@ bool maybeWriteOutputs(
               std::abs(lhs - rhs) <= 32.0 * std::numeric_limits<double>::epsilon() * scale;
         };
         std::string mismatch;
-        if (member.schema_name != io::gadgetArepoSchemaMap().schema_name ||
-            member.schema_version != io::gadgetArepoSchemaMap().schema_version) {
+        if (member.schema_name != (config.mhd.enabled ? io::k_science_snapshot_mhd_schema_name
+                                                      : io::gadgetArepoSchemaMap().schema_name) ||
+            member.schema_version != (config.mhd.enabled ? io::k_science_snapshot_mhd_schema_version
+                                                         : io::gadgetArepoSchemaMap().schema_version)) {
           mismatch = "schema identity";
         } else if (member.file_kind != io::sharedIoContractNames().science_snapshot_file_kind) {
           mismatch = "file kind";
@@ -953,23 +957,22 @@ bool maybeWriteOutputs(
         restart_payload.distributed_gravity_state.long_range_restart_policy;
 
     report.restart_path = report.run_directory / formatIndexedRankedFileStem(config.output.restart_stem, integrator_state.step_index, gravity_state.runtimeTopology().world_size, gravity_state.runtimeTopology().world_rank);
-    std::optional<io::RestartVerificationResult> restart_verification_result;
-    std::exception_ptr restart_io_failure;
-    try {
-      io::writeRestartCheckpointHdf5(
-          report.restart_path, restart_payload,
-          io::RestartWritePolicy{.memory_governor = services.memory_governor});
-      report.restart_roundtrip_executed = true;
-      restart_verification_result.emplace(io::verifyRestartCheckpointHdf5(
-          report.restart_path, restart_payload,
-          io::RestartVerificationPolicy{.memory_governor = services.memory_governor}));
-    } catch (...) {
-      restart_io_failure = std::current_exception();
-    }
-    FailureCoordinator(services).rethrowCollectiveFailure(
-        restart_io_failure, "restart checkpoint write/streaming verification");
-    const io::RestartVerificationResult& restart_verification =
-        *restart_verification_result;
+    // Pass 20C (R20-07): no rank's file takes its final name before every
+    // rank's staged file verified, and a multi-rank set is a checkpoint only
+    // once its marker is published.
+    const RestartCommitResult commit = commitRestartCheckpoint(RestartCommitRequest{
+        .services = services,
+        .member_path = report.restart_path,
+        .shared_run_directory =
+            report.shared_run_directory.empty() ? report.run_directory : report.shared_run_directory,
+        .marker_filename = std::string(config.output.restart_stem) + "_" +
+            formatThreeDigitIndex(integrator_state.step_index) + ".complete",
+        .payload = restart_payload,
+        .world_size = gravity_state.runtimeTopology().world_size,
+        .world_rank = gravity_state.runtimeTopology().world_rank,
+    });
+    report.restart_roundtrip_executed = true;
+    const io::RestartVerificationResult& restart_verification = commit.verification;
     const auto compatibility = parallel::evaluateDistributedRestartCompatibility(
         restart_payload.distributed_gravity_state,
         gravity_state.runtimeTopology());
@@ -1000,6 +1003,7 @@ bool maybeWriteOutputs(
                     {"restart_schema_version",
                      std::to_string(
                          io::restartWriteSchemaFor(config.mhd.enabled, state.radiation.initialized()).version)},
+                    {"set_marker", commit.set_marker_path.string()},
                     {"boundary_kind", std::string(core::stepBoundaryKindName(integrator_state.last_completed_boundary_kind))},
                     {"scheduler_current_tick", std::to_string(scheduler.currentTick())},
                     {"scheduler_max_bin", std::to_string(scheduler.maxBin())},
@@ -1189,6 +1193,39 @@ void validateRestartResumeTopologyOrThrowImpl(
       }
     }
   }
+  // Pass 20C (R20-07): the ranks resume from one accepted set, each from its
+  // own member. Files without a set receipt (serial, or written before the
+  // set contract) keep their previous admission, but never mixed with members.
+  if (mpi_context.isEnabled() && mpi_context.worldSize() > 1) {
+    const std::uint64_t has_set = restart.restart_set.has_value() ? 1U : 0U;
+    const std::uint64_t any_set = mpi_context.allreduceMaxUint64(has_set);
+    const std::uint64_t any_without = mpi_context.allreduceMaxUint64(1U - has_set);
+    if (any_set != 0U && any_without != 0U) {
+      throw std::runtime_error(
+          "RESTART_SET_MISMATCH: some ranks read a member of an accepted checkpoint set and others did not");
+    }
+    if (any_set != 0U) {
+      std::vector<std::uint8_t> local_digest;
+      std::vector<std::uint8_t> root_digest;
+      std::exception_ptr failure;
+      try {
+        local_digest.assign(restart.restart_set->set_digest_hex.begin(), restart.restart_set->set_digest_hex.end());
+        if (mpi_context.isRoot()) root_digest = local_digest;
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      mpi_context.rethrowCollectivePreparationFailure(failure, "restart set digest preparation");
+      root_digest = mpi_context.broadcastBytesFromRoot(root_digest, 0);
+      const bool mismatch = local_digest != root_digest ||
+          restart.restart_set->member_count != static_cast<std::uint32_t>(mpi_context.worldSize()) ||
+          restart.restart_set->member_index != static_cast<std::uint32_t>(mpi_context.worldRank());
+      if (mpi_context.allreduceMaxUint64(mismatch ? 1U : 0U) != 0U) {
+        throw std::runtime_error(
+            "RESTART_SET_MISMATCH: ranks hold members of different sets, a duplicated member or a set of "
+            "another world size");
+      }
+    }
+  }
   (void)io::restartConfigurationCompatibilityRecord(restart, frozen_config);
   const core::CudaRuntimeInfo cuda_runtime = core::queryCudaRuntime();
   const parallel::DistributedExecutionTopology runtime_topology =
@@ -1247,6 +1284,26 @@ void validateRestartResumeTopologyOrThrow(
     const parallel::MpiContext& mpi_context) {
   validateRestartResumeTopologyOrThrowImpl(
       restart, config, frozen_config, mpi_context);
+}
+
+bool writeRuntimeOutputs(
+    const core::FrozenConfig& frozen_config,
+    const core::SimulationState& state,
+    const core::IntegratorState& integrator_state,
+    const core::HierarchicalTimeBinScheduler& scheduler,
+    const core::HierarchicalTimeBinScheduler& gas_cell_scheduler,
+    const workflows::GravityRestartStateProvider& gravity_state,
+    const workflows::AnalysisRuntime& analysis_state,
+    const workflows::RuntimeServices& services,
+    ReferenceWorkflowReport& report,
+    core::ProfilerSession& profiler,
+    bool snapshot_due,
+    bool checkpoint_due,
+    std::uint64_t snapshot_interval_steps) {
+  return maybeWriteOutputs(
+      frozen_config, frozen_config.config, state, integrator_state, scheduler, gas_cell_scheduler, gravity_state,
+      analysis_state, services, report, profiler, true, snapshot_due, checkpoint_due, snapshot_interval_steps,
+      integrator_state.step_index + snapshot_interval_steps, 0.0, 0.0, 0.0);
 }
 
 PendingOutputBoundary initializeOutputCadence(

@@ -5543,7 +5543,34 @@ RestartReadResult readRestartCheckpointHdf5(
     (void)result.state.compactHomogeneousDmoMetadata(restored_local_rank);
   }
 
+  // Pass 20C (R20-07): a verified rank file of a distributed set is a
+  // checkpoint only if its set was accepted.
+  if (policy.require_accepted_set) {
+    if (const auto declaration = parseRestartSetDeclaration(result.provenance.derived_runtime_state)) {
+      result.restart_set = verifyRestartSetMember(
+          input_path, *declaration, result.payload_integrity_sha256_hex, schema_name, schema_version,
+          result.normalized_config_hash_hex, result.integrator_state.step_index);
+    }
+  }
+
   return result;
+#endif
+}
+
+std::optional<RestartSetDeclaration> inspectRestartSetDeclaration(const std::filesystem::path& input_path) {
+#if !COSMOSIM_ENABLE_HDF5
+  (void)input_path;
+  throw std::runtime_error("restart checkpoint requires COSMOSIM_ENABLE_HDF5=ON");
+#else
+  Hdf5Handle file(H5Fopen(input_path.string().c_str(), H5F_ACC_RDONLY, H5P_DEFAULT));
+  if (!file.valid()) {
+    throw std::runtime_error("failed to open restart checkpoint: " + input_path.string());
+  }
+  validateFileKindAttribute(
+      file.get(), sharedIoContractNames().restart_checkpoint_file_kind, "restart set inspection");
+  const core::ProvenanceRecord provenance = core::deserializeProvenanceRecord(readStringDataset(
+      file.get(), std::string(sharedIoContractNames().provenance_record_dataset)));
+  return parseRestartSetDeclaration(provenance.derived_runtime_state);
 #endif
 }
 

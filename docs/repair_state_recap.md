@@ -1,5 +1,19 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-23 — MHD Pass 20C: restart set as a transaction, magnetized writer through the runtime (BUILT AND RUN, focused)
+
+Audit finding R20-07. Ledger: `docs/architecture/chui_mhd_implementation_pass20c_status.md`.
+
+- **Restart sets.** A multi-rank checkpoint is accepted only through its completion marker (`chui_restart_set_v1`).
+- **Fixed (pre-existing).** The runtime refused every magnetized science snapshot at verification (expected v6, wrote
+  v7), under both full and structural verification.
+- **Fixed (pre-existing).** Chunk staging could exceed 8 MiB per rank for wide rows.
+- **Behaviour change.** Multi-rank checkpoints need a shared filesystem and refuse to overwrite an accepted step.
+- **Reproducibility.** Multi-rank restart provenance gains `restart_set.*` lines and a marker file. State bytes and
+  schema versions are unchanged.
+- **Open.** Evolving table run and restart (21A/21B); no newest-set discovery; production readback does not compare
+  magnetic lanes.
+
 ## 2026-12-23 — MHD Pass 20B: bounded magnetized migration, one communication cap, streamed composition donors (BUILT AND RUN, focused)
 
 Audit findings R20-04 and R20-06. Ledger: `docs/architecture/chui_mhd_implementation_pass20b_status.md`.

@@ -169,9 +169,13 @@ struct Fixture {
   }
 };
 
+// Pass 20C: the alias-link fault cases write the hard-linked PartType aliases.
+bool g_write_alias_groups = false;
+
 cosmosim::io::SnapshotIoPolicy collectivePolicy() {
   cosmosim::io::SnapshotIoPolicy policy;
   policy.caller_managed_publication = true;
+  policy.write_particle_type_alias_groups = g_write_alias_groups;
   return policy;
 }
 
@@ -393,27 +397,52 @@ int runFixture(int rank, int size) {
     CHUI_REQUIRE(allRanks(governorIdle(tight)));
   }
 
-  // ---- 5. simulated post-call divergence: typed terminal fault (last).
-  if (size > 1) {
-    const std::string spec = "divergence_snapshot_attribute_create:" + std::to_string(size - 1);
+  // ---- 5. hard-link preparation fault (alias groups written).
+  g_write_alias_groups = true;
+  writeAndVerify(fx, fx.directory / "snap_alias.hdf5.partial", "gen_alias", &governor);
+  for (const int fault_rank : fault_ranks) {
+    const std::string spec = "snapshot_link_preparation:" + std::to_string(fault_rank);
     CHUI_REQUIRE(::setenv("COSMOSIM_MPI_TEST_FAULT", spec.c_str(), 1) == 0);
-    bool typed = false;
-    std::string message;
-    try {
-      writeAndVerify(fx, fx.directory / "snap_divergence.hdf5.partial", "gen_divergence", &governor);
-    } catch (const cosmosim::io::internal::CollectiveHdf5DivergenceFault& error) {
-      typed = true;
-      message = error.what();
-    } catch (const std::exception& error) {
-      message = error.what();
-    }
+    const FaultOutcome outcome = attemptWrite(
+        fx, fx.directory / ("snap_link_fault_" + std::to_string(fault_rank) + ".hdf5.partial"), "gen_link", &governor);
     CHUI_REQUIRE(::unsetenv("COSMOSIM_MPI_TEST_FAULT") == 0);
-    if (rank == 0) std::cerr << "[divergence] " << message.substr(0, 160) << '\n';
-    CHUI_REQUIRE(allRanks(typed));
-    CHUI_REQUIRE(allRanks(message.find("COLLECTIVE_HDF5_DIVERGED") != std::string::npos));
+    CHUI_REQUIRE(allRanks(outcome.threw));
+    CHUI_REQUIRE(allRanks(!outcome.terminal));
     CHUI_REQUIRE(allRanks(governorIdle(governor)));
-    CHUI_REQUIRE(allRanks(!cosmosim::io::internal::collectiveHdf5HandlesAbandoned()));
+    writeAndVerify(fx, fx.directory / ("snap_link_retry_" + std::to_string(fault_rank) + ".hdf5.partial"),
+                   "gen_link_retry", &governor);
   }
+
+  // ---- 6. simulated post-call divergence on every kind of matched call:
+  // typed terminal fault. The real calls succeeded, so the same process can
+  // run the next case (handles of a diverged write are deliberately leaked).
+  if (size > 1) {
+    const std::vector<std::string> calls = {
+        "snapshot_attribute_create", "snapshot_dataset_create", "snapshot_link_create",
+        "snapshot_file_flush", "snapshot_file_close",
+    };
+    for (const std::string& call : calls) {
+      const std::string spec = "divergence_" + call + ":" + std::to_string(size - 1);
+      CHUI_REQUIRE(::setenv("COSMOSIM_MPI_TEST_FAULT", spec.c_str(), 1) == 0);
+      bool typed = false;
+      std::string message;
+      try {
+        writeAndVerify(fx, fx.directory / ("snap_" + call + ".hdf5.partial"), "gen_divergence", &governor);
+      } catch (const cosmosim::io::internal::CollectiveHdf5DivergenceFault& error) {
+        typed = true;
+        message = error.what();
+      } catch (const std::exception& error) {
+        message = error.what();
+      }
+      CHUI_REQUIRE(::unsetenv("COSMOSIM_MPI_TEST_FAULT") == 0);
+      if (rank == 0) std::cerr << "[divergence] " << call << ": " << message.substr(0, 160) << '\n';
+      CHUI_REQUIRE(allRanks(typed));
+      CHUI_REQUIRE(allRanks(message.find("COLLECTIVE_HDF5_DIVERGED") != std::string::npos));
+      CHUI_REQUIRE(allRanks(governorIdle(governor)));
+      CHUI_REQUIRE(allRanks(!cosmosim::io::internal::collectiveHdf5HandlesAbandoned()));
+    }
+  }
+  g_write_alias_groups = false;
   MPI_Barrier(MPI_COMM_WORLD);
   return 0;
 }

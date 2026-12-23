@@ -1,3 +1,12 @@
+## 2026-12-23 — MHD Pass 20C: remaining items (OPEN / NOT_RUN)
+
+See `docs/architecture/chui_mhd_implementation_pass20c_status.md` §7.
+- **OPEN (21A/21B).** The magnetized I/O evidence uses a hand-built admissible state; no MHD interval, evolving table
+  run or continued evolution after restart.
+- **OPEN.** Runtime snapshot verification does not compare `/MHD/FaceFlux` or the derived field with the live lanes.
+- **OPEN.** No automatic discovery of the newest accepted restart set.
+- **NOT_RUN.** A terminal communicator fault inside the restart commit; process death; a node-local filesystem.
+
 ## 2026-12-23 — MHD Pass 20A: remaining items (OPEN / BLOCKED)
 
 See `docs/architecture/chui_mhd_implementation_pass20a_status.md` §6.
