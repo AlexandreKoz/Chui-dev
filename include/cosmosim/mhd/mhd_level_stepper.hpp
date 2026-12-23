@@ -106,6 +106,10 @@ class MhdHaloTransport {
   // after an identical collective sequence, so the next collective stays
   // matched. Consumer side effects of a failed exchange are the caller's to
   // discard (they must only touch candidate/staging storage).
+  // Pass 20A (R20-02): a failure of the communicator itself is reported, by
+  // this call and by every reduction below, as core::TerminalCommunicatorFault.
+  // The stepper rethrows that type unchanged and never enters a further vote,
+  // exchange or retry for it (it still restores its local rollback image).
   virtual std::uint64_t exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
                                  const MhdStreamingExchangeLimits& limits,
                                  const MhdFragmentConsumer& consumer) = 0;
@@ -244,6 +248,15 @@ struct MhdLevelAdvanceOptions {
   // publish authoritative state and must make every failure collective
   // (a throw rejects the attempt with exact rollback on every rank).
   std::function<void()> post_ideal_stage{};
+  // Pass 20A (R20-03): COLLECTIVE hook entered by every rank inside each
+  // attempt after the accepted-state validation and end-of-interval budget
+  // and immediately BEFORE acceptance. It reads the candidate gas/faces and
+  // the accepted-interval integrals; it is the owner's last opportunity to
+  // refuse (normative divergence, publication admissibility, prepared
+  // composition). A throw on any rank rejects the attempt on every rank with
+  // the exact face/gas rollback. It must not publish authoritative state:
+  // the owner publishes after advance() returns accepted, without failing.
+  std::function<void()> pre_accept_stage{};
 };
 
 // Pass 05 (M03-02): what lies on the other side of one boundary face of a

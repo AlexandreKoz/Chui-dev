@@ -1,0 +1,198 @@
+// Pass 20A (R20-03): the derived mean-molecular-weight cache and the
+// temperature mirror are pure functions of the committed composition lanes.
+//
+//  * every GasThermodynamicRefreshPolicy with a mu closure re-derives mu
+//    BEFORE T for exactly the rows it refreshes;
+//  * rows recreated by migration (packRow/unpackRow) or by a restart (module
+//    sidecar round trip) have an unknown mu; the cache guard re-derives the
+//    bitwise pre-event mu and T, once per layout event, and leaves valid rows
+//    and rows without a lane closure untouched;
+//  * the metal mirror and the authoritative lanes are never written.
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <vector>
+
+#include "../support/test_require.hpp"
+#include "cosmosim/core/config.hpp"
+#include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
+#include "cosmosim/physics/composition_particle_closure.hpp"
+#include "workflows/internal/gas_composition_cache.hpp"
+
+namespace {
+
+namespace core = cosmosim::core;
+namespace hydro = cosmosim::hydro;
+namespace ph = cosmosim::physics;
+using ph::ChemicalElement;
+using ph::ChemicalSpecies;
+
+constexpr double k_factor = 1.0e4;  // K per code specific energy at the reference mu
+
+core::PhysicsConfig physicsFor(core::ThermochemistryBackendMode backend) {
+  core::PhysicsConfig physics{};
+  physics.thermochemistry_backend = backend;
+  return physics;
+}
+
+// Row r: hydrogen with ionized fraction r / rows, plus helium.
+core::SimulationState makeState(std::uint32_t rows, const core::PhysicsConfig& physics) {
+  core::SimulationState state;
+  state.resizeCells(rows);
+  std::vector<core::GasCellIdentityRecord> records;
+  for (std::uint32_t row = 0; row < rows; ++row) {
+    state.cells.mass_code[row] = 1.0;
+    state.gas_cells.gas_cell_id[row] = 700U + row;
+    state.gas_cells.density_code[row] = 1.0;
+    state.gas_cells.internal_energy_code[row] = 1.0 + row;
+    records.push_back({.gas_cell_id = 700U + row, .parent_particle_id = std::nullopt,
+                       .owning_patch_id = 1, .local_cell_row = row});
+  }
+  state.gas_cell_identity.assign(std::move(records));
+  const auto layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(physics));
+  ph::enableGasComposition(state, layout, {});
+  auto& sidecar = state.gas_composition;
+  for (std::uint32_t row = 0; row < rows; ++row) {
+    for (std::size_t l = 0; l < sidecar.laneCount(); ++l) sidecar.setValue(l, row, 0.0);
+    sidecar.setValue(layout.elementLane(ChemicalElement::kH), row, 0.75);
+    sidecar.setValue(layout.elementLane(ChemicalElement::kHe), row, 0.25);
+    if (sidecar.descriptor().species_lane_count == 0U) continue;
+    const double ionized = 0.75 * row / rows;
+    sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHII)), row, ionized);
+    sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHI)), row, 0.75 - ionized);
+    sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHeI)), row, 0.25);
+  }
+  return state;
+}
+
+std::vector<double> lanesOf(const core::SimulationState& state) {
+  std::vector<double> values;
+  for (std::size_t row = 0; row < state.gas_composition.rowCount(); ++row) {
+    const std::vector<double> packed = state.gas_composition.packRow(row);
+    values.insert(values.end(), packed.begin(), packed.end());
+  }
+  return values;
+}
+
+hydro::GasThermodynamicRefreshPolicy policyFor(const ph::CompositionParticleClosure* closure) {
+  hydro::GasThermodynamicRefreshPolicy policy{};
+  policy.adiabatic_index = 5.0 / 3.0;
+  policy.temperature_k_per_internal_energy_code = k_factor;
+  policy.mean_molecular_weight = closure;
+  return policy;
+}
+
+// Independent oracle (amu): one particle per nucleus plus free electrons.
+double oracleMu(std::uint32_t row, std::uint32_t rows) {
+  const double h = ph::chemicalSpeciesInfo(ChemicalSpecies::kHI).mass_amu;
+  const double he = ph::chemicalSpeciesInfo(ChemicalSpecies::kHeI).mass_amu;
+  const double ionized = 0.75 * row / rows;
+  return 1.0 / ((0.75 + ionized) / h + 0.25 / he);
+}
+
+double oracleTemperature(double mu_amu, double u) {
+  return k_factor * u * mu_amu * (1.66053906660e-24 / 1.67262192369e-24) /
+      hydro::k_part1_reference_mean_molecular_weight;
+}
+
+bool close(double a, double b) { return std::abs(a - b) <= 1.0e-13 * std::abs(b); }
+
+void testRefreshRederivesMuBeforeTemperature() {
+  constexpr std::uint32_t k_rows = 4U;
+  const core::PhysicsConfig physics = physicsFor(core::ThermochemistryBackendMode::kFixedHybrid);
+  const auto closure = ph::CompositionParticleClosure::makeFromConfig(physics);
+  core::SimulationState state = makeState(k_rows, physics);
+  auto& sidecar = state.gas_composition;
+  for (std::size_t row = 0; row < k_rows; ++row) sidecar.mean_molecular_weight[row] = 7.0;  // stale
+  const std::vector<double> lanes = lanesOf(state);
+  // Without a closure (legacy callers) the cache is taken as it is.
+  (void)hydro::refreshGasThermodynamicCell(state, 1U, policyFor(nullptr));
+  CHUI_REQUIRE(sidecar.mean_molecular_weight[1] == 7.0);
+  CHUI_REQUIRE(close(state.gas_cells.temperature_code[1], oracleTemperature(7.0, 2.0)));
+  // With it: mu and T of the touched rows only.
+  const std::vector<hydro::GasThermodynamicTouch> touched{{.cell_row = 1U, .internal_energy_before_code = 2.0}};
+  (void)hydro::refreshGasThermodynamics(state, touched, policyFor(&closure));
+  CHUI_REQUIRE(close(sidecar.mean_molecular_weight[1], oracleMu(1U, k_rows)));
+  CHUI_REQUIRE(close(state.gas_cells.temperature_code[1], oracleTemperature(oracleMu(1U, k_rows), 2.0)));
+  CHUI_REQUIRE(sidecar.mean_molecular_weight[2] == 7.0);
+  (void)hydro::refreshAllGasThermodynamics(state, policyFor(&closure));
+  for (std::uint32_t row = 0; row < k_rows; ++row) {
+    CHUI_REQUIRE(close(sidecar.mean_molecular_weight[row], oracleMu(row, k_rows)));
+    CHUI_REQUIRE(close(state.gas_cells.temperature_code[row], oracleTemperature(oracleMu(row, k_rows), 1.0 + row)));
+  }
+  CHUI_REQUIRE(lanes == lanesOf(state));
+}
+
+void testLayoutEventsRederiveExactly() {
+  constexpr std::uint32_t k_rows = 5U;
+  const core::PhysicsConfig physics = physicsFor(core::ThermochemistryBackendMode::kFixedHybrid);
+  const auto closure = ph::CompositionParticleClosure::makeFromConfig(physics);
+  core::SimulationState state = makeState(k_rows, physics);
+  (void)hydro::refreshAllGasThermodynamics(state, policyFor(&closure));
+  auto& sidecar = state.gas_composition;
+  const std::vector<double> mu(sidecar.mean_molecular_weight.begin(), sidecar.mean_molecular_weight.end());
+  const std::vector<double> temperature(state.gas_cells.temperature_code.begin(),
+                                        state.gas_cells.temperature_code.end());
+  cosmosim::workflows::internal::GasCompositionCacheGuard guard;
+  auto report = guard.rederiveAfterLayoutEvent(state, closure, k_factor);
+  CHUI_REQUIRE(report.scanned && report.rederived == 0U && report.unresolved == 0U);
+  CHUI_REQUIRE(!guard.rederiveAfterLayoutEvent(state, closure, k_factor).scanned);  // no event, no scan
+  // Migration: a received row is rebuilt from its packed lanes.
+  const std::vector<double> payload = sidecar.packRow(3U);
+  sidecar.unpackRow(3U, payload, 703U);
+  state.gas_cells.temperature_code[3] = -1.0;
+  sidecar.mean_molecular_weight[2] = 5.0;  // a valid cache is not the guard's to change
+  CHUI_REQUIRE(std::isnan(sidecar.mean_molecular_weight[3]));
+  state.bumpCellIndexGeneration();
+  report = guard.rederiveAfterLayoutEvent(state, closure, k_factor);
+  CHUI_REQUIRE(report.scanned && report.rederived == 1U && report.unresolved == 0U);
+  CHUI_REQUIRE(sidecar.mean_molecular_weight[3] == mu[3] && state.gas_cells.temperature_code[3] == temperature[3]);
+  CHUI_REQUIRE(sidecar.mean_molecular_weight[2] == 5.0);
+  sidecar.mean_molecular_weight[2] = mu[2];
+  // Restart: the lanes survive in the module block, the cache does not.
+  ph::packGasCompositionIntoModuleSidecar(state);
+  sidecar = core::GasCompositionSidecar{};
+  CHUI_REQUIRE(!guard.rederiveAfterLayoutEvent(state, closure, k_factor).scanned);
+  CHUI_REQUIRE(!ph::ensureGasCompositionInitialized(state, physics));  // restored, not initialized
+  for (std::uint32_t row = 0; row < k_rows; ++row) {
+    CHUI_REQUIRE(std::isnan(sidecar.mean_molecular_weight[row]));
+    state.gas_cells.temperature_code[row] = -1.0;
+  }
+  report = guard.rederiveAfterLayoutEvent(state, closure, k_factor);
+  CHUI_REQUIRE(report.rederived == k_rows && report.unresolved == 0U);
+  for (std::uint32_t row = 0; row < k_rows; ++row) {
+    CHUI_REQUIRE(sidecar.mean_molecular_weight[row] == mu[row]);
+    CHUI_REQUIRE(state.gas_cells.temperature_code[row] == temperature[row]);
+  }
+}
+
+// equilibrium_primordial has no lane closure: the unknown mu stays unknown
+// (counted), it is never replaced by a default.
+void testUnresolvedStaysUnknown() {
+  const core::PhysicsConfig physics = physicsFor(core::ThermochemistryBackendMode::kEquilibriumPrimordial);
+  const auto closure = ph::CompositionParticleClosure::makeFromConfig(physics);
+  core::SimulationState state = makeState(2U, physics);
+  auto& sidecar = state.gas_composition;
+  sidecar.mean_molecular_weight[0] = std::numeric_limits<double>::quiet_NaN();
+  sidecar.mean_molecular_weight[1] = 1.2;
+  state.gas_cells.temperature_code[0] = 42.0;
+  cosmosim::workflows::internal::GasCompositionCacheGuard guard;
+  const auto report = guard.rederiveAfterLayoutEvent(state, closure, k_factor);
+  CHUI_REQUIRE(report.scanned && report.rederived == 0U && report.unresolved == 1U);
+  CHUI_REQUIRE(std::isnan(sidecar.mean_molecular_weight[0]) && sidecar.mean_molecular_weight[1] == 1.2);
+  CHUI_REQUIRE(state.gas_cells.temperature_code[0] == 42.0);
+}
+
+}  // namespace
+
+int main() {
+  testRefreshRederivesMuBeforeTemperature();
+  testLayoutEventsRederiveExactly();
+  testUnresolvedStaysUnknown();
+  return 0;
+}

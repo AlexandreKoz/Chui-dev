@@ -800,6 +800,7 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/amr_geometry_assurance.cpp
   src/workflows/internal/gravity_scratch_admission.cpp
   src/workflows/internal/mhd_runtime_bridge.cpp
+  src/workflows/internal/gas_composition_cache.cpp
   src/workflows/internal/mhd_composition_attempt.cpp
   src/workflows/internal/collective_regrid_transaction.cpp
   src/workflows/internal/rt_bh_agn_bridge.cpp
@@ -1427,6 +1428,11 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_mhd_state_allocation PRIVATE cosmosim_mhd)
   add_test(NAME unit_mhd_state_allocation COMMAND test_unit_mhd_state_allocation)
 
+  # Pass 20A (R20-03): gas adapter validated before, published without failure.
+  add_executable(test_unit_mhd_gas_publication tests/unit/mhd/test_mhd_gas_publication.cpp)
+  target_link_libraries(test_unit_mhd_gas_publication PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_gas_publication COMMAND test_unit_mhd_gas_publication)
+
   add_executable(test_unit_mhd_memory_governance tests/unit/mhd/test_mhd_memory_governance.cpp)
   target_link_libraries(test_unit_mhd_memory_governance PRIVATE cosmosim_mhd)
   add_test(NAME unit_mhd_memory_governance COMMAND test_unit_mhd_memory_governance)
@@ -1499,6 +1505,34 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_integration_mhd_composition_production_path PRIVATE cosmosim_all)
   add_test(NAME integration_mhd_composition_production_path COMMAND test_integration_mhd_composition_production_path)
   set_tests_properties(integration_mhd_composition_production_path PROPERTIES SKIP_RETURN_CODE 77 LABELS "mhd;integration")
+
+  # Pass 20A (R20-01/02/03): agreed composition mode before the first forecast
+  # (bridge and production HydroAmrRuntime, fresh and restarted), one-rank
+  # failures in every attempt/publication phase, terminal-fault typing, attempt
+  # leases and sparse growth. Mostly an ungoverned bridge: transaction evidence,
+  # not MP02 admission. The four-rank run has one rank without gas.
+  add_executable(test_integration_mhd_composition_transaction_mpi
+    tests/integration/test_mhd_composition_transaction_mpi.cpp)
+  target_include_directories(test_integration_mhd_composition_transaction_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(test_integration_mhd_composition_transaction_mpi PRIVATE cosmosim_all)
+  add_test(NAME integration_mhd_composition_transaction
+    COMMAND test_integration_mhd_composition_transaction_mpi)
+  # Governed ideal MHD + composition on 48^3 and 56^3 leaves (admitted by MP02).
+  add_test(NAME integration_mhd_composition_transaction_governed
+    COMMAND test_integration_mhd_composition_transaction_mpi governed)
+  set_tests_properties(integration_mhd_composition_transaction integration_mhd_composition_transaction_governed
+    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 LABELS "mhd;fault_injection;integration")
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_composition_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_mhd_composition_transaction_mpi_np${chui_composition_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_composition_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_mhd_composition_transaction_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_mhd_composition_transaction_mpi_np${chui_composition_np}
+        PROPERTIES PROCESSORS ${chui_composition_np} SKIP_RETURN_CODE 77 TIMEOUT 300
+                   LABELS "mpi;distributed;mhd;fault_injection;integration")
+    endforeach()
+  endif()
 
   # Pass 04 (NOT_RUN): R-UCT face-consistent edge EMF (M03-08).
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
@@ -1920,6 +1954,11 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_unit_composition_particle_closure tests/unit/test_composition_particle_closure.cpp)
   target_link_libraries(test_unit_composition_particle_closure PRIVATE cosmosim_all)
   add_test(NAME unit_composition_particle_closure COMMAND test_unit_composition_particle_closure)
+  # Pass 20A (R20-03): derived mu cache / temperature mirror ownership.
+  add_executable(test_unit_gas_composition_cache tests/unit/test_gas_composition_cache.cpp)
+  target_include_directories(test_unit_gas_composition_cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(test_unit_gas_composition_cache PRIVATE cosmosim_all)
+  add_test(NAME unit_gas_composition_cache COMMAND test_unit_gas_composition_cache)
   # CHUI patch 50 P0-49-01 chunked composition wire + C02 energy contract (NOT RUN — USER-RESERVED).
   add_executable(test_unit_composition_lane_chunk_wire tests/unit/test_composition_lane_chunk_wire.cpp)
   target_link_libraries(test_unit_composition_lane_chunk_wire PRIVATE cosmosim_all)

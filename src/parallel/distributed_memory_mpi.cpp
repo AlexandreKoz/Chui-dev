@@ -89,7 +89,9 @@ double MpiContext::allreduceSumDouble(double local_value) const {
 #if defined(COSMOSIM_ENABLE_MPI) && COSMOSIM_ENABLE_MPI
   if (m_is_enabled) {
     double global = 0.0;
-    MPI_Allreduce(&local_value, &global, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    if (MPI_Allreduce(&local_value, &global, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD) != MPI_SUCCESS) {
+      throw MpiCommunicatorFault("MPI_Allreduce failed for the double sum reduction");
+    }
     return global;
   }
 #endif
@@ -117,7 +119,9 @@ double MpiContext::allreduceMinDouble(double local_value) const {
 #if defined(COSMOSIM_ENABLE_MPI) && COSMOSIM_ENABLE_MPI
   if (m_is_enabled) {
     double global = 0.0;
-    MPI_Allreduce(&local_value, &global, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    if (MPI_Allreduce(&local_value, &global, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD) != MPI_SUCCESS) {
+      throw MpiCommunicatorFault("MPI_Allreduce failed for the double minimum reduction");
+    }
     return global;
   }
 #endif
@@ -128,7 +132,9 @@ std::uint64_t MpiContext::allreduceSumUint64(std::uint64_t local_value) const {
 #if defined(COSMOSIM_ENABLE_MPI) && COSMOSIM_ENABLE_MPI
   if (m_is_enabled) {
     std::uint64_t global = 0;
-    MPI_Allreduce(&local_value, &global, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+    if (MPI_Allreduce(&local_value, &global, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD) != MPI_SUCCESS) {
+      throw MpiCommunicatorFault("MPI_Allreduce failed for the uint64 sum reduction");
+    }
     return global;
   }
 #endif
@@ -172,7 +178,9 @@ std::uint64_t MpiContext::allreduceMaxUint64(std::uint64_t local_value) const {
 #if defined(COSMOSIM_ENABLE_MPI) && COSMOSIM_ENABLE_MPI
   if (m_is_enabled) {
     std::uint64_t global = 0;
-    MPI_Allreduce(&local_value, &global, 1, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+    if (MPI_Allreduce(&local_value, &global, 1, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD) != MPI_SUCCESS) {
+      throw MpiCommunicatorFault("MPI_Allreduce failed for the uint64 maximum reduction");
+    }
     return global;
   }
 #endif
@@ -183,7 +191,9 @@ std::uint64_t MpiContext::allreduceMinUint64(std::uint64_t local_value) const {
 #if defined(COSMOSIM_ENABLE_MPI) && COSMOSIM_ENABLE_MPI
   if (m_is_enabled) {
     std::uint64_t global = 0;
-    MPI_Allreduce(&local_value, &global, 1, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+    if (MPI_Allreduce(&local_value, &global, 1, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD) != MPI_SUCCESS) {
+      throw MpiCommunicatorFault("MPI_Allreduce failed for the uint64 minimum reduction");
+    }
     return global;
   }
 #endif
@@ -199,7 +209,7 @@ void MpiContext::allreduceMinUint64sInPlace(std::span<std::uint64_t> values) con
     if (MPI_Allreduce(
             MPI_IN_PLACE, values.data(), static_cast<int>(values.size()),
             MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error("MPI_Allreduce failed for uint64 MIN consensus vector");
+      throw MpiCommunicatorFault("MPI_Allreduce failed for uint64 MIN consensus vector");
     }
   }
 #else
@@ -211,7 +221,9 @@ std::uint64_t MpiContext::allreduceXorUint64(std::uint64_t local_value) const {
 #if defined(COSMOSIM_ENABLE_MPI) && COSMOSIM_ENABLE_MPI
   if (m_is_enabled) {
     std::uint64_t global = 0;
-    MPI_Allreduce(&local_value, &global, 1, MPI_UINT64_T, MPI_BXOR, MPI_COMM_WORLD);
+    if (MPI_Allreduce(&local_value, &global, 1, MPI_UINT64_T, MPI_BXOR, MPI_COMM_WORLD) != MPI_SUCCESS) {
+      throw MpiCommunicatorFault("MPI_Allreduce failed for the uint64 xor reduction");
+    }
     return global;
   }
 #endif
@@ -220,14 +232,7 @@ std::uint64_t MpiContext::allreduceXorUint64(std::uint64_t local_value) const {
 
 
 bool isMpiCommunicatorFault(const std::exception_ptr& failure) noexcept {
-  if (failure == nullptr) return false;
-  try {
-    std::rethrow_exception(failure);
-  } catch (const MpiCommunicatorFault&) {
-    return true;
-  } catch (...) {
-    return false;
-  }
+  return core::isTerminalCommunicatorFault(failure);
 }
 
 void MpiContext::rethrowCollectivePreparationFailure(

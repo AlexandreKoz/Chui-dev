@@ -43,6 +43,7 @@
 
 #include "../support/test_require.hpp"
 #include "../unit/mhd/mhd_test_fixtures.hpp"
+#include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/mhd/mhd_initial_conditions.hpp"
 #include "cosmosim/mhd/mhd_level_stepper.hpp"
@@ -698,6 +699,217 @@ void testTwoRankEquivalence() {
   CHUI_REQUIRE(f.provider.count(temperatureForMuAmu(0.6)) == passes * 1000U);
 }
 
+// Pass 20A (R20-02): a transport whose n-th communication call reports a
+// broken communicator. Both in-process ranks fail at the same call, before
+// its barrier, so any later vote, exchange or reduction is counted instead of
+// deadlocking.
+class TerminalTransport final : public cosmosim::mhd::MhdHaloTransport {
+ public:
+  TerminalTransport(InProcessHub& hub, int rank) : m_inner(hub, rank) {}
+  static constexpr std::uint64_t k_never = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t fail_at = k_never;
+  std::uint64_t calls = 0U;
+  std::uint64_t calls_after_fault = 0U;
+  // The owner's own exchange (outside this transport) broke the communicator.
+  void markBroken() noexcept { m_failed = true; }
+
+  [[nodiscard]] int rank() const noexcept override { return m_inner.rank(); }
+  [[nodiscard]] int size() const noexcept override { return m_inner.size(); }
+  [[nodiscard]] std::vector<std::vector<std::uint8_t>> exchange(
+      const std::vector<std::vector<std::uint8_t>>& send) override {
+    count();
+    return m_inner.exchange(send);
+  }
+  std::uint64_t exchangeStreaming(std::span<const std::span<const std::uint8_t>> send,
+                                  const cosmosim::mhd::MhdStreamingExchangeLimits& limits,
+                                  const cosmosim::mhd::MhdFragmentConsumer& consumer) override {
+    count();
+    return m_inner.exchangeStreaming(send, limits, consumer);
+  }
+  [[nodiscard]] std::uint64_t allreduceMaxUint64(std::uint64_t value) override {
+    count();
+    return m_inner.allreduceMaxUint64(value);
+  }
+  [[nodiscard]] double allreduceMinDouble(double value) override {
+    count();
+    return m_inner.allreduceMinDouble(value);
+  }
+  [[nodiscard]] double allreduceMaxDouble(double value) override {
+    count();
+    return m_inner.allreduceMaxDouble(value);
+  }
+  void allreduceSumDoubles(std::span<double> values) override {
+    count();
+    m_inner.allreduceSumDoubles(values);
+  }
+
+ private:
+  void count() {
+    if (m_failed) {
+      ++calls_after_fault;
+      throw cosmosim::core::TerminalCommunicatorFault("mock communicator used after its fault");
+    }
+    if (calls++ == fail_at) {
+      m_failed = true;
+      throw cosmosim::core::TerminalCommunicatorFault("mock terminal communicator fault");
+    }
+  }
+  InProcessTransport m_inner;
+  bool m_failed = false;
+};
+
+void onTwoRanks(const std::function<void(int)>& body) {
+  std::array<std::exception_ptr, 2> failures{};
+  std::array<std::thread, 2> threads;
+  for (int rank = 0; rank < 2; ++rank) {
+    threads[static_cast<std::size_t>(rank)] = std::thread([&, rank]() {
+      try {
+        body(rank);
+      } catch (...) {
+        failures[static_cast<std::size_t>(rank)] = std::current_exception();
+      }
+    });
+  }
+  for (std::thread& thread : threads) thread.join();
+  for (const std::exception_ptr& failure : failures) {
+    if (failure) std::rethrow_exception(failure);
+  }
+}
+
+// One advance of the two-rank hierarchy; returns the communication calls of
+// the advance. With fail_at the fault must keep its type through halo
+// transport, stage votes and retry logic, enter no further collective and
+// leave every rank's gas and faces bitwise at the interval start.
+std::uint64_t advanceWithFaultAt(std::uint64_t fail_at) {
+  Hierarchy h = makeTwoPatch(cosmosim::mhd::test::periodicDomain(), 1);
+  h.initialize(uniformGas, {0.1, 0.05, 0.02}, {});
+  const std::vector<double> before = h.snapshot();
+  Fixture f;
+  InProcessHub hub(2);
+  std::array<std::uint64_t, 2> used{};
+  onTwoRanks([&](int rank) {
+    TerminalTransport transport(hub, rank);
+    MhdLevelStepperConfig config = laneConfig(true);
+    config.transport = &transport;
+    config.hierarchy_epoch = 0x20ULL;
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(rank), h.remote(rank), config);
+    MhdLevelAdvanceOptions options = closureOptions(f, stepper, twoComposition);
+    options.post_ideal_stage = []() {};
+    options.pre_accept_stage = []() {};
+    const std::uint64_t first = transport.calls;
+    if (fail_at != TerminalTransport::k_never) transport.fail_at = first + fail_at;
+    bool terminal = false;
+    try {
+      const MhdLevelAdvanceResult result =
+          stepper.advance(cosmosim::mhd::test::isolatedInterval(0.0, 1.0e-3), options);
+      CHUI_REQUIRE(result.accepted);
+    } catch (const cosmosim::core::TerminalCommunicatorFault&) {
+      terminal = true;
+    }
+    CHUI_REQUIRE(terminal == (fail_at != TerminalTransport::k_never));
+    CHUI_REQUIRE(transport.calls_after_fault == 0U);
+    used[static_cast<std::size_t>(rank)] = transport.calls - first;
+  });
+  CHUI_REQUIRE(used[0] == used[1]);
+  if (fail_at != TerminalTransport::k_never) CHUI_REQUIRE(before == h.snapshot());
+  return used[0];
+}
+
+void testTerminalFaultEntersNoFurtherCollective() {
+  const std::uint64_t calls = advanceWithFaultAt(TerminalTransport::k_never);
+  CHUI_REQUIRE(calls > 8U);
+  // First, last and evenly spaced calls: halo exchanges, stage votes, the
+  // post-ideal and pre-accept votes and the final reductions.
+  const std::uint64_t stride = std::max<std::uint64_t>(1U, calls / 12U);
+  for (std::uint64_t n = 0; n < calls; n += stride) (void)advanceWithFaultAt(n);
+  (void)advanceWithFaultAt(calls - 1U);
+}
+
+// A fault raised INSIDE an owner stage (the donor exchange of the composition,
+// the publication vote) reaches the stepper's phase vote as a local failure: it
+// must leave without that vote.
+void testTerminalFaultInOwnerStages() {
+  for (const bool in_pre_accept : {false, true}) {
+    Hierarchy h = makeTwoPatch(cosmosim::mhd::test::periodicDomain(), 1);
+    h.initialize(uniformGas, {0.1, 0.05, 0.02}, {});
+    const std::vector<double> before = h.snapshot();
+    Fixture f;
+    InProcessHub hub(2);
+    onTwoRanks([&](int rank) {
+      TerminalTransport transport(hub, rank);
+      MhdLevelStepperConfig config = laneConfig(true);
+      config.transport = &transport;
+      config.hierarchy_epoch = 0x22ULL;
+      MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(rank), h.remote(rank), config);
+      MhdLevelAdvanceOptions options = closureOptions(f, stepper, twoComposition);
+      const auto stage = [&transport](bool fails) {
+        return [&transport, fails]() {
+          if (!fails) return;
+          transport.markBroken();
+          throw cosmosim::core::TerminalCommunicatorFault("mock terminal fault in an owner stage");
+        };
+      };
+      options.post_ideal_stage = stage(!in_pre_accept);
+      options.pre_accept_stage = stage(in_pre_accept);
+      bool terminal = false;
+      try {
+        (void)stepper.advance(cosmosim::mhd::test::isolatedInterval(0.0, 1.0e-3), options);
+      } catch (const cosmosim::core::TerminalCommunicatorFault&) {
+        terminal = true;
+      }
+      CHUI_REQUIRE(terminal && transport.calls_after_fault == 0U);
+    });
+    CHUI_REQUIRE(before == h.snapshot());
+  }
+}
+
+// Pass 20A (R20-03): the pre-accept stage is the last fallible step. A refusal
+// on ONE rank rejects the attempt on every rank with the refusing rank's
+// error code, both ranks' states restored bitwise; the next advance succeeds.
+void testPreAcceptRefusalOnOneRank() {
+  Hierarchy h = makeTwoPatch(cosmosim::mhd::test::periodicDomain(), 1);
+  h.initialize(uniformGas, {0.1, 0.05, 0.02}, {});
+  const std::vector<double> before = h.snapshot();
+  Fixture f;
+  InProcessHub hub(2);
+  std::vector<double> after_refusal;
+  std::barrier<> sync(2);
+  onTwoRanks([&](int rank) {
+    InProcessTransport transport(hub, rank);
+    MhdLevelStepperConfig config = laneConfig(true);
+    config.transport = &transport;
+    config.hierarchy_epoch = 0x21ULL;
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(rank), h.remote(rank), config);
+    MhdLevelAdvanceOptions options = closureOptions(f, stepper, twoComposition);
+    int post_ideal = 0;
+    int pre_accept = 0;
+    bool refuse = true;
+    options.post_ideal_stage = [&]() { ++post_ideal; };
+    options.pre_accept_stage = [&]() {
+      ++pre_accept;
+      CHUI_REQUIRE(post_ideal == pre_accept);  // after the ideal update of the same attempt
+      if (refuse && rank == 1) {
+        cosmosim::mhd::MhdFailureContext context{};
+        context.detail = "injected publication refusal";
+        throw MhdError(cosmosim::mhd::MhdErrorCode::kDivergenceContract, std::move(context));
+      }
+    };
+    bool refused = false;
+    try {
+      (void)stepper.advance(cosmosim::mhd::test::isolatedInterval(0.0, 1.0e-3), options);
+    } catch (const MhdError& error) {
+      refused = error.code() == cosmosim::mhd::MhdErrorCode::kDivergenceContract;
+    }
+    CHUI_REQUIRE(refused);
+    sync.arrive_and_wait();
+    if (rank == 0) after_refusal = h.snapshot();
+    sync.arrive_and_wait();
+    refuse = false;
+    CHUI_REQUIRE(stepper.advance(cosmosim::mhd::test::isolatedInterval(0.0, 1.0e-3), options).accepted);
+  });
+  CHUI_REQUIRE(before == after_refusal);
+}
+
 }  // namespace
 
 int main() {
@@ -707,5 +919,8 @@ int main() {
   testPostIdealHookAndRestart();
   testMemoryPlan();
   testTwoRankEquivalence();
+  testTerminalFaultEntersNoFurtherCollective();
+  testTerminalFaultInOwnerStages();
+  testPreAcceptRefusalOnOneRank();
   return 0;
 }

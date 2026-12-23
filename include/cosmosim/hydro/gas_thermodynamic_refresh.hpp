@@ -88,6 +88,27 @@ inline constexpr std::uint8_t k_ism_regime_gate_unknown_origin = 1U;
     double velocity_si_per_code,
     double mean_molecular_weight = k_part1_reference_mean_molecular_weight);
 
+// Pass 20A (R20-03): derived mean-molecular-weight closure of an active gas
+// composition sidecar (implemented by physics::CompositionParticleClosure;
+// hydro only sees this interface). refreshMeanMolecularWeight() re-derives
+// GasCompositionSidecar::mean_molecular_weight (amu) of `rows` (all rows when
+// empty) from the COMMITTED lanes: a pure function of the lanes, never of the
+// previous cache value. It returns false and leaves the cache untouched when
+// the model has no lane closure.
+class GasMeanMolecularWeightClosure {
+ public:
+  virtual ~GasMeanMolecularWeightClosure() = default;
+  virtual bool refreshMeanMolecularWeight(core::GasCompositionSidecar& sidecar,
+                                          std::span<const std::uint32_t> rows) const noexcept = 0;
+
+ protected:
+  GasMeanMolecularWeightClosure() = default;
+  GasMeanMolecularWeightClosure(const GasMeanMolecularWeightClosure&) = default;
+  GasMeanMolecularWeightClosure(GasMeanMolecularWeightClosure&&) = default;
+  GasMeanMolecularWeightClosure& operator=(const GasMeanMolecularWeightClosure&) = default;
+  GasMeanMolecularWeightClosure& operator=(GasMeanMolecularWeightClosure&&) = default;
+};
+
 struct GasThermodynamicRefreshPolicy {
   double adiabatic_index = 5.0 / 3.0;
   double density_floor_code = 0.0;
@@ -97,6 +118,12 @@ struct GasThermodynamicRefreshPolicy {
   double redshift = 0.0;
   const HydroThermodynamicClosure* closure = nullptr;
   double temperature_k_per_internal_energy_code = 0.0;
+  // Pass 20A (R20-03): when set and the state carries a composition sidecar,
+  // the derived mu cache of every refreshed row is re-derived from its
+  // committed lanes BEFORE its temperature, so T never uses the mu of another
+  // composition (or the 0.59 reference of an invalidated NaN cache). Every
+  // stage that may have changed the lanes of a touched row must set it.
+  const GasMeanMolecularWeightClosure* mean_molecular_weight = nullptr;
 };
 
 struct GasThermodynamicTouch {
@@ -126,6 +153,23 @@ GasThermodynamicRefreshReport refreshGasThermodynamics(
     core::SimulationState& state,
     std::span<const GasThermodynamicTouch> touched_cells,
     const GasThermodynamicRefreshPolicy& policy);
+
+// T[K] per code specific internal energy of one gas row: `reference_factor`
+// (temperatureKelvinPerInternalEnergyCode at the Part-1 reference mu) scaled by
+// the row's cached mu / 0.59 when a composition sidecar carries a valid one,
+// else `reference_factor` itself. The ONE definition of the temperature
+// mirror; every writer of GasCellSidecar::temperature_code uses it.
+[[nodiscard]] double gasTemperatureFactor(const core::SimulationState& state, std::size_t row,
+                                          double reference_factor) noexcept;
+
+// Pass 20A (R20-03): re-derive only the temperature mirror of `rows` (all rows
+// when empty) after an operation that changed mu but neither density nor
+// internal energy (composition transport, mixing, regrid, row unpack). P and
+// c_s do not depend on mu and are untouched, so the thermodynamic epochs are
+// unchanged. No allocation; out-of-range rows and a non-positive factor are
+// ignored.
+void refreshGasTemperatureMirror(core::SimulationState& state, std::span<const std::uint32_t> rows,
+                                 double reference_factor) noexcept;
 
 // Per-cell refresh used inside operations that already own the mutation
 // (AMR scatter, reflux, regrid writes): recomputes P and c_s through the

@@ -1479,6 +1479,7 @@ void TimeCoordinator::runRungZeroSegment(
           integrator_state.current_scale_factor);
       if (particle_decomposition_changed) {
         m_gravity.commitParticleDecompositionChange();
+        m_hydro_amr.rederiveGasCompositionCaches(state);
         install_authoritative_domain_geometry();
       }
       ensureSchedulersCoverState(state, particle_scheduler, gas_cell_scheduler);
@@ -1534,7 +1535,8 @@ void TimeCoordinator::runRungZeroSegment(
             particle_scheduler.currentTick(), requested_boundary);
       } catch (const core::StageTransactionRejected& rejection) {
         rejected = true;
-        rejection_reason = rejection.what();
+        // Diagnostic text only: it must not fail before the votes below.
+        try { rejection_reason = rejection.what(); } catch (...) {}
         illegal = (rejection.kind() == core::StageRejectionKind::kNumericalRetry ||
                    rejection.kind() == core::StageRejectionKind::kPeerRejected) ? 0U : 1U;
       }
@@ -1686,6 +1688,7 @@ void TimeCoordinator::runRungZeroSegment(
         integrator_state.current_scale_factor);
     if (particle_decomposition_changed) {
       m_gravity.commitParticleDecompositionChange();
+      m_hydro_amr.rederiveGasCompositionCaches(state);
       install_authoritative_domain_geometry();
       if (m_services.console_reporter != nullptr) {
         m_services.console_reporter->emitDecomposition(
@@ -2910,6 +2913,7 @@ void TimeCoordinator::runHierarchicalSegment(
                 expected_ids, integrator.step_index, integrator.current_scale_factor);
             if (migrated) {
               m_gravity.commitParticleDecompositionChange();
+              m_hydro_amr.rederiveGasCompositionCaches(state);
               install_geometry();
               // Ownership commit invalidates the former target-row span. Analysis
               // and output consume coherent state, never the departed active view.

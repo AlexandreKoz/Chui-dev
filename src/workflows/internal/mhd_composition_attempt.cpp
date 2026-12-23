@@ -7,6 +7,7 @@
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/retained_capacity_transaction.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
 
 namespace cosmosim::workflows::internal {
 
@@ -64,25 +65,62 @@ std::span<const double> MhdCompositionAttempt::prepare(std::span<const double> a
   }
 }
 
+void MhdCompositionAttempt::requirePublishableLayout() const {
+  // Pass 20A (R20-03): everything commit() needs besides the prepared delta,
+  // checked while a refusal is still a voted attempt failure.
+  const auto& sidecar = m_state.gas_composition;
+  const auto& descriptor = sidecar.descriptor();
+  if (descriptor.element_lane_count != physics::k_chemical_element_count ||
+      descriptor.dust_lane_count > physics::k_dust_reservoir_count) {
+    throw std::runtime_error("MHD composition commit: unsupported element/dust lane layout");
+  }
+  if (sidecar.rowCount() != m_state.cells.size() ||
+      m_state.gas_cells.metal_mass_code.size() != m_state.cells.size() ||
+      sidecar.mean_molecular_weight.size() != sidecar.rowCount()) {
+    throw std::runtime_error("MHD composition commit: composition, mu and metal lanes are not aligned "
+                             "with the gas rows");
+  }
+}
+
+// Pass 20A (R20-02): after a stage's preparation only its delta (and the
+// element budget) has a reader. Verify the whole coexistence against the
+// admitted bound, free the dead buffers and return their lease.
+void MhdCompositionAttempt::settleStage(physics::CompositionFluxAccumulator& flux,
+                                        core::MemoryReservation& reservation,
+                                        std::uint64_t admitted_bytes, std::size_t stage) {
+  const std::uint64_t owners = stage == 0U
+      ? m_remote_owner.capacity() * sizeof(RemoteOwnerMap::value_type)
+      : 0U;  // the owner map outlives stage A and is charged to its lease
+  if (core::checkedMemoryBytesAdd(flux.ownedCapacityBytes(), owners, "MHD composition stage buffers") >
+      admitted_bytes) {
+    throw std::runtime_error("MHD composition stage buffers exceed their admitted bound");
+  }
+  flux.releaseRecordStorage();
+  flux.releaseRemoteStorage();
+  if (reservation.valid()) reservation.shrinkTo(flux.ownedCapacityBytes() + owners);
+}
+
 std::span<const double> MhdCompositionAttempt::prepareStages(std::span<const double> accepted_mass) {
   const bool distributed = static_cast<bool>(m_distributed);
   for (std::size_t stage = 0; stage < 2U; ++stage) {
-    std::unique_ptr<physics::CompositionFluxAccumulator> flux;
+    // Declared before `flux`: unwinding frees the buffers, then their lease.
     core::MemoryReservation reservation;
+    std::unique_ptr<physics::CompositionFluxAccumulator> flux;
+    std::uint64_t stage_bytes = 0U;
     std::exception_ptr failure;
     try {
       if (m_fault_probe) m_fault_probe(stage);
       if (m_state.gas_composition.enabled()) {
-        // Per stage: one lanes x rows delta buffer plus the face transfer
-        // records (at most six per cell; 48 B bounds the record layout).
-        // Both stages stay live until commit (stage A is the stage-B base).
+        if (stage == 0U) requirePublishableLayout();
+        // Per stage: one lanes x rows delta buffer, one record per leaf face
+        // and the remote donor/correction rows of the distributed completion
+        // (pass 20A: the exact counts, not six records per cell). The two
+        // deltas coexist until commit (stage A is the stage-B base).
         const std::uint64_t delta_bytes = physics::CompositionFluxAccumulator::deltaBufferBytes(
             m_state.gas_composition.laneCount(), m_state.cells.size());
-        const std::uint64_t record_bound = core::checkedMemoryBytesMultiply(
-            static_cast<std::uint64_t>(m_state.cells.size()), 6U * 48U,
-            "MHD composition transfer record bound");
-        const std::uint64_t stage_bytes =
-            core::checkedMemoryBytesAdd(delta_bytes, record_bound, "MHD composition stage buffers");
+        stage_bytes = core::checkedMemoryBytesAdd(
+            delta_bytes, m_bridge.compositionTransferStorageBytes(m_state.gas_composition.laneCount()),
+            "MHD composition stage buffers");
         if (m_governor != nullptr) {
           reservation = m_governor->reserve(core::MemoryClass::kPhaseResident, stage_bytes,
                                             stage == 0U ? "mhd.composition_transport.stage_a_buffers"
@@ -109,6 +147,13 @@ std::span<const double> MhdCompositionAttempt::prepareStages(std::span<const dou
         stage == 1U && m_stage_a != nullptr ? m_stage_a->preparedDelta() : std::span<const double>{};
     if (distributed) {
       m_distributed(flux.get(), m_remote_owner, stage_a_delta, /*intermediate=*/stage == 0U);
+      failure = nullptr;
+      try {
+        if (flux != nullptr) settleStage(*flux, reservation, stage_bytes, stage);
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composition stage admission");
     } else {
       failure = nullptr;
       try {
@@ -120,6 +165,7 @@ std::span<const double> MhdCompositionAttempt::prepareStages(std::span<const dou
             admitCompositionSparseActivation(m_state, *flux, m_governor,
                                              "mhd.composition_transport.adaptive_chemistry_rows");
           }
+          settleStage(*flux, reservation, stage_bytes, stage);
         }
       } catch (...) {
         failure = std::current_exception();
@@ -140,6 +186,9 @@ std::span<const double> MhdCompositionAttempt::prepareStages(std::span<const dou
 void MhdCompositionAttempt::commit() noexcept {
   if (m_stage_b != nullptr) {
     m_last_commit = m_stage_b->commit(m_state);
+    // The metal mirror belongs to the same publication; its only refusals
+    // (layout, alignment) were agreed by requirePublishableLayout().
+    (void)physics::synchronizeMetalMirrorFromComposition(m_state, std::span<const std::uint32_t>{});
     m_committed = true;
   }
 }

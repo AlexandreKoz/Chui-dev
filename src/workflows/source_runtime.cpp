@@ -37,6 +37,7 @@
 #include "cosmosim/hydro/hydro_core_solver.hpp"
 #include "cosmosim/physics/black_hole_agn.hpp"
 #include "cosmosim/physics/baryonic_runtime_config.hpp"
+#include "cosmosim/physics/composition_particle_closure.hpp"
 #include "cosmosim/physics/thermochemistry_operator.hpp"
 #include "cosmosim/physics/baryonic_source_stage.hpp"
 #include "cosmosim/physics/stellar_population.hpp"
@@ -59,6 +60,7 @@
 #include "cosmosim/workflows/hydro_shadow_chronology.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
+#include "workflows/internal/gas_composition_cache.hpp"
 #include "workflows/internal/mpi_stage_collective_decision.hpp"
 #include "workflows/internal/particle_id_registry.hpp"
 #include "workflows/internal/rt_bh_agn_bridge.hpp"
@@ -1249,6 +1251,18 @@ class SourceRuntimeImpl final : public SourceRuntime {
     }
   }
 
+  [[nodiscard]] double temperatureReferenceFactor() const {
+    return hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code);
+  }
+
+  // Create / restore / check the composition of the configured model, then
+  // re-derive the mu/T caches of rows a layout event recreated (pass 20A).
+  void ensureGasComposition(core::SimulationState& state) {
+    (void)physics::ensureGasCompositionInitialized(state, m_physics_config);
+    (void)m_composition_cache.rederiveAfterLayoutEvent(state, m_composition_closure,
+                                                       temperatureReferenceFactor());
+  }
+
   [[nodiscard]] bool fillAmrCoolingTimes(
       core::StepContext& context, std::span<double> cooling_time_code) override {
     if (m_thermochemistry == nullptr) return false;
@@ -1256,7 +1270,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
       throw std::invalid_argument(
           "AMR thermochemistry cooling-time output must cover every dense gas row");
     }
-    (void)physics::ensureGasCompositionInitialized(context.state, m_physics_config);
+    ensureGasComposition(context.state);
     const double evaluation_scale_factor = m_is_cosmological
         ? std::max(context.timeline_step.scale_factor_end, 1.0e-12)
         : 1.0;
@@ -1863,14 +1877,9 @@ class SourceRuntimeImpl final : public SourceRuntime {
           mini.gas_cells.velocity_z_peculiar[i] = region.momentum_z[i] / rho;
           mini.gas_cells.internal_energy_code[i] = region.specific_internal_energy[i];
           mini.gas_cells.metal_mass_code[i] = region.metal_density[i] * volume;
-          double factor = base_factor;
-          if (mini.gas_composition.enabled() && i < mini.gas_composition.rowCount()) {
-            const double mu = mini.gas_composition.mean_molecular_weight[i];
-            if (std::isfinite(mu) && mu > 0.0) {
-              factor *= mu * (1.66053906660e-24 / 1.67262192369e-24) / hydro::k_part1_reference_mean_molecular_weight;
-            }
-          }
-          mini.gas_cells.temperature_code[i] = factor * std::max(region.specific_internal_energy[i], 0.0);
+          // The T mirror law of the production refresh (single definition).
+          mini.gas_cells.temperature_code[i] = hydro::gasTemperatureFactor(mini, i, base_factor) *
+              std::max(region.specific_internal_energy[i], 0.0);
         }
         physics::BaryonicSourceStage stage(*m_owner.m_thermochemistry, m_owner.m_source_stage_config);
         stage.prepare(mini, interval, {});
@@ -2047,7 +2056,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     // (post) of THIS level clock, evaluated at its physical midpoint. The
     // controller observation is accumulated; publication happens once at the
     // coarse post-half close (C03/C04: never per level, never per half).
-    (void)physics::ensureGasCompositionInitialized(level_context.state, m_physics_config);
+    ensureGasComposition(level_context.state);
     const physics::SourceInterval interval = makeSourceInterval(
         level_context, sourceEvaluationScaleFactor(level_context));
     // C04-02: level-clock chronology boundaries (read-only, local; no-op
@@ -2588,11 +2597,13 @@ class SourceRuntimeImpl final : public SourceRuntime {
             report_reservation = m_memory_governor->reserve(
                 core::MemoryClass::kDiagnostic, report_bytes,
                 "sources.star_formation.report_metadata");
+            // Pass 20A (R20-02): commit() is fallible; it belongs before the
+            // vote, not between the vote and the birth mutation.
+            report_reservation.commit();
           }
         } catch (...) { metadata_failure = std::current_exception(); }
         m_mpi_context.rethrowCollectivePreparationFailure(
             metadata_failure, "source birth/report metadata admission");
-        if (report_reservation.pending()) report_reservation.commit();
         m_star_formation.setBirthTimeCode(plan.event_time_code);
         const physics::StarFormationStepReport batch_report =
             m_star_formation.applyFromInputs(
@@ -2726,7 +2737,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
           .redshift = std::max(0.0, 1.0 / source_evaluation_scale_factor - 1.0),
           .closure = bridge_closure.get(),
           .temperature_k_per_internal_energy_code =
-              hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code)};
+              hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code),
+          .mean_molecular_weight = &m_composition_closure};
       bridge_inputs.thermodynamic_refresh = &bridge_refresh_policy;
       internal::RtBhAgnEpochReport bridge_report = m_rt_bh_agn->executeDiscreteEpoch(context.state, bridge_inputs);
       rt_bh_agn_gas_mutated = bridge_report.gas_mutated;
@@ -2800,7 +2812,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
           .redshift = std::max(0.0, 1.0 / source_evaluation_scale_factor - 1.0),
           .closure = closure.get(),
           .temperature_k_per_internal_energy_code =
-              hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code)};
+              hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code),
+          .mean_molecular_weight = &m_composition_closure};
       if (black_hole_report.counters.gas_mass_removed_code > 0.0) {
         (void)hydro::refreshAllGasThermodynamics(context.state, policy);
       } else if (rt_bh_agn_gas_mutated) {
@@ -3173,7 +3186,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
   // committed (audit F2 contract). Touched rows are refreshed before any CFL
   // or source consumer reads P, T or c_s (audit F4 contract).
   void executeThermochemistry(core::StepContext& context, const SourceStagePlan& plan) {
-    (void)physics::ensureGasCompositionInitialized(context.state, m_physics_config);
+    ensureGasComposition(context.state);
     if (m_thermochemistry == nullptr) return;
     const physics::SourceInterval interval = makeSourceInterval(context, plan);
     const bool all_cells_active =
@@ -3303,7 +3316,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
           .redshift = interval.evaluation_redshift,
           .closure = closure.get(),
           .temperature_k_per_internal_energy_code =
-              hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code)};
+              hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code),
+          .mean_molecular_weight = &m_composition_closure};
       std::vector<hydro::GasThermodynamicTouch> touches;
       touches.reserve(touched.size());
       for (const std::uint32_t row : touched) {
@@ -4411,7 +4425,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
           .redshift = m_is_cosmological ? std::max(0.0, 1.0 / source_evaluation_scale_factor - 1.0) : 0.0,
           .closure = closure.get(),
           .temperature_k_per_internal_energy_code =
-              hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code)};
+              hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code),
+          .mean_molecular_weight = &m_composition_closure};
       std::vector<hydro::GasThermodynamicTouch> touches;
       for (const std::uint32_t row : touched) {
         touches.push_back({.cell_row = row, .internal_energy_before_code = state.gas_cells.internal_energy_code[row]});
@@ -4886,7 +4901,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
               .redshift = std::max(0.0, 1.0 / source_evaluation_scale_factor - 1.0),
               .closure = closure.get(),
               .temperature_k_per_internal_energy_code =
-                  hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code)});
+                  hydro::temperatureKelvinPerInternalEnergyCode(5.0 / 3.0, m_units.velocity_si_per_code),
+              .mean_molecular_weight = &m_composition_closure});
       m_last_thermodynamic_refresh = refresh_report;
       if (context.profiler_session != nullptr) {
         context.profiler_session->recordEvent(core::RuntimeEvent{
@@ -5085,8 +5101,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
           "smooth diffusion/SGS transport requires a finite positive source subinterval");
     }
     if (sgs_shear_enabled) {
-      (void)physics::ensureGasCompositionInitialized(
-          context.state, m_physics_config);
+      ensureGasComposition(context.state);
     }
     // G2.1: on more than one rank every rank enters every collective of the
     // distributed element-resolved operator, including ranks without gas.
@@ -5339,7 +5354,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
             .closure = closure.get(),
             .temperature_k_per_internal_energy_code =
                 hydro::temperatureKelvinPerInternalEnergyCode(
-                    5.0 / 3.0, m_units.velocity_si_per_code)};
+                    5.0 / 3.0, m_units.velocity_si_per_code),
+            .mean_molecular_weight = &m_composition_closure};
         for (std::uint32_t row = 0U; row < cell_count; ++row) {
           if (m_sgs_shear_workspace.touched[row] != 0U) {
             (void)hydro::refreshGasThermodynamicCell(
@@ -5481,6 +5497,12 @@ class SourceRuntimeImpl final : public SourceRuntime {
         std::rethrow_exception(element_failure);
       }
       (void)physics::synchronizeMetalMirrorFromComposition(context.state, std::span<const std::uint32_t>{});
+      // Pass 20A (R20-03): the committed diffusion changed the lanes that
+      // define mu; re-derive mu and T before any consumer.
+      if (m_composition_closure.refreshMeanMolecularWeight(context.state.gas_composition)) {
+        hydro::refreshGasTemperatureMirror(context.state, std::span<const std::uint32_t>{},
+                                           temperatureReferenceFactor());
+      }
       m_last_element_diffusion = element_report;
       if (m_memory_governor != nullptr && replacement_phase_reservation.committed()) {
         m_diffusion_phase_reservation.release();
@@ -5653,6 +5675,11 @@ class SourceRuntimeImpl final : public SourceRuntime {
     return core::boxSizeCode(config);
   }
   core::PhysicsConfig m_physics_config{};
+  // Pass 20A (R20-03): configuration-built closure of the derived mu cache of
+  // every row this runtime's composition commits touch.
+  physics::CompositionParticleClosure m_composition_closure =
+      physics::CompositionParticleClosure::makeFromConfig(m_physics_config);
+  internal::GasCompositionCacheGuard m_composition_cache{};
   physics::BaryonicDataProducts m_baryonic_data{};
   std::unique_ptr<physics::ThermochemistryOperator> m_thermochemistry;
   // C04-02: non-owning chronology observer (hydro shadow diagnostic).

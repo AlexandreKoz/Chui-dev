@@ -1,5 +1,22 @@
 # Repair state recap (post-repair audit snapshot)
 
+## 2026-12-23 — MHD Pass 20A: composition mode, private publication, cache and collective safety (BUILT AND RUN, focused)
+
+Audit findings R20-01, R20-02 and R20-03. Ledger: `docs/architecture/chui_mhd_implementation_pass20a_status.md`.
+
+- **First forecast.** The run-wide composition mode is agreed at the first entry of the MHD bridge. A restarted run
+  restores its composition before its first timestep. Table coefficients never see the reference mu of an active
+  stored species.
+- **Transaction.** Everything that can fail runs before the stepper accepts an interval
+  (`MhdLevelAdvanceOptions::pre_accept_stage`); the publication is `noexcept`. A failure on one rank leaves every rank
+  bitwise at the interval start, and a retry equals a clean run.
+- **Terminal faults.** `core::TerminalCommunicatorFault` passes unvoted through the MHD path. Rank loss is not
+  recoverable.
+- **mu and T.** Both are re-derived from the committed lanes after every commit, regrid, migration and restart.
+- **Reproducibility impact.** Restarted, migrated and regridded Part-2 runs change, and so does T in AMR runs with
+  composition. No schema or configuration change.
+- **Still BLOCKED:** governed table + composition (MP02, Pass 21A/21B). M07-09 and M07-10 stay open in production.
+
 ## 2026-12-22 — unit, Hubble and frame contract (BUILT AND RUN)
 
 Configured lengths are comoving and h-free and are converted to code units in one place (ADR-UNITS-001). Eight defects

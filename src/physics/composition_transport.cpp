@@ -183,6 +183,31 @@ void CompositionFluxAccumulator::recordResolvedTransfer(const ResolvedSide& owne
   m_records.push_back(record);
 }
 
+std::uint64_t CompositionFluxAccumulator::ownedCapacityBytes() const noexcept {
+  std::uint64_t bytes = static_cast<std::uint64_t>(m_records.capacity()) * sizeof(Record) +
+      static_cast<std::uint64_t>(m_delta.capacity()) * sizeof(double) +
+      static_cast<std::uint64_t>(m_retained.capacity()) * sizeof(double) +
+      static_cast<std::uint64_t>(m_remote_ids.capacity()) * sizeof(std::uint64_t) +
+      static_cast<std::uint64_t>(m_remote_fractions.capacity()) * sizeof(double) +
+      static_cast<std::uint64_t>(m_outbound.capacity()) * sizeof(RemoteCorrection) +
+      static_cast<std::uint64_t>(m_element_change.capacity()) * sizeof(double);
+  for (const RemoteCorrection& correction : m_outbound) {
+    bytes += static_cast<std::uint64_t>(correction.lane_delta_code.capacity()) * sizeof(double);
+  }
+  return bytes;
+}
+
+void CompositionFluxAccumulator::releaseRecordStorage() noexcept {
+  std::vector<Record>().swap(m_records);
+}
+
+void CompositionFluxAccumulator::releaseRemoteStorage() noexcept {
+  std::vector<std::uint64_t>().swap(m_remote_ids);
+  std::vector<double>().swap(m_remote_fractions);
+  m_remote_lanes = 0U;
+  std::vector<RemoteCorrection>().swap(m_outbound);
+}
+
 std::vector<std::uint64_t> CompositionFluxAccumulator::requiredRemoteDonorIds() const {
   std::vector<std::uint64_t> ids;
   for (const Record& record : m_records) {

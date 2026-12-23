@@ -1565,3 +1565,20 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
   `code_length_mpc` parameter are additive. No schema change.
 * Consequence: Mpc runs keep bitwise identical box and softening values; other units change results. See
   `docs/repair/unit_frame_contract_20261222.md`.
+
+## 2026-12-23 — ADR-MHD-TRANSACTION-001: terminal communicator fault in `core`, last fallible stage before acceptance, one mu closure interface
+
+* Context: the MHD stepper cannot depend on `parallel`, so it voted over `parallel::MpiCommunicatorFault` like over
+  any local failure. The workflow bridge validated and stored gas after the stepper had already kept the new faces.
+  Every writer of the temperature mirror had its own copy of the mu factor and trusted the mu cache.
+* Decision:
+  * `core::TerminalCommunicatorFault` is the base type of a broken communicator (`MpiCommunicatorFault` derives from
+    it). Code that votes rethrows it unvoted. It promises no recovery from the loss of a rank.
+  * `MhdLevelAdvanceOptions::pre_accept_stage` is the owner's last fallible, collective verdict on the candidate end
+    state. Whatever the owner publishes afterwards must be `noexcept`.
+  * `hydro::GasMeanMolecularWeightClosure` is the abstract refresh of the derived mu cache;
+    `physics::CompositionParticleClosure` implements it. The dependency direction hydro <- physics is unchanged.
+* Alternatives rejected: classifying faults by message text; letting the bridge roll gas back after acceptance (a
+  second rollback authority); persisting mu (a second truth, and a schema change).
+* Public interface: additive, see `docs/architecture/chui_mhd_implementation_pass20a_status.md` §7. No schema or
+  configuration change.

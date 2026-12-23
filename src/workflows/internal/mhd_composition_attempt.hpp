@@ -13,7 +13,17 @@
 //              prepared delta = D_B + D_A/2, validated STRICTLY against the
 //              attempt-end gas mass; sparse activation admitted before commit.
 //   commit (bridge store, after gas publication; noexcept):
-//     M^{n+1} = M^n + D_A/2 + D_B.
+//     M^{n+1} = M^n + D_A/2 + D_B, then the metal-mass mirror.
+//
+// Ownership (pass 20A, R20-02): each stage lease is reserved before its
+// buffers and bounds ALL of them (records, delta, remote donors, outbound
+// corrections, element budget) by their exact counts; after a stage's
+// preparation the dead buffers are freed and the lease shrinks to the actual
+// capacity. Buffers are always destroyed before their lease. The optional
+// sparse-row activation grows canonical storage before acceptance: if a later
+// step rejects the attempt the values are unchanged but the reserved CAPACITY
+// stays, and stays charged to the process baseline
+// (core::RetainedCapacityTransaction); it is not rolled back.
 // A rejected / retried attempt calls prepare() again, which discards both
 // accumulators and their leases first; the authoritative sidecar is never
 // written before commit().
@@ -91,6 +101,9 @@ class MhdCompositionAttempt {
   std::span<const double> prepare(std::span<const double> accepted_mass);
   std::span<const double> prepareStages(std::span<const double> accepted_mass);
   void commit() noexcept;
+  void requirePublishableLayout() const;
+  void settleStage(physics::CompositionFluxAccumulator& flux, core::MemoryReservation& reservation,
+                   std::uint64_t admitted_bytes, std::size_t stage);
 
   core::SimulationState& m_state;
   MhdRuntimeBridge& m_bridge;

@@ -18,6 +18,7 @@
 
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/openmp_runtime.hpp"
+#include "cosmosim/core/terminal_fault.hpp"
 #include "mhd/internal/mhd_nonideal_slot_layout.hpp"
 
 #if COSMOSIM_HAVE_OPENMP
@@ -380,6 +381,9 @@ const MhdBoundaryFaceEnergyFluxes& MhdLevelStepper::boundaryEnergyFluxIntegral(
 // ---------------------------------------------------------------------------
 
 void MhdLevelStepper::agree(const std::exception_ptr& local_failure, std::string_view phase) {
+  // Pass 20A (R20-02): a communicator fault is terminal. Its peers may never
+  // reach this vote, so it is propagated unchanged and unvoted.
+  core::rethrowTerminalCommunicatorFault(local_failure);
   std::uint64_t local_word = 0U;
   // Exception classification must not allocate before the vote.
   if (local_failure) {
@@ -3125,6 +3129,12 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
       }
       validateAccepted(attempt.scale_factor_end, result);
       result.budget_end = levelBudget(attempt.scale_factor_end);
+      // Pass 20A (R20-03): the owner's last fallible, collective verdict on
+      // the candidate end state. A throw on any rank rejects the attempt with
+      // the exact rollback on every rank; after it returns nothing fails.
+      if (options.pre_accept_stage) {
+        collective("pre_accept_stage", [&]() { options.pre_accept_stage(); });
+      }
       guard.commit();
       result.accepted = true;
       result.dt_accepted_code = attempt.dt_code;
@@ -3149,6 +3159,8 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
       result.exchange_phases = m_exchange_phases - phases_before;
       result.exchange_rounds = m_exchange_round_count - rounds_before;
       return result;
+    } catch (const core::TerminalCommunicatorFault&) {
+      throw;  // local rollback by the guard only: no vote, no retry
     } catch (const MhdError& error) {
       failure = std::current_exception();
       code = error.code();
@@ -3183,7 +3195,19 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
     if (!retryable(code) || retry == m_policy.max_step_retries) {
       guard.commit();
       restoreRollback();
-      std::rethrow_exception(failure);
+      // Every rank reports the voted code: a rank-local failure of another
+      // type or code (e.g. a diagnostic allocation) must not select a
+      // different outer path on one rank.
+      try {
+        std::rethrow_exception(failure);
+      } catch (const MhdError& error) {
+        if (error.code() == code) throw;
+      } catch (...) {
+      }
+      MhdFailureContext context =
+          makeContext("mhd_level_stepper", "interval attempt rejected: " + result.last_rejection);
+      context.rank = m_transport->rank();
+      throw MhdError(code, std::move(context));
     }
     const double shorter = 0.5 * attempt.dt_code;
     if (!internal_retry) {

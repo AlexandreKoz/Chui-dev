@@ -1,3 +1,19 @@
+## 2026-12-23 — MHD Pass 20A: remaining items (OPEN / BLOCKED)
+
+See `docs/architecture/chui_mhd_implementation_pass20a_status.md` §6.
+- **BLOCKED (21A).** Governed table + composition exceeds MP02; `integration_mhd_composition_production_path` exits 77.
+- **OPEN (20B).** The production donor exchange of a multi-rank composition interval is unbounded and has no fixture
+  inside an MHD interval. Constant coefficients + composition on several ranks stays admitted with that gap.
+- **OPEN (21B).** Table + composition on several ranks; `equilibrium_primordial` closure T(u); production AMR, sparse
+  and restart cases under real admission.
+- **OPEN (23).** Legacy hydro, AMR and PM exchanges still throw untyped errors on an MPI failure.
+- **OPEN (F8, unchanged).** A rejected global step with gas stops the run: no hierarchical force endpoint, no gravity
+  or source rollback.
+- **OPEN (minor).** Memory refusals inside an attempt vote are reported as `kInvalidState`; `requireRowMap` and the
+  initial composition storage are not leased.
+- **CLOSED by this pass** (Pass 19 list below): the AMR temperature-mirror lag, and mu = NaN after migration, regrid
+  and restart for stored-species backends.
+
 ## 2026-12-22 — unit and frame audit: remaining items (OPEN)
 
 - **OPEN: step retry without a hierarchical force endpoint.** With gas or `hierarchical_max_rung = 0` (all MHD

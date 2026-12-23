@@ -150,13 +150,12 @@ double temperatureKelvinPerInternalEnergyCode(
       k_boltzmann_j_per_k * velocity_si_per_code * velocity_si_per_code;
 }
 
-namespace {
 // CHUI Part 2: composition-dependent temperature. When the gas composition
 // sidecar carries a valid mean molecular weight for the row (written by the
 // thermochemistry commit, in units of the atomic mass unit), T uses that mu
 // instead of the Part 1 reference mu = 0.59; otherwise the reference factor
 // applies (plain hydro / legacy runs are unchanged).
-[[nodiscard]] double rowTemperatureFactor(const core::SimulationState& state, std::size_t row, double base) {
+double gasTemperatureFactor(const core::SimulationState& state, std::size_t row, double base) noexcept {
   const auto& composition = state.gas_composition;
   if (base > 0.0 && composition.enabled() && row < composition.rowCount()) {
     const double mu_amu = composition.mean_molecular_weight[row];
@@ -166,6 +165,34 @@ namespace {
     }
   }
   return base;
+}
+
+void refreshGasTemperatureMirror(core::SimulationState& state, std::span<const std::uint32_t> rows,
+                                 double reference_factor) noexcept {
+  if (!(reference_factor > 0.0)) return;
+  auto& gas = state.gas_cells;
+  const std::size_t count = std::min(gas.temperature_code.size(), gas.internal_energy_code.size());
+  const auto refresh = [&](std::size_t row) {
+    gas.temperature_code[row] =
+        gasTemperatureFactor(state, row, reference_factor) * std::max(gas.internal_energy_code[row], 0.0);
+  };
+  if (rows.empty()) {
+    for (std::size_t row = 0; row < count; ++row) refresh(row);
+    return;
+  }
+  for (const std::uint32_t row : rows) {
+    if (row < count) refresh(row);
+  }
+}
+
+namespace {
+// Pass 20A: mu before T (see GasThermodynamicRefreshPolicy).
+void rederiveMeanMolecularWeight(core::SimulationState& state, std::size_t row,
+                                 const GasThermodynamicRefreshPolicy& policy) noexcept {
+  if (policy.mean_molecular_weight == nullptr || !state.gas_composition.enabled()) return;
+  const auto dense_row = static_cast<std::uint32_t>(row);
+  (void)policy.mean_molecular_weight->refreshMeanMolecularWeight(
+      state.gas_composition, std::span<const std::uint32_t>(&dense_row, 1U));
 }
 }  // namespace
 
@@ -185,13 +212,14 @@ GasThermodynamicRefreshReport refreshGasThermodynamics(
   for (const GasThermodynamicTouch& touch : touched_cells) {
     const std::size_t row = touch.cell_row;
     const RefreshedCell cell = evaluateCell(state, row, policy);
+    rederiveMeanMolecularWeight(state, row, policy);
     accumulate(report, cell, gas.sound_speed_code[row]);
     gas.pressure_code[row] = cell.pressure;
     gas.sound_speed_code[row] = cell.sound_speed;
     const double u_new = gas.internal_energy_code[row];
     if (policy.temperature_k_per_internal_energy_code > 0.0) {
       gas.temperature_code[row] =
-          rowTemperatureFactor(state, row, policy.temperature_k_per_internal_energy_code) * std::max(u_new, 0.0);
+          gasTemperatureFactor(state, row, policy.temperature_k_per_internal_energy_code) * std::max(u_new, 0.0);
     } else if (touch.internal_energy_before_code > 0.0 && gas.temperature_code[row] > 0.0 && u_new > 0.0) {
       gas.temperature_code[row] *= u_new / touch.internal_energy_before_code;
     } else {
@@ -210,11 +238,12 @@ bool refreshGasThermodynamicCell(
     throw std::out_of_range("gas thermodynamic cell refresh row is outside GasCellSidecar");
   }
   const RefreshedCell cell = evaluateCell(state, row, policy);
+  rederiveMeanMolecularWeight(state, row, policy);
   auto& gas = state.gas_cells;
   gas.pressure_code[row] = cell.pressure;
   gas.sound_speed_code[row] = cell.sound_speed;
   if (policy.temperature_k_per_internal_energy_code > 0.0) {
-    gas.temperature_code[row] = rowTemperatureFactor(state, row, policy.temperature_k_per_internal_energy_code) *
+    gas.temperature_code[row] = gasTemperatureFactor(state, row, policy.temperature_k_per_internal_energy_code) *
         std::max(gas.internal_energy_code[row], 0.0);
   }
   return cell.effective;
@@ -228,11 +257,12 @@ GasThermodynamicRefreshReport refreshAllGasThermodynamics(
   auto& gas = state.gas_cells;
   for (std::size_t row = 0; row < gas.size(); ++row) {
     const RefreshedCell cell = evaluateCell(state, row, policy);
+    rederiveMeanMolecularWeight(state, row, policy);
     accumulate(report, cell, gas.sound_speed_code[row]);
     gas.pressure_code[row] = cell.pressure;
     gas.sound_speed_code[row] = cell.sound_speed;
     if (policy.temperature_k_per_internal_energy_code > 0.0) {
-      gas.temperature_code[row] = rowTemperatureFactor(state, row, policy.temperature_k_per_internal_energy_code) *
+      gas.temperature_code[row] = gasTemperatureFactor(state, row, policy.temperature_k_per_internal_energy_code) *
           std::max(gas.internal_energy_code[row], 0.0);
     } else {
       ++report.temperature_unscaled_cells;

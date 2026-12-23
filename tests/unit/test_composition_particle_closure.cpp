@@ -16,8 +16,11 @@
 //  * CompositionFluxAccumulator: stage-base donors (M^(1) = M^n + D_A
 //    without a sidecar commit), accepted-mass strict validation, legacy
 //    gain beyond the band refused in validatePrepared (fail closed);
-//  * metal-ion ladder electrons and dust weights (gap G3).
+//  * metal-ion ladder electrons and dust weights (gap G3);
+//  * pass 20A: mixed hybrid/detailed rows of an adaptive layout, strict
+//    sampling refusals and the transport clip band.
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -27,6 +30,7 @@
 
 #include "../support/test_require.hpp"
 #include "cosmosim/core/config.hpp"
+#include "cosmosim/core/retained_capacity_transaction.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/hydro/hydro_core_solver.hpp"
@@ -532,6 +536,127 @@ void testMeanMolecularWeightRefresh() {
   CHUI_REQUIRE(eq_state.gas_composition.mean_molecular_weight[0] == 1.1);
 }
 
+namespace {
+
+// Pass 20A (R20-03): an adaptive layout holds hybrid and detailed rows side by
+// side; each row's weights follow ITS tag. Oracle: an explicit list of free
+// particles per row (nuclei outside molecules, molecules, free electrons),
+// written without the closure's weights.
+void testMixedAdaptiveRowsAgainstCensus() {
+  core::PhysicsConfig physics = physicsFor(core::ThermochemistryBackendMode::kFixedDetailed);
+  physics.chemistry_adaptive_selection = core::ChemistryAdaptiveSelectionConfig::kLocalV1;
+  const ph::CompositionLayout layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(physics));
+  core::SimulationState state = makeState(3, layout);
+  auto& sidecar = state.gas_composition;
+  const auto closure = ph::CompositionParticleClosure::makeFromConfig(physics);
+  CHUI_REQUIRE(closure.rowTagged() && sidecar.sparseStorageEnabled());
+  core::RetainedCapacityTransaction capacity([]() { return std::uint64_t{0U}; });
+  sidecar.planSparseRowCapacity(capacity, 1U);
+  capacity.execute(nullptr, core::MemoryClass::kScratchArena, "test.sparse_rows");
+  const std::uint32_t c_lane = layout.elementLane(ChemicalElement::kC);
+  const std::uint32_t o_lane = layout.elementLane(ChemicalElement::kO);
+  const std::uint32_t cii = layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII));
+  const std::uint32_t co = layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCO));
+  std::vector<RowOracle> light;
+  for (std::size_t row = 0; row < 3; ++row) light.push_back(fillLightRow(sidecar, layout, row, 1.0));
+  // Row 0: hybrid, sparse lanes implicit (C+ = all carbon, CO = 0 are then
+  // storage defaults, not particles). Row 1: detailed, implicit (fully singly
+  // ionized carbon). Row 2: detailed, explicit C+ and CO.
+  sidecar.chemistry_model_tag[0] = 1U;
+  sidecar.chemistry_model_tag[1] = 0U;
+  sidecar.chemistry_model_tag[2] = 0U;
+  const double a_c = elementMass(ChemicalElement::kC);
+  const double carbon = sidecar.value(c_lane, 2) / a_c;  // nuclei per amu of row mass
+  const double n_cplus = 0.4 * carbon;
+  const double n_co = 0.3 * carbon;
+  sidecar.setValue(cii, 2, n_cplus * speciesMass(ChemicalSpecies::kCII));
+  sidecar.setValue(co, 2, n_co * speciesMass(ChemicalSpecies::kCO));
+  CHUI_REQUIRE(!sidecar.hasExplicitSparseRow(0) && !sidecar.hasExplicitSparseRow(1));
+  CHUI_REQUIRE(sidecar.hasExplicitSparseRow(2));
+  CHUI_REQUIRE(sidecar.value(o_lane, 2) / elementMass(ChemicalElement::kO) > n_co);
+  // fillLightRow's census counts one particle per metal nucleus. On top of it:
+  const std::array<double, 3> expected{
+      light[0].particles,                      // hybrid: neutral trace metals
+      light[1].particles + carbon,             // one electron per C+
+      light[2].particles + n_cplus - n_co};    // C+ electrons; C+O -> one CO
+  for (std::size_t row = 0; row < 3; ++row) {
+    const ph::CompositionParticleSample sample = closure.sample(sidecar, row);
+    CHUI_REQUIRE(sample.valid);
+    CHUI_REQUIRE(close(sample.particle_content_code, expected[row], 1.0e-12));
+    CHUI_REQUIRE(close(sample.composition_mass_code, light[row].mass, 1.0e-14));
+  }
+  CHUI_REQUIRE(!close(expected[0], expected[1], 1.0e-6) && !close(expected[1], expected[2], 1.0e-6));
+  // A tag outside {0, 1} has no weights: refused, never read as "detailed".
+  sidecar.chemistry_model_tag[1] = 2U;
+  const ph::CompositionParticleSample bad = closure.sample(sidecar, 1);
+  CHUI_REQUIRE(!bad.valid && bad.defect == ph::CompositionParticleDefect::kInvalidTag);
+}
+
+// Pass 20A (R20-03): every refusal of sample(), and the one tolerated defect
+// (transport round-off inside the commit's clip band).
+void testStrictSampling() {
+  using Defect = ph::CompositionParticleDefect;
+  const core::PhysicsConfig physics = physicsFor(core::ThermochemistryBackendMode::kFixedHybrid);
+  const ph::CompositionLayout layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(physics));
+  const auto closure = ph::CompositionParticleClosure::makeFromConfig(physics);
+  const std::uint32_t hi = layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHI));
+  const std::uint32_t hm = layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHm));
+  const std::uint32_t hii = layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHII));
+  const std::uint32_t fe = layout.elementLane(ChemicalElement::kFe);
+  const auto fresh = [&]() {
+    core::SimulationState state = makeState(1, layout);
+    (void)fillLightRow(state.gas_composition, layout, 0, 1.0);
+    return state;
+  };
+  const auto defectAfter = [&](std::uint32_t lane, double value) {
+    core::SimulationState state = fresh();
+    state.gas_composition.setValue(lane, 0, value);
+    const ph::CompositionParticleSample sample = closure.sample(state.gas_composition, 0);
+    CHUI_REQUIRE(sample.valid == (sample.defect == Defect::kNone));
+    return sample.defect;
+  };
+  CHUI_REQUIRE(closure.sample(fresh().gas_composition, 0).defect == Defect::kNone);
+  CHUI_REQUIRE(defectAfter(fe, std::numeric_limits<double>::quiet_NaN()) == Defect::kNonFiniteLane);
+  CHUI_REQUIRE(defectAfter(hii, std::numeric_limits<double>::infinity()) == Defect::kNonFiniteLane);
+  // Stored values are post-commit: not even a round-off negative is legal.
+  CHUI_REQUIRE(defectAfter(fe, -1.0e-15) == Defect::kNegativeLane);
+  // H nuclei missing from (or doubled in) the species lanes.
+  CHUI_REQUIRE(defectAfter(hi, 0.0) == Defect::kSpeciesCensus);
+  CHUI_REQUIRE(defectAfter(hi, 0.60) == Defect::kSpeciesCensus);
+  {
+    // All hydrogen as H^-: consistent nuclei, but -1 charge per particle.
+    core::SimulationState state = fresh();
+    auto& sidecar = state.gas_composition;
+    const double h = sidecar.value(layout.elementLane(ChemicalElement::kH), 0);
+    for (const ChemicalSpecies s : {ChemicalSpecies::kHI, ChemicalSpecies::kHII, ChemicalSpecies::kH2,
+                                    ChemicalSpecies::kH2p}) {
+      sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(s)), 0, 0.0);
+    }
+    sidecar.setValue(hm, 0, h);
+    CHUI_REQUIRE(closure.sample(sidecar, 0).defect == Defect::kElectronCensus);
+  }
+  core::SimulationState state = fresh();
+  auto& sidecar = state.gas_composition;
+  std::vector<double> delta(sidecar.laneCount(), 0.0);
+  CHUI_REQUIRE(closure.sample(sidecar, 0, std::vector<double>(2, 0.0)).defect == Defect::kLayout);
+  CHUI_REQUIRE(closure.sample(sidecar, 1).defect == Defect::kLayout);
+  // A lane emptied by transport up to round-off: inside the band it samples as
+  // the zero the commit publishes (bitwise the same mu); beyond it is refused.
+  sidecar.setValue(hm, 0, 1.0e-6);
+  delta[hm] = -1.0e-6 - 1.0e-14;
+  const ph::CompositionParticleSample clipped = closure.sample(sidecar, 0, delta);
+  CHUI_REQUIRE(clipped.valid);
+  delta[hm] = -1.0e-6 - 1.0e-10;
+  CHUI_REQUIRE(closure.sample(sidecar, 0, delta).defect == Defect::kNegativeLane);
+  sidecar.setValue(hm, 0, 0.0);
+  const ph::CompositionParticleSample committed = closure.sample(sidecar, 0);
+  CHUI_REQUIRE(committed.valid);
+  CHUI_REQUIRE(clipped.particle_content_code == committed.particle_content_code);
+  CHUI_REQUIRE(clipped.composition_mass_code == committed.composition_mass_code);
+}
+
+}  // namespace
+
 int main() {
   // cosmosim_physics references hydro symbols without a declared link edge
   // (pre-existing static-library order); one hydro call pulls the archive in.
@@ -544,5 +669,7 @@ int main() {
   testReconciliationKeepsSpeciesRatios();
   testLadderAndDustWeights();
   testMeanMolecularWeightRefresh();
+  testMixedAdaptiveRowsAgainstCensus();
+  testStrictSampling();
   return 0;
 }

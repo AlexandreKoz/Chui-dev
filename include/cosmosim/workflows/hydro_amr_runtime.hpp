@@ -89,6 +89,12 @@ class HydroAmrRuntime {
   // MHD-disabled runs.
   virtual void initializeMagneticState(core::SimulationState& /*state*/,
                                        const core::IntegratorState& /*integrator*/) {}
+  // Pass 20A (R20-03): rank-local, allocation-free. Re-derives the
+  // composition-derived gas caches (mean molecular weight, temperature mirror)
+  // of rows recreated by a layout event (migration unpack, restart, AMR).
+  // The TimeCoordinator calls it after every committed migration, before any
+  // consumer or output. No-op without an active composition.
+  virtual void rederiveGasCompositionCaches(core::SimulationState& /*state*/) noexcept {}
 };
 
 // Empty when every MHD admission predicate of the synchronized CPU reference
