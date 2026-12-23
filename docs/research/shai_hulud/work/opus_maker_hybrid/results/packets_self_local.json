@@ -1,0 +1,150 @@
+{
+ "meta": {
+  "command": "exp08_packets.py self local",
+  "python": "3.13.18",
+  "numpy": "2.5.3",
+  "scipy": "1.18.1",
+  "numba": "0.68.1",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "cpu_count": 4,
+  "numba_threads": 1,
+  "source_sha256_16": "029ebf48d9dfde80",
+  "timestamp": "2026-12-22T23:41:30Z"
+ },
+ "ic": "local",
+ "ng": 128,
+ "n_side": 512,
+ "reference": "ref_local_ng128_n2048.npz",
+ "arms": {
+  "nbody N=512": {
+   "rho_rel_l2": 8.444859490180593e-05,
+   "force_rel_l2": 2.756675919624343e-06,
+   "pk": 2.042785564620788e-05,
+   "state_bytes": 8388608,
+   "E": -1.8112595763671285e-08,
+   "x_rms_vs_same_lattice_nbody": 0.0
+  },
+  "nbody N=128": {
+   "rho_rel_l2": 0.047010192206199314,
+   "force_rel_l2": 0.0015973781201429884,
+   "pk": 0.010057955208633113,
+   "state_bytes": 524288,
+   "E": -1.8190009023338893e-08
+  },
+  "nbody N=256": {
+   "rho_rel_l2": 0.002327211695794213,
+   "force_rel_l2": 7.228924684198209e-05,
+   "pk": 0.00065533967165916,
+   "state_bytes": 2097152,
+   "E": -1.808795334139971e-08
+  },
+  "packets k2 from t=0.0": {
+   "rho_rel_l2": 0.004222482627178015,
+   "force_rel_l2": 0.0014454872609568831,
+   "pk": 0.011584264895470986,
+   "state_bytes": 6291456,
+   "E": 8.100025537125725e-07,
+   "x_rms_vs_same_lattice_nbody": 1.9731968030079688e-05,
+   "packets": 65536,
+   "atoms": 0
+  },
+  "packets k4 from t=0.0": {
+   "rho_rel_l2": 0.020469286998898228,
+   "force_rel_l2": 0.007056356779558665,
+   "pk": 0.05482807998290939,
+   "state_bytes": 1572864,
+   "E": 4.072393406214219e-06,
+   "x_rms_vs_same_lattice_nbody": 0.00010956487276150853,
+   "packets": 16384,
+   "atoms": 0
+  },
+  "packets k8 from t=0.0": {
+   "rho_rel_l2": 0.07598614982549352,
+   "force_rel_l2": 0.027129085591911004,
+   "pk": 0.19287921402141836,
+   "state_bytes": 393216,
+   "E": 1.6674920337126546e-05,
+   "x_rms_vs_same_lattice_nbody": 0.00045442398229880986,
+   "packets": 4096,
+   "atoms": 0
+  },
+  "packets k2 from t=1.0": {
+   "rho_rel_l2": 0.004068679126062933,
+   "force_rel_l2": 0.0014064849398629877,
+   "pk": 0.01125898436185916,
+   "state_bytes": 6291456,
+   "E": 8.080924930861438e-07,
+   "x_rms_vs_same_lattice_nbody": 1.9143703395552632e-05,
+   "packets": 65536,
+   "atoms": 0
+  },
+  "packets k4 from t=1.0": {
+   "rho_rel_l2": 0.019674970056615376,
+   "force_rel_l2": 0.006855335012340163,
+   "pk": 0.05317417940338729,
+   "state_bytes": 1572864,
+   "E": 4.060824570195881e-06,
+   "x_rms_vs_same_lattice_nbody": 0.0001068532254430538,
+   "packets": 16384,
+   "atoms": 0
+  },
+  "packets k8 from t=1.0": {
+   "rho_rel_l2": 0.07278883587768084,
+   "force_rel_l2": 0.02625854795111741,
+   "pk": 0.18645549065200376,
+   "state_bytes": 393216,
+   "E": 1.659924043982946e-05,
+   "x_rms_vs_same_lattice_nbody": 0.00044326087016070186,
+   "packets": 4096,
+   "atoms": 0
+  },
+  "packets k2 from t=2.0": {
+   "rho_rel_l2": 0.003517492572015231,
+   "force_rel_l2": 0.001143854680545008,
+   "pk": 0.008609757248810662,
+   "state_bytes": 6291456,
+   "E": 7.536862453260654e-07,
+   "x_rms_vs_same_lattice_nbody": 1.7020223842500128e-05,
+   "packets": 65536,
+   "atoms": 0
+  },
+  "packets k4 from t=2.0": {
+   "rho_rel_l2": 0.017112917801464792,
+   "force_rel_l2": 0.005600039291778322,
+   "pk": 0.040888685790553714,
+   "state_bytes": 1572864,
+   "E": 3.8081594358517837e-06,
+   "x_rms_vs_same_lattice_nbody": 9.772231860328558e-05,
+   "packets": 16384,
+   "atoms": 0
+  },
+  "packets k8 from t=2.0": {
+   "rho_rel_l2": 0.06407668795073242,
+   "force_rel_l2": 0.02160956960511873,
+   "pk": 0.14197225633062777,
+   "state_bytes": 393216,
+   "E": 1.5879018947485997e-05,
+   "x_rms_vs_same_lattice_nbody": 0.0004105031691776745,
+   "packets": 4096,
+   "atoms": 0
+  },
+  "packets k4 from t=0 split tol 0.0001": {
+   "rho_rel_l2": 0.0013478072400958203,
+   "force_rel_l2": 0.00048669610507096886,
+   "pk": 0.002040941272527924,
+   "state_bytes": 3000992,
+   "E": -1.596652788048202e-08,
+   "packets": 12951,
+   "atoms": 54928
+  },
+  "packets k4 from t=0 split tol 1e-05": {
+   "rho_rel_l2": 0.00021720757293203254,
+   "force_rel_l2": 0.00015250156275316336,
+   "pk": 0.0007269385626152052,
+   "state_bytes": 4162048,
+   "E": -1.8110498524839033e-08,
+   "packets": 10160,
+   "atoms": 99584
+  }
+ }
+}
