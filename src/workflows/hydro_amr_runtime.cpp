@@ -65,6 +65,7 @@
 #include "workflows/internal/mhd_runtime_bridge.hpp"
 #include "workflows/internal/mhd_composition_attempt.hpp"
 #include "workflows/internal/collective_regrid_transaction.hpp"
+#include "workflows/internal/composition_donor_stream.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/core/stage_transaction.hpp"
 
@@ -1162,10 +1163,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
           completion = [this, &context](physics::CompositionFluxAccumulator* flux,
                                         const internal::MhdCompositionAttempt::RemoteOwnerMap& owners,
                                         std::span<const double> stage_a_delta, bool intermediate) {
-            completeDistributedCompositionTransport(context, flux, owners, stage_a_delta, +0.5,
-                                                    intermediate,
-                                                    /*donor_base_delta=*/stage_a_delta,
-                                                    /*defer_commit=*/true);
+            completeMagnetizedCompositionTransport(context, flux, owners, stage_a_delta, intermediate);
           };
         }
         attempt.emplace(context.state, *m_mhd, m_memory_governor, m_mpi_context, std::move(completion));
@@ -4289,6 +4287,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     policy.require_explicit_geometry = true;
     policy.periodic = amr_options.physical_boundary_kind == hydro::HydroBoundaryKind::kPeriodic;
     policy.periodic_box_extent_comoving = amr_options.periodic_box_extent_comoving;
+    policy.communication_cap_bytes = internal::geometryProofCommunicationCap(m_config);
     const internal::AmrGeometryAssuranceResult result =
         m_geometry_assurance.assure(state, m_mpi_context, m_memory_governor, policy, phase);
     if (result.revalidated) {
@@ -4845,10 +4844,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   void completeDistributedCompositionTransport(
       core::StepContext& context,
       physics::CompositionFluxAccumulator* composition_flux,
-      std::span<const std::pair<std::uint64_t, int>> remote_cell_owner,
-      std::span<const double> subtract_delta = {}, double subtract_scale = 0.0,
-      bool intermediate = false, std::span<const double> donor_base_delta = {},
-      bool defer_commit = false) {
+      std::span<const std::pair<std::uint64_t, int>> remote_cell_owner) {
     const int rank = m_mpi_context.worldRank();
     const auto ownerOf = [&](std::uint64_t id) {
       const auto it = std::lower_bound(remote_cell_owner.begin(), remote_cell_owner.end(),
@@ -4918,16 +4914,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         if (!row.has_value()) {
           throw std::runtime_error("distributed composition: donor request for a cell this rank does not own");
         }
-        // Pass 19: donor state = sidecar (+ the private stage-A delta, so a
-        // stage-B remote donor uses M^(1) = M^n + D_A without any commit).
-        const std::size_t rows = sidecar.rowCount();
-        if (!donor_base_delta.empty() && donor_base_delta.size() != lanes * rows) {
-          throw std::runtime_error("distributed composition: donor base delta does not match lanes x rows");
-        }
-        const auto donor_value = [&](std::size_t lane) {
-          const double base = sidecar.value(lane, *row);
-          return donor_base_delta.empty() ? base : base + donor_base_delta[lane * rows + *row];
-        };
+        const auto donor_value = [&](std::size_t lane) { return sidecar.value(lane, *row); };
         double gas_mass = 0.0;
         for (std::uint32_t l = 0; l < d.element_lane_count; ++l) gas_mass += donor_value(d.element_lane_begin + l);
         for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) gas_mass += donor_value(d.dust_lane_begin + l);
@@ -5014,28 +5001,61 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
             context.state, inbound_corrections.gas_cell_id[i], inbound_corrections.lanesOf(i));
       }
       if (composition_flux != nullptr) {
-        // Pass 06: stage-B half reversal of the retained stage-A delta.
-        if (!subtract_delta.empty()) {
-          composition_flux->addScaledDelta(subtract_delta, subtract_scale);
-        }
         composition_flux->validatePrepared(context.state);
-        if (!intermediate || !defer_commit) {
-          admitCompositionSparseActivation(
-              context.state, *composition_flux, m_memory_governor,
-              "hydro.distributed_amr.adaptive_chemistry_rows");
-        }
+        admitCompositionSparseActivation(
+            context.state, *composition_flux, m_memory_governor,
+            "hydro.distributed_amr.adaptive_chemistry_rows");
       }
     } catch (...) { failure = std::current_exception(); }
     m_mpi_context.rethrowCollectivePreparationFailure(failure, "distributed composition validation");
-    // Pass 19: the MHD owner prepares inside its attempt and commits later.
-    if (defer_commit) return;
     if (composition_flux != nullptr) {
-      const physics::CompositionTransportCommitReport report = composition_flux->commit(context.state);
-      if (!intermediate) {
-        m_last_composition_transport = report;
-        refreshCommittedCompositionCaches(context.state);
-      }
+      m_last_composition_transport = composition_flux->commit(context.state);
+      refreshCommittedCompositionCaches(context.state);
     }
+  }
+
+  // Pass 20B (R20-06): the magnetized donor phase. Same physics as above
+  // (stage-B donors from M^n + D_A, half reversal of D_A, prepared privately,
+  // committed by the MHD attempt), but every exchange is windowed under the
+  // MHD communication cap and streamed into the private accumulator.
+  void completeMagnetizedCompositionTransport(
+      core::StepContext& context,
+      physics::CompositionFluxAccumulator* composition_flux,
+      const internal::MhdCompositionAttempt::RemoteOwnerMap& remote_cell_owner,
+      std::span<const double> stage_a_delta, bool intermediate) {
+    internal::CompositionDonorStreamOptions options;
+    internal::CompositionDonorStreamStats stats;
+    std::exception_ptr failure;
+    try {
+      options.governor = m_memory_governor;
+      options.communication_cap_bytes = core::checkedMemoryBytesMultiply(
+          m_config.mhd.performance.mhd_comm_budget_mib_per_rank, 1024ULL * 1024ULL, "MHD composition cap");
+      std::uint64_t live = core::checkedMemoryBytesAdd(
+          remote_cell_owner.capacity() * sizeof(remote_cell_owner[0]), m_mhd->compositionMetadataBytes(),
+          "MHD composition live communication bytes");
+      if (m_memory_governor != nullptr) {
+        const core::MemoryGovernorSnapshot snapshot = m_memory_governor->snapshot();
+        const auto comm = static_cast<std::size_t>(core::MemoryClass::kCommunication);
+        live = core::checkedMemoryBytesAdd(
+            live, core::checkedMemoryBytesAdd(snapshot.committed_by_class[comm], snapshot.reserved_by_class[comm],
+                                              "MHD composition live communication bytes"),
+            "MHD composition live communication bytes");
+      }
+      options.coexisting_bytes = live;
+      options.sequence = context.integrator_state.step_index;
+      options.stage = intermediate ? 0U : 1U;
+      options.epoch = m_mhd->hierarchyEpoch();
+    } catch (...) { failure = std::current_exception(); }
+    m_mpi_context.rethrowCollectivePreparationFailure(failure, "MHD composition donor phase setup");
+    internal::completeBoundedCompositionTransport(
+        m_mpi_context, context.state, composition_flux, remote_cell_owner, stage_a_delta, intermediate,
+        options, stats, [this, &context](const physics::CompositionFluxAccumulator& flux) {
+          // C04-02/03: the private shadow composition uses the same table.
+          if (m_config.numerics.hydro_shadow_enabled) {
+            m_shadow.provideRemoteDonorFractions(flux.remoteDonorIds(), flux.remoteDonorFractionTable(),
+                                                 context.state.gas_composition.laneCount());
+          }
+        });
   }
 
   // CHUI Part 3 Checkpoint B: automatic production refine/derefine (F6).
@@ -5815,6 +5835,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       geometry_policy.require_explicit_geometry = true;
       geometry_policy.periodic = amr_options.physical_boundary_kind == hydro::HydroBoundaryKind::kPeriodic;
       geometry_policy.periodic_box_extent_comoving = amr_options.periodic_box_extent_comoving;
+      geometry_policy.communication_cap_bytes = internal::geometryProofCommunicationCap(m_config);
       const auto geometry = assurance.assure(candidate, m_mpi_context, m_memory_governor,
           geometry_policy, "production AMR leaf-tiling proof (regrid candidate)");
       domain.origin_comoving = geometry.origin_comoving;

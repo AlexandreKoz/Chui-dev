@@ -35,8 +35,14 @@
 // partial aggregate only retains the corners of its own owned region
 // (surface-proportional), which bounds the distributed reduction.
 //
+// Distributed evaluation. The equality W == W_B is pointwise, so any fixed
+// partition of the lattice points proves it: each point is summed by one
+// elected rank (amrCoverageElectedRank) and compared there against the box
+// measure restricted to the points that rank elects
+// (findAmrTilingShareDefects). No rank ever materializes the whole measure.
+//
 // This header is MPI-free. The collective orchestration (vote, reductions,
-// bounded gather, memory admission, cache) lives in
+// directed routing, memory admission, cache) lives in
 // src/workflows/internal/amr_geometry_assurance.{hpp,cpp}.
 
 #include <array>
@@ -117,6 +123,38 @@ void appendAmrPatchSignedCorners(
 // Sorts by lattice index, merges equal points (checked int64 addition) and
 // removes zero-weight points. O(n log n), in place.
 void aggregateAmrSignedCorners(std::vector<AmrSignedLatticeCorner>& corners);
+
+// Deterministic election of the rank that sums one lattice point. Any fixed
+// partition is exact; this mix spreads neighbouring points across ranks.
+[[nodiscard]] std::uint32_t amrCoverageElectedRank(
+    const std::array<std::int64_t, 3>& index, std::uint32_t rank_count) noexcept;
+
+// One lattice point whose coverage measure differs from the bounding box.
+struct AmrTilingDefect {
+  std::array<std::int64_t, 3> index{0, 0, 0};
+  std::int64_t observed = 0;
+  std::int64_t expected = 0;
+};
+static_assert(std::is_trivially_copyable_v<AmrTilingDefect>);
+
+// `aggregated_share` must be the aggregate of ALL contributions to the points
+// elected by `elected_rank` (and contain only such points). Returns the number
+// of defective points and writes the first ones, in lattice order, into
+// `samples` (as many as fit). Allocation-free.
+std::uint64_t findAmrTilingShareDefects(
+    const AmrCoverageLattice& lattice,
+    std::span<const AmrSignedLatticeCorner> aggregated_share,
+    std::uint32_t elected_rank,
+    std::uint32_t rank_count,
+    std::span<AmrTilingDefect> samples);
+
+// The exact-tiling diagnostic for `defect_points` > 0, listing `samples` and
+// classifying the defect from the summed lattice volume.
+[[nodiscard]] std::string describeAmrTilingDefects(
+    const AmrCoverageLattice& lattice,
+    std::span<const AmrTilingDefect> samples,
+    std::uint64_t defect_points,
+    long double summed_lattice_volume);
 
 struct AmrTilingVerdict {
   bool exact_tiling = false;

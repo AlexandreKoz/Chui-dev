@@ -60,7 +60,7 @@
         "docs/architecture/chui_rmhd_integration_specification_v02_addendum.md"
       ],
       "notes": [
-        "latest implementation state: ctx notes --doc chui_mhd_implementation_pass15 <terms>; composition particle closure / cell-local mu / stage-local composition: ctx notes --doc chui_mhd_implementation_pass19_status <terms>; composition mode, attempt/publication transaction, terminal faults, mu/T cache ownership: ctx notes --doc chui_mhd_implementation_pass20a_status <terms>"
+        "latest implementation state: ctx notes --doc chui_mhd_implementation_pass15 <terms>; composition particle closure / cell-local mu / stage-local composition: ctx notes --doc chui_mhd_implementation_pass19_status <terms>; composition mode, attempt/publication transaction, terminal faults, mu/T cache ownership: ctx notes --doc chui_mhd_implementation_pass20a_status <terms>; magnetized migration streaming, communication cap, startup proof, composition donor stream: ctx notes --doc chui_mhd_implementation_pass20b_status <terms>"
       ]
     },
     "radiation": {

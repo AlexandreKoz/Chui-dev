@@ -1564,3 +1564,11 @@ Still open: M07-09 cell-local mu (table + composition still refused), M07-07 til
 halo-slab fragmentation, M07-11 migration prepublication transaction, F1/F2/F3 derivations,
 production 2/4-rank fault fixtures, BP02/03/06-09 and G/I/N campaign source, full MP12
 telemetry. Pre-existing outside MHD scope: non-MHD collective snapshot writer seams.
+
+## 2026-12-23 — CHUI MHD Pass 20B open items (see `chui_mhd_implementation_pass20b_status.md`)
+
+- Regrid per-parent exterior flux / shared boundary / positivity and anisotropic curl closure (Pass 23).
+- A governed distributed composition production step and the `HydroAmrRuntime` donor wrapper are not run (MP02,
+  Pass 21A/21B).
+- Generic (non-production) regrid controller payloads are still checked after allocation.
+- Migration under shared-node memory pressure not run; batched particle commits rebuild O(batches × N).

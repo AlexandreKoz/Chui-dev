@@ -100,6 +100,25 @@ class WireWriter {
     for (const std::uint8_t byte : value) put(byte);
   }
 
+  // Pass 20B: a section of `count` fixed-size elements of `element_bytes`
+  // each. In window mode only the elements intersecting the window are
+  // emitted (the others advance the position), so a range costs O(range).
+  template <class Emit>
+  void elements(std::uint64_t count, std::uint64_t element_bytes, Emit&& emit) {
+    if (m_mode != Mode::kWindow) {
+      for (std::uint64_t i = 0U; i < count; ++i) emit(i);
+      return;
+    }
+    const std::uint64_t window_end = m_window_begin + m_window.size();
+    std::uint64_t i = 0U;
+    if (m_position < m_window_begin && element_bytes != 0U) {
+      i = std::min(count, (m_window_begin - m_position) / element_bytes);
+      m_position += i * element_bytes;
+    }
+    for (; i < count && m_position < window_end; ++i) emit(i);
+    m_position += (count - i) * element_bytes;
+  }
+
   [[nodiscard]] std::vector<std::uint8_t> take() && { return std::move(m_bytes); }
   [[nodiscard]] std::uint64_t position() const noexcept { return m_position; }
   [[nodiscard]] std::uint64_t digestValue() const noexcept { return m_digest; }
@@ -857,6 +876,39 @@ core::ParticleMigrationRecord decodeParticleMigrationRecord(
 }
 
 namespace {
+void appendMagneticHeader(WireWriter& out, std::string_view sha, const core::MagneticFacePatchRecord& m) {
+  out.u64(static_cast<std::uint64_t>(sha.size()));
+  for (const char c : sha) out.u8(static_cast<std::uint8_t>(c));
+  out.u64(m.patch_id);
+  out.u64(m.geometry_generation);
+  out.i32(m.level);
+  out.u32(m.nx);
+  out.u32(m.ny);
+  out.u32(m.nz);
+  for (const double v : {m.origin_x_comoving, m.origin_y_comoving, m.origin_z_comoving,
+                         m.cell_width_x_comoving, m.cell_width_y_comoving, m.cell_width_z_comoving}) {
+    out.f64(v);
+  }
+}
+
+void appendRadiationHeader(WireWriter& out, std::string_view sha, std::uint32_t group_count, double scale_factor,
+                           const core::RadiationPatchRecord& r) {
+  out.u64(static_cast<std::uint64_t>(sha.size()));
+  for (const char c : sha) out.u8(static_cast<std::uint8_t>(c));
+  out.u32(group_count);
+  out.f64(scale_factor);
+  out.u64(r.patch_id);
+  out.u64(r.geometry_generation);
+  out.i32(r.level);
+  out.u32(r.nx);
+  out.u32(r.ny);
+  out.u32(r.nz);
+  for (const double v : {r.origin_x_comoving, r.origin_y_comoving, r.origin_z_comoving, r.cell_width_x_comoving,
+                         r.cell_width_y_comoving, r.cell_width_z_comoving}) {
+    out.f64(v);
+  }
+}
+
 void writeAmrPatchRecord(WireWriter& out, const core::AmrPatchMigrationRecord& record) {
   out.u32(k_amr_patch_record_wire_version);
   appendAmrPatchFields(out, record.patch);
@@ -880,22 +932,7 @@ void writeAmrPatchRecord(WireWriter& out, const core::AmrPatchMigrationRecord& r
   // v6: magnetic face payload (bitwise f64).
   out.u8(record.has_magnetic_faces ? 1U : 0U);
   if (record.has_magnetic_faces) {
-    const core::MagneticFacePatchRecord& m = record.magnetic_record;
-    out.u64(static_cast<std::uint64_t>(record.magnetic_coefficient_table_sha256.size()));
-    for (const char c : record.magnetic_coefficient_table_sha256) {
-      out.u8(static_cast<std::uint8_t>(c));
-    }
-    out.u64(m.patch_id);
-    out.u64(m.geometry_generation);
-    out.i32(m.level);
-    out.u32(m.nx);
-    out.u32(m.ny);
-    out.u32(m.nz);
-    for (const double v : {m.origin_x_comoving, m.origin_y_comoving, m.origin_z_comoving,
-                           m.cell_width_x_comoving, m.cell_width_y_comoving,
-                           m.cell_width_z_comoving}) {
-      out.f64(v);
-    }
+    appendMagneticHeader(out, record.magnetic_coefficient_table_sha256, record.magnetic_record);
     for (const std::vector<double>* lane :
          {&record.magnetic_flux_x_comoving, &record.magnetic_flux_y_comoving,
           &record.magnetic_flux_z_comoving}) {
@@ -908,21 +945,8 @@ void writeAmrPatchRecord(WireWriter& out, const core::AmrPatchMigrationRecord& r
   // v7 (continuation F03/I03): radiation moments payload (bitwise f64).
   out.u8(record.has_radiation ? 1U : 0U);
   if (record.has_radiation) {
-    const core::RadiationPatchRecord& r = record.radiation_record;
-    out.u64(static_cast<std::uint64_t>(record.radiation_spectral_sha256.size()));
-    for (const char c : record.radiation_spectral_sha256) out.u8(static_cast<std::uint8_t>(c));
-    out.u32(record.radiation_group_count);
-    out.f64(record.radiation_scale_factor);
-    out.u64(r.patch_id);
-    out.u64(r.geometry_generation);
-    out.i32(r.level);
-    out.u32(r.nx);
-    out.u32(r.ny);
-    out.u32(r.nz);
-    for (const double v : {r.origin_x_comoving, r.origin_y_comoving, r.origin_z_comoving, r.cell_width_x_comoving,
-                           r.cell_width_y_comoving, r.cell_width_z_comoving}) {
-      out.f64(v);
-    }
+    appendRadiationHeader(out, record.radiation_spectral_sha256, record.radiation_group_count,
+                          record.radiation_scale_factor, record.radiation_record);
     for (const std::vector<double>* lane : {&record.radiation_energy_comoving, &record.radiation_flux_x_comoving,
                                             &record.radiation_flux_y_comoving, &record.radiation_flux_z_comoving}) {
       out.u64(static_cast<std::uint64_t>(lane->size()));
@@ -1518,6 +1542,524 @@ ParticleWireReferenceWidths particleWireReferenceWidths() {
       .black_hole_extra_bytes = encodeParticleMigrationRecord(black_hole).size() - dm_bytes,
       .tracer_extra_bytes = encodeParticleMigrationRecord(tracer).size() - dm_bytes,
   };
+}
+
+
+// ---------------------------------------------------------------------------
+// Pass 20B: state-based patch producer and incremental patch decoder.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr std::size_t k_patch_head_bytes = 4U + 90U + 8U;
+constexpr std::size_t k_cell_prefix_bytes = sizeof(std::uint32_t) + k_gas_fields_wire_bytes;
+constexpr std::size_t k_magnetic_header_bytes = 8U + 8U + 4U + 3U * 4U + 6U * 8U;
+constexpr std::size_t k_radiation_header_bytes = 4U + 8U + 8U + 8U + 4U + 3U * 4U + 6U * 8U;
+constexpr std::size_t k_max_sha_bytes = 128U;
+constexpr std::size_t k_value_batch = 64U;
+
+[[nodiscard]] std::array<std::uint64_t, 3> faceCountsOf(const core::MagneticFacePatchRecord& m) {
+  const auto mul = [](std::uint64_t a, std::uint64_t b, std::uint64_t c) {
+    return core::checkedMemoryBytesMultiply(core::checkedMemoryBytesMultiply(a, b, "magnetic faces"), c,
+                                            "magnetic faces");
+  };
+  return {mul(m.nx + 1ULL, m.ny, m.nz), mul(m.nx, m.ny + 1ULL, m.nz), mul(m.nx, m.ny, m.nz + 1ULL)};
+}
+
+[[nodiscard]] std::uint64_t radiationCountOf(const core::RadiationPatchRecord& r, std::uint32_t groups) {
+  return core::checkedMemoryBytesMultiply(
+      core::checkedMemoryBytesMultiply(static_cast<std::uint64_t>(r.nx) * r.ny, r.nz, "radiation cells"), groups,
+      "radiation values");
+}
+
+void writeStatePatchRecord(WireWriter& out, const AmrPatchStateWireSource& source) {
+  const core::SimulationState& state = source.state();
+  const core::AmrPatchInboundShape shape = source.shape();
+  core::AmrPatchMigrationFields patch = state.amrPatchMigrationFieldsForRow(source.patchIndex());
+  patch.owning_rank = source.destinationRank();
+  const std::uint32_t first_cell = state.patches.first_cell[source.patchIndex()];
+  out.u32(k_amr_patch_record_wire_version);
+  appendAmrPatchFields(out, patch);
+  out.u64(static_cast<std::uint64_t>(shape.cell_count));
+  const std::uint64_t cell_bytes = k_cell_prefix_bytes + 8U * source.compositionWidth();
+  out.elements(shape.cell_count, cell_bytes, [&](std::uint64_t k) {
+    core::GasCellMigrationFields fields =
+        state.gasCellMigrationFieldsForRow(first_cell + static_cast<std::uint32_t>(k));
+    fields.patch_index = 0U;
+    fields.owning_patch_id = patch.patch_id;
+    fields.destination_local_cell_row = static_cast<std::uint32_t>(k);
+    out.u32(source.destinationRank());
+    appendGasFields(out, fields);
+  });
+  out.u64(static_cast<std::uint64_t>(shape.cell_count));
+  const core::HierarchicalTimeBinScheduler& scheduler = source.gasScheduler();
+  out.elements(shape.cell_count, k_gas_scheduler_wire_bytes, [&](std::uint64_t k) {
+    const std::uint32_t row = first_cell + static_cast<std::uint32_t>(k);
+    const auto gas_cell_id = state.gas_cell_identity.gasCellIdForLocalRow(row);
+    if (!gas_cell_id.has_value()) {
+      throw std::runtime_error("patch migration producer: identity map is missing a cell row");
+    }
+    appendGasSchedulerRecord(out, core::GasCellSchedulerMigrationRecord{
+        .gas_cell_id = *gas_cell_id,
+        .bin_index = scheduler.binIndex(row),
+        .next_activation_tick = scheduler.nextActivationTick(row),
+        .pending_bin_index = scheduler.pendingBinIndex(row),
+    });
+  });
+  out.u64(0U);  // pending flux registers: drained (checked at construction)
+  out.u64(0U);  // temporal-boundary histories: drained
+  const core::MagneticFacePatchRecord* magnetic = source.magnetic();
+  out.u8(magnetic != nullptr ? 1U : 0U);
+  if (magnetic != nullptr) {
+    appendMagneticHeader(out, state.magnetic_faces.coefficient_table_sha256, *magnetic);
+    const std::array<std::uint64_t, 3> counts = faceCountsOf(*magnetic);
+    const std::array<const core::AlignedVector<double>*, 3> lanes{
+        &state.magnetic_faces.face_flux_x_comoving, &state.magnetic_faces.face_flux_y_comoving,
+        &state.magnetic_faces.face_flux_z_comoving};
+    const std::array<std::uint64_t, 3> offsets{
+        magnetic->flux_x_offset, magnetic->flux_y_offset, magnetic->flux_z_offset};
+    for (std::size_t axis = 0U; axis < 3U; ++axis) {
+      out.u64(counts[axis]);
+      const double* values = lanes[axis]->data() + offsets[axis];
+      out.elements(counts[axis], sizeof(double), [&](std::uint64_t i) { out.f64(values[i]); });
+    }
+  }
+  const core::RadiationPatchRecord* radiation = source.radiation();
+  out.u8(radiation != nullptr ? 1U : 0U);
+  if (radiation != nullptr) {
+    const core::RadiationMomentSoa& moments = state.radiation;
+    appendRadiationHeader(out, moments.spectral_definition_sha256, moments.group_count, moments.scale_factor,
+                          *radiation);
+    const std::uint64_t count = radiationCountOf(*radiation, moments.group_count);
+    for (const core::AlignedVector<double>* lane :
+         {&moments.energy_density_comoving, &moments.flux_x_comoving, &moments.flux_y_comoving,
+          &moments.flux_z_comoving}) {
+      out.u64(count);
+      const double* values = lane->data() + radiation->value_offset;
+      out.elements(count, sizeof(double), [&](std::uint64_t i) { out.f64(values[i]); });
+    }
+  }
+}
+
+}  // namespace
+
+AmrPatchStateWireSource::AmrPatchStateWireSource(const core::SimulationState& state,
+                                                 const core::HierarchicalTimeBinScheduler& gas_scheduler,
+                                                 std::uint32_t patch_index, std::uint32_t destination_rank)
+    : m_state(&state), m_scheduler(&gas_scheduler), m_patch_index(patch_index), m_destination(destination_rank) {
+  if (patch_index >= state.patches.size()) {
+    throw std::out_of_range("patch migration producer: local patch index is out of range");
+  }
+  if (gas_scheduler.elementCount() != state.cells.size()) {
+    throw std::invalid_argument("patch migration producer: gas scheduler size mismatch");
+  }
+  const std::uint32_t first_cell = state.patches.first_cell[patch_index];
+  const std::uint32_t cell_count = state.patches.cell_count[patch_index];
+  if (static_cast<std::uint64_t>(first_cell) + cell_count > state.cells.size()) {
+    throw std::runtime_error("patch migration producer: patch cell range is outside CellSoa");
+  }
+  const std::uint64_t patch_id = state.patches.patch_id[patch_index];
+  for (const core::PendingFluxRegisterRecord& pending : state.pending_flux_registers.records()) {
+    if (pending.coarse_patch_id == patch_id) {
+      throw std::logic_error("patch migration producer requires drained AMR flux registers");
+    }
+  }
+  for (const core::AmrTemporalBoundaryHistoryRecord& history : state.amr_temporal_boundary_history.records()) {
+    if (history.patch_id == patch_id) {
+      throw std::logic_error("patch migration producer requires drained AMR temporal history");
+    }
+  }
+  if (!state.magnetic_faces.empty()) {
+    for (const core::MagneticFacePatchRecord& m : state.magnetic_faces.patches) {
+      if (m.patch_id != patch_id) continue;
+      const std::array<std::uint64_t, 3> counts = faceCountsOf(m);
+      if (m.flux_x_offset + counts[0] > state.magnetic_faces.face_flux_x_comoving.size() ||
+          m.flux_y_offset + counts[1] > state.magnetic_faces.face_flux_y_comoving.size() ||
+          m.flux_z_offset + counts[2] > state.magnetic_faces.face_flux_z_comoving.size()) {
+        throw std::runtime_error("patch migration producer: magnetic record exceeds its face lanes");
+      }
+      m_magnetic = &m;
+      break;
+    }
+    if (m_magnetic == nullptr && cell_count != 0U) {
+      throw std::runtime_error("patch migration producer: magnetized state has no face record for a migrating patch");
+    }
+  }
+  if (state.radiation.initialized() && !state.radiation.empty()) {
+    for (const core::RadiationPatchRecord& r : state.radiation.patches) {
+      if (r.patch_id != patch_id) continue;
+      if (r.value_offset + radiationCountOf(r, state.radiation.group_count) >
+          state.radiation.energy_density_comoving.size()) {
+        throw std::runtime_error("patch migration producer: radiation record exceeds its lanes");
+      }
+      m_radiation = &r;
+      break;
+    }
+    if (m_radiation == nullptr && cell_count != 0U) {
+      throw std::runtime_error("patch migration producer: radiation state has no record for a migrating patch");
+    }
+  }
+  m_composition_width = state.gas_composition.enabled() ? state.gas_composition.packedRowWidth() : 0U;
+
+  const core::AmrPatchMigrationFields fields = state.amrPatchMigrationFieldsForRow(patch_index);
+  m_shape.patch_id = fields.patch_id;
+  m_shape.cell_count = fields.cell_count;
+  m_shape.level = fields.level;
+  m_shape.cell_dims = {fields.cell_dim_x, fields.cell_dim_y, fields.cell_dim_z};
+  m_shape.has_magnetic_faces = m_magnetic != nullptr;
+  m_shape.has_radiation = m_radiation != nullptr;
+  if (state.gas_composition.enabled() && state.gas_composition.sparseStorageEnabled()) {
+    for (std::uint32_t k = 0U; k < cell_count; ++k) {
+      m_shape.explicit_sparse_rows += state.gas_composition.hasExplicitSparseRow(first_cell + k) ? 1U : 0U;
+    }
+  }
+
+  const auto add = [](std::uint64_t a, std::uint64_t b) {
+    return core::checkedMemoryBytesAdd(a, b, "patch migration wire bytes");
+  };
+  const auto mul = [](std::uint64_t a, std::uint64_t b) {
+    return core::checkedMemoryBytesMultiply(a, b, "patch migration wire bytes");
+  };
+  std::uint64_t bytes = k_patch_head_bytes;
+  bytes = add(bytes, mul(cell_count, k_cell_prefix_bytes + 8U * m_composition_width));
+  bytes = add(bytes, add(8U, mul(cell_count, k_gas_scheduler_wire_bytes)));
+  bytes = add(bytes, 16U);
+  bytes = add(bytes, 1U);
+  if (m_magnetic != nullptr) {
+    const std::array<std::uint64_t, 3> counts = faceCountsOf(*m_magnetic);
+    bytes = add(bytes, 8U + state.magnetic_faces.coefficient_table_sha256.size() + k_magnetic_header_bytes);
+    for (const std::uint64_t n : counts) bytes = add(bytes, add(8U, mul(n, sizeof(double))));
+  }
+  bytes = add(bytes, 1U);
+  if (m_radiation != nullptr) {
+    const std::uint64_t n = radiationCountOf(*m_radiation, state.radiation.group_count);
+    bytes = add(bytes, 8U + state.radiation.spectral_definition_sha256.size() + k_radiation_header_bytes);
+    bytes = add(bytes, mul(4U, add(8U, mul(n, sizeof(double)))));
+  }
+  m_bytes = bytes;
+}
+
+RecordWireDigest AmrPatchStateWireSource::digest() const {
+  WireWriter out = WireWriter::digest();
+  writeStatePatchRecord(out, *this);
+  if (out.position() != m_bytes) {
+    throw std::logic_error("patch migration producer: logical length differs from its section layout");
+  }
+  return RecordWireDigest{.bytes = out.position(), .fnv1a64 = out.digestValue()};
+}
+
+void AmrPatchStateWireSource::encodeRange(std::uint64_t offset, std::span<std::uint8_t> out) const {
+  if (offset > m_bytes || out.size() > m_bytes - offset) {
+    throw std::out_of_range("patch migration producer: range is outside the record");
+  }
+  if (out.empty()) return;
+  WireWriter writer = WireWriter::window(core::checkedIntegralNarrow<std::size_t>(offset, "patch range offset"), out);
+  writeStatePatchRecord(writer, *this);
+}
+
+AmrPatchStreamDecoder::AmrPatchStreamDecoder(std::size_t composition_width)
+    : m_composition_width(composition_width) {
+  m_staging.reserve(static_cast<std::size_t>(stagingBytes(composition_width)));
+  m_sha.reserve(k_max_sha_bytes);
+}
+
+std::uint64_t AmrPatchStreamDecoder::stagingBytes(std::size_t composition_width) noexcept {
+  const std::uint64_t cell = k_cell_prefix_bytes + 8U * static_cast<std::uint64_t>(composition_width);
+  return std::max<std::uint64_t>({cell, k_max_sha_bytes, k_patch_head_bytes});
+}
+
+void AmrPatchStreamDecoder::begin(core::AmrPatchMigrationBuilder& builder, std::size_t slot,
+                                  const core::AmrPatchInboundShape& shape, std::uint64_t total_bytes,
+                                  std::span<core::GasCellSchedulerMigrationRecord> schedulers) {
+  if (m_builder != nullptr) {
+    throw std::logic_error("patch migration decoder: previous record is not finished");
+  }
+  if (schedulers.size() != shape.cell_count) {
+    throw std::logic_error("patch migration decoder: scheduler destination does not match the shape");
+  }
+  m_builder = &builder;
+  m_slot = slot;
+  m_shape = shape;
+  m_schedulers = schedulers;
+  m_total = total_bytes;
+  m_consumed = 0U;
+  m_index = 0U;
+  m_lane = 0U;
+  m_staging.clear();
+  expect(Section::kHead, k_patch_head_bytes);
+}
+
+void AmrPatchStreamDecoder::expect(Section section, std::size_t bytes) {
+  m_section = section;
+  m_need = bytes;
+  m_staging.clear();
+}
+
+void AmrPatchStreamDecoder::feed(std::span<const std::uint8_t> bytes) {
+  if (m_builder == nullptr) {
+    throw std::logic_error("patch migration decoder: no active record");
+  }
+  if (bytes.size() > m_total - m_consumed) {
+    throw std::runtime_error("patch migration decoder: record exceeds its declared extent");
+  }
+  while (!bytes.empty()) {
+    if (m_section == Section::kDone) {
+      throw std::runtime_error("AMR patch migration wire record has trailing bytes");
+    }
+    if (m_section == Section::kMagneticValues || m_section == Section::kRadiationValues) {
+      consumeValues(bytes);
+      continue;
+    }
+    const std::size_t take = std::min(m_need - m_staging.size(), bytes.size());
+    m_staging.insert(m_staging.end(), bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(take));
+    bytes = bytes.subspan(take);
+    m_consumed += take;
+    if (m_staging.size() == m_need) handle();
+  }
+}
+
+void AmrPatchStreamDecoder::consumeValues(std::span<const std::uint8_t>& bytes) {
+  std::array<double, k_value_batch> batch{};
+  std::size_t count = 0U;
+  const std::uint64_t first = m_value_index;
+  // A value split across fragments is completed in the staging buffer first.
+  if (!m_staging.empty() || bytes.size() < sizeof(double)) {
+    const std::size_t take = std::min(sizeof(double) - m_staging.size(), bytes.size());
+    m_staging.insert(m_staging.end(), bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(take));
+    bytes = bytes.subspan(take);
+    m_consumed += take;
+    if (m_staging.size() < sizeof(double)) return;
+    WireReader in(m_staging);
+    batch[count++] = in.f64("patch_lane_value");
+    m_staging.clear();
+    ++m_value_index;
+  }
+  const std::size_t whole = static_cast<std::size_t>(std::min<std::uint64_t>(
+      {bytes.size() / sizeof(double), m_values - m_value_index, k_value_batch - count}));
+  if (whole != 0U) {
+    WireReader in(bytes.subspan(0U, whole * sizeof(double)));
+    for (std::size_t i = 0U; i < whole; ++i) batch[count++] = in.f64("patch_lane_value");
+    bytes = bytes.subspan(whole * sizeof(double));
+    m_consumed += whole * sizeof(double);
+    m_value_index += whole;
+  }
+  if (count != 0U) {
+    const std::span<const double> values(batch.data(), count);
+    if (m_section == Section::kMagneticValues) {
+      m_builder->writeMagneticFaces(m_slot, m_lane, static_cast<std::size_t>(first), values);
+    } else {
+      m_builder->writeRadiationValues(m_slot, m_lane, static_cast<std::size_t>(first), values);
+    }
+  }
+  if (m_value_index == m_values) nextValueLane();
+}
+
+void AmrPatchStreamDecoder::nextValueLane() {
+  const bool magnetic = m_section == Section::kMagneticValues;
+  ++m_lane;
+  if (magnetic && m_lane < 3U) {
+    expect(Section::kMagneticCount, sizeof(std::uint64_t));
+  } else if (!magnetic && m_lane < 4U) {
+    expect(Section::kRadiationCount, sizeof(std::uint64_t));
+  } else if (magnetic) {
+    enterRadiation();
+  } else {
+    m_section = Section::kDone;
+  }
+}
+
+void AmrPatchStreamDecoder::enterRadiation() { expect(Section::kRadiationFlag, 1U); }
+
+void AmrPatchStreamDecoder::handle() {
+  WireReader in(m_staging);
+  switch (m_section) {
+    case Section::kHead: {
+      if (in.u32("amr_patch_wire_version") != k_amr_patch_record_wire_version) {
+        throw std::runtime_error("unsupported AMR patch migration wire version");
+      }
+      const core::AmrPatchMigrationFields patch = readAmrPatchFields(in);
+      if (in.u64("amr_patch_gas_cell_count") != m_shape.cell_count) {
+        throw std::runtime_error("AMR patch migration wire gas-cell count disagrees with its agreed shape");
+      }
+      m_builder->beginPatch(m_slot, patch);
+      m_index = 0U;
+      expect(Section::kCellPrefix, k_cell_prefix_bytes);
+      return;
+    }
+    case Section::kCellPrefix:
+    case Section::kCellComposition: {
+      if (m_section == Section::kCellPrefix) {
+        WireReader width_reader(std::span<const std::uint8_t>(m_staging).subspan(m_staging.size() - 4U));
+        if (width_reader.u32("gas_composition_payload_width") != m_composition_width) {
+          throw std::runtime_error("AMR patch migration wire composition width disagrees with the destination layout");
+        }
+        if (m_composition_width != 0U) {
+          m_section = Section::kCellComposition;
+          m_need = k_cell_prefix_bytes + 8U * m_composition_width;
+          return;
+        }
+      }
+      const std::uint32_t owning_rank = in.u32("gas_cell_owning_rank");
+      const core::GasCellMigrationFields fields = readGasFields(in);
+      m_builder->writeCell(m_slot, static_cast<std::uint32_t>(m_index), owning_rank, fields);
+      if (++m_index < m_shape.cell_count) {
+        expect(Section::kCellPrefix, k_cell_prefix_bytes);
+      } else {
+        expect(Section::kSchedulerCount, sizeof(std::uint64_t));
+      }
+      return;
+    }
+    case Section::kSchedulerCount:
+      if (in.u64("amr_patch_scheduler_record_count") != m_shape.cell_count) {
+        throw std::runtime_error("AMR patch migration wire scheduler record count does not match gas-cell count");
+      }
+      m_index = 0U;
+      expect(Section::kScheduler, k_gas_scheduler_wire_bytes);
+      return;
+    case Section::kScheduler:
+      m_schedulers[m_index] = readGasSchedulerRecord(in);
+      if (++m_index < m_shape.cell_count) {
+        expect(Section::kScheduler, k_gas_scheduler_wire_bytes);
+      } else {
+        expect(Section::kLegacyCounts, 2U * sizeof(std::uint64_t));
+      }
+      return;
+    case Section::kLegacyCounts: {
+      const std::uint64_t pending = in.u64("amr_patch_pending_flux_count");
+      const std::uint64_t history = in.u64("amr_patch_temporal_history_count");
+      if (pending != 0U || history != 0U) {
+        throw std::runtime_error("streamed AMR patch migration requires drained registers and history");
+      }
+      expect(Section::kMagneticFlag, 1U);
+      return;
+    }
+    case Section::kMagneticFlag: {
+      const std::uint8_t flag = in.u8("amr_patch_magnetic_flag");
+      if (flag > 1U) throw std::runtime_error("AMR patch migration wire magnetic flag is invalid");
+      if ((flag == 1U) != m_shape.has_magnetic_faces) {
+        throw std::runtime_error("AMR patch migration wire magnetic flag disagrees with its agreed shape");
+      }
+      if (flag == 1U) {
+        expect(Section::kMagneticShaLength, sizeof(std::uint64_t));
+      } else {
+        enterRadiation();
+      }
+      return;
+    }
+    case Section::kMagneticShaLength:
+    case Section::kRadiationShaLength: {
+      m_sha_length = in.u64("patch_sha_length");
+      if (m_sha_length > k_max_sha_bytes) throw std::runtime_error("AMR patch migration wire SHA is too long");
+      const bool magnetic = m_section == Section::kMagneticShaLength;
+      m_sha.clear();
+      if (m_sha_length != 0U) {
+        expect(magnetic ? Section::kMagneticSha : Section::kRadiationSha, static_cast<std::size_t>(m_sha_length));
+      } else {
+        expect(magnetic ? Section::kMagneticHeader : Section::kRadiationHeader,
+               magnetic ? k_magnetic_header_bytes : k_radiation_header_bytes);
+      }
+      return;
+    }
+    case Section::kMagneticSha:
+    case Section::kRadiationSha: {
+      const bool magnetic = m_section == Section::kMagneticSha;
+      m_sha.assign(m_staging.begin(), m_staging.end());
+      expect(magnetic ? Section::kMagneticHeader : Section::kRadiationHeader,
+             magnetic ? k_magnetic_header_bytes : k_radiation_header_bytes);
+      return;
+    }
+    case Section::kMagneticHeader: {
+      core::MagneticFacePatchRecord m;
+      m.patch_id = in.u64("magnetic_patch_id");
+      m.geometry_generation = in.u64("magnetic_geometry_generation");
+      m.level = in.i32("magnetic_level");
+      m.nx = in.u32("magnetic_nx");
+      m.ny = in.u32("magnetic_ny");
+      m.nz = in.u32("magnetic_nz");
+      m.origin_x_comoving = in.f64("magnetic_origin_x");
+      m.origin_y_comoving = in.f64("magnetic_origin_y");
+      m.origin_z_comoving = in.f64("magnetic_origin_z");
+      m.cell_width_x_comoving = in.f64("magnetic_width_x");
+      m.cell_width_y_comoving = in.f64("magnetic_width_y");
+      m.cell_width_z_comoving = in.f64("magnetic_width_z");
+      if (m.nx != m_shape.cell_dims[0] || m.ny != m_shape.cell_dims[1] || m.nz != m_shape.cell_dims[2] ||
+          m.patch_id != m_shape.patch_id) {
+        throw std::runtime_error("AMR patch migration wire magnetic dimensions do not match its gas patch");
+      }
+      m_builder->beginMagnetic(m_slot, m, m_sha);
+      m_lane = 0U;
+      expect(Section::kMagneticCount, sizeof(std::uint64_t));
+      return;
+    }
+    case Section::kMagneticCount:
+    case Section::kRadiationCount: {
+      const bool magnetic = m_section == Section::kMagneticCount;
+      const std::uint64_t count = in.u64("patch_lane_value_count");
+      const std::uint64_t nx = m_shape.cell_dims[0];
+      const std::uint64_t ny = m_shape.cell_dims[1];
+      const std::uint64_t nz = m_shape.cell_dims[2];
+      const std::uint64_t expected = magnetic
+          ? (m_lane == 0U ? (nx + 1U) * ny * nz : (m_lane == 1U ? nx * (ny + 1U) * nz : nx * ny * (nz + 1U)))
+          : core::checkedMemoryBytesMultiply(nx * ny * nz, m_radiation_groups, "radiation values");
+      if (count != expected) {
+        throw std::runtime_error("AMR patch migration wire value count mismatch");
+      }
+      m_values = count;
+      m_value_index = 0U;
+      expect(magnetic ? Section::kMagneticValues : Section::kRadiationValues, 0U);
+      if (count == 0U) nextValueLane();
+      return;
+    }
+    case Section::kRadiationFlag: {
+      const std::uint8_t flag = in.u8("amr_patch_radiation_flag");
+      if (flag > 1U) throw std::runtime_error("AMR patch migration wire radiation flag is invalid");
+      if ((flag == 1U) != m_shape.has_radiation) {
+        throw std::runtime_error("AMR patch migration wire radiation flag disagrees with its agreed shape");
+      }
+      if (flag == 1U) {
+        expect(Section::kRadiationShaLength, sizeof(std::uint64_t));
+      } else {
+        m_section = Section::kDone;
+      }
+      return;
+    }
+    case Section::kRadiationHeader: {
+      m_radiation_groups = in.u32("radiation_group_count");
+      const double scale_factor = in.f64("radiation_scale_factor");
+      core::RadiationPatchRecord r;
+      r.patch_id = in.u64("radiation_patch_id");
+      r.geometry_generation = in.u64("radiation_geometry_generation");
+      r.level = in.i32("radiation_level");
+      r.nx = in.u32("radiation_nx");
+      r.ny = in.u32("radiation_ny");
+      r.nz = in.u32("radiation_nz");
+      r.origin_x_comoving = in.f64("radiation_origin_x");
+      r.origin_y_comoving = in.f64("radiation_origin_y");
+      r.origin_z_comoving = in.f64("radiation_origin_z");
+      r.cell_width_x_comoving = in.f64("radiation_width_x");
+      r.cell_width_y_comoving = in.f64("radiation_width_y");
+      r.cell_width_z_comoving = in.f64("radiation_width_z");
+      if (m_radiation_groups == 0U || m_radiation_groups > 4096U) {
+        throw std::runtime_error("AMR patch migration wire radiation group count or epoch is invalid");
+      }
+      m_builder->beginRadiation(m_slot, r, m_sha, m_radiation_groups, scale_factor);
+      m_lane = 0U;
+      expect(Section::kRadiationCount, sizeof(std::uint64_t));
+      return;
+    }
+    case Section::kMagneticValues:
+    case Section::kRadiationValues:
+    case Section::kDone:
+      break;
+  }
+  throw std::logic_error("patch migration decoder: unreachable section");
+}
+
+void AmrPatchStreamDecoder::finish() {
+  if (m_builder == nullptr || m_section != Section::kDone || m_consumed != m_total) {
+    throw std::runtime_error("patch migration decoder: record is truncated");
+  }
+  m_builder->finishPatch(m_slot);
+  m_builder = nullptr;
 }
 
 }  // namespace cosmosim::workflows::internal::migration_wire

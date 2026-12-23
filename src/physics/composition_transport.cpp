@@ -231,6 +231,18 @@ void CompositionFluxAccumulator::setRemoteDonorFractions(
   m_remote_lanes = lanes;
 }
 
+std::span<double> CompositionFluxAccumulator::beginRemoteDonorFractions(
+    std::vector<std::uint64_t> sorted_ids, std::size_t lanes) {
+  if (!std::is_sorted(sorted_ids.begin(), sorted_ids.end()) ||
+      std::adjacent_find(sorted_ids.begin(), sorted_ids.end()) != sorted_ids.end()) {
+    throw std::invalid_argument("composition transport: remote donor ids are unsorted or duplicated");
+  }
+  m_remote_ids = std::move(sorted_ids);
+  m_remote_fractions.assign(m_remote_ids.size() * lanes, std::numeric_limits<double>::quiet_NaN());
+  m_remote_lanes = lanes;
+  return m_remote_fractions;
+}
+
 const double* CompositionFluxAccumulator::remoteFractions(std::uint64_t gas_cell_id) const {
   const auto it = std::lower_bound(m_remote_ids.begin(), m_remote_ids.end(), gas_cell_id);
   if (it == m_remote_ids.end() || *it != gas_cell_id) {

@@ -1582,3 +1582,18 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
   second rollback authority); persisting mu (a second truth, and a schema change).
 * Public interface: additive, see `docs/architecture/chui_mhd_implementation_pass20a_status.md` §7. No schema or
   configuration change.
+
+## 2026-12-23 — ADR-MHD-STREAM-001: windowed streaming for magnetized migration and composition donors
+
+* Context: magnetized migration held native and encoded record populations and whole received records; the donor phase
+  held request, fraction and correction populations; several phases had their own cap constants.
+* Decision:
+  * Encode from canonical state ranges and decode into the private candidate (`migration_stream_exchange`,
+    `composition_donor_stream`), windows derived from the one MHD communication cap with coexisting bytes subtracted.
+  * Phase memory (candidate columns, scheduler exports) stays under `kPhaseResident` leases; only wire-induced storage
+    counts against the cap.
+  * AMR tiling proof by elected corner owners; startup ownership proof by record comparison. No replicated directory.
+* Alternatives rejected: splitting packets of a materialized image; a root gather of geometry; hash or sum identity
+  checks; charging the whole migration plan to the communication cap (it would refuse realistic sizes).
+* Public interface: additive, see `docs/architecture/chui_mhd_implementation_pass20b_status.md` §5. No schema or
+  configuration change.

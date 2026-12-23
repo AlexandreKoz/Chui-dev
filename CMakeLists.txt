@@ -795,6 +795,8 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/metal_diffusion_topology.cpp
   src/workflows/internal/distributed_element_diffusion.cpp
   src/workflows/internal/gas_cell_ownership.cpp
+  src/workflows/internal/migration_stream_exchange.cpp
+  src/workflows/internal/startup_partition_proof.cpp
   src/workflows/internal/migration_wire.cpp
   src/workflows/internal/migration_exact_proof.cpp
   src/workflows/internal/amr_geometry_assurance.cpp
@@ -802,6 +804,7 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/mhd_runtime_bridge.cpp
   src/workflows/internal/gas_composition_cache.cpp
   src/workflows/internal/mhd_composition_attempt.cpp
+  src/workflows/internal/composition_donor_stream.cpp
   src/workflows/internal/collective_regrid_transaction.cpp
   src/workflows/internal/rt_bh_agn_bridge.cpp
   src/workflows/internal/gravity_force_endpoint.cpp
@@ -1245,6 +1248,41 @@ if(COSMOSIM_ENABLE_TESTS)
     set_tests_properties(integration_collective_regrid_transaction_serial
       PROPERTIES TIMEOUT 300 LABELS "extended_physics;distributed;amr;integration")
   endif()
+  # Pass 20B (R20-04): distributed AMR tiling proof with elected corner owners.
+  add_executable(test_integration_amr_geometry_assurance_mpi
+    tests/integration/test_amr_geometry_assurance_mpi.cpp)
+  target_include_directories(test_integration_amr_geometry_assurance_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(test_integration_amr_geometry_assurance_mpi PRIVATE cosmosim_all)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_geometry_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_amr_geometry_assurance_mpi_np${chui_geometry_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_geometry_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_geometry_assurance_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_amr_geometry_assurance_mpi_np${chui_geometry_np}
+        PROPERTIES PROCESSORS ${chui_geometry_np} TIMEOUT 120
+                   LABELS "mpi;distributed;amr;integration")
+    endforeach()
+  endif()
+
+  # Pass 20B (R20-04/06): magnetized production migration through the
+  # streaming transport (requires HDF5 like the MHD bridge and MPI).
+  if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_HDF5)
+    add_executable(test_integration_magnetized_migration_streaming_mpi
+      tests/integration/test_magnetized_migration_streaming_mpi.cpp)
+    target_include_directories(test_integration_magnetized_migration_streaming_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_magnetized_migration_streaming_mpi PRIVATE cosmosim_all)
+    foreach(chui_magnetized_migration_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_magnetized_migration_streaming_mpi_np${chui_magnetized_migration_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_magnetized_migration_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_magnetized_migration_streaming_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_magnetized_migration_streaming_mpi_np${chui_magnetized_migration_np}
+        PROPERTIES PROCESSORS ${chui_magnetized_migration_np} TIMEOUT 600
+                   LABELS "mpi;distributed;migration;mhd;fault_injection;integration")
+    endforeach()
+  endif()
+
   # Pass 17A1 (M16-01/M16-05): driver-level migration failure boundaries
   # through MigrationBalanceRuntime::rebalance. Compiled in every build;
   # executed only with MPI (it needs >= 2 ranks).
@@ -1530,6 +1568,25 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_mhd_composition_transaction_mpi> ${MPIEXEC_POSTFLAGS})
       set_tests_properties(integration_mhd_composition_transaction_mpi_np${chui_composition_np}
         PROPERTIES PROCESSORS ${chui_composition_np} SKIP_RETURN_CODE 77 TIMEOUT 300
+                   LABELS "mpi;distributed;mhd;fault_injection;integration")
+    endforeach()
+  endif()
+
+  # Pass 20B (R20-06): the bounded donor phase of a magnetized composition
+  # attempt against an allgather oracle, with faults and corrupted payloads.
+  add_executable(test_integration_mhd_composition_donor_stream_mpi
+    tests/integration/test_mhd_composition_donor_stream_mpi.cpp)
+  target_include_directories(test_integration_mhd_composition_donor_stream_mpi PRIVATE
+    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests)
+  target_link_libraries(test_integration_mhd_composition_donor_stream_mpi PRIVATE cosmosim_all)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_donor_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_mhd_composition_donor_stream_mpi_np${chui_donor_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_donor_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_mhd_composition_donor_stream_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_mhd_composition_donor_stream_mpi_np${chui_donor_np}
+        PROPERTIES PROCESSORS ${chui_donor_np} SKIP_RETURN_CODE 77 TIMEOUT 300
                    LABELS "mpi;distributed;mhd;fault_injection;integration")
     endforeach()
   endif()

@@ -155,6 +155,12 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   void setRemoteDonorFractions(std::span<const std::uint64_t> sorted_ids,
                                std::span<const double> fractions_row_major,
                                std::size_t lanes);
+  // Pass 20B: in-place form for bounded streaming. Takes the sorted unique
+  // donor ids and returns the lanes-wide rows to fill (initially NaN).
+  [[nodiscard]] std::span<double> beginRemoteDonorFractions(std::vector<std::uint64_t> sorted_ids,
+                                                            std::size_t lanes);
+  [[nodiscard]] std::span<const std::uint64_t> remoteDonorIds() const noexcept { return m_remote_ids; }
+  [[nodiscard]] std::span<const double> remoteDonorFractionTable() const noexcept { return m_remote_fractions; }
   // Two-phase prepare for the distributed path: deltas and outbound remote
   // corrections are computed, inbound corrections from other ranks are added,
   // then the complete local delta is validated (positivity, finiteness).

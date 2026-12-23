@@ -1137,6 +1137,17 @@ and corruption cases, AGN overlap/recoil integration fixtures. No validation cla
 * MP05: `bench_mhd_allocation_plateau` = 10 warm-up + 100 measured accepted intervals,
   high-water comparison, positive limit and external reserve required.
 
+### MHD Pass 20B (built and run; results in `chui_mhd_implementation_pass20b_status.md`)
+
+* `integration_magnetized_migration_streaming_mpi_np{1,2,4}`: production magnetized migration; per-element digest
+  oracle; records above the low and default caps; fixed cap with 4x population; faults with rollback and canonical
+  retry.
+* `integration_amr_geometry_assurance_mpi_np{1,2,4}`: distributed leaf-tiling proof (hole, overlap, compensated
+  overlap, cap refusal).
+* `integration_mhd_composition_donor_stream_mpi_np{2,4}`: bounded donor phase bitwise against an allgather
+  reference; faults and corrupted payloads.
+* `integration_migration_failure_boundaries_mpi_np{2,4}`: includes the permuted-input startup refusal.
+
 ### MHD Pass 20A (built and run; results in `chui_mhd_implementation_pass20a_status.md`)
 
 * `integration_mhd_composition_transaction` (serial) and `integration_mhd_composition_transaction_mpi_np{2,4}` (real

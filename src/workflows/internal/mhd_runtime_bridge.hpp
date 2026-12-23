@@ -241,6 +241,11 @@ class MhdRuntimeBridge {
   // Pass 04 (M03-01): globally agreed wire epoch of the bound hierarchy
   // (identical on every rank, zero-patch ranks included); 0 before bind.
   [[nodiscard]] std::uint64_t hierarchyEpoch() const noexcept { return m_hierarchy_epoch; }
+  // Pass 20B: retained remote-neighbour metadata of the composition transport,
+  // live during its donor phase and charged against the communication cap.
+  [[nodiscard]] std::uint64_t compositionMetadataBytes() const noexcept {
+    return m_composition_reservation.valid() ? m_composition_reservation.bytes() : 0U;
+  }
   [[nodiscard]] std::uint64_t hierarchyGeneration() const noexcept { return m_hierarchy_generation; }
 
   // Pass 05 (M03-02/M04-02): conservative composition transport with the
