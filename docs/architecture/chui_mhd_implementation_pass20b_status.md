@@ -137,6 +137,10 @@ other presets (ASan/UBSan, CUDA, Python, release), shared-node or multi-node MPI
 
 ## 9. Limitations
 
+- **Correction (2026-12-23).** This pass's migration fixtures had no black holes or tracers. With a host cell set,
+  migration was refused (B1 "all supported fields" was not met). Fixed afterwards: ADR-SIDECAR-HOST-001 and
+  `docs/repair_open_issues.md`.
+
 - Test fixtures use 64×32×32 patches because a composition fixture on smaller patches exceeds MP02 (529 B/cell at
   64×32×32 before this pass's migration; R20-05, Pass 21A). The stepper is seeded before composition is enabled.
 - Shared-node memory pressure, a governed distributed composition production step and larger rank counts: NOT_RUN.

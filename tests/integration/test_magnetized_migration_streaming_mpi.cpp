@@ -16,6 +16,12 @@
 // and midstream rounds, proof stream, final accounting) and a real governor
 // refusal, each with exact rollback and canonical same-runtime retry. One
 // rank runs as the no-op control.
+//
+// All-field cases add black holes and tracers with host gas cells, a
+// particle-indexed module sidecar, radiation moments and adaptive sparse
+// composition, through the magnetized and the unmagnetized path and through
+// startup placement. Half the hosts sit in the other patch than the particle's
+// position, so the particle planner alone would separate them from their host.
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -41,6 +47,7 @@
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/profiling.hpp"
+#include "cosmosim/core/retained_capacity_transaction.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/core/units.hpp"
@@ -77,11 +84,14 @@ struct Shape {
   std::uint32_t cap_mib = 64U;
   bool record_exceeds_cap = false;  // one logical patch record > the cap
   bool cap_refusal = false;         // the cap cannot hold the proof index
+  bool all_fields = false;          // hosted BH/tracers and the optional sidecars
+  bool magnetized = true;           // false: the unmagnetized record path
+  bool replicated = false;          // every rank holds everything (startup)
 };
 
 core::SimulationConfig makeConfig(int world_size, const Shape& shape) {
   auto config = core::makeUnvalidatedSimulationConfigForTests();
-  config.mhd.enabled = true;
+  config.mhd.enabled = shape.magnetized;
   config.mhd.io.initial_field_seed = core::MhdInitialFieldSeedConfigMode::kUniform;
   config.mhd.io.initial_field_uniform_b_x_comoving = 0.125;
   config.mhd.performance.mhd_comm_budget_mib_per_rank = shape.cap_mib;
@@ -104,6 +114,66 @@ struct Fixture {
   core::HierarchicalTimeBinScheduler gas{3U};
 };
 
+// Host cell of a hosted particle: even rows host in the patch at the
+// particle's position, odd rows in the mirrored patch.
+std::uint32_t hostCell(std::uint32_t i, const Shape& shape, std::uint32_t patch_cells) {
+  const auto home = static_cast<std::uint32_t>(
+      static_cast<std::uint64_t>(i) * shape.patches / shape.particles);
+  const std::uint32_t patch = i % 2U == 0U ? home : shape.patches - 1U - home;
+  return patch * patch_cells + 3U + i % 5U;
+}
+
+void addModuleSidecar(core::SimulationState& state) {
+  if (state.particles.size() == 0U) return;
+  core::ModuleSidecarBlock block;
+  block.module_name = "migration_test_module";
+  block.schema_version = 3U;
+  block.particle_indexed = true;
+  block.row_stride_bytes = 4U;
+  for (std::size_t i = 0U; i < state.particles.size(); ++i) {
+    const std::uint64_t id = state.particle_sidecar.particle_id[i];
+    block.particle_id_by_row.push_back(id);
+    for (int k = 0; k < 4; ++k) block.payload.push_back(static_cast<std::byte>((id >> (8 * k)) & 0xFFU));
+  }
+  state.sidecars.upsert(std::move(block));
+}
+
+void addRadiation(core::SimulationState& state, const Shape& shape, const std::array<double, 3>& width, double slab) {
+  auto& r = state.radiation;
+  r.spectral_profile = "migration_test_two_group";
+  r.spectral_definition_sha256 = std::string(64U, 'a');
+  r.group_count = 2U;
+  r.scale_factor = 1.0;
+  const std::uint32_t n = shape.n;
+  const std::uint64_t patch_values = 2ULL * (2ULL * n) * n * n;  // groups x cells
+  std::uint64_t offset = 0U;
+  for (std::size_t p = 0U; p < state.patches.size(); ++p) {
+    core::RadiationPatchRecord record;
+    record.patch_id = 1U + p;
+    record.geometry_generation = 1U + p;  // the patch morton key
+    record.nx = 2U * n;
+    record.ny = n;
+    record.nz = n;
+    record.origin_x_comoving = slab * static_cast<double>(p);
+    record.cell_width_x_comoving = width[0];
+    record.cell_width_y_comoving = width[1];
+    record.cell_width_z_comoving = width[2];
+    record.value_offset = offset;
+    offset += patch_values;
+    r.patches.push_back(record);
+  }
+  r.energy_density_comoving.resize(offset);
+  r.flux_x_comoving.resize(offset);
+  r.flux_y_comoving.resize(offset);
+  r.flux_z_comoving.resize(offset);
+  for (std::uint64_t v = 0U; v < offset; ++v) {
+    r.energy_density_comoving[v] = 1.0 + 1.0e-7 * static_cast<double>(v % 100003U);
+    r.flux_x_comoving[v] = 1.0e-3 * static_cast<double>(v % 7U);
+    r.flux_y_comoving[v] = -1.0e-4 * static_cast<double>(v % 5U);
+    r.flux_z_comoving[v] = 1.0e-5 * static_cast<double>(v % 3U);
+  }
+}
+
 // Rank 0 holds everything; peers hold nothing but the same layout.
 Fixture makeFixture(const core::SimulationConfig& config, const par::MpiContext& mpi, const Shape& shape) {
   const int rank = mpi.worldRank();
@@ -114,7 +184,8 @@ Fixture makeFixture(const core::SimulationConfig& config, const par::MpiContext&
   const std::uint32_t n = shape.n;
   const std::uint32_t nx = 2U * n;
   const std::uint32_t patch_cells = nx * n * n;
-  const std::uint32_t patch_count = rank == 0 ? shape.patches : 0U;
+  const bool holds = rank == 0 || shape.replicated;
+  const std::uint32_t patch_count = holds ? shape.patches : 0U;
   const std::uint32_t cells = patch_count * patch_cells;
   state.resizeCells(cells);
   state.resizePatches(patch_count);
@@ -131,7 +202,7 @@ Fixture makeFixture(const core::SimulationConfig& config, const par::MpiContext&
                              .cell_dims = {static_cast<std::uint16_t>(nx), side, side}});
     state.patches.first_cell[p] = p * patch_cells;
     state.patches.cell_count[p] = patch_cells;
-    state.patches.owning_rank[p] = static_cast<std::uint32_t>(rank);
+    state.patches.owning_rank[p] = 0U;
     for (std::uint32_t c = 0U; c < patch_cells; ++c) {
       const std::uint32_t row = p * patch_cells + c;
       const std::uint64_t id = 100000U + row;
@@ -156,23 +227,40 @@ Fixture makeFixture(const core::SimulationConfig& config, const par::MpiContext&
     }
   }
   state.gas_cell_identity.assign(std::move(ids));
-  const std::uint32_t particle_count = rank == 0 ? shape.particles : 0U;
+  const std::uint32_t particle_count = holds ? shape.particles : 0U;
   state.resizeParticles(particle_count);
   state.species.count_by_species.fill(0U);
   const std::uint32_t star_stride = particle_count == 0U ? 1U : std::max(1U, particle_count / shape.stars);
   const std::uint32_t stars = particle_count == 0U ? 0U : (particle_count + star_stride - 1U) / star_stride;
   state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kStar)] = stars;
+  const auto speciesOf = [&](std::uint32_t i) {
+    if (i % star_stride == 0U) return core::ParticleSpecies::kStar;
+    if (shape.all_fields && i % 7U == 1U) return core::ParticleSpecies::kBlackHole;
+    if (shape.all_fields && i % 5U == 2U) return core::ParticleSpecies::kTracer;
+    return core::ParticleSpecies::kDarkMatter;
+  };
+  std::uint32_t holes = 0U;
+  std::uint32_t tracers = 0U;
+  for (std::uint32_t i = 0U; i < particle_count; ++i) {
+    holes += speciesOf(i) == core::ParticleSpecies::kBlackHole ? 1U : 0U;
+    tracers += speciesOf(i) == core::ParticleSpecies::kTracer ? 1U : 0U;
+  }
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kBlackHole)] = holes;
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kTracer)] = tracers;
   state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kDarkMatter)] =
-      particle_count - stars;
+      particle_count - stars - holes - tracers;
   state.star_particles.resize(stars);
+  state.black_holes.resize(holes);
+  state.tracers.resize(tracers);
+  std::uint32_t hole_row = 0U;
+  std::uint32_t tracer_row = 0U;
   std::uint32_t star_row = 0U;
   for (std::uint32_t i = 0U; i < particle_count; ++i) {
     const bool star = i % star_stride == 0U;
     state.particle_sidecar.particle_id[i] = 5000U + i;
     state.particle_sidecar.sfc_key[i] = i;
-    state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(
-        star ? core::ParticleSpecies::kStar : core::ParticleSpecies::kDarkMatter);
-    state.particle_sidecar.owning_rank[i] = static_cast<std::uint32_t>(rank);
+    state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(speciesOf(i));
+    state.particle_sidecar.owning_rank[i] = 0U;
     state.particle_sidecar.particle_flags[i] = i % 3U;
     state.particles.position_x_comoving[i] = box[0] * (static_cast<double>(i) + 0.5) / particle_count;
     // Near y=z=0 so particles interleave with the patches along the SFC.
@@ -187,8 +275,36 @@ Fixture makeFixture(const core::SimulationConfig& config, const par::MpiContext&
       state.star_particles.birth_key[star_row] = 900000U + i;
       ++star_row;
     }
+    if (speciesOf(i) == core::ParticleSpecies::kBlackHole) {
+      auto& b = state.black_holes;
+      b.particle_index[hole_row] = i;
+      b.host_cell_index[hole_row] = hostCell(i, shape, patch_cells);
+      b.subgrid_mass_code[hole_row] = 1.5 + i;
+      b.accretion_rate_code[hole_row] = 0.25 + i;
+      b.feedback_energy_code[hole_row] = 0.125 + i;
+      b.eddington_ratio[hole_row] = 0.01 * (i % 50U);
+      b.cumulative_accreted_mass_code[hole_row] = 2.0 * i;
+      b.cumulative_feedback_energy_code[hole_row] = 3.0 * i;
+      b.duty_cycle_active_time_code[hole_row] = 4.0 * i;
+      b.duty_cycle_total_time_code[hole_row] = 5.0 * i;
+      ++hole_row;
+    } else if (speciesOf(i) == core::ParticleSpecies::kTracer) {
+      auto& t = state.tracers;
+      t.particle_index[tracer_row] = i;
+      t.parent_particle_id[tracer_row] = 700000U + i;
+      t.injection_step[tracer_row] = 11U + i;
+      t.host_cell_index[tracer_row] = hostCell(i, shape, patch_cells);
+      t.mass_fraction_of_host[tracer_row] = 1.0e-3 * (i % 100U);
+      t.last_host_mass_code[tracer_row] = 0.75 + i;
+      t.cumulative_exchanged_mass_code[tracer_row] = 0.5 * i;
+      ++tracer_row;
+    }
   }
   state.rebuildSpeciesIndex();
+  if (shape.all_fields) {
+    addModuleSidecar(state);
+    addRadiation(state, shape, width, slab);
+  }
 
   f.particles.reset(particle_count, 0U, 0U);
   f.gas.reset(cells, 0U, 0U);
@@ -202,20 +318,41 @@ Fixture makeFixture(const core::SimulationConfig& config, const par::MpiContext&
   }
   core::syncGasCellTimeBinMirrorsFromGasCellScheduler(f.gas, state);
 
-  core::MemoryGovernor setup(core::MemoryGovernorPolicy{.hard_limit_bytes = 6ULL << 30U});
-  wi::MhdRuntimeBridge bridge(config, mpi, &setup, core::UnitSystem{});
-  const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, box, core::BoundaryCondition::kPeriodic};
-  bridge.ensureMagneticState(state, core::IntegratorState{}, domain, true);
+  if (shape.magnetized) {
+    core::MemoryGovernor setup(core::MemoryGovernorPolicy{.hard_limit_bytes = 6ULL << 30U});
+    wi::MhdRuntimeBridge bridge(config, mpi, &setup, core::UnitSystem{});
+    const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, box, core::BoundaryCondition::kPeriodic};
+    bridge.ensureMagneticState(state, core::IntegratorState{}, domain, true);
+  }
   // Composition is enabled after seeding: the migration path under test does
   // not run the stepper, whose MP02 512 B/active-cell admission rejects this
   // small composition fixture (measured 529 B/cell with 64x32x32 patches).
-  const ph::CompositionLayout layout =
-      ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(config.physics));
+  ph::CompositionLayoutRequest request = ph::compositionLayoutRequestFromConfig(config.physics);
+  if (shape.all_fields) {
+    request.network = ph::CompositionNetworkKind::kDetailedCarbonOxygen;
+    request.dust = ph::CompositionDustKind::kTwoReservoirV1;
+    request.sgs_energy = true;
+    request.adaptive_sparse_detailed = true;
+  }
+  const ph::CompositionLayout layout = ph::CompositionLayout::make(request);
   ph::enableGasComposition(state, layout, {});
   auto& composition = state.gas_composition;
+  if (composition.sparseStorageEnabled() && cells != 0U) {
+    core::RetainedCapacityTransaction plan([&composition] { return composition.ownedCapacityBytes(); });
+    composition.planSparseRowCapacity(plan, cells / 5U + 2U);
+    plan.execute(nullptr, core::MemoryClass::kCanonicalPersistent, "test.sparse_rows");
+  }
   for (std::uint32_t row = 0U; row < cells; ++row) {
     for (std::size_t l = 0U; l < composition.laneCount(); ++l) {
+      // Sparse (adaptive) lanes are activated on every fifth row only.
+      if (!composition.laneStoredDensely(l) && row % 5U != 0U) continue;
       composition.setValue(l, row, 1.0e-3 * static_cast<double>((row * 7U + l * 3U) % 101U));
+    }
+    if (shape.all_fields) {
+      composition.chemistry_model_tag[row] = static_cast<std::uint8_t>(row % 5U == 0U);
+      composition.ism_regime_tag[row] = static_cast<std::uint8_t>(row % 3U == 0U);
+      composition.model_dwell_years[row] = 10.0 + row % 19U;
+      composition.ism_regime_dwell_years[row] = 20.0 + row % 23U;
     }
     composition.mean_molecular_weight[row] = 0.6 + 1.0e-4 * static_cast<double>(row % 17U);
   }
@@ -232,6 +369,46 @@ std::uint64_t transactionBaseline(const Fixture& f) {
 using Words = std::vector<std::uint64_t>;
 void put(Words& w, double v) { w.push_back(std::bit_cast<std::uint64_t>(v)); }
 void put(Words& w, std::uint64_t v) { w.push_back(v); }
+
+// Stable identity of a sidecar's host; a host row is valid only if it names a
+// cell of a patch held here.
+std::uint64_t hostIdentity(const core::SimulationState& state, std::uint32_t row, int rank, bool& ownership_ok) {
+  if (row == core::kInvalidGasCellRow) return 0U;
+  if (row >= state.cells.size() || state.cells.patch_index[row] >= state.patches.size() ||
+      state.patches.owning_rank[state.cells.patch_index[row]] != static_cast<std::uint32_t>(rank)) {
+    ownership_ok = false;
+    return ~std::uint64_t{0};
+  }
+  return state.gas_cells.gas_cell_id[row];
+}
+
+// Families 6 (black hole) and 7 (tracer), keyed by the particle's stable ID.
+template <typename Record>
+void serializeHostedSidecars(const core::SimulationState& state, int rank, bool& ownership_ok, const Record& record) {
+  const auto& b = state.black_holes;
+  for (std::size_t s = 0U; s < b.size(); ++s) {
+    Words v;
+    put(v, hostIdentity(state, b.host_cell_index[s], rank, ownership_ok));
+    for (const auto* lane : {&b.subgrid_mass_code, &b.accretion_rate_code, &b.feedback_energy_code,
+                             &b.eddington_ratio, &b.cumulative_accreted_mass_code,
+                             &b.cumulative_feedback_energy_code, &b.duty_cycle_active_time_code,
+                             &b.duty_cycle_total_time_code}) {
+      put(v, (*lane)[s]);
+    }
+    record(6U, state.particle_sidecar.particle_id.at(b.particle_index[s]), v);
+  }
+  const auto& t = state.tracers;
+  for (std::size_t s = 0U; s < t.size(); ++s) {
+    Words v;
+    put(v, t.parent_particle_id[s]);
+    put(v, t.injection_step[s]);
+    put(v, hostIdentity(state, t.host_cell_index[s], rank, ownership_ok));
+    put(v, t.mass_fraction_of_host[s]);
+    put(v, t.last_host_mass_code[s]);
+    put(v, t.cumulative_exchanged_mass_code[s]);
+    record(7U, state.particle_sidecar.particle_id.at(t.particle_index[s]), v);
+  }
+}
 
 [[nodiscard]] double expectedMu(std::uint64_t gas_cell_id) {
   return 0.6 + 1.0e-4 * static_cast<double>((gas_cell_id - 100000U) % 17U);
@@ -286,6 +463,33 @@ Words serialize(const Fixture& f, int rank, bool& ownership_ok) {
     put(v, state.star_particles.birth_key[s]);
     record(2U, state.particle_sidecar.particle_id.at(state.star_particles.particle_index[s]), v);
   }
+  serializeHostedSidecars(state, rank, ownership_ok, record);
+  for (const auto* block : state.sidecars.blocksSortedByName()) {
+    for (std::size_t m = 0U; m < block->particle_id_by_row.size(); ++m) {
+      Words v;
+      put(v, static_cast<std::uint64_t>(block->schema_version));
+      for (std::uint32_t k = 0U; k < block->row_stride_bytes; ++k) {
+        put(v, static_cast<std::uint64_t>(block->payload[m * block->row_stride_bytes + k]));
+      }
+      record(8U, block->particle_id_by_row[m], v);
+    }
+  }
+  for (const auto& entry : state.radiation.patches) {
+    const auto& r = state.radiation;
+    Words v;
+    put(v, entry.geometry_generation);
+    put(v, static_cast<std::uint64_t>(entry.nx));
+    put(v, entry.origin_x_comoving);
+    put(v, entry.cell_width_x_comoving);
+    const std::uint64_t count = static_cast<std::uint64_t>(r.group_count) * entry.nx * entry.ny * entry.nz;
+    for (std::uint64_t i = entry.value_offset; i < entry.value_offset + count; ++i) {
+      put(v, r.energy_density_comoving.at(i));
+      put(v, r.flux_x_comoving.at(i));
+      put(v, r.flux_y_comoving.at(i));
+      put(v, r.flux_z_comoving.at(i));
+    }
+    record(9U, entry.patch_id, v);
+  }
   for (std::size_t p = 0U; p < state.patches.size(); ++p) {
     Words v;
     ownership_ok = ownership_ok && state.patches.owning_rank[p] == static_cast<std::uint32_t>(rank);
@@ -319,6 +523,13 @@ Words serialize(const Fixture& f, int rank, bool& ownership_ok) {
       // mu is a derived cache: a rebuilt row may only hold "unknown" (NaN).
       const double mu = state.gas_composition.mean_molecular_weight[row];
       ownership_ok = ownership_ok && (std::isnan(mu) || mu == expectedMu(state.gas_cells.gas_cell_id[row]));
+      if (!state.gas_composition.chemistry_model_tag.empty()) {
+        put(w, static_cast<std::uint64_t>(state.gas_composition.hasExplicitSparseRow(row)));
+        put(w, static_cast<std::uint64_t>(state.gas_composition.chemistry_model_tag[row]));
+        put(w, static_cast<std::uint64_t>(state.gas_composition.ism_regime_tag[row]));
+        put(w, state.gas_composition.model_dwell_years[row]);
+        put(w, state.gas_composition.ism_regime_dwell_years[row]);
+      }
       put(w, static_cast<std::uint64_t>(state.cells.time_bin[row]));
       put(w, static_cast<std::uint64_t>(f.gas.binIndex(row)));
       put(w, f.gas.nextActivationTick(row));
@@ -543,11 +754,17 @@ Global runCase(const par::MpiContext& mpi, const std::string& label, const Shape
   if (mpi.worldSize() == 1) return after;  // no peer: nothing may move
   const std::uint64_t moved_cells = mpi.allreduceSumUint64(rank == 0 ? 0U : f.state.cells.size());
   require(moved_cells != 0U, label + ": AMR patches actually moved off rank 0", rank);
+  if (shape.all_fields) {
+    const std::uint64_t moved_hosted = mpi.allreduceSumUint64(
+        rank == 0 ? 0U : f.state.black_holes.size() + f.state.tracers.size());
+    require(moved_hosted != 0U, label + ": hosted particles followed their host cells off rank 0", rank);
+  }
   const auto snapshot = governor.snapshot();
   require(snapshot.committed_bytes == 0U && snapshot.reserved_bytes == 0U, label + ": leases released", rank);
   require(f.particles.elementCount() == f.state.particles.size() &&
               f.gas.elementCount() == f.state.cells.size(),
           label + ": schedulers match the migrated populations", rank);
+  if (!shape.magnetized) return after;  // no streaming owner on the record path
   const std::uint64_t cap = static_cast<std::uint64_t>(shape.cap_mib) * 1024U * 1024U;
   const std::uint64_t stream_peak = ownerPeak(governor, "parallel.migration.stream_");
   if (rank == 0) std::cout << label << ": particles " << shape.particles << ", streaming retained peak "
@@ -556,6 +773,65 @@ Global runCase(const par::MpiContext& mpi, const std::string& label, const Shape
           label + ": streaming retained peak " + std::to_string(stream_peak) + " within the cap " +
               std::to_string(cap), rank);
   return after;
+}
+
+// Startup placement of a replicated state: every hosted particle must start on
+// its host patch's owner with the same host cell.
+void runStartupCase(const par::MpiContext& mpi, const std::string& label) {
+  const int rank = mpi.worldRank();
+  Shape shape{};
+  shape.all_fields = true;
+  shape.magnetized = false;
+  shape.replicated = true;
+  const auto config = makeConfig(mpi.worldSize(), shape);
+  Fixture f = makeFixture(config, mpi, shape);
+  core::ProfilerSession profiler(true);
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{.hard_limit_bytes = 6ULL << 30U});
+  governor.setBaselineOwnedBytes(transactionBaseline(f));
+  const wf::RuntimeServices services{.mpi_context = mpi, .profiler = profiler, .memory_governor = &governor};
+  const wi::MigrationBalanceRuntime runtime(config, services);
+
+  const auto links = [&](bool& ownership_ok, int holder) {
+    Words out;
+    serializeHostedSidecars(f.state, holder, ownership_ok,
+                            [&out](std::uint64_t family, std::uint64_t id, const Words& values) {
+                              out.push_back(family);
+                              out.push_back(id);
+                              out.push_back(digestWords(values));
+                            });
+    return out;
+  };
+  bool ownership_ok = true;
+  const Words before = links(ownership_ok, 0);  // replicated, all owned by rank 0
+  require(ownership_ok && !before.empty(), label + ": replicated fixture hosts are valid", rank);
+
+  std::string message;
+  try {
+    runtime.initializeOwnership(f.state);
+  } catch (const std::exception& error) {
+    message = error.what();
+  }
+  require(mpi.allreduceMaxUint64(message.empty() ? 0U : 1U) == 0U,
+          label + ": startup placement accepted: " + message, rank);
+  if (mpi.allreduceMaxUint64(message.empty() ? 0U : 1U) != 0U) return;
+
+  ownership_ok = true;
+  const Words local = links(ownership_ok, rank);
+  require(mpi.allreduceMaxUint64(ownership_ok ? 0U : 1U) == 0U,
+          label + ": every hosted particle shares a rank with its host cell", rank);
+  // Order-independent exactly-once comparison of the (family, id, digest) set.
+  std::uint64_t local_count = local.size() / 3U;
+  std::uint64_t local_sum = 0U;
+  for (std::size_t at = 0U; at < local.size(); at += 3U) {
+    local_sum += digestWords(Words{local[at], local[at + 1U], local[at + 2U]});
+  }
+  std::uint64_t expected_sum = 0U;
+  for (std::size_t at = 0U; at < before.size(); at += 3U) {
+    expected_sum += digestWords(Words{before[at], before[at + 1U], before[at + 2U]});
+  }
+  require(mpi.allreduceSumUint64(local_count) == before.size() / 3U &&
+              mpi.allreduceSumUint64(local_sum) == expected_sum,
+          label + ": every host link survives exactly once", rank);
 }
 
 }  // namespace
@@ -607,6 +883,17 @@ int main(int argc, char** argv) {
         default_cap.record_exceeds_cap = true;
         (void)runCase(mpi, "record-above-default-cap", default_cap, "", nullptr);
       }
+      Shape all_fields{};
+      all_fields.all_fields = true;
+      const Global all_canonical = runCase(mpi, "all-fields", all_fields, "", nullptr);
+      for (const std::string& fault : {"migration_candidate_build:" + std::to_string(mpi.worldSize() - 1),
+                                       std::string("migration_final_accounting:0")}) {
+        (void)runCase(mpi, "all-fields-fault", all_fields, fault, &all_canonical);
+      }
+      Shape unmagnetized{all_fields};
+      unmagnetized.magnetized = false;
+      (void)runCase(mpi, "all-fields-unmagnetized", unmagnetized, "", nullptr);
+      runStartupCase(mpi, "all-fields-startup");
       const std::string first = ":0";
       const std::string last = ":" + std::to_string(mpi.worldSize() - 1);
       for (const std::string& fault : {"migration_control_local_sizing" + last,

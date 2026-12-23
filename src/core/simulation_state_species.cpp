@@ -796,6 +796,18 @@ ParticleTransferPacket SimulationState::packSpeciesTransferPacket(ParticleSpecie
 
 namespace {
 
+// Stable identity of a sidecar's host cell (0: hostless).
+[[nodiscard]] std::uint64_t hostGasCellId(const SimulationState& state, std::uint32_t host_row, const char* sidecar) {
+  if (host_row == kInvalidGasCellRow) {
+    return 0U;
+  }
+  if (host_row >= state.gas_cells.gas_cell_id.size() || state.gas_cells.gas_cell_id[host_row] == 0U) {
+    throw std::runtime_error(std::string("particle migration packing: ") + sidecar +
+                             " host_cell_index does not name an identified local gas cell");
+  }
+  return state.gas_cells.gas_cell_id[host_row];
+}
+
 // The one layout definition of a particle migration record. Species sidecar
 // and module rows are located by the caller (linear for one-shot packing,
 // indexed for the bounded streaming source).
@@ -897,7 +909,8 @@ template <typename SidecarRow, typename ModuleRow>
     const std::size_t row =
         sidecar_row(ParticleSpecies::kBlackHole, index);
     record.has_black_hole_fields = true;
-    record.black_hole_fields.host_cell_index = black_holes.host_cell_index[row];
+    record.black_hole_fields.host_gas_cell_id =
+        hostGasCellId(state, black_holes.host_cell_index[row], "black_holes");
     record.black_hole_fields.subgrid_mass_code = black_holes.subgrid_mass_code[row];
     record.black_hole_fields.accretion_rate_code = black_holes.accretion_rate_code[row];
     record.black_hole_fields.feedback_energy_code = black_holes.feedback_energy_code[row];
@@ -911,7 +924,7 @@ template <typename SidecarRow, typename ModuleRow>
     record.has_tracer_fields = true;
     record.tracer_fields.parent_particle_id = tracers.parent_particle_id[row];
     record.tracer_fields.injection_step = tracers.injection_step[row];
-    record.tracer_fields.host_cell_index = tracers.host_cell_index[row];
+    record.tracer_fields.host_gas_cell_id = hostGasCellId(state, tracers.host_cell_index[row], "tracers");
     record.tracer_fields.mass_fraction_of_host = tracers.mass_fraction_of_host[row];
     record.tracer_fields.last_host_mass_code = tracers.last_host_mass_code[row];
     record.tracer_fields.cumulative_exchanged_mass_code = tracers.cumulative_exchanged_mass_code[row];
@@ -1524,6 +1537,51 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
     }
   };
 
+  // Retained sidecar rows hold old local rows; they move only when this commit
+  // rebuilds the cells.
+  const auto remap_kept_host = [&](std::uint32_t old_cell_index) -> std::uint32_t {
+    if (!rebuild_gas_state || old_cell_index == kInvalidGasCellRow) {
+      return old_cell_index;
+    }
+    if (old_cell_index >= old_cell_to_new.size()) {
+      throw std::runtime_error("commitParticleMigration: sidecar host_cell_index is outside old CellSoa");
+    }
+    const std::uint32_t new_cell_index = old_cell_to_new[old_cell_index];
+    if (new_cell_index == kInvalidGasCellRow) {
+      throw std::runtime_error("commitParticleMigration: sidecar host gas cell was removed during gas migration");
+    }
+    return new_cell_index;
+  };
+
+  // Inbound hosts arrive as stable gas-cell IDs and resolve against the final
+  // cell rows (patch payloads are committed before the particles that use them).
+  std::unordered_map<std::uint64_t, std::uint32_t> rebuilt_row_by_gas_cell_id;
+  const auto resolve_inbound_host = [&](std::uint64_t gas_cell_id) -> std::uint32_t {
+    if (gas_cell_id == 0U) {
+      return kInvalidGasCellRow;
+    }
+    if (rebuild_gas_state) {
+      if (rebuilt_row_by_gas_cell_id.empty()) {
+        rebuilt_row_by_gas_cell_id.reserve(rebuilt_gas_cells.size());
+        for (std::uint32_t row = 0; row < rebuilt_gas_cells.size(); ++row) {
+          rebuilt_row_by_gas_cell_id.emplace(rebuilt_gas_cells.gas_cell_id[row], row);
+        }
+      }
+      const auto found = rebuilt_row_by_gas_cell_id.find(gas_cell_id);
+      if (found != rebuilt_row_by_gas_cell_id.end()) {
+        return found->second;
+      }
+    } else {
+      const auto row = rowForGasCellId(gas_cell_id);
+      if (row.has_value() && *row < gas_cells.size() && gas_cells.gas_cell_id[*row] == gas_cell_id) {
+        return *row;
+      }
+    }
+    throw std::runtime_error(
+        "commitParticleMigration: inbound sidecar host gas cell " + std::to_string(gas_cell_id) +
+        " is not resident on the destination rank");
+  };
+
   auto rebuildBlackHoleSidecar = [&](BlackHoleParticleSidecar* destination) {
     std::vector<std::uint32_t> kept_rows;
     for (std::size_t row = 0; row < black_holes.size(); ++row) {
@@ -1544,7 +1602,7 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
       const std::size_t source = kept_rows[row];
       const auto old_particle = black_holes.particle_index[source];
       destination->particle_index[row] = old_to_new[old_particle];
-      destination->host_cell_index[row] = black_holes.host_cell_index[source];
+      destination->host_cell_index[row] = remap_kept_host(black_holes.host_cell_index[source]);
       destination->subgrid_mass_code[row] = black_holes.subgrid_mass_code[source];
       destination->accretion_rate_code[row] = black_holes.accretion_rate_code[source];
       destination->feedback_energy_code[row] = black_holes.feedback_energy_code[source];
@@ -1563,7 +1621,7 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
       destination->particle_index[row] = checkedIntegralNarrow<std::uint32_t>(
           checkedSizeAdd(kept_count, inbound_index, "commitParticleMigration black-hole particle index"),
           "commitParticleMigration black-hole particle index");
-      destination->host_cell_index[row] = inbound.black_hole_fields.host_cell_index;
+      destination->host_cell_index[row] = resolve_inbound_host(inbound.black_hole_fields.host_gas_cell_id);
       destination->subgrid_mass_code[row] = inbound.black_hole_fields.subgrid_mass_code;
       destination->accretion_rate_code[row] = inbound.black_hole_fields.accretion_rate_code;
       destination->feedback_energy_code[row] = inbound.black_hole_fields.feedback_energy_code;
@@ -1599,7 +1657,7 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
       destination->particle_index[row] = old_to_new[old_particle];
       destination->parent_particle_id[row] = tracers.parent_particle_id[source];
       destination->injection_step[row] = tracers.injection_step[source];
-      destination->host_cell_index[row] = tracers.host_cell_index[source];
+      destination->host_cell_index[row] = remap_kept_host(tracers.host_cell_index[source]);
       destination->mass_fraction_of_host[row] = tracers.mass_fraction_of_host[source];
       destination->last_host_mass_code[row] = tracers.last_host_mass_code[source];
       destination->cumulative_exchanged_mass_code[row] = tracers.cumulative_exchanged_mass_code[source];
@@ -1615,7 +1673,7 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
           "commitParticleMigration tracer particle index");
       destination->parent_particle_id[row] = inbound.tracer_fields.parent_particle_id;
       destination->injection_step[row] = inbound.tracer_fields.injection_step;
-      destination->host_cell_index[row] = inbound.tracer_fields.host_cell_index;
+      destination->host_cell_index[row] = resolve_inbound_host(inbound.tracer_fields.host_gas_cell_id);
       destination->mass_fraction_of_host[row] = inbound.tracer_fields.mass_fraction_of_host;
       destination->last_host_mass_code[row] = inbound.tracer_fields.last_host_mass_code;
       destination->cumulative_exchanged_mass_code[row] = inbound.tracer_fields.cumulative_exchanged_mass_code;
@@ -1629,28 +1687,6 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
   rebuildStarSidecar(&rebuilt_star);
   rebuildBlackHoleSidecar(&rebuilt_black_holes);
   rebuildTracerSidecar(&rebuilt_tracers);
-  if (rebuild_gas_state) {
-    const auto remap_host_cell = [&](std::uint32_t old_cell_index) {
-      if (old_cell_index == kInvalidGasCellRow) {
-        return kInvalidGasCellRow;
-      }
-      if (old_cell_index >= old_cell_to_new.size()) {
-        throw std::runtime_error("commitParticleMigration: sidecar host_cell_index is outside old CellSoa");
-      }
-      const std::uint32_t new_cell_index = old_cell_to_new[old_cell_index];
-      if (new_cell_index == kInvalidGasCellRow) {
-        throw std::runtime_error("commitParticleMigration: sidecar host gas cell was removed during gas migration");
-      }
-      return new_cell_index;
-    };
-    for (std::size_t row = 0; row < rebuilt_black_holes.size(); ++row) {
-      rebuilt_black_holes.host_cell_index[row] = remap_host_cell(rebuilt_black_holes.host_cell_index[row]);
-    }
-    for (std::size_t row = 0; row < rebuilt_tracers.size(); ++row) {
-      rebuilt_tracers.host_cell_index[row] = remap_host_cell(rebuilt_tracers.host_cell_index[row]);
-    }
-  }
-
   auto module_requires_final_particle = [&](const ModuleSidecarBlock& block, std::size_t final_particle) {
     ParticleMigrationRecord synthetic;
     synthetic.particle_id = new_sidecar.particle_id[final_particle];
@@ -2124,6 +2160,7 @@ struct AmrPatchMigrationBuilder::Impl {
   std::vector<std::uint8_t> remove_patch;
   std::vector<std::uint8_t> remove_cell;
   std::unordered_set<std::uint64_t> kept_patch_ids;
+  std::vector<std::uint32_t> departing_particles;  // sorted
   std::vector<Slot> slots;
   PatchSoa patches;
   CellSoa cells;
@@ -2181,6 +2218,15 @@ AmrPatchMigrationBuilder::AmrPatchMigrationBuilder(SimulationState& state,
     throw std::runtime_error("commitAmrPatchMigration: PatchSoa is inconsistent");
   }
   state.requireGasCellIdentityMapCoversDenseRows("commitAmrPatchMigration");
+  impl.departing_particles = commit.departing_particle_indices;
+  std::sort(impl.departing_particles.begin(), impl.departing_particles.end());
+  if (std::adjacent_find(impl.departing_particles.begin(), impl.departing_particles.end()) !=
+      impl.departing_particles.end()) {
+    throw std::invalid_argument("commitAmrPatchMigration: duplicate departing particle index");
+  }
+  if (!impl.departing_particles.empty() && impl.departing_particles.back() >= state.particles.size()) {
+    throw std::out_of_range("commitAmrPatchMigration: departing particle index is out of range");
+  }
 
   const PatchSoa& patches = state.patches;
   const CellSoa& cells = state.cells;
@@ -2942,7 +2988,7 @@ void AmrPatchMigrationBuilder::publish() {
       throw std::invalid_argument("commitAmrPatchMigration: duplicate final gas_cell_id");
     }
   }
-  const auto remap_host_cell = [&](std::uint32_t old_cell_index) {
+  const auto remap_host_cell = [&](std::uint32_t old_cell_index, std::uint32_t particle_index) {
     if (old_cell_index == kInvalidGasCellRow) {
       return kInvalidGasCellRow;
     }
@@ -2952,6 +2998,11 @@ void AmrPatchMigrationBuilder::publish() {
     const std::uint64_t gas_cell_id = state.gas_cells.gas_cell_id[old_cell_index];
     const auto row_it = new_row_by_gas_cell_id.find(gas_cell_id);
     if (row_it == new_row_by_gas_cell_id.end()) {
+      // The particle leaves with this migration and its record already
+      // carries the host's gas_cell_id.
+      if (std::binary_search(impl.departing_particles.begin(), impl.departing_particles.end(), particle_index)) {
+        return kInvalidGasCellRow;
+      }
       throw std::runtime_error("commitAmrPatchMigration: sidecar host gas cell was removed during patch migration");
     }
     return row_it->second;
@@ -2959,10 +3010,11 @@ void AmrPatchMigrationBuilder::publish() {
   auto rebuilt_black_hole_hosts = state.black_holes.host_cell_index;
   auto rebuilt_tracer_hosts = state.tracers.host_cell_index;
   for (std::size_t row = 0; row < rebuilt_black_hole_hosts.size(); ++row) {
-    rebuilt_black_hole_hosts[row] = remap_host_cell(rebuilt_black_hole_hosts[row]);
+    rebuilt_black_hole_hosts[row] =
+        remap_host_cell(rebuilt_black_hole_hosts[row], state.black_holes.particle_index[row]);
   }
   for (std::size_t row = 0; row < rebuilt_tracer_hosts.size(); ++row) {
-    rebuilt_tracer_hosts[row] = remap_host_cell(rebuilt_tracer_hosts[row]);
+    rebuilt_tracer_hosts[row] = remap_host_cell(rebuilt_tracer_hosts[row], state.tracers.particle_index[row]);
   }
 
   auto rebuilt_identity_records =

@@ -51,7 +51,7 @@ void testDarkMatterWireIsConditionalAndExplicit() {
 
   // Wire version and particle ID are little-endian field encodings, not native
   // struct bytes/padding.
-  assert(encoded[0] == 3U && encoded[1] == 0U && encoded[2] == 0U && encoded[3] == 0U);
+  assert(encoded[0] == 4U && encoded[1] == 0U && encoded[2] == 0U && encoded[3] == 0U);
   assert(encoded[4] == 0x08U);
   assert(encoded[11] == 0x01U);
 
@@ -103,17 +103,21 @@ void testSpeciesPayloadRoundTrips() {
   black_hole.species_tag = static_cast<std::uint32_t>(cosmosim::core::ParticleSpecies::kBlackHole);
   black_hole.has_black_hole_fields = true;
   black_hole.black_hole_fields.accretion_rate_code = 6.5;
+  black_hole.black_hole_fields.host_gas_cell_id = 0x0102030405060708ULL;  // full 64 bits
   auto decoded_bh = wire::decodeParticleMigrationRecord(wire::encodeParticleMigrationRecord(black_hole));
   assert(decoded_bh.has_black_hole_fields);
   assert(decoded_bh.black_hole_fields.accretion_rate_code == 6.5);
+  assert(decoded_bh.black_hole_fields.host_gas_cell_id == 0x0102030405060708ULL);
 
   ParticleMigrationRecord tracer = makeCommonRecord();
   tracer.species_tag = static_cast<std::uint32_t>(cosmosim::core::ParticleSpecies::kTracer);
   tracer.has_tracer_fields = true;
   tracer.tracer_fields.parent_particle_id = 303U;
+  tracer.tracer_fields.host_gas_cell_id = 0x1112131415161718ULL;
   auto decoded_tracer = wire::decodeParticleMigrationRecord(wire::encodeParticleMigrationRecord(tracer));
   assert(decoded_tracer.has_tracer_fields);
   assert(decoded_tracer.tracer_fields.parent_particle_id == 303U);
+  assert(decoded_tracer.tracer_fields.host_gas_cell_id == 0x1112131415161718ULL);
 
   const auto widths = wire::particleWireReferenceWidths();
   assert(widths.dark_matter_bytes > 0U);

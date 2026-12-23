@@ -2462,6 +2462,65 @@ struct CompactDmoMigrationCommitResult {
   return global_changes;
 }
 
+// A black-hole or tracer host link (host_cell_index) is a rank-local gas-cell
+// row, so a hosted particle must live where its host cell's patch lives. The
+// particle planner knows nothing about hosts: replace its intent for every
+// hosted local particle with the host patch's post-plan owner (no intent when
+// that patch stays, or when the host cell belongs to no patch). Local; each
+// rank executes only its own intents.
+void enforceSidecarHostColocationImpl(
+    const core::SimulationState& state,
+    int world_rank,
+    parallel::RuntimeRebalancePlan& plan) {
+  if (state.black_holes.size() == 0U && state.tracers.size() == 0U) {
+    return;
+  }
+  std::unordered_map<std::uint64_t, int> patch_destination;
+  for (const parallel::AmrPatchOwnershipUpdate& update : plan.amr_patch_ownership_updates) {
+    if (update.old_owner_rank == world_rank) {
+      patch_destination[update.patch_id] = update.new_owner_rank;
+    }
+  }
+  std::unordered_set<std::uint64_t> hosted_ids;
+  std::vector<parallel::ParticleMigrationIntent> hosted_intents;
+  const auto collect = [&](const auto& sidecar) {
+    for (std::size_t row = 0; row < sidecar.size(); ++row) {
+      const std::uint32_t host = sidecar.host_cell_index[row];
+      if (host == core::kInvalidGasCellRow) {
+        continue;
+      }
+      const std::uint32_t particle = sidecar.particle_index[row];
+      if (host >= state.cells.size() || particle >= state.particles.size()) {
+        throw std::runtime_error("sidecar host co-location found a row outside SimulationState");
+      }
+      const std::uint64_t particle_id = state.particle_sidecar.particle_id[particle];
+      hosted_ids.insert(particle_id);
+      const std::uint32_t patch = state.cells.patch_index[host];
+      if (patch >= state.patches.size()) {
+        continue;
+      }
+      const auto found = patch_destination.find(state.patches.patch_id[patch]);
+      if (found != patch_destination.end() && found->second != world_rank) {
+        hosted_intents.push_back(parallel::ParticleMigrationIntent{
+            .particle_id = particle_id,
+            .item_index = particle,
+            .old_owner_rank = world_rank,
+            .new_owner_rank = found->second});
+      }
+    }
+  };
+  collect(state.black_holes);
+  collect(state.tracers);
+  auto& intents = plan.particle_migrations;
+  intents.erase(std::remove_if(intents.begin(), intents.end(),
+                               [&](const parallel::ParticleMigrationIntent& intent) {
+                                 return intent.old_owner_rank == world_rank &&
+                                        hosted_ids.contains(intent.particle_id);
+                               }),
+                intents.end());
+  intents.insert(intents.end(), hosted_intents.begin(), hosted_intents.end());
+}
+
 // Pass 18C1 (R18-01 / M16-05): post-publication accounting of the legacy
 // in-place and compact-DMO migration paths. Every rank has already
 // committed its new ownership when this runs, so nothing here may throw,
@@ -2740,6 +2799,13 @@ bool reconcilePublishedMigrationAccounting(
       config.mhd.enabled ? core::checkedMemoryBytesMultiply(
           config.mhd.performance.mhd_comm_budget_mib_per_rank, 1024ULL * 1024ULL, "MHD colocation cap")
                          : std::uint64_t{0});
+  std::exception_ptr host_colocation_failure;
+  try {
+    enforceSidecarHostColocationImpl(state, world_rank, rebalance);
+  } catch (...) {
+    host_colocation_failure = std::current_exception();
+  }
+  mpi_context.rethrowCollectivePreparationFailure(host_colocation_failure, "sidecar host co-location");
   if (!config.parallel.decomposition_runtime_rebalance_enabled && !rebalance.should_rebalance) {
     return false;  // unchanged legacy behaviour: no exchange when nothing moves
   }
@@ -3281,6 +3347,7 @@ bool reconcilePublishedMigrationAccounting(
           patch_commit.world_rank = world_rank;
           patch_commit.magnetic_identity = magnetic_identity;
           patch_commit.outbound_local_patch_indices = outbound_patch_indices;
+          patch_commit.departing_particle_indices = outbound_local_indices;
           patch_commit.inbound_records = std::move(inbound_patch_records);
           working_state.commitAmrPatchMigration(patch_commit);
           core::rebuildSchedulerFromGasCellIdentityRecords(working_gas_scheduler, gas_scheduler_records, working_state);
@@ -3936,6 +4003,26 @@ void applyInitialGravityAwareDecomposition(
           plan.owning_rank_by_item[state.particles.size() + ordinal]);
     }
   }
+  // A hosted black hole or tracer starts on its host patch's owner: the host
+  // link is a local row and cannot cross ranks.
+  const auto place_with_host = [&](const auto& sidecar) {
+    for (std::size_t row = 0; row < sidecar.size(); ++row) {
+      const std::uint32_t host = sidecar.host_cell_index[row];
+      if (host == core::kInvalidGasCellRow) {
+        continue;
+      }
+      const std::uint32_t particle = sidecar.particle_index[row];
+      if (host >= state.cells.size() || particle >= state.particles.size()) {
+        throw std::runtime_error("startup placement found a sidecar host or particle row outside SimulationState");
+      }
+      const std::uint32_t patch = state.cells.patch_index[host];
+      if (patch < state.patches.size()) {
+        state.particle_sidecar.owning_rank[particle] = state.patches.owning_rank[patch];
+      }
+    }
+  };
+  place_with_host(state.black_holes);
+  place_with_host(state.tracers);
 
   // Startup records fold components into weighted_load, so the planner's
   // component span stays empty. Recompute each record's components after cuts
@@ -4024,6 +4111,13 @@ std::uint64_t enforceAmrFamilyColocation(
     int world_rank,
     parallel::RuntimeRebalancePlan& plan) {
   return enforceAmrFamilyColocationImpl(state, mpi_context, governor, world_rank, plan);
+}
+
+void enforceSidecarHostColocation(
+    const core::SimulationState& state,
+    int world_rank,
+    parallel::RuntimeRebalancePlan& plan) {
+  enforceSidecarHostColocationImpl(state, world_rank, plan);
 }
 
 MigrationBalanceRuntime::MigrationBalanceRuntime(

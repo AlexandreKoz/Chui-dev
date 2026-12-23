@@ -156,7 +156,7 @@ void test_species_migration_sidecar_invariants() {
   outbound[0].species_tag = speciesTag(ParticleSpecies::kTracer);
   outbound[0].has_star_fields = false;
   outbound[0].has_tracer_fields = true;
-  outbound[0].tracer_fields.host_cell_index = cosmosim::core::kInvalidGasCellRow;
+  outbound[0].tracer_fields.host_gas_cell_id = 0;
   outbound[0].tracer_fields.parent_particle_id = 990001;
   outbound[0].tracer_fields.mass_fraction_of_host = 0.125;
 
@@ -268,7 +268,7 @@ void test_species_migration_rejects_inbound_sidecar_mismatch() {
   invalid_gas.mass_code = 1.0;
   invalid_gas.time_bin = 0;
   invalid_gas.has_tracer_fields = true;
-  invalid_gas.tracer_fields.host_cell_index = 0;
+  invalid_gas.tracer_fields.host_gas_cell_id = 0;
 
   commit.inbound_records = {invalid_gas};
   threw = false;

@@ -420,7 +420,7 @@ core::StarParticleMigrationFields readStarFields(WireReader& in) {
 }
 
 void appendBlackHoleFields(WireWriter& out, const core::BlackHoleParticleMigrationFields& fields) {
-  out.u32(fields.host_cell_index);
+  out.u64(fields.host_gas_cell_id);
   out.f64(fields.subgrid_mass_code);
   out.f64(fields.accretion_rate_code);
   out.f64(fields.feedback_energy_code);
@@ -433,7 +433,7 @@ void appendBlackHoleFields(WireWriter& out, const core::BlackHoleParticleMigrati
 
 core::BlackHoleParticleMigrationFields readBlackHoleFields(WireReader& in) {
   core::BlackHoleParticleMigrationFields fields;
-  fields.host_cell_index = in.u32("bh_host_cell_index");
+  fields.host_gas_cell_id = in.u64("bh_host_gas_cell_id");
   fields.subgrid_mass_code = in.f64("bh_subgrid_mass_code");
   fields.accretion_rate_code = in.f64("bh_accretion_rate_code");
   fields.feedback_energy_code = in.f64("bh_feedback_energy_code");
@@ -448,7 +448,7 @@ core::BlackHoleParticleMigrationFields readBlackHoleFields(WireReader& in) {
 void appendTracerFields(WireWriter& out, const core::TracerParticleMigrationFields& fields) {
   out.u64(fields.parent_particle_id);
   out.u64(fields.injection_step);
-  out.u32(fields.host_cell_index);
+  out.u64(fields.host_gas_cell_id);
   out.f64(fields.mass_fraction_of_host);
   out.f64(fields.last_host_mass_code);
   out.f64(fields.cumulative_exchanged_mass_code);
@@ -458,7 +458,7 @@ core::TracerParticleMigrationFields readTracerFields(WireReader& in) {
   core::TracerParticleMigrationFields fields;
   fields.parent_particle_id = in.u64("tracer_parent_particle_id");
   fields.injection_step = in.u64("tracer_injection_step");
-  fields.host_cell_index = in.u32("tracer_host_cell_index");
+  fields.host_gas_cell_id = in.u64("tracer_host_gas_cell_id");
   fields.mass_fraction_of_host = in.f64("tracer_mass_fraction_of_host");
   fields.last_host_mass_code = in.f64("tracer_last_host_mass_code");
   fields.cumulative_exchanged_mass_code = in.f64("tracer_cumulative_exchanged_mass_code");

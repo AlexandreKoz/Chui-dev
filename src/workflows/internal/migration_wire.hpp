@@ -13,7 +13,8 @@
 
 namespace cosmosim::workflows::internal::migration_wire {
 
-inline constexpr std::uint32_t k_particle_record_wire_version = 3U;  // v3: CHUI Part 2 gas composition payload
+// v3: CHUI Part 2 gas composition payload; v4: black-hole/tracer host as gas_cell_id
+inline constexpr std::uint32_t k_particle_record_wire_version = 4U;
 inline constexpr std::uint32_t k_dmo_particle_record_wire_version = 1U;
 // v4: CHUI Part 2 gas composition payload. v5 (P1-55-01): temporal-history
 // cells carry the dual-energy auxiliary rho*e start/end endpoints.

@@ -1610,3 +1610,16 @@ refuse a declaring member without a matching marker. An accepted set is never ov
 Consequences: multi-rank checkpoints need a filesystem shared by all ranks. Serial and earlier files are unchanged.
 Older executables cannot enforce the rule. The I/O module owns the contract (`cosmosim/io/restart_set.hpp`); the
 collective ordering is workflow-internal (`src/workflows/internal/restart_set_commit.*`). No new dependency direction.
+
+## 2026-12-23 — ADR-SIDECAR-HOST-001: a hosted black hole or tracer is resident with its host cell
+
+Context: black-hole and tracer sidecars link to their gas cell by local row, and nothing recomputes the link. The
+particle planner and the AMR patch planner chose ranks independently, and particle records carried the sender's row.
+A magnetized or unmagnetized rebalance, and startup placement, were refused whenever a hosted particle and its host
+were planned apart, and also when they were planned together.
+
+Decision: residency is an invariant. The host patch's owner wins over the particle planner, as patch ownership already
+does for gas parent particles. Migration identifies the host by `gas_cell_id`.
+
+Consequences: hosted particles are not balanced independently of their cells, and a plan that only tried to move them
+moves nothing. No persisted schema changes. The particle record wire version is 4, so ranks must run the same build.

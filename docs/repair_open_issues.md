@@ -1,3 +1,13 @@
+## 2026-12-23 — black-hole/tracer host links in migration (FIXED; related items OPEN)
+
+Fixed: rebalance (magnetized and unmagnetized) and startup placement refused any run whose black holes or tracers had
+a host cell and more than one rank. See ADR-SIDECAR-HOST-001. Evidence: all-field cases of
+`integration_magnetized_migration_streaming_mpi` (np2/4) and `integration_amr_patch_migration`.
+
+- **OPEN (from reading, not run).** AMR regrid replaces the gas-cell rows without remapping
+  `black_holes.host_cell_index` / `tracers.host_cell_index`.
+- **OPEN (minor).** `commitGasCellMigration` still refuses to remove the host of a departing particle (no runtime caller).
+
 ## 2026-12-23 — MHD Pass 20C: remaining items (OPEN / NOT_RUN)
 
 See `docs/architecture/chui_mhd_implementation_pass20c_status.md` §7.

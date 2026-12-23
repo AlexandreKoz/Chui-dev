@@ -250,6 +250,7 @@ This document is a code-first runtime-state ownership audit. It was compiled fro
 
 - Reorder supports sidecar policies (`kMoveWithParent` or remapped parent indirection).
 - Migration commit rewrites particle arrays and sidecar rows, then recomputes species ledger/index.
+- `black_holes.host_cell_index` / `tracers.host_cell_index` are rank-local gas-cell rows. A hosted particle is resident with its host cell; migration translates the link through `gas_cell_id` (ADR-SIDECAR-HOST-001). AMR regrid does not remap these rows (open, see `docs/repair_open_issues.md`).
 
 ### Restart/reload behavior
 

@@ -442,6 +442,8 @@ StreamingMigrationResult streamMagnetizedMigration(
                                            mul(block->particle_id_by_row.size(), 3U * sizeof(std::uint64_t))));
     }
     bytes = add(bytes, mul(final_particles, k_particle_row_bytes));
+    // The builder's departing-particle list and its copy in `removal`.
+    bytes = add(bytes, mul(request.outbound_particle_indices.size(), 2U * sizeof(std::uint32_t)));
     bytes = add(bytes, add(mul(module_bytes, 2U),
                            mul(inbound_particles, particle_record_bytes - sizeof(core::ParticleMigrationRecord))));
     bytes = add(bytes, mul(add(candidate.cells.size(), inbound_cells),
@@ -454,6 +456,8 @@ StreamingMigrationResult streamMagnetizedMigration(
     result.candidate_admitted_bytes = bytes;
     removal.outbound_local_patch_indices.assign(
         request.outbound_patch_indices.begin(), request.outbound_patch_indices.end());
+    removal.departing_particle_indices.assign(
+        request.outbound_particle_indices.begin(), request.outbound_particle_indices.end());
     inbound_gas_schedulers.resize(narrow(inbound_cells));
     gas_scheduler_records.reserve(core::checkedSizeAdd(
         gas_scheduler_records.size(), narrow(inbound_cells), "streaming migration gas scheduler records"));
