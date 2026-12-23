@@ -122,6 +122,30 @@ void storeMhdGasToState(core::SimulationState& state,
                         double scale_factor,
                         double gamma_adiabatic);
 
+// Pass 20A (R20-03): storeMhdGasToState split at its failure boundary, for an
+// owner that must validate EVERY patch (and agree the verdict on every rank)
+// before the first canonical row is written.
+//  * validateMhdGasPublication: read-only; throws for a stale row map,
+//    misaligned gas lanes or a row whose published density, specific internal
+//    energy, pressure, velocity or mass would be non-positive/non-finite.
+//  * publishValidatedMhdGas: noexcept and allocation-free; requires that the
+//    same arguments were validated and that neither the staging nor the
+//    faces changed since.
+void validateMhdGasPublication(const core::SimulationState& state,
+                               const MhdPatchGeometry& geometry,
+                               std::span<const std::uint32_t> dense_row_by_patch_cell,
+                               const MhdGasStateSoa& gas,
+                               const MhdFaceFluxView& faces,
+                               double scale_factor,
+                               double gamma_adiabatic);
+void publishValidatedMhdGas(core::SimulationState& state,
+                            const MhdPatchGeometry& geometry,
+                            std::span<const std::uint32_t> dense_row_by_patch_cell,
+                            const MhdGasStateSoa& gas,
+                            const MhdFaceFluxView& faces,
+                            double scale_factor,
+                            double gamma_adiabatic) noexcept;
+
 // Comoving magnetic energy of one stored patch: sum |B_c|^2/(2a) V.
 [[nodiscard]] double patchMagneticEnergy(const core::MagneticFaceSoa& storage,
                                          std::size_t patch_index,

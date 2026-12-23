@@ -57,6 +57,7 @@
 #include "workflows/internal/runtime_stage_resource_access.hpp"
 #include "workflows/internal/cartesian_gas_cell_layout.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
+#include "workflows/internal/gas_composition_cache.hpp"
 #include "workflows/internal/amr_migration_payload.hpp"
 #include "workflows/internal/amr_geometry_assurance.hpp"
 #include "workflows/internal/particle_ghost_runtime.hpp"
@@ -1090,7 +1091,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     };
     m_current_world_rank = static_cast<std::uint32_t>(std::max(m_mpi_context.worldRank(), 0));
     // CHUI Part 2: composition must exist before the first transport.
-    (void)physics::ensureGasCompositionInitialized(context.state, m_config.physics);
+    prepareGasComposition(context.state, "hydro composition preparation");
     m_last_ghost_refresh = internal::refreshParticleGhostsForSolver(
         context, m_mpi_context, "hydro.godunov", &m_ghost_cache_lifecycle);
     // sent_bytes/received_bytes are traffic counters, not resident-memory
@@ -1128,18 +1129,13 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       // Pass 05 (M03-02/M04-02): an active composition sidecar is advected by
       // the existing composition owner (physics::CompositionFluxAccumulator)
       // with the ACCEPTED, owner-reconciled, SSPRK2-weighted MHD face mass
-      // integrals with per-stage donor fractions (pass 06; superseding the pass-05 stage-0 donors) - the Part-2
-      // update law. The verdict is collective, so every rank admits the same
-      // stepper mode (face-mass lanes) and enters the same exchanges.
-      // Part-2 thermochemistry sources under MHD are ADMITTED since pass 06
-      // (sources act on the thermal energy in the Strang halves); the
-      // composition update itself is the stage-consistent SSPRK2 law below
-      // (stage donors, not stage-0 donors). Pass 19: table coefficients with
-      // composition use the cell-local particle closure (see
-      // MhdRuntimeBridge::setCompositionTransport for the admitted backends).
-      const bool composition_transport =
-          m_mpi_context.allreduceMaxUint64(context.state.gas_composition.enabled() ? 1U : 0U) != 0U;
-      m_mhd->setCompositionTransport(composition_transport);
+      // integrals with per-stage donor fractions (pass 06; superseding the
+      // pass-05 stage-0 donors) - the Part-2 update law. Part-2 sources under
+      // MHD act on the thermal energy in the Strang halves (pass 06). The
+      // run-wide composition mode (lanes, particle closure, refusals) is the
+      // bridge's agreed one (pass 20A: MhdRuntimeBridge::prepareCompositionMode,
+      // already in force at the first forecast); this owner only supplies the
+      // private attempt, which the bridge ignores when no composition exists.
       // Pass 19 (M07-09/M07-10): the stage-consistent SSPRK2 composition is
       // prepared PRIVATELY inside every MHD attempt (bridge post-ideal hook,
       // all ranks) and committed only after acceptance, noexcept, inside the
@@ -1154,29 +1150,38 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       // (internal::MhdCompositionAttempt; the distributed completion is this
       // runtime's directed composition exchange, deferred: no commit there.)
       const bool distributed = m_mpi_context.isEnabled() && m_mpi_context.worldSize() > 1;
-      internal::MhdCompositionAttempt attempt(
-          context.state, *m_mhd, m_memory_governor, m_mpi_context,
-          distributed ? internal::MhdCompositionAttempt::DistributedCompletion(
-                            [this, &context](physics::CompositionFluxAccumulator* flux,
-                                             const internal::MhdCompositionAttempt::RemoteOwnerMap& owners,
-                                             std::span<const double> stage_a_delta, bool intermediate) {
-                              completeDistributedCompositionTransport(context, flux, owners, stage_a_delta, +0.5,
-                                                                      intermediate,
-                                                                      /*donor_base_delta=*/stage_a_delta,
-                                                                      /*defer_commit=*/true);
-                            })
-                      : internal::MhdCompositionAttempt::DistributedCompletion{});
-      const internal::MhdRuntimeBridge::CompositionAttemptHooks hooks = attempt.hooks();
-      m_mhd->advance(context, magnetizedDomain(context.state), m_temperature_k_per_internal_energy_code,
-                     composition_transport ? &hooks : nullptr);
-      if (composition_transport) {
-        if (attempt.committed()) m_last_composition_transport = attempt.lastCommit();
-        attempt.reset();
-        (void)physics::synchronizeMetalMirrorFromComposition(context.state, std::span<const std::uint32_t>{});
-      }
+      const internal::MhdDomainSpec domain = magnetizedDomain(context.state);
+      // Pass 20A (R20-02): the attempt owner and its callbacks are built and
+      // agreed before the next collective of the bridge.
+      std::optional<internal::MhdCompositionAttempt> attempt;
+      internal::MhdRuntimeBridge::CompositionAttemptHooks hooks;
+      std::exception_ptr attempt_failure;
+      try {
+        internal::MhdCompositionAttempt::DistributedCompletion completion;
+        if (distributed) {
+          completion = [this, &context](physics::CompositionFluxAccumulator* flux,
+                                        const internal::MhdCompositionAttempt::RemoteOwnerMap& owners,
+                                        std::span<const double> stage_a_delta, bool intermediate) {
+            completeDistributedCompositionTransport(context, flux, owners, stage_a_delta, +0.5,
+                                                    intermediate,
+                                                    /*donor_base_delta=*/stage_a_delta,
+                                                    /*defer_commit=*/true);
+          };
+        }
+        attempt.emplace(context.state, *m_mhd, m_memory_governor, m_mpi_context, std::move(completion));
+        hooks = attempt->hooks();
+      } catch (...) { attempt_failure = std::current_exception(); }
+      m_mpi_context.rethrowCollectivePreparationFailure(attempt_failure, "MHD composition attempt preparation");
+      m_mhd->advance(context, domain, m_temperature_k_per_internal_energy_code, &hooks);
+      // Published: gas, composition, mu, T and the metal mirror are one
+      // accepted state. Only noexcept bookkeeping follows.
+      if (attempt->committed()) m_last_composition_transport = attempt->lastCommit();
+      attempt.reset();
       // PERF section 13 telemetry into the existing counters.json registry
-      // (actual counts of the accepted interval; never estimates).
-      if (context.profiler_session != nullptr) {
+      // (actual counts of the accepted interval; never estimates). Pass 20A
+      // (R20-03): recorded after the publication, so a failure is a counted
+      // dropped diagnostic and never a stage error of an accepted interval.
+      if (context.profiler_session != nullptr) try {
         const mhd::MhdLevelAdvanceResult& last = m_mhd->lastResult();
         core::CounterRegistry& counters = context.profiler_session->counters();
         counters.addCount("mhd_accepted_intervals", 1U);
@@ -1229,6 +1234,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
                           std::bit_cast<std::uint64_t>(telemetry.divergence_run_max_normalized));
         counters.setCount("mhd_divergence_local_guard_max_bits",
                           std::bit_cast<std::uint64_t>(telemetry.local_guard_divergence_max));
+      } catch (...) {
+        context.profiler_session->noteDroppedEvent();
       }
       // Pass 06 (M03-07): dynamic magnetized AMR at the synchronized hierarchy
       // boundary of the ACCEPTED interval (after the gas store and the
@@ -1798,17 +1805,10 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
           primitive.specific_internal_energy_code;
       context.state.gas_cells.sound_speed_code[cell_index] =
           std::sqrt(std::max(primitive.signal_speed_squared_code, 0.0));
-      double temperature_factor = m_temperature_k_per_internal_energy_code;
-      if (context.state.gas_composition.enabled()) {
-        // CHUI Part 2: composition-dependent mu (amu) from thermochemistry.
-        const double mu_amu = context.state.gas_composition.mean_molecular_weight[cell_index];
-        if (std::isfinite(mu_amu) && mu_amu > 0.0) {
-          temperature_factor *= mu_amu * (1.66053906660e-24 / 1.67262192369e-24) /
-              hydro::k_part1_reference_mean_molecular_weight;
-        }
-      }
+      // CHUI Part 2: composition-dependent mu through the single T mirror law.
       context.state.gas_cells.temperature_code[cell_index] =
-          temperature_factor * primitive.specific_internal_energy_code;
+          hydro::gasTemperatureFactor(context.state, cell_index, m_temperature_k_per_internal_energy_code) *
+          primitive.specific_internal_energy_code;
       context.state.cells.mass_code[cell_index] = primitive.rho_comoving * m_geometry.cell_volume_comoving;
       context.state.gas_cells.metal_mass_code[cell_index] =
           std::clamp(primitive.metallicity_mass_fraction, 0.0, 1.0) *
@@ -1830,14 +1830,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
               world_rank) {
             continue;
           }
-          double temperature_factor = m_temperature_k_per_internal_energy_code;
-          const double mu_amu = context.state.gas_composition.mean_molecular_weight[cell_index];
-          if (std::isfinite(mu_amu) && mu_amu > 0.0) {
-            temperature_factor *= mu_amu * (1.66053906660e-24 / 1.67262192369e-24) /
-                hydro::k_part1_reference_mean_molecular_weight;
-          }
           context.state.gas_cells.temperature_code[cell_index] =
-              temperature_factor * context.state.gas_cells.internal_energy_code[cell_index];
+              hydro::gasTemperatureFactor(context.state, cell_index, m_temperature_k_per_internal_energy_code) *
+              context.state.gas_cells.internal_energy_code[cell_index];
         }
       }
       // Z is a derived mirror of element (+dust) inventory when composition
@@ -4250,10 +4245,42 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       throw std::runtime_error(
           "MHD_UNSUPPORTED_PHYSICS: magnetized runs require production AMR leaf coverage");
     }
+    // Pass 20A (R20-01): a fresh Part-2 run creates its composition here and a
+    // restart restores it from the checkpointed module block, so the first
+    // forecast already sees it (before, the first source/hydro stage did this
+    // after the first timestep was chosen).
+    prepareGasComposition(state, "MHD composition preparation");
     m_mhd->ensureMagneticState(state, integrator, magnetizedDomain(state), /*allow_seed=*/true);
   }
 
+  void rederiveGasCompositionCaches(core::SimulationState& state) noexcept override {
+    (void)m_composition_cache.rederiveAfterLayoutEvent(state, m_composition_closure,
+                                                       m_temperature_k_per_internal_energy_code);
+  }
+
  private:
+  // COLLECTIVE: create / restore / check the composition sidecar of the
+  // configured model on every rank (voted), then re-derive the mu/T caches of
+  // rows a layout event recreated.
+  void prepareGasComposition(core::SimulationState& state, std::string_view phase) {
+    std::exception_ptr failure;
+    try {
+      (void)physics::ensureGasCompositionInitialized(state, m_config.physics);
+    } catch (...) { failure = std::current_exception(); }
+    m_mpi_context.rethrowCollectivePreparationFailure(failure, phase);
+    rederiveGasCompositionCaches(state);
+  }
+
+  // Pass 20A (R20-03): derived caches of a composition commit that followed
+  // the hydro/AMR scatter (which wrote T with the pre-transport mu).
+  void refreshCommittedCompositionCaches(core::SimulationState& state) {
+    if (m_composition_closure.refreshMeanMolecularWeight(state.gas_composition)) {
+      hydro::refreshGasTemperatureMirror(state, std::span<const std::uint32_t>{},
+                                         m_temperature_k_per_internal_energy_code);
+    }
+    (void)physics::synchronizeMetalMirrorFromComposition(state, std::span<const std::uint32_t>{});
+  }
+
   [[nodiscard]] std::pair<std::array<double, 3>, std::array<double, 3>> globalAmrHierarchyDomain(
       const core::SimulationState& state,
       const amr::ProductionAmrHydroOptions& amr_options,
@@ -4682,8 +4709,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
           context.state, *composition_flux, m_memory_governor,
           "hydro.amr.adaptive_chemistry_rows");
       m_last_composition_transport = composition_flux->commit(context.state);
-      (void)m_composition_closure.refreshMeanMolecularWeight(context.state.gas_composition);
-      (void)physics::synchronizeMetalMirrorFromComposition(context.state, std::span<const std::uint32_t>{});
+      refreshCommittedCompositionCaches(context.state);
     }
     m_communication_high_water_bytes = std::max(
         m_communication_high_water_bytes,
@@ -5007,8 +5033,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       const physics::CompositionTransportCommitReport report = composition_flux->commit(context.state);
       if (!intermediate) {
         m_last_composition_transport = report;
-        (void)m_composition_closure.refreshMeanMolecularWeight(context.state.gas_composition);
-        (void)physics::synchronizeMetalMirrorFromComposition(context.state, std::span<const std::uint32_t>{});
+        refreshCommittedCompositionCaches(context.state);
       }
     }
   }
@@ -5836,6 +5861,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     if (m_mhd != nullptr) m_mhd->invalidateHierarchyBinding();
     m_geometry_assurance.invalidate();
     m_last_regrid_summary = summary;
+    rederiveGasCompositionCaches(context.state);  // restricted / prolonged rows
     (void)core::recordNonAuthoritativeEvent(context.profiler_session, [&]() {
       return core::RuntimeEvent{
           .event_kind = "hydro.amr_automatic_regrid",
@@ -6210,6 +6236,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   // temperature, dust/SGS and output until the next chemistry commit).
   physics::CompositionParticleClosure m_composition_closure =
       physics::CompositionParticleClosure::makeFromConfig(m_config.physics);
+  internal::GasCompositionCacheGuard m_composition_cache{};
   SourceRuntime* m_source_runtime = nullptr;  // non-owning, composition lifetime
   std::unique_ptr<physics::EffectiveIsmThermodynamicClosure> m_effective_ism_closure;
   std::unique_ptr<physics::EffectiveIsmEnergyRelaxationSource> m_effective_ism_energy_source;

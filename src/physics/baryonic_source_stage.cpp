@@ -154,6 +154,9 @@ void BaryonicSourceStage::prepare(const core::SimulationState& state, const Sour
       const double n_h = x_h * rho_cgs / (chemicalElementInfo(ChemicalElement::kH).atomic_mass_amu * k_amu_g);
       advanceDustCell(scratch, layout, 0, n_h, temperature_k, interval.physical_seconds, *m_config.dust,
                       m_pending.dust);
+      // Pass 20A (R20-03): nuclei left / entered the gas phase, so the row's
+      // mu and T caches are stale even if no other term touched it.
+      meta.refresh = true;
       // P1-49-03: dust moved C/O/Si/Fe nuclei between gas and solids; keep
       // the ladder inventory equal to (gas element - CO) on the private row.
       if (layout.ionStageCount() > 0U) {

@@ -22,6 +22,7 @@
 #include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/profiling.hpp"
+#include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/parallel/distributed_mesh.hpp"
 
 namespace cosmosim::core {
@@ -1281,12 +1282,15 @@ struct DistributedExecutionTopology;
 // collective failure coordinators do NOT enter a further agreement for it
 // (that could hang), they rethrow it unchanged. CHUI makes no MPI
 // process-loss recovery claim; the run must terminate.
-class MpiCommunicatorFault : public std::runtime_error {
+// Pass 20A (R20-02): derives from the module-neutral terminal type, so layers
+// that see only an abstract transport keep the type without a further vote.
+class MpiCommunicatorFault : public core::TerminalCommunicatorFault {
  public:
-  using std::runtime_error::runtime_error;
+  using core::TerminalCommunicatorFault::TerminalCommunicatorFault;
 };
 
-// True when `failure` holds an MpiCommunicatorFault.
+// True when `failure` holds a terminal communicator fault (an
+// MpiCommunicatorFault or any other core::TerminalCommunicatorFault).
 [[nodiscard]] bool isMpiCommunicatorFault(const std::exception_ptr& failure) noexcept;
 
 class MpiContext {

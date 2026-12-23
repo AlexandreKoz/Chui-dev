@@ -224,10 +224,30 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
 
   [[nodiscard]] std::size_t recordCount() const noexcept { return m_records.size(); }
   void reserve(std::size_t records) { m_records.reserve(records); }
-  // Records + the lanes x rows delta buffer (phase-resident transport
-  // buffer; the caller admits it through the MemoryGovernor).
-  [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept {
-    return m_records.capacity() * sizeof(Record) + m_delta.capacity() * sizeof(double);
+  // Actual retained capacity of EVERY owned buffer (face records, lane delta,
+  // retained stage delta, remote donor table, outbound corrections, element
+  // budget): the phase-resident transport buffer the caller admits through
+  // the MemoryGovernor. (Before pass 20A only records + delta were counted.)
+  [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept;
+  // Pass 20A (R20-02): free the storage that no longer has a reader, so the
+  // owner can shrink its lease. Records are dead after prepareDeferred()/
+  // prepare(); the donor table and the outbound corrections are dead once the
+  // corrections were exported (distributed preparation finished).
+  void releaseRecordStorage() noexcept;
+  void releaseRemoteStorage() noexcept;
+  // Bytes of one face record / of one remote cell's retained rows (donor
+  // fractions, outbound correction) for an admission bound evaluated before
+  // any allocation. The remote term includes the sorted-map node of the
+  // deterministic outbound accumulation.
+  [[nodiscard]] static constexpr std::uint64_t recordBytes() noexcept { return sizeof(Record); }
+  [[nodiscard]] static constexpr std::uint64_t remoteCellBytes(std::size_t lanes) noexcept {
+    constexpr std::uint64_t k_map_node_bytes = 64U + sizeof(std::uint64_t) + sizeof(std::vector<double>);
+    return sizeof(std::uint64_t) + sizeof(RemoteCorrection) + k_map_node_bytes +
+        2U * static_cast<std::uint64_t>(lanes) * sizeof(double);
+  }
+  // Element budget + one donor-fraction row (the lane-count scratch).
+  [[nodiscard]] static constexpr std::uint64_t laneScratchBytes(std::size_t lanes) noexcept {
+    return 2U * static_cast<std::uint64_t>(lanes) * sizeof(double);
   }
   [[nodiscard]] static std::uint64_t deltaBufferBytes(std::size_t lanes, std::size_t rows) noexcept {
     return static_cast<std::uint64_t>(lanes) * rows * sizeof(double);

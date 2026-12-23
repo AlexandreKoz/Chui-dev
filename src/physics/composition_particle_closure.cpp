@@ -7,6 +7,7 @@
 
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/baryonic_runtime_config.hpp"
+#include "cosmosim/physics/composition_transport.hpp"
 #include "cosmosim/physics/metal_ion_network.hpp"
 #include "cosmosim/physics/thermochemistry_operator.hpp"
 
@@ -54,6 +55,8 @@ CompositionParticleClosure CompositionParticleClosure::make(
   closure.m_element_count = descriptor.element_lane_count;
   closure.m_dust_begin = descriptor.dust_lane_begin;
   closure.m_dust_count = descriptor.dust_lane_count;
+  closure.m_sgs_lane = descriptor.sgs_energy_lane;
+  closure.m_species_begin = descriptor.species_lane_begin;
   switch (physics.thermochemistry_backend) {
     case core::ThermochemistryBackendMode::kAnalyticReference:
       closure.m_kind = CompositionParticleClosureKind::kAnalyticConstant;
@@ -86,6 +89,15 @@ CompositionParticleClosure CompositionParticleClosure::make(
     weight.at(lane) += particles_per_amu + electrons_per_amu;
     electron.at(lane) += electrons_per_amu;
   };
+  closure.m_species_count =
+      std::min<std::uint32_t>(descriptor.species_lane_count, static_cast<std::uint32_t>(k_chemical_species_count));
+  for (std::size_t s = 0; s < closure.m_species_count; ++s) {
+    const ChemicalSpeciesInfo& info = chemicalSpeciesInfo(static_cast<ChemicalSpecies>(s));
+    closure.m_hydrogen_per_species[s] = static_cast<double>(info.n_h) *
+        chemicalElementInfo(ChemicalElement::kH).atomic_mass_amu / info.mass_amu;
+    closure.m_helium_per_species[s] = static_cast<double>(info.n_he) *
+        chemicalElementInfo(ChemicalElement::kHe).atomic_mass_amu / info.mass_amu;
+  }
   // Light species (both row kinds).
   for (std::size_t s = 0; s < k_hybrid_species_count && s < descriptor.species_lane_count; ++s) {
     const ChemicalSpeciesInfo& info = chemicalSpeciesInfo(static_cast<ChemicalSpecies>(s));
@@ -168,50 +180,97 @@ double CompositionParticleClosure::laneWeight(std::size_t lane, std::uint8_t che
 CompositionParticleSample CompositionParticleClosure::sample(const core::GasCompositionSidecar& sidecar,
                                                              std::size_t row,
                                                              std::span<const double> delta) const noexcept {
+  using Defect = CompositionParticleDefect;
   CompositionParticleSample out;
+  const auto refuse = [&out](Defect defect) {
+    out.valid = false;
+    out.defect = defect;
+    return out;
+  };
   if (m_kind == CompositionParticleClosureKind::kReferenceNoComposition ||
       m_kind == CompositionParticleClosureKind::kUnsupported || !sidecar.enabled() ||
       row >= sidecar.rowCount() || sidecar.laneCount() != m_lane_count) {
-    return out;
+    return refuse(Defect::kLayout);
   }
   const std::size_t rows = sidecar.rowCount();
-  if (!delta.empty() && delta.size() != static_cast<std::size_t>(m_lane_count) * rows) return out;
+  if (!delta.empty() && delta.size() != static_cast<std::size_t>(m_lane_count) * rows) {
+    return refuse(Defect::kLayout);
+  }
+  const bool stored_species = m_kind == CompositionParticleClosureKind::kStoredSpecies;
+  bool hybrid = !m_detailed_default;
+  if (stored_species && m_row_tagged) {
+    if (sidecar.chemistry_model_tag.size() != rows) return refuse(Defect::kLayout);
+    const std::uint8_t tag = sidecar.chemistry_model_tag[row];
+    if (tag != k_chemistry_tag_detailed && tag != k_chemistry_tag_hybrid) return refuse(Defect::kInvalidTag);
+    hybrid = tag == k_chemistry_tag_hybrid;
+  }
   // sidecar.value() is noexcept-safe for in-range indices except for an
   // unaligned sparse identity; guard with a catch-all to keep the contract.
   try {
-    const auto lane_value = [&](std::size_t lane) {
-      const double base = sidecar.value(lane, row);
-      return delta.empty() ? base : base + delta[lane * rows + row];
-    };
+    const std::vector<double>& weight = hybrid ? m_weight_hybrid : m_weight_detailed;
+    const std::vector<double>& electron = hybrid ? m_electron_hybrid : m_electron_detailed;
     double mass = 0.0;
-    for (std::uint32_t l = 0; l < m_element_count; ++l) mass += lane_value(m_element_begin + l);
-    for (std::uint32_t l = 0; l < m_dust_count; ++l) mass += lane_value(m_dust_begin + l);
+    double particles = 0.0;
+    double electrons = 0.0;
+    double worst_negative = 0.0;
+    double species_hydrogen = 0.0;
+    double species_helium = 0.0;
+    for (std::uint32_t l = 0; l < m_lane_count; ++l) {
+      if (l == m_sgs_lane) continue;
+      const double base = sidecar.value(l, row);
+      const double value = delta.empty() ? base : base + delta[static_cast<std::size_t>(l) * rows + row];
+      if (!std::isfinite(value)) return refuse(Defect::kNonFiniteLane);
+      if (value < 0.0) {
+        worst_negative = std::min(worst_negative, value);
+        continue;  // evaluated as zero when inside the clip band (checked below)
+      }
+      if ((l >= m_element_begin && l - m_element_begin < m_element_count) ||
+          (l >= m_dust_begin && l - m_dust_begin < m_dust_count)) {
+        mass += value;
+      }
+      if (!stored_species) continue;
+      particles += weight[l] * value;
+      electrons += electron[l] * value;
+      if (l >= m_species_begin && l - m_species_begin < m_species_count) {
+        species_hydrogen += m_hydrogen_per_species[l - m_species_begin] * value;
+        species_helium += m_helium_per_species[l - m_species_begin] * value;
+      }
+    }
+    if (!std::isfinite(mass) || !(mass > 0.0)) return refuse(Defect::kNoMass);
     out.composition_mass_code = mass;
-    if (m_kind == CompositionParticleClosureKind::kAnalyticConstant) {
+    // validatePrepared() bounds negatives by the ACCEPTED mass, which agrees
+    // with M_c to the reconcile tolerance.
+    const double clip_band = delta.empty()
+        ? 0.0
+        : k_composition_clip_tolerance * (1.0 + k_composition_normalization_band) * mass;
+    if (worst_negative < -clip_band) return refuse(Defect::kNegativeLane);
+    if (!stored_species) {
       out.particle_content_code = mass / m_constant_mu_amu;
       out.electron_content_code = 0.0;
     } else {
-      const bool hybrid = m_row_tagged
-          ? (row < sidecar.chemistry_model_tag.size() && sidecar.chemistry_model_tag[row] == k_chemistry_tag_hybrid)
-          : !m_detailed_default;
-      const std::vector<double>& weight = hybrid ? m_weight_hybrid : m_weight_detailed;
-      const std::vector<double>& electron = hybrid ? m_electron_hybrid : m_electron_detailed;
-      double particles = 0.0;
-      double electrons = 0.0;
-      for (std::size_t l = 0; l < weight.size(); ++l) {
-        if (weight[l] == 0.0 && electron[l] == 0.0) continue;
-        const double value = lane_value(l);
-        particles += weight[l] * value;
-        electrons += electron[l] * value;
+      const auto element = [&](ChemicalElement e) {
+        const std::size_t lane = m_element_begin + static_cast<std::size_t>(e);
+        const double base = sidecar.value(lane, row);
+        return std::max(delta.empty() ? base : base + delta[lane * rows + row], 0.0);
+      };
+      const double census_band = k_composition_species_census_tolerance * mass;
+      if (!(std::abs(species_hydrogen - element(ChemicalElement::kH)) <= census_band) ||
+          !(std::abs(species_helium - element(ChemicalElement::kHe)) <= census_band)) {
+        return refuse(Defect::kSpeciesCensus);
       }
       out.particle_content_code = particles;
       out.electron_content_code = electrons;
-      if (electrons < -k_electron_roundoff * std::abs(particles)) return out;
+      if (!std::isfinite(electrons) || electrons < -k_electron_roundoff * std::abs(particles)) {
+        return refuse(Defect::kElectronCensus);
+      }
     }
-    out.valid = std::isfinite(out.composition_mass_code) && out.composition_mass_code > 0.0 &&
-        std::isfinite(out.particle_content_code) && out.particle_content_code > 0.0;
+    if (!std::isfinite(out.particle_content_code) || !(out.particle_content_code > 0.0)) {
+      return refuse(Defect::kNoParticles);
+    }
+    out.valid = true;
+    out.defect = Defect::kNone;
   } catch (...) {
-    out.valid = false;
+    return refuse(Defect::kLayout);
   }
   return out;
 }

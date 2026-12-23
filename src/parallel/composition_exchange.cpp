@@ -268,7 +268,7 @@ core::MemoryReservation exchangeDestinationRecordsInto(
   // Step 3 [collective]: nothing between the vote and this call can throw.
   if (MPI_Alltoall(send_counts.data(), 1, MPI_UINT64_T, recv_counts.data(), 1, MPI_UINT64_T,
                    MPI_COMM_WORLD) != MPI_SUCCESS) {
-    throw std::runtime_error("destination record exchange: count exchange failed");
+    throw MpiCommunicatorFault("destination record exchange: count exchange failed");
   }
   // Step 4 [local noexcept arithmetic + collective]. Bounded rounds: per-peer
   // cap so that one round's total staging (world_size * cap) stays below
@@ -369,7 +369,7 @@ core::MemoryReservation exchangeDestinationRecordsInto(
     if (MPI_Alltoallv(send_stage.data(), send_bytes.data(), send_displ.data(), MPI_BYTE,
                       recv_stage.data(), recv_bytes.data(), recv_displ.data(), MPI_BYTE,
                       MPI_COMM_WORLD) != MPI_SUCCESS) {
-      throw std::runtime_error("destination record exchange: payload exchange failed");
+      throw MpiCommunicatorFault("destination record exchange: payload exchange failed");
     }
     for (std::size_t r = 0; r < ranks; ++r) {
       if (recv_bytes[r] == 0) continue;

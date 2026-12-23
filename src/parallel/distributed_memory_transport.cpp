@@ -482,7 +482,7 @@ std::uint64_t boundedAlltoallImpl(
 
   if (MPI_Alltoall(send_counts.get(), 1, MPI_UINT64_T, recv_counts.get(), 1, MPI_UINT64_T,
                    MPI_COMM_WORLD) != MPI_SUCCESS) {
-    throw std::runtime_error("bounded byte all-to-all count exchange failed");
+    throw MpiCommunicatorFault("bounded byte all-to-all count exchange failed");
   }
 
   const std::span<const std::size_t> sends(send_counts.get(), world);
@@ -626,7 +626,7 @@ std::uint64_t boundedAlltoallImpl(
         if (MPI_Irecv(recv_round_buffer.get() + recv_round.displacements[peer],
                       recv_round.counts[peer], MPI_BYTE, static_cast<int>(peer), direct_tag,
                       MPI_COMM_WORLD, &direct_requests[request_count++]) != MPI_SUCCESS) {
-          throw std::runtime_error("direct byte exchange receive posting failed");
+          throw MpiCommunicatorFault("direct byte exchange receive posting failed");
         }
       }
       for (std::size_t peer = 0; peer < world; ++peer) {
@@ -634,11 +634,11 @@ std::uint64_t boundedAlltoallImpl(
         if (MPI_Isend(send_view[peer].data() + send_round.logical_offsets[peer],
                       send_round.counts[peer], MPI_BYTE, static_cast<int>(peer), direct_tag,
                       MPI_COMM_WORLD, &direct_requests[request_count++]) != MPI_SUCCESS) {
-          throw std::runtime_error("direct byte exchange send posting failed");
+          throw MpiCommunicatorFault("direct byte exchange send posting failed");
         }
       }
       if (MPI_Waitall(request_count, direct_requests.get(), MPI_STATUSES_IGNORE) != MPI_SUCCESS) {
-        throw std::runtime_error("direct byte exchange completion failed");
+        throw MpiCommunicatorFault("direct byte exchange completion failed");
       }
     } else {
       for (std::size_t peer = 0; peer < world; ++peer) {
@@ -651,7 +651,7 @@ std::uint64_t boundedAlltoallImpl(
                         send_round.displacements.data(), MPI_BYTE,
                         recv_round_buffer.get(), recv_round.counts.data(),
                         recv_round.displacements.data(), MPI_BYTE, MPI_COMM_WORLD) != MPI_SUCCESS) {
-        throw std::runtime_error("bounded byte all-to-all payload exchange failed");
+        throw MpiCommunicatorFault("bounded byte all-to-all payload exchange failed");
       }
     }
     for (std::size_t peer = 0; peer < world; ++peer) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -8,6 +9,8 @@
 
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/gas_composition_sidecar.hpp"
+#include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
 
 namespace cosmosim::physics {
 
@@ -60,15 +63,39 @@ enum class CompositionParticleClosureKind : std::uint8_t {
   kUnsupported = 3,
 };
 
+// Pass 20A (R20-03): why a row has no particle closure (kNone = valid). A row
+// with a defect is NEVER given a default mu: temperature-dependent
+// coefficient consumers refuse it.
+enum class CompositionParticleDefect : std::uint8_t {
+  kNone = 0,
+  kLayout,           // no stored closure, row/lane/delta shape or tag-lane mismatch
+  kNonFiniteLane,    // a carried lane (stored + delta) is not finite
+  kNegativeLane,     // negative beyond the transport clip band
+  kInvalidTag,       // adaptive layout with a chemistry tag that is not 0/1
+  kSpeciesCensus,    // H/He nuclei in species disagree with the element lanes
+  kElectronCensus,   // net electron content negative beyond round-off
+  kNoMass,           // M_c is not positive
+  kNoParticles,      // P is not positive
+};
+
+// Relative (to M_c) agreement required between the H (He) nuclei carried by
+// the species lanes and the H (He) element lane. The species masses are
+// neutral-weight sums, so the two agree to the network's element residual by
+// construction (baryon_composition.cpp). This is a coarse census that refuses
+// never-initialized or foreign species lanes, whose particle count would be
+// meaningless; it is not a conservation check.
+inline constexpr double k_composition_species_census_tolerance = 1.0e-2;
+
 struct CompositionParticleSample {
   double composition_mass_code = 0.0;
   double particle_content_code = 0.0;
   // Electron part of particle_content (diagnostic; must be >= 0).
   double electron_content_code = 0.0;
   bool valid = false;
+  CompositionParticleDefect defect = CompositionParticleDefect::kLayout;
 };
 
-class CompositionParticleClosure {
+class CompositionParticleClosure final : public hydro::GasMeanMolecularWeightClosure {
  public:
   CompositionParticleClosure() = default;
   // Throws std::invalid_argument when the descriptor is not a known CHUI
@@ -92,9 +119,20 @@ class CompositionParticleClosure {
 
   // Closure of row `row` with an optional private lanes x rows delta
   // (row-major by lane, `delta.size() == lanes * rows` or empty): every lane
-  // value is sidecar.value(l, row) + delta[l * rows + row]. Never throws;
-  // `valid` is false for non-finite input, M_c <= 0, P <= 0 or negative
-  // electron content beyond round-off.
+  // value is sidecar.value(l, row) + delta[l * rows + row]. Never throws and
+  // never allocates; `valid` is false, with the reason in `defect`, unless
+  //  * every carried lane (all but the SGS energy lane, which carries no
+  //    particles) is finite and non-negative. With a delta, negatives within
+  //    the transport clip band (k_composition_clip_tolerance x cell mass) are
+  //    evaluated as zero, exactly the value CompositionFluxAccumulator::commit
+  //    publishes; stored negatives are refused;
+  //  * an adaptive layout row carries the tag 0 (detailed) or 1 (hybrid);
+  //  * the H/He nuclei of the species lanes agree with the element lanes to
+  //    k_composition_species_census_tolerance (stored-species closures);
+  //  * the electron content is finite and non-negative beyond round-off;
+  //  * M_c > 0 and P > 0.
+  // The commit's single per-row round-off normalization scales M_c and P
+  // alike, so P / M_c (hence mu and T) is that of the accepted composition.
   [[nodiscard]] CompositionParticleSample sample(const core::GasCompositionSidecar& sidecar,
                                                  std::size_t row,
                                                  std::span<const double> delta = {}) const noexcept;
@@ -111,8 +149,16 @@ class CompositionParticleClosure {
   // leaves the cache untouched for kinds without a lane closure
   // (equilibrium_primordial: the next chemistry commit re-derives it; no
   // composition) or when the sidecar layout does not match.
+  // Pass 20A: implements the single thermodynamic refresh contract's mu
+  // closure (hydro::GasThermodynamicRefreshPolicy::mean_molecular_weight).
   bool refreshMeanMolecularWeight(core::GasCompositionSidecar& sidecar,
-                                  std::span<const std::uint32_t> rows = {}) const noexcept;
+                                  std::span<const std::uint32_t> rows = {}) const noexcept override;
+
+  // Capacity retained by the weight vectors (MemoryGovernor admission).
+  [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept {
+    return (m_weight_detailed.capacity() + m_electron_detailed.capacity() + m_weight_hybrid.capacity() +
+            m_electron_hybrid.capacity()) * sizeof(double);
+  }
 
  private:
   CompositionParticleClosureKind m_kind = CompositionParticleClosureKind::kReferenceNoComposition;
@@ -126,6 +172,12 @@ class CompositionParticleClosure {
   std::uint32_t m_element_count = 0U;
   std::uint32_t m_dust_begin = 0U;
   std::uint32_t m_dust_count = 0U;
+  std::uint32_t m_sgs_lane = core::GasCompositionLayoutDescriptor::k_no_lane;
+  std::uint32_t m_species_begin = 0U;
+  std::uint32_t m_species_count = 0U;
+  // H and He nuclei mass per unit species mass (census only).
+  std::array<double, k_chemical_species_count> m_hydrogen_per_species{};
+  std::array<double, k_chemical_species_count> m_helium_per_species{};
   // Weights for detailed rows and for hybrid rows (lanes; electron part kept
   // separately for the non-negativity check).
   std::vector<double> m_weight_detailed;

@@ -173,6 +173,11 @@ class MhdRuntimeBridge {
   // boundary (TimeCoordinator, before the first retry capture, scheduler
   // candidate or output). The timestep candidate and kHydroUpdate call it with
   // allow_seed = false and refuse an uninitialized magnetic state.
+  //
+  // Pass 20A (R20-01): its FIRST action is prepareCompositionMode(state), so
+  // initialization, the first (or first restarted) scheduler forecast and
+  // every update bind and admit the stepper with the run's actual composition
+  // mode and particle closure; no lane-free plan of a composition run exists.
   void ensureMagneticState(core::SimulationState& state, const core::IntegratorState& integrator,
                            const MhdDomainSpec& domain, bool allow_seed = false);
 
@@ -196,6 +201,14 @@ class MhdRuntimeBridge {
   // composition). It must make every failure collective and must not write
   // the sidecar. commit() is called once, after acceptance and the gas
   // store, before the temperature refresh; it must not throw.
+  //
+  // Pass 20A (R20-03): PREPARE -> ACCEPT -> PUBLISH. Everything that can fail
+  // (boundary budget reduction, normative divergence, admissibility of every
+  // published row, prepared composition and particle closure) runs inside the
+  // attempt before its acceptance (MhdLevelAdvanceOptions::pre_accept_stage)
+  // and is voted; a refusal on any rank restores faces and gas exactly and
+  // leaves state, sidecar and accepted telemetry untouched on every rank.
+  // After acceptance only noexcept, allocation-free writes remain.
   struct CompositionAttemptHooks {
     std::function<std::span<const double>(std::span<const double> accepted_mass_by_row)> prepare;
     std::function<void()> commit;
@@ -231,8 +244,7 @@ class MhdRuntimeBridge {
   [[nodiscard]] std::uint64_t hierarchyGeneration() const noexcept { return m_hierarchy_generation; }
 
   // Pass 05 (M03-02/M04-02): conservative composition transport with the
-  // accepted MHD mass flux. COLLECTIVE-uniform value (the caller reduces the
-  // composition flag first). Changing it forces a rebind, so the stepper is
+  // accepted MHD mass flux. A mode change forces a rebind, so the stepper is
   // re-admitted with (or without) the three face-mass integral lanes.
   //
   // Pass 19 (M07-09): with temperature-dependent (table) coefficients the
@@ -242,7 +254,22 @@ class MhdRuntimeBridge {
   // particle-closure lanes (cell-local, stage-consistent mu incl. ghosts),
   // analytic_reference its constant mu; equilibrium_primordial stays refused
   // (MHD_UNSUPPORTED_PHYSICS, no lane closure of mu(T)).
+  //
+  // Pass 20A (R20-01): COLLECTIVE and idempotent. The one authority of the
+  // run-wide composition mode: composition is transported when ANY rank holds
+  // an enabled sidecar, and every rank (zero-row ranks included) then uses the
+  // same closure, lanes and mu. Refused by a vote, before any bind: a rank
+  // whose gas rows have no aligned sidecar of the configured layout, a
+  // Part-2 run with table coefficients but no composition state (there is no
+  // default mu for it), and the unsupported combinations above. The closure
+  // and rate operator are rebuilt (leased, privately, before the vote) only
+  // when the mode changes; an unchanged mode allocates nothing.
+  void prepareCompositionMode(const core::SimulationState& state);
+  // The same preparation for an explicitly requested, COLLECTIVE-uniform mode
+  // without looking at a state (configuration verdict only). The mode is
+  // re-derived from the state by the next ensureMagneticState().
   void setCompositionTransport(bool enabled);
+  [[nodiscard]] bool compositionTransportActive() const noexcept { return m_composition_transport; }
   [[nodiscard]] const physics::CompositionParticleClosure& particleClosure() const noexcept {
     return m_closure;
   }
@@ -304,6 +331,12 @@ class MhdRuntimeBridge {
   // balance input of the regrid planner on magnetized runs).
   [[nodiscard]] std::vector<amr::PatchDescriptor> remoteLeafDescriptors() const;
 
+  // Pass 20A (R20-02): admission bound, evaluated before any allocation, of
+  // everything buildCompositionTransfers() and the later (distributed)
+  // preparation of one stage retain besides the lanes x rows delta: one
+  // record per leaf face, the element budget and, per remote donor cell, the
+  // owner entry, its donor fractions and one outbound correction.
+  [[nodiscard]] std::uint64_t compositionTransferStorageBytes(std::size_t lanes) const;
   // Pass 06: `stage` selects the SSPRK2 stage (0: dt F(U^n)/a_n with donors
   // at U^n; 1: (dt/2) F(U^(1))/a_{n+1} with donors at the stage-A state).
   [[nodiscard]] std::unique_ptr<physics::CompositionFluxAccumulator> buildCompositionTransfers(
@@ -320,6 +353,19 @@ class MhdRuntimeBridge {
     std::vector<std::uint32_t> rows;  // patch-local cell -> dense gas row
     std::size_t face_record = 0U;
     mhd::MhdGasStateSoa gas{};
+    // Pass 20A: candidate faces validated by preparePublication() (spans into
+    // the canonical face lanes; valid until the attempt returns).
+    mhd::MhdFaceFluxView accepted_faces{};
+  };
+
+  // Pass 20A (R20-03): everything the publication of an accepted interval
+  // needs, computed and agreed before the acceptance. Plain values only.
+  struct PublicationPlan {
+    hydro::GasThermodynamicRefreshPolicy refresh{};
+    double scale_factor_end = 1.0;
+    std::array<double, 3> boundary{0.0, 0.0, 0.0};  // mass, gas energy, Poynting energy out
+    mhd::MhdNormativeDivergence normative{};
+    bool ready = false;
   };
 
   void bind(core::SimulationState& state, const MhdDomainSpec& domain);
@@ -327,12 +373,32 @@ class MhdRuntimeBridge {
   void seedFreshField(core::SimulationState& state, const MhdDomainSpec& domain,
                       double scale_factor);
   void bindFaces(core::SimulationState& state);
-  void loadGas(const core::SimulationState& state, double scale_factor);
+  // COLLECTIVE (one vote): gas staging of every bound leaf plus the attempt
+  // options, whose callbacks may allocate. Nothing local runs between that
+  // vote and the stepper's first collective.
+  [[nodiscard]] mhd::MhdLevelAdvanceOptions loadAttempt(const core::SimulationState& state,
+                                                        double scale_factor,
+                                                        PublicationPlan* publication);
   [[nodiscard]] mhd::MhdLevelAdvanceOptions advanceOptions() const;
   // Pass 19: advanceOptions() plus the interval-start closure provider and
   // (advance only) the post-ideal private composition hook.
+  // Pass 20A: `publication` (advance only) also installs the pre-acceptance
+  // publication preparation.
   [[nodiscard]] mhd::MhdLevelAdvanceOptions attemptOptions(const core::SimulationState& state,
-                                                           bool with_composition_hook);
+                                                           PublicationPlan* publication);
+  // Pass 20A (R20-01): collective mode change; `state` may be null.
+  void applyCompositionMode(bool enabled, const core::SimulationState* state);
+  // Rank-local mode verdict on the bound state's composition rows (throws).
+  void requireCompositionRows(const core::SimulationState& state, bool enabled,
+                              const physics::CompositionParticleClosure& closure) const;
+  // Frees the composition neighbour caches, THEN their lease.
+  void releaseCompositionBindings() noexcept;
+  // Frees the attempt-end mass buffer, THEN its lease.
+  void releaseAcceptedMass() noexcept;
+  // Pass 20A (R20-03): COLLECTIVE pre-acceptance preparation / noexcept
+  // post-acceptance publication of one interval.
+  void preparePublication(const core::SimulationState& state, PublicationPlan& plan);
+  void publishAcceptedInterval(core::SimulationState& state, const PublicationPlan& plan) noexcept;
   void fillParticleClosure(const core::SimulationState& state, std::size_t index,
                            std::span<const double> delta, std::span<double> particle,
                            std::span<double> mass) const;
@@ -418,6 +484,11 @@ class MhdRuntimeBridge {
   std::unique_ptr<mhd::MhdCoefficientProvider> m_provider;
   std::unique_ptr<mhd::MhdNonIdealRateOperator> m_rate;
   mhd::MhdLevelDomain m_level_domain{};
+  // Pass 20A (R20-02): every lease below is declared BEFORE the storage it
+  // covers, so destruction frees the storage first.
+  // Pass 04 (M03-04): row-map metadata admitted before allocation.
+  core::MemoryReservation m_row_map_reservation{};
+  core::MemoryReservation m_staging_reservation{};
   std::vector<LocalPatch> m_patches;
   std::vector<mhd::MhdRemotePatchDescriptor> m_remote;
   std::unique_ptr<mhd::MhdLevelStepper> m_stepper;
@@ -433,21 +504,20 @@ class MhdRuntimeBridge {
   std::uint64_t m_directory_digest = 0U;
   std::int32_t m_finest_level = 0;
   std::array<double, 3> m_base_spacing{};
-  // Pass 04 (M03-04): directory / row-map metadata admitted before allocation.
-  core::MemoryReservation m_directory_reservation{};
-  core::MemoryReservation m_row_map_reservation{};
   const double* m_bound_face_data = nullptr;
   std::uint64_t m_bound_identity_generation = 0U;
-  core::MemoryReservation m_staging_reservation{};
   mhd::MhdLevelAdvanceResult m_last{};
   MhdRuntimeTelemetry m_telemetry{};
   // Pass 05 (M03-02): composition producer state (bind-scoped caches).
   bool m_composition_transport = false;
+  bool m_composition_mode_prepared = false;  // pass 20A: mode agreed at least once
+  core::MemoryReservation m_composition_reservation{};
   std::vector<std::vector<mhd::MhdBoundaryFaceNeighbour>> m_face_neighbours;
   std::vector<RemoteCellIdentity> m_remote_cells;  // sorted (patch_id, cell)
-  core::MemoryReservation m_composition_reservation{};
   // Pass 19 (M07-09/M07-10): composition particle closure and the private
-  // in-attempt composition state of the current advance().
+  // in-attempt composition state of the current advance(). The lease covers
+  // the closure weight vectors and the mode's rate operator.
+  core::MemoryReservation m_closure_reservation{};
   physics::CompositionParticleClosure m_closure{};
   bool m_closure_lane = false;
   const CompositionAttemptHooks* m_attempt_hooks = nullptr;

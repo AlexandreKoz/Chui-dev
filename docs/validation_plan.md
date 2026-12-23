@@ -1136,3 +1136,18 @@ and corruption cases, AGN overlap/recoil integration fixtures. No validation cla
   streaming all-to-all on 1/2/4 ranks (`integration_governed_alltoall_mpi_np*`).
 * MP05: `bench_mhd_allocation_plateau` = 10 warm-up + 100 measured accepted intervals,
   high-water comparison, positive limit and external reserve required.
+
+### MHD Pass 20A (built and run; results in `chui_mhd_implementation_pass20a_status.md`)
+
+* `integration_mhd_composition_transaction` (serial) and `integration_mhd_composition_transaction_mpi_np{2,4}` (real
+  MPI; the fourth rank owns no gas): composition mode before the first forecast through the bridge and through the
+  production `HydroAmrRuntime`, fresh and restarted; one-rank failure in stage A, stage B, the particle closure, the
+  publication preparation and the hooks; bitwise rollback and bitwise retry; terminal-fault typing; attempt leases and
+  sparse-row growth. The bridge runs without a MemoryGovernor there: this is transaction evidence, not MP02 admission.
+* `integration_mhd_composition_transaction_governed`: governed ideal MHD with composition (48^3 and 56^3 leaves);
+  refused growth of the retained mass buffer.
+* `integration_mhd_particle_closure_lane`: a terminal fault at a sweep of the interval's communication calls enters no
+  further collective; a pre-accept refusal on one of two ranks restores both.
+* `unit_gas_composition_cache`, `unit_composition_particle_closure`: mu and T ownership after commits, migration
+  repack and restart; strict sampling; mixed hybrid/detailed rows against an independent census.
+* `integration_mhd_composition_production_path` stays BLOCKED by MP02 (exit 77, Skipped) until Pass 21.

@@ -748,6 +748,15 @@ drag-free gravity term (`first/second_source_kick_factor_code`).
 | Gas composition with MHD | `SimulationState::gas_composition` (existing owner) | `CompositionFluxAccumulator` deltas (phase-resident, admitted) | Committed after the accepted MHD gas store, inside the same kHydroUpdate; Part-2 sources stay refused with MHD |
 | Remote face-neighbour gas identities | `MhdRuntimeBridge::m_remote_cells` (bind-scoped cache, admitted `kPersistentCache`) | none | Rebuilt at every bind (topology change, composition flag change) |
 
+### MHD pass 20A additions (evidence: `chui_mhd_implementation_pass20a_status.md`)
+
+| Fact | Single live authority | Mirrors / scratch | Refresh / invalidation |
+|---|---|---|---|
+| Mean molecular weight of a gas row | none (derived): M_c / P of the committed composition lanes through `physics::CompositionParticleClosure` | `GasCompositionSidecar::mean_molecular_weight` (cache, amu, never persisted; NaN = unknown) | Re-derived by every composition commit and by every `GasThermodynamicRefreshPolicy` that names the closure; rows recreated by migration, regrid or restart are NaN until `workflows::internal::GasCompositionCacheGuard` re-derives them, before the next consumer. `equilibrium_primordial` rows stay unknown until the next chemistry commit |
+| Gas temperature mirror | none (derived): `hydro::gasTemperatureFactor(row) * u` | `GasCellSidecar::temperature_code` | Always after the mu cache of the same row, by the owner of the commit |
+| Run-wide MHD composition mode | `MhdRuntimeBridge` (`prepareCompositionMode`), agreed over all ranks from the active composition and the configuration | stepper configuration, closure weights and rate operator, under the lease `mhd_runtime.composition_mode` | Re-evaluated at every `ensureMagneticState`; an unchanged mode builds nothing |
+| Accepted-interval publication | `MhdRuntimeBridge::publishAcceptedInterval` (`noexcept`) | `PublicationPlan` (private, one interval) | Prepared and agreed by `preparePublication` as the stepper's `pre_accept_stage`; dropped with a rejected attempt |
+
 ### RT/BH/AGN + RMHD corrective pass 02 (2026-12-02, source only, NOT_RUN)
 
 | Fact | Single live authority | Mirrors / scratch | Refresh / invalidation |

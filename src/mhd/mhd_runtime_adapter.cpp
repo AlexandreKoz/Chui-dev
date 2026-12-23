@@ -469,22 +469,61 @@ void loadMhdGasFromState(const core::SimulationState& state,
   }
 }
 
-void storeMhdGasToState(core::SimulationState& state,
-                        const MhdPatchGeometry& geometry,
-                        std::span<const std::uint32_t> dense_row_by_patch_cell,
-                        const MhdGasStateSoa& gas,
-                        const MhdFaceFluxView& faces,
-                        double scale_factor,
-                        double gamma_adiabatic) {
+namespace {
+
+// The primitive row an accepted conserved cell publishes. One expression for
+// the admissibility check and the publication, so a validated row is written
+// from exactly the numbers that were checked.
+struct PublishedGasRow {
+  double rho = 0.0;
+  double vx = 0.0;
+  double vy = 0.0;
+  double vz = 0.0;
+  double thermal = 0.0;
+};
+
+[[nodiscard]] PublishedGasRow publishedGasRow(const MhdConservedState& conserved,
+                                              const std::array<double, 3>& b,
+                                              double scale_factor) noexcept {
+  PublishedGasRow row{};
+  row.rho = conserved.rho_comoving;
+  row.vx = conserved.momentum_density_x_comoving / row.rho;
+  row.vy = conserved.momentum_density_y_comoving / row.rho;
+  row.vz = conserved.momentum_density_z_comoving / row.rho;
+  row.thermal = conserved.total_energy_density_comoving -
+      0.5 * row.rho * (row.vx * row.vx + row.vy * row.vy + row.vz * row.vz) -
+      0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / scale_factor;
+  return row;
+}
+
+}  // namespace
+
+void validateMhdGasPublication(const core::SimulationState& state,
+                               const MhdPatchGeometry& geometry,
+                               std::span<const std::uint32_t> dense_row_by_patch_cell,
+                               const MhdGasStateSoa& gas,
+                               const MhdFaceFluxView& faces,
+                               double scale_factor,
+                               double gamma_adiabatic) {
   requireRowMap(state, geometry, dense_row_by_patch_cell);
   if (gas.size() != geometry.cellCount() || !faces.valid() || !(scale_factor > 0.0) ||
       !(gamma_adiabatic > 1.0)) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    adapterContext("mhd_adapter", "invalid store inputs"));
   }
-  const std::size_t cell_count = geometry.cellCount();
-  // Validate every cell first so no row is written from an inadmissible state.
-  for (std::size_t cell = 0; cell < cell_count; ++cell) {
+  const std::size_t gas_rows = state.gas_cells.density_code.size();
+  if (state.gas_cells.velocity_x_peculiar.size() != gas_rows ||
+      state.gas_cells.velocity_y_peculiar.size() != gas_rows ||
+      state.gas_cells.velocity_z_peculiar.size() != gas_rows ||
+      state.gas_cells.internal_energy_code.size() != gas_rows ||
+      state.gas_cells.pressure_code.size() != gas_rows ||
+      state.gas_cells.metal_mass_code.size() != gas_rows ||
+      state.cells.mass_code.size() != gas_rows) {
+    throw MhdError(MhdErrorCode::kStaleGeometry,
+                   adapterContext("mhd_adapter", "canonical gas lanes are not aligned"));
+  }
+  const double volume = geometry.cellVolume();
+  for (std::size_t cell = 0; cell < geometry.cellCount(); ++cell) {
     const MhdConservedState conserved = gas.loadGas(cell);
     const std::array<double, 3> b = cellFieldFromView(geometry, faces, cell);
     const double rho = conserved.rho_comoving;
@@ -495,7 +534,19 @@ void storeMhdGasToState(core::SimulationState& state,
     const double thermal = conserved.total_energy_density_comoving -
         (rho > 0.0 ? 0.5 * momentum2 / rho : 0.0) -
         0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / scale_factor;
-    if (!(rho > 0.0) || !(thermal > 0.0) || !std::isfinite(thermal)) {
+    bool admissible = rho > 0.0 && thermal > 0.0 && std::isfinite(thermal);
+    if (admissible) {
+      // The published values themselves (the two thermal expressions differ
+      // by round-off) must be finite and positive as well.
+      const PublishedGasRow row = publishedGasRow(conserved, b, scale_factor);
+      const double specific = row.thermal / row.rho;
+      admissible = row.thermal > 0.0 && specific > 0.0 && std::isfinite(specific) &&
+          std::isfinite((gamma_adiabatic - 1.0) * row.thermal) && std::isfinite(row.vx) &&
+          std::isfinite(row.vy) && std::isfinite(row.vz) && rho * volume > 0.0 &&
+          std::isfinite(rho * volume) &&
+          std::isfinite(conserved.metal_mass_density_comoving * volume);
+    }
+    if (!admissible) {
       MhdFailureContext failure =
           adapterContext("mhd_adapter", "accepted MHD state has non-positive rho or thermal "
                                         "energy; no floor is applied");
@@ -503,27 +554,44 @@ void storeMhdGasToState(core::SimulationState& state,
       throw MhdError(MhdErrorCode::kNonPositiveState, std::move(failure));
     }
   }
+}
+
+void publishValidatedMhdGas(core::SimulationState& state,
+                            const MhdPatchGeometry& geometry,
+                            std::span<const std::uint32_t> dense_row_by_patch_cell,
+                            const MhdGasStateSoa& gas,
+                            const MhdFaceFluxView& faces,
+                            double scale_factor,
+                            double gamma_adiabatic) noexcept {
   const double volume = geometry.cellVolume();
-  for (std::size_t cell = 0; cell < cell_count; ++cell) {
+  for (std::size_t cell = 0; cell < dense_row_by_patch_cell.size(); ++cell) {
     const std::uint32_t row = dense_row_by_patch_cell[cell];
     const MhdConservedState conserved = gas.loadGas(cell);
-    const std::array<double, 3> b = cellFieldFromView(geometry, faces, cell);
-    const double rho = conserved.rho_comoving;
-    const double vx = conserved.momentum_density_x_comoving / rho;
-    const double vy = conserved.momentum_density_y_comoving / rho;
-    const double vz = conserved.momentum_density_z_comoving / rho;
-    const double thermal = conserved.total_energy_density_comoving -
-        0.5 * rho * (vx * vx + vy * vy + vz * vz) -
-        0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / scale_factor;
-    state.gas_cells.density_code[row] = rho;
-    state.gas_cells.velocity_x_peculiar[row] = vx;
-    state.gas_cells.velocity_y_peculiar[row] = vy;
-    state.gas_cells.velocity_z_peculiar[row] = vz;
-    state.gas_cells.internal_energy_code[row] = thermal / rho;
-    state.gas_cells.pressure_code[row] = (gamma_adiabatic - 1.0) * thermal;
+    const PublishedGasRow published =
+        publishedGasRow(conserved, cellFieldFromView(geometry, faces, cell), scale_factor);
+    state.gas_cells.density_code[row] = published.rho;
+    state.gas_cells.velocity_x_peculiar[row] = published.vx;
+    state.gas_cells.velocity_y_peculiar[row] = published.vy;
+    state.gas_cells.velocity_z_peculiar[row] = published.vz;
+    state.gas_cells.internal_energy_code[row] = published.thermal / published.rho;
+    state.gas_cells.pressure_code[row] = (gamma_adiabatic - 1.0) * published.thermal;
     state.gas_cells.metal_mass_code[row] = conserved.metal_mass_density_comoving * volume;
-    state.cells.mass_code[row] = rho * volume;
+    state.cells.mass_code[row] = published.rho * volume;
   }
+}
+
+void storeMhdGasToState(core::SimulationState& state,
+                        const MhdPatchGeometry& geometry,
+                        std::span<const std::uint32_t> dense_row_by_patch_cell,
+                        const MhdGasStateSoa& gas,
+                        const MhdFaceFluxView& faces,
+                        double scale_factor,
+                        double gamma_adiabatic) {
+  // Validate every cell first so no row is written from an inadmissible state.
+  validateMhdGasPublication(state, geometry, dense_row_by_patch_cell, gas, faces, scale_factor,
+                            gamma_adiabatic);
+  publishValidatedMhdGas(state, geometry, dense_row_by_patch_cell, gas, faces, scale_factor,
+                         gamma_adiabatic);
 }
 
 double patchMagneticEnergy(const core::MagneticFaceSoa& storage, std::size_t patch_index,

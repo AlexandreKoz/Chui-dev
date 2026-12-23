@@ -906,3 +906,14 @@ streaming verifier expects v26 for magnetized payloads.
   refused collectively (`RT_RESTART_SCHEMA_MISMATCH`).
 * No restart schema version changed. Spin and disk vectors were already in
   BH sidecar schema 2.
+
+## MHD Pass 20A (2026-12-23) — derived mu and T after a restart
+
+* **No schema change.** Checkpoint v25-v28, science v6/v7 and `chui_gas_composition_v1` schema 3 are unchanged. The
+  mean molecular weight stays unpersisted because it is a function of the persisted lanes.
+* A resumed Part-2 run now restores the composition and re-derives mu and the temperature mirror **before** the first
+  timestep candidate of a magnetized run and before the first source or hydro consumer. Before, mu was unknown until
+  the next chemistry commit and consumers used fallback constants (0.59 or 1.22).
+* **Reproducibility impact.** Restarted, migrated and regridded Part-2 runs change in every consumer of mu or T that
+  used a fallback. An uninterrupted run and its restart now see the same mu. Runs without a composition are unchanged.
+* `equilibrium_primordial` stores no species, so its rows keep an unknown mu until the next chemistry commit.
