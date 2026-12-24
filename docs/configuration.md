@@ -1187,7 +1187,13 @@ CR stage / persistence lanes; see the extended-physics ledger).
 `saturated_kinetic|collisional_table`, `hi_transfer` = `full_optical_depth|optically_thin`, `hi_channels`,
 `hi_velocity_half_width_km_s`, `hi_collision_table_path`/`_sha256` for the table model; cosmological runs
 need the CMB background), `sz_maps`, `dispersion_map`. Requires a Part 2 thermochemistry backend (species
-lanes) and a single MPI rank.
+lanes).
+
+With several MPI ranks each rank traces only the leaf patches it owns (`patches.owning_rank`) and the root
+orders one bounded batch of sightlines at a time, refuses a gap or an overlap between ranks, runs the line, SZ
+and dispersion kernels and alone writes and publishes the products. Products agree with a single-rank run of
+the same leaf tiling to round-off (`integration_distributed_rays_mpi_np{1,2,4}`). Ranks exchange raw sample
+records, so they must share one architecture.
 
 `max_product_mib` (default `65536`, i.e. 64 GiB; corrective pass 04, A01-02) is the explicit on-disk size
 limit of one epoch's products; a deck whose forest/cube/map (and lower-bound visibility) volume exceeds it is

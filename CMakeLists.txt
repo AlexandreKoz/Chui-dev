@@ -1181,7 +1181,7 @@ if(COSMOSIM_ENABLE_TESTS)
     add_executable(test_integration_distributed_rays_mpi tests/integration/test_distributed_rays_mpi.cpp)
     target_include_directories(test_integration_distributed_rays_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(test_integration_distributed_rays_mpi PRIVATE cosmosim_all)
-    foreach(chui_rays_np IN ITEMS 2 4)
+    foreach(chui_rays_np IN ITEMS 1 2 4)
       add_test(
         NAME integration_distributed_rays_mpi_np${chui_rays_np}
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_rays_np} ${MPIEXEC_PREFLAGS}
