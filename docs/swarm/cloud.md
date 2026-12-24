@@ -15,7 +15,7 @@ docs/swarm/orders/. Never start from main, because it does not contain the swarm
 
 Coordination:
 - Run phase 0 first, in one thread, from docs/swarm/orders/phase0.md. Start nothing else until I say phase 1 can begin.
-- Then run at most three orders at once, one per lane. Never run two orders that share a file.
+- Then run one order at a time until I ask for more. Never run two orders that share a file.
 - Start an order only when the orders it needs are merged into swarm/integration.
 - Show me your plan before starting threads.
 

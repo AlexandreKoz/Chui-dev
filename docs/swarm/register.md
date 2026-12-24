@@ -1,0 +1,249 @@
+# Requirement register
+
+One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
+It was not re-derived from the code, except where noted.
+
+| Column | Values |
+| --- | --- |
+| Source written | `yes`, `partial`, `no` |
+| Reachable | From a `.param.txt` run: `yes`, `partial`, `no`, or `refused` (startup rejects it) |
+| Tested | `partial`: the audit names tests or a partial verdict for it. `no`: none, or the path cannot run. `not mapped`: no test has been tied to this row yet |
+| Validated | Scientific validation. `no` everywhere: no gate is certified and no row has passed independent review |
+| Perf. measured | `no` everywhere: no requirement has a performance measurement on record |
+
+A row is source complete only when the five conditions in `plan.md` hold. No row is marked complete here.
+The `baseline.md` suite results cover the tests that exist; they do not show that a row is covered.
+
+## Closed by PR #169 (`2d3f359`)
+
+The audits read `6eee1a5`. PR #169 fixed two defects inside `BAR-B01` and `MHD-C20-03`: the crash after derefinement
+and the missed gravity kick for cells created by refinement. It has single-process tests only. It closes no row: A1 still
+has to prove the fix across ranks and restart, and A2 still owns gas-step rollback.
+
+## Baryonic families (24)
+
+From `bar_baryonic_audit_20261223.md` section 3. The plan places orders by finding (`BAR-B01` to `B08`); the family assignments are mine.
+
+| ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `BAR-H01` | Godunov hydrodynamics | A11 | yes | yes | not mapped | no | no |
+| `BAR-H02` | Dual energy and EOS (`B03`) | A5, A11 | partial | yes | not mapped | no | no |
+| `BAR-C01` | Hybrid chemistry (`B02`, `B04`, `B08`; rate data) | A3, A7, A11 | yes | yes | not mapped | no | no |
+| `BAR-C02` | Fixed reference chemistry (rate data) | A3, A11 | yes | yes | not mapped | no | no |
+| `BAR-C03` | Adaptive chemistry (`B06`) | A6 | yes | yes | not mapped | no | no |
+| `BAR-C04` | Shadow chemistry and hydro | A6 | yes | yes | not mapped | no | no |
+| `BAR-I01` | Effective and resolved ISM (`B03`) | A5 | partial | yes | not mapped | no | no |
+| `BAR-I02` | Subgrid turbulence | A11 | yes | yes | not mapped | no | no |
+| `BAR-S01` | Star formation (`B01`, `B02`) | A1, A2, A11 | yes | yes | not mapped | no | no |
+| `BAR-S02` | Stellar populations (yield tables) | A7, A11 | partial | yes | not mapped | no | no |
+| `BAR-F01` | Supernovae (`B01`, `B02`) | A2, A11 | yes | yes | not mapped | no | no |
+| `BAR-F02` | Winds and pre-supernova (wind table) | A11 | partial | yes | not mapped | no | no |
+| `BAR-D01` | Elements, dust and diffusion | A3, A7 | partial | yes | not mapped | no | no |
+| `BAR-A01` | Automatic AMR (`B01`) | A1 | yes | partial | partial | no | no |
+| `BAR-A02` | Recursive AMR | A2 | yes | yes | not mapped | no | no |
+| `BAR-A03` | Physics-aware refinement indicators | A1, A11 | yes | yes | not mapped | no | no |
+| `BAR-A04` | Predictive and cost-aware AMR (`B07`) | A7 | yes | yes | not mapped | no | no |
+| `BAR-G01` | TreePM and KDK | A1, A2, A11 | yes | yes | partial | no | no |
+| `BAR-T01` | Time authority (`B02`) | A2 | yes | partial | not mapped | no | no |
+| `BAR-T02` | Multirate stepping | A1, A2 | yes | partial | not mapped | no | no |
+| `BAR-M01` | Memory governance (`B04`, `B05`) | A3 | partial | partial | not mapped | no | no |
+| `BAR-M02` | CPU execution | A7 | yes | yes | not mapped | no | no |
+| `BAR-V01` | Science and QA, four modes | A11 | partial | partial | not mapped | no | no |
+| `BAR-V02` | Resource and error controller | A6, A11 | yes | yes | not mapped | no | no |
+
+## MHD work items (10)
+
+Residual defects and passes from `mhd_completion_audit_20261223.md`.
+
+| ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `MHD-C20-01` | Restart set visible only after collective acceptance | C1 | partial | yes | partial | no | no |
+| `MHD-C20-02` | Donor cap before donor allocation | B2 | partial | yes | partial | no | no |
+| `MHD-C20-03` | Derefinement (PR #169) and gas-step rollback | A1, A2 | partial | partial | partial | no | no |
+| `MHD-C20-04` | Verify magnetic output on readback | B2 | partial | yes | partial | no | no |
+| `MHD-21A` | Tiled execution within 512 B per cell | B1 | partial | refused | no | no | no |
+| `MHD-21B` | Composition chemistry on the real pipeline | B3 | partial | refused | no | no | no |
+| `MHD-F1` | Anisotropic constrained transfer | B4 | partial | partial | partial | no | no |
+| `MHD-F2` | Edge EMF and Riemann consistency | B5 | partial | yes | partial | no | no |
+| `MHD-F3` | Non-ideal energy closure | B5 | partial | yes | partial | no | no |
+| `MHD-F8` | Whole-step retry | A2 | partial | partial | no | no | no |
+
+## MHD general, ideal and non-ideal gates (27)
+
+All are `NOT_QUALIFIED` in the audit (section 7.1). `Tested` repeats its partial or incomplete verdict.
+
+| ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `MHD-G01` | Zero-field invariant and hydro equivalence | B7 | partial | yes | partial | no | no |
+| `MHD-G02` | Divergence with AMR and MPI | B7 | partial | yes | partial | no | no |
+| `MHD-G03` | 1000 accepted AMR and MPI intervals | B7 | partial | yes | partial | no | no |
+| `MHD-G04` | Periodic conservation | B7 | partial | yes | partial | no | no |
+| `MHD-G05` | Floors and fallback rate | B7 | partial | yes | partial | no | no |
+| `MHD-G06` | Rank and restart equivalence | B7 | partial | yes | partial | no | no |
+| `MHD-G07` | Ratio-2 AMR cycles | B7 | partial | yes | partial | no | no |
+| `MHD-G08` | Output and restart integrity | B7 | partial | yes | partial | no | no |
+| `MHD-G09` | Bounded scratch and communication | B7 | partial | yes | partial | no | no |
+| `MHD-I01` | Alfvén waves | B7 | partial | yes | partial | no | no |
+| `MHD-I02` | Magnetosonic and entropy modes | B7 | partial | yes | no | no | no |
+| `MHD-I03` | Brio–Wu | B7 | partial | yes | partial | no | no |
+| `MHD-I04` | Orszag–Tang | B7 | partial | yes | no | no | no |
+| `MHD-I05` | Field loop | B7 | partial | yes | partial | no | no |
+| `MHD-I06` | Low-beta rotor, blast, current sheet | B7 | partial | yes | partial | no | no |
+| `MHD-I07` | Turbulent dynamo | B7 | partial | yes | no | no | no |
+| `MHD-I08` | Shock and loop through AMR and MPI boundaries | B7 | partial | yes | partial | no | no |
+| `MHD-I09` | Comoving field invariance | B7 | partial | yes | partial | no | no |
+| `MHD-I10` | Cosmological waves with gravity | B7 | partial | yes | no | no | no |
+| `MHD-N01` | Ohmic decay | B7 | partial | yes | partial | no | no |
+| `MHD-N02` | Ambipolar wave and C-shock | B7 | partial | yes | no | no | no |
+| `MHD-N03` | Hall whistler | B7 | partial | yes | partial | no | no |
+| `MHD-N04` | Hall-only energy | B7 | partial | yes | partial | no | no |
+| `MHD-N05` | Variable coefficient tables | B7 | partial | yes | no | no | no |
+| `MHD-N06` | Variable-coefficient manufactured solution | B7 | partial | yes | no | no | no |
+| `MHD-N07` | RKL2 against explicit | B7 | partial | yes | partial | no | no |
+| `MHD-N08` | Magnetised collapse | B7 | partial | yes | no | no | no |
+
+## MHD performance gates (12)
+
+Audit section 7.2: none is qualified. `MP10` applies only if the GPU tier is enabled.
+
+| ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `MHD-MP01` | Face and edge capacity | B7 | partial | yes | no | no | no |
+| `MHD-MP02` | 512 B per active cell | B1, B7 | partial | yes | partial | no | no |
+| `MHD-MP03` | 64 MiB communication per rank | B7 | partial | yes | partial | no | no |
+| `MHD-MP04` | Workstation memory ceiling | B7 | partial | yes | no | no | no |
+| `MHD-MP05` | Growth over 100 intervals | B7 | partial | yes | no | no | no |
+| `MHD-MP06` | Old and new coexistence before mutation | B7 | partial | yes | partial | no | no |
+| `MHD-MP07` | Zero cost when disabled | B7 | partial | yes | no | no | no |
+| `MHD-MP08` | 8 MiB extra I/O staging | B7 | partial | yes | partial | no | no |
+| `MHD-MP09` | Plateau under larger populations | B7 | partial | yes | partial | no | no |
+| `MHD-MP10` | GPU memory and equivalence (conditional) | B7 | partial | yes | no | no | no |
+| `MHD-MP11` | Finite hard limit in every campaign | B7 | partial | yes | no | no | no |
+| `MHD-MP12` | High-water telemetry | B7 | partial | yes | partial | no | no |
+
+## MHD workload gates (10)
+
+Audit section 7.3: none qualifies. BP01, BP04 and BP05 are partial locally, BP10 is a model only, and the rest are not
+evaluated.
+
+| ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `MHD-BP01` | Alfvén 1D/3D order and time to accuracy | B7 | partial | no | partial | no | no |
+| `MHD-BP02` | Brio–Wu and low-beta blast | B7 | no | no | no | no | no |
+| `MHD-BP03` | Orszag–Tang and field loop dissipation | B7 | no | no | no | no | no |
+| `MHD-BP04` | Tiled 128^3 with ratio-2 AMR halo and reflux | B7 | partial | no | partial | no | no |
+| `MHD-BP05` | Ohmic explicit/RKL crossover | B7 | partial | no | partial | no | no |
+| `MHD-BP06` | Stiff signed Hall whistler and refusal | B7 | no | no | no | no | no |
+| `MHD-BP07` | Full ambipolar, Hall and Ohmic table cost and restart | B7 | no | no | no | no | no |
+| `MHD-BP08` | Magnetized cloud collapse with AMR and sources | B7 | no | no | no | no | no |
+| `MHD-BP09` | Magnetized cosmological 128^3 and zoom end to end | B7 | no | no | no | no | no |
+| `MHD-BP10` | Allocation, regrid and migration memory stress | B7 | partial | no | no | no | no |
+
+## Radiation, black hole, AGN and RMHD capabilities (39)
+
+Audit section 3, in its order. `RBA-K` numbers are new; findings `RBA-F01` to `F10` are shown where they apply. Most order assignments are mine. Research-only items (GRRMHD, jet propagation, radial disk PDE, adaptive angular or frequency refinement) are outside the register.
+
+| ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `RBA-K01` | P0 typed config, legacy compatibility, units | Lead | partial | partial | not mapped | no | no |
+| `RBA-K02` | P0 shared source transaction (`F05`, `F06`) | A4 | partial | yes | partial | no | no |
+| `RBA-K03` | P0 Bondi, cold torque and suppressed supply | C6 | yes | yes | not mapped | no | no |
+| `RBA-K04` | P0 instantaneous comparator and disk reservoir | C2 | partial | yes | not mapped | no | no |
+| `RBA-K05` | P0 halo seeding | C6 | partial | partial | not mapped | no | no |
+| `RBA-K06` | P0 orbit and unresolved friction | C6 | partial | partial | not mapped | no | no |
+| `RBA-K07` | P0 bound-pair merger | C6 | partial | partial | not mapped | no | no |
+| `RBA-K08` | P0 AGN thermal, kinetic, wind and jet | A4 | partial | yes | not mapped | no | no |
+| `RBA-K09` | P0 AGN radiative channel | C3 | yes | yes | not mapped | no | no |
+| `RBA-K10` | P0 AGN injection resolution (`F07`) | C4 | partial | yes | partial | no | no |
+| `RBA-K11` | P0 M1 radiation | C7 | yes | yes | partial | no | no |
+| `RBA-K12` | P0 grey RHD and ideal grey RMHD | C7 | partial | partial | partial | no | no |
+| `RBA-K13` | P0 ionizing H and He (`F09`) | C5 | partial | refused | not mapped | no | no |
+| `RBA-K14` | P0 stellar and AGN spectral coupling | C5 | partial | refused | not mapped | no | no |
+| `RBA-K15` | P0 cosmological full light speed | C5 | partial | partial | not mapped | no | no |
+| `RBA-K16` | P0 reduced light speed | C10 | partial | partial | not mapped | no | no |
+| `RBA-K17` | P0 symmetric chronology | C7 | partial | partial | not mapped | no | no |
+| `RBA-K18` | P0 AMR and migration | C7 | partial | yes | partial | no | no |
+| `RBA-K19` | P0 restart and output (`F10`) | A10 | partial | partial | partial | no | no |
+| `RBA-K20` | P0 OpenMP and memory governance | A3, C9 | partial | partial | not mapped | no | no |
+| `RBA-K21` | P1 resolved inward supply | C8 | partial | refused | not mapped | no | no |
+| `RBA-K22` | P1 vector disk and Kerr spin (`F01` to `F03`) | C2 | partial | yes | partial | no | no |
+| `RBA-K23` | P1 thick, thin, slim disks (`F08`) | C2, C8 | partial | partial | not mapped | no | no |
+| `RBA-K24` | P1 spin-powered jet (`F03`) | C2 | partial | partial | not mapped | no | no |
+| `RBA-K25` | P1 merger remnant and recoil (`F04`) | C2, C8 | partial | partial | not mapped | no | no |
+| `RBA-K26` | P1 delayed binaries | C8 | no | no | no | no | no |
+| `RBA-K27` | P1 alternative physical seeds | C8 | no | no | no | no | no |
+| `RBA-K28` | P1 CT magnetic jets | B6 | partial | refused | not mapped | no | no |
+| `RBA-K29` | P1 resolved nozzle | C8 | partial | refused | not mapped | no | no |
+| `RBA-K30` | P1 downstream AGN refinement | C4 | partial | partial | not mapped | no | no |
+| `RBA-K31` | P1 adaptive direct rays | C9 | partial | no | not mapped | no | no |
+| `RBA-K32` | P1 variable Eddington tensor | C9 | partial | no | not mapped | no | no |
+| `RBA-K33` | P1 Monte Carlo reference | C9 | partial | no | not mapped | no | no |
+| `RBA-K34` | P1 hard AGN X-rays | C9 | no | refused | no | no | no |
+| `RBA-K35` | P1 UV, IR and dust | C9 | no | refused | no | no | no |
+| `RBA-K36` | P1 GPU radiation and sources (blocked here: no GPU) | C9 | no | no | no | no | no |
+| `RBA-K37` | Mandatory: non-ideal RMHD | C10 | no | refused | no | no | no |
+| `RBA-K38` | Mandatory: combined recursive stepping | B8, C10 | no | refused | no | no | no |
+| `RBA-K39` | Mandatory: cosmological reduced light speed | C10 | no | refused | no | no | no |
+
+## Expanded physics (56)
+
+Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
+
+| ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `EXP-F01` | P0 M1 interval, halos, reflux | C7 | partial | yes | partial | no | no |
+| `EXP-F02` | P0 Photochemistry and source providers | C5 | partial | refused | not mapped | no | no |
+| `EXP-F03` | P0 Remap, migration, CT, RT and MHD sync | C7 | partial | partial | partial | no | no |
+| `EXP-F04` | P0 Radiation output and checkpoints | A10 | partial | partial | partial | no | no |
+| `EXP-S01` | P0 One cosmological background | D2 | partial | yes | not mapped | no | no |
+| `EXP-S02` | P0 Tables and data providers | D2 | partial | partial | not mapped | no | no |
+| `EXP-S03-a` | P0 Distributed ray geometry | D1 | partial | partial | not mapped | no | no |
+| `EXP-S03-b` | P1 Evolving lightcone | D5 | partial | no | not mapped | no | no |
+| `EXP-N01` | P0 Per-eigenstate neutrino background | D2 | yes | yes | not mapped | no | no |
+| `EXP-N02` | P0 Species initial conditions | D2 | partial | partial | not mapped | no | no |
+| `EXP-N03` | P0 Neutrino PM response | A8 | partial | yes | partial | no | no |
+| `EXP-N04` | P1 Neutrino particles | A9 | partial | refused | no | no | no |
+| `EXP-N05-a` | P0 Species power spectra | A8 | partial | partial | not mapped | no | no |
+| `EXP-N05-b` | P1 Particle diagnostics | A9 | partial | no | not mapped | no | no |
+| `EXP-R01` | P0 M1 with H and He coupling | C5 | partial | partial | not mapped | no | no |
+| `EXP-R02-a` | P0 Ionizing photon accounting | C5 | partial | refused | not mapped | no | no |
+| `EXP-R02-b` | P1 FUV to hard X-ray providers | C9 | no | no | no | no | no |
+| `EXP-R03` | P1 VET, ordinates, FLD | C9 | partial | no | not mapped | no | no |
+| `EXP-R04` | P1 Causal direct rays | C9 | partial | no | not mapped | no | no |
+| `EXP-R05` | P1 Monte Carlo and scattering | C9 | partial | no | not mapped | no | no |
+| `EXP-CR01` | P0 Grey cosmic-ray state | D3 | partial | refused | no | no | no |
+| `EXP-CR02-a` | P0 Field-aligned transport | D3 | partial | refused | no | no | no |
+| `EXP-CR02-b` | P1 Anisotropic diffusion solver | D4 | partial | refused | no | no | no |
+| `EXP-CR03` | P1 Two-moment runtime | D4 | partial | refused | no | no | no |
+| `EXP-CR04-a` | P0 Spectral momentum transport | D4 | partial | no | not mapped | no | no |
+| `EXP-CR04-b` | P1 Spectral two-moment lifecycle | D4 | partial | no | not mapped | no | no |
+| `EXP-CR05-a` | P0 SN, AGN and shock sources | D3 | partial | refused | no | no | no |
+| `EXP-CR05-b` | P1 Secondaries and gamma rays | D4 | partial | refused | no | no | no |
+| `EXP-CR06` | P1 Electron spectrum ageing | D4 | partial | no | not mapped | no | no |
+| `EXP-CR07-a` | P0 CR state in AMR and restart | D3 | no | refused | no | no | no |
+| `EXP-CR07-b` | P1 Spectral AMR and MPI lifecycle | D4 | no | no | no | no | no |
+| `EXP-L01` | P0 Lyman-alpha sightlines | D6 | partial | partial | not mapped | no | no |
+| `EXP-L02` | P1 Resonant Lyman-alpha | D6 | partial | no | not mapped | no | no |
+| `EXP-L03` | P1 Scattering rates and coupling | D6 | partial | no | not mapped | no | no |
+| `EXP-C01` | P0 Primary CMB | D6 | partial | partial | not mapped | no | no |
+| `EXP-C02-a` | P0 Lens planes and Born reference | D6 | partial | partial | not mapped | no | no |
+| `EXP-C02-b` | P1 Multi-plane ray shooting | D6 | partial | no | not mapped | no | no |
+| `EXP-C03-a` | P0 SZ and ISW | D6 | partial | partial | not mapped | no | no |
+| `EXP-C03-b` | P1 Relativistic tSZ | D6 | no | refused | no | no | no |
+| `EXP-RA01` | P0 HI optical-depth cube | D7 | partial | partial | not mapped | no | no |
+| `EXP-RA02` | P1 Cosmic-dawn spin coupling | D7 | no | no | no | no | no |
+| `EXP-RA03-a` | P0 Free-free, synchrotron, Faraday | D7 | partial | partial | not mapped | no | no |
+| `EXP-RA03-b` | P1 Synchrotron and recombination lines | D7 | partial | no | not mapped | no | no |
+| `EXP-RA04` | P1 Polarized ray integration | D7 | partial | no | not mapped | no | no |
+| `EXP-RA05-a` | P0 DM and RM maps | D7 | partial | partial | not mapped | no | no |
+| `EXP-RA05-b` | P1 FRB and advanced radio products | D7 | no | no | no | no | no |
+| `EXP-O01` | P0 FITS and spectral export | D8 | partial | partial | not mapped | no | no |
+| `EXP-O02` | P1 Polarized visibilities and beams | D8 | partial | partial | not mapped | no | no |
+| `EXP-O03` | P1 Accelerated visibilities | D8 | partial | refused | no | no | no |
+| `EXP-O04` | P1 UVH5 and Measurement Set | D8 | no | no | no | no | no |
+| `EXP-I01` | P0 Cross-module epoch and rollback | C7 | partial | partial | partial | no | no |
+| `EXP-I02` | P0 Config, providers and guards | Lead | partial | partial | not mapped | no | no |
+| `EXP-I03` | P0 Migration and persistence of new state | A10 | partial | partial | partial | no | no |
+| `EXP-I04` | P0 Memory admission of full live set | A3 | partial | partial | not mapped | no | no |
+| `EXP-I05` | P0 Example decks and integrated tests | Lead | partial | partial | partial | no | no |
+| `EXP-I06` | P0 Build registration and capability docs | Lead | partial | yes | not mapped | no | no |

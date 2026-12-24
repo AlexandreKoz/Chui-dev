@@ -533,6 +533,8 @@ void runMagnetizedRegridCase(const par::MpiContext& mpi) {
   constexpr double gamma = 5.0 / 3.0;
   auto config = core::makeUnvalidatedSimulationConfigForTests();
   config.mhd.enabled = true;
+  // The magnetized update has no legacy cooling source; that combination is refused.
+  config.physics.enable_cooling = false;
   config.mhd.io.initial_field_seed = core::MhdInitialFieldSeedConfigMode::kUniform;
   config.mhd.io.initial_field_uniform_b_x_comoving = 0.125;
   config.numerics.global_step_max_retries = 1;

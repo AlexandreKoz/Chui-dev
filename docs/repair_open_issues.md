@@ -8,6 +8,17 @@
 - **OPEN (model decision).** `TracerModel` sets tracer mass to `mass_fraction_of_host` times the host mass, so a split
   or merged host would change it. No workflow calls that update today.
 
+## 2026-12-24 — phase 0 startup guards (ADDED; follow-ups OPEN)
+
+- **ADDED.** MHD with legacy cooling is refused at startup (`mhdProductionDispatchRefusal`). Four MHD test fixtures
+  that used it now set `enable_cooling=false`; the magnetized update never applied that cooling.
+- **ADDED (temporary).** Multi-rank radiation with an `auto` or `single` snapshot layout is refused; order A10 builds
+  the collective output and removes the guard. Evidence for both: `unit_runtime_capabilities`.
+- **OPEN.** `cube_mhd_ref_v01` and `disk_mhd_ref_v01` run with cooling off (owner decision) until a Part 2 backend is
+  chosen after orders B1 and B3.
+- **OPEN.** `integration_hierarchical_treepm_workflow_np2`/`np4` fail on the phase 0 baseline
+  (`docs/swarm/baseline.md`).
+
 ## 2026-12-23 — black-hole/tracer host links in migration (FIXED; related items OPEN)
 
 Fixed: rebalance (magnetized and unmagnetized) and startup placement refused any run whose black holes or tracers had
