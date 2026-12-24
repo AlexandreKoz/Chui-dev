@@ -131,6 +131,8 @@ ThermochemistryOperatorConfig makeThermochemistryOperatorConfig(
   s.allow_unqualified_rates = p.thermochemistry_allow_unqualified_rates;
   s.cosmological = config.mode.mode == core::SimulationMode::kCosmoCube ||
       config.mode.mode == core::SimulationMode::kZoomIn;
+  // S01: a declared CMB background is the single temperature authority.
+  if (config.cosmology.radiation_species.enabled) s.t_cmb0_k = config.cosmology.radiation_species.t_cmb0_k;
   op.units.velocity_code_to_cm_s = units.velocity_si_per_code * 100.0;
   op.units.length_code_to_cm = units.length_si_per_code * 100.0;
   op.units.mass_code_to_g = units.mass_si_per_code * 1000.0;

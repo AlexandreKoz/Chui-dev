@@ -33,7 +33,8 @@ benchmark authored as test source. Reference status vocabulary:
   Distances: adaptive Simpson in ln a of `1/(aH)`; inversion by bisection in ln a.
 * **Invariants.** E(1)=1; Ω_cb+Ω_ncdm,0 = Ω_m; P ≤ ρ/3; massless and nonrelativistic limits;
   legacy E(a) bit-identical when disabled; `cmbTemperatureK` throws when disabled (no second
-  temperature authority).
+  temperature authority). Gas Compton exchange reads the declared `t_cmb0_k`; the 2.7255 K default
+  applies only when the CMB background is disabled.
 * **Validity.** Homogeneous FLRW background only. a_begin must exceed matter–radiation equality
   (computed from the same background, radiation-like part = photons + ur + 3P_ncdm) because the
   Newtonian TreePM evolves no relativistic perturbations. No Einstein–Boltzmann evolution.
@@ -71,7 +72,7 @@ reason; `require()` throws). Observable kernels use it wherever a physics input 
   initialization therefore requires Newtonian-gauge CLASS or chui_v1).
 * **Interpolation.** Ratio linear in ln k on each epoch; linear in ln a between bracketing epochs; any
   k or a outside the common domain throws (no extrapolation). Eigenstate count/masses checked against the
-  configured background (chui_v1 masses to 1e-6 relative; CLASS count only — masses are not recorded in
+  configured background (chui_v1 masses, and `h`, `omega_b`, `omega_cdm` when declared, to 1e-6 relative; CLASS count only — masses are not recorded in
   CLASS files, a documented provenance limitation).
 * **Tests (`unit_spectral_data`, NOT_RUN).** EXT-N02-T01 synthetic chui_v1/CLASS/CAMB parsing, exact ln-k
   interpolation for ratios linear in ln k, ln-a midpoint, out-of-domain throws, gauge/redshift refusals.
