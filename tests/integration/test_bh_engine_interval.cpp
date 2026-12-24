@@ -8,6 +8,9 @@
 
 #include <cmath>
 #include <numeric>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/simulation_state.hpp"
@@ -54,6 +57,14 @@ c::SimulationState makeState() {
         s.gas_cells.velocity_x_peculiar[r] = 10.0;
         s.gas_cells.gas_cell_id[r] = 1U + r;
       }
+  std::vector<c::GasCellIdentityRecord> ids(cells);
+  for (std::uint32_t r = 0; r < cells; ++r) {
+    ids[r].gas_cell_id = 1U + r;
+    ids[r].local_cell_row = r;
+    ids[r].owning_patch_id = 1U;
+  }
+  s.gas_cell_identity.assign(std::move(ids));
+  s.synchronizeGasCellIdentityCompatibilityMirrors();
   s.resizeParticles(1);
   s.particles.position_x_comoving[0] = s.particles.position_y_comoving[0] = s.particles.position_z_comoving[0] = 2.0;
   s.particles.mass_code[0] = 1.0e7;
@@ -139,9 +150,117 @@ void testIntervalLedgersClose() {
   CHUI_REQUIRE(agn.max_energy_closure_residual <= 1.0e-10);
 }
 
+// C2: closed disk + hole system and a moving binary merger, with the Kerr spin
+// model. Supply is switched off (alpha = 0) so the budgets are closed.
+c::PhysicsConfig spinPhysics() {
+  c::PhysicsConfig physics;
+  physics.enable_black_hole_agn = true;
+  physics.bh_alpha_bondi = 0.0;
+  physics.bh_engine.model = c::BhEngineModelConfig::kReferenceV1;
+  physics.bh_engine.supply_model = c::BhSupplyModelConfig::kBondi;
+  physics.bh_engine.disk_model = c::BhDiskModelConfig::kScalarReservoir;
+  physics.bh_engine.mass_ledger = c::BhMassLedgerConfig::kRelativisticDefect;
+  physics.bh_engine.spin_model = c::BhSpinModelConfig::kKerrThinDisk;
+  physics.bh_engine.kernel_radius_min_kpc_phys = 0.5;
+  physics.bh_engine.kernel_radius_max_kpc_phys = 1.5;
+  physics.bh_engine.kernel_target_gas_mass_code = 5.0e7;
+  physics.bh_engine.disk_viscous_time_years = 1.0e6;
+  physics.bh_engine.disk_wind_loading = 0.0;
+  return physics;
+}
+
+p::BhIntervalContext spinContext(const c::UnitSystem& units) {
+  p::BhIntervalContext ctx;
+  ctx.frame = p::ProperFrameContext::isolated(units);
+  ctx.time_begin_code = 0.0;
+  ctx.time_end_code = 1.0e-3;
+  ctx.dt_proper_code = 1.0e-3;
+  ctx.interval_index = 1U;
+  return ctx;
+}
+
+void testDiskAndHoleAngularMomentumCloses() {
+  auto state = makeState();
+  const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
+  const auto ctx = spinContext(units);
+  const double g = ctx.frame.newtonGCode();
+  const double cl = ctx.frame.speedOfLightCode();
+  p::BlackHoleEngineRecord rec{};
+  rec.horizon_mass_code = 1.0e7;
+  rec.disk_mass_code = 1.0e5;
+  const double unit_j = g * 1.0e7 / cl * 1.0e5;  // (GM/c) dm
+  rec.spin_angular_momentum_code = {0.0, 0.0, 0.3 * g * 1.0e14 / cl};
+  rec.disk_angular_momentum_code = {0.0, 0.0, 100.0 * unit_j};
+  rec.flags = p::kBhFlagInitialized;
+  state.particles.mass_code[0] = rec.dynamicalMassCode();
+  p::BlackHoleEngineStore store(state);
+  store.put(99U, rec);
+  store.store(state);
+  const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
+  const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(spinPhysics(), units, 0.1, box, 1.0e-20));
+  p::LocalBhSupportExchange exchange;
+  const auto report = engine.advanceInterval(state, ctx, exchange);
+  CHUI_REQUIRE(report.inner_mass_code > 0.0);
+  const auto out = p::BlackHoleEngineStore(state).get(99U);
+  const double before = rec.spin_angular_momentum_code[2] + rec.disk_angular_momentum_code[2];
+  const double after = out.spin_angular_momentum_code[2] + out.disk_angular_momentum_code[2];
+  CHUI_REQUIRE(std::abs(after - before) <= 1.0e-10 * before);
+}
+
+c::SimulationState makeBinaryState(double cl, double g) {
+  auto state = makeState();
+  state.resizeParticles(2);
+  state.black_holes.resize(2);
+  p::BlackHoleEngineStore store(state);
+  const double m[2] = {1.0e7, 5.0e6};
+  for (std::size_t i = 0; i < 2; ++i) {
+    const double sign = i == 0U ? -1.0 : 1.0;
+    state.particles.position_x_comoving[i] = 2.0 + sign * 0.03;
+    state.particles.position_y_comoving[i] = state.particles.position_z_comoving[i] = 2.0;
+    state.particles.velocity_x_peculiar[i] = 100.0 - sign * 5.0;
+    state.particles.velocity_y_peculiar[i] = 50.0 + sign * 5.0;
+    state.particles.velocity_z_peculiar[i] = 20.0;
+    state.particles.mass_code[i] = m[i];
+    state.particle_sidecar.particle_id[i] = 99U + i;
+    state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(c::ParticleSpecies::kBlackHole);
+    state.black_holes.particle_index[i] = static_cast<std::uint32_t>(i);
+    state.black_holes.subgrid_mass_code[i] = m[i];
+    p::BlackHoleEngineRecord rec{};
+    rec.horizon_mass_code = m[i];
+    rec.spin_angular_momentum_code = {0.0, 0.0, 0.4 * g * m[i] * m[i] / cl};
+    rec.flags = p::kBhFlagInitialized;
+    store.put(99U + i, rec);
+  }
+  state.species.count_by_species[static_cast<std::size_t>(c::ParticleSpecies::kBlackHole)] = 2U;
+  state.rebuildSpeciesIndex();
+  store.store(state);
+  return state;
+}
+
+void testMovingBinaryMergerBudgetCloses() {
+  const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
+  const auto ctx = spinContext(units);
+  auto state = makeBinaryState(ctx.frame.speedOfLightCode(), ctx.frame.newtonGCode());
+  auto physics = spinPhysics();
+  physics.bh_engine.merger_model = c::BhMergerModelConfig::kBoundPair;
+  const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
+  const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(physics, units, 0.1, box, 1.0e-20));
+  p::LocalBhSupportExchange exchange;
+  const double px = state.particles.mass_code[0] * state.particles.velocity_x_peculiar[0] +
+      state.particles.mass_code[1] * state.particles.velocity_x_peculiar[1];
+  const auto report = engine.advanceInterval(state, ctx, exchange);
+  CHUI_REQUIRE(report.mergers == 1U);
+  CHUI_REQUIRE(report.merger_radiated_energy_code > 0.0);
+  const double after = state.particles.mass_code[0] * state.particles.velocity_x_peculiar[0];
+  CHUI_REQUIRE(std::abs(after - px) <= 1.0e-10 * std::abs(px));
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   testIntervalLedgersClose();
+  const std::string_view only = argc > 1 ? argv[1] : "";
+  if (only != "merger") testDiskAndHoleAngularMomentumCloses();
+  if (only != "disk") testMovingBinaryMergerBudgetCloses();
   return 0;
 }
