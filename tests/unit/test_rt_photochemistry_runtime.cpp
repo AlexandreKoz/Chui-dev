@@ -234,10 +234,43 @@ r::RadiationIntervalReport runJoint(double c_fraction, double dt, double initial
   return rep;
 }
 
+void checkStoichiometry(const r::RadiationIntervalReport& rep) {
+  const double scale = rep.photo_events_count + rep.photo_recombinations_count;
+  CHUI_REQUIRE(scale > 0.0);
+  CHUI_REQUIRE(std::abs(rep.photo_net_ionizations_count -
+                        (rep.photo_events_count - rep.photo_recombinations_count)) <= 1.0e-9 * scale);
+  CHUI_REQUIRE(rep.photo_species_residual <= 1.0e-9);
+}
+
 void testJointRecombinationLedger() {
   const r::RadiationIntervalReport dim = runJoint(1.0, 0.02, 1.0, 5.0);
   CHUI_REQUIRE(dim.photons_absorbed_count > 0.0);
   CHUI_REQUIRE(dim.photon_event_residual <= 1.0e-9);
+  checkStoichiometry(dim);
+  CHUI_REQUIRE(dim.photo_net_ionizations_count < dim.photo_events_count);
+  // Dark: no photons at all, pure recombination.
+  const r::RadiationIntervalReport dark = runJoint(1.0, 0.02, 0.0, 0.0);
+  CHUI_REQUIRE(dark.photo_events_count == 0.0 && dark.photons_absorbed_count == 0.0);
+  CHUI_REQUIRE(dark.photo_recombinations_count > 0.0 && dark.photo_net_ionizations_count < 0.0);
+  CHUI_REQUIRE(dark.photo_recombination_emission_erg > 0.0);
+  checkStoichiometry(dark);
+  // Stiff (many recombination times, strong field) and reduced light speed.
+  for (const double c_fraction : {1.0, 0.1}) {
+    const r::RadiationIntervalReport stiff = runJoint(c_fraction, 2.0, 100.0, 500.0);
+    CHUI_REQUIRE(stiff.substeps > 1U && stiff.photo_recombinations_count > 0.0);
+    CHUI_REQUIRE(stiff.photon_event_residual <= 1.0e-9);
+    checkStoichiometry(stiff);
+  }
+  // Without recombination gross and net are the same number.
+  core::SimulationState state = makeState();
+  const r::RadiationRuntime rt(settings(1.0));
+  r::allocateRadiationState(state, rt.settings().spectrum, 1.0, 1.0, 0U);
+  for (double& e : state.radiation.energy_density_comoving) e = 1.0;
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = 0.02;
+  const r::RadiationIntervalReport plain = rt.advanceInterval(state, in);
+  CHUI_REQUIRE(plain.photo_recombinations_count == 0.0 && plain.photo_recombination_emission_erg == 0.0);
+  checkStoichiometry(plain);
 }
 
 }  // namespace
