@@ -3,12 +3,14 @@
 // followed by AGN thermal injection, through the production classes and the
 // serial support exchange. Checks the closed mass/momentum ledgers, the
 // disk/horizon split, the exact pending-budget debit and the restartable
-// module sidecar. NOT RUN in pass 01.
+// module sidecar. Order C2 adds the closed angular momentum,
+// merger budget, refusal and old-schema cases.
 #include "../support/test_require.hpp"
 
+#include <array>
 #include <cmath>
+#include <stdexcept>
 #include <numeric>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -18,6 +20,7 @@
 #include "cosmosim/physics/agn/agn_injection.hpp"
 #include "cosmosim/physics/black_hole/bh_engine.hpp"
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
+#include "cosmosim/physics/black_hole/bh_merger.hpp"
 
 namespace p = cosmosim::physics;
 namespace c = cosmosim::core;
@@ -179,6 +182,18 @@ p::BhIntervalContext spinContext(const c::UnitSystem& units) {
   return ctx;
 }
 
+double norm3(const std::array<double, 3>& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+
+std::array<double, 3> totalAngularMomentum(const p::BlackHoleEngineRecord& r) {
+  std::array<double, 3> t{};
+  for (std::size_t k = 0; k < 3; ++k) {
+    t[k] = r.disk_angular_momentum_code[k] + r.spin_angular_momentum_code[k] + r.wind_angular_momentum_code[k] +
+        r.radiated_angular_momentum_code[k] + r.jet_angular_momentum_code[k] + r.untracked_angular_momentum_code[k] +
+        r.merger_unresolved_angular_momentum_code[k];
+  }
+  return t;
+}
+
 void testDiskAndHoleAngularMomentumCloses() {
   auto state = makeState();
   const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
@@ -203,8 +218,116 @@ void testDiskAndHoleAngularMomentumCloses() {
   CHUI_REQUIRE(report.inner_mass_code > 0.0);
   const auto out = p::BlackHoleEngineStore(state).get(99U);
   const double before = rec.spin_angular_momentum_code[2] + rec.disk_angular_momentum_code[2];
-  const double after = out.spin_angular_momentum_code[2] + out.disk_angular_momentum_code[2];
-  CHUI_REQUIRE(std::abs(after - before) <= 1.0e-10 * before);
+  CHUI_REQUIRE(std::abs(totalAngularMomentum(out)[2] - before) <= 1.0e-10 * before);
+}
+
+// Zero, retrograde, near-maximal and tilted spins, with a disk wind, slim
+// state and the no-spin model: the vector budget and the mass budget close.
+void testAngularMomentumBudgetCases() {
+  struct Case {
+    double spin;
+    std::array<double, 3> disk;  // in units of (GM/c) * 1e5
+    double wind;
+    bool spin_model;
+    bool slim;
+  };
+  const std::vector<Case> cases{{0.0, {0.0, 0.0, 100.0}, 0.5, true, false},
+                                {0.9, {0.0, 0.0, -0.5}, 0.0, true, false},
+                                {0.998, {0.0, 0.0, 100.0}, 0.5, true, false},
+                                {0.5, {60.0, -30.0, 80.0}, 0.5, true, true},
+                                {0.3, {0.0, 0.0, 1.0e-3}, 0.0, true, false},
+                                {0.3, {10.0, 20.0, 100.0}, 0.5, false, false}};
+  for (const Case& cs : cases) {
+    auto state = makeState();
+    const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
+    const auto ctx = spinContext(units);
+    const double g = ctx.frame.newtonGCode();
+    const double cl = ctx.frame.speedOfLightCode();
+    p::BlackHoleEngineRecord rec{};
+    rec.horizon_mass_code = 1.0e7;
+    rec.disk_mass_code = 1.0e5;
+    rec.spin_angular_momentum_code = {0.0, 0.0, cs.spin * g * 1.0e14 / cl};
+    for (std::size_t k = 0; k < 3; ++k) rec.disk_angular_momentum_code[k] = cs.disk[k] * g * 1.0e7 / cl * 1.0e5;
+    rec.flags = p::kBhFlagInitialized;
+    state.particles.mass_code[0] = rec.dynamicalMassCode();
+    p::BlackHoleEngineStore store(state);
+    store.put(99U, rec);
+    store.store(state);
+    auto physics = spinPhysics();
+    physics.bh_engine.disk_wind_loading = cs.wind;
+    if (!cs.spin_model) physics.bh_engine.spin_model = c::BhSpinModelConfig{};
+    if (cs.slim) physics.bh_engine.accretion_state_model = c::BhAccretionStateModelConfig::kThinSlimMadau2014;
+    const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
+    const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(physics, units, 0.1, box, 1.0e-20));
+    p::LocalBhSupportExchange exchange;
+    const auto report = engine.advanceInterval(state, ctx, exchange);
+    const auto out = p::BlackHoleEngineStore(state).get(99U);
+    const auto before = totalAngularMomentum(rec);
+    const auto after = totalAngularMomentum(out);
+    const double scale = norm3(rec.disk_angular_momentum_code) + norm3(rec.spin_angular_momentum_code);
+    for (std::size_t k = 0; k < 3; ++k) CHUI_REQUIRE(std::abs(after[k] - before[k]) <= 1.0e-10 * scale);
+    // Mass: particle + defect + pending wind already on the particle.
+    CHUI_REQUIRE(std::abs(state.particles.mass_code[0] + report.mass_defect_code - rec.dynamicalMassCode()) <=
+                 1.0e-12 * rec.dynamicalMassCode());
+    if (cs.disk[2] == 1.0e-3) {
+      CHUI_REQUIRE(report.held_inflow_mass_code > 0.0);
+      CHUI_REQUIRE((out.flags & p::kBhFlagInflowLimitedByDisk) != 0U);
+    }
+    if (cs.spin == 0.998) CHUI_REQUIRE(norm3(out.radiated_angular_momentum_code) > 0.0);
+  }
+}
+
+// Invalid input is refused before any state changes.
+void testInvalidInputRefused() {
+  for (int bad = 0; bad < 3; ++bad) {
+    auto state = makeState();
+    const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
+    const auto ctx = spinContext(units);
+    p::BlackHoleEngineRecord rec{};
+    rec.horizon_mass_code = bad == 0 ? -1.0 : 1.0e7;
+    rec.disk_mass_code = 1.0e5;
+    if (bad == 1) rec.disk_angular_momentum_code[0] = std::nan("");
+    if (bad == 2) rec.spin_angular_momentum_code[2] = 2.0 * ctx.frame.newtonGCode() * 1.0e14 / ctx.frame.speedOfLightCode();
+    p::BlackHoleEngineStore store(state);
+    store.put(99U, rec);
+    store.store(state);
+    const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
+    const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(spinPhysics(), units, 0.1, box, 1.0e-20));
+    p::LocalBhSupportExchange exchange;
+    const double mass = state.particles.mass_code[0];
+    const double gas = gasMass(state);
+    bool refused = false;
+    try {
+      (void)engine.advanceInterval(state, ctx, exchange);
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    CHUI_REQUIRE(refused);
+    CHUI_REQUIRE(state.particles.mass_code[0] == mass && gasMass(state) == gas);
+    CHUI_REQUIRE(p::BlackHoleEngineStore(state).get(99U).disk_mass_code == rec.disk_mass_code);
+  }
+}
+
+// Schema-1 and schema-2 rows load with zero ledgers.
+void testOldRecordSchemasLoad() {
+  for (const std::uint32_t schema : {p::k_bh_engine_schema_v1, p::k_bh_engine_schema_v2}) {
+    auto state = makeState();
+    p::BlackHoleEngineRecord rec{};
+    rec.horizon_mass_code = 1.0e7;
+    rec.disk_mass_code = 3.0;
+    p::BlackHoleEngineStore store(state);
+    store.put(99U, rec);
+    store.store(state);
+    c::ModuleSidecarBlock block = *state.sidecars.find(p::k_bh_engine_module);
+    block.schema_version = schema;
+    block.row_stride_bytes = static_cast<std::uint32_t>(
+        schema == p::k_bh_engine_schema_v1 ? p::k_bh_engine_record_v1_bytes : p::k_bh_engine_record_v2_bytes);
+    block.payload.resize(block.row_stride_bytes);
+    state.sidecars.upsert(std::move(block));
+    const auto loaded = p::BlackHoleEngineStore(state).get(99U);
+    CHUI_REQUIRE(loaded.horizon_mass_code == 1.0e7 && loaded.disk_mass_code == 3.0);
+    CHUI_REQUIRE(loaded.gw_energy_code == 0.0 && loaded.held_inflow_mass_code == 0.0);
+  }
 }
 
 c::SimulationState makeBinaryState(double cl, double g) {
@@ -246,21 +369,94 @@ void testMovingBinaryMergerBudgetCloses() {
   const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
   const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(physics, units, 0.1, box, 1.0e-20));
   p::LocalBhSupportExchange exchange;
-  const double px = state.particles.mass_code[0] * state.particles.velocity_x_peculiar[0] +
-      state.particles.mass_code[1] * state.particles.velocity_x_peculiar[1];
+  std::array<double, 3> momentum{};
+  double kinetic = 0.0;
+  double mass = 0.0;
+  auto velocity = [&](std::size_t i) {
+    return std::array<double, 3>{state.particles.velocity_x_peculiar[i], state.particles.velocity_y_peculiar[i],
+                                 state.particles.velocity_z_peculiar[i]};
+  };
+  for (std::size_t i = 0; i < 2; ++i) {
+    const double m = state.particles.mass_code[i];
+    mass += m;
+    for (std::size_t k = 0; k < 3; ++k) momentum[k] += m * velocity(i)[k];
+    kinetic += 0.5 * m * norm3(velocity(i)) * norm3(velocity(i));
+  }
   const auto report = engine.advanceInterval(state, ctx, exchange);
   CHUI_REQUIRE(report.mergers == 1U);
   CHUI_REQUIRE(report.merger_radiated_energy_code > 0.0);
-  const double after = state.particles.mass_code[0] * state.particles.velocity_x_peculiar[0];
-  CHUI_REQUIRE(std::abs(after - px) <= 1.0e-10 * std::abs(px));
+  const auto out = p::BlackHoleEngineStore(state).get(99U);
+  const double cl = ctx.frame.speedOfLightCode();
+  const double m_out = state.particles.mass_code[0];
+  CHUI_REQUIRE(std::abs(m_out + out.gw_energy_code / (cl * cl) - mass) <= 1.0e-12 * mass);
+  for (std::size_t k = 0; k < 3; ++k) {
+    CHUI_REQUIRE(std::abs(m_out * velocity(0)[k] + out.gw_momentum_code[k] - momentum[k]) <=
+                 1.0e-10 * norm3(momentum));
+  }
+  const double kinetic_out = 0.5 * m_out * norm3(velocity(0)) * norm3(velocity(0));
+  CHUI_REQUIRE(std::abs(kinetic_out + out.cumulative_capture_dissipation_code - kinetic) <= 1.0e-10 * kinetic);
+}
+
+// Merger angular momentum: zero, retrograde and near-maximal spins, and head-on.
+void testMergerAngularMomentumCases() {
+  const double g = 1.0;
+  const double cl = 100.0;
+  for (const double spin : {0.0, -0.7, 0.998}) {
+    for (const bool head_on : {false, true}) {
+      for (const bool fit : {false, true}) {
+        p::BhBinaryMergerInputs in;
+        in.survivor.horizon_mass_code = in.survivor_mass_code = 2.0;
+        in.absorbed.horizon_mass_code = in.absorbed_mass_code = 1.0;
+        in.survivor.spin_angular_momentum_code = {0.0, 0.0, spin * g * 4.0 / cl};
+        in.absorbed.spin_angular_momentum_code = {0.0, 0.0, spin * g * 1.0 / cl};
+        in.relative_position_proper = {1.0, 0.0, 0.0};
+        in.relative_velocity = head_on ? std::array<double, 3>{-0.5, 0.0, 0.0}
+                                       : std::array<double, 3>{-0.1, 0.5, 0.2};
+        in.centre_of_mass_velocity = {3.0, 2.0, 1.0};
+        in.newton_g_code = g;
+        in.speed_of_light_code = cl;
+        in.apply_remnant_fit = fit;
+        const auto out = p::mergeBlackHoleBinary(in);
+        CHUI_REQUIRE(out.head_on == head_on);
+        CHUI_REQUIRE(out.nr_remnant == (fit && !head_on));
+        const double mu = 2.0 / 3.0;
+        const auto& r = in.relative_position_proper;
+        const auto& v = in.relative_velocity;
+        const std::array<double, 3> orbital{mu * (r[1] * v[2] - r[2] * v[1]), mu * (r[2] * v[0] - r[0] * v[2]),
+                                            mu * (r[0] * v[1] - r[1] * v[0])};
+        const auto total = totalAngularMomentum(out.record);
+        for (std::size_t k = 0; k < 3; ++k) {
+          const double expected = orbital[k] + in.survivor.spin_angular_momentum_code[k] +
+              in.absorbed.spin_angular_momentum_code[k];
+          CHUI_REQUIRE(std::abs(total[k] - expected) <= 1.0e-12);
+        }
+        CHUI_REQUIRE(norm3(out.record.spin_angular_momentum_code) <=
+                     0.998 * g * out.record.horizon_mass_code * out.record.horizon_mass_code / cl * (1.0 + 1.0e-12));
+      }
+    }
+  }
+  p::BhBinaryMergerInputs bad;
+  bad.survivor.horizon_mass_code = bad.survivor_mass_code = 1.0;
+  bad.absorbed.horizon_mass_code = bad.absorbed_mass_code = 1.0;
+  bad.newton_g_code = 1.0;  // missing speed of light
+  bool refused = false;
+  try {
+    (void)p::mergeBlackHoleBinary(bad);
+  } catch (const std::domain_error&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
   testIntervalLedgersClose();
-  const std::string_view only = argc > 1 ? argv[1] : "";
-  if (only != "merger") testDiskAndHoleAngularMomentumCloses();
-  if (only != "disk") testMovingBinaryMergerBudgetCloses();
+  testDiskAndHoleAngularMomentumCloses();
+  testAngularMomentumBudgetCases();
+  testInvalidInputRefused();
+  testOldRecordSchemasLoad();
+  testMovingBinaryMergerBudgetCloses();
+  testMergerAngularMomentumCases();
   return 0;
 }

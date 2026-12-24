@@ -1,7 +1,10 @@
 #include "cosmosim/physics/black_hole/bh_merger.hpp"
 
+#include "cosmosim/physics/black_hole/bh_spin.hpp"
+
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <tuple>
 
 namespace cosmosim::physics {
@@ -93,6 +96,20 @@ BlackHoleEngineRecord mergeBlackHoleEngineRecords(const BlackHoleEngineRecord& s
     m.disk_angular_momentum_code[k] += a.disk_angular_momentum_code[k];
     m.spin_angular_momentum_code[k] += a.spin_angular_momentum_code[k];
   }
+  auto addVector = [](std::array<double, 3>& to, const std::array<double, 3>& from) {
+    for (std::size_t k = 0; k < 3; ++k) to[k] += from[k];
+  };
+  addVector(m.radiated_angular_momentum_code, a.radiated_angular_momentum_code);
+  addVector(m.jet_angular_momentum_code, a.jet_angular_momentum_code);
+  addVector(m.wind_angular_momentum_code, a.wind_angular_momentum_code);
+  addVector(m.untracked_angular_momentum_code, a.untracked_angular_momentum_code);
+  addVector(m.merger_unresolved_angular_momentum_code, a.merger_unresolved_angular_momentum_code);
+  addVector(m.gw_momentum_code, a.gw_momentum_code);
+  addVector(m.mass_defect_momentum_code, a.mass_defect_momentum_code);
+  m.gw_energy_code += a.gw_energy_code;
+  m.low_accretion_mass_code += a.low_accretion_mass_code;
+  m.low_accretion_time_code += a.low_accretion_time_code;
+  m.held_inflow_mass_code += a.held_inflow_mass_code;
   m.pending_thermal_energy_code += a.pending_thermal_energy_code;
   m.pending_kick_energy_code += a.pending_kick_energy_code;
   m.pending_wind_energy_code += a.pending_wind_energy_code;
@@ -118,6 +135,90 @@ BlackHoleEngineRecord mergeBlackHoleEngineRecords(const BlackHoleEngineRecord& s
   m.last_merged_partner_id = absorbed_id;
   m.flags |= kBhFlagMergedRemnant;
   return m;
+}
+
+BhBinaryMergerResult mergeBlackHoleBinary(const BhBinaryMergerInputs& in) {
+  const double g = in.newton_g_code;
+  const double c = in.speed_of_light_code;
+  const double ms = in.survivor_mass_code;
+  const double ma = in.absorbed_mass_code;
+  if (!(g > 0.0) || !(c > 0.0) || !(ms > 0.0) || !(ma > 0.0) || !std::isfinite(ms + ma)) {
+    throw std::domain_error("mergeBlackHoleBinary: non-positive mass or missing constant");
+  }
+  for (std::size_t k = 0; k < 3; ++k) {
+    if (!std::isfinite(in.relative_position_proper[k]) || !std::isfinite(in.relative_velocity[k]) ||
+        !std::isfinite(in.centre_of_mass_velocity[k])) {
+      throw std::domain_error("mergeBlackHoleBinary: non-finite kinematics");
+    }
+  }
+  validateBlackHoleEngineRecord(in.survivor, g, c);
+  validateBlackHoleEngineRecord(in.absorbed, g, c);
+
+  const auto& r = in.relative_position_proper;
+  const auto& v = in.relative_velocity;
+  const std::array<double, 3> rxv{r[1] * v[2] - r[2] * v[1], r[2] * v[0] - r[0] * v[2], r[0] * v[1] - r[1] * v[0]};
+  auto norm3 = [](const std::array<double, 3>& a) { return std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); };
+  const double mu = ms * ma / (ms + ma);
+
+  BhBinaryMergerResult out;
+  out.head_on = !(norm3(rxv) > 1.0e-12 * norm3(r) * norm3(v));
+  out.record = mergeBlackHoleEngineRecords(in.survivor, in.absorbed, in.absorbed_id);
+  BlackHoleEngineRecord& m = out.record;
+  std::array<double, 3> orbital{mu * rxv[0], mu * rxv[1], mu * rxv[2]};
+  std::array<double, 3> total_in{};
+  for (std::size_t k = 0; k < 3; ++k) {
+    total_in[k] = in.survivor.spin_angular_momentum_code[k] + in.absorbed.spin_angular_momentum_code[k] + orbital[k];
+  }
+  m.flags &= ~(kBhFlagNrRemnant | kBhFlagHeadOnMerger);
+  if (out.head_on) {
+    m.flags |= kBhFlagHeadOnMerger;  // spins summed; no fit applies, no GW energy booked
+  } else if (in.apply_remnant_fit) {
+    BhRemnantInputs rin;
+    rin.mass1_code = in.survivor.horizon_mass_code;
+    rin.mass2_code = in.absorbed.horizon_mass_code;
+    rin.spin1_code = in.survivor.spin_angular_momentum_code;
+    rin.spin2_code = in.absorbed.spin_angular_momentum_code;
+    rin.orbital_axis = rxv;
+    rin.newton_g_code = g;
+    rin.speed_of_light_code = c;
+    const BhRemnantResult rem = barausseRezzollaRemnant(rin);
+    if (!rem.valid) throw std::domain_error("mergeBlackHoleBinary: invalid remnant fit result");
+    out.nr_remnant = true;
+    out.radiated_energy_code = rem.radiated_energy_code;
+    m.horizon_mass_code = rem.mass_code;
+    m.spin_angular_momentum_code = rem.spin_angular_momentum_code;
+    m.flags |= kBhFlagNrRemnant;
+  }
+  // Spin cap (also applied to the fit inside barausseRezzollaRemnant). Without
+  // a fit the excess over 0.998 is booked as radiated.
+  std::array<double, 3> capped_excess{};
+  const double jn = norm3(m.spin_angular_momentum_code);
+  const double jmax = 0.998 * g * m.horizon_mass_code * m.horizon_mass_code / c;
+  if (jn > jmax) {
+    for (std::size_t k = 0; k < 3; ++k) {
+      capped_excess[k] = m.spin_angular_momentum_code[k] * (1.0 - jmax / jn);
+      m.spin_angular_momentum_code[k] -= capped_excess[k];
+    }
+  }
+  const double gw_mass = out.radiated_energy_code / (c * c);
+  m.cumulative_mass_defect_code += gw_mass;
+  m.gw_energy_code += out.radiated_energy_code;
+  for (std::size_t k = 0; k < 3; ++k) {
+    m.gw_momentum_code[k] += gw_mass * in.centre_of_mass_velocity[k];
+    m.radiated_angular_momentum_code[k] += capped_excess[k];
+    m.merger_unresolved_angular_momentum_code[k] +=
+        total_in[k] - m.spin_angular_momentum_code[k] - capped_excess[k];
+  }
+  // Relative kinetic energy dissipated by the inelastic merger (plus the share
+  // carried off with the GW mass-energy).
+  double v2_rel = 0.0;
+  double v2_cm = 0.0;
+  for (std::size_t k = 0; k < 3; ++k) {
+    v2_rel += v[k] * v[k];
+    v2_cm += in.centre_of_mass_velocity[k] * in.centre_of_mass_velocity[k];
+  }
+  m.cumulative_capture_dissipation_code += 0.5 * mu * v2_rel + 0.5 * gw_mass * v2_cm;
+  return out;
 }
 
 double petersCircularInspiralTime(double a, double m1, double m2, double g, double c) noexcept {

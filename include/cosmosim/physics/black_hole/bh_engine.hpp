@@ -107,6 +107,9 @@ struct BhEngineIntervalReport {
   double spin_saturation_angular_momentum_code = 0.0;
   std::uint64_t nr_remnants = 0U;
   double merger_radiated_energy_code = 0.0;
+  // Order C2.
+  double low_accretion_mass_code = 0.0;  // inner mass below 1e-3 mdot_E (continuation, not validated)
+  double held_inflow_mass_code = 0.0;    // inflow the disk angular momentum could not supply
 };
 
 class BlackHoleEngine {

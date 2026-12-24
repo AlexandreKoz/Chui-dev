@@ -10,6 +10,8 @@
 namespace cosmosim::physics {
 namespace {
 
+constexpr double k_spin_rounding = 1.0e-9;  // tolerated |a| > 1
+
 [[nodiscard]] double norm(const std::array<double, 3>& a) noexcept {
   return std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
 }
@@ -66,6 +68,10 @@ KerrAccretionResult accreteKerrThinDisk(const KerrAccretionInputs& in) {
       !(in.speed_of_light_code > 0.0) || !(in.max_relative_mass_step > 0.0)) {
     throw std::invalid_argument("accreteKerrThinDisk: invalid inputs");
   }
+  if (!(in.speed_of_light_code * norm(in.spin_angular_momentum_code) <=
+        (1.0 + k_spin_rounding) * in.newton_g_code * in.mass_code * in.mass_code)) {
+    throw std::domain_error("accreteKerrThinDisk: spin |a| > 1 or non-finite");
+  }
   const double axis_norm = norm(in.disk_axis);
   if (!(axis_norm > 0.0)) throw std::invalid_argument("accreteKerrThinDisk: undefined disk axis");
   const std::array<double, 3> n{in.disk_axis[0] / axis_norm, in.disk_axis[1] / axis_norm,
@@ -119,6 +125,11 @@ BlandfordZnajekResult extractBlandfordZnajek(const BlandfordZnajekInputs& in) {
       !(in.field_angular_velocity_ratio > 0.0) || !(in.field_angular_velocity_ratio < 1.0) || !(in.kappa > 0.0)) {
     throw std::invalid_argument("extractBlandfordZnajek: invalid inputs (requires 0 < Omega_F/Omega_H < 1)");
   }
+  if (!std::isfinite(in.magnetic_flux_gaussian_code) ||
+      !(in.speed_of_light_code * norm(in.spin_angular_momentum_code) <=
+        (1.0 + k_spin_rounding) * in.newton_g_code * in.mass_code * in.mass_code)) {
+    throw std::domain_error("extractBlandfordZnajek: spin |a| > 1 or non-finite input");
+  }
   BlandfordZnajekResult out;
   out.mass_code = in.mass_code;
   out.spin_angular_momentum_code = in.spin_angular_momentum_code;
@@ -169,6 +180,11 @@ using V3 = std::array<double, 3>;
   return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
 }
 constexpr double k_thorne_spin_cap = 0.998;
+constexpr double k_low_accretion_ratio = 1.0e-3;  // mdot / mdot_E, mdot_E = 16 L_E/c^2
+
+[[nodiscard]] bool finite3(const V3& v) noexcept {
+  return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
 
 }  // namespace
 
@@ -212,7 +228,11 @@ BhSpinIntervalResult evolveBhSpinInterval(const BhSpinIntervalInputs& in) {
       !(in.speed_of_light_code > 0.0) || !(in.eddington_luminosity_per_mass_code > 0.0) ||
       !(in.msun_per_mass_code > 0.0) || !(in.myr_per_time_code > 0.0) || !(in.mechanical_fraction >= 0.0) ||
       !(in.max_relative_mass_step > 0.0) || !(in.max_alignment_step > 0.0) || in.max_substeps == 0U ||
-      (in.bz_jet && !(in.bz_phi > 0.0))) {
+      !(in.warp_xi > 0.0) || !(in.disk_alpha > 0.0) || (in.bz_jet && (!(in.bz_phi > 0.0) || !(in.bz_kappa > 0.0))) ||
+      !std::isfinite(in.mass_code) || !std::isfinite(in.inner_mass_code) || !std::isfinite(in.dt_code) ||
+      !finite3(in.spin_angular_momentum_code) || !finite3(in.disk_angular_momentum_code) ||
+      !(in.speed_of_light_code * norm(in.spin_angular_momentum_code) <=
+        (1.0 + k_spin_rounding) * in.newton_g_code * in.mass_code * in.mass_code)) {
     throw std::invalid_argument("evolveBhSpinInterval: invalid inputs");
   }
   const double g = in.newton_g_code;
@@ -257,28 +277,41 @@ BhSpinIntervalResult evolveBhSpinInterval(const BhSpinIntervalInputs& in) {
       const double cosang = dot3(j, jd) / (jn * jdn);
       if (cosang < -jdn / (2.0 * jn)) s = -1.0;
     }
-    out.counter_aligned = s < 0.0;
     const double signed_a = s * a;
     const double e_isco = kerrIscoEnergy(signed_a);
     const double l_isco = std::abs(kerrIscoSpecificAngularMomentum(signed_a));
+    // Inflow limit: the disk must hold the angular momentum the hole takes.
+    double dm = (jn > 0.0 || jdn > 0.0) ? dm0 : 0.0;
+    const double dj_per_mass = s * l_isco * g * m / c;
+    if (in.limit_to_disk_angular_momentum && dm > 0.0) {
+      const double available = std::max(dot3(jd, jhat) * s, 0.0);
+      dm = std::min(dm, available / (l_isco * g * m / c));
+    }
+    if (dm > 0.0) out.counter_aligned = s < 0.0;
+    out.accreted_mass_code += dm;
     // Energy partition of this substep.
-    const double binding = (1.0 - e_isco) * dm0 * c2;
+    const double binding = (1.0 - e_isco) * dm * c2;
     // Mechanical channels draw on the ISCO binding energy first (they are
-    // fractions of dm0 c^2 by configuration); the radiated part is the thin
+    // fractions of dm c^2 by configuration); the radiated part is the thin
     // remainder, or the slim-fit luminosity bounded by that remainder (the
     // difference is advected through the horizon: photon trapping).
-    const double requested_mech = in.mechanical_fraction * dm0 * c2;
+    const double requested_mech = in.mechanical_fraction * dm * c2;
     double mech = requested_mech;
     if (mech > binding) {
       mech = binding;
       out.binding_limited = true;
     }
     double radiated = binding - mech;
+    // Rate actually accreted in this substep, in units of mdot_E = 16 L_E/c^2.
+    const double l_edd = in.eddington_luminosity_per_mass_code * m;
+    const double rate_ratio = (dm / h) / (16.0 * l_edd / c2);
+    if (dm > 0.0 && rate_ratio < k_low_accretion_ratio) {
+      out.low_accretion_mass_code += dm;
+      out.low_accretion_time_code += h;
+    }
     if (in.slim_state) {
-      const double l_edd = in.eddington_luminosity_per_mass_code * m;
-      const double mdot_edd = 16.0 * l_edd / c2;
       bool clamped = false;
-      const double ratio = madau2014SlimLuminosityRatio(mdot / mdot_edd, signed_a, &clamped);
+      const double ratio = madau2014SlimLuminosityRatio(rate_ratio, signed_a, &clamped);
       out.slim_fit_clamped = out.slim_fit_clamped || clamped;
       radiated = std::min(ratio * l_edd * h, binding - mech);
     }
@@ -287,15 +320,23 @@ BhSpinIntervalResult evolveBhSpinInterval(const BhSpinIntervalInputs& in) {
     out.requested_mechanical_energy_code += requested_mech;
     out.binding_energy_code += binding;
     out.advected_energy_code += binding - radiated - mech;
-    out.mass_code = m + dm0 - (radiated + mech) / c2;
-    // Accretion angular momentum (Fiacconi et al. 2018 eq. 8).
-    if (dm0 > 0.0 && (jn > 0.0 || jdn > 0.0)) {
-      const double dj = s * l_isco * g * m / c * dm0;
-      for (std::size_t q = 0; q < 3; ++q) j[q] += dj * jhat[q];
+    out.mass_code = m + dm - (radiated + mech) / c2;
+    // Accretion angular momentum (Fiacconi et al. 2018 eq. 8): what the hole
+    // gains is debited from the disk.
+    if (dm > 0.0) {
+      for (std::size_t q = 0; q < 3; ++q) {
+        const double dj = dj_per_mass * dm * jhat[q];
+        j[q] += dj;
+        jd[q] -= dj;
+        out.disk_angular_momentum_change_code[q] -= dj;
+      }
     }
     // Lense-Thirring / Bardeen-Petterson alignment torque (|J| conserving).
-    if (jn > 0.0 && jdn > 0.0 && mdot > 0.0) {
-      const V3 jdhat{jd[0] / jdn, jd[1] / jdn, jd[2] / jdn};
+    // The torque uses the disk's supply rate (mdot), so a disk that cannot yet
+    // supply accretion still realigns the hole. Skipped for a vanishing J.
+    const double jd_now = norm(jd);
+    if (norm(j) > 0.0 && jd_now > 0.0 && mdot > 0.0) {
+      const V3 jdhat{jd[0] / jd_now, jd[1] / jd_now, jd[2] / jd_now};
       const double f_over_eta = mdot * c2 / (in.eddington_luminosity_per_mass_code * m);
       const double tau = cenci2021AlignmentTimeMyr(in.warp_xi, in.disk_alpha, m * in.msun_per_mass_code, f_over_eta,
                                                    std::max(a, 1.0e-12)) / in.myr_per_time_code;
@@ -323,6 +364,7 @@ BhSpinIntervalResult evolveBhSpinInterval(const BhSpinIntervalInputs& in) {
           const double applied = j[q] - jj[q];
           jd[q] -= applied;
           out.disk_torque_reaction_code[q] -= applied;
+          out.disk_angular_momentum_change_code[q] -= applied;
         }
       }
     }
@@ -390,8 +432,11 @@ BhRemnantResult barausseRezzollaRemnant(const BhRemnantInputs& in) {
   const double nu = q / ((1.0 + q) * (1.0 + q));
   V3 a1{}, a2{};
   for (std::size_t k = 0; k < 3; ++k) {
-    a1[k] = std::clamp(c * s1[k] / (g * m1 * m1), -1.0, 1.0);
-    a2[k] = std::clamp(c * s2[k] / (g * m2 * m2), -1.0, 1.0);
+    a1[k] = c * s1[k] / (g * m1 * m1);
+    a2[k] = c * s2[k] / (g * m2 * m2);
+  }
+  if (!(norm(a1) <= 1.0 + k_spin_rounding) || !(norm(a2) <= 1.0 + k_spin_rounding)) {
+    throw std::domain_error("barausseRezzollaRemnant: component spin |a| > 1 or non-finite");
   }
   const double a1n = std::min(norm(a1), 1.0);
   const double a2n = std::min(norm(a2), 1.0);

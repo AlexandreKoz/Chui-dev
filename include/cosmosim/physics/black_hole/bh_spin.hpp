@@ -104,7 +104,10 @@ struct BlandfordZnajekResult {
 //                            B - E_mech)
 //                    (Madau et al. 2014 eq. 3; mdot_E = 16 L_E/c^2; inputs
 //                    clamped to the fit domain 1e-3 <= m/mE <= 500,
-//                    0 <= a <= 0.998, and flagged when clamped)
+//                    0 <= a <= 0.998, and flagged when clamped). Above 500 mdot_E this holds
+//                    L/L_E at its value at 500 and advects the rest. Below
+//                    1e-3 mdot_E the thin continuation is used, flagged and
+//                    counted, NOT validated
 //   the trapped remainder B - E_mech - E_rad is advected through the
 //   horizon: dM = dm0 - (E_rad + E_mech)/c^2
 //   Lense-Thirring alignment (Cenci et al. 2021 eqs. 8-9, |J| conserving):
@@ -134,13 +137,21 @@ struct BhSpinIntervalInputs {
   double bz_kappa = 0.053;
   double max_relative_mass_step = 1.0e-3;
   double max_alignment_step = 0.1;   // h / tau_gm per substep
+  // Accretion debits J_d by exactly the J the hole gains; when true the inflow
+  // is limited to what J_d can supply along that direction (order C2).
+  bool limit_to_disk_angular_momentum = true;
   std::uint32_t max_substeps = 100000U;
 };
 
 struct BhSpinIntervalResult {
   double mass_code = 0.0;
   std::array<double, 3> spin_angular_momentum_code{};
-  std::array<double, 3> disk_torque_reaction_code{};  // add to J_d (= -sum dJ_LT)
+  std::array<double, 3> disk_torque_reaction_code{};  // = -sum dJ_LT
+  // Total change of J_d: minus the accreted J plus the torque reaction.
+  std::array<double, 3> disk_angular_momentum_change_code{};
+  double accreted_mass_code = 0.0;                    // inner mass actually accreted (<= requested)
+  double low_accretion_mass_code = 0.0;               // of it, below 1e-3 mdot_E
+  double low_accretion_time_code = 0.0;
   double radiated_energy_code = 0.0;
   double mechanical_energy_code = 0.0;                // after binding limitation
   double requested_mechanical_energy_code = 0.0;

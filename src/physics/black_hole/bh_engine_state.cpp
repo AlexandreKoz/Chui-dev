@@ -13,20 +13,46 @@ namespace cosmosim::physics {
 static_assert(std::is_trivially_copyable_v<BlackHoleEngineRecord>,
               "BlackHoleEngineRecord bytes are the persistent chui_bh_engine_v1 schema");
 static_assert(std::is_standard_layout_v<BlackHoleEngineRecord>, "offsetof-based schema-1 stride requires standard layout");
+static_assert(k_bh_engine_record_v1_bytes < k_bh_engine_record_v2_bytes &&
+                  k_bh_engine_record_v2_bytes < sizeof(BlackHoleEngineRecord),
+              "schema-3 fields must be strictly appended to the schema-2 row");
 static_assert(k_bh_engine_record_v1_bytes % alignof(double) == 0U && k_bh_engine_record_v1_bytes < sizeof(BlackHoleEngineRecord),
               "schema-2 fields must be strictly appended to the schema-1 row");
+
+void validateBlackHoleEngineRecord(const BlackHoleEngineRecord& r, double g, double c) {
+  const double values[] = {r.horizon_mass_code, r.disk_mass_code, r.pending_wind_mass_code,
+                           r.disk_angular_momentum_code[0], r.disk_angular_momentum_code[1],
+                           r.disk_angular_momentum_code[2], r.spin_angular_momentum_code[0],
+                           r.spin_angular_momentum_code[1], r.spin_angular_momentum_code[2]};
+  for (const double v : values) {
+    if (!std::isfinite(v)) throw std::domain_error("BlackHoleEngineRecord: non-finite value");
+  }
+  if (!(r.horizon_mass_code > 0.0) || !(r.disk_mass_code >= 0.0) || !(r.pending_wind_mass_code >= 0.0)) {
+    throw std::domain_error("BlackHoleEngineRecord: non-positive horizon mass or negative reservoir");
+  }
+  if (g > 0.0 && c > 0.0) {
+    const auto& j = r.spin_angular_momentum_code;
+    const double a = c * std::sqrt(j[0] * j[0] + j[1] * j[1] + j[2] * j[2]) /
+        (g * r.horizon_mass_code * r.horizon_mass_code);
+    if (!(a <= 1.0 + 1.0e-9)) throw std::domain_error("BlackHoleEngineRecord: spin |a| > 1");
+  }
+}
 
 BlackHoleEngineStore::BlackHoleEngineStore(const core::SimulationState& state) {
   const core::ModuleSidecarBlock* block = state.sidecars.find(k_bh_engine_module);
   if (block == nullptr) return;
-  // Pass 02: schema 2 (current) or schema 1 (zero-extended on load; the
-  // appended cursors/birth epoch start at "none"). Any other schema/stride
-  // pair is refused (foreign bytes are never reinterpreted).
-  const bool current = block->schema_version == k_bh_engine_schema &&
-      block->row_stride_bytes == sizeof(BlackHoleEngineRecord);
-  const bool schema_v1 = block->schema_version == k_bh_engine_schema_v1 &&
-      block->row_stride_bytes == k_bh_engine_record_v1_bytes;
-  if (!block->particle_indexed || !(current || schema_v1)) {
+  // Schema 3 (current), or schema 2 / 1 (zero-extended on load: cursors, birth
+  // epoch and loss ledgers start at "none"). Any other schema/stride pair is
+  // refused (foreign bytes are never reinterpreted).
+  std::size_t bytes_per_row = 0U;
+  if (block->schema_version == k_bh_engine_schema && block->row_stride_bytes == sizeof(BlackHoleEngineRecord)) {
+    bytes_per_row = sizeof(BlackHoleEngineRecord);
+  } else if (block->schema_version == k_bh_engine_schema_v2 && block->row_stride_bytes == k_bh_engine_record_v2_bytes) {
+    bytes_per_row = k_bh_engine_record_v2_bytes;
+  } else if (block->schema_version == k_bh_engine_schema_v1 && block->row_stride_bytes == k_bh_engine_record_v1_bytes) {
+    bytes_per_row = k_bh_engine_record_v1_bytes;
+  }
+  if (!block->particle_indexed || bytes_per_row == 0U) {
     throw std::runtime_error("chui_bh_engine_v1 sidecar has an incompatible schema/stride");
   }
   std::vector<std::pair<std::uint64_t, std::size_t>> order;
@@ -41,7 +67,7 @@ BlackHoleEngineStore::BlackHoleEngineStore(const core::SimulationState& state) {
     }
     BlackHoleEngineRecord record{};
     const auto bytes = block->rowPayload(order[i].second);
-    std::memcpy(&record, bytes.data(), current ? sizeof(record) : k_bh_engine_record_v1_bytes);
+    std::memcpy(&record, bytes.data(), bytes_per_row);
     m_ids.push_back(order[i].first);
     m_records.push_back(record);
   }
