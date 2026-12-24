@@ -33,6 +33,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "cosmosim/core/config.hpp"
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/physics/chemical_network.hpp"
 #include "cosmosim/physics/metal_cooling_table.hpp"
 #include "cosmosim/physics/radiation_background.hpp"
@@ -432,7 +434,48 @@ void testMissingTableRefusesModel() {
 
 }  // namespace
 
+// EXP-S01: gas Compton exchange uses the CMB temperature of the run's
+// background (cosmology.t_cmb0_k), not a private constant.
+void testComptonFollowsDeclaredCmbTemperature() {
+  namespace core = cosmosim::core;
+  const double z = 9.0;
+  const double t_gas = 1.0e4;
+  const double n_h = 1.0e-4;
+  const auto netCooling = [&](double declared_t_cmb0_k) {
+    core::SimulationConfig config = core::loadFrozenConfigFromString(
+        "mode.mode = isolated_galaxy\nnumerics.treepm_enable_window_deconvolution = false\n", "compton_case").config;
+    // Set after loading: only the factory's mode/background mapping is under test.
+    config.mode.mode = core::SimulationMode::kCosmoCube;
+    if (declared_t_cmb0_k > 0.0) {
+      config.cosmology.radiation_species.enabled = true;
+      config.cosmology.radiation_species.t_cmb0_k = declared_t_cmb0_k;
+    }
+    const core::UnitSystem units = core::makeUnitSystem(
+        config.units.length_unit, config.units.mass_unit, config.units.velocity_unit);
+    ThermochemistryConfig solver_config =
+        makeThermochemistryOperatorConfig(config, units, BaryonicDataProducts{}).solver;
+    solver_config.backend = ThermochemistryBackend::kFixedHybrid;
+    solver_config.allow_unqualified_rates = true;
+    const ThermochemistrySolver solver(solver_config);
+    ThermochemistryCellInput input = primordialInput(n_h, uFromTemperature(t_gas, 0.6));
+    input.redshift = z;
+    input.species_cm3[idx(S::kHI)] = 0.0;
+    input.species_cm3[idx(S::kHII)] = n_h;
+    const CoolingHeatingTerms terms = solver.coolingHeating(input, input.species_cm3, t_gas);
+    return terms.radiative_cooling - terms.heating;
+  };
+  const auto compton = [&](double t0) {
+    const double scale = std::pow(t0 / 2.7255, 4.0);
+    return cooling::comptonCoolingCoefficient(z) * scale * (t_gas - t0 * (1.0 + z)) * n_h;
+  };
+  const double legacy = netCooling(0.0);
+  assert(netCooling(2.7255) == legacy);
+  const double expected = compton(3.5) - compton(2.7255);
+  assert(std::abs((netCooling(3.5) - legacy) - expected) < 1.0e-10 * std::abs(expected));
+}
+
 int main() {
+  testComptonFollowsDeclaredCmbTemperature();
   testManifestBalance();
   testRateReferences();
   testAnalyticReferenceExactSolution();
