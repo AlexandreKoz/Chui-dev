@@ -407,6 +407,24 @@ void runStartupCases(const par::MpiContext& mpi) {
     require(mpi.allreduceMaxUint64(sortedIds(state) == input ? 0U : 1U) == 0U,
             "non-replicated startup input left untouched", rank);
   }
+  // Pass 20B (R20-04): the same ID set in a different row order on one rank.
+  // Count, sum, sum of squares and xor all agree; only an exact
+  // record-for-record comparison can see it.
+  {
+    auto state = replicated;
+    if (rank == size - 1) {
+      std::swap(state.particle_sidecar.particle_id[3], state.particle_sidecar.particle_id[7]);
+    }
+    const std::vector<std::uint64_t> input(state.particle_sidecar.particle_id.begin(),
+                                           state.particle_sidecar.particle_id.end());
+    std::string message;
+    const bool threw = attempt(state, "", message);
+    require(mpi.allreduceMinUint64(threw ? 1U : 0U) == 1U, "permuted startup input refused everywhere", rank);
+    require(mpi.allreduceMaxUint64(std::equal(input.begin(), input.end(), state.particle_sidecar.particle_id.begin(),
+                                              state.particle_sidecar.particle_id.end())
+                                       ? 0U : 1U) == 0U,
+            "permuted startup input left untouched", rank);
+  }
   // Mid-placement fault: agreed fail-closed abort (no rank deadlocks; the
   // partially filtered state is unpublished: the workflow never runs it).
   for (const int fault_rank : {0, size - 1}) {

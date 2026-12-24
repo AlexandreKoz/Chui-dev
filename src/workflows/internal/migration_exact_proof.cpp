@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -414,7 +415,9 @@ struct StateContext {
       optionalLane(view, composition.chemistry_last_charge_residual, row);
       optionalLane(view, composition.chemistry_cumulative_radiative_loss_erg, row);
       optionalLane(view, composition.chemistry_cumulative_heating_gain_erg, row);
-      optionalLane(view, composition.mean_molecular_weight, row);
+      // mu is a derived cache, never transported (runtime_truth_map, MHD pass
+      // 20A): only its presence is a proof word; see requireMuCacheContract.
+      view.w(row < composition.mean_molecular_weight.size() ? 1U : 0U);
       view.composition(composition, row);
     } else {
       view.w(0U);
@@ -768,6 +771,25 @@ void agreeProviderIdentity(const core::SimulationState& before, const core::Simu
   mpi.rethrowCollectivePreparationFailure(failure, "exact migration proof provider agreement");
 }
 
+// The mean-molecular-weight lane is a cache of the committed composition
+// lanes. A destination row may only hold "unknown" (NaN: rebuilt rows are
+// re-derived before their next consumer) or, when the row never left this
+// rank, exactly the source value. Any other value is a stale or foreign cache.
+void requireMuCacheContract(const core::SimulationState* before, std::size_t before_row,
+                            const core::SimulationState& after, std::uint32_t after_row,
+                            std::uint64_t id, std::string_view caller) {
+  const auto& destination = after.gas_composition;
+  if (!destination.enabled() || after_row >= destination.mean_molecular_weight.size()) return;
+  const double value = destination.mean_molecular_weight[after_row];
+  if (std::isnan(value)) return;
+  if (before != nullptr && before_row < before->gas_composition.mean_molecular_weight.size() &&
+      std::bit_cast<std::uint64_t>(before->gas_composition.mean_molecular_weight[before_row]) ==
+          std::bit_cast<std::uint64_t>(value)) {
+    return;
+  }
+  reject(caller, "gas cell " + std::to_string(id) + " carries a stale mean-molecular-weight cache");
+}
+
 // Compares one before record against its after row locally.
 void compareLocal(const StateContext& before, const StateContext& after, Family family, std::size_t before_row,
                   std::uint32_t after_row, std::string_view caller) {
@@ -786,6 +808,9 @@ void compareLocal(const StateContext& before, const StateContext& after, Family 
       reject(caller, std::string(familyName(family)) + " " + std::to_string(id) + " changed a field bit (word " +
                          std::to_string(i) + ")");
     }
+  }
+  if (family == Family::kGasCell) {
+    requireMuCacheContract(before.state, before_row, *after.state, after_row, id, caller);
   }
 }
 
@@ -1046,6 +1071,9 @@ PureMigrationProofReport provePureMigrationExact(
         c.family = static_cast<Family>(family_value);
         if (c.header[2] != rank) reject(caller, "a record was addressed to another rank (wrong planned owner)");
         c.after_row = coverage.claim(c.family, c.header[1], caller);
+        if (c.family == Family::kGasCell) {
+          requireMuCacheContract(nullptr, 0U, *after_context.state, c.after_row, c.header[1], caller);
+        }
         after_context.view(c.family, c.after_row, expected);
         expected_source = source;
         if (expected.words() != c.header[3]) {

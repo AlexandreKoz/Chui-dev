@@ -1,4 +1,5 @@
 #include "cosmosim/amr/amr_hydro_orchestrator.hpp"
+#include "cosmosim/amr/amr_sidecar_host_remap.hpp"
 #include "cosmosim/hydro/hydro_boundary_conditions.hpp"
 #include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
 
@@ -1216,6 +1217,16 @@ void commitProductionAmrCandidate(
   if (composition) {
     regridded_composition = buildRegriddedComposition(state, candidate, composition_plan);
   }
+  // Planned while old and new cells coexist. Empty on a transaction candidate,
+  // which holds no particles: the transaction remaps at publication.
+  core::MemoryReservation host_lease;
+  SidecarHostRemap host_remap;
+  if (const std::uint64_t bytes = sidecarHostRemapScratchBytes(state); bytes != 0U) {
+    host_lease = admission.governor->reserve(
+        core::MemoryClass::kPhaseResident, bytes, "amr.production_regrid.sidecar_host_remap");
+    host_lease.commit();
+    host_remap = planSidecarHostRemap(state, candidate);
+  }
   const auto old_owned = core::amrHydroReplacementOwnedBytes(state);
   const auto new_owned = core::checkedMemoryBytesAdd(core::amrHydroReplacementOwnedBytes(candidate),
       regridded_composition.ownedCapacityBytes(), "AMR candidate composition");
@@ -1231,6 +1242,7 @@ void commitProductionAmrCandidate(
   state.patches = std::move(candidate.patches);
   state.gas_cell_identity = std::move(candidate.gas_cell_identity);
   if (composition) state.gas_composition = std::move(regridded_composition);
+  publishSidecarHostRemap(state, host_remap);
   state.bumpCellIndexGeneration();
   publication.publish();
 }

@@ -4,13 +4,17 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
+#include "cosmosim/core/amr_patch_migration_builder.hpp"
 #include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/core/time_scheduler.hpp"
 
 namespace cosmosim::workflows::internal::migration_wire {
 
-inline constexpr std::uint32_t k_particle_record_wire_version = 3U;  // v3: CHUI Part 2 gas composition payload
+// v3: CHUI Part 2 gas composition payload; v4: black-hole/tracer host as gas_cell_id
+inline constexpr std::uint32_t k_particle_record_wire_version = 4U;
 inline constexpr std::uint32_t k_dmo_particle_record_wire_version = 1U;
 // v4: CHUI Part 2 gas composition payload. v5 (P1-55-01): temporal-history
 // cells carry the dual-energy auxiliary rho*e start/end endpoints.
@@ -225,6 +229,103 @@ class InboundRecordAssembler {
   bool m_active = false;
   bool m_completed = false;
   std::vector<std::uint8_t> m_buffer;
+};
+
+// Pass 20B (R20-06, M16-02): the wire image of one outbound AMR patch,
+// produced directly from the authoritative state and gas scheduler as checked
+// byte ranges. Byte-identical to
+// encodeAmrPatchMigrationRecord(packAmrPatchMigrationRecords(patch)) with the
+// destination rank applied (as the runtime applied it). No native record and
+// no encoded image exists; a range costs O(range), not O(patch).
+// Requires drained pending flux registers and temporal history for the patch,
+// a gas scheduler aligned with the cells and a validated dense identity map
+// (checked by the caller once per migration).
+class AmrPatchStateWireSource {
+ public:
+  AmrPatchStateWireSource(const core::SimulationState& state,
+                          const core::HierarchicalTimeBinScheduler& gas_scheduler,
+                          std::uint32_t patch_index, std::uint32_t destination_rank);
+
+  [[nodiscard]] std::uint64_t bytes() const noexcept { return m_bytes; }
+  [[nodiscard]] core::AmrPatchInboundShape shape() const noexcept { return m_shape; }
+  // One traversal of the logical image; checks its length against bytes().
+  [[nodiscard]] RecordWireDigest digest() const;
+  void encodeRange(std::uint64_t offset, std::span<std::uint8_t> out) const;
+
+  // Writer-facing view (used by the single layout definition in the source).
+  [[nodiscard]] const core::SimulationState& state() const noexcept { return *m_state; }
+  [[nodiscard]] const core::HierarchicalTimeBinScheduler& gasScheduler() const noexcept { return *m_scheduler; }
+  [[nodiscard]] std::uint32_t patchIndex() const noexcept { return m_patch_index; }
+  [[nodiscard]] std::uint32_t destinationRank() const noexcept { return m_destination; }
+  [[nodiscard]] const core::MagneticFacePatchRecord* magnetic() const noexcept { return m_magnetic; }
+  [[nodiscard]] const core::RadiationPatchRecord* radiation() const noexcept { return m_radiation; }
+  [[nodiscard]] std::size_t compositionWidth() const noexcept { return m_composition_width; }
+
+ private:
+  const core::SimulationState* m_state = nullptr;
+  const core::HierarchicalTimeBinScheduler* m_scheduler = nullptr;
+  std::uint32_t m_patch_index = 0U;
+  std::uint32_t m_destination = 0U;
+  const core::MagneticFacePatchRecord* m_magnetic = nullptr;
+  const core::RadiationPatchRecord* m_radiation = nullptr;
+  std::size_t m_composition_width = 0U;
+  core::AmrPatchInboundShape m_shape{};
+  std::uint64_t m_bytes = 0U;
+};
+
+// Incremental decoder of one AMR patch record stream: consumes arbitrary
+// fragments and writes each section straight into the preadmitted builder
+// lanes. One staging element (at most one cell record) is buffered; face and
+// radiation values are written in small batches. Every count, extent and
+// identity is checked against the agreed shape before it is used; the record
+// digest is verified by the transport before the candidate can publish.
+class AmrPatchStreamDecoder {
+ public:
+  // composition_width: the packed row width of the destination layout (0 when
+  // composition is disabled); it bounds the staging element.
+  explicit AmrPatchStreamDecoder(std::size_t composition_width);
+
+  // Starts one record. `schedulers` receives the shape's cell_count gas
+  // scheduler identity records.
+  void begin(core::AmrPatchMigrationBuilder& builder, std::size_t slot,
+             const core::AmrPatchInboundShape& shape, std::uint64_t total_bytes,
+             std::span<core::GasCellSchedulerMigrationRecord> schedulers);
+  void feed(std::span<const std::uint8_t> bytes);
+  // Requires the exact end of the record and finishes the builder slot.
+  void finish();
+  [[nodiscard]] bool active() const noexcept { return m_builder != nullptr; }
+  // Bytes of the retained staging buffer (admission accounting).
+  [[nodiscard]] static std::uint64_t stagingBytes(std::size_t composition_width) noexcept;
+
+ private:
+  enum class Section : std::uint8_t {
+    kHead, kCellPrefix, kCellComposition, kSchedulerCount, kScheduler, kLegacyCounts, kMagneticFlag,
+    kMagneticShaLength, kMagneticSha, kMagneticHeader, kMagneticCount, kMagneticValues, kRadiationFlag,
+    kRadiationShaLength, kRadiationSha, kRadiationHeader, kRadiationCount, kRadiationValues, kDone
+  };
+  void expect(Section section, std::size_t bytes);
+  void handle();
+  void consumeValues(std::span<const std::uint8_t>& bytes);
+  void nextValueLane();
+  void enterRadiation();
+
+  std::size_t m_composition_width = 0U;
+  core::AmrPatchMigrationBuilder* m_builder = nullptr;
+  std::size_t m_slot = 0U;
+  core::AmrPatchInboundShape m_shape{};
+  std::span<core::GasCellSchedulerMigrationRecord> m_schedulers{};
+  std::uint64_t m_total = 0U;
+  std::uint64_t m_consumed = 0U;
+  Section m_section = Section::kDone;
+  std::size_t m_need = 0U;
+  std::vector<std::uint8_t> m_staging;
+  std::size_t m_index = 0U;      // cell / scheduler index
+  std::size_t m_lane = 0U;       // face axis or radiation lane
+  std::uint64_t m_values = 0U;   // values of the current lane
+  std::uint64_t m_value_index = 0U;
+  std::uint64_t m_sha_length = 0U;
+  std::string m_sha;
+  std::uint32_t m_radiation_groups = 0U;
 };
 
 }  // namespace cosmosim::workflows::internal::migration_wire

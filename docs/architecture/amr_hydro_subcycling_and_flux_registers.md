@@ -143,6 +143,16 @@ temporal history through destination commit and restart remains an explicit
 MPI-capable follow-up validation item; no test name claims that coverage until
 it exists.
 
+## Black-hole and tracer host rows across a regrid (2026-12-24)
+
+`black_holes.host_cell_index` and `tracers.host_cell_index` are gas-cell rows, which every refine or derefine
+renumbers. They are replanned while the old and new cells both exist and published with the new topology
+(`cosmosim/amr/amr_sidecar_host_remap.hpp`, ADR-SIDECAR-HOST-001): a surviving host cell is followed by
+`gas_cell_id`; a split or merged host becomes the new cell containing the particle position limited to the old host
+cell. The copy-and-publish regrid transaction plans this against its candidate, which holds no particles; direct
+refine/derefine plans it in the same commit; the pre-image transaction restores the rows on rejection. A hosted
+particle with no replacement cell rejects the regrid before anything changes.
+
 ## M2D fixed-key reflux workspace
 
 `FluxRegisterAccumulator` retains its default dynamically keyed compatibility constructor and `entries()` interface. Production synchronized hydro may instead construct it with a PMR resource and call `prepareFixedKeys(sorted_unique_keys)` before advancing a patch. Valid records use a fixed sorted lookup and preallocated accumulator slots, preserving each key’s contribution order; an unknown key is rejected. `fixedWorkspaceBytes(key_count)` provides a checked retained-capacity bound including alignment slack. The caller must keep the resource alive until the accumulator is destroyed and separately admit key-collection scratch and materialized result vectors. No restart format or scientific solver contract changes. This additive interface does not certify all AMR phase allocations.

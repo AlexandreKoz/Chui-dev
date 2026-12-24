@@ -250,6 +250,7 @@ This document is a code-first runtime-state ownership audit. It was compiled fro
 
 - Reorder supports sidecar policies (`kMoveWithParent` or remapped parent indirection).
 - Migration commit rewrites particle arrays and sidecar rows, then recomputes species ledger/index.
+- `black_holes.host_cell_index` / `tracers.host_cell_index` are rank-local gas-cell rows. A hosted particle is resident with its host cell; migration translates the link through `gas_cell_id` (ADR-SIDECAR-HOST-001). AMR regrid remaps them as it publishes the new cells.
 
 ### Restart/reload behavior
 
@@ -495,6 +496,10 @@ This document is a code-first runtime-state ownership audit. It was compiled fro
 
 - Authoritative restart payload: `RestartWritePayload` (state + integrator + scheduler + provenance + normalized config + distributed gravity state).
 - On-disk groups: `/state`, `/integrator`, `/scheduler`, `/distributed_gravity`, plus root hash/schema attributes.
+- Multi-rank checkpoint existence (MHD Pass 20C): the set marker `<restart_stem>_<step>.complete` is the one authority
+  that the rank files form a checkpoint. The `restart_set.*` provenance lines are the member's claim, never acceptance.
+  Written only by `workflows::internal::commitRestartCheckpoint`; never overwritten; checked by the reader
+  (`io::verifyRestartSetMember`) and by resume validation. `RestartReadResult::restart_set` is a transient receipt.
 
 ### Mutation paths
 
@@ -756,6 +761,15 @@ drag-free gravity term (`first/second_source_kick_factor_code`).
 | Gas temperature mirror | none (derived): `hydro::gasTemperatureFactor(row) * u` | `GasCellSidecar::temperature_code` | Always after the mu cache of the same row, by the owner of the commit |
 | Run-wide MHD composition mode | `MhdRuntimeBridge` (`prepareCompositionMode`), agreed over all ranks from the active composition and the configuration | stepper configuration, closure weights and rate operator, under the lease `mhd_runtime.composition_mode` | Re-evaluated at every `ensureMagneticState`; an unchanged mode builds nothing |
 | Accepted-interval publication | `MhdRuntimeBridge::publishAcceptedInterval` (`noexcept`) | `PublicationPlan` (private, one interval) | Prepared and agreed by `preparePublication` as the stepper's `pre_accept_stage`; dropped with a rejected attempt |
+
+### MHD pass 20B additions (evidence: `chui_mhd_implementation_pass20b_status.md`)
+
+| Fact | Single live authority | Mirrors / scratch | Refresh / invalidation |
+|---|---|---|---|
+| Migration candidate during a magnetized rebalance | the private candidate, until the existing vote and `noexcept` publication | wire windows, `core::ParticleMigrationSource` row indexes (borrowed source) | Discarded on any refusal; the source state is never written |
+| mu cache of a migrated row | none (derived) | destination is NaN or the source bits (exact proof contract) | Re-derived before the next consumer (pass 20A rule) |
+| AMR leaf-tiling verdict | the elected owner of each corner point, agreed by allreduce | routed corner shares under the cap | Rebuilt per assurance call; no rank keeps a global corner list |
+| Remote donor fractions and corrections | the donor owner's committed composition (+ private stage-A delta) | attempt-private accumulator table and outbound list; wire windows | Discarded with the attempt; nothing published by the donor phase |
 
 ### RT/BH/AGN + RMHD corrective pass 02 (2026-12-02, source only, NOT_RUN)
 

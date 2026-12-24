@@ -1137,6 +1137,17 @@ and corruption cases, AGN overlap/recoil integration fixtures. No validation cla
 * MP05: `bench_mhd_allocation_plateau` = 10 warm-up + 100 measured accepted intervals,
   high-water comparison, positive limit and external reserve required.
 
+### MHD Pass 20B (built and run; results in `chui_mhd_implementation_pass20b_status.md`)
+
+* `integration_magnetized_migration_streaming_mpi_np{1,2,4}`: production magnetized migration; per-element digest
+  oracle; records above the low and default caps; fixed cap with 4x population; faults with rollback and canonical
+  retry.
+* `integration_amr_geometry_assurance_mpi_np{1,2,4}`: distributed leaf-tiling proof (hole, overlap, compensated
+  overlap, cap refusal).
+* `integration_mhd_composition_donor_stream_mpi_np{2,4}`: bounded donor phase bitwise against an allgather
+  reference; faults and corrupted payloads.
+* `integration_migration_failure_boundaries_mpi_np{2,4}`: includes the permuted-input startup refusal.
+
 ### MHD Pass 20A (built and run; results in `chui_mhd_implementation_pass20a_status.md`)
 
 * `integration_mhd_composition_transaction` (serial) and `integration_mhd_composition_transaction_mpi_np{2,4}` (real
@@ -1151,3 +1162,13 @@ and corruption cases, AGN overlap/recoil integration fixtures. No validation cla
 * `unit_gas_composition_cache`, `unit_composition_particle_closure`: mu and T ownership after commits, migration
   repack and restart; strict sampling; mixed hybrid/detailed rows against an independent census.
 * `integration_mhd_composition_production_path` stays BLOCKED by MP02 (exit 77, Skipped) until Pass 21.
+
+## MHD Pass 20C gates: magnetized output and restart sets (R20-07)
+
+| Test | Ranks | What it checks |
+|---|---|---|
+| `integration_mhd_output_set_mpi_np{1,2,4}` | 1, 2, 4 (unequal patches, last rank empty) | the production output caller writes v7 with face flux on/off (sharded; single file with parallel HDF5), v6 when MHD is off, v26/v28 checkpoints; bitwise face readback; resume admission; node-pool shrink and refusal; 8 MiB staging cap; a one-rank fault at every commit phase; overwrite, stale, legacy, altered-member and `/state/mhd` corruption refusals |
+| `integration_snapshot_collective_protocol_mpi_np{1,2,4}` | 1, 2, 4 | adds hard-link preparation faults and status divergence on dataset create, link create, flush and close |
+
+The state is hand-built and admissible; no MHD interval runs. Evolving table output and continuation belong to Pass
+21A/21B. Not qualified scientifically.

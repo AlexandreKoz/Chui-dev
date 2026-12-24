@@ -609,6 +609,7 @@ add_library(cosmosim_amr STATIC
   src/amr/amr_ghost_fill.cpp
   src/amr/amr_hydro_orchestrator.cpp
   src/amr/amr_production_regrid.cpp
+  src/amr/amr_sidecar_host_remap.cpp
   src/amr/amr_geometry_coverage.cpp)
 add_library(cosmosim_physics STATIC
   src/physics/cooling_heating.cpp
@@ -675,6 +676,7 @@ add_library(cosmosim_io STATIC
   src/io/collective_hdf5_protocol.cpp
   src/io/snapshot_hdf5.cpp
   src/io/restart_checkpoint.cpp
+  src/io/restart_set.cpp
   src/io/mhd_restart_state.cpp)
 add_library(cosmosim_analysis STATIC
   src/analysis/diagnostics.cpp
@@ -795,6 +797,8 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/metal_diffusion_topology.cpp
   src/workflows/internal/distributed_element_diffusion.cpp
   src/workflows/internal/gas_cell_ownership.cpp
+  src/workflows/internal/migration_stream_exchange.cpp
+  src/workflows/internal/startup_partition_proof.cpp
   src/workflows/internal/migration_wire.cpp
   src/workflows/internal/migration_exact_proof.cpp
   src/workflows/internal/amr_geometry_assurance.cpp
@@ -802,11 +806,13 @@ add_library(cosmosim_workflows STATIC
   src/workflows/internal/mhd_runtime_bridge.cpp
   src/workflows/internal/gas_composition_cache.cpp
   src/workflows/internal/mhd_composition_attempt.cpp
+  src/workflows/internal/composition_donor_stream.cpp
   src/workflows/internal/collective_regrid_transaction.cpp
   src/workflows/internal/rt_bh_agn_bridge.cpp
   src/workflows/internal/gravity_force_endpoint.cpp
   src/workflows/migration_balance_runtime.cpp
   src/workflows/output_restart_runtime.cpp
+  src/workflows/internal/restart_set_commit.cpp
   src/workflows/particle_ghost_runtime.cpp
   src/workflows/reference_runtime_composition.cpp
   src/workflows/restart_verification.cpp
@@ -1196,6 +1202,21 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_collective_regrid_transaction_mpi_np${chui_regrid_np}
         PROPERTIES LABELS "extended_physics;mpi;distributed;amr;integration")
     endforeach()
+    # Pass 20C (R20-07): magnetized v7/v26 through the production output
+    # caller and set-level restart admission.
+    if(COSMOSIM_ENABLE_HDF5)
+      add_executable(test_integration_mhd_output_set_mpi tests/integration/test_mhd_output_set_mpi.cpp)
+      target_include_directories(test_integration_mhd_output_set_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+      target_link_libraries(test_integration_mhd_output_set_mpi PRIVATE cosmosim_all)
+      foreach(chui_output_np IN ITEMS 1 2 4)
+        add_test(
+          NAME integration_mhd_output_set_mpi_np${chui_output_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_output_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_mhd_output_set_mpi> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(integration_mhd_output_set_mpi_np${chui_output_np}
+          PROPERTIES LABELS "mhd;mpi;io;integration")
+      endforeach()
+    endif()
     # Pass 09 (M07-03, NOT RUN): collective single-file /MHD/FaceFlux.
     if(COSMOSIM_HDF5_PARALLEL)
       add_executable(test_integration_mhd_face_flux_collective_mpi
@@ -1245,6 +1266,41 @@ if(COSMOSIM_ENABLE_TESTS)
     set_tests_properties(integration_collective_regrid_transaction_serial
       PROPERTIES TIMEOUT 300 LABELS "extended_physics;distributed;amr;integration")
   endif()
+  # Pass 20B (R20-04): distributed AMR tiling proof with elected corner owners.
+  add_executable(test_integration_amr_geometry_assurance_mpi
+    tests/integration/test_amr_geometry_assurance_mpi.cpp)
+  target_include_directories(test_integration_amr_geometry_assurance_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(test_integration_amr_geometry_assurance_mpi PRIVATE cosmosim_all)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_geometry_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_amr_geometry_assurance_mpi_np${chui_geometry_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_geometry_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_geometry_assurance_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_amr_geometry_assurance_mpi_np${chui_geometry_np}
+        PROPERTIES PROCESSORS ${chui_geometry_np} TIMEOUT 120
+                   LABELS "mpi;distributed;amr;integration")
+    endforeach()
+  endif()
+
+  # Pass 20B (R20-04/06): magnetized production migration through the
+  # streaming transport (requires HDF5 like the MHD bridge and MPI).
+  if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_HDF5)
+    add_executable(test_integration_magnetized_migration_streaming_mpi
+      tests/integration/test_magnetized_migration_streaming_mpi.cpp)
+    target_include_directories(test_integration_magnetized_migration_streaming_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_magnetized_migration_streaming_mpi PRIVATE cosmosim_all)
+    foreach(chui_magnetized_migration_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_magnetized_migration_streaming_mpi_np${chui_magnetized_migration_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_magnetized_migration_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_magnetized_migration_streaming_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_magnetized_migration_streaming_mpi_np${chui_magnetized_migration_np}
+        PROPERTIES PROCESSORS ${chui_magnetized_migration_np} TIMEOUT 600
+                   LABELS "mpi;distributed;migration;mhd;fault_injection;integration")
+    endforeach()
+  endif()
+
   # Pass 17A1 (M16-01/M16-05): driver-level migration failure boundaries
   # through MigrationBalanceRuntime::rebalance. Compiled in every build;
   # executed only with MPI (it needs >= 2 ranks).
@@ -1534,6 +1590,25 @@ if(COSMOSIM_ENABLE_TESTS)
     endforeach()
   endif()
 
+  # Pass 20B (R20-06): the bounded donor phase of a magnetized composition
+  # attempt against an allgather oracle, with faults and corrupted payloads.
+  add_executable(test_integration_mhd_composition_donor_stream_mpi
+    tests/integration/test_mhd_composition_donor_stream_mpi.cpp)
+  target_include_directories(test_integration_mhd_composition_donor_stream_mpi PRIVATE
+    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests)
+  target_link_libraries(test_integration_mhd_composition_donor_stream_mpi PRIVATE cosmosim_all)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_donor_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_mhd_composition_donor_stream_mpi_np${chui_donor_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_donor_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_mhd_composition_donor_stream_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_mhd_composition_donor_stream_mpi_np${chui_donor_np}
+        PROPERTIES PROCESSORS ${chui_donor_np} SKIP_RETURN_CODE 77 TIMEOUT 300
+                   LABELS "mpi;distributed;mhd;fault_injection;integration")
+    endforeach()
+  endif()
+
   # Pass 04 (NOT_RUN): R-UCT face-consistent edge EMF (M03-08).
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
   target_link_libraries(test_unit_mhd_uct_face_consistency PRIVATE cosmosim_mhd)
@@ -1813,6 +1888,13 @@ if(COSMOSIM_ENABLE_TESTS)
     add_test(NAME ${star_formation_amr_test_name} COMMAND test_integration_star_formation_source_runtime)
     set_tests_properties(${star_formation_amr_test_name} PROPERTIES LABELS "integration;runtime_truth;star_formation;amr" RUN_SERIAL TRUE)
   endforeach()
+
+  if(COSMOSIM_ENABLE_HDF5)
+    add_executable(test_integration_amr_regrid_sidecar_hosts tests/integration/test_amr_regrid_sidecar_hosts.cpp)
+    target_link_libraries(test_integration_amr_regrid_sidecar_hosts PRIVATE cosmosim_all)
+    add_test(NAME integration_amr_regrid_sidecar_hosts COMMAND test_integration_amr_regrid_sidecar_hosts)
+    set_tests_properties(integration_amr_regrid_sidecar_hosts PROPERTIES LABELS "integration;runtime_truth;amr;restart" RUN_SERIAL TRUE)
+  endif()
 
   if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_HDF5)
     add_executable(test_integration_star_formation_source_runtime_mpi tests/integration/test_star_formation_source_runtime_mpi.cpp)

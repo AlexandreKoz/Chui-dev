@@ -21,25 +21,34 @@
 //                         periodic-box agreement, local signed-corner
 //                         aggregation (interior corners cancel locally).
 //   C4   allreduce SUM  : residual corner count and lattice volume.
-//   V3   vote           : memory admission of the gather (root: 2 x global
-//                         residual bytes, others: local residual bytes).
-//   C5   bounded gather of residual corners to rank 0 (MpiContext rounds).
-//   C6   broadcast of the root verdict; every rank throws the same error.
+//   V3   vote           : admission of the routing payloads (local residual
+//                         x 32 B).
+//   C5   governed all-to-all of residual corners to the rank elected for
+//                         each lattice point (amrCoverageElectedRank).
+//   V4   vote           : admission of the elected share, aggregation and
+//                         comparison with the box measure restricted to the
+//                         points this rank elects.
+//   C6   allreduce SUM  : defective points. Zero accepts. Otherwise at most
+//                         four samples per rank are gathered and the root
+//                         broadcasts one bounded verdict text.
 //
 // Every rank executes the same collective sequence whatever it finds locally,
 // so a rank that detects malformed geometry never throws before a collective
 // its peers are blocked in. Memory: local scratch 8 x 32 B per local populated
 // patch plus one 64 B record (reserved as kScratchArena and released on
-// return); root receive 2 x 32 B per globally gathered residual point
-// (kCommunication). After local cancellation a rank retains only the corners
-// of the boundary of its owned region, so the gathered volume scales with
-// the summed rank-region surface vertex count, never with N_cells, and is
-// bounded above by 8 x P_total. No rank ever holds all patch records.
+// return); routing payloads 32 B per local residual point, then receive and
+// share 2 x 32 B per elected point (kCommunication). After local cancellation
+// a rank retains only the corners of the boundary of its owned region, so the
+// routed volume scales with the summed rank-region surface vertex count, never
+// with N_cells, and each rank elects about 1/W of the distinct points. No rank
+// ever holds all patch records or the whole corner measure.
 
 #include <array>
 #include <cstdint>
 #include <string_view>
 
+#include "cosmosim/core/checked_arithmetic.hpp"
+#include "cosmosim/core/config.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
@@ -58,6 +67,9 @@ struct AmrGeometryAssurancePolicy {
   // has no defined wrap and is refused instead of being wrapped through a gap.
   bool periodic = false;
   std::array<double, 3> periodic_box_extent_comoving{0.0, 0.0, 0.0};
+  // Bound on this proof's own communication storage (routing, receive and
+  // elected share). Zero: governor headroom only.
+  std::uint64_t communication_cap_bytes = 0U;
 };
 
 struct AmrGeometryAssuranceResult {
@@ -71,6 +83,15 @@ struct AmrGeometryAssuranceResult {
   // True when this call ran the full proof; false when the cache was reused.
   bool revalidated = false;
 };
+
+// The cap the proof's communication is charged against: the MHD per-rank
+// budget for a magnetized run, otherwise zero (governor-only limit).
+[[nodiscard]] inline std::uint64_t geometryProofCommunicationCap(const core::SimulationConfig& config) {
+  return config.mhd.enabled
+      ? core::checkedMemoryBytesMultiply(config.mhd.performance.mhd_comm_budget_mib_per_rank,
+                                         1024ULL * 1024ULL, "MHD geometry proof cap")
+      : 0ULL;
+}
 
 // Owned by one runtime (one instance per runtime object). Not thread-safe;
 // call outside OpenMP regions, on every rank, at the same phase boundary.

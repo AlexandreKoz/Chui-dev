@@ -6,6 +6,7 @@
 
 #include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/core/time_integration.hpp"
 
 namespace {
 
@@ -243,9 +244,79 @@ void test_patch_commit_rejects_stale_gas_ghost_epoch() {
   assert(state.rowForGasCellId(7002).has_value());
 }
 
+// A sidecar host link is a local cell row: a patch may only take it away with
+// the particle that owns it, and an arriving particle names its host by
+// gas_cell_id.
+void test_migration_keeps_sidecar_host_links() {
+  SimulationState state;
+  seedPatchState(state);
+  state.resizeParticles(2);
+  state.particle_sidecar.particle_id[1] = 9002;
+  state.particle_sidecar.species_tag[1] = speciesTag(ParticleSpecies::kBlackHole);
+  state.particle_sidecar.owning_rank[1] = 0;
+  state.species.count_by_species = {0, 1, 0, 1, 0};
+  state.black_holes.resize(1);
+  state.black_holes.particle_index[0] = 1;
+  state.black_holes.host_cell_index[0] = rowForGasCell(state, 7001);
+  state.rebuildSpeciesIndex();
+
+  cosmosim::core::HierarchicalTimeBinScheduler scheduler(3);
+  scheduler.reset(2U, 0U, 0U);
+  const std::array<std::uint32_t, 1> hole{1};
+  const auto packed = state.packParticleMigrationRecords(hole, scheduler);
+  assert(packed.size() == 1U && packed[0].black_hole_fields.host_gas_cell_id == 7001U);
+
+  // The host's patch cannot leave while the particle stays.
+  AmrPatchMigrationCommit patch_commit;
+  patch_commit.world_rank = 0;
+  patch_commit.outbound_local_patch_indices = {0};
+  bool threw = false;
+  try {
+    state.commitAmrPatchMigration(patch_commit);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  assert(threw);
+  assert(state.cells.size() == 3U && state.black_holes.host_cell_index[0] == rowForGasCell(state, 7001));
+
+  // Leaving together: the departing particle's row is dropped, not rejected.
+  patch_commit.departing_particle_indices = {1};
+  state.commitAmrPatchMigration(patch_commit);
+  assert(state.cells.size() == 1U);
+  assert(state.black_holes.host_cell_index[0] == cosmosim::core::kInvalidGasCellRow);
+  cosmosim::core::ParticleMigrationCommit removal;
+  removal.world_rank = 0;
+  removal.outbound_local_indices = {1};
+  removal.preserve_gas_cell_state = true;
+  state.commitParticleMigration(removal);
+  assert(state.black_holes.size() == 0U);
+
+  // Arrival: a host that is not resident is refused without mutation; a
+  // resident one resolves to this rank's row.
+  cosmosim::core::ParticleMigrationCommit arrival;
+  arrival.world_rank = 0;
+  arrival.preserve_gas_cell_state = true;
+  arrival.inbound_records = packed;
+  arrival.inbound_records[0].owning_rank = 0;
+  threw = false;
+  try {
+    state.commitParticleMigration(arrival);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  assert(threw);
+  assert(state.particles.size() == 1U && state.black_holes.size() == 0U);
+  arrival.inbound_records[0].black_hole_fields.host_gas_cell_id = 8001;
+  state.commitParticleMigration(arrival);
+  assert(state.black_holes.size() == 1U);
+  assert(state.black_holes.host_cell_index[0] == rowForGasCell(state, 8001));
+  assert(state.validateOwnershipInvariants());
+}
+
 }  // namespace
 
 int main() {
+  test_migration_keeps_sidecar_host_links();
   test_patch_payload_carries_descriptor_and_gas_sidecars_atomically();
   test_patch_commit_rejects_stale_gas_ghost_epoch();
   return 0;

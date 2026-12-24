@@ -15,6 +15,7 @@
 
 #include "cosmosim/amr/amr_geometry_coverage.hpp"
 #include "cosmosim/core/checked_arithmetic.hpp"
+#include "cosmosim/parallel/distributed_memory.hpp"
 
 namespace cosmosim::workflows::internal {
 namespace {
@@ -56,6 +57,14 @@ std::size_t copyVerdict(std::array<char, k_verdict_capacity>& out, std::size_t u
   const std::size_t n = std::min(text.size(), out.size() - used);
   if (n != 0U) std::memcpy(out.data() + used, text.data(), n);
   return used + n;
+}
+
+void requireWithinCap(const AmrGeometryAssurancePolicy& policy, std::uint64_t bytes, std::string_view what) {
+  if (policy.communication_cap_bytes != 0U && bytes > policy.communication_cap_bytes) {
+    throw std::runtime_error("AMR geometry proof " + std::string(what) + " need " + std::to_string(bytes) +
+                             " bytes, above the communication cap of " +
+                             std::to_string(policy.communication_cap_bytes) + " bytes");
+  }
 }
 
 }  // namespace
@@ -113,7 +122,6 @@ AmrGeometryAssuranceResult AmrGeometryAssurance::assure(
   // Reservations are declared before the buffers they cover so the buffers
   // are destroyed (memory returned) before the lease is released.
   core::MemoryReservation scratch_reservation;
-  core::MemoryReservation gather_reservation;
   std::vector<amr::AmrPatchGeometryRecord> records;
   std::vector<amr::AmrSignedLatticeCorner> corners;
   std::uint64_t local_legacy_populated = 0U;
@@ -123,14 +131,16 @@ AmrGeometryAssuranceResult AmrGeometryAssurance::assure(
   // the agreement.
   std::string admission_label;
   std::string lattice_label;
-  std::string gather_label;
+  std::string route_label;
+  std::string share_label;
 
   // V1: local geometry admission.
   std::exception_ptr failure;
   try {
     admission_label = phaseLabel(phase, "AMR patch geometry admission");
     lattice_label = phaseLabel(phase, "AMR lattice representability");
-    gather_label = phaseLabel(phase, "AMR coverage gather admission");
+    route_label = phaseLabel(phase, "AMR coverage routing admission");
+    share_label = phaseLabel(phase, "AMR coverage elected-share comparison");
     if (!state.patches.isConsistent()) {
       throw std::runtime_error("AMR patch SoA lanes are inconsistent (lane sizes differ)");
     }
@@ -249,70 +259,143 @@ AmrGeometryAssuranceResult AmrGeometryAssurance::assure(
       mpi_context.allreduceSumUint64(static_cast<std::uint64_t>(corners.size()));
   const double global_volume = mpi_context.allreduceSumDouble(local_volume);
 
-  // V3: gather admission. Root holds the gathered bytes and their decoded
-  // copy; other ranks hold only their own (already reserved) residual.
-  const int root = 0;
-  const bool is_root = mpi_context.worldRank() == root;
+  // V3: route every residual corner to the rank elected to sum its point. No
+  // rank materializes the global measure.
+  const auto rank_count = static_cast<std::uint32_t>(mpi_context.worldSize());
+  const auto self = static_cast<std::uint32_t>(mpi_context.worldRank());
+  core::MemoryReservation route_reservation;
+  std::vector<std::vector<std::uint8_t>> outbound;
+  failure = nullptr;
+  if (rank_count > 1U) {
+    try {
+      std::vector<std::size_t> per_owner(rank_count, 0U);
+      for (const amr::AmrSignedLatticeCorner& corner : corners) {
+        ++per_owner[amr::amrCoverageElectedRank(corner.index, rank_count)];
+      }
+      const std::uint64_t route_bytes = static_cast<std::uint64_t>(core::checkedSizeAdd(
+          core::checkedSizeMultiply(corners.size(), sizeof(amr::AmrSignedLatticeCorner),
+                                    "AMR geometry proof routed corner bytes"),
+          core::checkedSizeMultiply(rank_count, sizeof(std::vector<std::uint8_t>) + sizeof(std::size_t),
+                                    "AMR geometry proof route table bytes"),
+          "AMR geometry proof route bytes"));
+      requireWithinCap(policy, route_bytes, "routed corner payloads");
+      if (memory_governor != nullptr) {
+        route_reservation = memory_governor->reserve(
+            core::MemoryClass::kCommunication, route_bytes, "hydro.amr.geometry_proof.route");
+        route_reservation.commit();
+      }
+      outbound.resize(rank_count);
+      for (std::uint32_t owner = 0U; owner < rank_count; ++owner) {
+        outbound[owner].reserve(per_owner[owner] * sizeof(amr::AmrSignedLatticeCorner));
+      }
+      for (const amr::AmrSignedLatticeCorner& corner : corners) {
+        auto& payload = outbound[amr::amrCoverageElectedRank(corner.index, rank_count)];
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(&corner);
+        payload.insert(payload.end(), bytes, bytes + sizeof(corner));
+      }
+      corners.clear();
+      corners.shrink_to_fit();
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    mpi_context.rethrowCollectivePreparationFailure(failure, route_label);
+  }
+
+  parallel::GovernedAlltoallResult inbound;
+  if (rank_count > 1U) {
+    parallel::GovernedAlltoallOptions options;
+    options.governor = memory_governor;
+    options.allow_cap_only = memory_governor == nullptr;
+    // The transport counts the send payload capacity itself.
+    options.communication_cap_bytes = policy.communication_cap_bytes != 0U ? policy.communication_cap_bytes
+        : (memory_governor == nullptr ? std::numeric_limits<std::uint64_t>::max() : 0U);
+    options.owner = "hydro.amr.geometry_proof.exchange";
+    inbound = parallel::exchangeGovernedAlltoallBytes(mpi_context, outbound, options);
+    outbound.clear();
+    outbound.shrink_to_fit();
+    route_reservation.release();
+  }
+
+  // V4: aggregate the elected share and compare it with the box measure.
+  core::MemoryReservation share_reservation;
+  std::array<amr::AmrTilingDefect, 4> samples{};
+  std::uint64_t local_defects = 0U;
   failure = nullptr;
   try {
-    if (memory_governor != nullptr && is_root && global_residual != 0U) {
-      const std::uint64_t bytes = static_cast<std::uint64_t>(core::checkedSizeMultiply(
-          core::checkedIntegralNarrow<std::size_t>(global_residual, "AMR geometry proof gathered corner count"),
-          2U * sizeof(amr::AmrSignedLatticeCorner), "AMR geometry proof gather bytes"));
-      gather_reservation = memory_governor->reserve(
-          core::MemoryClass::kCommunication, bytes, "hydro.amr.geometry_proof.root_gather");
-      gather_reservation.commit();
+    if (rank_count > 1U) {
+      std::size_t inbound_bytes = 0U;
+      for (std::size_t peer = 0U; peer < inbound.payloads.size(); ++peer) {
+        const std::size_t bytes = inbound.payloads[peer].size();
+        if (bytes % sizeof(amr::AmrSignedLatticeCorner) != 0U) {
+          throw std::runtime_error("AMR coverage routing delivered a truncated corner record");
+        }
+        inbound_bytes = core::checkedSizeAdd(inbound_bytes, bytes, "AMR geometry proof inbound bytes");
+      }
+      requireWithinCap(policy, 2U * static_cast<std::uint64_t>(inbound_bytes), "elected corner share");
+      if (memory_governor != nullptr && inbound_bytes != 0U) {
+        share_reservation = memory_governor->reserve(
+            core::MemoryClass::kCommunication, static_cast<std::uint64_t>(inbound_bytes),
+            "hydro.amr.geometry_proof.share");
+        share_reservation.commit();
+      }
+      corners.reserve(inbound_bytes / sizeof(amr::AmrSignedLatticeCorner));
+      corners.resize(inbound_bytes / sizeof(amr::AmrSignedLatticeCorner));
+      std::size_t at = 0U;
+      for (std::size_t peer = 0U; peer < inbound.payloads.size(); ++peer) {
+        const auto payload = inbound.payloads[peer];
+        if (payload.empty()) continue;
+        std::memcpy(reinterpret_cast<std::uint8_t*>(corners.data()) + at, payload.data(), payload.size());
+        at += payload.size();
+      }
+      amr::aggregateAmrSignedCorners(corners);
     }
+    local_defects = amr::findAmrTilingShareDefects(lattice, corners, self, rank_count, samples);
   } catch (...) {
     failure = std::current_exception();
   }
-  mpi_context.rethrowCollectivePreparationFailure(failure, gather_label);
-
-  // C5: bounded gather of the residual measure.
-  const std::span<const std::uint8_t> local_bytes(
-      reinterpret_cast<const std::uint8_t*>(corners.data()), corners.size() * sizeof(amr::AmrSignedLatticeCorner));
-  std::vector<std::uint8_t> gathered = mpi_context.gatherBytesToRoot(local_bytes, root);
-
-  // Root: exact verdict. Any root-side failure becomes the verdict text so the
-  // broadcast below always happens (no rank is left blocked). Pass 18C1
-  // (R18-01): the verdict lives in a fixed buffer and every handler only
-  // copies into it (noexcept), so no allocation failure in a handler can
-  // skip the broadcast.
-  std::array<char, k_verdict_capacity> verdict_buffer{};
-  std::size_t verdict_size = 0U;
-  if (is_root) {
-    try {
-      if (gathered.size() % sizeof(amr::AmrSignedLatticeCorner) != 0U) {
-        throw std::runtime_error("AMR coverage gather returned a truncated corner record");
-      }
-      corners.resize(gathered.size() / sizeof(amr::AmrSignedLatticeCorner));
-      if (!gathered.empty()) std::memcpy(corners.data(), gathered.data(), gathered.size());
-      gathered.clear();
-      gathered.shrink_to_fit();
-      amr::aggregateAmrSignedCorners(corners);
-      const amr::AmrTilingVerdict verdict =
-          amr::verifyAmrExactTiling(lattice, corners, static_cast<long double>(global_volume));
-      if (!verdict.exact_tiling) {
-        verdict_size = copyVerdict(verdict_buffer, 0U, verdict.diagnostic.empty()
-            ? std::string_view("AMR coverage proof rejected the tiling") : std::string_view(verdict.diagnostic));
-      }
-    } catch (const std::exception& error) {
-      verdict_size = copyVerdict(verdict_buffer, 0U, "AMR coverage proof failed on the root rank: ");
-      verdict_size = copyVerdict(verdict_buffer, verdict_size, error.what());
-    } catch (...) {
-      verdict_size = copyVerdict(verdict_buffer, 0U,
-                                 "AMR coverage proof failed on the root rank with a non-standard exception");
-    }
-  }
-  gathered.clear();
+  mpi_context.rethrowCollectivePreparationFailure(failure, share_label);
+  inbound = {};
   corners.clear();
   corners.shrink_to_fit();
+  share_reservation.release();
 
-  // C6: identical verdict on every rank.
-  const std::vector<std::uint8_t> verdict_bytes = mpi_context.broadcastBytesFromRoot(
-      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(verdict_buffer.data()), verdict_size),
-      root);
-  if (!verdict_bytes.empty()) {
+  // C5/C6: the same verdict on every rank. Only a rejected tiling gathers its
+  // bounded samples (at most four per rank).
+  const std::uint64_t global_defects = mpi_context.allreduceSumUint64(local_defects);
+  if (global_defects != 0U) {
+    const int root = 0;
+    const auto listed = static_cast<std::size_t>(std::min<std::uint64_t>(local_defects, samples.size()));
+    std::vector<std::uint8_t> gathered = mpi_context.gatherBytesToRoot(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(samples.data()),
+                                      listed * sizeof(amr::AmrTilingDefect)),
+        root);
+    // Root-side failures become the verdict text so the broadcast below always
+    // happens. Pass 18C1 (R18-01): the verdict lives in a fixed buffer and
+    // every handler only copies into it (noexcept).
+    std::array<char, k_verdict_capacity> verdict_buffer{};
+    std::size_t verdict_size = 0U;
+    if (mpi_context.worldRank() == root) {
+      try {
+        std::vector<amr::AmrTilingDefect> all(gathered.size() / sizeof(amr::AmrTilingDefect));
+        if (!all.empty()) std::memcpy(all.data(), gathered.data(), all.size() * sizeof(amr::AmrTilingDefect));
+        std::sort(all.begin(), all.end(), [](const amr::AmrTilingDefect& a, const amr::AmrTilingDefect& b) {
+          return a.index < b.index;
+        });
+        all.resize(std::min<std::size_t>(all.size(), 4U));
+        const std::string text = amr::describeAmrTilingDefects(
+            lattice, all, global_defects, static_cast<long double>(global_volume));
+        verdict_size = copyVerdict(verdict_buffer, 0U, text);
+      } catch (const std::exception& error) {
+        verdict_size = copyVerdict(verdict_buffer, 0U, "AMR coverage proof failed on the root rank: ");
+        verdict_size = copyVerdict(verdict_buffer, verdict_size, error.what());
+      } catch (...) {
+        verdict_size = copyVerdict(verdict_buffer, 0U,
+                                   "AMR coverage proof failed on the root rank with a non-standard exception");
+      }
+    }
+    const std::vector<std::uint8_t> verdict_bytes = mpi_context.broadcastBytesFromRoot(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(verdict_buffer.data()), verdict_size),
+        root);
     throw std::runtime_error(
         std::string(phase) + ": " + std::string(verdict_bytes.begin(), verdict_bytes.end()));
   }

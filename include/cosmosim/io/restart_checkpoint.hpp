@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <span>
@@ -11,6 +12,7 @@
 #include "cosmosim/core/provenance.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/time_integration.hpp"
+#include "cosmosim/io/restart_set.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 
 namespace cosmosim::core { class MemoryGovernor; struct FrozenConfig; }
@@ -75,6 +77,9 @@ struct RestartReadPolicy {
   // consistent with the restart's own global metadata and throws on
   // mismatch rather than silently truncating.
   bool enforce_dimension_consistency = true;
+  // Pass 20C: refuse a member of a set that was never accepted. False is for
+  // inspecting an incomplete set; such a read must not be resumed from.
+  bool require_accepted_set = true;
 };
 
 // Gate-5 physical readback ownership: preflight dimensions checked BEFORE any
@@ -281,6 +286,10 @@ struct RestartReadResult {
   // Transient read receipt, set only after completeness and payload verification.
   // Not an on-disk schema field; synthetic embedding payloads default to false.
   bool payload_integrity_verified = false;
+  // Pass 20C: set for a member of an accepted distributed checkpoint set
+  // (cosmosim/io/restart_set.hpp). Empty for serial files and for files
+  // written before the set contract.
+  std::optional<RestartSetReceipt> restart_set;
 };
 
 // Exact admission or constrained treepm_normalized_defaults_v2 migration.
@@ -326,6 +335,11 @@ struct RestartVerificationResult {
     const std::filesystem::path& input_path,
     const RestartWritePayload& expected,
     const RestartVerificationPolicy& policy = {});
+
+// The set declaration of a checkpoint file without reading its payload; empty
+// for a file outside the set contract. Throws if the file cannot be read.
+[[nodiscard]] std::optional<RestartSetDeclaration> inspectRestartSetDeclaration(
+    const std::filesystem::path& input_path);
 
 [[nodiscard]] RestartReadResult readRestartCheckpointHdf5(
     const std::filesystem::path& input_path,

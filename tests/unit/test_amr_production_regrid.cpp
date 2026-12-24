@@ -19,7 +19,10 @@
 //     inflow uses exactly the remote fractions, and a fine-side mirrored
 //     transfer onto a REMOTE coarse cell becomes an outbound correction equal
 //     and opposite to the local change (zero net lane change across ranks).
+//  6. Black-hole and tracer host rows follow the cells through refine and
+//     derefine (ADR-SIDECAR-HOST-001).
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -28,6 +31,7 @@
 #include <vector>
 
 #include "cosmosim/amr/amr_production_regrid.hpp"
+#include "cosmosim/amr/amr_sidecar_host_remap.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
@@ -217,6 +221,113 @@ void testRankStripedWindowsAreDisjoint() {
   CHUI_REQUIRE(w3.first_patch_id == 101U + 3U * 16U && w3.first_gas_cell_id == 5001U + 3U * 512U);
 }
 
+// Root patches A = [0,1)^3 (refined and derefined) and B = [1,2)x[0,1)^2, with
+// hosted black holes and tracers in both and one hostless tracer.
+core::SimulationState makeHostedState() {
+  core::SimulationState state = makeRootState(false);
+  state.gas_composition = {};
+  state.resizeCells(16U);
+  state.resizePatches(2U);
+  const amr::PatchDescriptor b{.patch_id = 2U, .parent_patch_id = 0U, .level = 0U, .morton_key = 2U,
+                               .origin_comov = {1.0, 0.0, 0.0}, .extent_comov = {1.0, 1.0, 1.0},
+                               .cell_dims = {2U, 2U, 2U}};
+  amr::writePatchDescriptorToStateRow(state, 1U, b);
+  state.patches.first_cell[1] = 8U;
+  state.patches.cell_count[1] = 8U;
+  std::vector<core::GasCellIdentityRecord> records;
+  for (std::uint32_t row = 0; row < 16U; ++row) {
+    if (row >= 8U) {
+      state.cells.center_x_comoving[row] = 1.25 + 0.5 * static_cast<double>(row % 2U);
+      state.cells.center_y_comoving[row] = 0.25 + 0.5 * static_cast<double>((row / 2U) % 2U);
+      state.cells.center_z_comoving[row] = 0.25 + 0.5 * static_cast<double>((row - 8U) / 4U);
+      state.cells.patch_index[row] = 1U;
+      state.cells.mass_code[row] = 0.125;
+      state.gas_cells.gas_cell_id[row] = 100U + row;
+      state.gas_cells.density_code[row] = 1.0;
+      state.gas_cells.pressure_code[row] = 1.0;
+      state.gas_cells.internal_energy_code[row] = 1.0 / (k_gamma - 1.0);
+      state.gas_cells.sound_speed_code[row] = std::sqrt(k_gamma);
+    }
+    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + row, .parent_particle_id = std::nullopt,
+        .owning_patch_id = row < 8U ? 1U : 2U, .local_cell_row = row % 8U});
+  }
+  for (std::uint32_t row = 0; row < 16U; ++row) records[row].local_cell_row = row;
+  state.gas_cell_identity.assign(std::move(records));
+
+  // Black holes: in B (kept), in A inside its host, in A outside its host.
+  // Tracers: in A inside its host, hostless.
+  const std::array<std::array<double, 3>, 5> position{{
+      {1.6, 0.6, 0.6}, {0.4, 0.1, 0.3}, {0.9, 0.1, 0.1}, {0.6, 0.6, 0.9}, {0.2, 0.2, 0.2}}};
+  state.resizeParticles(5U);
+  for (std::uint32_t i = 0; i < 5U; ++i) {
+    state.particles.position_x_comoving[i] = position[i][0];
+    state.particles.position_y_comoving[i] = position[i][1];
+    state.particles.position_z_comoving[i] = position[i][2];
+    state.particles.mass_code[i] = 1.0;
+    state.particle_sidecar.particle_id[i] = 900U + i;
+    state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(
+        i < 3U ? core::ParticleSpecies::kBlackHole : core::ParticleSpecies::kTracer);
+  }
+  state.species.count_by_species = {};
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kBlackHole)] = 3U;
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kTracer)] = 2U;
+  state.black_holes.resize(3U);
+  state.tracers.resize(2U);
+  const std::array<std::uint32_t, 3> hole_hosts{15U, 0U, 0U};  // B's last cell; A's cell 0
+  for (std::uint32_t b_row = 0; b_row < 3U; ++b_row) {
+    state.black_holes.particle_index[b_row] = b_row;
+    state.black_holes.host_cell_index[b_row] = hole_hosts[b_row];
+  }
+  state.tracers.particle_index[0] = 3U;
+  state.tracers.host_cell_index[0] = 7U;  // A's cell (1,1,1)
+  state.tracers.particle_index[1] = 4U;
+  state.tracers.host_cell_index[1] = core::kInvalidGasCellRow;
+  state.rebuildSpeciesIndex();
+  return state;
+}
+
+bool hostCentreIs(const core::SimulationState& state, std::uint32_t row, double x, double y, double z) {
+  return row < state.cells.size() && close(state.cells.center_x_comoving[row], x, 1.0e-12) &&
+      close(state.cells.center_y_comoving[row], y, 1.0e-12) && close(state.cells.center_z_comoving[row], z, 1.0e-12);
+}
+
+void testRegridMovesSidecarHostLinks() {
+  core::SimulationState state = makeHostedState();
+  CHUI_REQUIRE(state.validateOwnershipInvariants());
+  const amr::PatchDescriptor a = amr::patchDescriptorFromStateRow(state, 0U);
+
+  // A replacement topology that covers nothing is refused without mutation.
+  bool refused = false;
+  try {
+    (void)amr::planSidecarHostRemap(state, core::SimulationState{});
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused && state.black_holes.host_cell_index[0] == 15U);
+
+  core::MemoryGovernor governor;
+  (void)amr::refineProductionPatchInSimulationState(state, a, regridOptions(state, governor));
+  CHUI_REQUIRE(state.cells.size() == 72U);
+  const auto& holes = state.black_holes.host_cell_index;
+  // The host in the untouched patch keeps its identity although its row moved.
+  CHUI_REQUIRE(holes[0] != 15U && state.gas_cells.gas_cell_id[holes[0]] == 115U);
+  // A split host: the child holding the particle, else the nearest child.
+  CHUI_REQUIRE(hostCentreIs(state, holes[1], 0.375, 0.125, 0.375));
+  CHUI_REQUIRE(hostCentreIs(state, holes[2], 0.375, 0.125, 0.125));
+  CHUI_REQUIRE(hostCentreIs(state, state.tracers.host_cell_index[0], 0.625, 0.625, 0.875));
+  CHUI_REQUIRE(state.tracers.host_cell_index[1] == core::kInvalidGasCellRow);
+  CHUI_REQUIRE(state.validateOwnershipInvariants());
+
+  core::MemoryGovernor second;
+  (void)amr::derefineProductionPatchInSimulationState(state, a, regridOptions(state, second));
+  CHUI_REQUIRE(state.cells.size() == 16U);
+  CHUI_REQUIRE(state.gas_cells.gas_cell_id[holes[0]] == 115U);
+  CHUI_REQUIRE(hostCentreIs(state, holes[1], 0.25, 0.25, 0.25));
+  CHUI_REQUIRE(hostCentreIs(state, holes[2], 0.25, 0.25, 0.25));
+  CHUI_REQUIRE(hostCentreIs(state, state.tracers.host_cell_index[0], 0.75, 0.75, 0.75));
+  CHUI_REQUIRE(state.tracers.host_cell_index[1] == core::kInvalidGasCellRow);
+}
+
 // Minimal two-cell geometry with one imported ghost (slot 0) beyond cell 1.
 hy::HydroPatchGeometry twoCellGeometry(hy::HydroFluxRegisterFaceRole role, std::uint64_t coarse_id) {
   hy::HydroPatchGeometry g;
@@ -398,6 +509,7 @@ int main() {
   testMemoryRefusalLeavesStateUntouched();
   testBalanceAndMaxLevel();
   testRankStripedWindowsAreDisjoint();
+  testRegridMovesSidecarHostLinks();
   testDistributedCompositionAccumulator();
   return 0;
 }

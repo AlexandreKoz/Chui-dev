@@ -3,6 +3,8 @@
 #include "cosmosim/workflows/output_restart_runtime.hpp"
 
 namespace cosmosim::core {
+class HierarchicalTimeBinScheduler;
+struct IntegratorState;
 class ProfilerSession;
 struct FrozenConfig;
 struct SimulationConfig;
@@ -27,5 +29,23 @@ void validateRestartResumeTopologyOrThrow(
     const core::SimulationConfig& config,
     const core::FrozenConfig& frozen_config,
     const parallel::MpiContext& mpi_context);
+
+// The production output path of one boundary (science snapshot and/or restart
+// checkpoint), callable by integration tests without a stage view. Collective.
+// `snapshot_interval_steps` is the step cadence the checkpoint persists.
+bool writeRuntimeOutputs(
+    const core::FrozenConfig& frozen_config,
+    const core::SimulationState& state,
+    const core::IntegratorState& integrator_state,
+    const core::HierarchicalTimeBinScheduler& scheduler,
+    const core::HierarchicalTimeBinScheduler& gas_cell_scheduler,
+    const workflows::GravityRestartStateProvider& gravity_state,
+    const workflows::AnalysisRuntime& analysis_state,
+    const workflows::RuntimeServices& services,
+    ReferenceWorkflowReport& report,
+    core::ProfilerSession& profiler,
+    bool snapshot_due,
+    bool checkpoint_due,
+    std::uint64_t snapshot_interval_steps);
 
 }  // namespace cosmosim::workflows::internal

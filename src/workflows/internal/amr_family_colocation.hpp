@@ -22,4 +22,12 @@ namespace cosmosim::workflows::internal {
     int world_rank,
     parallel::RuntimeRebalancePlan& plan);
 
+// Rewrites `plan` so that every local black-hole/tracer particle with a host
+// gas cell goes where that cell's patch goes (host_cell_index is a local row).
+// Local: throws on a host or particle row outside `state`.
+void enforceSidecarHostColocation(
+    const core::SimulationState& state,
+    int world_rank,
+    parallel::RuntimeRebalancePlan& plan);
+
 }  // namespace cosmosim::workflows::internal

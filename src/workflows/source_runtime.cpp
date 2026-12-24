@@ -2274,6 +2274,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
       geometry_policy.periodic = m_hydro_boundary == core::BoundaryCondition::kPeriodic;
       geometry_policy.periodic_box_extent_comoving = geometry_policy.periodic
           ? m_box_extent_comoving : std::array<double, 3>{0.0, 0.0, 0.0};
+      geometry_policy.communication_cap_bytes = internal::geometryProofCommunicationCap(m_full_config);
       (void)m_geometry_assurance.assure(
           context.state, m_mpi_context, m_memory_governor, geometry_policy,
           "source-stage AMR leaf-tiling proof (pre-hydro)");

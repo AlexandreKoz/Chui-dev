@@ -225,60 +225,73 @@ long double amrPatchLatticeVolume(const AmrCoverageLattice& lattice, const AmrPa
   return volume;
 }
 
-AmrTilingVerdict verifyAmrExactTiling(
+std::uint32_t amrCoverageElectedRank(
+    const std::array<std::int64_t, 3>& index, std::uint32_t rank_count) noexcept {
+  if (rank_count <= 1U) return 0U;
+  std::uint64_t mixed = 0x9E3779B97F4A7C15ULL;
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    mixed ^= static_cast<std::uint64_t>(index[axis]) + 0x9E3779B97F4A7C15ULL + (mixed << 6U) + (mixed >> 2U);
+    mixed *= 0xBF58476D1CE4E5B9ULL;
+    mixed ^= mixed >> 31U;
+  }
+  return static_cast<std::uint32_t>(mixed % rank_count);
+}
+
+std::uint64_t findAmrTilingShareDefects(
     const AmrCoverageLattice& lattice,
-    std::span<const AmrSignedLatticeCorner> aggregated,
-    long double summed_lattice_volume) {
-  std::array<AmrSignedLatticeCorner, 8> expected{};
+    std::span<const AmrSignedLatticeCorner> aggregated_share,
+    std::uint32_t elected_rank,
+    std::uint32_t rank_count,
+    std::span<AmrTilingDefect> samples) {
+  std::array<AmrSignedLatticeCorner, 8> box{};
+  std::size_t box_points = 0U;
   for (unsigned mask = 0U; mask < 8U; ++mask) {
     unsigned upper_axes = 0U;
+    AmrSignedLatticeCorner corner;
     for (std::size_t axis = 0; axis < 3U; ++axis) {
       const bool upper = (mask & (1U << axis)) != 0U;
-      expected[mask].index[axis] = upper ? lattice.cells[axis] : 0;
+      corner.index[axis] = upper ? lattice.cells[axis] : 0;
       upper_axes += upper ? 1U : 0U;
     }
-    expected[mask].weight = (upper_axes % 2U) == 0U ? 1 : -1;
+    corner.weight = (upper_axes % 2U) == 0U ? 1 : -1;
+    if (amrCoverageElectedRank(corner.index, rank_count) == elected_rank) box[box_points++] = corner;
   }
+  const std::span<AmrSignedLatticeCorner> expected(box.data(), box_points);
   std::sort(expected.begin(), expected.end(), cornerLess);
-  if (!std::is_sorted(aggregated.begin(), aggregated.end(), cornerLess)) {
-    throw std::logic_error("verifyAmrExactTiling requires an aggregated (sorted) corner measure");
+  if (!std::is_sorted(aggregated_share.begin(), aggregated_share.end(), cornerLess)) {
+    throw std::logic_error("AMR coverage proof requires an aggregated (sorted) corner measure");
   }
 
-  struct Residual {
-    std::array<std::int64_t, 3> index;
-    std::int64_t observed;
-    std::int64_t expected;
-  };
-  std::vector<Residual> samples;
-  std::uint64_t residual = 0U;
+  std::uint64_t defects = 0U;
   const auto note = [&](const std::array<std::int64_t, 3>& index, std::int64_t observed, std::int64_t wanted) {
-    ++residual;
-    if (samples.size() < 4U) samples.push_back(Residual{index, observed, wanted});
+    if (defects < samples.size()) samples[static_cast<std::size_t>(defects)] = AmrTilingDefect{index, observed, wanted};
+    ++defects;
   };
   std::size_t a = 0U;
   std::size_t e = 0U;
-  while (a < aggregated.size() || e < expected.size()) {
-    if (e == expected.size() || (a < aggregated.size() && cornerLess(aggregated[a], expected[e]))) {
-      note(aggregated[a].index, aggregated[a].weight, 0);
+  while (a < aggregated_share.size() || e < expected.size()) {
+    if (e == expected.size() || (a < aggregated_share.size() && cornerLess(aggregated_share[a], expected[e]))) {
+      note(aggregated_share[a].index, aggregated_share[a].weight, 0);
       ++a;
-    } else if (a == aggregated.size() || cornerLess(expected[e], aggregated[a])) {
+    } else if (a == aggregated_share.size() || cornerLess(expected[e], aggregated_share[a])) {
       note(expected[e].index, 0, expected[e].weight);
       ++e;
     } else {
-      if (aggregated[a].weight != expected[e].weight) {
-        note(aggregated[a].index, aggregated[a].weight, expected[e].weight);
+      if (aggregated_share[a].weight != expected[e].weight) {
+        note(aggregated_share[a].index, aggregated_share[a].weight, expected[e].weight);
       }
       ++a;
       ++e;
     }
   }
+  return defects;
+}
 
-  AmrTilingVerdict verdict;
-  verdict.residual_points = residual;
-  verdict.exact_tiling = residual == 0U;
-  if (verdict.exact_tiling) {
-    return verdict;
-  }
+std::string describeAmrTilingDefects(
+    const AmrCoverageLattice& lattice,
+    std::span<const AmrTilingDefect> samples,
+    std::uint64_t defect_points,
+    long double summed_lattice_volume) {
   const long double box_volume = static_cast<long double>(lattice.cells[0]) *
       static_cast<long double>(lattice.cells[1]) * static_cast<long double>(lattice.cells[2]);
   const long double relative = (summed_lattice_volume - box_volume) / box_volume;
@@ -292,15 +305,31 @@ AmrTilingVerdict verifyAmrExactTiling(
                      "(summed volume equals the bounding box; a volume check alone would accept this)";
   }
   std::string text = "AMR leaf tiling is not an exact cover of its bounding box: " + classification + "; " +
-      std::to_string(residual) + " lattice point(s) carry a coverage-measure residual, e.g.";
-  for (const Residual& sample : samples) {
+      std::to_string(defect_points) + " lattice point(s) carry a coverage-measure residual, e.g.";
+  for (const AmrTilingDefect& sample : samples) {
     text += " (" + formatDouble(lattice.lower_comoving[0] + static_cast<double>(sample.index[0]) * lattice.unit_comoving[0]) +
         ", " + formatDouble(lattice.lower_comoving[1] + static_cast<double>(sample.index[1]) * lattice.unit_comoving[1]) +
         ", " + formatDouble(lattice.lower_comoving[2] + static_cast<double>(sample.index[2]) * lattice.unit_comoving[2]) +
         ") net " + std::to_string(sample.observed) + " expected " + std::to_string(sample.expected) + ";";
   }
   text += " production AMR hydro supports only a rectangular, hole-free, non-overlapping leaf tiling";
-  verdict.diagnostic = std::move(text);
+  return text;
+}
+
+AmrTilingVerdict verifyAmrExactTiling(
+    const AmrCoverageLattice& lattice,
+    std::span<const AmrSignedLatticeCorner> aggregated,
+    long double summed_lattice_volume) {
+  std::array<AmrTilingDefect, 4> samples{};
+  AmrTilingVerdict verdict;
+  verdict.residual_points = findAmrTilingShareDefects(lattice, aggregated, 0U, 1U, samples);
+  verdict.exact_tiling = verdict.residual_points == 0U;
+  if (!verdict.exact_tiling) {
+    const auto listed = static_cast<std::size_t>(std::min<std::uint64_t>(verdict.residual_points, samples.size()));
+    verdict.diagnostic = describeAmrTilingDefects(
+        lattice, std::span<const AmrTilingDefect>(samples.data(), listed), verdict.residual_points,
+        summed_lattice_volume);
+  }
   return verdict;
 }
 

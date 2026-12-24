@@ -7,6 +7,7 @@
 #include <exception>
 #include <stdexcept>
 
+#include "cosmosim/amr/amr_sidecar_host_remap.hpp"
 #include "cosmosim/core/adaptive_resource_control.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "parallel/internal/distributed_memory_support.hpp"
@@ -41,6 +42,8 @@ void RegridPreImage::capture(const core::SimulationState& state, core::MemoryGov
   m_pending_flux_registers = state.pending_flux_registers;
   m_amr_temporal_boundary_history = state.amr_temporal_boundary_history;
   m_radiation = state.radiation;
+  m_black_hole_hosts = state.black_holes.host_cell_index;
+  m_tracer_hosts = state.tracers.host_cell_index;
   m_armed = true;
 }
 
@@ -55,6 +58,8 @@ void RegridPreImage::restoreLanes(core::SimulationState& state) {
   state.pending_flux_registers = std::move(m_pending_flux_registers);
   state.amr_temporal_boundary_history = std::move(m_amr_temporal_boundary_history);
   state.radiation = std::move(m_radiation);
+  state.black_holes.host_cell_index = std::move(m_black_hole_hosts);
+  state.tracers.host_cell_index = std::move(m_tracer_hosts);
   state.bumpCellIndexGeneration();
   m_armed = false;
 }
@@ -70,6 +75,8 @@ void RegridPreImage::release() noexcept {
   m_pending_flux_registers = core::PendingFluxRegisterStore{};
   m_amr_temporal_boundary_history = core::AmrTemporalBoundaryHistoryStore{};
   m_radiation = core::RadiationMomentSoa{};
+  m_black_hole_hosts = {};
+  m_tracer_hosts = {};
   m_armed = false;
   m_reservation.release();
 }
@@ -261,6 +268,8 @@ void runCandidateRegridTransaction(
   // prepared controller block.
   core::MemoryReservation clone_lease;
   core::MemoryReservation controller_lease;
+  core::MemoryReservation host_lease;  // outlives the remap it admits
+  amr::SidecarHostRemap host_remap;
   std::optional<core::PreparedBaselineCommit> publication;
   std::optional<core::SimulationState> candidate;
   std::optional<core::ModuleSidecarRegistry::PreparedBlock> controller_block;
@@ -315,6 +324,17 @@ void runCandidateRegridTransaction(
       std::uint64_t old_controller = 0U;
       std::uint64_t new_controller = 0U;
       std::uint64_t publish_structure = 0U;
+      // The candidate holds no particles: black-hole/tracer host rows are
+      // planned here, against its final cells, and published with them.
+      if (topology_work) {
+        if (const std::uint64_t bytes = amr::sidecarHostRemapScratchBytes(state);
+            bytes != 0U && governor != nullptr) {
+          host_lease = governor->reserve(core::MemoryClass::kPhaseResident, bytes,
+                                         "hydro.amr_regrid.sidecar_host_remap");
+          host_lease.commit();
+        }
+        host_remap = amr::planSidecarHostRemap(state, *candidate);
+      }
       if (!controller_name.empty()) {
         // Pass 18C1 (R18-02): every controller-stage byte is admitted BEFORE
         // it is allocated, and the live registry is never grown before the
@@ -395,7 +415,10 @@ void runCandidateRegridTransaction(
     // Every rank has accepted. These moves dispose of the old lanes and the
     // old registry table before their charge is retired. No callback,
     // allocation, collective or fallible operation occurs here.
-    if (topology_work) state.publishAmrRegridCandidate(std::move(*candidate));
+    if (topology_work) {
+      state.publishAmrRegridCandidate(std::move(*candidate));
+      amr::publishSidecarHostRemap(state, host_remap);
+    }
     if (controller_block) state.sidecars.publish(*controller_block);
     controller_block.reset();
     candidate.reset();

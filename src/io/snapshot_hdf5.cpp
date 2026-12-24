@@ -2073,7 +2073,12 @@ void writeScienceSnapshotHdf5(
       extra_staging_bytes_per_row = (6U + physics::k_chemical_element_count) * sizeof(double);
     }
     const std::uint64_t staging_bytes_per_row = k_base_staging_bytes_per_row + extra_staging_bytes_per_row;
-    std::size_t staging_rows = std::min(policy.chunk_particle_count, row_count);
+    // MP08: at most 8 MiB of chunk staging per rank, whatever the row width
+    // (composition lanes and star sidecars widen a row well past the base).
+    constexpr std::uint64_t k_max_chunk_staging_bytes = 8ULL * 1024ULL * 1024ULL;
+    std::size_t staging_rows = std::min(
+        {policy.chunk_particle_count, row_count,
+         static_cast<std::size_t>(std::max<std::uint64_t>(1U, k_max_chunk_staging_bytes / staging_bytes_per_row))});
     core::MemoryReservation section_staging_lease;
     if (payload.memory_governor != nullptr && staging_rows != 0U) {
       for (;;) {

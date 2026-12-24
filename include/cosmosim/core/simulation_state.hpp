@@ -1115,6 +1115,10 @@ struct AmrPatchMigrationCommit {
   std::uint64_t expected_ghost_hydro_epoch = 0;
   std::vector<std::uint32_t> outbound_local_patch_indices;
   std::vector<std::uint32_t> stale_local_ghost_patch_indices;
+  // Particle rows that the same migration removes after this patch commit.
+  // Their host links leave with them, so a host cell departing here is not an
+  // error; every other hosted particle must keep its host cell.
+  std::vector<std::uint32_t> departing_particle_indices;
   std::vector<AmrPatchMigrationRecord> inbound_records;
   std::vector<GasCellStaleGhostRecord> stale_local_ghost_records;
 };
@@ -1144,8 +1148,12 @@ struct StarParticleMigrationFields {
   std::array<double, 3> stellar_feedback_energy_channel_cumulative_erg{};
 };
 
+// A sidecar's host_cell_index is a rank-local dense gas-cell row and is never
+// carried across ranks. Migration carries the host's stable gas_cell_id (0:
+// hostless) and the destination resolves it to its own row; the host cell
+// must be resident on the destination rank.
 struct BlackHoleParticleMigrationFields {
-  std::uint32_t host_cell_index = kInvalidGasCellRow;
+  std::uint64_t host_gas_cell_id = 0;
   double subgrid_mass_code = 0.0;
   double accretion_rate_code = 0.0;
   double feedback_energy_code = 0.0;
@@ -1159,7 +1167,7 @@ struct BlackHoleParticleMigrationFields {
 struct TracerParticleMigrationFields {
   std::uint64_t parent_particle_id = 0;
   std::uint64_t injection_step = 0;
-  std::uint32_t host_cell_index = kInvalidGasCellRow;
+  std::uint64_t host_gas_cell_id = 0;  // see BlackHoleParticleMigrationFields
   double mass_fraction_of_host = 0.0;
   double last_host_mass_code = 0.0;
   double cumulative_exchanged_mass_code = 0.0;
@@ -1218,6 +1226,13 @@ struct ParticleMigrationCommit {
   // gas_cell_id/patch_id. In that mode particle migration must not infer gas
   // authority from optional parent_particle_id compatibility mirrors.
   bool preserve_gas_cell_state = false;
+  // Pass 20B: one migration may be applied to a private candidate in bounded
+  // batches. Every batch carries the softening-sidecar expectation of the
+  // pre-transaction state (unset: derived from the current state, as before),
+  // and only the final batch advances the particle identity/index generations,
+  // so a batched application stamps the same single epoch as one commit.
+  std::optional<bool> destination_softening_expectation;
+  bool advance_particle_generations = true;
 };
 
 struct ParticleIdValidationResult {
@@ -1406,6 +1421,13 @@ class SimulationState {
       std::span<const std::uint32_t> local_patch_indices,
       std::uint64_t ghost_hydro_epoch = 0) const;
   void commitAmrPatchMigration(const AmrPatchMigrationCommit& commit);
+  // Pass 20B: one authoritative row in migration form (the exact fields the
+  // patch packer emits), for bounded streaming producers. The caller checks
+  // the dense identity map once per operation
+  // (requireGasCellIdentityMapCoversDenseRows).
+  [[nodiscard]] AmrPatchMigrationFields amrPatchMigrationFieldsForRow(std::uint32_t patch_index) const;
+  [[nodiscard]] GasCellMigrationFields gasCellMigrationFieldsForRow(
+      std::uint32_t row, std::uint64_t ghost_hydro_epoch = 0) const;
   // Isolated leaf-regrid lanes. Particle authority and unrelated module
   // state stay in the original owner during candidate construction.
   [[nodiscard]] SimulationState copyAmrRegridCandidate() const;
@@ -1470,6 +1492,26 @@ class SimulationState {
   std::uint64_t m_gas_thermodynamic_mutation_epoch = 0;
   std::uint64_t m_gas_thermodynamic_refresh_epoch = 0;
   mutable ParticleIdentityValidationCertificate m_particle_identity_validation_certificate{};
+};
+
+// Pass 20B: O(1)-per-particle producer of migration records for bounded
+// streaming migration. The gas identity check and the species/module sidecar
+// indexes are built once; record() then does not rewalk the state. The state
+// and scheduler must not change while the source lives. Gas-cell fields are
+// not produced: magnetized migration moves cells only with their AMR patch.
+class ParticleMigrationSource {
+ public:
+  ParticleMigrationSource(const SimulationState& state, const HierarchicalTimeBinScheduler& scheduler);
+  ~ParticleMigrationSource();
+  ParticleMigrationSource(const ParticleMigrationSource&) = delete;
+  ParticleMigrationSource& operator=(const ParticleMigrationSource&) = delete;
+  [[nodiscard]] ParticleMigrationRecord record(std::uint32_t local_index) const;
+  // Retained index bytes for admission before construction.
+  [[nodiscard]] static std::uint64_t indexBytes(const SimulationState& state);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
 };
 
 template <typename T>

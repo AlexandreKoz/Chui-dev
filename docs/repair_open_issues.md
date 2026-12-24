@@ -1,3 +1,31 @@
+## 2026-12-24 — AMR derefinement and tracer host mass (OPEN)
+
+- **OPEN.** A production run stops after a derefinement: `gas KDK fresh-force cell index is outside the active slot
+  map` (`src/workflows/gravity_runtime.cpp`). Reproduced on two one-cell patches with gas only, with and without the
+  host-link change: one refined patch and light children fails, the same state with derefinement disabled runs.
+  Derefinement is therefore tested at the AMR level only.
+- **OPEN (model decision).** `TracerModel` sets tracer mass to `mass_fraction_of_host` times the host mass, so a split
+  or merged host would change it. No workflow calls that update today.
+
+## 2026-12-23 — black-hole/tracer host links in migration (FIXED; related items OPEN)
+
+Fixed: rebalance (magnetized and unmagnetized) and startup placement refused any run whose black holes or tracers had
+a host cell and more than one rank. See ADR-SIDECAR-HOST-001. Evidence: all-field cases of
+`integration_magnetized_migration_streaming_mpi` (np2/4) and `integration_amr_patch_migration`.
+
+- **FIXED 2026-12-24.** AMR regrid replaced the gas-cell rows without remapping the host links (reproduced: feedback
+  heated the wrong patch).
+- **OPEN (minor).** `commitGasCellMigration` still refuses to remove the host of a departing particle (no runtime caller).
+
+## 2026-12-23 — MHD Pass 20C: remaining items (OPEN / NOT_RUN)
+
+See `docs/architecture/chui_mhd_implementation_pass20c_status.md` §7.
+- **OPEN (21A/21B).** The magnetized I/O evidence uses a hand-built admissible state; no MHD interval, evolving table
+  run or continued evolution after restart.
+- **OPEN.** Runtime snapshot verification does not compare `/MHD/FaceFlux` or the derived field with the live lanes.
+- **OPEN.** No automatic discovery of the newest accepted restart set.
+- **NOT_RUN.** A terminal communicator fault inside the restart commit; process death; a node-local filesystem.
+
 ## 2026-12-23 — MHD Pass 20A: remaining items (OPEN / BLOCKED)
 
 See `docs/architecture/chui_mhd_implementation_pass20a_status.md` §6.
@@ -1564,3 +1592,11 @@ Still open: M07-09 cell-local mu (table + composition still refused), M07-07 til
 halo-slab fragmentation, M07-11 migration prepublication transaction, F1/F2/F3 derivations,
 production 2/4-rank fault fixtures, BP02/03/06-09 and G/I/N campaign source, full MP12
 telemetry. Pre-existing outside MHD scope: non-MHD collective snapshot writer seams.
+
+## 2026-12-23 — CHUI MHD Pass 20B open items (see `chui_mhd_implementation_pass20b_status.md`)
+
+- Regrid per-parent exterior flux / shared boundary / positivity and anisotropic curl closure (Pass 23).
+- A governed distributed composition production step and the `HydroAmrRuntime` donor wrapper are not run (MP02,
+  Pass 21A/21B).
+- Generic (non-production) regrid controller payloads are still checked after allocation.
+- Migration under shared-node memory pressure not run; batched particle commits rebuild O(batches × N).

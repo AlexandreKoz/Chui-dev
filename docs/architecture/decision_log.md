@@ -1582,3 +1582,50 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass06_status.md`.
   second rollback authority); persisting mu (a second truth, and a schema change).
 * Public interface: additive, see `docs/architecture/chui_mhd_implementation_pass20a_status.md` §7. No schema or
   configuration change.
+
+## 2026-12-23 — ADR-MHD-STREAM-001: windowed streaming for magnetized migration and composition donors
+
+* Context: magnetized migration held native and encoded record populations and whole received records; the donor phase
+  held request, fraction and correction populations; several phases had their own cap constants.
+* Decision:
+  * Encode from canonical state ranges and decode into the private candidate (`migration_stream_exchange`,
+    `composition_donor_stream`), windows derived from the one MHD communication cap with coexisting bytes subtracted.
+  * Phase memory (candidate columns, scheduler exports) stays under `kPhaseResident` leases; only wire-induced storage
+    counts against the cap.
+  * AMR tiling proof by elected corner owners; startup ownership proof by record comparison. No replicated directory.
+* Alternatives rejected: splitting packets of a materialized image; a root gather of geometry; hash or sum identity
+  checks; charging the whole migration plan to the communication cap (it would refuse realistic sizes).
+* Public interface: additive, see `docs/architecture/chui_mhd_implementation_pass20b_status.md` §5. No schema or
+  configuration change.
+
+## 2026-12-23 — ADR-RESTART-SET-001: a marker, not file names, makes a multi-rank checkpoint
+
+Context: each rank renamed its restart file to the final name before the world had agreed, so a failure on one rank left
+a partial set that readers accepted member by member.
+
+Decision: members are staged and verified, then published, and rank 0 writes one completion marker as the commit point.
+Each member declares the set inside its integrity-protected provenance text, so no HDF5 schema version changes. Readers
+refuse a declaring member without a matching marker. An accepted set is never overwritten.
+
+Consequences: multi-rank checkpoints need a filesystem shared by all ranks. Serial and earlier files are unchanged.
+Older executables cannot enforce the rule. The I/O module owns the contract (`cosmosim/io/restart_set.hpp`); the
+collective ordering is workflow-internal (`src/workflows/internal/restart_set_commit.*`). No new dependency direction.
+
+## 2026-12-23 — ADR-SIDECAR-HOST-001: a hosted black hole or tracer is resident with its host cell
+
+Context: black-hole and tracer sidecars link to their gas cell by local row, and nothing recomputes the link. The
+particle planner and the AMR patch planner chose ranks independently, and particle records carried the sender's row.
+A magnetized or unmagnetized rebalance, and startup placement, were refused whenever a hosted particle and its host
+were planned apart, and also when they were planned together.
+
+Decision: residency is an invariant. The host patch's owner wins over the particle planner, as patch ownership already
+does for gas parent particles. Migration identifies the host by `gas_cell_id`.
+
+Consequences: hosted particles are not balanced independently of their cells, and a plan that only tried to move them
+moves nothing. No persisted schema changes. The particle record wire version is 4, so ranks must run the same build.
+
+2026-12-24 amendment: AMR regrid renumbered gas-cell rows and left the links behind, so black-hole feedback reached
+whatever cell took the old row. Regrid now remaps both sidecars (`cosmosim/amr/amr_sidecar_host_remap.hpp`). A
+surviving host is followed by `gas_cell_id`. A split or merged host is replaced by the new cell containing the
+particle position limited to the old host cell. The old cell's centre was rejected as a fallback: it is the corner
+shared by all eight children. Tracer `mass_fraction_of_host` is not rescaled.

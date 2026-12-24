@@ -65,6 +65,8 @@ class RegridPreImage {
   core::PendingFluxRegisterStore m_pending_flux_registers;
   core::AmrTemporalBoundaryHistoryStore m_amr_temporal_boundary_history;
   core::RadiationMomentSoa m_radiation;  // continuation F03
+  core::AlignedVector<std::uint32_t> m_black_hole_hosts;  // apply() remaps these rows
+  core::AlignedVector<std::uint32_t> m_tracer_hosts;
 };
 
 struct CollectiveRegridHooks {
