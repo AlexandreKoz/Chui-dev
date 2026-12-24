@@ -25,6 +25,8 @@ Build trees are removed after each preset to save disk.
 | `mpi-hdf5-fftw-debug` | ok | ok | 478 of 481 | 1 | 2 | 336 s | 2960 s |
 | `hdf5-debug` | ok | ok | 275 of 277 | 2 | 0 | 302 s | 1592 s |
 | `pm-hdf5-fftw-debug` | ok | ok | 284 of 285 | 1 | 0 | 278 s | 1840 s |
+| `mpi-serial-hdf5-fftw-debug` | ok | ok | 467 of 468 | 1 | 0 | 356 s | 3183 s |
+| `python-debug` | failed (exit 1) | not run | - | - | - | 0 s | 0 s |
 
 ## Skipped tests
 
@@ -32,6 +34,7 @@ Build trees are removed after each preset to save disk.
 - `mpi-hdf5-fftw-debug`: `integration_mhd_composition_production_path`
 - `hdf5-debug`: `integration_mhd_composition_production_path`, `unit_treepm_amr_force_resolution`
 - `pm-hdf5-fftw-debug`: `integration_mhd_composition_production_path`
+- `mpi-serial-hdf5-fftw-debug`: `integration_mhd_composition_production_path`
 
 ## Failures
 
