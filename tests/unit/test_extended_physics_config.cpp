@@ -64,6 +64,11 @@ void testRefusals() {
                                    "isolated_galaxy_part2.param.txt") +
                           "\nobservables.enabled = true\nobservables.interval_steps = 1\nobservables.sightlines_per_side = 4\n";
   CHUI_REQUIRE(rejects(obs, "at least one product"));
+  // D1: distributed leaf rays admit several ranks.
+  std::string ranks = obs + "observables.sz_maps = true\n";
+  const std::string one_rank = "mpi_ranks_expected = 1\n";
+  ranks.replace(ranks.find(one_rank), one_rank.size(), "mpi_ranks_expected = 4\n");
+  (void)c::loadFrozenConfigFromString(ranks, "distributed_observables");
   CHUI_REQUIRE(rejects(obs + "observables.lyman_alpha_forest = true\nobservables.forest_pixels = 64\n", "cosmological"));
   CHUI_REQUIRE(rejects(obs + "observables.hi_cube = true\nobservables.hi_channels = 8\n"
                              "observables.hi_velocity_half_width_km_s = 100\ninstruments.enabled = true\n"

@@ -128,6 +128,61 @@ void testMerge() {
   CHUI_REQUIRE(threw);
 }
 
+// D1 (EXP-S03-a): leaves split between two owners. Each owner traces only its
+// own leaves; merged by s they equal the full trace (axis and oblique rays,
+// periodic wrap), and dropping one owner is reported as a gap.
+void testOwnedSubsets() {
+  std::vector<lc::LeafPatch> leaves;
+  for (std::uint32_t o = 0; o < 8U; ++o) {
+    lc::LeafPatch leaf;
+    leaf.patch_id = o + 1U;
+    leaf.origin = {0.5 * (o & 1U), 0.5 * ((o >> 1U) & 1U), 0.5 * ((o >> 2U) & 1U)};
+    leaf.extent = {0.5, 0.5, 0.5};
+    leaf.dims = {o == 0U ? 4U : 2U, o == 0U ? 4U : 2U, o == 0U ? 4U : 2U};  // one finer leaf
+    leaf.first_cell = 64U * o;
+    leaves.push_back(leaf);
+  }
+  const lc::LeafGeometry full(leaves, {0, 0, 0}, {1, 1, 1}, lc::RayBoundary::kPeriodic);
+  std::vector<lc::LeafPatch> first;
+  std::vector<lc::LeafPatch> second;
+  for (std::size_t i = 0; i < leaves.size(); ++i) (i % 3U == 0U ? first : second).push_back(leaves[i]);
+  const lc::LeafGeometry a(first, {0, 0, 0}, {1, 1, 1}, lc::RayBoundary::kPeriodic);
+  const lc::LeafGeometry b(second, {0, 0, 0}, {1, 1, 1}, lc::RayBoundary::kPeriodic);
+  const double n = std::sqrt(14.0);
+  for (const std::array<double, 3>& d :
+       {std::array<double, 3>{1, 0, 0}, std::array<double, 3>{0, 0, 1}, std::array<double, 3>{1 / n, 2 / n, 3 / n}}) {
+    for (const std::array<double, 3>& start :
+         {std::array<double, 3>{0.0, 0.1, 0.2}, std::array<double, 3>{0.6, 0.7, 0.05}}) {
+      const auto expected = full.traceStraightRay(start, d, 2.5, 256);
+      const double width = full.finestCellWidth();
+      const auto merged = lc::mergeRankSegments({a.traceOwnedRay(start, d, 2.5, 256, width),
+                                                 b.traceOwnedRay(start, d, 2.5, 256, width)});
+      lc::requireContiguousSegments(merged, 2.5);
+      // Slivers below the coverage tolerance are not physical segments.
+      std::vector<lc::RaySegment> real;
+      for (const auto& seg : merged) {
+        if (seg.length() > 1.0e-11) real.push_back(seg);
+      }
+      std::size_t e = 0;
+      for (const auto& seg : expected) {
+        if (seg.length() <= 1.0e-11) continue;
+        CHUI_REQUIRE(e < real.size());
+        CHUI_REQUIRE(real[e].patch_id == seg.patch_id);
+        CHUI_REQUIRE(closeAbs(real[e].s_begin, seg.s_begin, 1.0e-12) && closeAbs(real[e].s_end, seg.s_end, 1.0e-12));
+        ++e;
+      }
+      CHUI_REQUIRE(e == real.size());
+      bool gap = false;
+      try {
+        lc::requireContiguousSegments(a.traceOwnedRay(start, d, 2.5, 256, width), 2.5);
+      } catch (const std::runtime_error&) {
+        gap = true;
+      }
+      CHUI_REQUIRE(gap);
+    }
+  }
+}
+
 // EXT-S03-T05: comoving distances (EdS analytic), shells, replication, time weights.
 void testLightconePlan() {
   c::CosmologyBackgroundConfig eds;
@@ -168,6 +223,7 @@ int main() {
   testObliqueRay();
   testAmrLeavesAndRefusals();
   testMerge();
+  testOwnedSubsets();
   testLightconePlan();
   return 0;
 }
