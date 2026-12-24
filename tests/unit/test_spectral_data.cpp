@@ -183,6 +183,34 @@ void testBoltzmannTables() {
   CHUI_REQUIRE(camb_epoch.delta_cb[0] == 7.0 && camb_epoch.delta_ncdm[0] == 5.0);
 }
 
+// EXP-S02: a chui_v1 table that declares its generating cosmology must match
+// the run's background; tables without the keys still load.
+void testBoltzmannTableCosmologyMetadata() {
+  const c::LambdaCdmBackground bg = oneNeutrino();
+  s::BoltzmannLoadRequest req;
+  req.path = "synthetic_cosmology";
+  req.format = c::BoltzmannTableFormatConfig::kChuiV1;
+  req.declared_gauge = c::BoltzmannGaugeConfig::kNewtonian;
+  req.declared_redshift = 9.0;
+  req.omega_baryon = 0.049;
+  const double omega_cdm = bg.coldMatterDensityParameter0() - req.omega_baryon;
+  const auto accepted = [&](const std::string& header) {
+    try {
+      (void)s::parseBoltzmannTransferEpoch(header + chuiTable(9.0, 0.0), req, bg);
+      return true;
+    } catch (const std::runtime_error&) {
+      return false;
+    }
+  };
+  CHUI_REQUIRE(accepted(""));
+  CHUI_REQUIRE(accepted("# h: 0.674\n# omega_b: 0.049\n# omega_cdm: " + num(omega_cdm) + "\n"));
+  CHUI_REQUIRE(!accepted("# h: 0.7\n"));
+  CHUI_REQUIRE(!accepted("# omega_b: 0.05\n"));
+  CHUI_REQUIRE(!accepted("# omega_cdm: " + num(omega_cdm + 0.01) + "\n"));
+  CHUI_REQUIRE(!accepted("# h: not_a_number\n"));
+  CHUI_REQUIRE(!accepted("# h: nan\n"));
+}
+
 // EXT-RA05-T01: frequency axis Gauss-Legendre channel averages.
 void testFrequencyAxis() {
   const s::FrequencyAxis axis = s::FrequencyAxis::uniform(1.0e8, 2.0e8, 10, 4);
@@ -205,6 +233,7 @@ int main() {
   testVoigt();
   testLines();
   testBoltzmannTables();
+  testBoltzmannTableCosmologyMetadata();
   testFrequencyAxis();
   return 0;
 }

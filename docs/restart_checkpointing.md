@@ -187,14 +187,23 @@ accepted. The order, collective over all ranks, is:
 3. **Agree.** The ranks exchange member size, payload SHA-256, epoch, schema and configuration hash. There must be
    exactly one member per world rank with one common identity.
 4. **Publish members.** Each staged file is renamed to its final name.
-5. **Publish the marker.** Rank 0 transactionally writes `<shared run directory>/<restart_stem>_<step>.complete`. This
-   is the single commit point. Multi-file rename is not atomic and is not claimed to be.
-6. **Accept.** Every rank checks its member against the marker the way a restart does.
+5. **Stage the marker.** Rank 0 writes `<shared run directory>/<restart_stem>_<step>.complete.staged`. No reader opens
+   that name.
+6. **Check.** Every rank checks its member against the staged marker the way a restart does, and all ranks agree.
+7. **Commit.** Rank 0 renames the staged marker to `<restart_stem>_<step>.complete`. This is the single commit point;
+   nothing withdraws a set afterwards. Multi-file rename is not atomic and is not claimed to be.
 
-A failure on any rank before step 6 completes removes only that attempt's files (marker first) and throws on every rank;
-earlier accepted sets are untouched and the same runtime may retry. A terminal communicator fault removes only the local
-staged file and votes no further. A process death can leave staged or member files without a marker; they are not a
-checkpoint.
+A failure on any rank before the commit rename removes only that attempt's files and throws on every rank; earlier
+accepted sets are untouched and the same runtime may retry. A failed sync after a member's rename counts as such a
+failure. A failed sync after the commit rename does not: the set is already visible, so every file is kept and every rank
+throws `RESTART_SET_DURABILITY_UNCONFIRMED`. That step's set is then never overwritten; a later step checkpoints as
+usual. A serial run commits by renaming its own file and follows the same rule. A terminal communicator fault removes
+only local staged files and votes no further. A process death can leave staged or member files without a marker; they
+are not a checkpoint.
+
+Filesystem assumptions: all ranks see the same run tree; a rename within one directory is atomic; a file closed by one
+rank is seen complete by another that opens it after a later collective; and `fsync` of a file and of its directory
+makes them durable. Entries of newly created parent directories are not synced separately.
 
 Each member declares its set inside the integrity-protected `provenance.derived_runtime_state` (lines
 `restart_set.contract`, `generation_id`, `member_count`, `member_index`, `marker`). No HDF5 schema version changes.

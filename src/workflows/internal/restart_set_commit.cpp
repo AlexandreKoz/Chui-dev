@@ -14,6 +14,7 @@
 #include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
+#include "io/internal/transactional_file.hpp"
 #include "parallel/internal/distributed_memory_support.hpp"
 
 namespace cosmosim::workflows::internal {
@@ -137,18 +138,21 @@ RestartCommitResult commitRestartCheckpoint(const RestartCommitRequest& request)
   std::filesystem::path member_path;
   std::filesystem::path staged_path;
   std::filesystem::path marker_path;
+  std::filesystem::path staged_marker_path;
   io::RestartSetDeclaration declaration;
   MemberOffer offer;
   io::RestartSetManifest manifest;
   bool published = false;
-  bool marker_written = false;
 
-  // Only files created by this attempt are ever removed. The marker goes
-  // first so no reader sees a marker that names deleted files.
-  const auto discard = [&]() noexcept {
-    if (marker_written) removeQuietly(marker_path);
-    if (published) removeQuietly(member_path);
+  const auto removeStaged = [&]() noexcept {
     removeQuietly(staged_path);
+    if (distributed && root && !staged_marker_path.empty()) removeQuietly(staged_marker_path);
+  };
+  // Only used before the commit point, and only removes files created by this
+  // attempt. A serial member's rename is its commit, so it is never removed.
+  const auto discard = [&]() noexcept {
+    if (distributed && published) removeQuietly(member_path);
+    removeStaged();
   };
   const auto stage = [&](std::string_view phase, auto&& body) {
     std::exception_ptr failure;
@@ -162,7 +166,7 @@ RestartCommitResult commitRestartCheckpoint(const RestartCommitRequest& request)
       FailureCoordinator(services).rethrowCollectiveFailure(failure, phase);
     } catch (const core::TerminalCommunicatorFault&) {
       // Local files only; whether a marker exists decides what a reader sees.
-      removeQuietly(staged_path);
+      removeStaged();
       throw;
     } catch (...) {
       discard();
@@ -176,6 +180,8 @@ RestartCommitResult commitRestartCheckpoint(const RestartCommitRequest& request)
     if (!distributed) return;
     const std::filesystem::path shared = normalizedAbsolute(request.shared_run_directory);
     marker_path = shared / request.marker_filename;
+    staged_marker_path = marker_path;
+    staged_marker_path += io::k_restart_set_staged_suffix;
     if (root) {
       std::filesystem::create_directories(shared);
       if (std::filesystem::exists(marker_path)) {
@@ -257,26 +263,60 @@ RestartCommitResult commitRestartCheckpoint(const RestartCommitRequest& request)
   }
 
   stage("restart_member_publish", [&]() {
-    io::publishStagedRestartMember(staged_path, member_path);
+    try {
+      io::publishStagedRestartMember(staged_path, member_path);
+    } catch (const io::internal::PublishedButNotDurableError&) {
+      published = true;
+      throw;
+    }
     published = true;
   });
 
-  if (distributed) {
-    stage("restart_set_marker", [&]() {
-      if (!root) return;
-      io::writeRestartSetMarker(marker_path, manifest);
-      marker_written = true;
-    });
-    // Each rank accepts its member the way a restart will, which also fails
-    // closed when the ranks do not share the run directory.
-    stage("restart_set_acceptance", [&]() {
-      (void)io::verifyRestartSetMember(
-          member_path, declaration, result.verification.payload_sha256_hex,
-          result.verification.schema_name, result.verification.schema_version,
-          payload.normalized_config_hash_hex, payload.integrator_state->step_index);
-    });
-    result.set_marker_path = marker_path;
+  if (!distributed) return result;
+
+  stage("restart_set_marker", [&]() {
+    if (root) io::writeRestartSetMarker(staged_marker_path, manifest);
+  });
+  // Each rank checks its member against the staged marker the way a restart
+  // will, which also fails closed when the ranks do not share the run
+  // directory. No reader opens the staged name.
+  stage("restart_set_acceptance", [&]() {
+    (void)io::verifyStagedRestartSetMember(
+        member_path, declaration, result.verification.payload_sha256_hex,
+        result.verification.schema_name, result.verification.schema_version,
+        payload.normalized_config_hash_hex, payload.integrator_state->step_index);
+  });
+  // The last agreement before the commit point; nothing of its own to do.
+  stage("restart_set_commit", []() {});
+
+  // Only rank 0 learns the outcome of the rename, so no rank may remove
+  // anything until it knows it.
+  constexpr std::uint64_t k_not_committed = 0U;
+  constexpr std::uint64_t k_committed = 1U;
+  constexpr std::uint64_t k_committed_unsynced = 2U;
+  std::uint64_t outcome = k_not_committed;
+  std::exception_ptr failure;
+  if (root) {
+    try {
+      std::string durability_error;
+      if (io::commitRestartSetMarker(marker_path, &durability_error)) {
+        outcome = k_committed;
+      } else {
+        outcome = k_committed_unsynced;
+        failure = std::make_exception_ptr(
+            std::runtime_error("RESTART_SET_DURABILITY_UNCONFIRMED: " + durability_error));
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
   }
+  outcome = mpi.allreduceMaxUint64(outcome);
+  if (outcome == k_not_committed) discard();
+  if (outcome != k_committed) {
+    FailureCoordinator(services).rethrowCollectiveFailure(
+        failure, outcome == k_committed_unsynced ? "RESTART_SET_DURABILITY_UNCONFIRMED" : "restart_set_commit");
+  }
+  result.set_marker_path = marker_path;
   return result;
 }
 

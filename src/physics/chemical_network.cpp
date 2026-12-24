@@ -214,7 +214,7 @@ std::vector<CoolingChannelRecord> primordialCoolingRecords() {
               "HeIII; dielectronic HeII; free-free with the Spitzer & Hart 1979 Gaunt factor",
        "Katz, Weinberg & Hernquist 1996 ApJS 105 19, Table 1 and eq. 23", k_primary},
       {"C02", "Compton exchange with the CMB, 4 sigma_T a k T_gamma^4 / (m_e c) (T - T_gamma) n_e, "
-              "T_gamma = 2.7255 (1+z) K (cosmological modes only)",
+              "T_gamma = T_cmb0 (1+z), T_cmb0 = 2.7255 K unless the run declares cosmology.t_cmb0_k (cosmological modes only)",
        "CODATA constants; Fixsen 2009 ApJ 707 916 (equivalent to KWH96 5.41e-36 n_e T (1+z)^4 with T0 = 2.7 K)",
        RateVerification::kDerivedFromConstants},
       {"C03", "UVB photoheating q_HI, q_HeI, q_HeII times the Rahmati 2013 shielding factor",
@@ -548,14 +548,14 @@ double h2SelfShielding(double h2_column_cm2, double temperature_k) {
 
 namespace cooling {
 
-double comptonCoolingCoefficient(double redshift) {
-  // 4 sigma_T a k_B T_gamma^4 / (m_e c), T_gamma = 2.7255 (1+z) K.
+double comptonCoolingCoefficient(double redshift, double t_cmb0_k) {
+  // 4 sigma_T a k_B T_gamma^4 / (m_e c), T_gamma = T_cmb0 (1+z).
   constexpr double sigma_t = 6.6524587321e-25;
   constexpr double a_rad = 7.565733250e-15;
   constexpr double k_b = 1.380649e-16;
   constexpr double m_e = 9.1093837015e-28;
   constexpr double c = 2.99792458e10;
-  const double t_gamma = 2.7255 * (1.0 + std::max(redshift, 0.0));
+  const double t_gamma = t_cmb0_k * (1.0 + std::max(redshift, 0.0));
   return 4.0 * sigma_t * a_rad * k_b * std::pow(t_gamma, 4.0) / (m_e * c);
 }
 
@@ -619,8 +619,8 @@ CoolingHeatingTerms primordial(const RateEnvironment& env, const NetworkState& n
   const double gaunt = 1.1 + 0.34 * std::exp(-(5.5 - lt) * (5.5 - lt) / 3.0);
   rad += 1.42e-27 * gaunt * sqrt_t * (hii + heii + 4.0 * heiii) * n_e;
   // Compton exchange with the CMB (signed: heats gas below T_CMB).
-  const double t_gamma = 2.7255 * (1.0 + std::max(env.redshift, 0.0));
-  const double compton = comptonCoolingCoefficient(env.redshift) * (t - t_gamma) * n_e;
+  const double t_gamma = env.t_cmb0_k * (1.0 + std::max(env.redshift, 0.0));
+  const double compton = comptonCoolingCoefficient(env.redshift, env.t_cmb0_k) * (t - t_gamma) * n_e;
   if (compton >= 0.0) rad += compton; else terms.heating -= compton;
   // Photoheating from the (shielded) UVB.
   terms.heating += hi * env.heat_hi_erg_s + hei * env.heat_hei_erg_s + heii * env.heat_heii_erg_s;
