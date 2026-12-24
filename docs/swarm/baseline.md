@@ -1,6 +1,7 @@
 # Phase 0 baseline
 
 Code under test: `906f810` (`2d3f359` plus the swarm kit; `git diff 2d3f359 906f810` touches no source, test or CMake file).
+Later commits made on this branch during the run change only this file.
 Machine: cloud container, 4 CPUs, 16 GB, no GPU, Ubuntu 24.04, run as root. GCC 13, CMake 3.28.3, Open MPI 4.1.6,
 parallel HDF5 1.10.10, FFTW 3.3.10, `python3` with numpy 2.5.5 and h5py 3.16.0. No pybind11.
 OMPI variables: `OMPI_ALLOW_RUN_AS_ROOT=1`, `OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1`, `OMPI_MCA_rmaps_base_oversubscribe=1`.
@@ -37,6 +38,7 @@ Build trees are removed after each preset to save disk.
 | `cpu-only-release-native-lto` | ok | ok | 248 of 252 | 4 | 0 | 1139 s | 397 s |
 | `mpi-hdf5-fftw-release-native` | ok | ok | 478 of 481 | 1 | 2 | 406 s | 980 s |
 | `mpi-hdf5-fftw-release-lto` | ok | ok | 478 of 481 | 1 | 2 | 2310 s | 917 s |
+| `mpi-hdf5-fftw-release-native-lto` | ok | ok | 478 of 481 | 1 | 2 | 2921 s | 947 s |
 
 ## Skipped tests
 
@@ -55,22 +57,37 @@ Build trees are removed after each preset to save disk.
 - `cpu-only-release-native-lto`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
 - `mpi-hdf5-fftw-release-native`: `integration_mhd_composition_production_path`
 - `mpi-hdf5-fftw-release-lto`: `integration_mhd_composition_production_path`
+- `mpi-hdf5-fftw-release-native-lto`: `integration_mhd_composition_production_path`
 
 ## Failures
 
-### `mpi-hdf5-fftw-debug`: `integration_hierarchical_treepm_workflow_np2` and `_np4`
+### `integration_hierarchical_treepm_workflow_np2` and `_np4`
 
-A rank other than 0 aborts with
+Both fail in all five presets with MPI and parallel HDF5: `mpi-hdf5-fftw-debug`, `mpi-hdf5-fftw-release`,
+`-release-native`, `-release-lto` and `-release-native-lto`. A rank other than 0 aborts with
 `RESTART_SET_NOT_ACCEPTED: no completion marker '/tmp/cosmosim_tests/hierarchical_treepm_qualification/restart_001.complete'`.
-The one-rank variant passes. Both failed again when rerun with no other test running (a build was in progress):
+The one-rank variant passes. They failed again in `mpi-hdf5-fftw-debug` with nothing else running:
 
 ```bash
-ctest --test-dir build/mpi-hdf5-fftw-debug -R hierarchical_treepm_workflow --output-on-failure
+ctest --test-dir build/mpi-hdf5-fftw-debug -R hierarchical_treepm_workflow_np --output-on-failure
 ```
 
 Cause not investigated. The restart-set marker is also the subject of order C1; no link is established.
 
+### `asan-debug`: `integration_mhd_nonideal_reference_hall` times out at 1800 s
+
+The test ran with no other test or build in progress. After the preset run, the same binary was rebuilt and run
+directly, without the ctest time limit. It passed (exit 0) in 1727 s, 73 s under the limit, so the limit is marginal
+for this build. The limit was not changed.
+
+```bash
+cmake --preset asan-debug
+cmake --build build/asan-debug -j4 --target test_integration_mhd_nonideal_reference
+./build/asan-debug/test_integration_mhd_nonideal_reference hall
+```
+
 ## Blocked presets
 
 `cuda-debug`, `cuda-release`, `mpi-cuda-hdf5-fftw-debug`: no GPU. Not run.
+`python-debug`: configure stops with `COSMOSIM_ENABLE_PYTHON=ON but pybind11 was not found`. pybind11 is not installed.
 `cpu-debug` is an alias of `cpu-only-debug` and is not run twice.
