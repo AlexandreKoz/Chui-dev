@@ -63,7 +63,8 @@ treepm_enable_window_deconvolution = true
 treepm_update_cadence_steps = 1
 
 [physics]
-enable_cooling = true
+# Cooling is off until a Part 2 backend is chosen (orders B1 and B3): MHD never applies legacy_cooling.
+enable_cooling = false
 enable_star_formation = true
 star_formation_model = legacy_schmidt_threshold
 enable_feedback = true

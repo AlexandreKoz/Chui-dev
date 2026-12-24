@@ -120,3 +120,7 @@ initial_field_uniform_b_z_comoving = 1.0e-6
 profile = workstation_48gib_v01
 hall_subcycle_cost_cap_per_level_interval = 4096
 rkl_stage_cost_cap_per_level_interval = 4096
+
+[physics]
+# Cooling is off until a Part 2 backend is chosen (orders B1 and B3): MHD never applies legacy_cooling.
+enable_cooling = false

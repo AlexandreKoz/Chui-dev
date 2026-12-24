@@ -14,7 +14,8 @@
   that used it now set `enable_cooling=false`; the magnetized update never applied that cooling.
 - **ADDED (temporary).** Multi-rank radiation with an `auto` or `single` snapshot layout is refused; order A10 builds
   the collective output and removes the guard. Evidence for both: `unit_runtime_capabilities`.
-- **OPEN (owner).** `cube_mhd_ref_v01` and `disk_mhd_ref_v01` select the refused combination and need a cooling model.
+- **OPEN.** `cube_mhd_ref_v01` and `disk_mhd_ref_v01` run with cooling off (owner decision) until a Part 2 backend is
+  chosen after orders B1 and B3.
 - **OPEN.** `integration_hierarchical_treepm_workflow_np2`/`np4` fail on the phase 0 baseline
   (`docs/swarm/baseline.md`).
 

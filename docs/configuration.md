@@ -1107,8 +1107,8 @@ Startup refuses `mhd.enabled=true` with `physics.enable_cooling=true` and
 legacy cooling source. Select a Part 2 backend or set `physics.enable_cooling=false`.
 
 Example decks (UNVALIDATED, see headers): `configs/cosmo_cube/cube_mhd_ref_v01.param.txt`,
-`configs/isolated_galaxy/disk_mhd_ref_v01.param.txt`. Both still select the refused cooling combination and do not
-start until the owner chooses their cooling model.
+`configs/isolated_galaxy/disk_mhd_ref_v01.param.txt`. Both set `enable_cooling=false` until a Part 2 backend is
+chosen (owner decision, 2026-12-24).
 
 Temporary guard: startup also refuses `physics.rt_enabled=true` on more than one MPI rank when
 `output.snapshot_layout` is `auto` or `single`, because the collective single-file codec has no radiation layout. Set
