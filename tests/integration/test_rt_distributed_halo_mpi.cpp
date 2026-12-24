@@ -35,6 +35,7 @@
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_transport.hpp"
 
@@ -269,6 +270,19 @@ int main(int argc, char** argv) {
       core::SimulationState foreign = good;
       if (rank == size - 1) foreign.radiation.spectral_definition_sha256.assign(64U, '0');
       require(refuses(rs, foreign, 0.05), "foreign spectrum on the last rank refuses on every rank", rank);
+      namespace ph = cosmosim::physics;
+      for (const char* phase : {"radiation.interval.prepare", "radiation.halo.pack", "radiation.reflux.pack",
+                                "radiation.transport", "radiation.local_solve"}) {
+        if (size == 1 && std::string(phase).ends_with(".pack")) continue;  // no exchange on one rank
+        for (const int faulty : {0, size - 1}) {
+          ph::setBhCollectiveFaultInjectionForTesting(
+              ph::BhCollectiveFaultInjection{.phase = phase, .rank = faulty, .remaining = 1U});
+          require(refuses(rs, good, 0.05),
+                  std::string(phase) + " fault on rank " + std::to_string(faulty) + " refuses on every rank", rank);
+          ph::setBhCollectiveFaultInjectionForTesting(std::nullopt);
+        }
+      }
+      require(!refuses(rs, good, 0.05), "a clean retry after the faults is accepted", rank);
     }
   }
 #if COSMOSIM_ENABLE_MPI
