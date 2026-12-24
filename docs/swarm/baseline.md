@@ -22,11 +22,28 @@ Build trees are removed after each preset to save disk.
 | Preset | Configure | Build | Passed | Skipped | Failed | Build time | Test time |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `cpu-only-debug` | ok | ok | 248 of 252 | 4 | 0 | 299 s | 1749 s |
+| `mpi-hdf5-fftw-debug` | ok | ok | 478 of 481 | 1 | 2 | 336 s | 2960 s |
 
 ## Skipped tests
 
 `cpu-only-debug`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`,
 `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`.
+
+`mpi-hdf5-fftw-debug`: `integration_mhd_composition_production_path` (the Pass 21A test in order B1).
+
+## Failures
+
+### `mpi-hdf5-fftw-debug`: `integration_hierarchical_treepm_workflow_np2` and `_np4`
+
+A rank other than 0 aborts with
+`RESTART_SET_NOT_ACCEPTED: no completion marker '/tmp/cosmosim_tests/hierarchical_treepm_qualification/restart_001.complete'`.
+The one-rank variant passes. Both failed again when rerun with no other test running (a build was in progress):
+
+```bash
+ctest --test-dir build/mpi-hdf5-fftw-debug -R hierarchical_treepm_workflow --output-on-failure
+```
+
+Cause not investigated. The restart-set marker is also the subject of order C1; no link is established.
 
 ## Blocked presets
 
