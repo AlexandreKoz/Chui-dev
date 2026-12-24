@@ -147,7 +147,7 @@ carbon as C⁺. CO line self-shielding is omitted.
 | ID | Channel | Source and status |
 |---|---|---|
 | C01 | KWH96 Table 1 terms, matched line by line. Collisional excitation: HI 7.50e-19 f₅ e^{−118348/T}; HeII 5.54e-17 T^−0.397 f₅ e^{−473638/T}. Collisional ionization: 13.6/24.6/54.4 eV × Γ, debited to `chemical_cooling`. Recombination: 8.70e-27 T^½ T₃^−0.2 (1+T₆^0.7)⁻¹ (H⁺); 1.55e-26 T^0.3647 (He⁺); 3.48e-26 (He⁺⁺, same form). Dielectronic: 1.24e-13 T^−1.5 e^{−470000/T}(1+0.3e^{−94000/T}). Free-free: 1.42e-27 g_ff T^½ (n_H+ + n_He+ + 4 n_He++) n_e, g_ff = 1.1 + 0.34 exp[−(5.5 − lg T)²/3] (KWH96 eq. 23). | KWH96, primary |
-| C02 | Compton: 4σ_T a k T_γ⁴/(m_e c) (T − T_γ) n_e, T_γ = 2.7255(1+z) | CODATA. Equals the KWH96 5.41e-36 n_e T (1+z)⁴ for T₀ = 2.7 K. Applied in cosmological modes only. |
+| C02 | Compton: 4σ_T a k T_γ⁴/(m_e c) (T − T_γ) n_e, T_γ = T₀(1+z), T₀ = `cosmology.t_cmb0_k` when the CMB background is enabled, else 2.7255 K | CODATA. Equals the KWH96 5.41e-36 n_e T (1+z)⁴ for T₀ = 2.7 K. Applied in cosmological modes only. |
 | C03 | UVB photoheating Σ q_i n_i × shielding | data + Rahmati 2013 |
 | C04 | H₂ rovibrational. Λ = Λ_LTE/(1 + n_cr/n_H) with n_cr/n_H = Λ_LTE/Λ(n→0). Λ_LTE (HM79): rot 9.5e-22 T₃^3.76/(1 + 0.12 T₃^2.1) e^{−(0.13/T₃)³} + 3e-24 e^{−0.51/T₃}; vib 6.7e-19 e^{−5.86/T₃} + 1.6e-18 e^{−11.7/T₃}. lg Λ(n→0) = −103.0 + 97.59 lg T − 48.05 lg²T + 10.80 lg³T − 0.9032 lg⁴T, valid 10–1e4 K (clamped). | GP98 eqs. A5–A7 primary. HM79 term secondary (KROME eq. 10; the PDF prints "1.6×10^18", an evident sign typo for 1.6e-18). |
 | C05 | H₂ formation heating 4.48 eV × n/(n + n_cr), plus dissociation debits (R15, R16) | constants + C04, secondary |
