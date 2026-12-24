@@ -1,17 +1,23 @@
-// Black-hole and tracer host links through automatic AMR regrid in the
-// production workflow (ADR-SIDECAR-HOST-001). The regrid runs as a private
-// candidate that holds no particles, so this covers the publication remap.
-// Patch A splits ahead of host patch B, so B's cell row moves; the links must
-// follow it and the black-hole heat must still reach B. Derefinement is covered
-// by unit_amr_production_regrid: the workflow cannot yet continue past one.
+// Automatic AMR regrid inside the production workflow. A regrid renumbers and
+// resizes the gas-cell rows in the middle of a step, so this covers what still
+// refers to them afterwards:
+//  * black-hole and tracer host links (ADR-SIDECAR-HOST-001), remapped when the
+//    candidate, which holds no particles, is published;
+//  * the step's active cells and the gas-cell scheduler: after a split every
+//    child must get the closing gravity kick, and after a merge the run and its
+//    checkpoint must continue with the smaller cell set.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/core/config.hpp"
+#include "cosmosim/core/memory_accounting.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
@@ -113,17 +119,20 @@ co::SimulationState makeState(double density_a, double hole_mass) {
   return state;
 }
 
-co::SimulationState run(const std::filesystem::path& root, const std::string& name,
-                        const co::SimulationState& initial) {
+cosmosim::io::RestartReadResult run(const std::filesystem::path& root, const std::string& name,
+                                    const co::SimulationState& initial, std::uint64_t steps) {
   const auto frozen = co::loadFrozenConfigFromString(config(name), name);
   cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
   const auto report = runner.run(root, cosmosim::workflows::ReferenceWorkflowOptions{
-      .dt_time_code = 1.0e-9, .write_outputs = true, .initial_state_override = &initial, .max_steps_override = 3});
-  return cosmosim::io::readRestartCheckpointHdf5(report.restart_path).state;
+      .dt_time_code = 1.0e-9, .write_outputs = true, .initial_state_override = &initial, .max_steps_override = steps});
+  auto restart = cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
+  CHUI_REQUIRE(restart.gas_cell_scheduler_state.bin_index.size() == restart.state.cells.size());
+  return restart;
 }
 
 void testRefineKeepsHosts(const std::filesystem::path& root) {
-  const co::SimulationState s = run(root, "refine", makeState(8.0e16, 1.0e10));
+  const auto restart = run(root, "refine", makeState(8.0e16, 1.0e10), 3U);
+  const co::SimulationState& s = restart.state;
   CHUI_REQUIRE(s.patches.size() == 9U && s.cells.size() == 9U);
   const std::uint32_t hole = s.black_holes.host_cell_index.at(0);
   CHUI_REQUIRE(s.gas_cells.gas_cell_id.at(hole) == 9302U);
@@ -136,11 +145,65 @@ void testRefineKeepsHosts(const std::filesystem::path& root) {
   CHUI_REQUIRE(s.gas_cells.internal_energy_code[hole] > 100.0 * hottest_other);
 }
 
+// One step: A splits after its hydro sweep, so each child's velocity along y is
+// the closing gravity kick alone: nonzero, toward the midplane, and equal among
+// the four children on the same side of A along x (B pulls the two sides apart).
+void testChildrenGetClosingKick(const std::filesystem::path& root) {
+  const auto restart = run(root, "kick", makeState(8.0e16, 1.0e5), 1U);
+  const co::SimulationState& s = restart.state;
+  std::uint32_t children = 0U;
+  double reference[2] = {0.0, 0.0};
+  for (std::uint32_t row = 0; row < s.cells.size(); ++row) {
+    if (s.cells.center_x_comoving[row] > L) continue;
+    const double toward_midplane =
+        (s.cells.center_y_comoving[row] < 0.5 * L ? 1.0 : -1.0) * s.gas_cells.velocity_y_peculiar[row];
+    double& side = reference[s.cells.center_x_comoving[row] < 0.5 * L ? 0 : 1];
+    if (side == 0.0) side = toward_midplane;
+    CHUI_REQUIRE(toward_midplane > 0.0 && std::abs(toward_midplane - side) <= 1.0e-6 * side);
+    ++children;
+  }
+  CHUI_REQUIRE(children == 8U);
+}
+
+void testDerefineKeepsHostsAndContinues(const std::filesystem::path& root) {
+  co::SimulationState initial = makeState(1.0e15, 1.0e5);
+  co::MemoryGovernor governor;
+  governor.setBaselineOwnedBytes(co::memoryReportBaselineOwnedBytes(co::collectSimulationMemoryReport(initial)));
+  cosmosim::amr::ProductionAmrHydroOptions options;
+  options.regrid_memory_governor = &governor;
+  (void)cosmosim::amr::refineProductionPatchInSimulationState(
+      initial, cosmosim::amr::patchDescriptorFromStateRow(initial, 0U), options);
+  // Move the black hole into the child at (0.75 L, 0.25 L, 0.25 L) of A.
+  std::uint32_t child = co::kInvalidGasCellRow;
+  for (std::uint32_t row = 0; row < initial.cells.size(); ++row) {
+    if (std::abs(initial.cells.center_x_comoving[row] - 0.75 * L) < 1.0e-9 &&
+        std::abs(initial.cells.center_y_comoving[row] - 0.25 * L) < 1.0e-9 &&
+        std::abs(initial.cells.center_z_comoving[row] - 0.25 * L) < 1.0e-9) {
+      child = row;
+    }
+  }
+  CHUI_REQUIRE(initial.cells.size() == 9U && child != co::kInvalidGasCellRow);
+  initial.black_holes.host_cell_index[0] = child;
+  initial.particles.position_x_comoving[2] = 0.75 * L;
+  initial.particles.position_y_comoving[2] = 0.25 * L;
+  initial.particles.position_z_comoving[2] = 0.25 * L;
+  CHUI_REQUIRE(initial.gas_cells.gas_cell_id[initial.tracers.host_cell_index[0]] == 9302U);
+
+  const auto restart = run(root, "derefine", initial, 3U);
+  const co::SimulationState& s = restart.state;
+  CHUI_REQUIRE(s.patches.size() == 2U && s.cells.size() == 2U);
+  const std::uint32_t hole = s.black_holes.host_cell_index.at(0);
+  CHUI_REQUIRE(std::abs(s.cells.center_x_comoving.at(hole) - 0.5 * L) < 1.0e-9);
+  CHUI_REQUIRE(s.gas_cells.gas_cell_id.at(s.tracers.host_cell_index.at(0)) == 9302U);
+}
+
 }  // namespace
 
 int main() {
   const std::filesystem::path root = "integration_outputs/amr_regrid_sidecar_hosts";
   std::filesystem::remove_all(root);
   testRefineKeepsHosts(root);
+  testChildrenGetClosingKick(root);
+  testDerefineKeepsHostsAndContinues(root);
   return 0;
 }

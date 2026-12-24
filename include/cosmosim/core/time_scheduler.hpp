@@ -288,6 +288,11 @@ class HierarchicalTimeBinScheduler {
 
   void reset(std::uint32_t element_count, std::uint8_t initial_bin, std::uint64_t start_tick = 0);
   void appendElements(std::uint32_t new_element_count, std::uint8_t initial_bin, std::uint64_t first_activation_tick);
+  // The elements were renumbered as a whole (an AMR regrid replaced the dense
+  // gas-cell rows). max_bin 0 only: every element is on rung 0, so no
+  // per-element history has to follow. Keeps the current tick and an open
+  // substep; spans returned earlier are invalid afterwards.
+  void replaceRungZeroElements(std::uint32_t element_count);
   void planAppendCapacity(RetainedCapacityTransaction& plan,
                           std::uint32_t new_element_count, std::uint8_t initial_bin);
   void setElementBin(std::uint32_t element_index, std::uint8_t bin_index, std::uint64_t current_tick);

@@ -1,9 +1,10 @@
-## 2026-12-24 — AMR derefinement and tracer host mass (OPEN)
+## 2026-12-24 — AMR regrid left the old active gas cells (FIXED; tracer host mass OPEN)
 
-- **OPEN.** A production run stops after a derefinement: `gas KDK fresh-force cell index is outside the active slot
-  map` (`src/workflows/gravity_runtime.cpp`). Reproduced on two one-cell patches with gas only, with and without the
-  host-link change: one refined patch and light children fails, the same state with derefinement disabled runs.
-  Derefinement is therefore tested at the AMR level only.
+- **FIXED.** The gas-cell scheduler only ever grew, so a regrid left the old cell set in place. After a
+  derefinement the run stopped (`gas KDK fresh-force cell index is outside the active slot map`); after a refinement
+  the new rows silently missed that step's closing gravity half-kick (2 of 9 cells kicked in the reproduction).
+  Evidence: `integration_amr_regrid_sidecar_hosts` (kick symmetry, derefine then continue and checkpoint) and
+  `unit_time_integration`.
 - **OPEN (model decision).** `TracerModel` sets tracer mass to `mass_fraction_of_host` times the host mass, so a split
   or merged host would change it. No workflow calls that update today.
 

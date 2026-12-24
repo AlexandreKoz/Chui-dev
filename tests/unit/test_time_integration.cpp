@@ -1679,9 +1679,32 @@ void testSchedulerTickOverflowFailsBeforeTransitionCommit() {
   assert(scheduler.currentTick() == std::numeric_limits<std::uint64_t>::max());
 }
 
+void testRungZeroElementReplacementDuringOpenSubstep() {
+  cosmosim::core::HierarchicalTimeBinScheduler scheduler(0);
+  scheduler.reset(9U, 0U, 4U);
+  assert(scheduler.beginSubstep().size() == 9U);
+  // Merge (fewer rows) and split (more rows) inside the same step.
+  for (const std::uint32_t count : {2U, 16U}) {
+    scheduler.replaceRungZeroElements(count);
+    assert(scheduler.elementCount() == count && scheduler.activeElements().size() == count);
+    for (std::uint32_t element = 0; element < count; ++element) {
+      assert(scheduler.activeElements()[element] == element);
+    }
+    assert(scheduler.currentTick() == 4U);
+  }
+  scheduler.endSubstep();
+  assert(scheduler.currentTick() == 5U);
+  assert(scheduler.exportPersistentState().bin_index.size() == 16U);
+
+  cosmosim::core::HierarchicalTimeBinScheduler hierarchical(2);
+  hierarchical.reset(1U, 0U, 0U);
+  assert(throwsWithContext([&]() { hierarchical.replaceRungZeroElements(2U); }, "max_bin == 0"));
+}
+
 }  // namespace
 
 int main() {
+  testRungZeroElementReplacementDuringOpenSubstep();
   testKickDriftKickOrdering();
   testKdkFailureMarksBookkeepingRestartUnsafe();
   testSchedulerTickOverflowFailsBeforeTransitionCommit();
