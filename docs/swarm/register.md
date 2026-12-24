@@ -121,6 +121,24 @@ Audit section 7.2: none is qualified. `MP10` applies only if the GPU tier is ena
 | `MHD-MP11` | Finite hard limit in every campaign | B7 | partial | yes | no | no | no |
 | `MHD-MP12` | High-water telemetry | B7 | partial | yes | partial | no | no |
 
+## MHD workload gates (10)
+
+Audit section 7.3: none qualifies. BP01, BP04 and BP05 are partial locally, BP10 is a model only, and the rest are not
+evaluated.
+
+| ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `MHD-BP01` | Alfvén 1D/3D order and time to accuracy | B7 | partial | no | partial | no | no |
+| `MHD-BP02` | Brio–Wu and low-beta blast | B7 | no | no | no | no | no |
+| `MHD-BP03` | Orszag–Tang and field loop dissipation | B7 | no | no | no | no | no |
+| `MHD-BP04` | Tiled 128^3 with ratio-2 AMR halo and reflux | B7 | partial | no | partial | no | no |
+| `MHD-BP05` | Ohmic explicit/RKL crossover | B7 | partial | no | partial | no | no |
+| `MHD-BP06` | Stiff signed Hall whistler and refusal | B7 | no | no | no | no | no |
+| `MHD-BP07` | Full ambipolar, Hall and Ohmic table cost and restart | B7 | no | no | no | no | no |
+| `MHD-BP08` | Magnetized cloud collapse with AMR and sources | B7 | no | no | no | no | no |
+| `MHD-BP09` | Magnetized cosmological 128^3 and zoom end to end | B7 | no | no | no | no | no |
+| `MHD-BP10` | Allocation, regrid and migration memory stress | B7 | partial | no | no | no | no |
+
 ## Radiation, black hole, AGN and RMHD capabilities (39)
 
 Audit section 3, in its order. `RBA-K` numbers are new; findings `RBA-F01` to `F10` are shown where they apply. Most order assignments are mine. Research-only items (GRRMHD, jet propagation, radial disk PDE, adaptive angular or frequency refinement) are outside the register.
