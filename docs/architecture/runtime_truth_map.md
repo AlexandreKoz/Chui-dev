@@ -140,6 +140,8 @@ This document is a code-first runtime-state ownership audit. It was compiled fro
 
 - Particle reorder/migration physically carries particle `time_bin` as a mirror with moved rows, but exact scheduler continuation requires scheduler remap/rebuild helpers keyed by stable particle identity.
 - Gas-cell and AMR patch migration carries `time_bin` only as a diagnostic/compatibility mirror; gas-cell scheduler identity records keyed by `gas_cell_id` are required for authoritative continuation.
+- AMR regrid replaces the dense gas-cell rows mid-step. The coordinator replaces the rung-zero gas-cell scheduler
+  elements and the step's active cells with the new rows before the next stage.
 
 ### Restart/reload behavior
 

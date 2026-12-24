@@ -1791,6 +1791,20 @@ void HierarchicalTimeBinScheduler::materializeGenericRepresentationForAppend() {
   validateInternalState("HierarchicalTimeBinScheduler::materializeGenericRepresentationForAppend");
 }
 
+void HierarchicalTimeBinScheduler::replaceRungZeroElements(std::uint32_t element_count) {
+  if (m_max_bin != 0U) {
+    throw std::logic_error("HierarchicalTimeBinScheduler::replaceRungZeroElements requires max_bin == 0");
+  }
+  const bool substep_open = m_substep_open;
+  reset(element_count, 0U, m_current_tick);
+  m_substep_open = substep_open;
+  if (substep_open) {
+    m_diagnostics.active_elements = element_count;
+    m_diagnostics.active_fraction = element_count == 0U ? 0.0 : 1.0;
+    m_diagnostics.active_count_by_bin[0] = element_count;
+  }
+}
+
 void HierarchicalTimeBinScheduler::appendElements(
     std::uint32_t new_element_count,
     std::uint8_t initial_bin,

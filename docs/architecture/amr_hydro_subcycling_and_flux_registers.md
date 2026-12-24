@@ -153,6 +153,15 @@ cell. The copy-and-publish regrid transaction plans this against its candidate, 
 refine/derefine plans it in the same commit; the pre-image transaction restores the rows on rejection. A hosted
 particle with no replacement cell rejects the regrid before anything changes.
 
+## Active gas cells after a regrid (2026-12-24)
+
+A regrid runs inside the hydro stage, so the gas-cell scheduler and the step's active set still describe the old
+rows. When a stage changes `cellIndexGeneration`, `TimeCoordinator` replaces the scheduler's elements with the new
+rows (`HierarchicalTimeBinScheduler::replaceRungZeroElements`) and points the active set at them, before the next
+stage. The closing gravity kick then reaches every new cell, and the time-bin update and checkpoint see one element
+per cell. This relies on gas runs being global-step only (`hierarchical_max_rung=0`), where no element has per-rung
+history to carry over; gas with hierarchical rungs needs an identity-keyed remap first.
+
 ## M2D fixed-key reflux workspace
 
 `FluxRegisterAccumulator` retains its default dynamically keyed compatibility constructor and `entries()` interface. Production synchronized hydro may instead construct it with a PMR resource and call `prepareFixedKeys(sorted_unique_keys)` before advancing a patch. Valid records use a fixed sorted lookup and preallocated accumulator slots, preserving each key’s contribution order; an unknown key is rejected. `fixedWorkspaceBytes(key_count)` provides a checked retained-capacity bound including alignment slack. The caller must keep the resource alive until the accumulator is destroyed and separately admit key-collection scratch and materialized result vectors. No restart format or scientific solver contract changes. This additive interface does not certify all AMR phase allocations.

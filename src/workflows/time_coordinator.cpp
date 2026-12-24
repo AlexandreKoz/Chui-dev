@@ -1457,7 +1457,7 @@ void TimeCoordinator::runRungZeroSegment(
 
     const std::span<const std::uint32_t> active_particles =
         particle_scheduler.beginSubstep();
-    const std::span<const std::uint32_t> active_cells =
+    std::span<const std::uint32_t> active_cells =
         gas_cell_scheduler.beginSubstep();
     if (particle_scheduler.currentTick() != gas_cell_scheduler.currentTick()) {
       throw std::runtime_error("particle and gas-cell schedulers lost their shared integer timeline");
@@ -1586,6 +1586,8 @@ void TimeCoordinator::runRungZeroSegment(
       global_step_retries = 0U;
       global_step_retry_dt_limit = 0.0;
     }
+    // A regrid during the step replaced the gas rows (and the scheduler's set).
+    active_cells = gas_cell_scheduler.activeElements();
     if (cosmology_background != nullptr) {
       const double a_next = integrator_state.current_scale_factor;
       if (!std::isfinite(a_next) || a_next <= 0.0 || a_next + 1.0e-14 < step_begin_scale_factor) {
@@ -3346,6 +3348,7 @@ void TimeCoordinator::dispatchStage(
 
   coordinatePmRefreshDirective(context);
 
+  const std::uint64_t cell_generation_before_stage = context.state.cellIndexGeneration();
   SimulationRuntimeEpochSource epoch_source(
       context.state, m_time_state.m_particle_scheduler, context.integrator_state);
   internal::RuntimeStageResourceBundle stage_resources(context);
@@ -3406,6 +3409,24 @@ void TimeCoordinator::dispatchStage(
       break;
     }
   }
+  if (context.state.cellIndexGeneration() != cell_generation_before_stage) {
+    refreshGasCellActiveSet(context);
+  }
+}
+
+// An AMR regrid inside a stage renumbers and resizes the gas cells. The gas-cell
+// scheduler and the step's active set were taken from the old rows, and every
+// later consumer (closing gravity kick, sources, time-bin update, checkpoint)
+// needs the new ones. Only the global-step driver carries gas, and all of its
+// cells are active.
+void TimeCoordinator::refreshGasCellActiveSet(core::StepContext& context) {
+  core::HierarchicalTimeBinScheduler& cells = m_time_state.m_gas_cell_scheduler;
+  if (cells.maxBin() != 0U) return;  // gas-free hierarchical driver
+  cells.replaceRungZeroElements(static_cast<std::uint32_t>(context.state.cells.size()));
+  context.active_set.cell_indices = cells.activeElements();
+  context.active_set.cells_are_subset = false;
+  context.active_set.cells_from_scheduler = !context.active_set.cell_indices.empty();
+  context.active_set.source_cell_index_generation = context.state.cellIndexGeneration();
 }
 
 }  // namespace cosmosim::workflows

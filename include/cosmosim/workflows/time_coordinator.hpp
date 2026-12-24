@@ -161,6 +161,8 @@ class TimeCoordinator {
   void dispatchStage(
       core::StepContext& context,
       bool require_output_safe_boundary);
+  // Re-reads the gas-cell set after a stage that renumbered the rows.
+  void refreshGasCellActiveSet(core::StepContext& context);
 
   const RuntimeServices& m_services;
   RungZeroTimeState& m_time_state;
