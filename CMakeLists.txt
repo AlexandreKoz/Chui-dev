@@ -1897,6 +1897,26 @@ if(COSMOSIM_ENABLE_TESTS)
   endif()
 
   if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_HDF5)
+    # A1: per-cell gravity kick across automatic regrid, restart and rank count.
+    add_executable(test_integration_amr_regrid_kick_mpi tests/integration/test_amr_regrid_kick_mpi.cpp)
+    target_link_libraries(test_integration_amr_regrid_kick_mpi PRIVATE cosmosim_all)
+    foreach(chui_kick_case IN ITEMS gas mhd)
+      foreach(chui_kick_np IN ITEMS 1 2 4)
+        set(chui_kick_test integration_amr_regrid_kick_${chui_kick_case}_mpi_np${chui_kick_np})
+        add_test(
+          NAME ${chui_kick_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_kick_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_amr_regrid_kick_mpi> ${MPIEXEC_POSTFLAGS} ${chui_kick_case})
+        set_tests_properties(${chui_kick_test} PROPERTIES
+          LABELS "integration;runtime_truth;amr;restart;mpi" RUN_SERIAL TRUE)
+        # The one-rank run writes the reference that 2 and 4 ranks compare against.
+        if(chui_kick_np EQUAL 1)
+          set_tests_properties(${chui_kick_test} PROPERTIES FIXTURES_SETUP amr_kick_${chui_kick_case})
+        else()
+          set_tests_properties(${chui_kick_test} PROPERTIES FIXTURES_REQUIRED amr_kick_${chui_kick_case})
+        endif()
+      endforeach()
+    endforeach()
     add_executable(test_integration_star_formation_source_runtime_mpi tests/integration/test_star_formation_source_runtime_mpi.cpp)
     target_link_libraries(test_integration_star_formation_source_runtime_mpi PRIVATE cosmosim_all)
 
