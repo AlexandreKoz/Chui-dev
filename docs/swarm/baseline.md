@@ -21,15 +21,17 @@ Build trees are removed after each preset to save disk.
 
 | Preset | Configure | Build | Passed | Skipped | Failed | Build time | Test time |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `cpu-only-debug` | ok | ok | 248 of 252 | 4 | 0 | 299 s | 1749 s |
+| `cpu-only-debug` | ok | ok | 248 of 252 | 4 | 0 | 299 s | 1750 s |
 | `mpi-hdf5-fftw-debug` | ok | ok | 478 of 481 | 1 | 2 | 336 s | 2960 s |
+| `hdf5-debug` | ok | ok | 275 of 277 | 2 | 0 | 302 s | 1592 s |
+| `pm-hdf5-fftw-debug` | ok | ok | 284 of 285 | 1 | 0 | 278 s | 1840 s |
 
 ## Skipped tests
 
-`cpu-only-debug`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`,
-`integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`.
-
-`mpi-hdf5-fftw-debug`: `integration_mhd_composition_production_path` (the Pass 21A test in order B1).
+- `cpu-only-debug`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
+- `mpi-hdf5-fftw-debug`: `integration_mhd_composition_production_path`
+- `hdf5-debug`: `integration_mhd_composition_production_path`, `unit_treepm_amr_force_resolution`
+- `pm-hdf5-fftw-debug`: `integration_mhd_composition_production_path`
 
 ## Failures
 
