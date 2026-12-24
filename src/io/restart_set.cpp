@@ -5,6 +5,7 @@
 #include <fstream>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 
 #include "core/internal/sha256.hpp"
@@ -155,6 +156,64 @@ struct ReadMarker {
   return marker;
 }
 
+[[nodiscard]] RestartSetReceipt verifyMemberAgainstMarker(
+    std::string_view marker_suffix,
+    const std::filesystem::path& member_path,
+    const RestartSetDeclaration& declaration,
+    std::string_view payload_sha256_hex,
+    std::string_view schema_name,
+    std::uint32_t schema_version,
+    std::string_view config_hash_hex,
+    std::uint64_t step_index) {
+  const std::filesystem::path member = std::filesystem::absolute(member_path).lexically_normal();
+  std::filesystem::path marker_path =
+      (member.parent_path() / declaration.marker_relative_path).lexically_normal();
+  marker_path += marker_suffix;
+  const ReadMarker marker = readMarker(marker_path);
+  const RestartSetManifest& manifest = marker.manifest;
+  if (manifest.generation_id != declaration.generation_id ||
+      manifest.member_count != declaration.member_count) {
+    reject("RESTART_SET_MISMATCH", "file and completion marker belong to different sets");
+  }
+  if (manifest.schema_name != schema_name || manifest.schema_version != schema_version ||
+      manifest.config_hash_hex != config_hash_hex || manifest.step_index != step_index) {
+    reject("RESTART_SET_MISMATCH", "file schema, configuration or epoch differs from its accepted set");
+  }
+  for (const RestartSetMemberRecord& record : manifest.members) {
+    const std::filesystem::path listed =
+        (marker_path.parent_path() / record.relative_path).lexically_normal();
+    std::error_code error;
+    const std::uint64_t size = std::filesystem::is_regular_file(listed, error) && !error
+        ? std::filesystem::file_size(listed, error)
+        : 0U;
+    if (error || size == 0U) {
+      reject("RESTART_SET_INCOMPLETE",
+             "member " + std::to_string(record.member_index) + " is missing: " + listed.string());
+    }
+    if (size != record.file_size) {
+      reject("RESTART_SET_MISMATCH",
+             "member " + std::to_string(record.member_index) + " changed size since acceptance");
+    }
+  }
+  const RestartSetMemberRecord& own = manifest.members[declaration.member_index];
+  const std::filesystem::path own_listed =
+      (marker_path.parent_path() / own.relative_path).lexically_normal();
+  std::error_code equivalent_error;
+  if (!std::filesystem::equivalent(own_listed, member, equivalent_error) || equivalent_error) {
+    reject("RESTART_SET_MISMATCH", "this file is not the one the set accepted as member " +
+                                       std::to_string(declaration.member_index));
+  }
+  if (own.payload_sha256_hex != payload_sha256_hex) {
+    reject("RESTART_SET_MISMATCH", "stale or replaced member: payload digest differs from the accepted set");
+  }
+  return RestartSetReceipt{
+      .generation_id = manifest.generation_id,
+      .member_count = manifest.member_count,
+      .member_index = declaration.member_index,
+      .set_digest_hex = marker.digest_hex,
+  };
+}
+
 }  // namespace
 
 std::string restartSetGenerationId(
@@ -246,52 +305,38 @@ RestartSetReceipt verifyRestartSetMember(
     std::uint32_t schema_version,
     std::string_view config_hash_hex,
     std::uint64_t step_index) {
-  const std::filesystem::path member = std::filesystem::absolute(member_path).lexically_normal();
-  const std::filesystem::path marker_path =
-      (member.parent_path() / declaration.marker_relative_path).lexically_normal();
-  const ReadMarker marker = readMarker(marker_path);
-  const RestartSetManifest& manifest = marker.manifest;
-  if (manifest.generation_id != declaration.generation_id ||
-      manifest.member_count != declaration.member_count) {
-    reject("RESTART_SET_MISMATCH", "file and completion marker belong to different sets");
+  return verifyMemberAgainstMarker(
+      {}, member_path, declaration, payload_sha256_hex, schema_name, schema_version, config_hash_hex, step_index);
+}
+
+RestartSetReceipt verifyStagedRestartSetMember(
+    const std::filesystem::path& member_path,
+    const RestartSetDeclaration& declaration,
+    std::string_view payload_sha256_hex,
+    std::string_view schema_name,
+    std::uint32_t schema_version,
+    std::string_view config_hash_hex,
+    std::uint64_t step_index) {
+  return verifyMemberAgainstMarker(
+      k_restart_set_staged_suffix, member_path, declaration, payload_sha256_hex, schema_name, schema_version, config_hash_hex, step_index);
+}
+
+bool commitRestartSetMarker(
+    const std::filesystem::path& marker_path,
+    std::string* durability_error,
+    bool durable_publication) {
+  std::filesystem::path staged_path = marker_path;
+  staged_path += k_restart_set_staged_suffix;
+  try {
+    internal::atomicReplaceFile(
+        staged_path, marker_path,
+        durable_publication ? internal::FileDurability::kDurablePublication
+                            : internal::FileDurability::kAtomicVisibility);
+  } catch (const internal::PublishedButNotDurableError& error) {
+    if (durability_error != nullptr) *durability_error = error.what();
+    return false;
   }
-  if (manifest.schema_name != schema_name || manifest.schema_version != schema_version ||
-      manifest.config_hash_hex != config_hash_hex || manifest.step_index != step_index) {
-    reject("RESTART_SET_MISMATCH", "file schema, configuration or epoch differs from its accepted set");
-  }
-  for (const RestartSetMemberRecord& record : manifest.members) {
-    const std::filesystem::path listed =
-        (marker_path.parent_path() / record.relative_path).lexically_normal();
-    std::error_code error;
-    const std::uint64_t size = std::filesystem::is_regular_file(listed, error) && !error
-        ? std::filesystem::file_size(listed, error)
-        : 0U;
-    if (error || size == 0U) {
-      reject("RESTART_SET_INCOMPLETE",
-             "member " + std::to_string(record.member_index) + " is missing: " + listed.string());
-    }
-    if (size != record.file_size) {
-      reject("RESTART_SET_MISMATCH",
-             "member " + std::to_string(record.member_index) + " changed size since acceptance");
-    }
-  }
-  const RestartSetMemberRecord& own = manifest.members[declaration.member_index];
-  const std::filesystem::path own_listed =
-      (marker_path.parent_path() / own.relative_path).lexically_normal();
-  std::error_code equivalent_error;
-  if (!std::filesystem::equivalent(own_listed, member, equivalent_error) || equivalent_error) {
-    reject("RESTART_SET_MISMATCH", "this file is not the one the set accepted as member " +
-                                       std::to_string(declaration.member_index));
-  }
-  if (own.payload_sha256_hex != payload_sha256_hex) {
-    reject("RESTART_SET_MISMATCH", "stale or replaced member: payload digest differs from the accepted set");
-  }
-  return RestartSetReceipt{
-      .generation_id = manifest.generation_id,
-      .member_count = manifest.member_count,
-      .member_index = declaration.member_index,
-      .set_digest_hex = marker.digest_hex,
-  };
+  return true;
 }
 
 void publishStagedRestartMember(

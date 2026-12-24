@@ -165,6 +165,12 @@ void testLegacyRestartConfigurationCompatibility(
   state.metadata.normalized_config_hash_hex = payload.normalized_config_hash_hex;
   state.metadata.normalized_config_hash = core::stableConfigHash(payload.normalized_config_text);
   payload.provenance = source.provenance;
+  { // a checkpoint of that age predates the set contract and declares no set
+    std::istringstream lines(payload.provenance.derived_runtime_state);
+    std::string kept, line;
+    while (std::getline(lines, line)) if (!line.starts_with("restart_set.")) kept += line + "\n";
+    payload.provenance.derived_runtime_state = kept;
+  }
   payload.provenance.config_hash_hex = payload.normalized_config_hash_hex;
   payload.provenance.normalized_config_hash_hex = payload.normalized_config_hash_hex;
   payload.provenance.normalized_config_sha256_hex = core::strongConfigHashSha256Hex(payload.normalized_config_text);
