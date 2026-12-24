@@ -33,7 +33,9 @@
 #endif
 
 #include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_transport.hpp"
 
 namespace {
@@ -117,6 +119,43 @@ rad::RadiationWorkState work(const core::RadiationMomentSoa& m) {
     w.gz[i] = m.flux_z_comoving[i];
   }
   return w;
+}
+
+// Order C3 (RBA-F05, EXP-A06-05): a failure on ONE rank must make EVERY rank
+// throw from the interval, never leave a peer waiting in an exchange.
+rad::RadiationRuntimeSettings runtimeSettings(const par::MpiContext& mpi,
+                                              const rad::RadiationTransportSettings& transport) {
+  rad::RadiationRuntimeSettings rs;
+  rs.spectrum = rad::buildRadiationSpectralDefinition("grey", 0.0, rad::SpectralShape{});
+  rs.config.enabled = true;
+  rs.config.spectral_profile = core::RtSpectralProfileConfig::kGrey;
+  rs.coupling.c_code = 1.0;
+  rs.coupling.c_hat_code = 1.0;
+  rs.transport = transport;
+  rs.transport.mpi = &mpi;
+  return rs;
+}
+
+core::SimulationState runtimeState(const std::vector<Leaf>& leaves, const rad::RadiationRuntimeSettings& rs) {
+  core::SimulationState state;
+  state.radiation = build(leaves);
+  state.radiation.spectral_profile = rs.spectrum.profile;
+  state.radiation.spectral_definition_sha256 = rs.spectrum.sha256;
+  state.radiation.group_edges_ev = rs.spectrum.edges_ev;
+  state.radiation.c_hat_over_c = 1.0;
+  return state;
+}
+
+// True when prepareInterval threw on this rank.
+bool refuses(const rad::RadiationRuntimeSettings& rs, const core::SimulationState& state, double dt) {
+  rad::RadiationIntervalInputs in;
+  in.dt_proper_code = dt;
+  try {
+    (void)rad::RadiationRuntime(rs).prepareInterval(state, in);
+  } catch (const std::exception&) {
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -220,6 +259,16 @@ int main(int argc, char** argv) {
         refused = std::string(e.what()).find("collective") != std::string::npos;
       }
       require(refused, "asymmetric low headroom refuses collectively on every rank", rank);
+    }
+    // One-rank failures through the whole runtime interval.
+    {
+      const rad::RadiationRuntimeSettings rs = runtimeSettings(mpi, settings);
+      const core::SimulationState good = runtimeState(mine, rs);
+      require(!refuses(rs, good, 0.05), "a healthy interval is accepted", rank);
+      require(refuses(rs, good, rank == 0 ? -1.0 : 0.05), "bad dt on rank 0 refuses on every rank", rank);
+      core::SimulationState foreign = good;
+      if (rank == size - 1) foreign.radiation.spectral_definition_sha256.assign(64U, '0');
+      require(refuses(rs, foreign, 0.05), "foreign spectrum on the last rank refuses on every rank", rank);
     }
   }
 #if COSMOSIM_ENABLE_MPI

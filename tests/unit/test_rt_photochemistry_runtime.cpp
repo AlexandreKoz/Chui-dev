@@ -193,9 +193,57 @@ void testGreyPathHasNoPhotoExchange() {
   CHUI_REQUIRE(rep.photons_absorbed_count == 0.0 && rep.photo_species_rows == 0U);
 }
 
+// Order C3 (RBA-F09 ledger, EXP-A06-01): joint recombination. Mostly ionized
+// gas recombines while it absorbs, so the NET ionization change differs from
+// the GROSS number of photo-events that absorbed photons must equal.
+void ionize(core::SimulationState& state) {
+  const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+  auto lane = [&](ph::ChemicalSpecies s) { return layout.speciesLane(static_cast<std::size_t>(s)); };
+  for (std::uint32_t row = 0; row < 8U; ++row) {
+    const double h = state.gas_composition.value(lane(ph::ChemicalSpecies::kHI), row);
+    const double he = state.gas_composition.value(lane(ph::ChemicalSpecies::kHeI), row);
+    state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHI), row, 0.1 * h);
+    state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHII), row, 0.9 * h);
+    state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeI), row, 0.1 * he);
+    state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeII), row, 0.5 * he);
+    state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeIII), row, 0.4 * he);
+  }
+}
+
+r::RadiationIntervalReport runJoint(double c_fraction, double dt, double initial_energy, double luminosity) {
+  core::SimulationState state = makeState();
+  ionize(state);
+  r::RadiationRuntimeSettings s = settings(c_fraction);
+  s.joint_recombination = true;
+  const r::RadiationRuntime rt(s);
+  r::allocateRadiationState(state, rt.settings().spectrum, c_fraction, 1.0, 0U);
+  for (double& e : state.radiation.energy_density_comoving) e = initial_energy;
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = dt;
+  in.interval_index = 1U;
+  if (luminosity > 0.0) {
+    for (std::uint32_t g = 0; g < s.spectrum.groupCount(); ++g) in.sources.push_back({0U, 3U, g, luminosity});
+  }
+  const Nuclei before = nuclei(state);
+  const r::RadiationIntervalReport rep = rt.advanceInterval(state, in);
+  const Nuclei after = nuclei(state);
+  for (std::size_t row = 0; row < 8U; ++row) {
+    CHUI_REQUIRE(std::abs(after.h[row] - before.h[row]) <= 1.0e-13 * before.h[row]);
+    CHUI_REQUIRE(std::abs(after.he[row] - before.he[row]) <= 1.0e-13 * before.he[row]);
+  }
+  return rep;
+}
+
+void testJointRecombinationLedger() {
+  const r::RadiationIntervalReport dim = runJoint(1.0, 0.02, 1.0, 5.0);
+  CHUI_REQUIRE(dim.photons_absorbed_count > 0.0);
+  CHUI_REQUIRE(dim.photon_event_residual <= 1.0e-9);
+}
+
 }  // namespace
 
 int main() {
+  testJointRecombinationLedger();
   testCoupledIntervalsAndChronology(1.0);
   testCoupledIntervalsAndChronology(0.1);
   testGreyPathHasNoPhotoExchange();
