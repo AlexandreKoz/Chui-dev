@@ -1,4 +1,5 @@
 #include "cosmosim/workflows/runtime_capabilities.hpp"
+#include "cosmosim/workflows/hydro_amr_runtime.hpp"
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/io/ic_reader.hpp"
 
@@ -150,10 +151,80 @@ void testJsonSerialization() {
   std::filesystem::remove(path);
 }
 
+// Unlike assert, this also checks in release builds.
+void require(bool condition, const char* what) {
+  if (!condition) throw std::runtime_error(std::string("requirement failed: ") + what);
+}
+
+std::string admissionRefusal(const cosmosim::core::SimulationConfig& config) {
+  try {
+    cosmosim::workflows::validateRequestedRuntimeCapabilities(
+        config, cosmosim::workflows::buildRuntimeCapabilityReport(config));
+  } catch (const std::invalid_argument& error) {
+    return error.what();
+  }
+  return {};
+}
+
+// The magnetized update never applies the legacy in-solver cooling source, so
+// that combination would silently run without cooling.
+void testMhdLegacyCoolingRefused() {
+  auto config = cosmosim::core::makeUnvalidatedSimulationConfigForTests();
+  config.numerics.hierarchical_max_rung = 0;
+  config.numerics.global_step_max_retries = 1;
+  config.mhd.enabled = true;
+  config.physics.enable_cooling = true;
+  config.physics.thermochemistry_backend =
+      cosmosim::core::ThermochemistryBackendMode::kLegacyCooling;
+  const std::string refusal =
+      cosmosim::workflows::mhdProductionDispatchRefusal(config, cosmosim::core::ModePolicy{});
+  require(refusal.find("legacy_cooling") != std::string::npos, "MHD refuses legacy cooling");
+  require(admissionRefusal(config).find("legacy_cooling") != std::string::npos,
+          "startup admission reports the legacy cooling refusal");
+
+  auto without_cooling = config;
+  without_cooling.physics.enable_cooling = false;
+  require(admissionRefusal(without_cooling).find("legacy_cooling") == std::string::npos,
+          "MHD without cooling is not refused for cooling");
+  auto part2 = config;
+  part2.physics.thermochemistry_backend =
+      cosmosim::core::ThermochemistryBackendMode::kAnalyticReference;
+  require(admissionRefusal(part2).find("legacy_cooling") == std::string::npos,
+          "a Part 2 backend is not refused");
+  auto hydro = config;
+  hydro.mhd.enabled = false;
+  require(admissionRefusal(hydro).empty(), "nonmagnetic legacy cooling stays admitted");
+}
+
+// The collective single-file science codec has no radiation layout, so such a
+// run would otherwise fail at its first snapshot.
+void testMultiRankRadiationSingleFileRefused() {
+  auto config = cosmosim::core::makeUnvalidatedSimulationConfigForTests();
+  config.numerics.hierarchical_max_rung = 0;
+  config.physics.rt.enabled = true;
+  config.parallel.mpi_ranks_expected = 2;
+  for (const auto layout : {cosmosim::core::ScienceSnapshotLayout::kAuto,
+                            cosmosim::core::ScienceSnapshotLayout::kSingle}) {
+    config.output.snapshot_layout = layout;
+    require(admissionRefusal(config).find("output.snapshot_layout=sharded") != std::string::npos,
+            "multi-rank radiation with a single-file layout names sharded as the workaround");
+  }
+  config.output.snapshot_layout = cosmosim::core::ScienceSnapshotLayout::kSharded;
+  require(admissionRefusal(config).empty(), "sharded multi-rank radiation stays admitted");
+  config.output.snapshot_layout = cosmosim::core::ScienceSnapshotLayout::kAuto;
+  config.parallel.mpi_ranks_expected = 1;
+  require(admissionRefusal(config).empty(), "single-rank radiation stays admitted");
+  config.parallel.mpi_ranks_expected = 2;
+  config.physics.rt.enabled = false;
+  require(admissionRefusal(config).empty(), "multi-rank runs without radiation stay admitted");
+}
+
 }  // namespace
 
 int main() {
   testCapabilityTruth();
+  testMhdLegacyCoolingRefused();
+  testMultiRankRadiationSingleFileRefused();
   testPowerSpectrumCapabilitySchedulingTruth();
   testJsonSerialization();
   return 0;

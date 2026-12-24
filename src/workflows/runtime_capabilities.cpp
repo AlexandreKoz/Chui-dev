@@ -438,6 +438,13 @@ std::string mhdProductionDispatchRefusal(const core::SimulationConfig& config,
            "owner of MHD interval retries (the MHD stepper never commits a shortened interval "
            "on its own)";
   }
+  if (config.physics.enable_cooling &&
+      config.physics.thermochemistry_backend == core::ThermochemistryBackendMode::kLegacyCooling) {
+    return "physics.enable_cooling=true with physics.thermochemistry_backend=legacy_cooling: the "
+           "magnetized hydro update never applies the legacy in-solver cooling source, so the run "
+           "would silently not cool; select a Part 2 thermochemistry_backend or set "
+           "physics.enable_cooling=false";
+  }
   // Pass 06 (M03-07): automatic regrid is admitted for MHD - the bridge
   // applies every refine/derefine as one gas + magnetic transaction
   // (MhdRuntimeBridge::applyMagnetizedRegridPlan). Development status:
@@ -536,6 +543,16 @@ void validateRequestedRuntimeCapabilities(
     if (!refusal.empty()) {
       throw std::invalid_argument("MHD_UNSUPPORTED_PHYSICS: " + refusal);
     }
+  }
+  // Temporary guard: the collective single-file science codec has no radiation
+  // layout (io/snapshot_hdf5.cpp), so such a run would fail at its first
+  // snapshot. Order A10 builds the collective output and removes this.
+  if (config.physics.rt.enabled && config.parallel.mpi_ranks_expected > 1 &&
+      (config.output.snapshot_layout == core::ScienceSnapshotLayout::kAuto ||
+       config.output.snapshot_layout == core::ScienceSnapshotLayout::kSingle)) {
+    throw std::invalid_argument(
+        "RADIATION_UNSUPPORTED_OUTPUT: physics.rt_enabled=true on more than one MPI rank cannot "
+        "write a collective single-file science snapshot; set output.snapshot_layout=sharded");
   }
   if (config.numerics.gravity_solver == core::GravitySolver::kTreePm) {
     gravity::requireTreePmSupportOrThrow(

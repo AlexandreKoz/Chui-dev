@@ -96,6 +96,9 @@ gravity_softening = 2.5 kpc
 output_stem = snapshot
 restart_stem = restart
 
+[physics]
+enable_cooling = false
+
 [mhd]
 enabled = true
 )";

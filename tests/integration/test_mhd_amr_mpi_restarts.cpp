@@ -449,7 +449,8 @@ void testConfigAndCapabilityAdmission() {
   CHUI_REQUIRE(numerics != std::string::npos);
   supported_text.insert(numerics + std::string("[numerics]\n").size(),
                         "global_step_max_retries = 1\n");
-  supported_text += "\n[mhd]\nenabled = true\n";
+  // The magnetized update has no legacy cooling source; that combination is refused.
+  supported_text += "\n[physics]\nenable_cooling = false\n[mhd]\nenabled = true\n";
   const auto supported = cosmosim::core::loadFrozenConfigFromString(supported_text, "mhd_supported");
   const std::string supported_refusal = cosmosim::workflows::mhdProductionDispatchRefusal(
       supported.config, cosmosim::core::ModePolicy{});

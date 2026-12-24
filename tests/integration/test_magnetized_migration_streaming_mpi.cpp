@@ -92,6 +92,8 @@ struct Shape {
 core::SimulationConfig makeConfig(int world_size, const Shape& shape) {
   auto config = core::makeUnvalidatedSimulationConfigForTests();
   config.mhd.enabled = shape.magnetized;
+  // The magnetized update has no legacy cooling source; that combination is refused.
+  if (shape.magnetized) config.physics.enable_cooling = false;
   config.mhd.io.initial_field_seed = core::MhdInitialFieldSeedConfigMode::kUniform;
   config.mhd.io.initial_field_uniform_b_x_comoving = 0.125;
   config.mhd.performance.mhd_comm_budget_mib_per_rank = shape.cap_mib;
