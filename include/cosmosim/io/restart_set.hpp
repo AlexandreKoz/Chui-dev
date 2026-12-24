@@ -6,14 +6,22 @@
 // A rank file of such a checkpoint declares, inside its integrity-protected
 // provenance text, the set it belongs to. The set is accepted only when the
 // marker `<restart_stem>_<step>.complete` in the shared run directory lists
-// every member with its size and payload SHA-256; writing that marker is the
-// single commit point. A declaring member without a matching marker is not a
-// checkpoint. Checkpoints without a declaration (serial runs and files written
+// every member with its size and payload SHA-256. The writer first stages the
+// marker as `<marker>.staged`, which no reader opens, has every rank check its
+// member against it, and only then renames it. That rename is the single
+// commit point: nothing withdraws a set afterwards. A declaring member without
+// a matching marker is not a checkpoint. Checkpoints without a declaration (serial runs and files written
 // before this contract) are unchanged.
 //
 // The marker names members relative to its own directory and every member
 // names the marker relative to its own directory, so a run tree can be moved
-// as a whole. All members must be visible to the reader (shared filesystem).
+// as a whole.
+//
+// Filesystem assumptions: every rank sees the same run tree (shared
+// filesystem); renaming within one directory is atomic; a file that was closed
+// by one rank is seen complete by another that opens it after a later
+// collective; and fsync of a file and of its directory makes them durable.
+// Entries of newly created parent directories are not synced separately.
 
 #include <cstdint>
 #include <filesystem>
@@ -25,6 +33,8 @@
 namespace cosmosim::io {
 
 inline constexpr std::string_view k_restart_set_contract = "chui_restart_set_v1";
+// Appended to the marker's name while the set is not yet accepted.
+inline constexpr std::string_view k_restart_set_staged_suffix = ".staged";
 
 // What a rank file says about its set.
 struct RestartSetDeclaration {
@@ -92,6 +102,26 @@ void writeRestartSetMarker(
     std::uint32_t schema_version,
     std::string_view config_hash_hex,
     std::uint64_t step_index);
+
+// The same check against the marker staged at `<declared marker>.staged`: the
+// writer's last check of its member before the set is committed. The receipt is
+// not an acceptance.
+[[nodiscard]] RestartSetReceipt verifyStagedRestartSetMember(
+    const std::filesystem::path& member_path,
+    const RestartSetDeclaration& declaration,
+    std::string_view payload_sha256_hex,
+    std::string_view schema_name,
+    std::uint32_t schema_version,
+    std::string_view config_hash_hex,
+    std::uint64_t step_index);
+
+// Commits a set: renames `<marker_path>.staged` to marker_path. Returns false
+// if the marker has its final name but that rename may not be durable (the set
+// is accepted and must be kept); throws only if nothing was renamed.
+[[nodiscard]] bool commitRestartSetMarker(
+    const std::filesystem::path& marker_path,
+    std::string* durability_error,
+    bool durable_publication = true);
 
 // Publishes a verified, closed staged member under its final name.
 void publishStagedRestartMember(

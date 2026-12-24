@@ -10,6 +10,9 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
+
+#include "cosmosim/core/build_config.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -39,7 +42,36 @@ std::atomic<std::uint64_t> g_temp_counter{0};
   return parent.empty() ? std::filesystem::path(".") : parent;
 }
 
+PublicationTestHook g_publication_test_hook;
+
+void reachPublicationPoint(PublicationPoint point, const std::filesystem::path& output_path) {
+#if COSMOSIM_ENABLE_TESTS
+  if (g_publication_test_hook) {
+    g_publication_test_hook(point, output_path);
+  }
+#else
+  static_cast<void>(point);
+  static_cast<void>(output_path);
+#endif
+}
+
+// Every failure after the rename is reported as one type.
+template <typename Body>
+void afterRename(const std::filesystem::path& output_path, Body&& body) {
+  try {
+    body();
+  } catch (const std::exception& error) {
+    throw PublishedButNotDurableError(
+        "published " + output_path.string() + " but its durability is unconfirmed: " +
+        error.what());
+  }
+}
+
 }  // namespace
+
+void setPublicationTestHook(PublicationTestHook hook) {
+  g_publication_test_hook = std::move(hook);
+}
 
 void ensureParentDirectory(const std::filesystem::path& output_path) {
   const std::filesystem::path parent = output_path.parent_path();
@@ -180,9 +212,11 @@ void atomicReplaceFile(
     throw std::invalid_argument("transactional temporary path equals final path");
   }
   ensureParentDirectory(output_path);
+  reachPublicationPoint(PublicationPoint::kBeforeFileSync, output_path);
   if (durability == FileDurability::kDurablePublication) {
     syncFileForDurability(temporary_path);
   }
+  reachPublicationPoint(PublicationPoint::kBeforeRename, output_path);
 
 #if defined(_WIN32)
   const bool destination_exists = std::filesystem::exists(output_path);
@@ -214,22 +248,30 @@ void atomicReplaceFile(
   if (!ok) {
     throw std::runtime_error(platformErrorMessage("failed to atomically publish file"));
   }
-  if (durability == FileDurability::kDurablePublication) {
-    // Flush the now-published file through a supported API. Windows does not
-    // expose a POSIX-equivalent portable directory-fsync contract, so the
-    // durability guarantee is explicitly file-content durability plus the
-    // strongest supported replacement/move publication semantics above.
-    syncFileForDurability(output_path);
-  }
+  afterRename(output_path, [&]() {
+    reachPublicationPoint(PublicationPoint::kAfterRename, output_path);
+    if (durability == FileDurability::kDurablePublication) {
+      // Flush the now-published file through a supported API. Windows does not
+      // expose a POSIX-equivalent portable directory-fsync contract, so the
+      // durability guarantee is explicitly file-content durability plus the
+      // strongest supported replacement/move publication semantics above.
+      syncFileForDurability(output_path);
+    }
+    reachPublicationPoint(PublicationPoint::kAfterDirectorySync, output_path);
+  });
 #else
   if (::rename(temporary_path.c_str(), output_path.c_str()) != 0) {
     throw std::runtime_error(
         "failed to atomically publish " + temporary_path.string() + " as " +
         output_path.string() + ": " + std::strerror(errno));
   }
-  if (durability == FileDurability::kDurablePublication) {
-    syncDirectoryForDurability(effectiveParent(output_path));
-  }
+  afterRename(output_path, [&]() {
+    reachPublicationPoint(PublicationPoint::kAfterRename, output_path);
+    if (durability == FileDurability::kDurablePublication) {
+      syncDirectoryForDurability(effectiveParent(output_path));
+    }
+    reachPublicationPoint(PublicationPoint::kAfterDirectorySync, output_path);
+  });
 #endif
 }
 
@@ -265,7 +307,12 @@ void TransactionalFileTarget::publish() {
   if (m_published) {
     throw std::logic_error("transactional file target was published twice");
   }
-  atomicReplaceFile(m_temporary_path, m_output_path, m_durability);
+  try {
+    atomicReplaceFile(m_temporary_path, m_output_path, m_durability);
+  } catch (const PublishedButNotDurableError&) {
+    m_published = true;
+    throw;
+  }
   m_published = true;
 }
 

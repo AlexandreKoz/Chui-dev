@@ -60,6 +60,10 @@ enum class ThermochemistryBackend : std::uint8_t {
 [[nodiscard]] std::string_view thermochemistryBackendLabel(ThermochemistryBackend backend) noexcept;
 [[nodiscard]] ThermochemistryBackend thermochemistryBackendFromLabel(std::string_view label);
 
+// Present CMB temperature [K] (Fixsen 2009), used only when the run declares no
+// CMB background (cosmology.radiation_background = none).
+inline constexpr double k_fixsen2009_t_cmb0_k = 2.7255;
+
 // Physical environment of one rate evaluation (proper cgs units).
 struct RateEnvironment {
   double temperature_k = 1.0e4;
@@ -81,6 +85,7 @@ struct RateEnvironment {
   // Dust-to-gas ratio relative to the Milky Way value (0.01).
   double dust_to_gas_relative_mw = 0.0;
   double redshift = 0.0;
+  double t_cmb0_k = k_fixsen2009_t_cmb0_k;  // T_CMB(z) = t_cmb0_k (1+z)
 };
 
 using NetworkState = std::array<double, k_chemical_species_count>;
@@ -238,7 +243,7 @@ struct CoolingHeatingTerms {
 namespace cooling {
 // KWH96 Table 1 primordial terms, Hollenbach & McKee (1979) LTE + Galli &
 // Palla (1998) low-density H2 cooling, Compton cooling off the CMB
-// (T_CMB = 2.7255 (1+z) K, Fixsen 2009).
+// (T_CMB = env.t_cmb0_k (1+z)).
 CoolingHeatingTerms primordial(const RateEnvironment& env, const NetworkState& n,
                                std::size_t species_count, double n_e);
 // Fine-structure cooling of C+ (158 um) and O I (63 um), two-level atoms
@@ -254,7 +259,8 @@ double fineStructureOI(double t, double n_oi, double n_h);
 // recombination cooling (Wolfire et al. eq. 25) is omitted (named channel).
 inline constexpr double k_wolfire2003_phi_pah = 0.5;
 double photoelectricHeating(double t, double n_h, double n_e, double g0, double d_rel);
-double comptonCoolingCoefficient(double redshift);  // erg s^-1 K^-1 per electron
+double comptonCoolingCoefficient(double redshift,
+                                 double t_cmb0_k = k_fixsen2009_t_cmb0_k);  // erg s^-1 K^-1 per electron
 }  // namespace cooling
 
 }  // namespace cosmosim::physics

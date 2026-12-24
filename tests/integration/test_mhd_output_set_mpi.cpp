@@ -49,10 +49,15 @@
 #include "cosmosim/workflows/reference_workflow.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
 #include "io/internal/file_sha256.hpp"
+#include "io/internal/transactional_file.hpp"
 #include "workflows/internal/output_restart_runtime.hpp"
 
 #include <hdf5.h>
 #include <mpi.h>
+#if defined(__linux__)
+#include <sys/inotify.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -679,6 +684,123 @@ std::string errorOf(F&& fn) {
 
 bool contains(const std::string& text, const std::string& code) { return text.find(code) != std::string::npos; }
 
+// Records whether a name ever appeared in a directory, however briefly: a
+// reader that looked at that moment would have seen it.
+class AppearanceWatch {
+ public:
+  AppearanceWatch(const std::filesystem::path& directory, std::string name) : m_name(std::move(name)) {
+#if defined(__linux__)
+    m_fd = ::inotify_init1(IN_NONBLOCK);
+    CHUI_REQUIRE(m_fd >= 0);
+    CHUI_REQUIRE(::inotify_add_watch(m_fd, directory.c_str(), IN_CREATE | IN_MOVED_TO) >= 0);
+#else
+    static_cast<void>(directory);
+#endif
+  }
+  AppearanceWatch(const AppearanceWatch&) = delete;
+  AppearanceWatch& operator=(const AppearanceWatch&) = delete;
+  ~AppearanceWatch() {
+#if defined(__linux__)
+    ::close(m_fd);
+#endif
+  }
+  bool appeared() {
+#if defined(__linux__)
+    alignas(inotify_event) char buffer[4096];
+    for (ssize_t size = ::read(m_fd, buffer, sizeof(buffer)); size > 0; size = ::read(m_fd, buffer, sizeof(buffer))) {
+      for (ssize_t at = 0; at < size;) {
+        const auto* event = reinterpret_cast<const inotify_event*>(buffer + at);
+        if (event->len != 0U && m_name == event->name) m_seen = true;
+        at += static_cast<ssize_t>(sizeof(inotify_event) + event->len);
+      }
+    }
+#endif
+    return m_seen;
+  }
+
+ private:
+  std::string m_name;
+  int m_fd = -1;
+  bool m_seen = false;
+};
+
+// MHD-C20-01: a failure before and after every file sync, rename and directory
+// sync of a checkpoint. Before the commit rename (the marker's, or the file's
+// own in a serial run) nothing of the attempt may remain; from it on, the new
+// checkpoint is complete, readable and kept.
+void testPublicationFaults(
+    const std::filesystem::path& directory,
+    const std::function<std::string(std::uint64_t)>& checkpoint,
+    const std::function<void()>& requirePriorIntact,
+    const std::vector<int>& fault_ranks) {
+  namespace txn = io::internal;
+  // Steps after those of the cases below.
+  std::uint64_t step = k_step + 10U;
+  // This rank's publication points of one clean checkpoint, in order.
+  struct Point {
+    txn::PublicationPoint point;
+    bool marker;
+  };
+  std::vector<Point> points;
+  txn::setPublicationTestHook([&](txn::PublicationPoint point, const std::filesystem::path& path) {
+    if (path.filename().string().rfind("restart_", 0) == 0) {
+      points.push_back({point, path.extension() == ".complete"});
+    }
+  });
+  const std::string clean = checkpoint(step);
+  txn::setPublicationTestHook({});
+  CHUI_REQUIRE(clean.empty());
+
+  for (const int fault_rank : fault_ranks) {
+    int count = static_cast<int>(points.size());
+    MPI_Bcast(&count, 1, MPI_INT, fault_rank, MPI_COMM_WORLD);
+    // Rank 0 alone publishes the marker (.part -> staged -> final), so it has
+    // more points than the other ranks; only a serial run has no marker.
+    CHUI_REQUIRE(count >= (g_size == 1 ? 8 : fault_rank == 0 ? 16 : 8));
+    for (int target = 0; target < count; ++target) {
+      ++step;
+      const SetPaths paths = setPaths(directory, step, g_rank);
+      AppearanceWatch marker_watch(paths.marker.parent_path(), paths.marker.filename().string());
+      int reached = 0;
+      int committed_here = 0;
+      txn::setPublicationTestHook([&](txn::PublicationPoint point, const std::filesystem::path& path) {
+        if (g_rank != fault_rank || path.filename().string().rfind("restart_", 0) != 0) return;
+        if (reached++ != target) return;
+        const bool commit = g_size > 1 ? path.extension() == ".complete"
+                                       : path.filename() == paths.member.filename();
+        committed_here = commit && (point == txn::PublicationPoint::kAfterRename ||
+                                    point == txn::PublicationPoint::kAfterDirectorySync);
+        throw std::runtime_error("injected publication fault");
+      });
+      barrier();
+      const std::string message = checkpoint(step);
+      txn::setPublicationTestHook({});
+      CHUI_REQUIRE(allRanks(!message.empty()));
+      int committed = 0;
+      MPI_Allreduce(&committed_here, &committed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+      CHUI_REQUIRE(allRanks(!std::filesystem::exists(paths.staged)));
+      CHUI_REQUIRE(allRanks(!std::filesystem::exists(paths.marker.string() + ".staged")));
+      CHUI_REQUIRE(allRanks(std::filesystem::exists(paths.member) == (committed != 0)));
+      CHUI_REQUIRE(allRanks(std::filesystem::exists(paths.marker) == (committed != 0 && g_size > 1)));
+      CHUI_REQUIRE(allRanks(marker_watch.appeared() == (committed != 0 && g_size > 1)));
+      requirePriorIntact();
+      barrier();
+      if (committed != 0) {
+        // Kept and accepted, never overwritten; a later step works.
+        const io::RestartReadResult kept = io::readRestartCheckpointHdf5(paths.member);
+        CHUI_REQUIRE(kept.restart_set.has_value() == (g_size > 1));
+        barrier();
+        if (g_size > 1) CHUI_REQUIRE(allRanks(!checkpoint(step).empty()));
+        ++step;
+      }
+      CHUI_REQUIRE(checkpoint(step).empty());  // same-runtime retry
+      (void)io::readRestartCheckpointHdf5(setPaths(directory, step, g_rank).member);
+      barrier();
+    }
+    if (g_rank == 0) std::cerr << "[publication faults] rank " << fault_rank << " points " << count << " ok\n";
+  }
+}
+
 void testRestartSetFaults(
     const std::filesystem::path& root,
     const std::filesystem::path& table,
@@ -716,7 +838,7 @@ void testRestartSetFaults(
                                   "restart_member_publish"};
   if (distributed) {
     phases.insert(phases.end(), {"restart_set_offer", "restart_set_agreement", "restart_set_marker",
-                                 "restart_set_acceptance"});
+                                 "restart_set_acceptance", "restart_set_commit"});
   }
   std::vector<int> fault_ranks{0};
   if (distributed) fault_ranks.push_back(g_size - 1);  // the rank without gas
@@ -725,10 +847,14 @@ void testRestartSetFaults(
   for (const std::string& phase : phases) {
     for (const int fault_rank : fault_ranks) {
       const std::string specification = phase + ":" + std::to_string(fault_rank);
+      AppearanceWatch marker_watch(attempted.marker.parent_path(), attempted.marker.filename().string());
+      barrier();
       CHUI_REQUIRE(::setenv("COSMOSIM_MPI_TEST_FAULT", specification.c_str(), 1) == 0);
       const std::string message = checkpoint(attempt_step);
       CHUI_REQUIRE(::unsetenv("COSMOSIM_MPI_TEST_FAULT") == 0);
       CHUI_REQUIRE(allRanks(!message.empty()));
+      // MHD-C20-01: a failed attempt never showed readers a completion marker.
+      CHUI_REQUIRE(allRanks(!marker_watch.appeared()));
       CHUI_REQUIRE(allRanks(!std::filesystem::exists(attempted.member)));
       CHUI_REQUIRE(allRanks(!std::filesystem::exists(attempted.staged)));
       CHUI_REQUIRE(allRanks(!std::filesystem::exists(attempted.marker)));
@@ -744,6 +870,8 @@ void testRestartSetFaults(
       if (g_rank == 0) std::cerr << "[fault] " << specification << " ok\n";
     }
   }
+
+  testPublicationFaults(directory, checkpoint, requirePriorIntact, fault_ranks);
 
   // 2. A serial run replaces its own checkpoint as before (transactionally);
   // an accepted set is never overwritten.
