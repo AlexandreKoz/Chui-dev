@@ -609,6 +609,7 @@ add_library(cosmosim_amr STATIC
   src/amr/amr_ghost_fill.cpp
   src/amr/amr_hydro_orchestrator.cpp
   src/amr/amr_production_regrid.cpp
+  src/amr/amr_sidecar_host_remap.cpp
   src/amr/amr_geometry_coverage.cpp)
 add_library(cosmosim_physics STATIC
   src/physics/cooling_heating.cpp
@@ -1887,6 +1888,13 @@ if(COSMOSIM_ENABLE_TESTS)
     add_test(NAME ${star_formation_amr_test_name} COMMAND test_integration_star_formation_source_runtime)
     set_tests_properties(${star_formation_amr_test_name} PROPERTIES LABELS "integration;runtime_truth;star_formation;amr" RUN_SERIAL TRUE)
   endforeach()
+
+  if(COSMOSIM_ENABLE_HDF5)
+    add_executable(test_integration_amr_regrid_sidecar_hosts tests/integration/test_amr_regrid_sidecar_hosts.cpp)
+    target_link_libraries(test_integration_amr_regrid_sidecar_hosts PRIVATE cosmosim_all)
+    add_test(NAME integration_amr_regrid_sidecar_hosts COMMAND test_integration_amr_regrid_sidecar_hosts)
+    set_tests_properties(integration_amr_regrid_sidecar_hosts PROPERTIES LABELS "integration;runtime_truth;amr;restart" RUN_SERIAL TRUE)
+  endif()
 
   if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_HDF5)
     add_executable(test_integration_star_formation_source_runtime_mpi tests/integration/test_star_formation_source_runtime_mpi.cpp)

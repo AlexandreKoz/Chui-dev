@@ -1623,3 +1623,9 @@ does for gas parent particles. Migration identifies the host by `gas_cell_id`.
 
 Consequences: hosted particles are not balanced independently of their cells, and a plan that only tried to move them
 moves nothing. No persisted schema changes. The particle record wire version is 4, so ranks must run the same build.
+
+2026-12-24 amendment: AMR regrid renumbered gas-cell rows and left the links behind, so black-hole feedback reached
+whatever cell took the old row. Regrid now remaps both sidecars (`cosmosim/amr/amr_sidecar_host_remap.hpp`). A
+surviving host is followed by `gas_cell_id`. A split or merged host is replaced by the new cell containing the
+particle position limited to the old host cell. The old cell's centre was rejected as a fallback: it is the corner
+shared by all eight children. Tracer `mass_fraction_of_host` is not rescaled.

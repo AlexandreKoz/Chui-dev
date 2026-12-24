@@ -1,11 +1,20 @@
+## 2026-12-24 — AMR derefinement and tracer host mass (OPEN)
+
+- **OPEN.** A production run stops after a derefinement: `gas KDK fresh-force cell index is outside the active slot
+  map` (`src/workflows/gravity_runtime.cpp`). Reproduced on two one-cell patches with gas only, with and without the
+  host-link change: one refined patch and light children fails, the same state with derefinement disabled runs.
+  Derefinement is therefore tested at the AMR level only.
+- **OPEN (model decision).** `TracerModel` sets tracer mass to `mass_fraction_of_host` times the host mass, so a split
+  or merged host would change it. No workflow calls that update today.
+
 ## 2026-12-23 — black-hole/tracer host links in migration (FIXED; related items OPEN)
 
 Fixed: rebalance (magnetized and unmagnetized) and startup placement refused any run whose black holes or tracers had
 a host cell and more than one rank. See ADR-SIDECAR-HOST-001. Evidence: all-field cases of
 `integration_magnetized_migration_streaming_mpi` (np2/4) and `integration_amr_patch_migration`.
 
-- **OPEN (from reading, not run).** AMR regrid replaces the gas-cell rows without remapping
-  `black_holes.host_cell_index` / `tracers.host_cell_index`.
+- **FIXED 2026-12-24.** AMR regrid replaced the gas-cell rows without remapping the host links (reproduced: feedback
+  heated the wrong patch).
 - **OPEN (minor).** `commitGasCellMigration` still refuses to remove the host of a departing particle (no runtime caller).
 
 ## 2026-12-23 — MHD Pass 20C: remaining items (OPEN / NOT_RUN)

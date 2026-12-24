@@ -82,17 +82,27 @@ void mutate(core::SimulationState& state) {
   const std::size_t n = state.cells.size();
   state.resizeCells(n + 8U);  // "refine": more rows
   for (std::size_t c = 0; c < state.cells.size(); ++c) state.cells.mass_code[c] = -1.0;
+  for (auto& row : state.black_holes.host_cell_index) row = static_cast<std::uint32_t>(n);
+  for (auto& row : state.tracers.host_cell_index) row = static_cast<std::uint32_t>(n + 1U);
 }
 
 bool sameCells(const core::SimulationState& a, const core::SimulationState& b) {
   return a.cells.size() == b.cells.size() && a.cells.mass_code == b.cells.mass_code &&
-         a.gas_cells.density_code == b.gas_cells.density_code;
+         a.gas_cells.density_code == b.gas_cells.density_code &&
+         a.black_holes.host_cell_index == b.black_holes.host_cell_index &&
+         a.tracers.host_cell_index == b.tracers.host_cell_index;
 }
 
 void runCase(const par::MpiContext& mpi, const std::string& name, int failing_rank, int failing_stage) {
   const int rank = mpi.worldRank();
   const int size = std::max(1, mpi.worldSize());
   core::SimulationState state = makeState(rank, size);
+  if (state.cells.size() != 0U) {  // host rows that apply() remaps must roll back with the cells
+    state.black_holes.resize(1U);
+    state.black_holes.host_cell_index[0] = 1U;
+    state.tracers.resize(1U);
+    state.tracers.host_cell_index[0] = 2U;
+  }
   const core::SimulationState original = state;
   core::MemoryGovernor governor(core::MemoryGovernorPolicy{});
   governor.setBaselineOwnedBytes(baseline(state));
