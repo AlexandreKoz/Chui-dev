@@ -35,6 +35,8 @@ Build trees are removed after each preset to save disk.
 | `cpu-only-release-native` | ok | ok | 248 of 252 | 4 | 0 | 331 s | 377 s |
 | `cpu-only-release-lto` | ok | ok | 248 of 252 | 4 | 0 | 1128 s | 390 s |
 | `cpu-only-release-native-lto` | ok | ok | 248 of 252 | 4 | 0 | 1139 s | 397 s |
+| `mpi-hdf5-fftw-release-native` | ok | ok | 478 of 481 | 1 | 2 | 406 s | 980 s |
+| `mpi-hdf5-fftw-release-lto` | ok | ok | 478 of 481 | 1 | 2 | 2310 s | 917 s |
 
 ## Skipped tests
 
@@ -51,6 +53,8 @@ Build trees are removed after each preset to save disk.
 - `cpu-only-release-native`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
 - `cpu-only-release-lto`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
 - `cpu-only-release-native-lto`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
+- `mpi-hdf5-fftw-release-native`: `integration_mhd_composition_production_path`
+- `mpi-hdf5-fftw-release-lto`: `integration_mhd_composition_production_path`
 
 ## Failures
 
