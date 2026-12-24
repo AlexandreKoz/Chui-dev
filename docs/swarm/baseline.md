@@ -27,6 +27,9 @@ Build trees are removed after each preset to save disk.
 | `pm-hdf5-fftw-debug` | ok | ok | 284 of 285 | 1 | 0 | 278 s | 1840 s |
 | `mpi-serial-hdf5-fftw-debug` | ok | ok | 467 of 468 | 1 | 0 | 356 s | 3183 s |
 | `python-debug` | failed (exit 1) | not run | - | - | - | 0 s | 0 s |
+| `asan-debug` | ok | ok | 247 of 252 | 4 | 1 | 443 s | 5814 s |
+| `cpu-only-release` | ok | ok | 248 of 252 | 4 | 0 | 373 s | 456 s |
+| `hdf5-release` | ok | ok | 275 of 277 | 2 | 0 | 450 s | 432 s |
 
 ## Skipped tests
 
@@ -35,6 +38,9 @@ Build trees are removed after each preset to save disk.
 - `hdf5-debug`: `integration_mhd_composition_production_path`, `unit_treepm_amr_force_resolution`
 - `pm-hdf5-fftw-debug`: `integration_mhd_composition_production_path`
 - `mpi-serial-hdf5-fftw-debug`: `integration_mhd_composition_production_path`
+- `asan-debug`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
+- `cpu-only-release`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
+- `hdf5-release`: `integration_mhd_composition_production_path`, `unit_treepm_amr_force_resolution`
 
 ## Failures
 
