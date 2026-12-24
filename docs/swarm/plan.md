@@ -1,0 +1,226 @@
+# CHUÍ swarm plan
+
+Dec 23, 2026 · @Alexandre de Sena Kozlowski
+
+The swarm finishes all four existing CHUÍ campaigns at source level, then hands one frozen commit to integrated validation. It starts from `main` at `2d3f359`. The audits of 23 December 2026 read the commit before it, `6eee1a5`.
+
+## Goal and scope
+
+- **In scope:** the original baryonic specification; ideal and nonideal MHD; BH, AGN, radiation transport and RMHD; all 56 expanded-physics rows, both P0 and P1. Nonideal RMHD, combined recursive stepping and cosmological reduced light speed are mandatory too.
+- **Also in scope:** every shared infrastructure and integration defect that blocks them.
+- **Out of scope:** new speculative features and rewrites of working solvers.
+- **Checkpoints are not releases.** Passing one never removes or postpones a requirement.
+
+A requirement is source complete when all five of these hold:
+
+1. A real run can reach it from a `.param.txt` file.
+2. It works through the lifecycle its specification requires: AMR, MPI, retry, restart and output.
+3. Its memory is admitted before allocation.
+4. A registered test covers it and passes.
+5. An independent reviewer has accepted it.
+
+A startup refusal is a temporary safety guard. It does not close a mandatory requirement.
+
+**Use campaign prefixes on every ID.** The audits reuse labels: `F01` means supernovae, M1 transport and black hole spin in three different documents. This plan uses `BAR-`, `MHD-`, `RBA-` (radiation, BH, AGN, RMHD) and `EXP-` (expanded physics).
+
+## The crew
+
+Three workers write code in phase 1. The fourth joins in phase 2 if the workstation has room for its builds.
+
+| Role | Job | Writes code? |
+| --- | --- | --- |
+| Owner (you) | Decides physics, scope and merges to `main` | No |
+| Lead | Issues work orders, merges, runs full tests, keeps the register | Only lead-owned files |
+| Lane A | Core runtime, baryonic physics and neutrinos | Yes |
+| Lane B | MHD | Yes |
+| Lane C | Radiation, BH, AGN and RMHD | Yes |
+| Lane D | Cosmic rays, lightcone, observables and instruments | Yes, from phase 2 |
+| Reviewer | Tries to disprove each finished order, in a fresh session | No |
+
+Each lane works on one order at a time. A worker never reviews its own work. When Lane B finishes MHD, it takes over orders from Lanes C or D.
+
+## Who owns which files
+
+Every file has one writer. The main collision risk is `src/workflows/`: at 47,659 lines it is the largest module, and every campaign has to connect through it.
+
+| Owner | Files |
+| --- | --- |
+| Lead | `config*.cpp`, `runtime_capabilities.cpp`, `CMakeLists.txt`, `CURRENT_STATUS.md`, `docs/repair_*`, schema version numbers |
+| Lane A | `src/core`, `src/gravity`, `src/hydro`, `src/amr`, `src/parallel`, `src/neutrinos`, `src/io`, `src/workflows`, and the rest of `src/physics` |
+| Lane B | `src/mhd`, `workflows/internal/mhd_*`, `composition_donor_stream.*`, `composition_transport.*` |
+| Lane C | `src/radiation`, `physics/black_hole`, `physics/agn`, `rt_bh_agn_bridge.*`; for order C1 only, `restart_set*` and `transactional_file.*` |
+| Lane D | `src/cosmic_rays`, `src/lightcone`, `src/observables`, `src/spectral`, `src/instruments` |
+
+Matching headers and tests follow the same owner.
+
+**When a lane needs someone else’s file,** it sends the lead a hook request with the function signature, the call site and a test. The owner adds the hook as a small separate patch. Hook requests go ahead of the owner’s next order, so Lane A does not hold up the others.
+
+## Phases
+
+*Diagram: Four lanes work in parallel and meet at a checkpoint after every phase (Swarm phases by lane; dashed lines are checkpoints)*
+
+A: Core and baryonic · B: MHD · C: RT, BH, RMHD · D: Expanded physics\
+Phase 0, lead alone: baseline, safety guards, contracts, register\
+Phase 1: foundations · Finish regrid fix · Gas step retry · Pass 21A: tiled · execution and memory · Restart-set safety · BH conservation · Joins in phase 2\
+Phase 2: shared contracts · Memory admission · Source transactions · Donor memory caps · Pass 21B: chemistry · Photon ledger · AGN refinement · Distributed rays · Physical data tables\
+Phase 3: close the main solvers · Baryonic gaps · Neutrino response · Pass 23: AMR transfer, · EMF and energy · Ionizing chemistry · Distributed BHs · Grey cosmic rays · coupled to MHD\
+Phase 4: couple the physics · Neutrino particles · Shared restart, output · Field sampling · Jets, recursive AMR · Symmetric RMHD · Bounded RT exchange · Spectral cosmic rays · Evolving lightcone\
+Phase 5: advanced models and products · Baryonic test decks · in all four modes · MHD test decks · Performance harness · Advanced BH and AGN · Advanced RT, RMHD · Observables · Virtual observatory\
+Phase 6: freeze, audit all four registers, then integrated validation
+
+At each checkpoint, the lead runs the full test matrix on the merged code. A lane does not have to wait there: it can start its next order as soon as the orders it depends on are merged.
+
+**Two chains set the pace.** A1 → A2 → A4 unlocks ionizing chemistry, distributed black holes and cosmic rays. B1 → B3 unlocks cosmic rays coupled to MHD. Lanes A and B should never sit idle in phases 1 and 2.
+
+Phase 0 is five jobs for the lead alone:
+
+1. Build every preset at `2d3f359` and save the results as the baseline.
+2. Merge the four audits into one register with prefixed IDs: 24 baryonic families, all MHD gates, every RT/BH/AGN capability and 56 expanded rows.
+3. Make two bad combinations stop at startup: MHD with legacy cooling, and multi-rank radiation with single-file snapshots.
+4. Freeze the shared contracts: cell identity after regridding, step acceptance, source transactions, memory leases, and restart schemas.
+5. Add `CLAUDE.md`, the worker and reviewer definitions, and the first work orders.
+
+## First launch: five work orders
+
+Three lanes start together after phase 0. Each order except A1 begins with a test that fails on the current code.
+
+### A1: Finish the regrid fix (`BAR-B01`, `MHD-C20-03`)
+
+- **State:** PR #169 fixed the derefinement crash and the missed gravity kick after refinement.
+- **Remaining:** prove it on 1, 2 and 4 ranks, with an empty rank, a restart, MHD on and off, and a regrid that keeps the same cell count.
+- **Files:** `time_coordinator.cpp`, `gravity_runtime.cpp`, `hydro_amr_runtime.cpp`, `time_integration.cpp`.
+- **Done when:** every surviving or new cell gets the right kick in each case. If the new tests already pass, the tests are the whole delivery.
+- **Watch for:** never remove the range check.
+
+### A2: Retry a rejected step with gas (`BAR-B02`, `MHD-F8`)
+
+- **Problem:** rollback covers gas-free hierarchical runs only. MHD requires retries but cannot use them.
+- **Files:** the A1 files plus `source_runtime.cpp` and `gravity_force_endpoint.*`.
+- **Fail-first test:** reject a gas step after hydro, after sources and after a star forms.
+- **Done when:** the retry matches a clean run at the reduced step, no event is applied twice, and rollback memory is admitted first.
+- **Needs:** A1.
+
+### B1: MHD Pass 21A, tiled execution (`MHD-21A`)
+
+- **Problem:** composition with MHD exceeds the 512 B per active cell limit. The repo records 3,069,824 B requested against 2,097,152 B allowed on a 16³ patch.
+- **Files:** `mhd_level_stepper.*`, `mhd_memory.*`, `mhd_state.*` and the MHD internals.
+- **Fail-first test:** `integration_mhd_composition_production_path`, which currently skips with code 77.
+- **Done when:** that test runs under the real limit, results match the whole-patch reference, and 100 further steps grow memory by at most 2%.
+- **Never:** raise the limit, drop rollback or turn off physics.
+
+### C1: Restart-set safety (`MHD-C20-01`)
+
+- **Problem:** the completion marker is written before the final check on all ranks, so a reader can accept a set that is then withdrawn.
+- **Files:** `restart_set_commit.*`, `restart_set.*`, `transactional_file.*`.
+- **Fail-first test:** fail the acceptance check on one rank and look for a visible marker.
+- **Done when:** faults injected before and after each rename never expose a bad set or damage an earlier good one.
+
+### C2: Black hole conservation (`RBA-F01` to `RBA-F04`, `RBA-F08`)
+
+- **Problem:** disk and hole angular momentum are updated separately. Losses from the spin cap and jet are not carried forward, and mergers do not book the momentum carried by gravitational waves.
+- **Files:** `bh_spin.*`, `bh_engine.*`, `bh_disk.*`, `bh_merger.*`, `bh_engine_state.*`.
+- **Fail-first test:** a closed disk and hole system, then a moving binary merger, each with a full mass, energy, momentum and angular momentum budget.
+- **Done when:** both budgets close as vectors, invalid fits are refused before anything changes, and old checkpoints still load.
+- **Needs:** the fit-range and loss decisions listed at the end.
+
+## The full queue
+
+These orders follow the first five and place all 56 expanded-physics rows. The phase 0 register maps the other three campaigns row by row. The lead splits any order too large for one reviewable patch.
+
+| Order | Work | Closes | Needs |
+| --- | --- | --- | --- |
+| A3 | Admit composition, restart and node memory before allocation | `BAR-B04`, `BAR-B05`, `EXP-I04` | A2 |
+| A4 | One shared source transaction with group publication | `RBA-F06`, `EXP-A06-06` | A2 |
+| B2 | Cap donor memory; verify magnetic output on readback | `MHD-C20-02`, `MHD-C20-04` | B1 |
+| B3 | Pass 21B: table, stored, adaptive and equilibrium chemistry on several ranks | `MHD-21B` | B1, B2, A3 |
+| C3 | Separate gross and net photon events; make rank failures collective | `RBA-F05`, `RBA-F09` ledger, `EXP-A06-01`, `EXP-A06-05` | None |
+| C4 | AGN refinement that finds every cell and keeps the target width | `RBA-F07` | A1 |
+| D1 | Distributed rays through AMR leaves | `EXP-S03-a`, `EXP-A06-09` | None |
+| D2 | Cosmological background, species ICs and data providers | `EXP-S01`, `S02`, `N01`, `N02`, `A06-07` | None |
+| A5 | Consistent ghosts between effective and resolved ISM | `BAR-B03` | A1 |
+| A6 | Adaptive chemistry evidence rule | `BAR-B06` | A2 |
+| A7 | Bounded global work, stiff ionization cost and dust conditions | `BAR-B07`, `BAR-B08`, `BAR-D01` | A3 |
+| A8 | Neutrino PM response and species power spectra | `EXP-N03`, `N05-a`, `A06-03` | A2, D2 |
+| B4 | Pass 23A: anisotropic AMR field transfer | `MHD-F1` | B1 |
+| B5 | Pass 23B: edge EMF consistency and energy closure | `MHD-F2`, `MHD-F3` | B1 |
+| C5 | Joint H/He chemistry, spectral sources and full-c cosmological radiation | `EXP-F02`, `R01`, `R02-a`, `A06-02`; `RBA-F09` | A4, C3 |
+| C6 | Seeding, friction and mergers across ranks | RBA P0 black hole lifecycle | A4, C2 |
+| D3 | Grey cosmic rays coupled to MHD | `EXP-CR01`, `CR02-a`, `CR05-a`, `CR07-a` | A4, B3 |
+| A9 | Neutrino particles and their diagnostics | `EXP-N04`, `N05-b` | A8 |
+| A10 | Shared restart schemas and collective radiation output | `EXP-F04`, `I03`; `RBA-F10` | C1, C5, D3 |
+| B6 | Magnetic field sampling; magnetic jets | RBA P1 magnetic feedback | B4, C2 |
+| C7 | Symmetric RMHD order, bounded halos and refluxing | `EXP-F01`, `F03`, `I01`, `A06-04`, `A06-08` | B3, C5 |
+| D4 | Spectral and two-moment cosmic rays | `EXP-CR02-b`, `CR03`, `CR04-a`, `CR04-b`, `CR05-b`, `CR06`, `CR07-b` | D3 |
+| D5 | Evolving lightcone | `EXP-S03-b` | D1 |
+| A11 | Baryonic test decks in cube, zoom, galaxy and cluster modes | `BAR-V01`, `BAR-V02` | A3 to A7 |
+| B7 | MHD gate decks and performance harness | MHD G, I, N, BP and MP gates | B3 to B5 |
+| C8 | Resolved supply, disk states, recoil, delayed binaries, seeds, nozzle | RBA P1 BH and AGN | B6, C6 |
+| C9 | Rays, VET, Monte Carlo, hard X-ray, dust and IR, OpenMP and GPU | `EXP-R02-b`, `R03`, `R04`, `R05`; RBA P1 radiation | C7, D1 |
+| D6 | Lyman-alpha, CMB, lensing and SZ | `EXP-L01` to `L03`, `C01` to `C03-b` | C5, D5 |
+| D7 | HI, radio continuum, polarization and dispersion | `EXP-RA01` to `RA05-b` | B6, D4, D5 |
+| D8 | Virtual observatory and its file formats | `EXP-O01` to `O04` | D7 |
+| B8 | Recursive magnetic AMR subcycling, including across ranks | MHD recursive AMR tier | A2, B4, B5 |
+| C10 | Nonideal RMHD, combined recursive stepping and cosmological reduced light speed | RBA conditional tier, now mandatory | B3, B8, C7 |
+| Lead | Configuration, example decks, CMake and capability table | `EXP-I02`, `I05`, `I06` | Every order |
+
+## Merge, test and machine rules
+
+### Life of a work order
+
+1. Each lane keeps one worktree and starts every order on a new branch from the tip of `swarm/integration`. Claude Code’s automatic worktrees start from the default branch, so the launch script creates these itself.
+2. The worker shows the test failing, fixes the code and runs the focused tests.
+3. The reviewer reruns that test on the old and new code, then attacks the change with other ranks, restart and bad input.
+4. The lead merges one branch at a time and runs the full `mpi-hdf5-fftw-debug` suite.
+5. At a checkpoint, the lead runs every CPU preset plus sanitizers. You decide when `swarm/integration` goes into `main`.
+
+### A worker stops and reports when
+
+- It needs a file it does not own.
+- The specification leaves a physics choice open.
+- The only way forward is to loosen a tolerance, test or memory limit.
+- The reviewer has rejected the same order twice.
+- The order turns into a rewrite of something that works.
+
+### Machines
+
+- The swarm runs in cloud threads or on the i7-14700F with 48 GB. Cloud threads have about 4 CPUs, 16 GB and no GPU, so heavy memory and GPU work waits for the workstation.
+- On each machine, allow one full test suite or MPI run at a time, behind a shared lock such as `flock`.
+- Allow two builds at once at first. Raise that only after measuring memory and time.
+- Rerun any timeout alone before calling it a failure. The repo already records one caused by load.
+- Give every worktree its own build directory.
+
+### Reporting
+
+For every requirement, the register records five things separately: source written, reachable in a run, tested, scientifically validated and performance measured. Missing data or hardware is marked blocked, never passed.
+
+## What the swarm needs from you
+
+Scope and legacy cooling are decided. Order C2 also needs the black hole answer below.
+
+| Decision | Needed before | Answer or suggestion |
+| --- | --- | --- |
+| MHD with legacy cooling: support or refuse? | Phase 0 | Decided: refuse at startup. Move `cube_mhd_ref_v01` to a newer cooling model, because it now selects a combination that silently skips cooling |
+| Black hole spin and merger fits: what happens outside their range, and where do lost momentum and angular momentum go? | C2 | Refuse the fit; record every loss as an explicit outgoing vector |
+| Adaptive chemistry: evidence limit per stage or per interval? | A6 | Per interval, sampled the same way on any rank count |
+| Ghost cells between effective and resolved ISM: which closure? | A5 | Lane A derives options and you choose |
+| Recombination: case A or B, and where does the emitted energy go? | C5 | Follow the RT specification; otherwise you choose |
+| Tracer mass when its host cell splits or merges | A11 | You choose; no workflow uses it today |
+| Nonideal RMHD, combined recursive stepping and cosmological reduced light speed: mandatory? | C10 | Decided: all three are mandatory. Orders B8 and C10 cover them |
+
+### Data and hardware to line up early
+
+- [ ] Matched AREPO run and initial conditions
+- [ ] Independent MHD comparison runs (REF asks for at least four)
+- [ ] Full yield and wind tables that match CHUÍ’s stellar mass function
+- [ ] Verified ion rates and photo-rates
+- [ ] Hard X-ray, dust, cosmic-ray secondary and primary CMB tables
+- [ ] Fit coefficients for merger recoil and thick disks, with their papers
+- [ ] A CUDA GPU for the radiation GPU order
+
+Missing data blocks only the order that uses it. Workers never invent a table or coefficient.
+
+## Sources
+
+This plan combines the integrated decision brief and four source audits dated 23 December 2026 with the repository at `6eee1a5`. The code behind A1, A2, C1, most of C2 and both startup guards was read directly. The B1 figures come from the repository’s own ledger. `RBA-F08` and most of the later queue rest on the audits. Nothing was built or run for this plan.
+
+Claude Code behaviour: [subagents and worktrees](https://code.claude.com/docs/en/sub-agents).
