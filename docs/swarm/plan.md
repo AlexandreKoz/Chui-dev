@@ -82,7 +82,8 @@ Phase 0 is five jobs for the lead alone:
 
 ## First launch: five work orders
 
-Three lanes start together after phase 0. Each order except A1 begins with a test that fails on the current code.
+The owner runs one order at a time after phase 0, until they ask for more. Each order except A1 begins with a test
+that fails on the current code.
 
 ### A1: Finish the regrid fix (`BAR-B01`, `MHD-C20-03`)
 

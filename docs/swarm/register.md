@@ -14,6 +14,12 @@ It was not re-derived from the code, except where noted.
 A row is source complete only when the five conditions in `plan.md` hold. No row is marked complete here.
 The `baseline.md` suite results cover the tests that exist; they do not show that a row is covered.
 
+## Closed by PR #169 (`2d3f359`)
+
+The audits read `6eee1a5`. PR #169 fixed two defects inside `BAR-B01` and `MHD-C20-03`: the crash after derefinement
+and the missed gravity kick for cells created by refinement. It has single-process tests only. It closes no row: A1 still
+has to prove the fix across ranks and restart, and A2 still owns gas-step rollback.
+
 ## Baryonic families (24)
 
 From `bar_baryonic_audit_20261223.md` section 3. The plan places orders by finding (`BAR-B01` to `B08`); the family assignments are mine.
