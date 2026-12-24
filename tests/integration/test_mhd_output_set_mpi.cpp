@@ -53,6 +53,10 @@
 
 #include <hdf5.h>
 #include <mpi.h>
+#if defined(__linux__)
+#include <sys/inotify.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -679,6 +683,46 @@ std::string errorOf(F&& fn) {
 
 bool contains(const std::string& text, const std::string& code) { return text.find(code) != std::string::npos; }
 
+// Records whether a name ever appeared in a directory, however briefly: a
+// reader that looked at that moment would have seen it.
+class AppearanceWatch {
+ public:
+  AppearanceWatch(const std::filesystem::path& directory, std::string name) : m_name(std::move(name)) {
+#if defined(__linux__)
+    m_fd = ::inotify_init1(IN_NONBLOCK);
+    CHUI_REQUIRE(m_fd >= 0);
+    CHUI_REQUIRE(::inotify_add_watch(m_fd, directory.c_str(), IN_CREATE | IN_MOVED_TO) >= 0);
+#else
+    static_cast<void>(directory);
+#endif
+  }
+  AppearanceWatch(const AppearanceWatch&) = delete;
+  AppearanceWatch& operator=(const AppearanceWatch&) = delete;
+  ~AppearanceWatch() {
+#if defined(__linux__)
+    ::close(m_fd);
+#endif
+  }
+  bool appeared() {
+#if defined(__linux__)
+    alignas(inotify_event) char buffer[4096];
+    for (ssize_t size = ::read(m_fd, buffer, sizeof(buffer)); size > 0; size = ::read(m_fd, buffer, sizeof(buffer))) {
+      for (ssize_t at = 0; at < size;) {
+        const auto* event = reinterpret_cast<const inotify_event*>(buffer + at);
+        if (event->len != 0U && m_name == event->name) m_seen = true;
+        at += static_cast<ssize_t>(sizeof(inotify_event) + event->len);
+      }
+    }
+#endif
+    return m_seen;
+  }
+
+ private:
+  std::string m_name;
+  int m_fd = -1;
+  bool m_seen = false;
+};
+
 void testRestartSetFaults(
     const std::filesystem::path& root,
     const std::filesystem::path& table,
@@ -725,10 +769,14 @@ void testRestartSetFaults(
   for (const std::string& phase : phases) {
     for (const int fault_rank : fault_ranks) {
       const std::string specification = phase + ":" + std::to_string(fault_rank);
+      AppearanceWatch marker_watch(attempted.marker.parent_path(), attempted.marker.filename().string());
+      barrier();
       CHUI_REQUIRE(::setenv("COSMOSIM_MPI_TEST_FAULT", specification.c_str(), 1) == 0);
       const std::string message = checkpoint(attempt_step);
       CHUI_REQUIRE(::unsetenv("COSMOSIM_MPI_TEST_FAULT") == 0);
       CHUI_REQUIRE(allRanks(!message.empty()));
+      // MHD-C20-01: a failed attempt never showed readers a completion marker.
+      CHUI_REQUIRE(allRanks(!marker_watch.appeared()));
       CHUI_REQUIRE(allRanks(!std::filesystem::exists(attempted.member)));
       CHUI_REQUIRE(allRanks(!std::filesystem::exists(attempted.staged)));
       CHUI_REQUIRE(allRanks(!std::filesystem::exists(attempted.marker)));
