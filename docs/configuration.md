@@ -1163,6 +1163,15 @@ closure Ω_γ + Ω_ur + Ω_m + Ω_Λ = 1 is strict (1e-10; the error names the r
 Requires a cosmological mode and `a_begin` after matter–radiation equality. Massive eigenstates require
 an explicit `[neutrinos] method`.
 
+When the background is enabled, gas Compton exchange with the CMB uses T = `t_cmb0_k` (1+z). With
+`radiation_background = none` it uses 2.7255 (1+z) K. Migration note: runs that declare a `t_cmb0_k`
+other than 2.7255 now cool differently from earlier builds, which ignored the key in this term.
+The public defaults `RateEnvironment::t_cmb0_k`, `ThermochemistryConfig::t_cmb0_k` and the second
+argument of `comptonCoolingCoefficient` keep existing callers unchanged.
+
+A `chui_v1` transfer table may declare `h`, `omega_b` and `omega_cdm` header keys. A declared value
+that differs from the run by more than 1e-6 relative is refused. Tables without the keys still load.
+
 ### `[neutrinos]` (N02–N05)
 
 `method` = `none | background_only | transfer_ratio | linear_response | particles | delta_f`

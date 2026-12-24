@@ -239,7 +239,25 @@ void parseChuiV1(const RawTable& table, const BoltzmannLoadRequest& request,
       epoch.theta_ncdm.push_back(row[static_cast<std::size_t>(itnu)]);
     }
   }
-  (void)coldDarkMatterWeight(background, request.omega_baryon, request.path);
+  // Optional generating-cosmology metadata: every declared value must match the
+  // run's background (same relative tolerance as the eigenstate masses).
+  const double omega_cdm = coldDarkMatterWeight(background, request.omega_baryon, request.path);
+  const auto match = [&](const std::string& key, double configured) {
+    const auto it = meta.find(key);
+    if (it == meta.end()) return;
+    const char* begin = it->second.c_str();
+    char* stop = nullptr;
+    const double value = std::strtod(begin, &stop);
+    if (stop == begin || *stop != '\0' || !std::isfinite(value)) {
+      fail(request.path, "unparseable " + key + " metadata '" + it->second + "'");
+    }
+    if (std::abs(value - configured) > 1.0e-6 * std::abs(configured)) {
+      fail(request.path, key + " " + it->second + " differs from the configured value " + std::to_string(configured));
+    }
+  };
+  match("h", background.config().hubble_param);
+  match("omega_b", request.omega_baryon);
+  match("omega_cdm", omega_cdm);
 }
 
 void parseClassTk(const RawTable& table, const BoltzmannLoadRequest& request,

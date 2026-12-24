@@ -21,7 +21,9 @@
 // Formats:
 //   chui_v1      self-describing: '# schema: chui_boltzmann_transfer_v1' plus
 //                '# key: value' metadata (gauge, redshift, k_unit = h/Mpc,
-//                source_code, source_version, ncdm_masses_ev, columns: ...)
+//                source_code, source_version, ncdm_masses_ev, columns: ...).
+//                Optional h, omega_b, omega_cdm keys are checked against the
+//                configured background when present.
 //   class_tk     CLASS '*_tk.dat': column names from the 'N:name' header; uses
 //                d_cdm, d_b, d_ncdm[i] (count must equal the configured
 //                eigenstates) and t_cdm/t_b/t_ncdm[i] when present (Newtonian
