@@ -27,15 +27,16 @@
 // Single rank only: the distributed completion (directed composition
 // exchange) is not exercised here.
 //
-// MP02: whole-patch MHD with composition transport cannot be admitted under
-// MP02 at any patch size (Pass 21). The test asserts that fail-closed refusal
-// and exits 77 (BLOCKED, reported as skipped). The coupling checks 1-5 were
-// observed passing with the MP02 admission check locally disabled (Pass 19
-// ledger, section 7); they run here unchanged once admission succeeds.
+// MHD-21A: whole-patch scratch does not meet MP02 with composition transport
+// (749.5 B/cell at 16^3), so every governed run above executes on patch tiles.
+// The 32^3 checks add ideal and all non-ideal terms (synthetic Hall and
+// ambipolar table values, test only), comparison with the whole-patch path
+// (run without a governor), worker-count invariance and 100 further steps.
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -52,6 +53,7 @@
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/core/openmp_runtime.hpp"
 #include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
@@ -285,6 +287,118 @@ void testConstantCoefficientRegression(const TableSpec& table) {
   requireConservedAndConsistent(initial, run.state, frozen.config, false);
 }
 
+// --- MHD-21A: tiled execution at 32^3 ------------------------------------
+constexpr std::uint32_t k_large = 32U;
+
+struct TiledCase {
+  Provider provider = Provider::kIdealOnly;
+  bool governed = true;          // false: no governor, whole-patch reference
+  std::uint32_t batch = 8U;      // slot (= worker) budget
+};
+
+struct MultiStepResult {
+  core::SimulationState state;
+  std::uint64_t committed_first = 0U;
+  std::uint64_t committed_last = 0U;
+  std::uint64_t owned_first = 0U;
+  std::uint64_t owned_last = 0U;
+};
+
+// `steps` accepted intervals of one production bridge on one 32^3 leaf.
+MultiStepResult runLarge(const TableSpec& table, const TiledCase& tiled, std::uint32_t steps) {
+  const std::string extra =
+      "\n[mhd_performance]\nactive_batch_target_patches = " + std::to_string(tiled.batch) + "\n";
+  const core::FrozenConfig frozen =
+      makeConfig(Backend::kFixedHybrid, tiled.provider, table.path, table.eta_ref_cgs, extra,
+                 tiled.provider != Provider::kIdealOnly);
+  core::SimulationState state =
+      makeState(frozen.config, CompositionPattern::kContact, 0U, 0U, k_large);
+  const cosmosim::parallel::MpiContext mpi;
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{});
+  governor.setBaselineOwnedBytes(core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state)));
+  core::MemoryGovernor* const budget = tiled.governed ? &governor : nullptr;
+  const core::UnitSystem units{};
+  wi::MhdRuntimeBridge bridge(frozen.config, mpi, budget, units);
+  core::IntegratorState integrator{};
+  const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, core::BoundaryCondition::kPeriodic};
+  bridge.ensureMagneticState(state, integrator, domain, /*allow_seed=*/true);
+  const double dt = 0.5 * bridge.stableTimeStep(state, integrator, domain, false);
+  CHUI_REQUIRE(std::isfinite(dt) && dt > 0.0);
+  const double t_factor = cosmosim::hydro::temperatureKelvinPerInternalEnergyCode(k_gamma, units.velocity_si_per_code);
+  wi::MhdCompositionAttempt attempt(state, bridge, budget, mpi);
+  const wi::MhdRuntimeBridge::CompositionAttemptHooks hooks = attempt.hooks();
+  MultiStepResult result;
+  for (std::uint32_t step = 0; step < steps; ++step) {
+    integrator.dt_time_code = dt;
+    integrator.current_time_code = static_cast<double>(step) * dt;
+    core::StepContext context{.state = state, .integrator_state = integrator};
+    bridge.advance(context, domain, t_factor, &hooks);
+    CHUI_REQUIRE(attempt.committed());
+    attempt.reset();
+    CHUI_REQUIRE(governor.snapshot().reserved_bytes == 0U);
+    result.committed_last = governor.snapshot().committed_bytes;
+    result.owned_last = bridge.ownedCapacityBytes();
+    if (step == 0U) {
+      result.committed_first = result.committed_last;
+      result.owned_first = result.owned_last;
+    }
+  }
+  result.state = std::move(state);
+  return result;
+}
+
+double relativeDifference(const std::vector<double>& a, const std::vector<double>& b) {
+  CHUI_REQUIRE(a.size() == b.size());
+  double difference = 0.0;
+  double scale = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::isnan(a[i]) && std::isnan(b[i])) continue;
+    CHUI_REQUIRE(std::isfinite(a[i]) && std::isfinite(b[i]));
+    difference = std::max(difference, std::abs(a[i] - b[i]));
+    scale = std::max(scale, std::abs(a[i]));
+  }
+  return scale > 0.0 ? difference / scale : difference;
+}
+
+void testTiledMatchesWholePatch(const TableSpec& table, Provider provider, const char* label) {
+  const MultiStepResult whole = runLarge(table, {.provider = provider, .governed = false}, 1U);
+  const MultiStepResult tiled = runLarge(table, {.provider = provider}, 1U);
+  const Snapshot a = snapshot(whole.state);
+  const Snapshot b = snapshot(tiled.state);
+  double worst = 0.0;
+  for (const auto field : {&Snapshot::density, &Snapshot::pressure, &Snapshot::energy, &Snapshot::vx,
+                           &Snapshot::mass, &Snapshot::mu, &Snapshot::temperature, &Snapshot::fx,
+                           &Snapshot::fy, &Snapshot::fz, &Snapshot::lanes}) {
+    worst = std::max(worst, relativeDifference(a.*field, b.*field));
+  }
+  worst = std::max(worst, relativeDifference(copyOf(whole.state.gas_cells.velocity_y_peculiar),
+                                             copyOf(tiled.state.gas_cells.velocity_y_peculiar)));
+  worst = std::max(worst, relativeDifference(copyOf(whole.state.gas_cells.velocity_z_peculiar),
+                                             copyOf(tiled.state.gas_cells.velocity_z_peculiar)));
+  std::printf("32^3 %s tiled vs whole-patch: max relative difference %.3e\n", label, worst);
+  CHUI_REQUIRE(worst <= 1.0e-12);
+  // Worker count: the run above used up to four workers; one slot on one
+  // thread must reproduce it bit for bit.
+  core::configureOpenMpThreads(1);
+  const MultiStepResult serial = runLarge(table, {.provider = provider, .batch = 1U}, 1U);
+  core::configureOpenMpThreads(4);
+  CHUI_REQUIRE(sameSnapshot(b, snapshot(serial.state)));
+}
+
+void testTiledMemoryIsStable(const TableSpec& table, Provider provider, const char* label) {
+  const auto start = std::chrono::steady_clock::now();
+  const MultiStepResult run = runLarge(table, {.provider = provider}, 101U);
+  std::printf("32^3 %s: 101 steps took %.0f s\n", label,
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+  std::printf("32^3 %s, 1 -> 101 accepted steps: governor committed %llu -> %llu B, owned %llu -> %llu B\n",
+              label, static_cast<unsigned long long>(run.committed_first),
+              static_cast<unsigned long long>(run.committed_last),
+              static_cast<unsigned long long>(run.owned_first),
+              static_cast<unsigned long long>(run.owned_last));
+  CHUI_REQUIRE(static_cast<double>(run.committed_last) <= 1.02 * static_cast<double>(run.committed_first));
+  CHUI_REQUIRE(static_cast<double>(run.owned_last) <= 1.02 * static_cast<double>(run.owned_first));
+}
+
 void testEquilibriumPrimordialRefused(const TableSpec& table) {
   const core::FrozenConfig frozen = makeConfig(Backend::kEquilibriumPrimordial, Provider::kTable, table.path, 0.0);
   const cosmosim::parallel::MpiContext mpi;
@@ -304,32 +418,24 @@ void testEquilibriumPrimordialRefused(const TableSpec& table) {
 
 int main() {
 #if COSMOSIM_ENABLE_HDF5
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
   // Code diffusivity ~1e-2 at T_ref: a measurable Ohmic change per interval.
   const TableSpec table = writeTable(core::UnitSystem{}, 1.0e-2);
   testEquilibriumPrimordialRefused(table);
-  // MP02 (PERF: <= 512 B phase+scratch per active cell) is not met by the
-  // whole-patch stepper with composition transport at ANY patch size
-  // (measured 749.5 B/cell at 16^3, 631 B/cell at 32^3; fitted asymptote
-  // ~536 B/cell; pre-existing, Pass 21 tile execution). Admission therefore
-  // fails closed with MHD_MEMORY_BUDGET_EXCEEDED. That refusal is asserted
-  // here and the coupling checks are reported BLOCKED (CTest SKIP, exit 77);
-  // they run unchanged as soon as admission succeeds.
-  try {
-    testTableLaneContact(table);
-  } catch (const mhd::MhdError& error) {
-    std::filesystem::remove(table.path);
-    if (error.code() != mhd::MhdErrorCode::kMemoryBudgetExceeded ||
-        std::string(error.what()).find("MP02") == std::string::npos) {
-      throw;
-    }
-    std::fprintf(stderr, "BLOCKED (MP02, Pass 21): %s\n", error.what());
-    return 77;
-  }
+  testTableLaneContact(table);
   testUniformFractionInvariance(table);
   testConstantMuNegativeControl(table);
   testFaultsAndRetry(table);
   testConstantCoefficientRegression(table);
   std::filesystem::remove(table.path);
+  const TableSpec all_terms =
+      writeTable(core::UnitSystem{}, 1.0e-2, "chui_b1_all_terms_table", 0.3, 4.0, 1.0, 0.3, 0.5);
+  core::configureOpenMpThreads(4);
+  testTiledMatchesWholePatch(all_terms, Provider::kIdealOnly, "ideal");
+  testTiledMatchesWholePatch(all_terms, Provider::kTable, "Ohmic+Hall+ambipolar");
+  testTiledMemoryIsStable(all_terms, Provider::kIdealOnly, "ideal");
+  testTiledMemoryIsStable(all_terms, Provider::kTable, "Ohmic+Hall+ambipolar");
+  std::filesystem::remove(all_terms.path);
 #endif
   return 0;
 }
