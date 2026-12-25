@@ -110,7 +110,7 @@ constexpr std::uint32_t k_governed_cells = 32U * 32U * 32U;
 constexpr std::uint64_t k_first_cell_id = 100U;
 
 // One n^3 root leaf on the unit periodic box (production-AMR coverage).
-core::SimulationState makeRoot(std::uint16_t n = 4U) {
+core::SimulationState makeRoot(std::uint16_t n = 4U, bool z_fastest = false) {
   const std::uint32_t cells = static_cast<std::uint32_t>(n) * n * n;
   const double width = 1.0 / static_cast<double>(n);
   core::SimulationState state;
@@ -125,9 +125,11 @@ core::SimulationState makeRoot(std::uint16_t n = 4U) {
   state.patches.owning_rank[0] = 0;
   std::vector<core::GasCellIdentityRecord> records;
   for (std::uint32_t row = 0; row < cells; ++row) {
-    const std::size_t i = row % n;
+    const std::size_t slow = row / (static_cast<std::uint32_t>(n) * n);
+    const std::size_t i = z_fastest ? slow : row % n;
     const std::size_t j = (row / n) % n;
-    const std::size_t k = row / (static_cast<std::uint32_t>(n) * n);
+    const std::size_t k = z_fastest ? row % n : slow;
+    const std::uint32_t lattice = static_cast<std::uint32_t>(i + n * (j + n * k));
     const double rho = 1.0 + 0.4 * width * static_cast<double>(i);
     const double pressure = 1.0;
     state.cells.center_x_comoving[row] = width * (static_cast<double>(i) + 0.5);
@@ -135,13 +137,13 @@ core::SimulationState makeRoot(std::uint16_t n = 4U) {
     state.cells.center_z_comoving[row] = width * (static_cast<double>(k) + 0.5);
     state.cells.patch_index[row] = 0U;
     state.cells.mass_code[row] = rho / static_cast<double>(cells);
-    state.gas_cells.gas_cell_id[row] = k_first_cell_id + row;
+    state.gas_cells.gas_cell_id[row] = k_first_cell_id + lattice;
     state.gas_cells.density_code[row] = rho;
     state.gas_cells.pressure_code[row] = pressure;
     state.gas_cells.internal_energy_code[row] = pressure / ((k_gamma - 1.0) * rho);
     state.gas_cells.velocity_x_peculiar[row] = 0.05;
     state.gas_cells.sound_speed_code[row] = std::sqrt(k_gamma * pressure / rho);
-    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = k_first_cell_id + row,
+    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = k_first_cell_id + lattice,
                                                   .parent_particle_id = std::nullopt,
                                                   .owning_patch_id = 1U, .local_cell_row = row});
   }
@@ -307,6 +309,52 @@ void testMagnetizedRegridThroughBridge() {
   const std::array<double, 2> after = totals(state, 1.0);
   CHUI_REQUIRE(std::abs(after[0] - before[0]) <= 1.0e-12 * std::abs(before[0]));
   CHUI_REQUIRE(std::abs(after[1] - before[1]) <= 1.0e-12 * before[1]);
+}
+
+// The order in which a patch stores its gas rows is not physics. One very cold
+// cell sits where refinement takes the most thermal energy: the admissibility
+// check must read that cell, or negative internal energy is committed.
+void testRefinementCheckFollowsCellPositions() {
+  const core::FrozenConfig frozen = seededConfig(
+      "initial_field_seed = circular_alfven\n"
+      "initial_field_uniform_b_x_comoving = 0.5\n"
+      "initial_field_amplitude_comoving = 0.1\n"
+      "initial_field_length_comoving = 1.0");
+  auto refined = [&](bool z_fastest) {
+    core::SimulationState state = makeRoot(k_governed_leaf, z_fastest);
+    const cosmosim::parallel::MpiContext mpi;
+    core::MemoryGovernor governor(core::MemoryGovernorPolicy{});
+    governor.setBaselineOwnedBytes(stateBaseline(state));
+    wi::MhdRuntimeBridge bridge(frozen.config, mpi, &governor, core::UnitSystem{});
+    core::IntegratorState integrator{};
+    const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, core::BoundaryCondition::kPeriodic};
+    bridge.ensureMagneticState(state, integrator, domain, /*allow_seed=*/true);
+    const std::size_t cold = z_fastest ? k_governed_leaf * k_governed_leaf : 1U;  // lattice cell (1,0,0)
+    state.gas_cells.internal_energy_code[cold] = 1.0e-10;
+    state.gas_cells.pressure_code[cold] = 1.0e-10 * (k_gamma - 1.0) * state.gas_cells.density_code[cold];
+    amr::ProductionAmrRegridPlan plan{};
+    amr::ProductionAmrRegridOperation refine{};
+    refine.kind = amr::AmrRegridOperationKind::kRefine;
+    refine.patch = amr::patchDescriptorFromStateRow(state, 0U);
+    refine.new_patch_ids = 8U;
+    refine.new_gas_cell_ids = 8U * k_governed_cells;
+    plan.operations.push_back(refine);
+    plan.required_patch_ids = 8U;
+    plan.required_gas_cell_ids = 8U * k_governed_cells;
+    amr::ProductionAmrHydroOptions options{};
+    options.adiabatic_index = k_gamma;
+    options.regrid_memory_governor = &governor;
+    const auto summary = bridge.applyMagnetizedRegridPlan(state, plan, firstRefinementWindow(), options, 1.0);
+    CHUI_REQUIRE(summary.applied_refinements == 1U);
+    return state;
+  };
+  const core::SimulationState x = refined(false);
+  const core::SimulationState z = refined(true);
+  CHUI_REQUIRE(x.cells.size() == z.cells.size());
+  for (std::size_t row = 0; row < x.cells.size(); ++row) {
+    CHUI_REQUIRE(z.gas_cells.internal_energy_code[row] > 0.0);
+    CHUI_REQUIRE(x.gas_cells.internal_energy_code[row] == z.gas_cells.internal_energy_code[row]);
+  }
 }
 
 // A03-02: two refinements in ONE plan. The second operation's admission
@@ -803,6 +851,7 @@ int main() {
   return 77;
 #else
   testMagnetizedRegridThroughBridge();
+  testRefinementCheckFollowsCellPositions();
   testTwoRefinementsInOnePlan();
   testMagnetizedRegridRejectedOnLowHeadroom();
   testMagneticPatchMigrationCommit();

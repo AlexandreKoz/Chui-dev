@@ -15,6 +15,7 @@
 #include <tuple>
 #include <type_traits>
 
+#include "cosmosim/amr/amr_patch_indexing.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/stage_transaction.hpp"
 #include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
@@ -2618,42 +2619,50 @@ bool MhdRuntimeBridge::evaluateCompositeRefinement(
   if (delta_m.size() < parent_cells) {
     fail("regrid", "regrid energy scratch is smaller than the admitted parent");
   }
+  // A parent's gas rows may be stored in any order: each row is placed on the
+  // lattice by its cell centre. delta_m doubles as the coverage marker.
   const std::uint32_t first_row = state.patches.first_cell[*parent_row];
+  if (state.patches.cell_count[*parent_row] != parent_cells) {
+    fail("regrid", "parent cell count disagrees with its magnetic geometry");
+  }
+  const amr::PatchDescriptor parent = amr::patchDescriptorFromStateRow(state, *parent_row);
+  std::fill_n(delta_m.begin(), parent_cells, std::numeric_limits<double>::quiet_NaN());
   const std::size_t hx = g.nx / 2U;
   const std::size_t hy = g.ny / 2U;
   const std::size_t hz = g.nz / 2U;
   const auto parent_x = recordLane(state.magnetic_faces, record, 0U);
   const auto parent_y = recordLane(state.magnetic_faces, record, 1U);
   const auto parent_z = recordLane(state.magnetic_faces, record, 2U);
-  for (std::size_t k = 0; k < g.nz; ++k) {
-    for (std::size_t j = 0; j < g.ny; ++j) {
-      for (std::size_t i = 0; i < g.nx; ++i) {
-        const std::size_t child = (i / hx) + 2U * ((j / hy) + 2U * (k / hz));
-        double fine = 0.0;
-        for (std::size_t s = 0; s < 8U; ++s) {
-          fine += cellMagneticEnergyDensity(children[child], 2U * (i % hx) + (s & 1U),
-                                            2U * (j % hy) + ((s >> 1U) & 1U),
-                                            2U * (k % hz) + ((s >> 2U) & 1U), scale_factor);
-        }
-        const std::array<double, 3> bp{
-            0.5 * (parent_x[g.faceIndexX(i, j, k)] + parent_x[g.faceIndexX(i + 1U, j, k)]) /
-                g.faceAreaX(),
-            0.5 * (parent_y[g.faceIndexY(i, j, k)] + parent_y[g.faceIndexY(i, j + 1U, k)]) /
-                g.faceAreaY(),
-            0.5 * (parent_z[g.faceIndexZ(i, j, k)] + parent_z[g.faceIndexZ(i, j, k + 1U)]) /
-                g.faceAreaZ()};
-        const double m_parent = 0.5 * (bp[0] * bp[0] + bp[1] * bp[1] + bp[2] * bp[2]) / scale_factor;
-        const std::size_t cell = g.cellIndex(i, j, k);
-        const double delta = fine / 8.0 - m_parent;
-        const std::uint32_t row = first_row + static_cast<std::uint32_t>(cell);
-        const double thermal =
-            state.gas_cells.density_code[row] * state.gas_cells.internal_energy_code[row];
-        if (!std::isfinite(delta) || !std::isfinite(thermal) || !(thermal - delta > 0.0)) {
-          return false;
-        }
-        delta_m[cell] = delta;
-      }
+  for (std::uint32_t row = first_row; row < first_row + parent_cells; ++row) {
+    const std::size_t cell = amr::patchLocalCellForRow(state, parent, row, "MHD composite refinement").linear_index;
+    if (cell >= parent_cells || !std::isnan(delta_m[cell])) {
+      fail("regrid", "parent gas rows do not cover the patch lattice once");
     }
+    const std::size_t i = cell % g.nx;
+    const std::size_t j = (cell / g.nx) % g.ny;
+    const std::size_t k = cell / (g.nx * g.ny);
+    const std::size_t child = (i / hx) + 2U * ((j / hy) + 2U * (k / hz));
+    double fine = 0.0;
+    for (std::size_t s = 0; s < 8U; ++s) {
+      fine += cellMagneticEnergyDensity(children[child], 2U * (i % hx) + (s & 1U),
+                                        2U * (j % hy) + ((s >> 1U) & 1U),
+                                        2U * (k % hz) + ((s >> 2U) & 1U), scale_factor);
+    }
+    const std::array<double, 3> bp{
+        0.5 * (parent_x[g.faceIndexX(i, j, k)] + parent_x[g.faceIndexX(i + 1U, j, k)]) /
+            g.faceAreaX(),
+        0.5 * (parent_y[g.faceIndexY(i, j, k)] + parent_y[g.faceIndexY(i, j + 1U, k)]) /
+            g.faceAreaY(),
+        0.5 * (parent_z[g.faceIndexZ(i, j, k)] + parent_z[g.faceIndexZ(i, j, k + 1U)]) /
+            g.faceAreaZ()};
+    const double m_parent = 0.5 * (bp[0] * bp[0] + bp[1] * bp[1] + bp[2] * bp[2]) / scale_factor;
+    const double delta = fine / 8.0 - m_parent;
+    const double thermal =
+        state.gas_cells.density_code[row] * state.gas_cells.internal_energy_code[row];
+    if (!std::isfinite(delta) || !std::isfinite(thermal) || !(thermal - delta > 0.0)) {
+      return false;
+    }
+    delta_m[cell] = delta;
   }
   return true;
 }

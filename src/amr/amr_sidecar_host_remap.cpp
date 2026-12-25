@@ -29,7 +29,8 @@ Point cellCentre(const core::SimulationState& s, std::uint32_t row) {
   return {s.cells.center_x_comoving[row], s.cells.center_y_comoving[row], s.cells.center_z_comoving[row]};
 }
 
-// The finest cell containing the point. Patch rows are x-fastest.
+// The finest cell containing the point. Only reached for cells the regrid has
+// just written, whose rows are x-fastest; kept patches resolve by gas cell ID.
 std::optional<std::uint32_t> cellContaining(const core::SimulationState& s, const Point& point) {
   std::optional<std::uint32_t> found;
   std::uint8_t found_level = 0U;

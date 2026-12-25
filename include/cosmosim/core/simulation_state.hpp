@@ -413,9 +413,9 @@ struct MagneticFaceSoa {
 // radiation moments for on-the-fly multigroup M1 transport. Core-owned
 // storage lane only (shapes and bytes; no RT algorithm). One record per
 // authoritative LEAF patch, keyed by (patch_id, geometry_generation); cell
-// order inside a record equals the hydro patch cell order (local index
-// ix + nx (iy + ny iz)), so RT cell c of a record couples to gas row
-// PatchSoa::first_cell + c without a map. Lanes are group-major per patch:
+// order inside a record is the x-fastest lattice
+// index ix + nx (iy + ny iz). Gas rows of a patch may be stored in any order,
+// so RT cells are matched to rows by cell centre. Lanes are group-major per patch:
 //   value(record, g, c) = lane[record.value_offset + g * ncell + c].
 // Stored convention: comoving moment densities E_comov = a^4 E_phys,
 // F_comov = a^4 F_phys at PHYSICAL group edges (RT companion section 4);

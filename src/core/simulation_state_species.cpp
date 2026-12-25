@@ -32,6 +32,33 @@ namespace {
   return fields.composition_payload.back() != 0.0;
 }
 
+// x-fastest lattice position of a patch row, from its cell centre (core cannot
+// use the amr helpers). A patch that declares no cell dimensions has only its
+// row order to go by.
+[[nodiscard]] std::uint64_t patchLatticePosition(
+    const CellSoa& cells, const PatchSoa& patches, std::uint32_t patch_row, std::uint32_t row) {
+  const std::array<std::uint64_t, 3> dims{
+      patches.cell_dim_x[patch_row], patches.cell_dim_y[patch_row], patches.cell_dim_z[patch_row]};
+  const std::array<double, 3> origin{patches.origin_x_comoving[patch_row], patches.origin_y_comoving[patch_row],
+                                     patches.origin_z_comoving[patch_row]};
+  const std::array<double, 3> extent{patches.extent_x_comoving[patch_row], patches.extent_y_comoving[patch_row],
+                                     patches.extent_z_comoving[patch_row]};
+  if (dims[0] == 0U || dims[1] == 0U || dims[2] == 0U) {
+    return row - patches.first_cell[patch_row];
+  }
+  const std::array<double, 3> point{
+      cells.center_x_comoving[row], cells.center_y_comoving[row], cells.center_z_comoving[row]};
+  std::array<std::uint64_t, 3> ijk{};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const double t = (point[axis] - origin[axis]) / (extent[axis] / static_cast<double>(dims[axis]));
+    if (!(t >= 0.0) || !(t < static_cast<double>(dims[axis]))) {
+      return std::numeric_limits<std::uint64_t>::max();  // outside the patch
+    }
+    ijk[axis] = static_cast<std::uint64_t>(t);
+  }
+  return ijk[0] + dims[0] * (ijk[1] + dims[1] * ijk[2]);
+}
+
 void prepareAdmittedSparseCompositionCandidate(
     GasCompositionSidecar& composition,
     std::size_t active_rows,
@@ -3168,12 +3195,14 @@ void AmrPatchMigrationBuilder::publish() {
         throw std::invalid_argument(
             "commitAmrPatchMigration: temporal history patch-local cell is out of range after migration");
       }
-      const std::uint32_t expected_row = impl.patches.first_cell[patch_row] +
-          checkedIntegralNarrow<std::uint32_t>(
-              history_cell.patch_local_cell,
-              "commitAmrPatchMigration temporal history local-cell row");
-      if (expected_row >= impl.gas_cells.size() ||
-          impl.gas_cells.gas_cell_id[expected_row] != history_cell.gas_cell_id) {
+      // patch_local_cell is an x-fastest lattice position, and a patch may store
+      // its rows in any order: find the recorded cell and check where it sits.
+      const std::uint32_t first = impl.patches.first_cell[patch_row];
+      const GasCellIdentityRecord* cell = rebuilt_identity.findByGasCellId(history_cell.gas_cell_id);
+      if (cell == nullptr || cell->local_cell_row < first ||
+          cell->local_cell_row - first >= impl.patches.cell_count[patch_row] ||
+          patchLatticePosition(impl.cells, impl.patches, patch_row, cell->local_cell_row) !=
+              history_cell.patch_local_cell) {
         throw std::invalid_argument(
             "commitAmrPatchMigration: temporal history gas-cell identity changed during migration");
       }
