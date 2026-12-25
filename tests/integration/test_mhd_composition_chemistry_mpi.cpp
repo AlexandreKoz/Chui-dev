@@ -1,0 +1,350 @@
+// Order B3 (MHD-21B): table coefficients with gas composition through the
+// production workflow on 1, 2 and 4 ranks.
+//
+// Three 24^3 leaves in a row carry different compositions and a uniform x
+// velocity, so composition crosses every shared face. The same three leaves are
+// used at every rank count (np=2: 1 + 2 leaves; np=4: one each and one rank
+// without gas), so on more than one rank the donors are remote.
+//
+// Each run checks
+//  * the interval is admitted and composition moves between leaves,
+//  * every committed row has non-negative lanes that sum to its gas mass and
+//    (stored species) the mean molecular weight of those lanes,
+//  * a restart continuation and a retried step equal the clean run bitwise.
+// The one-rank run writes the per-cell result; the 2- and 4-rank runs must
+// match it within the G06 rank-independence tolerance.
+#include <mpi.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "../support/mhd_composition_fixture.hpp"
+#include "../support/mpi_test_workspace.hpp"
+#include "../support/multirank_snapshot_layout.hpp"
+#include "../support/test_require.hpp"
+#include "cosmosim/core/config.hpp"
+#include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/core/units.hpp"
+#include "cosmosim/io/restart_checkpoint.hpp"
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
+#include "cosmosim/physics/composition_particle_closure.hpp"
+#include "cosmosim/physics/composition_transport.hpp"
+#include "cosmosim/workflows/reference_workflow.hpp"
+
+namespace {
+
+namespace co = cosmosim::core;
+namespace ph = cosmosim::physics;
+namespace wf = cosmosim::workflows;
+namespace fx = mhd_composition_fixture;
+
+constexpr std::uint32_t k_roots = 3U;
+constexpr std::uint32_t k_side = 24U;
+constexpr std::uint32_t k_cells = k_side * k_side * k_side;
+constexpr double k_leaf = 1.0;  // kpc
+constexpr double k_dt = 1.0e-4;
+constexpr std::uint64_t k_steps = 2U;
+constexpr std::uint64_t k_first_id = 9301U;
+constexpr double k_rank_tolerance = 1.0e-8;  // G06
+
+std::string configText(const std::string& name, int world_size, const std::string& backend,
+                       const std::filesystem::path& table) {
+  std::ostringstream s;
+  s.precision(17);
+  s << "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
+       "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
+       "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
+       "[cosmology]\nbox_size_x = "
+    << k_roots * k_leaf << "\nbox_size_y = " << k_leaf << "\nbox_size_z = " << k_leaf
+    << "\n\n[numerics]\ntime_begin_code = 0.0\ntime_end_code = 1.0\nmax_global_steps = " << k_steps
+    << "\nhierarchical_max_rung = 0\nglobal_step_max_retries = 1\ntreepm_pm_grid_nx = 32\n"
+       "treepm_pm_grid_ny = 32\ntreepm_pm_grid_nz = 32\ntreepm_asmth_cells = 0.5\ntreepm_rcut_cells = 1.5\n"
+       "treepm_enable_window_deconvolution = false\ntreepm_update_cadence_steps = 1\n"
+       "treepm_allow_diagnostic_naive_dft = true\ngravity_softening = 0.002 kpc\namr_regrid_mode = off\n"
+       "\n[physics]\nenable_star_formation = false\nenable_stellar_evolution = false\nenable_feedback = false\n"
+       "enable_black_hole_agn = false\nenable_tracers = false\nenable_cooling = true\n"
+       "thermochemistry_backend = "
+    << backend
+    << "\nthermochemistry_allow_unqualified_rates = true\nuv_background_model = none\n"
+       "metal_species_mode = core_elements\n"
+       "\n[mhd]\nenabled = true\nreference_profile = mhd_ref_nonideal_v01\nreconstruction = plm_mc\n\n"
+       "[mhd_io]\ninitial_field_seed = uniform\ninitial_field_uniform_b_x_comoving = 0.125\n\n[mhd_performance]\nactive_batch_target_patches = 1\n"
+       "\n[mhd_nonideal]\nenabled = true\nohmic_enabled = true\ncoefficient_provider = table\n"
+       "coefficient_table_path = "
+    << table.string() << "\ncomposition_id = solar\ngrain_model_id = none\n\n[output]\n";
+  if (world_size > 1) s << cosmosim::test_support::k_multirank_snapshot_layout;
+  s << "run_name = " << name
+    << "\noutput_directory = out\noutput_stem = snapshot\nrestart_stem = restart\n"
+       "snapshot_interval_steps = 1\nwrite_restarts = true\n\n[parallel]\nmpi_ranks_expected = "
+    << world_size
+    << "\nomp_threads = 1\ngpu_devices = 0\ndeterministic_reduction = true\n"
+       "decomposition_runtime_rebalance_enabled = false\n";
+  return s.str();
+}
+
+int ownerOf(std::uint32_t root, int world_size) {
+  if (world_size >= static_cast<int>(k_roots)) return static_cast<int>(root);
+  return world_size == 2 ? (root == 0U ? 0 : 1) : 0;
+}
+
+// Every rank passes the same replicated state; startup keeps the owned leaves.
+co::SimulationState initialState(const co::SimulationConfig& config, int world_size) {
+  std::vector<std::uint32_t> mine{0U, 1U, 2U};
+  co::SimulationState state;
+  state.resizeCells(mine.size() * k_cells);
+  state.resizePatches(mine.size());
+  const double dx = k_leaf / k_side;
+  std::vector<co::GasCellIdentityRecord> ids;
+  for (std::size_t p = 0; p < mine.size(); ++p) {
+    const std::uint32_t root = mine[p];
+    state.patches.patch_id[p] = 9101U + root;
+    state.patches.first_cell[p] = static_cast<std::uint32_t>(p * k_cells);
+    state.patches.cell_count[p] = k_cells;
+    state.patches.owning_rank[p] = static_cast<std::uint32_t>(ownerOf(root, world_size));
+    state.patches.origin_x_comoving[p] = root * k_leaf;
+    state.patches.extent_x_comoving[p] = k_leaf;
+    state.patches.extent_y_comoving[p] = k_leaf;
+    state.patches.extent_z_comoving[p] = k_leaf;
+    state.patches.cell_dim_x[p] = k_side;
+    state.patches.cell_dim_y[p] = k_side;
+    state.patches.cell_dim_z[p] = k_side;
+    for (std::uint32_t c = 0; c < k_cells; ++c) {
+      const std::size_t row = p * k_cells + c;
+      const std::uint64_t id = k_first_id + root * k_cells + c;
+      state.cells.center_x_comoving[row] = root * k_leaf + (c % k_side + 0.5) * dx;
+      state.cells.center_y_comoving[row] = ((c / k_side) % k_side + 0.5) * dx;
+      state.cells.center_z_comoving[row] = (c / (k_side * k_side) + 0.5) * dx;
+      state.cells.mass_code[row] = dx * dx * dx;
+      state.cells.patch_index[row] = static_cast<std::uint32_t>(p);
+      state.gas_cells.gas_cell_id[row] = id;
+      state.gas_cells.density_code[row] = 1.0;
+      state.gas_cells.pressure_code[row] = 200.0;
+      state.gas_cells.internal_energy_code[row] = 300.0;
+      state.gas_cells.velocity_x_peculiar[row] = 0.4;
+      state.gas_cells.sound_speed_code[row] = std::sqrt(200.0 * 5.0 / 3.0);
+      ids.push_back({.gas_cell_id = id, .parent_particle_id = std::nullopt, .owning_patch_id = 9101U + root,
+                     .local_cell_row = static_cast<std::uint32_t>(row)});
+    }
+  }
+  state.replaceGasCellIdentityRecords(std::move(ids));
+  const ph::CompositionLayout layout =
+      ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(config.physics));
+  ph::enableGasComposition(state, layout, {});
+  auto& sidecar = state.gas_composition;
+  for (std::size_t row = 0; row < state.cells.size(); ++row) {
+    for (std::size_t l = 0; l < sidecar.laneCount(); ++l) sidecar.setValue(l, row, 0.0);
+    const std::uint32_t root = mine[row / k_cells];
+    const double m = state.cells.mass_code[row];
+    // Leaf 0 ionized and hydrogen-rich, leaf 1 neutral and helium-rich, leaf 2 between.
+    const double hii = root == 0U ? 0.70 : (root == 1U ? 0.05 : 0.40);
+    const double hi = root == 0U ? 0.02 : (root == 1U ? 0.25 : 0.20);
+    const double heiii = root == 0U ? 0.28 : (root == 1U ? 0.0 : 0.10);
+    const double hei = root == 0U ? 0.0 : (root == 1U ? 0.70 : 0.30);
+    if (sidecar.descriptor().species_lane_count > 0U) {
+      sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHII)), row, hii * m);
+      sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHI)), row, hi * m);
+      sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHeIII)), row, heiii * m);
+      sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHeI)), row, hei * m);
+    }
+    sidecar.setValue(layout.elementLane(ph::ChemicalElement::kH), row, (hii + hi) * m);
+    sidecar.setValue(layout.elementLane(ph::ChemicalElement::kHe), row, (heiii + hei) * m);
+    sidecar.mean_molecular_weight[row] = std::numeric_limits<double>::quiet_NaN();
+  }
+  return state;
+}
+
+using ReadBack = std::pair<cosmosim::io::RestartReadResult, co::SimulationState>;
+
+void requireSame(const ReadBack& a, const ReadBack& b, const char* what) {
+  std::fprintf(stderr, "compare %s: step %llu/%llu time %.17g/%.17g\n", what,
+               static_cast<unsigned long long>(a.first.integrator_state.step_index),
+               static_cast<unsigned long long>(b.first.integrator_state.step_index),
+               a.first.integrator_state.current_time_code, b.first.integrator_state.current_time_code);
+  const co::SimulationState& s = a.second;
+  const co::SimulationState& t = b.second;
+  CHUI_REQUIRE(a.first.integrator_state.step_index == b.first.integrator_state.step_index);
+  CHUI_REQUIRE(a.first.integrator_state.current_time_code == b.first.integrator_state.current_time_code);
+  CHUI_REQUIRE(s.cells.size() == t.cells.size());
+  CHUI_REQUIRE(fx::sameSnapshot(fx::snapshot(s), fx::snapshot(t)));
+}
+
+// Fields of every cell of the run, ordered by gas cell ID, followed by the
+// sum and sum of squares of each face-flux component.
+std::vector<double> gatherResult(const co::SimulationState& state, std::size_t lanes) {
+  const std::size_t fields = 4U + lanes;
+  const std::size_t total = static_cast<std::size_t>(k_roots) * k_cells;
+  std::vector<double> out(total * fields + 6U, 0.0);
+  for (std::size_t row = 0; row < state.cells.size(); ++row) {
+    double* v = &out[(state.gas_cells.gas_cell_id[row] - k_first_id) * fields];
+    v[0] = state.cells.mass_code[row];
+    v[1] = state.gas_cells.velocity_x_peculiar[row];
+    v[2] = state.gas_cells.internal_energy_code[row];
+    v[3] = state.gas_composition.mean_molecular_weight[row];
+    for (std::size_t l = 0; l < lanes; ++l) v[4U + l] = state.gas_composition.value(l, row);
+  }
+  const auto face = [&](const auto& flux, std::size_t at) {
+    for (const double value : flux) {
+      out[total * fields + at] += value;
+      out[total * fields + at + 1U] += value * value;
+    }
+  };
+  face(state.magnetic_faces.face_flux_x_comoving, 0U);
+  face(state.magnetic_faces.face_flux_y_comoving, 2U);
+  face(state.magnetic_faces.face_flux_z_comoving, 4U);
+  MPI_Allreduce(MPI_IN_PLACE, out.data(), static_cast<int>(out.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  return out;
+}
+
+void requireValidRows(const co::SimulationState& state, const co::SimulationConfig& config) {
+  const ph::CompositionParticleClosure closure = ph::CompositionParticleClosure::makeFromConfig(config.physics);
+  const auto& sidecar = state.gas_composition;
+  for (std::size_t row = 0; row < state.cells.size(); ++row) {
+    const double mass = state.cells.mass_code[row];
+    CHUI_REQUIRE(std::abs(fx::compositionMass(sidecar, row) - mass) <= ph::k_composition_reconcile_tolerance * mass);
+    for (std::size_t l = 0; l < sidecar.laneCount(); ++l) CHUI_REQUIRE(sidecar.value(l, row) >= 0.0);
+    const double mu = sidecar.mean_molecular_weight[row];
+    CHUI_REQUIRE(std::isfinite(mu) && mu > 0.0);
+    if (closure.kind() == ph::CompositionParticleClosureKind::kStoredSpecies) {
+      const ph::CompositionParticleSample sample = closure.sample(sidecar, row);
+      CHUI_REQUIRE(sample.valid);
+      CHUI_REQUIRE(std::abs(mu - sample.composition_mass_code / sample.particle_content_code) <= 1.0e-13 * mu);
+    }
+  }
+}
+
+}  // namespace
+
+// argv[1]: case name; argv[2]: directory for the one-rank reference file.
+int main(int argc, char** argv) {
+  MPI_Init(&argc, &argv);
+  int rank = 0;
+  int world_size = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+  try {
+    const std::string name = argc > 1 ? argv[1] : "hybrid";
+    const std::filesystem::path reference_dir = argc > 2 ? argv[2] : ".";
+    std::string backend = "fixed_hybrid";
+    if (name == "adaptive") backend = "fixed_detailed\nchemistry_adaptive_selection = local_v1";
+    if (name == "detailed") backend = "fixed_detailed";
+    if (name == "equilibrium") backend = "equilibrium_primordial";
+    const auto workspace = cosmosim::test_support::createMpiSharedWorkspace("mhd_composition_chemistry_" + name);
+    const std::filesystem::path root = workspace.root();
+    const co::UnitSystem units = co::makeUnitSystem("kpc", "msun", "km_s");
+    const fx::TableSpec table = fx::writeTable(
+        units, 5.0e-5,
+        "chui_b3_table_" + name + "_np" + std::to_string(world_size) + "_rank" + std::to_string(rank), 0.3, 4.0, 3.5);
+    // Every rank reads the table named in the shared configuration.
+    const std::filesystem::path shared_table = root / "table.h5";
+    if (rank == 0) std::filesystem::copy_file(table.path, shared_table);
+    MPI_Barrier(MPI_COMM_WORLD);
+
+    const auto load = [&](const std::string& run) {
+      return co::loadFrozenConfigFromString(configText(run, world_size, backend, shared_table), run);
+    };
+    const auto frozen = load("clean");
+    const co::SimulationState initial = initialState(frozen.config, world_size);
+    const wf::ReferenceWorkflowRunner runner(frozen);
+    // A checkpoint keeps the composition in its module block; restore it as a
+    // resumed run does and re-derive the mean molecular weight cache.
+    const auto read = [&](const wf::ReferenceWorkflowReport& report) {
+      auto result = cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
+      co::SimulationState state = result.state;
+      if (state.cells.size() > 0U) {
+        (void)ph::ensureGasCompositionInitialized(state, frozen.config.physics, nullptr);
+        (void)ph::CompositionParticleClosure::makeFromConfig(frozen.config.physics)
+            .refreshMeanMolecularWeight(state.gas_composition);
+      }
+      return std::pair{std::move(result), std::move(state)};
+    };
+    const auto run = [&](const std::string& directory, wf::ReferenceWorkflowOptions options) {
+      options.dt_time_code = k_dt;
+      options.write_outputs = true;
+      return read(runner.run(root / directory, options));
+    };
+
+    const auto clean = run("clean", {.initial_state_override = &initial, .max_steps_override = k_steps});
+    requireValidRows(clean.second, frozen.config);
+
+    const auto opening = run("opening", {.initial_state_override = &initial, .max_steps_override = k_steps - 1U});
+    const auto resumed = run("resumed", {.restart_state_override = &opening.first, .max_steps_override = 1U});
+    requireSame(resumed, clean, "restart continuation");
+
+    // The last rank (without gas on four) rejects the last step once; the retry
+    // runs at half the interval and must equal a clean half step.
+    const auto retried = run("retried", {.initial_state_override = &initial,
+                                         .max_steps_override = k_steps,
+                                         .global_step_test_reject_point =
+                                             wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf,
+                                         .global_step_test_reject_step = k_steps - 1U,
+                                         .global_step_test_reject_rank = world_size - 1});
+    wf::ReferenceWorkflowOptions half{.restart_state_override = &opening.first, .max_steps_override = 1U};
+    half.dt_time_code = 0.5 * k_dt;
+    half.write_outputs = true;
+    const auto half_report = runner.run(root / "half", half);
+    requireSame(retried, read(half_report), "retried step");
+
+    const std::size_t lanes = static_cast<std::size_t>(ph::CompositionLayout::make(
+        ph::compositionLayoutRequestFromConfig(frozen.config.physics)).descriptor().lane_count);
+    const std::vector<double> result = gatherResult(clean.second, lanes);
+    // Composition crossed a shared face: leaf 1's first column is no longer pure.
+    const std::size_t fields = 4U + lanes;
+    const auto layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(frozen.config.physics));
+    const std::size_t hydrogen = layout.elementLane(ph::ChemicalElement::kH);
+    const double fraction = result[k_cells * fields + 4U + hydrogen] / result[k_cells * fields];
+    CHUI_REQUIRE(fraction > 0.30 + 1.0e-6);
+
+    const std::filesystem::path reference = reference_dir / ("chui_b3_reference_" + name + ".bin");
+    if (rank == 0) {
+      if (world_size == 1) {
+        std::ofstream out(reference, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(result.data()),
+                  static_cast<std::streamsize>(result.size() * sizeof(double)));
+        CHUI_REQUIRE(out.good());
+      } else {
+        std::vector<double> expected(result.size());
+        std::ifstream in(reference, std::ios::binary);
+        in.read(reinterpret_cast<char*>(expected.data()),
+                static_cast<std::streamsize>(expected.size() * sizeof(double)));
+        CHUI_REQUIRE(in.gcount() == static_cast<std::streamsize>(expected.size() * sizeof(double)));
+        // Scale per field, so a lane that is zero everywhere stays exact.
+        std::vector<double> scale(fields, 0.0);
+        const std::size_t cells = static_cast<std::size_t>(k_roots) * k_cells;
+        for (std::size_t i = 0; i < cells * fields; ++i) {
+          scale[i % fields] = std::max(scale[i % fields], std::abs(expected[i]));
+        }
+        double worst = 0.0;
+        for (std::size_t i = 0; i < cells * fields; ++i) {
+          const double s = scale[i % fields];
+          const double difference = std::abs(result[i] - expected[i]);
+          worst = std::max(worst, s > 0.0 ? difference / s : difference);
+        }
+        // Shared faces appear once per owning leaf at every rank count.
+        for (std::size_t i = cells * fields; i < result.size(); ++i) {
+          const double s = std::max(std::abs(expected[i]), 1.0);
+          worst = std::max(worst, std::abs(result[i] - expected[i]) / s);
+        }
+        std::printf("%s np=%d: max relative difference from np=1: %.3e\n", name.c_str(), world_size, worst);
+        std::fflush(stdout);
+        CHUI_REQUIRE(worst <= k_rank_tolerance);
+      }
+    }
+    std::filesystem::remove(table.path);
+    MPI_Barrier(MPI_COMM_WORLD);
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "[rank %d] %s\n", rank, error.what());
+    std::fflush(stderr);
+    MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+  }
+  MPI_Finalize();
+  return 0;
+}
