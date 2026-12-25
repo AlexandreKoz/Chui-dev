@@ -15,6 +15,8 @@ rt_spectral_profile = grey
 rt_integrator = imex_pd_ars
 rt_c_fraction = 1.0
 rt_cfl = 0.3
+# The first step of this deck needs about 48,500 substeps at full light speed.
+rt_max_subcycles = 65536
 rt_opacity_model = constant_reference
 rt_constant_absorption_cm2_g = 0.4
 rt_constant_scattering_cm2_g = 0.0

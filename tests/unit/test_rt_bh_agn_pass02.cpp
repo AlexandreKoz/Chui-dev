@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -514,6 +515,31 @@ void testA08RslaSourceCredit() {
   CHUI_REQUIRE(std::abs(e - rep.emitted_comoving_energy) <= 1.0e-12 * e);  // closed periodic box
 }
 
+// Coupled grey exchange of moving gas over many substeps: each substep changes
+// the momentum by a few ulp of rho v. Accumulating on the total momentum loses
+// that change to round-off and the global momentum gate refuses the interval.
+void testMomentumClosesForMovingGasOverManySubsteps() {
+  auto s = makeRadiationGas(4U, 1.0);
+  for (std::size_t row = 0; row < 64U; ++row) s.gas_cells.velocity_x_peculiar[row] = 10.0;
+  auto rs = greyVacuumSettings(1.0, c::RtBoundaryConfig::kPeriodic, 1.0);
+  rs.coupling_model = r::RadiationCouplingModel::kGreyThermalReference;
+  rs.coupling.c_code = rs.coupling.c_hat_code = rs.transport.c_hat_code = 3.0e5;
+  rs.coupling.radiation_constant_code = 0.5;
+  rs.coupling.kappa_absorption_code = 1.0e-3;
+  rs.config.max_subcycles = 1U << 17U;
+  r::allocateRadiationState(s, rs.spectrum, 1.0, 1.0, 0U);
+  const r::RadiationRuntime runtime(rs);
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = 2.0e-3;
+  in.frame_end = p::ProperFrameContext::isolated(c::makeUnitSystem("kpc", "msun", "km_s"));
+  const auto rep = runtime.advanceInterval(s, in);
+  std::printf("substeps=%llu momentum_residual=%.3e\n", static_cast<unsigned long long>(rep.substeps),
+              rep.global_momentum_invariant_residual);
+  CHUI_REQUIRE(rep.substeps > 10000U);
+  CHUI_REQUIRE(rep.global_ledger_gated);
+  CHUI_REQUIRE(rep.global_momentum_invariant_residual <= r::RadiationIntervalReport::k_momentum_invariant_gate);
+}
+
 // D06: a same-ID record whose cell widths changed no longer matches.
 void testD06GeometryIdentityIncludesWidths() {
   auto s = makeRadiationGas(4U, 1.0);
@@ -546,6 +572,7 @@ int main() {
   testA07QuoteFillReceipt();
   testD05AcceptedBoundaryLedger();
   testA08RslaSourceCredit();
+  testMomentumClosesForMovingGasOverManySubsteps();
   testD06GeometryIdentityIncludesWidths();
   testD04WorkspaceScaleLaw();
   return 0;
