@@ -23,7 +23,8 @@
 //                '# key: value' metadata (gauge, redshift, k_unit = h/Mpc,
 //                source_code, source_version, ncdm_masses_ev, columns: ...).
 //                Optional h, omega_b, omega_cdm keys are checked against the
-//                configured background when present.
+//                configured background when present. omega_b and omega_cdm are
+//                density parameters Omega, not Omega h^2.
 //   class_tk     CLASS '*_tk.dat': column names from the 'N:name' header; uses
 //                d_cdm, d_b, d_ncdm[i] (count must equal the configured
 //                eigenstates) and t_cdm/t_b/t_ncdm[i] when present (Newtonian

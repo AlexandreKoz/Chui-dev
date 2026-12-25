@@ -3,10 +3,13 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "cosmosim/core/config.hpp"
+#include "cosmosim/gravity/pm_solver.hpp"
+#include "cosmosim/workflows/runtime_capabilities.hpp"
 
 #include "../support/test_temp_workspace.hpp"
 
@@ -78,6 +81,45 @@ void checkArepoComparisonDeck(const std::filesystem::path& path, double softenin
   assert(std::abs(config.numerics.gravity_softening_kpc_comoving - softening_kpc) < 1.0e-12);
 }
 
+// The shipped RMHD and RT/BH/AGN decks must pass typed config load and runtime
+// capability admission. This does not run them: the RMHD decks still need 3D
+// initial conditions and a magnetic seed (see each deck header).
+void checkAdmittedDeck(const std::filesystem::path& path) {
+  const auto frozen = cosmosim::core::loadFrozenConfigFromFile(path);
+  // A build without a TreePM backend refuses every TreePM deck here.
+  if (!cosmosim::gravity::treePmSupportedByBuild()) return;
+  const auto report = cosmosim::workflows::buildRuntimeCapabilityReport(frozen.config);
+  try {
+    cosmosim::workflows::validateRequestedRuntimeCapabilities(frozen.config, report);
+  } catch (const std::invalid_argument& error) {
+    // MHD restart and output need HDF5; only that build refusal is accepted.
+    const bool missing_hdf5 =
+        std::string(error.what()).find("MHD requires an HDF5-enabled build") != std::string::npos;
+    assert(missing_hdf5);
+    (void)missing_hdf5;
+  }
+}
+
+void checkRmhdAndRtBhAgnDecks(const std::filesystem::path& config_root) {
+  checkAdmittedDeck(config_root / "rmhd/grey_rmhd_reference.param.txt");
+  checkAdmittedDeck(config_root / "rmhd/grey_rmhd_rsla_reference.param.txt");
+  checkAdmittedDeck(config_root / "rmhd/isolated_cluster_agn_rmhd_proposed.param.txt");
+  checkAdmittedDeck(config_root / "rt_bh_agn/grey_rhd_reference_rt.param.txt");
+  checkAdmittedDeck(config_root / "rt_bh_agn/isolated_cluster_reference_bh_agn.param.txt");
+  // The zoom deck is a template: its initial conditions are not in the
+  // repository, so their unit and frame convention is not declared.
+  bool refused_for_ic_convention = false;
+  try {
+    (void)cosmosim::core::loadFrozenConfigFromFile(
+        config_root / "rmhd/cosmological_zoom_grey_rmhd_proposed.param.txt");
+  } catch (const cosmosim::core::ConfigError& error) {
+    refused_for_ic_convention =
+        std::string(error.what()).find("mode.ic_convention is required") != std::string::npos;
+  }
+  assert(refused_for_ic_convention);
+  (void)refused_for_ic_convention;
+}
+
 }  // namespace
 
 int main() {
@@ -87,6 +129,7 @@ int main() {
   checkArepoComparisonDeck(
       source_dir / "configs/performance/dmo_128_pm256_performance_unqualified.param.txt", 3.0);
   checkEveryStarFormingProfileSelectsModel(source_dir / "configs");
+  checkRmhdAndRtBhAgnDecks(source_dir / "configs");
   checkExample(source_dir / "configs/cosmo_cube.param.txt", cosmosim::core::SimulationMode::kCosmoCube);
 #ifdef _OPENMP
   checkExample(

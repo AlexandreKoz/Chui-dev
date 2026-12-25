@@ -894,6 +894,14 @@ streaming verifier expects v26 for magnetized payloads.
 * `chui_bh_engine_v1` pending feedback budgets, disk state and cumulative
   ledgers are restart truth through the module sidecar; source-interval
   cursors are the existing SourceRuntime interval sequence.
+* `chui_bh_engine_v1` **schema 3** (order C2) appends the persistent loss ledgers to the schema-2 row: angular
+  momentum radiated at the 0.998 spin cap, carried by the BZ jet and the disk wind, untracked when no spin is evolved,
+  and unresolved inspiral plus GW loss; GW energy and momentum; mass-defect momentum; low-accretion mass and time;
+  inflow held for lack of disk angular momentum. Schema-1 and schema-2 rows load with these fields zero (losses before
+  the upgrade are not reconstructed). Writers emit schema 3 only, so older builds refuse the block. The restart format
+  number is unchanged.
+* Reproducibility (order C2): `reference_v1` disk, spin and merger trajectories with `kerr_thin_disk` differ from
+  earlier builds because the old disk angular momentum drain was not conservative. `legacy_host_cell` is unchanged.
 * Restart with a changed RT spectral definition fails (hash mismatch at the
   first RT interval). Restart across regrid/migration with RT is refused
   (records must match the leaf tiling).
