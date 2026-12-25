@@ -314,7 +314,6 @@ MhdRuntimeBridge::MhdRuntimeBridge(const core::SimulationConfig& config,
     throw std::invalid_argument("MHD_UNSUPPORTED_PHYSICS: " + refusal);
   }
   m_policy = mhd::mhdNumericsPolicyFromConfig(config.mhd);
-  if (purpose == Purpose::kValidateMigratedState) return;
   m_temperature_dependent_coefficients = config.mhd.nonideal.enabled &&
       config.mhd.nonideal.coefficient_provider == core::MhdCoefficientProviderConfigMode::kTable;
   if (config.mhd.nonideal.enabled) {
@@ -331,6 +330,9 @@ MhdRuntimeBridge::MhdRuntimeBridge(const core::SimulationConfig& config,
       m_provider_reservation.commit();
     }
     m_provider = mhd::makeConfiguredCoefficientProvider(config.mhd);
+    // A migration validator needs the provider identity (the magnetic state
+    // carries the table SHA-256) but evaluates no coefficient.
+    if (purpose == Purpose::kValidateMigratedState) return;
     mhd::MhdPhysicalPropertyModel properties{};
     properties.units = &m_units;
     // Part-1 reference mean molecular weight, the runtime-wide convention of

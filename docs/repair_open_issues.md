@@ -1,3 +1,34 @@
+## 2026-12-25 — B3 (MHD-21B): chemistry with MHD on several ranks (IN REVIEW; items OPEN)
+
+Admitted: a coefficient table with gas composition on several ranks (`fixed_hybrid`, `fixed_detailed`, adaptive
+`local_v1`), and `equilibrium_primordial` with a table. For the equilibrium backend each MHD stage solves temperature
+from the cell's thermal energy together with its ionization equilibrium and takes mu from that solution, with the
+chemistry solver's own root finder, rates, UV background and self-shielding at the stage redshift (owner approved). The
+composition memory limit that the order needed was already in place from B2 (`(16 L + 188)` B per active cell).
+
+Fixed on the way: a run with table coefficients that migrated patches failed with "coefficient table SHA-256 ... but
+the configured provider is ''", because the migration validator returned before the provider was built.
+
+Open:
+
+- **Regrid conservation check, composition lanes (not fixed on this branch).** The uncompensated sum in the
+  composition regrid check of `src/amr/amr_hydro_orchestrator.cpp` can report a false conservation error: seen on lane
+  12 at 41,472 to 138,240 rows, relative difference -1.7e-12 by the check against -2.5e-17 in `long double`,
+  tolerance 1e-12. The fix is a compensated sum and goes in its own pull request. Until it is merged,
+  `integration_mhd_composition_chemistry_lifecycle_mpi_np{1,2,4}` fails.
+- **No real MHD coefficient table** has been supplied. The tests use a synthetic one, so real-table validation is
+  blocked.
+- **Equilibrium closure cost.** One single-threaded root solve per cell at every halo exchange. A one-rank 3 x 24^3
+  case of 2 steps took about 9 minutes in a release build.
+- **Face flux after restart with refinement and rebalance.** Gas fields are bitwise identical; face fluxes whose value
+  is round-off noise (about 1e-16 against a maximum of 2.2e-4) differ by up to 3e-30. The test compares faces on the
+  field scale at 1e-10. The cause of the difference was not established.
+- **Not covered:** derefinement (coarsening) with composition on several ranks.
+- Seen, not changed: several 16^3 leaves with one memory slot are refused by the MP02 per-cell limit; the tests use
+  24^3 leaves.
+- `docs/configuration.md` (`mhd_nonideal.coefficient_provider` row) still says that `table` with composition is
+  single-rank and that equilibrium is refused. That file is held by other work; update it after that merges.
+
 ## 2026-12-25 — performance: possible speed-ups for `cosmo_cube_final` (OPEN)
 
 Measured at commit `091c851a`, `mpi-hdf5-fftw-release`, 4-core cloud machine, monofonIC ICs (seed 12345), z = 24 to 23.
