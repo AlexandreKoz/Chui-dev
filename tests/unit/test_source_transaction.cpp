@@ -1,11 +1,13 @@
 // CHUI-RT-BH-AGN-REF-v1 B02 transaction tests: exact-once commit, closure,
 // floors, replay and stale-epoch refusal with NO mutation. NOT RUN.
+#include "../support/test_allocation_counter.hpp"
 #include "../support/test_require.hpp"
 
 #include <cmath>
 #include <stdexcept>
 
 #include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/source_transaction.hpp"
 
 namespace p = cosmosim::physics;
@@ -39,6 +41,7 @@ p::SourceTransactionPlan withdrawal(const cosmosim::core::SimulationState& s, do
   inc.delta.total_energy_code = -f * 2.0 * (3.0 + 0.5);
   plan.cells.push_back(inc);
   plan.source_increment = inc.delta.negated();
+  plan.owner_gated = true;  // these cases test the gas side; the donor check has its own
   return plan;
 }
 
@@ -103,6 +106,7 @@ void testInjectionThermalIncrementFromEnergyMinusKinetic() {
   inc.delta.total_energy_code = 0.0;
   plan.cells.push_back(inc);
   plan.source_increment = inc.delta.negated();
+  plan.owner_gated = true;
   batch.add(plan);
   CHUI_REQUIRE(batch.prepare(s) && batch.validate() && batch.authorize(true));
   (void)batch.commit(s);
@@ -114,9 +118,39 @@ void testInjectionThermalIncrementFromEnergyMinusKinetic() {
   CHUI_REQUIRE(std::abs(s.gas_cells.internal_energy_code[1] - u_expected) < 1.0e-14);
 }
 
+// RBA-F06: nothing may allocate once the ranks have voted to commit.
+void testCommitDoesNotAllocate() {
+  auto s = makeGas();
+  p::enableGasComposition(s, p::CompositionLayout::make({.network = p::CompositionNetworkKind::kHybridLight}), {});
+  p::SourceTransactionBatch batch;
+  batch.add(withdrawal(s, 0.25));
+  CHUI_REQUIRE(batch.prepare(s) && batch.validate() && batch.authorize(true));
+  chui_test::armAllocationCounter();
+  const auto rows = batch.commit(s);
+  const std::size_t allocations = chui_test::disarmAllocationCounter();
+  CHUI_REQUIRE(rows.size() == 1U);
+  CHUI_REQUIRE(allocations == 0U);
+}
+
+// RBA-F06: a source increment derived from the negated gas delta closes by
+// construction. Without an independent donor image or an owner-side check the
+// batch must refuse it.
+void testPlanWithoutDonorOrOwnerCheckIsRefused() {
+  auto s = makeGas();
+  p::SourceTransactionBatch batch;
+  auto plan = withdrawal(s, 0.25);
+  plan.owner_gated = false;
+  batch.add(plan);
+  CHUI_REQUIRE(batch.prepare(s));
+  CHUI_REQUIRE(!batch.validate());
+  CHUI_REQUIRE(s.cells.mass_code[0] == 2.0);
+}
+
 }  // namespace
 
 int main() {
+  testCommitDoesNotAllocate();
+  testPlanWithoutDonorOrOwnerCheckIsRefused();
   testWithdrawalLeavesSpecificStateUnchanged();
   testFloorAndReplayRejectionDoNotMutate();
   testInjectionThermalIncrementFromEnergyMinusKinetic();

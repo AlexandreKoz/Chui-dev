@@ -261,6 +261,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
       plans[i].topology_epoch = state.cellIndexGeneration();
       plans[i].owner_rank = routed[i].origin_rank;
       plans[i].intended_time_code = ctx.time_end_code;
+      plans[i].owner_gated = true;  // the owner closure gate below runs before the vote
     }
     if (!routed.empty()) {
       const BhProximityFilter filter(routed, ctx.box);
@@ -716,8 +717,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   std::vector<Vec3> v_new_by_source(sources.size());
   std::vector<double> m_new_by_source(sources.size(), 0.0);
   std::vector<BlackHoleEngineRecord> staged(sources.size());
-  core::ModuleSidecarRegistry::PreparedBlock prepared_sidecar;
-  core::ModuleSidecarRegistry::PreparedBlock prepared_queue;
+  core::ModuleSidecarRegistry::PreparedGroup prepared_sidecars;  // engine records + refinement queue
   try {
     for (std::size_t i = 0; i < sources.size() && local_ok; ++i) {
       const Pending& s = sources[i];
@@ -818,14 +818,16 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
       store.put(s.id, post);
     }
     if (local_ok) {
-      prepared_sidecar = state.sidecars.prepare(store.buildBlock(state));
+      std::vector<core::ModuleSidecarBlock> blocks;
+      blocks.push_back(store.buildBlock(state));
       // Pass 03 (E06/E07): the refinement queue is part of the AGN postimage
       // (replaced by every evaluation, restored by rollback, persisted).
       if (m_config.refinement_enabled) {
         std::sort(report.refinement_requests.begin(), report.refinement_requests.end(),
                   [](const AgnRefinementRequest& a, const AgnRefinementRequest& b) { return a.bh_id < b.bh_id; });
-        prepared_queue = state.sidecars.prepare(buildAgnRefinementQueueBlock(report.refinement_requests));
+        blocks.push_back(buildAgnRefinementQueueBlock(report.refinement_requests));
       }
+      prepared_sidecars = state.sidecars.prepareGroup(std::move(blocks));
       report.thermodynamic_touches.reserve(batch.size() > 0U ? state.gas_cells.size() : 0U);
     }
   } catch (const std::exception& e) {
@@ -859,8 +861,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     report.wind_mass_injected_code += s.wind_mass;
     report.jet_mass_injected_code += s.jet_mass;
   }
-  if (prepared_sidecar.valid()) state.sidecars.publish(prepared_sidecar);
-  if (prepared_queue.valid()) state.sidecars.publish(prepared_queue);
+  if (prepared_sidecars.valid()) state.sidecars.publish(prepared_sidecars);
   if (!sources.empty()) state.notifyParticleMassMutation();
   return report;
 }

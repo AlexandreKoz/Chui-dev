@@ -115,6 +115,13 @@ BhSeedingReport applyHaloSeeding(core::SimulationState& state, std::span<const B
     inc.delta.total_energy_code = -(thermal + 0.5 * par.seed_mass_code * v2);
     plan.cells.push_back(inc);
     plan.source_increment = inc.delta.negated();
+    // Independent donor image (RBA-F06): what the new BH record and particle
+    // receive, from the seed mass and the values they are initialized with,
+    // not from the gas delta.
+    plan.donor.declared = true;
+    plan.donor.after.mass_code = par.seed_mass_code;
+    for (std::size_t a = 0; a < 3; ++a) plan.donor.after.momentum_code[a] = par.seed_mass_code * v[a];
+    plan.donor.after.total_energy_code = thermal + 0.5 * par.seed_mass_code * v2;
     batch.add(std::move(plan));
     transfers.push_back(Transfer{par.seed_mass_code, v, thermal,
                                  {state.cells.center_x_comoving[row], state.cells.center_y_comoving[row],

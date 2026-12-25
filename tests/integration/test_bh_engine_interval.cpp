@@ -5,6 +5,7 @@
 // disk/horizon split, the exact pending-budget debit and the restartable
 // module sidecar. Order C2 adds the closed angular momentum,
 // merger budget, refusal and old-schema cases.
+#include "../support/test_allocation_counter.hpp"
 #include "../support/test_require.hpp"
 
 #include <array>
@@ -665,9 +666,85 @@ void testAgnRegridRefinesAndKeepsSupport() {
   CHUI_REQUIRE(report.local_cell_count == 9U);
 }
 
+// Arms the allocation counter at every vote, so the count after
+// advanceInterval() is what was allocated after the last one.
+class VoteCountingExchange final : public p::BhSupportExchange {
+ public:
+  std::vector<p::BhSupportQuery> routeQueries(std::span<const p::BhSupportQuery> q) override {
+    return m_local.routeQueries(q);
+  }
+  std::vector<p::BhSupportReply> returnReplies(std::span<const p::BhSupportReply> r) override {
+    return m_local.returnReplies(r);
+  }
+  bool allAgree(bool local_ok) override {
+    chui_test::armAllocationCounter();
+    return local_ok;
+  }
+  std::uint32_t worldRank() const noexcept override { return 0U; }
+
+ private:
+  p::LocalBhSupportExchange m_local;
+};
+
+// RBA-F06: withdrawal, owner records and sidecar publish with no allocation
+// after the unanimous vote.
+void testNoAllocationAfterWithdrawalVote() {
+  auto state = makeState();
+  const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
+  const auto ctx = spinContext(units);
+  auto physics = spinPhysics();
+  physics.bh_alpha_bondi = 100.0;
+  const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
+  const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(physics, units, 0.1, box, 1.0e-20));
+  VoteCountingExchange exchange;
+  const auto report = engine.advanceInterval(state, ctx, exchange);
+  const std::size_t allocations = chui_test::disarmAllocationCounter();
+  CHUI_REQUIRE(report.withdrawn_mass_code > 0.0);
+  CHUI_REQUIRE(!report.touched_gas_rows.empty());
+  CHUI_REQUIRE(allocations == 0U);
+}
+
+// RBA-F06: the owner check refuses a postimage that lost any conserved
+// quantity, and accepts the one that did not.
+void testAccretionOwnerCheckCatchesAWrongRecord() {
+  p::BhAccretionOwnerImage good;
+  good.before.horizon_mass_code = 1.0e7;
+  good.particle_mass_before_code = 1.0e7;
+  good.withdrawn.mass_code = 1.0e3;
+  good.withdrawn.total_energy_code = 5.0e6;
+  good.withdrawn.momentum_code = {1.0e4, 0.0, 0.0};
+  good.withdrawn.angular_momentum_code = {0.0, 0.0, 2.0e5};
+  good.withdrawn.element_mass_code[0] = 7.6e2;
+  good.withdrawn.metal_mass_code = 2.0e1;
+  good.after = good.before;
+  good.after.disk_mass_code = 1.0e3;
+  good.after.cumulative_captured_gas_energy_code = 5.0e6;
+  good.after.disk_angular_momentum_code = {0.0, 0.0, 2.0e5};
+  good.after.disk_element_mass_code[0] = 7.6e2;
+  good.after.disk_metal_mass_code = 2.0e1;
+  good.velocity_after = {1.0e4 / 1.0001e7, 0.0, 0.0};
+  std::string failure;
+  CHUI_REQUIRE(p::bhAccretionOwnerCloses(good, nullptr, &failure));
+  const auto refused = [&](auto&& damage, const char* what) {
+    p::BhAccretionOwnerImage bad = good;
+    damage(bad);
+    failure.clear();
+    CHUI_REQUIRE(!p::bhAccretionOwnerCloses(bad, nullptr, &failure));
+    CHUI_REQUIRE(failure.find(what) != std::string::npos);
+  };
+  refused([](auto& i) { i.after.disk_mass_code -= 1.0; }, "mass");
+  refused([](auto& i) { i.after.cumulative_captured_gas_energy_code -= 1.0; }, "energy");
+  refused([](auto& i) { i.velocity_after[0] *= 0.999; }, "momentum");
+  refused([](auto& i) { i.after.disk_angular_momentum_code[2] *= 0.999; }, "angular momentum");
+  refused([](auto& i) { i.after.disk_element_mass_code[0] -= 1.0; }, "element");
+  refused([](auto& i) { i.after.disk_metal_mass_code -= 1.0; }, "metal");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  testAccretionOwnerCheckCatchesAWrongRecord();
+  testNoAllocationAfterWithdrawalVote();
   testIntervalLedgersClose();
   testDiskAndHoleAngularMomentumCloses();
   testAngularMomentumBudgetCases();
