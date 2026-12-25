@@ -732,6 +732,29 @@ void testTableLaneTransaction(const parallel::MpiContext& mpi, const TableSpec& 
   testOneRankFault(mpi, config, clean, OneRankFault::kPublication, 0);
 }
 
+// The composition buffers have their own limit, (16L+160) B per active cell
+// plus (16L+152) B per remote cell and 32L B of lane scratch. One rank over it
+// refuses the interval everywhere before a stage buffer exists; the retry runs.
+void testMemoryContract(const parallel::MpiContext& mpi, const core::FrozenConfig& config, const CleanRun& clean) {
+  CHUI_REQUIRE(wi::mhdCompositionLimitBytes(19U, 1000U, 10U) == 1000U * 464U + 10U * 456U + 32U * 19U);
+  CHUI_REQUIRE(wi::mhdCompositionLimitBytes(0U, 0U, 0U) == 0U);
+  Rig rig(mpi, config, CompositionPattern::kContact);
+  (void)rig.seedAndForecast();
+  if (mpi.worldRank() == 0) rig.attempt->setMemoryContractCeilingForTest(1U);
+  const auto refusal = refusalOf([&]() { rig.advance(clean.dt); });
+  requireEverywhere(mpi, refusal.has_value() && !rig.attempt->committed() &&
+                             sameSnapshot(clean.start, snapshot(rig.state)),
+                    "one rank over the composition memory contract refuses every rank");
+  CHUI_REQUIRE(mpi.worldRank() != 0 || contains(refusal, "composition transport memory contract"));
+  rig.attempt->setMemoryContractCeilingForTest(~std::uint64_t{0});
+  rig.advance(clean.dt);
+  requireEverywhere(mpi, sameSnapshot(clean.end, snapshot(rig.state)), "the retry matches the clean interval");
+  const wi::MhdCompositionMemoryContract& contract = rig.attempt->memoryContract();
+  requireEverywhere(mpi, contract.need_bytes <= contract.limit_bytes &&
+                             (!rig.state.gas_composition.enabled() || contract.need_bytes > 0U),
+                    "the accepted interval is inside the contract");
+}
+
 int run(const parallel::MpiContext& mpi, bool governed_case) {
   if (governed_case) {
     testAcceptedMassGrowthRefusal(mpi);
@@ -752,6 +775,7 @@ int run(const parallel::MpiContext& mpi, bool governed_case) {
   testOneRankFault(mpi, constant, clean, OneRankFault::kPublication, std::min(1, last));
   testOneRankFault(mpi, constant, clean, OneRankFault::kMissingHooks, last);
   testTerminalFaultKeepsItsType(mpi, constant, clean);
+  testMemoryContract(mpi, constant, clean);
   if (mpi.worldSize() > 1) {
     testDistributedTableRefusedBeforeBind(mpi, table);
   } else {
