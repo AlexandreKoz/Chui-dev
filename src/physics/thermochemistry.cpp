@@ -86,7 +86,7 @@ ThermochemistrySolver::ThermochemistrySolver(ThermochemistryConfig config) : m_c
   if (!(m_config.relative_tolerance > 0.0) || m_config.relative_tolerance >= 0.1 ||
       !(m_config.abundance_absolute_tolerance > 0.0) || m_config.max_substeps == 0U ||
       m_config.max_newton_iterations == 0U || !(m_config.temperature_floor_k > 0.0) ||
-      !(m_config.adiabatic_index > 1.0)) {
+      !(m_config.adiabatic_index > 1.0) || !(m_config.t_cmb0_k > 0.0)) {
     throw std::invalid_argument("ThermochemistrySolver: invalid numerical configuration");
   }
   switch (m_config.backend) {
@@ -254,6 +254,7 @@ RateEnvironment ThermochemistrySolver::environment(const ThermochemistryCellInpu
   env.oxygen_gas_nuclei_cm3 = nuclei(ChemicalElement::kO);
   env.carbon_gas_nuclei_cm3 = nuclei(ChemicalElement::kC);
   env.redshift = input.redshift;
+  env.t_cmb0_k = m_config.t_cmb0_k;
   env.dust_to_gas_relative_mw = input.dust_to_gas_relative_mw;
   env.g0_habing = m_config.isrf_g0_habing;
   // Local shielding length: Jeans length capped by shielding_length_max_cm
@@ -338,8 +339,9 @@ CoolingHeatingTerms ThermochemistrySolver::coolingHeating(const ThermochemistryC
   CoolingHeatingTerms terms = cooling::primordial(env, n, stored, n_e);
   if (!m_config.cosmological) {
     // Compton exchange with the CMB is a cosmological-frame term only.
-    const double t_gamma = 2.7255 * (1.0 + std::max(env.redshift, 0.0));
-    const double compton = cooling::comptonCoolingCoefficient(env.redshift) * (env.temperature_k - t_gamma) * n_e;
+    const double t_gamma = env.t_cmb0_k * (1.0 + std::max(env.redshift, 0.0));
+    const double compton = cooling::comptonCoolingCoefficient(env.redshift, env.t_cmb0_k) *
+        (env.temperature_k - t_gamma) * n_e;
     if (compton >= 0.0) terms.radiative_cooling -= compton; else terms.heating += compton;
   }
   double metal = 0.0;
