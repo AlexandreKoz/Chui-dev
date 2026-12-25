@@ -151,6 +151,95 @@ void testPeriodicDonorCellCompositionAdvection() {
   CHUI_REQUIRE(std::abs(o_total_after - o_total_before) < 1.0e-16);
 }
 
+// Physical-boundary ghosts: only a periodic face may name the cell on the
+// opposite side of the patch as its source. Open and reflective ghosts copy the
+// boundary-adjacent cell, so their stable source identity is that owner.
+void testBoundaryGhostSourceIdentity() {
+  const auto state = makeState();
+  for (const auto kind : {hy::HydroBoundaryKind::kOpen, hy::HydroBoundaryKind::kReflective,
+                          hy::HydroBoundaryKind::kPeriodic}) {
+    cosmosim::amr::AmrHydroGeometryOptions options;
+    options.physical_boundary_kind = kind;
+    const auto view = cosmosim::amr::buildAmrHydroPatchGeometry(state, descriptor(), options);
+    std::size_t x_faces = 0U;
+    for (const auto& ghost : view.ghosts) {
+      if (ghost.ghost_layer != 1U) continue;
+      const hy::HydroGhostCell& cell = view.geometry.ghost_cells.at(ghost.ghost_slot);
+      if (cell.axis != hy::HydroFaceAxis::kX) continue;
+      ++x_faces;
+      const std::size_t expected = kind == hy::HydroBoundaryKind::kPeriodic
+          ? (cell.owner_real_cell == 0U ? k_nx - 1U : 0U)
+          : cell.owner_real_cell;
+      CHUI_REQUIRE(ghost.source_gas_cell_id == view.gas_cell_ids.at(expected));
+    }
+    CHUI_REQUIRE(x_faces == 2U);
+  }
+}
+
+// Inflow through an open x boundary carries the composition of the edge cell
+// (zero gradient), not of the cell at the other end of the patch. The donor
+// identities are passed exactly as the AMR orchestrator passes them.
+void testOpenBoundaryInflowCompositionAdvection() {
+  auto state = makeState();
+  const auto layout = ph::CompositionLayout::make(
+      {.network = ph::CompositionNetworkKind::kHybridLight});
+  ph::enableGasComposition(state, layout, {});
+
+  cosmosim::amr::AmrHydroGeometryOptions options;
+  options.physical_boundary_kind = hy::HydroBoundaryKind::kOpen;
+  const auto patch_geometry = cosmosim::amr::buildAmrHydroPatchGeometry(state, descriptor(), options);
+  const hy::HydroPatchGeometry& geometry = patch_geometry.geometry;
+  hy::HydroConservedStateSoa conserved = cosmosim::amr::loadAmrHydroConservedState(state, patch_geometry, k_gamma);
+  hy::fillHydroBoundaryGhostCells(conserved, geometry, k_gamma);
+  std::vector<std::size_t> active_cells;
+  for (std::size_t c = 0; c < geometry.cellCount(); ++c) active_cells.push_back(c);
+  std::vector<std::size_t> active_faces;
+  for (std::size_t f = 0; f < geometry.faces.size(); ++f) active_faces.push_back(f);
+  std::vector<std::uint32_t> dense(k_nx);
+  for (std::uint32_t r = 0; r < k_nx; ++r) dense[r] = r;
+  std::vector<std::uint64_t> origins(geometry.ghost_cells.size(), 0U);
+  for (const auto& ghost : patch_geometry.ghosts) origins.at(ghost.ghost_slot) = ghost.source_gas_cell_id;
+
+  const std::uint32_t o_lane = layout.elementLane(ph::ChemicalElement::kO);
+  const std::uint32_t h_lane = layout.elementLane(ph::ChemicalElement::kH);
+  std::vector<double> o_before(k_nx), mass_before(k_nx);
+  for (std::uint32_t r = 0; r < k_nx; ++r) {
+    // Make the oxygen fraction differ between the two ends of the patch,
+    // keeping the element total of the row equal to its gas mass.
+    const double moved = 0.2 * r * state.gas_composition.value(o_lane, r);
+    state.gas_composition.setValue(o_lane, r, state.gas_composition.value(o_lane, r) - moved);
+    state.gas_composition.setValue(h_lane, r, state.gas_composition.value(h_lane, r) + moved);
+    o_before[r] = state.gas_composition.value(o_lane, r);
+    mass_before[r] = state.cells.mass_code[r];
+  }
+
+  ph::CompositionFluxAccumulator accumulator(state);
+  hy::HydroSourceContext source_context{.update = {.dt_code = 0.1, .scale_factor = 1.0}};
+  source_context.face_mass_flux_sink = &accumulator;
+  accumulator.beginAdvance(geometry, dense, origins);
+  const hy::HydroCoreSolver solver(k_gamma);
+  const hy::PiecewiseConstantReconstruction pcm;
+  hy::HllcRiemannSolver riemann;
+  hy::HydroScratchBuffers scratch;
+  solver.advancePatchActiveSetWithScratch(
+      conserved, geometry, hy::HydroActiveSetView{.active_cells = active_cells, .active_faces = active_faces},
+      source_context.update, pcm, riemann, {}, source_context, scratch, nullptr, nullptr);
+  accumulator.endAdvance();
+  for (std::uint32_t r = 0; r < k_nx; ++r) {
+    state.cells.mass_code[r] = conserved.loadCell(r).mass_density_comoving * geometry.cell_volume_comoving;
+  }
+  accumulator.prepare(state);
+  const auto report = accumulator.commit(state);
+  CHUI_REQUIRE(report.max_relative_mismatch < 1.0e-12);
+
+  const double nu = 0.5 * 0.1 / 0.25;
+  for (std::uint32_t r = 0; r < k_nx; ++r) {
+    const std::uint32_t up = r == 0U ? 0U : r - 1U;  // open face: the edge cell itself
+    const double expected = o_before[r] - nu * o_before[r] + nu * o_before[up];
+    CHUI_REQUIRE(std::abs(state.gas_composition.value(o_lane, r) - expected) < 1.0e-14);
+  }
+}
+
 // Hand-built 2-cell geometry with one ghost for the boundary cases.
 hy::HydroPatchGeometry makeTwoCellGeometry(hy::HydroBoundaryKind ghost_kind,
                                            hy::HydroFluxRegisterFaceRole role) {
@@ -467,6 +556,8 @@ int main() {
   testStrictConservationRejectsMismatchBeforeMutation();
   testStrictConservationClassifiesZeroMassRows();
   testPeriodicDonorCellCompositionAdvection();
+  testOpenBoundaryInflowCompositionAdvection();
+  testBoundaryGhostSourceIdentity();
   testImportedGhostRefuses();
   testFineFaceMirrorsOntoCoarseCell();
   testRecordOrderIndependence();
