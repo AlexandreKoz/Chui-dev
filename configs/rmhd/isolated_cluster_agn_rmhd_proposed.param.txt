@@ -3,7 +3,8 @@
 # mechanical channels on magnetized gas, grey M1 transport of the AGN
 # radiative budget (quote -> RT commit -> receipt, A07).
 # REQUIRED BEFORE A SCIENCE RUN (not bundled, not invented):
-#  * isolated cluster initial conditions with a magnetic face-flux seed
+#  * 3D isolated cluster initial conditions (the built-in generated gas is a
+#    single row of cells, too thin for MHD) with a magnetic face-flux seed
 #    (mhd_io.initial_field_*), selected by the qualification campaign;
 #  * a versioned AGN SED table (schema chui_agn_sed_table_v1, path + SHA-256)
 #    replacing the analytic blackbody REFERENCE shape used here;
@@ -16,6 +17,9 @@ mode = isolated_cluster
 
 [physics]
 enable_cooling = false
+# With cooling off no UV background is applied. Naming none avoids the refusal
+# of a background combined with transported ionizing radiation.
+uv_background_model = none
 enable_black_hole_agn = true
 bh_engine_model = reference_v1
 bh_supply_model = bondi
@@ -49,3 +53,12 @@ rt_rmhd_coupling = ideal_reference
 
 [mhd]
 enabled = true
+
+[numerics]
+# MHD admission requires the global-step transaction to own retries. A rejected
+# step of a gas run still stops with an explicit error until gas rollback exists,
+# and the transaction copies the full state every step.
+global_step_max_retries = 1
+# Isolated/open gravity has no periodic assignment window (docs/configuration.md,
+# "Migration note (isolated/open window deconvolution)").
+treepm_enable_window_deconvolution = false

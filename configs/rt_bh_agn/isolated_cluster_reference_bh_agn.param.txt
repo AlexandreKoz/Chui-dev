@@ -36,3 +36,8 @@ agn_radiation_coupling = none
 # this deck has no AMR controller, so refinement requests are disabled here.
 agn_refinement_enabled = false
 agn_refinement_injection_cells = 8
+
+[numerics]
+# Isolated/open gravity has no periodic assignment window (docs/configuration.md,
+# "Migration note (isolated/open window deconvolution)").
+treepm_enable_window_deconvolution = false
