@@ -372,6 +372,18 @@ void testRadiationWireV8EpochAndBounds() {
   const auto decoded = wire::decodeAmrPatchMigrationRecord(encoded);
   assert(decoded.has_radiation && decoded.radiation_scale_factor == 0.5);
   assert(decoded.radiation_energy_comoving.size() == 2U && decoded.radiation_flux_x_comoving[1] == 0.2);
+  assert(decoded.radiation_species_remainder_mass_code.empty());
+  {
+    cosmosim::core::AmrPatchMigrationRecord held = record;
+    held.radiation_species_remainder_mass_code = {1.0e-30, 2.0e-30, -3.0e-30, 4.0e-30, 5.0e-30};
+    cosmosim::core::SimulationState held_state = sizing_state;
+    held_state.radiation.species_remainder_mass_code.assign(5U, 0.0);
+    const auto held_bytes = wire::encodeAmrPatchMigrationRecord(held);
+    assert(held_bytes.size() == encoded.size() + 5U * sizeof(double));
+    assert(wire::estimateAmrPatchMigrationWireUpperBoundBytes(held_state, 0U) == held_bytes.size());
+    assert(wire::decodeAmrPatchMigrationRecord(held_bytes).radiation_species_remainder_mass_code ==
+           held.radiation_species_remainder_mass_code);
+  }
   const auto refuses = [](const cosmosim::core::AmrPatchMigrationRecord& r, std::size_t truncate) {
     auto bytes = wire::encodeAmrPatchMigrationRecord(r);
     bytes.resize(bytes.size() - truncate);

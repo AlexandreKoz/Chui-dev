@@ -780,3 +780,8 @@ switch on POSIX (power-loss durable); elsewhere the guarantee is process-crash r
 * `chui_bh_engine_v1` stays at schema 2. Flag bits 9–12 are now used
   (counter-aligned disk, slim state, binding-limited, NR remnant); they were
   zero before.
+
+## `/state/radiation` version 2 (restart only)
+
+`schema_version = 2` adds `species_remainder_mass_code`; see `docs/restart_checkpointing.md`. Science-output
+radiation groups remain version 1.
