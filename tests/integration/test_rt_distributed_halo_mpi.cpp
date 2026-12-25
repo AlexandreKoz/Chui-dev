@@ -33,7 +33,11 @@
 #endif
 
 #include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
+#include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_transport.hpp"
 
 namespace {
@@ -119,7 +123,73 @@ rad::RadiationWorkState work(const core::RadiationMomentSoa& m) {
   return w;
 }
 
+// Order C3 (RBA-F05, EXP-A06-05): a failure on ONE rank must make EVERY rank
+// throw from the interval, never leave a peer waiting in an exchange.
+rad::RadiationRuntimeSettings runtimeSettings(const par::MpiContext& mpi,
+                                              const rad::RadiationTransportSettings& transport) {
+  rad::RadiationRuntimeSettings rs;
+  rs.spectrum = rad::buildRadiationSpectralDefinition("grey", 0.0, rad::SpectralShape{});
+  rs.config.enabled = true;
+  rs.config.spectral_profile = core::RtSpectralProfileConfig::kGrey;
+  rs.coupling.c_code = 1.0;
+  rs.coupling.c_hat_code = 1.0;
+  rs.transport = transport;
+  rs.transport.mpi = &mpi;
+  return rs;
+}
+
+core::SimulationState runtimeState(const std::vector<Leaf>& leaves, const rad::RadiationRuntimeSettings& rs) {
+  core::SimulationState state;
+  state.radiation = build(leaves);
+  state.radiation.spectral_profile = rs.spectrum.profile;
+  state.radiation.spectral_definition_sha256 = rs.spectrum.sha256;
+  state.radiation.group_edges_ev = rs.spectrum.edges_ev;
+  state.radiation.c_hat_over_c = 1.0;
+  return state;
+}
+
+// True when prepareInterval threw on this rank.
+bool refuses(const rad::RadiationRuntimeSettings& rs, const core::SimulationState& state, double dt) {
+  rad::RadiationIntervalInputs in;
+  in.dt_proper_code = dt;
+  try {
+    (void)rad::RadiationRuntime(rs).prepareInterval(state, in);
+  } catch (const std::exception&) {
+    return true;
+  }
+  return false;
+}
+
+#if COSMOSIM_ENABLE_MPI
+// Transport-fault seam (PMPI): while armed, the N-th data exchange completes and
+// then reports an error on every rank; votes entered afterwards are counted.
+int g_exchange_calls = 0;
+int g_fail_exchange = 0;  // 0: disarmed
+int g_votes_after_fault = 0;
+bool g_fault_fired = false;
+
+int faultAfter(int rc) {
+  if (g_fail_exchange == 0 || ++g_exchange_calls != g_fail_exchange) return rc;
+  g_fault_fired = true;
+  return MPI_ERR_OTHER;
+}
+#endif
+
 }  // namespace
+
+#if COSMOSIM_ENABLE_MPI
+extern "C" int MPI_Alltoall(const void* a, int b, MPI_Datatype c, void* d, int e, MPI_Datatype f, MPI_Comm g) {
+  return faultAfter(PMPI_Alltoall(a, b, c, d, e, f, g));
+}
+extern "C" int MPI_Alltoallv(const void* a, const int* b, const int* c, MPI_Datatype d, void* e, const int* f,
+                             const int* g, MPI_Datatype h, MPI_Comm i) {
+  return faultAfter(PMPI_Alltoallv(a, b, c, d, e, f, g, h, i));
+}
+extern "C" int MPI_Allreduce(const void* a, void* b, int c, MPI_Datatype d, MPI_Op e, MPI_Comm f) {
+  if (g_fault_fired) ++g_votes_after_fault;
+  return PMPI_Allreduce(a, b, c, d, e, f);
+}
+#endif
 
 int main(int argc, char** argv) {
 #if COSMOSIM_ENABLE_MPI
@@ -220,6 +290,57 @@ int main(int argc, char** argv) {
         refused = std::string(e.what()).find("collective") != std::string::npos;
       }
       require(refused, "asymmetric low headroom refuses collectively on every rank", rank);
+    }
+    // One-rank failures through the whole runtime interval.
+    {
+      const rad::RadiationRuntimeSettings rs = runtimeSettings(mpi, settings);
+      const core::SimulationState good = runtimeState(mine, rs);
+      require(!refuses(rs, good, 0.05), "a healthy interval is accepted", rank);
+      require(refuses(rs, good, rank == 0 ? -1.0 : 0.05), "bad dt on rank 0 refuses on every rank", rank);
+      core::SimulationState foreign = good;
+      if (rank == size - 1) foreign.radiation.spectral_definition_sha256.assign(64U, '0');
+      require(refuses(rs, foreign, 0.05), "foreign spectrum on the last rank refuses on every rank", rank);
+      namespace ph = cosmosim::physics;
+      for (const char* phase : {"radiation.interval.prepare", "radiation.halo.pack", "radiation.reflux.pack",
+                                "radiation.transport", "radiation.local_solve"}) {
+        if (size == 1 && std::string(phase).ends_with(".pack")) continue;  // no exchange on one rank
+        for (const int faulty : {0, size - 1}) {
+          ph::setBhCollectiveFaultInjectionForTesting(
+              ph::BhCollectiveFaultInjection{.phase = phase, .rank = faulty, .remaining = 1U});
+          require(refuses(rs, good, 0.05),
+                  std::string(phase) + " fault on rank " + std::to_string(faulty) + " refuses on every rank", rank);
+          ph::setBhCollectiveFaultInjectionForTesting(std::nullopt);
+        }
+      }
+      require(!refuses(rs, good, 0.05), "a clean retry after the faults is accepted", rank);
+#if COSMOSIM_ENABLE_MPI
+      // A communicator fault stays terminal: same type, and no further vote.
+      for (int n = 1; size > 1 && n <= 24; ++n) {
+        g_exchange_calls = 0;
+        g_votes_after_fault = 0;
+        g_fault_fired = false;
+        g_fail_exchange = n;
+        bool terminal = false;
+        bool ordinary = false;
+        rad::RadiationIntervalInputs in;
+        in.dt_proper_code = 0.05;
+        try {
+          (void)rad::RadiationRuntime(rs).prepareInterval(good, in);
+        } catch (const core::TerminalCommunicatorFault&) {
+          terminal = true;
+        } catch (const std::exception&) {
+          ordinary = true;
+        }
+        const bool fired = g_fault_fired;
+        const int votes = g_votes_after_fault;
+        g_fail_exchange = 0;
+        g_fault_fired = false;
+        if (!fired) break;
+        require(terminal && !ordinary && votes == 0,
+                "fault at exchange " + std::to_string(n) + " stays terminal (votes after: " + std::to_string(votes) + ")",
+                rank);
+      }
+#endif
     }
   }
 #if COSMOSIM_ENABLE_MPI

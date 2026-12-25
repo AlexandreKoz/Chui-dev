@@ -128,7 +128,12 @@ struct RadiationIntervalReport {
   // interval, applied to the composition lanes by this commit (no rate cache).
   // Counts are volume-weighted totals (comoving density x comoving cm^3, i.e.
   // numbers of photons/atoms), independent of AMR cell size and of a.
-  double photo_events_count = 0.0;          // from the committed composition deltas
+  double photo_events_count = 0.0;          // GROSS photo-ionizations of the accepted path
+  double photo_recombinations_count = 0.0;  // gross recombinations (joint mode only)
+  double photo_net_ionizations_count = 0.0; // from the committed composition deltas
+  double photo_species_residual = 0.0;      // |net - (events - recombinations)| / (events + recombinations); 0 with no events
+  double photo_recombination_emission_erg = 0.0;  // leaves the gas (optically thin, case A)
+  static constexpr double k_species_ledger_gate = 1.0e-9;
   double photons_absorbed_count = 0.0;      // radiation side, same accepted weights
   double photon_event_residual = 0.0;       // |events - photons| / photons (gate 1e-9)
   double photoheating_erg = 0.0;            // added to gas total energy
@@ -164,6 +169,8 @@ struct RadiationIntervalReport {
   bool global_ledger_gated = false;                 // the isolated closed-source gate was applied
   double global_photo_events_count = 0.0;
   double global_photons_absorbed_count = 0.0;
+  double global_photo_recombinations_count = 0.0;
+  double global_photo_net_ionizations_count = 0.0;
   static constexpr double k_momentum_invariant_gate = 1.0e-9;
 };
 

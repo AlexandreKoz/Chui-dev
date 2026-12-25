@@ -13,7 +13,9 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/physics/source_transaction.hpp"
 #include "cosmosim/radiation/radiation_closure.hpp"
 #include "cosmosim/radiation/radiation_cosmology.hpp"
@@ -86,9 +88,12 @@ struct GasVar {
   // [erg per comoving cm^3] and the radiation-side absorbed photons.
   std::array<std::vector<double>, 3> absorber;
   std::array<std::vector<double>, 3> events;
+  // Gross recombinations into HI, HeI, HeII (comoving, like events); sized
+  // only for joint recombination. Net ionization = events - recombinations.
+  std::array<std::vector<double>, 3> recombinations;
   std::vector<double> heat;
   std::vector<double> photons;
-  void resize(std::size_t n, bool photo) {
+  void resize(std::size_t n, bool photo, bool joint) {
     etot.assign(n, 0.0);
     px.assign(n, 0.0);
     py.assign(n, 0.0);
@@ -96,6 +101,7 @@ struct GasVar {
     for (int a = 0; a < 3; ++a) {
       absorber[a].assign(photo ? n : 0U, 0.0);
       events[a].assign(photo ? n : 0U, 0.0);
+      recombinations[a].assign(joint ? n : 0U, 0.0);
     }
     heat.assign(photo ? n : 0U, 0.0);
     photons.assign(photo ? n : 0U, 0.0);
@@ -112,6 +118,7 @@ struct GasVar {
     for (int a = 0; a < 3; ++a) {
       blend(absorber[a], saved.absorber[a]);
       blend(events[a], saved.events[a]);
+      blend(recombinations[a], saved.recombinations[a]);
     }
     blend(heat, saved.heat);
     blend(photons, saved.photons);
@@ -126,6 +133,7 @@ struct GasVar {
     for (int a = 0; a < 3; ++a) {
       cp(absorber[a], o.absorber[a]);
       cp(events[a], o.events[a]);
+      cp(recombinations[a], o.recombinations[a]);
     }
     cp(heat, o.heat);
     cp(photons, o.photons);
@@ -148,23 +156,37 @@ struct CompensatedSum {
   [[nodiscard]] double value() const noexcept { return sum + carry; }
 };
 
+// Order C3: every buffer of the global ledger sum is allocated before the last
+// collective vote, so no rank can fail locally between the ledger collectives.
+struct GlobalSumBuffers {
+  std::vector<std::uint8_t> bytes;
+  std::vector<CompensatedSum> acc;
+  std::vector<double> out;
+  void prepare(std::size_t lanes) {
+    bytes.assign(lanes * sizeof(double), 0U);
+    acc.assign(lanes, CompensatedSum{});
+    out.assign(lanes, 0.0);
+  }
+};
+
 // Pass 03 (E01): deterministic global sum of a small vector of local signed
 // ledger terms. COLLECTIVE when distributed: every rank (including ranks with
 // no cells) calls it once with the same lane count. The partials are
 // all-gathered and summed in rank order with compensation, so every rank
 // obtains bitwise the same result for a fixed rank count, independent of the
 // MPI reduction tree.
-[[nodiscard]] std::vector<double> orderedGlobalSum(const parallel::MpiContext* mpi, bool distributed,
-                                                   const std::vector<double>& local) {
+[[nodiscard]] const std::vector<double>& orderedGlobalSum(const parallel::MpiContext* mpi, bool distributed,
+                                                          const std::vector<double>& local,
+                                                          GlobalSumBuffers& buffers) {
   if (!distributed) return local;
-  std::vector<std::uint8_t> bytes(local.size() * sizeof(double));
+  std::vector<std::uint8_t>& bytes = buffers.bytes;
   if (!bytes.empty()) std::memcpy(bytes.data(), local.data(), bytes.size());
   const std::vector<std::uint8_t> all = mpi->allgatherBytesBounded(bytes);
   const std::size_t world = static_cast<std::size_t>(mpi->worldSize());
   if (all.size() != world * bytes.size()) {
     throw std::runtime_error("RadiationRuntime: global ledger all-gather size mismatch");
   }
-  std::vector<CompensatedSum> acc(local.size());
+  std::vector<CompensatedSum>& acc = buffers.acc;
   for (std::size_t r = 0; r < world; ++r) {
     for (std::size_t i = 0; i < local.size(); ++i) {
       double v = 0.0;
@@ -172,7 +194,7 @@ struct CompensatedSum {
       acc[i].add(v);
     }
   }
-  std::vector<double> out(local.size());
+  std::vector<double>& out = buffers.out;
   for (std::size_t i = 0; i < local.size(); ++i) out[i] = acc[i].value();
   return out;
 }
@@ -537,19 +559,13 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   RadiationIntervalCandidate candidate;
   RadiationIntervalReport& report = candidate.report;
   const core::RadiationMomentSoa& rad = state.radiation;
-  if (!rad.isConsistent() || rad.group_count != m_settings.spectrum.groupCount()) {
-    throw std::runtime_error("RadiationRuntime: canonical radiation state is inconsistent with the spectrum");
-  }
-  if (rad.spectral_definition_sha256 != m_settings.spectrum.sha256) {
-    throw std::runtime_error("RadiationRuntime: stored spectral definition hash differs from the configured one");
-  }
-  if (!(in.dt_proper_code > 0.0)) throw std::invalid_argument("RadiationRuntime: dt must be > 0");
   const double c = m_settings.coupling.c_code;
   const double ch = m_settings.coupling.c_hat_code;
   const std::uint32_t ng = rad.group_count;
   const std::size_t nvalues = rad.energy_density_comoving.size();
   const bool coupled = m_settings.coupling_model != RadiationCouplingModel::kNone;
   const bool photo = m_settings.coupling_model == RadiationCouplingModel::kPhotoionization;
+  const bool joint = photo && m_settings.joint_recombination;
   const double a_end = in.scale_factor_end;
   const double a_end3 = a_end * a_end * a_end;
 
@@ -579,8 +595,27 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   std::vector<double> group_scratch;
   std::vector<std::array<double, 3>> flux_scratch;
   std::optional<physics::CompositionLayout> layout;
+  std::vector<double> cell_volume_cm3;
+  enum Lane : std::size_t {
+    kDEgas, kAbsDEgas, kDErad, kEradAfter, kEmitted, kBoundary, kDPx, kDPy, kDPz, kAbsDP, kDGx, kDGy, kDGz,
+    kBGx, kBGy, kBGz, kEvents, kPhotons, kRecombinations, kNet, kAbsorbers, kLaneCount
+  };
+  std::vector<double> ledger_local;
+  GlobalSumBuffers ledger_buffers;
+  const std::uint32_t rank = mpi != nullptr ? static_cast<std::uint32_t>(mpi->worldRank()) : 0U;
   std::string local_error;
   try {
+    physics::bhMaybeInjectCollectiveFault("radiation.interval.prepare", rank);
+    if (!rad.isConsistent() || rad.group_count != m_settings.spectrum.groupCount()) {
+      throw std::runtime_error("RadiationRuntime: canonical radiation state is inconsistent with the spectrum");
+    }
+    if (rad.spectral_definition_sha256 != m_settings.spectrum.sha256) {
+      throw std::runtime_error("RadiationRuntime: stored spectral definition hash differs from the configured one");
+    }
+    if (!(in.dt_proper_code > 0.0)) throw std::invalid_argument("RadiationRuntime: dt must be > 0");
+    ledger_local.assign(kLaneCount, 0.0);
+    ledger_buffers.prepare(kLaneCount);
+    cell_volume_cm3.assign(rad.patches.size(), 0.0);
     if (photo) {
       if (!state.gas_composition.enabled() ||
           state.gas_composition.descriptor().species_lane_count < physics::k_hybrid_species_count) {
@@ -599,8 +634,14 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     // source list, the gas lanes and the per-cell scratch are ALL admitted
     // before the first of them is allocated.
     if (m_settings.governor != nullptr) {
-      const std::uint64_t work = radiationIntervalWorkspaceBytes(nvalues, ncells, m_settings.coupling_model,
-                                                                 in.sources.size(), ng, state.patches.size());
+      std::uint64_t work = radiationIntervalWorkspaceBytes(nvalues, ncells, m_settings.coupling_model,
+                                                           in.sources.size(), ng, state.patches.size());
+      if (joint) {
+        // Three gross-recombination lanes in each of the two GasVar copies.
+        work = core::checkedMemoryBytesAdd(
+            work, core::checkedMemoryBytesMultiply(ncells, 2U * 3U * sizeof(double), "RT recombination lanes"),
+            "RT recombination lanes");
+      }
       // The topology admits its own phases (expanded remote CSR, ghosts,
       // slots, halo/reflux payloads: A05-06) through the same governor and
       // holds those leases for its lifetime; it is not double charged here.
@@ -646,8 +687,8 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       gas_const.row.resize(ncells);
       gas_const.density.resize(ncells);
       if (!photo) gas_const.tpu.resize(ncells);
-      gas.resize(ncells, photo);
-      gas_stage.resize(ncells, photo);
+      gas.resize(ncells, photo, joint);
+      gas_stage.resize(ncells, photo, joint);
       for (std::size_t r = 0; r < rad.patches.size(); ++r) {
         const auto it = patch_by_id.find(rad.patches[r].patch_id);
         if (it == patch_by_id.end()) throw std::runtime_error("RadiationRuntime: record without hydro patch");
@@ -716,13 +757,14 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     double ionization_erg = 0.0;
     double representation_erg = 0.0;
     double pressure_work_erg = 0.0;
+    double recombination_emission_erg = 0.0;
     void halve() noexcept {
+      recombination_emission_erg *= 0.5;
       ionization_erg *= 0.5;
       representation_erg *= 0.5;
       pressure_work_erg *= 0.5;
     }
   } tally;
-  std::vector<double> cell_volume_cm3(rad.patches.size(), 0.0);
   {
     const double length_cm3 = std::pow(m_settings.coupling.length_cm_per_code, 3.0);
     for (std::size_t r = 0; r < rad.patches.size(); ++r) {
@@ -821,6 +863,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         for (std::size_t a = 0; a < 3; ++a) {
           gw.absorber[a][k] = cell.absorber_cm3[a] * a3;
           gw.events[a][k] += res.events_cm3[a] * a3;
+          if (joint) gw.recombinations[a][k] += res.recombinations_cm3[a] * a3;
         }
         // Gas total energy gains exactly the photoheating (the impulse's
         // kinetic energy is part of it); converted to the frame_end proper
@@ -830,12 +873,41 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         gw.photons[k] += res.photons_absorbed_cm3 * a3;
         gw.etot[k] += heat_comoving / a_end3 / m_settings.coupling.energy_density_cgs_per_code;
         tally.ionization_erg += res.ionization_energy_erg_cm3 * a3 * cell_volume_cm3[r];
+        tally.recombination_emission_erg += res.recombination_emission_erg_cm3 * a3 * cell_volume_cm3[r];
         tally.representation_erg += res.representation_energy_erg_cm3 * a3 * cell_volume_cm3[r];
         tally.pressure_work_erg += res.pressure_work_erg_cm3 * a3 * cell_volume_cm3[r];
         if (!(thermalDensity(gw, k) / rho > 0.0)) return false;
       }
     }
     return true;
+  };
+  // Order C3: run rank-local work that may throw and agree on the outcome
+  // before anyone reaches the next collective. A thrown error stops every rank;
+  // a false return (non-convergence) stays retryable.
+  auto guarded = [&](const char* phase, const auto& work) -> bool {
+    bool ok = false;
+    std::string error;
+    std::exception_ptr failure;
+    try {
+      ok = work();
+      // After the work: the work may itself contain collectives, which every
+      // rank must still enter.
+      physics::bhMaybeInjectCollectiveFault(phase, rank);
+    } catch (const std::exception& e) {
+      failure = std::current_exception();
+      error = e.what();
+      if (error.empty()) error = "unspecified exception";
+    }
+    // A communicator fault is terminal: rethrow it unchanged, with no vote.
+    core::rethrowTerminalCommunicatorFault(failure);
+    std::uint64_t verdict = !error.empty() ? 2U : (ok ? 0U : 1U);
+    if (distributed) verdict = mpi->allreduceMaxUint64(verdict);
+    if (verdict == 2U) {
+      throw std::runtime_error(std::string("RadiationRuntime: ") + phase +
+                               " failed; nothing was committed on any rank: " +
+                               (error.empty() ? std::string("failed on a peer rank") : error));
+    }
+    return verdict == 0U;
   };
   auto rateWithSources = [&](const RadiationWorkState& w, double inv_a, bool first_order, RadiationWorkState& out,
                              RadiationStageDiagnostics& diag) {
@@ -874,7 +946,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     RadiationStageDiagnostics diag1;  // T(U*) (PD-ARS second stage)
     RadiationStageDiagnostics fdiag;  // first-order fallback T_f(U^n)
     enum class AcceptedPath { kPdArs, kExplicit, kFallback } path = AcceptedPath::kPdArs;
-    bool ok = rateWithSources(u, 1.0 / a0, false, rate, diag);
+    bool ok = guarded("radiation.transport", [&] { return rateWithSources(u, 1.0 / a0, false, rate, diag); });
     for (std::size_t i = 0; i < nvalues; ++i) {
       ustar.e[i] = u.e[i] + h * rate.e[i];
       ustar.gx[i] = u.gx[i] + h * rate.gx[i];
@@ -883,13 +955,14 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     }
     if (coupled) gas_stage.assignFrom(gas);
     tally = PhotoTally{};
-    ok = agree(ok);
     if (ok && m_settings.config.integrator == core::RtIntegratorConfig::kExplicitReference) {
       path = AcceptedPath::kExplicit;
-      ok = solveLocal(ustar, gas_stage, h, a1);
+      ok = guarded("radiation.local_solve", [&] { return solveLocal(ustar, gas_stage, h, a1); });
     } else if (ok) {
-      ok = agree(solveLocal(ustar, gas_stage, h, a1));
-      if (ok) ok = agree(rateWithSources(ustar, 1.0 / a1, false, rate, diag1));
+      ok = guarded("radiation.local_solve", [&] { return solveLocal(ustar, gas_stage, h, a1); });
+      if (ok) {
+        ok = guarded("radiation.transport", [&] { return rateWithSources(ustar, 1.0 / a1, false, rate, diag1); });
+      }
       if (ok) {
         for (std::size_t i = 0; i < nvalues; ++i) {
           ustar.e[i] = 0.5 * (u.e[i] + ustar.e[i]) + 0.5 * h * rate.e[i];
@@ -899,10 +972,9 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         }
         if (coupled) gas_stage.blendHalfWith(gas);
         tally.halve();
-        ok = solveLocal(ustar, gas_stage, 0.5 * h, a1);
+        ok = guarded("radiation.local_solve", [&] { return solveLocal(ustar, gas_stage, 0.5 * h, a1); });
       }
     }
-    ok = agree(ok);
     std::uint64_t bad = 0U;
     if (ok && !agree(solver.admissible(ustar, bad))) {
       // Whole-stage first-order GLF fallback (explicit part), then re-solve
@@ -911,7 +983,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       if (coupled) gas_stage.assignFrom(gas);
       tally = PhotoTally{};
       path = AcceptedPath::kFallback;
-      ok = agree(rateWithSources(u, 1.0 / a0, true, rate, fdiag));
+      ok = guarded("radiation.transport", [&] { return rateWithSources(u, 1.0 / a0, true, rate, fdiag); });
       if (ok) {
         for (std::size_t i = 0; i < nvalues; ++i) {
           ustar.e[i] = u.e[i] + h * rate.e[i];
@@ -919,9 +991,9 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           ustar.gy[i] = u.gy[i] + h * rate.gy[i];
           ustar.gz[i] = u.gz[i] + h * rate.gz[i];
         }
-        ok = solveLocal(ustar, gas_stage, h, a1) && solver.admissible(ustar, bad);
+        ok = guarded("radiation.local_solve",
+                     [&] { return solveLocal(ustar, gas_stage, h, a1) && solver.admissible(ustar, bad); });
       }
-      ok = agree(ok);
     }
     if (!ok) {
       if (retries_left == 0U) {
@@ -938,40 +1010,42 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     }
     // Cosmological edge transfer (exact exponential, H at the substep midpoint).
     const double hubble = in.hubble_begin_code + 0.5 * (frac0 + frac1) * (in.hubble_end_code - in.hubble_begin_code);
-    if (hubble > 0.0 && !m_settings.spectrum.grey) {
-      RadiationRedshiftLedger ledger;
-      std::span<double> e(group_scratch.data(), ng);
-      std::span<double> gx(group_scratch.data() + ng, ng);
-      std::span<double> gy(group_scratch.data() + 2U * ng, ng);
-      std::span<double> gz(group_scratch.data() + 3U * ng, ng);
-      for (std::size_t r = 0; r < rad.patches.size(); ++r) {
-        const double vol = rad.patches[r].cell_width_x_comoving * rad.patches[r].cell_width_y_comoving *
-            rad.patches[r].cell_width_z_comoving;
-        for (std::size_t c0 = 0; c0 < cell_base[r + 1U] - cell_base[r]; ++c0) {
-          for (std::uint32_t g = 0; g < ng; ++g) {
-            const std::size_t vi = value_index(r, g, c0);
-            e[g] = ustar.e[vi];
-            gx[g] = ustar.gx[vi];
-            gy[g] = ustar.gy[vi];
-            gz[g] = ustar.gz[vi];
-          }
-          applyFrequencyRedshiftCell(m_settings.spectrum, hubble, h, e, gx, gy, gz, vol, ledger);
-          for (std::uint32_t g = 0; g < ng; ++g) {
-            const std::size_t vi = value_index(r, g, c0);
-            ustar.e[vi] = e[g];
-            ustar.gx[vi] = gx[g];
-            ustar.gy[vi] = gy[g];
-            ustar.gz[vi] = gz[g];
+    if (hubble > 0.0 && !m_settings.spectrum.grey) (void)guarded("radiation.redshift", [&] {
+        RadiationRedshiftLedger ledger;
+        std::span<double> e(group_scratch.data(), ng);
+        std::span<double> gx(group_scratch.data() + ng, ng);
+        std::span<double> gy(group_scratch.data() + 2U * ng, ng);
+        std::span<double> gz(group_scratch.data() + 3U * ng, ng);
+        for (std::size_t r = 0; r < rad.patches.size(); ++r) {
+          const double vol = rad.patches[r].cell_width_x_comoving * rad.patches[r].cell_width_y_comoving *
+              rad.patches[r].cell_width_z_comoving;
+          for (std::size_t c0 = 0; c0 < cell_base[r + 1U] - cell_base[r]; ++c0) {
+            for (std::uint32_t g = 0; g < ng; ++g) {
+              const std::size_t vi = value_index(r, g, c0);
+              e[g] = ustar.e[vi];
+              gx[g] = ustar.gx[vi];
+              gy[g] = ustar.gy[vi];
+              gz[g] = ustar.gz[vi];
+            }
+            applyFrequencyRedshiftCell(m_settings.spectrum, hubble, h, e, gx, gy, gz, vol, ledger);
+            for (std::uint32_t g = 0; g < ng; ++g) {
+              const std::size_t vi = value_index(r, g, c0);
+              ustar.e[vi] = e[g];
+              ustar.gx[vi] = gx[g];
+              ustar.gy[vi] = gy[g];
+              ustar.gz[vi] = gz[g];
+            }
           }
         }
-      }
-      report.redshift_leaked_comoving_energy += ledger.leaked_comoving_energy;
-    }
+        report.redshift_leaked_comoving_energy += ledger.leaked_comoving_energy;
+        return true;
+    });
     report.emitted_comoving_energy += emitted_rate_volume * h;
     report.emitted_physical_comoving_energy += emitted_physical_rate_volume * h;
     report.photo_ionization_energy_erg += tally.ionization_erg;
     report.photo_representation_energy_erg += tally.representation_erg;
     report.photo_pressure_work_erg += tally.pressure_work_erg;
+    report.photo_recombination_emission_erg += tally.recombination_emission_erg;
     switch (path) {
       case AcceptedPath::kPdArs:
         report.boundary_outflow_comoving_energy +=
@@ -1036,6 +1110,10 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   CompensatedSum abs_d_egas;
   std::array<CompensatedSum, 3> d_pgas;
   CompensatedSum abs_d_pgas;
+  CompensatedSum gross_events;
+  CompensatedSum gross_recombinations;
+  CompensatedSum net_ionizations;
+  CompensatedSum absorber_count;  // scale of the lane round-off floor
   local_error.clear();
   try {
     if (coupled) {
@@ -1129,11 +1207,22 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
                d_he1 / (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHeI).mass_amu * k_amu_g) +
                d_he2 / (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHeII).mass_amu * k_amu_g)) /
               mass * rho_cgs * a_end3 * vol_comoving_cm3;
-          report.photo_events_count += events_from_lanes;
+          net_ionizations.add(events_from_lanes);
+          for (std::size_t a = 0; a < 3; ++a) {
+            gross_events.add(gas.events[a][k] * vol_comoving_cm3);
+            if (joint) gross_recombinations.add(gas.recombinations[a][k] * vol_comoving_cm3);
+          }
+          absorber_count.add((hi0 / (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHI).mass_amu * k_amu_g) +
+                              (hei0 + heii0) /
+                                  (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHeI).mass_amu * k_amu_g)) /
+                             mass * rho_cgs * a_end3 * vol_comoving_cm3);
           report.photons_absorbed_count += gas.photons[k] * vol_comoving_cm3;
           report.photoheating_erg += gas.heat[k] * vol_comoving_cm3;
         }
       }
+      report.photo_events_count = gross_events.value();
+      report.photo_recombinations_count = gross_recombinations.value();
+      report.photo_net_ionizations_count = net_ionizations.value();
       std::sort(report.touched_gas_rows.begin(), report.touched_gas_rows.end());
       report.gas_energy_exchange_code = d_egas.value();
       if (photo) {
@@ -1162,11 +1251,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
 
   // Pass 03 (E01): GLOBAL signed ledger (collective; identical on all ranks).
   {
-    enum Lane : std::size_t {
-      kDEgas, kAbsDEgas, kDErad, kEradAfter, kEmitted, kBoundary, kDPx, kDPy, kDPz, kAbsDP, kDGx, kDGy, kDGz,
-      kBGx, kBGy, kBGz, kEvents, kPhotons, kLaneCount
-    };
-    std::vector<double> local(kLaneCount, 0.0);
+    std::vector<double>& local = ledger_local;
     local[kDEgas] = d_egas.value();
     local[kAbsDEgas] = abs_d_egas.value();
     local[kDErad] = d_erad.value();
@@ -1181,10 +1266,13 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     local[kAbsDP] = abs_d_pgas.value();
     local[kEvents] = report.photo_events_count;
     local[kPhotons] = report.photons_absorbed_count;
+    local[kRecombinations] = report.photo_recombinations_count;
+    local[kNet] = report.photo_net_ionizations_count;
+    local[kAbsorbers] = absorber_count.value();
     for (const double v : local) {
       if (!std::isfinite(v)) local[kDEgas] = std::numeric_limits<double>::quiet_NaN();  // poisons the global gate
     }
-    const std::vector<double> global = orderedGlobalSum(mpi, distributed, local);
+    const std::vector<double>& global = orderedGlobalSum(mpi, distributed, local, ledger_buffers);
     report.global_gas_energy_exchange_code = global[kDEgas];
     report.global_radiation_energy_change_comoving = global[kDErad];
     report.global_emitted_comoving_energy = global[kEmitted];
@@ -1196,6 +1284,8 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     }
     report.global_photo_events_count = global[kEvents];
     report.global_photons_absorbed_count = global[kPhotons];
+    report.global_photo_recombinations_count = global[kRecombinations];
+    report.global_photo_net_ionizations_count = global[kNet];
     const bool isolated = in.scale_factor_begin == in.scale_factor_end && in.hubble_begin_code == 0.0 &&
                           in.hubble_end_code == 0.0;
     if (coupled && !photo && isolated) {
@@ -1237,6 +1327,28 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       if (global[kPhotons] > 0.0 && !(report.photon_event_residual <= 1.0e-9)) {
         throw std::runtime_error("RadiationRuntime: GLOBAL photon/ionization exchange does not close (residual " +
                                  std::to_string(report.photon_event_residual) + "); nothing committed");
+      }
+      // Without recombination net equals gross, so the committed lanes keep
+      // meeting the same 1e-9 gate against absorbed photons as before C3.
+      if (!joint && global[kPhotons] > 0.0 &&
+          !(std::abs(global[kNet] - global[kPhotons]) <= 1.0e-9 * global[kPhotons])) {
+        throw std::runtime_error("RadiationRuntime: GLOBAL committed ionization does not match absorbed photons; "
+                                 "nothing committed");
+      }
+      // Species stoichiometry: the committed composition change must equal
+      // gross photo-events minus recombinations. Applies with no light too.
+      const double mismatch = std::abs(global[kNet] - (global[kEvents] - global[kRecombinations]));
+      const double allowed = RadiationIntervalReport::k_species_ledger_gate *
+              (global[kEvents] + global[kRecombinations]) +
+          64.0 * std::numeric_limits<double>::epsilon() * global[kAbsorbers];
+      // With no events there is nothing to be relative to (the absolute gate
+      // below still applies), so the residual is reported as zero.
+      const double reactions = global[kEvents] + global[kRecombinations];
+      report.photo_species_residual = reactions > 0.0 ? mismatch / reactions : 0.0;
+      if (!(mismatch <= allowed)) {
+        throw std::runtime_error("RadiationRuntime: GLOBAL species change does not match photo-events minus "
+                                 "recombinations (residual " + std::to_string(report.photo_species_residual) +
+                                 "); nothing committed");
       }
     }
   }

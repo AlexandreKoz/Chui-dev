@@ -123,7 +123,7 @@ std::vector<physics::BhSupportQuery> MpiBhSupportExchange::routeQueries(std::spa
   const auto received = parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
   send.clear();
   send.shrink_to_fit();  // release the packed copies before decoding (E08 peak)
-  m_last_routed = physics::collectiveStage(*this, "support.route.decode", [&] {
+  return physics::collectiveStage(*this, "support.route.decode", [&] {
     std::size_t total = 0U;
     for (const auto& bytes : received) {
       if (bytes.size() % sizeof(physics::BhSupportQuery) != 0U) {
@@ -147,9 +147,9 @@ std::vector<physics::BhSupportQuery> MpiBhSupportExchange::routeQueries(std::spa
         throw std::runtime_error("BH support exchange: routed query with an invalid origin rank");
       }
     }
+    m_last_routed = routed;  // kept for returnReplies; copied inside the agreed stage
     return routed;
   });
-  return m_last_routed;
 }
 
 std::vector<physics::BhSupportReply> MpiBhSupportExchange::returnReplies(std::span<const physics::BhSupportReply> r) {

@@ -27,7 +27,7 @@ Build trees are removed after each preset to save disk.
 | `hdf5-debug` | ok | ok | 275 of 277 | 2 | 0 | 302 s | 1592 s |
 | `pm-hdf5-fftw-debug` | ok | ok | 284 of 285 | 1 | 0 | 278 s | 1840 s |
 | `mpi-serial-hdf5-fftw-debug` | ok | ok | 467 of 468 | 1 | 0 | 356 s | 3183 s |
-| `python-debug` | failed (exit 1) | not run | - | - | - | 0 s | 0 s |
+| `python-debug` | ok | ok | 249 of 253 | 4 | 0 | 278 s | 1410 s |
 | `asan-debug` | ok | ok | 247 of 252 | 4 | 1 | 443 s | 5814 s |
 | `cpu-only-release` | ok | ok | 248 of 252 | 4 | 0 | 373 s | 456 s |
 | `hdf5-release` | ok | ok | 275 of 277 | 2 | 0 | 450 s | 432 s |
@@ -40,6 +40,10 @@ Build trees are removed after each preset to save disk.
 | `mpi-hdf5-fftw-release-lto` | ok | ok | 478 of 481 | 1 | 2 | 2310 s | 917 s |
 | `mpi-hdf5-fftw-release-native-lto` | ok | ok | 478 of 481 | 1 | 2 | 2921 s | 947 s |
 
+`python-debug` was run later, at `fd82c21` on `swarm/integration`, with Python 3.13.18 and pybind11 3.1.0
+(`python3 -m pip install --break-system-packages "pybind11[global]==3.1.0"`), so the machine description above (no
+pybind11) does not apply to that row. Phase 0 recorded it as blocked because configure could not find pybind11.
+
 ## Skipped tests
 
 - `cpu-only-debug`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
@@ -47,6 +51,7 @@ Build trees are removed after each preset to save disk.
 - `hdf5-debug`: `integration_mhd_composition_production_path`, `unit_treepm_amr_force_resolution`
 - `pm-hdf5-fftw-debug`: `integration_mhd_composition_production_path`
 - `mpi-serial-hdf5-fftw-debug`: `integration_mhd_composition_production_path`
+- `python-debug`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
 - `asan-debug`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
 - `cpu-only-release`: `integration_mhd_production_lifecycle`, `integration_mhd_composition_transaction`, `integration_mhd_composition_transaction_governed`, `unit_treepm_amr_force_resolution`
 - `hdf5-release`: `integration_mhd_composition_production_path`, `unit_treepm_amr_force_resolution`
@@ -89,5 +94,4 @@ cmake --build build/asan-debug -j4 --target test_integration_mhd_nonideal_refere
 ## Blocked presets
 
 `cuda-debug`, `cuda-release`, `mpi-cuda-hdf5-fftw-debug`: no GPU. Not run.
-`python-debug`: configure stops with `COSMOSIM_ENABLE_PYTHON=ON but pybind11 was not found`. pybind11 is not installed.
 `cpu-debug` is an alias of `cpu-only-debug` and is not run twice.

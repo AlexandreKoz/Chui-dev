@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <unordered_map>
 #include <cstring>
+#include <exception>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <map>
 #include <utility>
 
+#include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/radiation/radiation_closure.hpp"
 
 namespace cosmosim::radiation {
@@ -728,20 +730,29 @@ bool RadiationTopology::exchangeHalo(const RadiationWorkState& st, std::uint32_t
   }
   if (m_mpi == nullptr) return true;
   const std::size_t world = static_cast<std::size_t>(m_mpi->worldSize());
-  std::vector<std::vector<std::uint8_t>> payloads(world);
-  for (std::size_t rank = 0; rank < world; ++rank) {
-    payloads[rank].reserve(m_send_cells[rank].size() * groups * 4U * sizeof(double));
-    for (const auto& [record, cell] : m_send_cells[rank]) {
-      const core::RadiationPatchRecord& r = m_records[record].record;
-      for (std::uint32_t g = 0; g < groups; ++g) {
-        const std::size_t k = r.value_offset + static_cast<std::size_t>(g) * ncell(r) + cell;
-        putPod(payloads[rank], st.e[k]);
-        putPod(payloads[rank], st.gx[k]);
-        putPod(payloads[rank], st.gy[k]);
-        putPod(payloads[rank], st.gz[k]);
+  std::vector<std::vector<std::uint8_t>> payloads;
+  // Order C3: a packing failure on one rank is agreed before the exchange.
+  std::exception_ptr pack_failure;
+  try {
+    physics::bhMaybeInjectCollectiveFault("radiation.halo.pack", static_cast<std::uint32_t>(self));
+    payloads.resize(world);
+    for (std::size_t rank = 0; rank < world; ++rank) {
+      payloads[rank].reserve(m_send_cells[rank].size() * groups * 4U * sizeof(double));
+      for (const auto& [record, cell] : m_send_cells[rank]) {
+        const core::RadiationPatchRecord& r = m_records[record].record;
+        for (std::uint32_t g = 0; g < groups; ++g) {
+          const std::size_t k = r.value_offset + static_cast<std::size_t>(g) * ncell(r) + cell;
+          putPod(payloads[rank], st.e[k]);
+          putPod(payloads[rank], st.gx[k]);
+          putPod(payloads[rank], st.gy[k]);
+          putPod(payloads[rank], st.gz[k]);
+        }
       }
     }
+  } catch (...) {
+    pack_failure = std::current_exception();
   }
+  m_mpi->rethrowCollectivePreparationFailure(pack_failure, "radiation.halo.pack");
   const auto received = parallel::exchangeBoundedAlltoallBytes(*m_mpi, payloads);
   // Decode failures are reported (false), never thrown past the caller's
   // collective agreement (A05-05).
@@ -839,7 +850,6 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
                                          RadiationWorkState& rate, RadiationStageDiagnostics& diag) const {
   const double c = m_settings.c_hat_code;
   const auto& recs = m_moments.patches;
-  rate.resize(st.size());
   using Kind = RadiationTopology::GhostSource::Kind;
   // Value of (record, group, cell) or of a ghost slab entry.
   auto load = [&](std::uint32_t ri, std::uint32_t g, std::uint32_t cell) {
@@ -960,49 +970,63 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
   // F01 cross-rank reflux: fine faces whose coarse neighbour is remote send
   // their quarter-area contributions to the coarse owner.
   std::vector<std::vector<std::uint8_t>> outbound;
-  if (m_topology.distributed()) outbound.assign(static_cast<std::size_t>(m_settings.mpi->worldSize()), {});
-  for (std::uint32_t ri = 0; ri < recs.size(); ++ri) {
-    const core::RadiationPatchRecord& r = recs[ri];
-    for (int a = 0; a < 3; ++a) {
-      int ua = 0;
-      int va = 0;
-      transverse(a, ua, va);
-      for (int side = 0; side < 2; ++side) {
-        for (std::uint32_t iu = 0; iu < dim(r, ua); ++iu) {
-          for (std::uint32_t iv = 0; iv < dim(r, va); ++iv) {
-            const auto& gs = m_topology.ghost(ri, a, side, 0, iu, iv);
-            if (gs.kind == Kind::kRemote && gs.relation == 1U) {
-              const auto [coarse_record, coarse_cell] = m_topology.slotSource(gs.cells[0]);
-              const int owner = m_topology.recordOwner(coarse_record);
-              const std::uint64_t coarse_patch = m_topology.recordAt(coarse_record).patch_id;
+  // Order C3: this pre-pass allocates (rate lanes, registers, payloads), so its
+  // verdict is agreed before the reflux exchange.
+  std::exception_ptr prepass_failure;
+  try {
+    if (m_topology.distributed()) {
+      physics::bhMaybeInjectCollectiveFault("radiation.reflux.pack",
+                                            static_cast<std::uint32_t>(m_settings.mpi->worldRank()));
+      outbound.assign(static_cast<std::size_t>(m_settings.mpi->worldSize()), {});
+    }
+    rate.resize(st.size());
+    for (std::uint32_t ri = 0; ri < recs.size(); ++ri) {
+      const core::RadiationPatchRecord& r = recs[ri];
+      for (int a = 0; a < 3; ++a) {
+        int ua = 0;
+        int va = 0;
+        transverse(a, ua, va);
+        for (int side = 0; side < 2; ++side) {
+          for (std::uint32_t iu = 0; iu < dim(r, ua); ++iu) {
+            for (std::uint32_t iv = 0; iv < dim(r, va); ++iv) {
+              const auto& gs = m_topology.ghost(ri, a, side, 0, iu, iv);
+              if (gs.kind == Kind::kRemote && gs.relation == 1U) {
+                const auto [coarse_record, coarse_cell] = m_topology.slotSource(gs.cells[0]);
+                const int owner = m_topology.recordOwner(coarse_record);
+                const std::uint64_t coarse_patch = m_topology.recordAt(coarse_record).patch_id;
+                for (std::uint32_t g = 0; g < m_groups; ++g) {
+                  const std::int64_t face = side == 0 ? 0 : static_cast<std::int64_t>(dim(r, a));
+                  const auto f = faceFlux(ri, g, a, face, iu, iv, ua, va);
+                  auto& out = outbound.at(static_cast<std::size_t>(owner));
+                  putPod(out, coarse_patch);
+                  putPod(out, coarse_cell);
+                  putPod(out, static_cast<std::int32_t>(a));
+                  putPod(out, static_cast<std::int32_t>(1 - side));
+                  putPod(out, g);
+                  for (int q = 0; q < 4; ++q) putPod(out, 0.25 * f[q]);
+                }
+                continue;
+              }
+              if (gs.kind != Kind::kCoarser) continue;
               for (std::uint32_t g = 0; g < m_groups; ++g) {
                 const std::int64_t face = side == 0 ? 0 : static_cast<std::int64_t>(dim(r, a));
                 const auto f = faceFlux(ri, g, a, face, iu, iv, ua, va);
-                auto& out = outbound.at(static_cast<std::size_t>(owner));
-                putPod(out, coarse_patch);
-                putPod(out, coarse_cell);
-                putPod(out, static_cast<std::int32_t>(a));
-                putPod(out, static_cast<std::int32_t>(1 - side));
-                putPod(out, g);
-                for (int q = 0; q < 4; ++q) putPod(out, 0.25 * f[q]);
+                const auto key = std::make_pair(faceKey(gs.record, gs.cells[0], a, 1 - side), g);
+                auto& acc = reg[key];
+                for (int q = 0; q < 4; ++q) acc[q] += 0.25 * f[q];
+                acc[4] += 1.0;
               }
-              continue;
-            }
-            if (gs.kind != Kind::kCoarser) continue;
-            for (std::uint32_t g = 0; g < m_groups; ++g) {
-              const std::int64_t face = side == 0 ? 0 : static_cast<std::int64_t>(dim(r, a));
-              const auto f = faceFlux(ri, g, a, face, iu, iv, ua, va);
-              const auto key = std::make_pair(faceKey(gs.record, gs.cells[0], a, 1 - side), g);
-              auto& acc = reg[key];
-              for (int q = 0; q < 4; ++q) acc[q] += 0.25 * f[q];
-              acc[4] += 1.0;
             }
           }
         }
       }
     }
+  } catch (...) {
+    if (!m_topology.distributed()) throw;
+    prepass_failure = std::current_exception();
   }
   if (m_topology.distributed()) {
+    m_settings.mpi->rethrowCollectivePreparationFailure(prepass_failure, "radiation.reflux.pack");
     const auto inbound = parallel::exchangeBoundedAlltoallBytes(*m_settings.mpi, outbound);
     constexpr std::size_t k_record = 8U + 4U + 4U + 4U + 4U + 4U * sizeof(double);
     for (const auto& bytes : inbound) {
