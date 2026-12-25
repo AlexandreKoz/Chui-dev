@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -247,6 +248,32 @@ void testRefinementQueueAndLatticeCoverage() {
   }
 }
 
+// RBA-F07 fail-first probe against the point lattice: a large support must not
+// skip a too-wide cell.
+void testF07EveryCellFound() {
+  p::AgnRefinementRequest r{};
+  r.position_stored = {0.5, 0.5, 0.5};
+  r.support_radius_stored = 0.4;
+  r.required_cell_width_stored = 0.01;
+  r.coarsest_cell_width_stored = 0.02;
+  const auto lattice = p::agnRefinementLatticeCover(r, p::k_agn_refinement_max_points_per_request);
+  const double w = 0.02;
+  int missed = 0;
+  for (int i = 0; i < 50; ++i) {
+    bool hit = false;
+    const double lo = i * w;
+    for (const auto& pt : lattice.points_stored) {
+      if (pt[0] >= lo && pt[0] < lo + w && pt[1] >= 0.5 && pt[1] < 0.5 + w && pt[2] >= 0.5 && pt[2] < 0.5 + w) {
+        hit = true;
+        break;
+      }
+    }
+    if (!hit && std::abs(lo + 0.5 * w - 0.5) <= 0.39) ++missed;
+  }
+  std::fprintf(stderr, "F07: %d too-wide cells inside the support get no lattice point\n", missed);
+  CHUI_REQUIRE(missed == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -260,5 +287,6 @@ int main() {
   testBzAreaTheorem();
   testEqualMassRemnant();
   testRefinementQueueAndLatticeCoverage();
+  testF07EveryCellFound();
   return 0;
 }
