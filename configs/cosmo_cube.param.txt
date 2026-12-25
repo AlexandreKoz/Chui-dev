@@ -35,6 +35,7 @@ scalar_index_ns = 0.966
 box_size = 100 mpc
 
 [numerics]
+a_begin = 0.04
 time_begin_code = 0.0
 time_end_code = 1.0
 max_global_steps = 2048
