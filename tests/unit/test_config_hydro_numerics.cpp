@@ -104,12 +104,39 @@ void testRestartWithoutNeighbourThresholdKey() {
   CHUI_REQUIRE(refused("hydro_dual_energy = thermal_fraction\n"));
 }
 
+// A checkpoint written with the previous chemistry tolerance default resumes
+// when no backend reads the tolerance, and names the key otherwise.
+void testRestartWithPreviousChemistryTolerance() {
+  const auto refusal = [](const std::string& physics) -> std::string {
+    const auto current = co::loadFrozenConfigFromString("[mode]\nmode = zoom_in\n[physics]\n" + physics, "restart");
+    cosmosim::io::RestartReadResult old;
+    old.normalized_config_text = current.normalized_text;
+    const std::string now = "thermochemistry_abundance_absolute_tolerance = 1e-15";
+    const auto position = old.normalized_config_text.find(now);
+    CHUI_REQUIRE(position != std::string::npos);
+    old.normalized_config_text.replace(position, now.size(), "thermochemistry_abundance_absolute_tolerance = 1e-12");
+    old.normalized_config_hash_hex = co::stableConfigHashHex(old.normalized_config_text);
+    old.provenance = co::makeProvenanceRecord(
+        old.normalized_config_hash_hex, "test", 0, old.normalized_config_text);
+    old.payload_integrity_verified = true;
+    try {
+      return cosmosim::io::restartConfigurationCompatibilityRecord(old, current).empty() ? "empty" : "";
+    } catch (const std::exception& error) {
+      return error.what();
+    }
+  };
+  CHUI_REQUIRE(refusal("").empty());
+  CHUI_REQUIRE(refusal("enable_cooling = true\nthermochemistry_backend = analytic_reference\nmetal_species_mode = core_elements\nuv_background_model = none\n")
+                   .find("thermochemistry_abundance_absolute_tolerance = 1e-12") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
   testDefaultsPreserveHistoricalPath();
   testRoundTrip();
   testRestartWithoutNeighbourThresholdKey();
+  testRestartWithPreviousChemistryTolerance();
   testFailClosedValidation();
   return 0;
 }

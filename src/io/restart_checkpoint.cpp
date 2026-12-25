@@ -3835,25 +3835,40 @@ std::string restartConfigurationCompatibilityRecord(
     }
     return {};
   }
-  // A key added without changing this run: the checkpoint lacks it, the current
-  // value cannot act (or is the historical behaviour) and nothing else differs.
-  if (restart.payload_integrity_verified &&
-      restart.normalized_config_text.find("\nhydro_dual_energy_neighbor_eta = ") == std::string::npos) {
-    std::string without = current.normalized_text;
-    const auto position = without.find("\nhydro_dual_energy_neighbor_eta = ");
-    if (position != std::string::npos) {
-      without.erase(position, without.find('\n', position + 1U) - position);
-      if (without == restart.normalized_config_text) {
-        if (current.config.numerics.hydro_dual_energy != core::HydroDualEnergyConfigMode::kOff &&
-            current.config.numerics.hydro_dual_energy_neighbor_eta != 0.0) {
-          fail("checkpoint predates numerics.hydro_dual_energy_neighbor_eta; set it to 0 to resume");
-        }
-        return "restart_config_compatibility_begin=inert_added_keys_v1\n"
-               "added_key=numerics.hydro_dual_energy_neighbor_eta\n"
-               "original_normalized_hash_hex=" + restart.normalized_config_hash_hex + "\n"
-               "derived_normalized_hash_hex=" + current.provenance.config_hash_hex + "\n"
-               "restart_config_compatibility_end=inert_added_keys_v1\n";
+  // A new key or a changed default that cannot act on this run: project the
+  // current text back to what the older build wrote and require equality.
+  if (restart.payload_integrity_verified) {
+    std::string older = current.normalized_text;
+    std::string changes;
+    std::string refusal;
+    const std::string neighbor_key = "\nhydro_dual_energy_neighbor_eta = ";
+    if (const auto position = older.find(neighbor_key);
+        position != std::string::npos && restart.normalized_config_text.find(neighbor_key) == std::string::npos) {
+      older.erase(position, older.find('\n', position + 1U) - position);
+      changes += "added_key=numerics.hydro_dual_energy_neighbor_eta\n";
+      if (current.config.numerics.hydro_dual_energy != core::HydroDualEnergyConfigMode::kOff &&
+          current.config.numerics.hydro_dual_energy_neighbor_eta != 0.0) {
+        refusal = "checkpoint predates numerics.hydro_dual_energy_neighbor_eta; set it to 0 to resume";
       }
+    }
+    const std::string tolerance_key = "\nthermochemistry_abundance_absolute_tolerance = ";
+    const std::string new_tolerance = tolerance_key + "1e-15\n";
+    const std::string old_tolerance = tolerance_key + "1e-12\n";
+    if (const auto position = older.find(new_tolerance);
+        position != std::string::npos && restart.normalized_config_text.find(old_tolerance) != std::string::npos) {
+      older.replace(position, new_tolerance.size(), old_tolerance);
+      changes += "changed_default=physics.thermochemistry_abundance_absolute_tolerance\n";
+      // Only a Part 2 thermochemistry backend reads the tolerance.
+      if (current.config.physics.thermochemistry_backend != core::ThermochemistryBackendMode::kLegacyCooling) {
+        refusal = "checkpoint used physics.thermochemistry_abundance_absolute_tolerance = 1e-12; set it to resume";
+      }
+    }
+    if (!changes.empty() && older == restart.normalized_config_text) {
+      if (!refusal.empty()) fail(refusal);
+      return "restart_config_compatibility_begin=inert_added_keys_v1\n" + changes +
+             "original_normalized_hash_hex=" + restart.normalized_config_hash_hex + "\n"
+             "derived_normalized_hash_hex=" + current.provenance.config_hash_hex + "\n"
+             "restart_config_compatibility_end=inert_added_keys_v1\n";
     }
   }
   // This exact historical default projection is also valid for the current
