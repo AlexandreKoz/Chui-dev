@@ -17,19 +17,18 @@
 // supports disappear: completion), so the queue never grows without bound;
 // its size is at most the number of local BHs.
 //
-// Regrid policy (E06): instead of the pass-02 seven-point heuristic, the
-// planner covers the support with a cubic lattice of spacing
-//   s = max(required_width, coarsest_width / 2, (V_box / max_points)^(1/3))
-// over the cube of half-width R + (sqrt(3)/2) w_coarse, keeping lattice
-// points within that distance of the centre. Every leaf cell of width
-// w >= 2 s whose centre lies in the support (the positive-weight recipient
-// set) contains at least one kept lattice point, so all the coarsest
-// recipients are forced at every regrid; repeated regrids refine the
-// support progressively until no recipient is wider than required
-// (termination: the coarsest width halves at least once per accepted
-// regrid). The point budget per request is bounded (max_points); when the
-// budget forces s above coarsest/2 the request is recorded as
-// budget_limited (explicit admission, never silent).
+// Regrid policy (RBA-F07): the planner intersects every leaf patch box with
+// each request's support sphere (periodic minimum image). There is no sample
+// lattice and no point budget, so no cell can be skipped. For a patch with
+// cell width w and level l that intersects a support:
+//   goal = min(l + 1, max_level)  if w > required      (too coarse)
+//   goal = l                      else if 2 w > required (at target: keep)
+// and, for the 2:1 face balance, a face neighbour of a patch with goal g gets
+// goal >= g - 1, recursively. A refine pass selects patches with l < goal (so
+// a patch at or below the target width is refined only if balance needs it);
+// a derefine pass protects patches with l <= goal (merging them would exceed
+// the target width or undo a balance buffer). At max_level a too-coarse patch
+// is not selected for refinement and the AGN unresolved policy applies.
 
 #include <array>
 #include <cstddef>
@@ -48,7 +47,6 @@ namespace cosmosim::physics {
 
 inline constexpr const char* k_agn_refinement_queue_module = "chui_agn_refinement_queue_v1";
 inline constexpr std::uint32_t k_agn_refinement_queue_schema = 1U;
-inline constexpr std::size_t k_agn_refinement_max_points_per_request = 4096U;
 
 // Fixed-layout persistent row (bytes are the schema).
 struct AgnRefinementQueueRecord {
@@ -67,13 +65,30 @@ struct AgnRefinementQueueRecord {
 [[nodiscard]] core::ModuleSidecarBlock buildAgnRefinementQueueBlock(std::span<const AgnRefinementRequest> requests);
 [[nodiscard]] std::vector<AgnRefinementRequest> loadAgnRefinementQueue(const core::SimulationState& state);
 
-struct AgnRefinementLattice {
-  std::vector<std::array<double, 3>> points_stored;  // NOT wrapped (the caller applies its boundary policy)
-  bool budget_limited = false;
+// Decodes concatenated queue records (a sidecar payload, or the payloads of
+// several ranks). Throws std::runtime_error on a partial record.
+[[nodiscard]] std::vector<AgnRefinementRequest> decodeAgnRefinementQueue(std::span<const std::byte> payload);
+
+// One leaf patch, in stored coordinates. Trivially copyable so ranks can
+// exchange it.
+struct AgnRefinementPatch {
+  std::uint64_t patch_id = 0U;
+  std::array<double, 3> origin_stored{};
+  std::array<double, 3> extent_stored{};
+  double cell_width_stored = 0.0;  // coarsest of the three axes
+  std::int32_t level = 0;
+  std::int32_t reserved = 0;
 };
-// Lattice cover of one request (see the header comment). Throws
+
+enum class AgnRefinementPass : std::uint8_t { kRefine = 0, kDerefine = 1 };
+
+// Sorted patch IDs that a refine pass must refine, or a derefine pass must not
+// merge (see the header comment). `patches` must hold every leaf patch of
+// every rank, so the result does not depend on the decomposition.
+// `periodic_extent_stored` is 0 on a non-periodic axis. Throws
 // std::invalid_argument on non-finite or non-positive geometry.
-[[nodiscard]] AgnRefinementLattice agnRefinementLatticeCover(const AgnRefinementRequest& request,
-                                                             std::size_t max_points);
+[[nodiscard]] std::vector<std::uint64_t> selectAgnRefinementPatches(
+    std::span<const AgnRefinementRequest> requests, std::span<const AgnRefinementPatch> patches,
+    const std::array<double, 3>& periodic_extent_stored, AgnRefinementPass pass, int max_level);
 
 }  // namespace cosmosim::physics
