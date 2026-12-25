@@ -201,10 +201,14 @@ void testOpenBoundaryInflowCompositionAdvection() {
   for (const auto& ghost : patch_geometry.ghosts) origins.at(ghost.ghost_slot) = ghost.source_gas_cell_id;
 
   const std::uint32_t o_lane = layout.elementLane(ph::ChemicalElement::kO);
+  const std::uint32_t h_lane = layout.elementLane(ph::ChemicalElement::kH);
   std::vector<double> o_before(k_nx), mass_before(k_nx);
   for (std::uint32_t r = 0; r < k_nx; ++r) {
-    // Make the oxygen fraction differ between the two ends of the patch.
-    state.gas_composition.setValue(o_lane, r, state.gas_composition.value(o_lane, r) * (1.0 - 0.2 * r));
+    // Make the oxygen fraction differ between the two ends of the patch,
+    // keeping the element total of the row equal to its gas mass.
+    const double moved = 0.2 * r * state.gas_composition.value(o_lane, r);
+    state.gas_composition.setValue(o_lane, r, state.gas_composition.value(o_lane, r) - moved);
+    state.gas_composition.setValue(h_lane, r, state.gas_composition.value(h_lane, r) + moved);
     o_before[r] = state.gas_composition.value(o_lane, r);
     mass_before[r] = state.cells.mass_code[r];
   }
@@ -224,7 +228,7 @@ void testOpenBoundaryInflowCompositionAdvection() {
   for (std::uint32_t r = 0; r < k_nx; ++r) {
     state.cells.mass_code[r] = conserved.loadCell(r).mass_density_comoving * geometry.cell_volume_comoving;
   }
-  accumulator.prepareDeferred(state);
+  accumulator.prepare(state);
   const auto report = accumulator.commit(state);
   CHUI_REQUIRE(report.max_relative_mismatch < 1.0e-12);
 
@@ -552,8 +556,8 @@ int main() {
   testStrictConservationRejectsMismatchBeforeMutation();
   testStrictConservationClassifiesZeroMassRows();
   testPeriodicDonorCellCompositionAdvection();
-  testBoundaryGhostSourceIdentity();
   testOpenBoundaryInflowCompositionAdvection();
+  testBoundaryGhostSourceIdentity();
   testImportedGhostRefuses();
   testFineFaceMirrorsOntoCoarseCell();
   testRecordOrderIndependence();
