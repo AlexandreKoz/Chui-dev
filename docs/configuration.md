@@ -244,6 +244,11 @@ Einstein-de Sitter (`omega_matter=1`, `omega_lambda=0`) is accepted.
     internal-energy lane initialized from the canonical `e`; the solver never
     overwrites `E`, and the resulting non-conservative thermal correction is
     ledgered in `dual_energy_sync_delta` (`docs/hydro_numerics.md` section 7).
+  - `hydro_dual_energy_neighbor_eta` (double in [0, 1), default `1.0e-2`, `0`
+    disables). With dual energy on, `E - K` must also reach this fraction of
+    the largest total energy density of the cell and its face neighbours.
+    Results differ from earlier versions, and a checkpoint written with dual
+    energy on before this key existed cannot be resumed.
   - Validation is fail-closed: unknown enum spellings and eta outside (0, 1)
     are rejected. All six keys appear in the normalized dump, so enabling them
     changes the normalized-config hash (reproducibility: intended).
