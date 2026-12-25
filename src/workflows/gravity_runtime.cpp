@@ -1813,6 +1813,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
       // cache hit, where the full force-refresh process preflight is skipped.
       admitAllParticleIndexScratch();
       applyCachedKick(context);
+      reconcileGasParticleMirrorsAfterKick(context);
       return;
     }
 
@@ -3040,6 +3041,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
 
     if (is_kick_stage && !hierarchical) {
       applyActiveKickFromFreshForce(context);
+      reconcileGasParticleMirrorsAfterKick(context);
     }
 
     constexpr std::uint32_t no_scatter_row =
@@ -3255,6 +3257,16 @@ class GravityRuntimeImpl final : public GravityRuntime {
     applyGasCellKdkKick(context.state, cell_index, ax, ay, az, kick_factor, hubble_drag);
   }
 
+  // The closing kick is the last gas mutation of a step, before analysis, output
+  // and migration. Collective: every rank must pass here, whatever it kicked.
+  void reconcileGasParticleMirrorsAfterKick(core::StepContext& context) const {
+    if (context.stage == core::IntegrationStage::kGravityKickPost) {
+      internal::reconcileParentParticleCompatibilityMirrors(
+          context.state, m_services.mpi_context, m_services.memory_governor,
+          "gravity post-kick gas compatibility mirror");
+    }
+  }
+
   void applyActiveKickFromFreshForce(core::StepContext& context) {
     const double kick_factor = kickFactorForStage(context);
     const double hubble_drag = hubbleDragFactorForStage(context);
@@ -3298,13 +3310,6 @@ class GravityRuntimeImpl final : public GravityRuntime {
           m_active_accel_z[static_cast<std::size_t>(active_slot)],
           kick_factor,
           hubble_drag);
-    }
-    if (context.stage == core::IntegrationStage::kGravityKickPost &&
-        !context.active_set.cell_indices.empty()) {
-      internal::synchronizeParentParticleCompatibilityMirrors(
-          context.state,
-          static_cast<std::uint32_t>(std::max(m_services.mpi_context.worldRank(), 0)),
-          "gravity post-kick gas compatibility mirror");
     }
   }
 
@@ -3430,11 +3435,6 @@ class GravityRuntimeImpl final : public GravityRuntime {
           m_cell_accel_z[cell_index],
           kick_factor,
           hubble_drag);
-    }
-    if (context.stage == core::IntegrationStage::kGravityKickPost &&
-        !context.active_set.cell_indices.empty()) {
-      internal::synchronizeParentParticleCompatibilityMirrors(
-          context.state, local_rank, "gravity post-kick gas compatibility mirror");
     }
   }
 

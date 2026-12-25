@@ -1421,6 +1421,18 @@ if(COSMOSIM_ENABLE_TESTS)
     add_executable(test_integration_amr_ghost_row_order_mpi
       tests/integration/test_amr_ghost_row_order_mpi.cpp)
     target_link_libraries(test_integration_amr_ghost_row_order_mpi PRIVATE cosmosim_all)
+    add_executable(test_integration_gas_particle_mirror_mpi tests/integration/test_gas_particle_mirror_mpi.cpp)
+    target_include_directories(test_integration_gas_particle_mirror_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_gas_particle_mirror_mpi PRIVATE cosmosim_all MPI::MPI_CXX)
+    foreach(cosmosim_mirror_ranks IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_gas_particle_mirror_mpi_np${cosmosim_mirror_ranks}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_mirror_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_gas_particle_mirror_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_gas_particle_mirror_mpi_np${cosmosim_mirror_ranks}
+        PROPERTIES PROCESSORS ${cosmosim_mirror_ranks} TIMEOUT 300
+                   LABELS "mpi;distributed;amr;hydro;integration")
+    endforeach()
     foreach(cosmosim_row_order_ranks IN ITEMS 1 2 4)
       add_test(
         NAME integration_amr_ghost_row_order_mpi_np${cosmosim_row_order_ranks}
