@@ -452,6 +452,19 @@ struct RadiationMomentSoa {
   AlignedVector<double> flux_y_comoving;
   AlignedVector<double> flux_z_comoving;
 
+  // Photochemistry rounding remainder (/state/radiation group v2): the part of
+  // each H/He species mass the composition lanes cannot hold, in lane (mass)
+  // units. Cell-major, k_species_remainder_count values per radiation cell in
+  // the order HI, HII, HeI, HeII, HeIII; see radiation_remainder.hpp. Empty
+  // means zero everywhere (grey RT, fresh runs, version 1 checkpoints).
+  static constexpr std::size_t k_species_remainder_count = 5U;
+  AlignedVector<double> species_remainder_mass_code;
+
+  // First remainder value of a record (value_offset counts cells x groups).
+  [[nodiscard]] std::size_t speciesRemainderOffset(const RadiationPatchRecord& record) const noexcept {
+    return static_cast<std::size_t>(record.value_offset / group_count) * k_species_remainder_count;
+  }
+
   // Continuation v03 (A05-07): physical speed of light in code units, a
   // configuration MIRROR set by the RT owner each epoch (not persisted; 0 =
   // unknown). Used only to validate the physical flux cone |F| <= c E of
@@ -462,7 +475,7 @@ struct RadiationMomentSoa {
   // disabled": an enabled zero-work rank is empty() but initialized().
   [[nodiscard]] bool empty() const noexcept {
     return patches.empty() && energy_density_comoving.empty() && flux_x_comoving.empty() &&
-        flux_y_comoving.empty() && flux_z_comoving.empty();
+        flux_y_comoving.empty() && flux_z_comoving.empty() && species_remainder_mass_code.empty();
   }
   // Continuation v03 (A05-07): RT model identity is present (group count and
   // spectral hash), independent of local cells. Every rank of an RT run is
@@ -477,6 +490,7 @@ struct RadiationMomentSoa {
     flux_x_comoving.clear();
     flux_y_comoving.clear();
     flux_z_comoving.clear();
+    species_remainder_mass_code.clear();
     group_edges_ev.clear();
     spectral_profile.clear();
     spectral_definition_sha256.clear();
@@ -1081,6 +1095,8 @@ struct AmrPatchMigrationRecord {
   std::vector<double> radiation_flux_x_comoving;
   std::vector<double> radiation_flux_y_comoving;
   std::vector<double> radiation_flux_z_comoving;
+  // Wire v9: photochemistry remainder of the patch (empty = zero).
+  std::vector<double> radiation_species_remainder_mass_code;
 };
 
 // Pass 09 (M08-04/M07-11): RUN-WIDE magnetic identity of a patch migration.

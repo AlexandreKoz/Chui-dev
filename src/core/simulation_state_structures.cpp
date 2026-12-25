@@ -352,7 +352,7 @@ bool TracerParticleSidecar::isConsistent() const noexcept {
 bool RadiationMomentSoa::isConsistent() const noexcept {
   if (patches.empty()) {
     return energy_density_comoving.empty() && flux_x_comoving.empty() && flux_y_comoving.empty() &&
-        flux_z_comoving.empty();
+        flux_z_comoving.empty() && species_remainder_mass_code.empty();
   }
   if (group_count == 0U || !(c_hat_over_c > 0.0) || c_hat_over_c > 1.0 || !(scale_factor > 0.0)) return false;
   if (!group_edges_ev.empty() && group_edges_ev.size() != static_cast<std::size_t>(group_count) + 1U) return false;
@@ -372,6 +372,10 @@ bool RadiationMomentSoa::isConsistent() const noexcept {
     const std::uint64_t ncell = cells * patch.nz;
     if (ncell > std::numeric_limits<std::uint64_t>::max() / group_count) return false;
     expected += ncell * group_count;
+  }
+  if (!species_remainder_mass_code.empty() &&
+      species_remainder_mass_code.size() != expected / group_count * k_species_remainder_count) {
+    return false;
   }
   return energy_density_comoving.size() == expected && flux_x_comoving.size() == expected &&
       flux_y_comoving.size() == expected && flux_z_comoving.size() == expected;

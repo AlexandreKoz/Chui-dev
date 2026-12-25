@@ -97,10 +97,10 @@ before anything is published; never raise a limit to pass a test.
 | Restart `cosmosim_restart_v26` | 26 | magnetic faces |
 | Restart `cosmosim_restart_v27` | 27 | radiation |
 | Restart `cosmosim_restart_v28` | 28 | magnetic faces and radiation |
-| `/state/mhd` group, `/state/radiation` group | 1, 1 | inside the above |
+| `/state/mhd` group, `/state/radiation` group | 1, 2 | inside the above; radiation v1 loads with a zero remainder |
 | Science snapshot | 6, or 7 with MHD | |
 | IC audit manifest | 4 | |
-| Migration wire: particle, DMO particle, AMR patch, fragment | 4, 1, 8, 2 | in flight only |
+| Migration wire: particle, DMO particle, AMR patch, fragment | 4, 1, 9, 2 | in flight only |
 | Composition exchange wire | 2 | in flight only |
 
 Restart sets add a completion marker written by rank zero after every member is published; the marker is written
