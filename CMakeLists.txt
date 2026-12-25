@@ -1530,6 +1530,11 @@ if(COSMOSIM_ENABLE_TESTS)
       TIMEOUT 1800 LABELS "mhd;integration")
   endforeach()
 
+  add_executable(test_unit_mhd_energy_closure tests/unit/mhd/test_mhd_energy_closure.cpp)
+  target_link_libraries(test_unit_mhd_energy_closure PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_energy_closure COMMAND test_unit_mhd_energy_closure)
+  set_tests_properties(unit_mhd_energy_closure PROPERTIES LABELS "mhd;unit")
+
   add_executable(test_integration_mhd_amr_mpi_restarts
     tests/integration/test_mhd_amr_mpi_restarts.cpp)
   target_link_libraries(test_integration_mhd_amr_mpi_restarts PRIVATE
