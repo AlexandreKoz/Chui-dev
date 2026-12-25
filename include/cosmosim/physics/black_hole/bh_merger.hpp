@@ -14,7 +14,8 @@
 // (min id, max id). The survivor is the more massive member (tie: lower id);
 // it receives mass, momentum (centre of mass), disk, pending budgets and
 // lineage. The Newtonian merger conserves the tracked mass and momentum; it
-// does not claim a gravitational-wave remnant (no GW loss, no recoil in P0).
+// does not claim a gravitational-wave remnant. See mergeBlackHoleBinary for the
+// remnant and loss budget. Recoil is not applied.
 
 #include <array>
 #include <cstdint>
@@ -66,6 +67,33 @@ struct BhMergerCriteria {
 [[nodiscard]] BlackHoleEngineRecord mergeBlackHoleEngineRecords(const BlackHoleEngineRecord& survivor,
                                                                 const BlackHoleEngineRecord& absorbed,
                                                                 std::uint64_t absorbed_id);
+
+// Order C2: one binary merger with its full budget. The remnant keeps the
+// centre-of-mass velocity; GW energy E and momentum (E/c^2) v_cm are booked;
+// orbital plus spin angular momentum not kept by the remnant is booked as
+// unresolved inspiral plus GW loss (0.998 cap excess as radiated). Zero
+// orbital angular momentum: spins summed, labelled head-on. No recoil (C8).
+// Invalid input throws; it never falls back to the simple merger.
+struct BhBinaryMergerInputs {
+  BlackHoleEngineRecord survivor{};
+  BlackHoleEngineRecord absorbed{};
+  std::uint64_t absorbed_id = 0U;
+  double survivor_mass_code = 0.0;  // particle (dynamical) masses
+  double absorbed_mass_code = 0.0;
+  std::array<double, 3> relative_position_proper{};  // absorbed - survivor
+  std::array<double, 3> relative_velocity{};         // absorbed - survivor
+  std::array<double, 3> centre_of_mass_velocity{};
+  double newton_g_code = 0.0;
+  double speed_of_light_code = 0.0;
+  bool apply_remnant_fit = false;  // BR2009/BMR2012 (spin model active)
+};
+struct BhBinaryMergerResult {
+  BlackHoleEngineRecord record{};
+  double radiated_energy_code = 0.0;
+  bool nr_remnant = false;
+  bool head_on = false;
+};
+[[nodiscard]] BhBinaryMergerResult mergeBlackHoleBinary(const BhBinaryMergerInputs& inputs);
 
 // P1-BH03 (binary delay building block): Peters (1964) circular-orbit GW
 // inspiral time t = (5/256) c^5 a^4 / (G^3 m1 m2 (m1 + m2)). Eccentric

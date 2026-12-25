@@ -34,7 +34,10 @@ inline constexpr const char* k_bh_engine_module = "chui_bh_engine_v1";
 // epoch, receipted radiation delivery). Schema-1 rows (stride
 // k_bh_engine_record_v1_bytes) are read and zero-extended; the store always
 // writes schema 2. No schema-1 field changes meaning or offset.
-inline constexpr std::uint32_t k_bh_engine_schema = 2U;
+// Schema 3 (order C2) appends the persistent loss ledgers; schema-1 and
+// schema-2 rows are read and zero-extended.
+inline constexpr std::uint32_t k_bh_engine_schema = 3U;
+inline constexpr std::uint32_t k_bh_engine_schema_v2 = 2U;
 inline constexpr std::uint32_t k_bh_engine_schema_v1 = 1U;
 
 enum BhEngineFlag : std::uint32_t {
@@ -53,6 +56,11 @@ enum BhEngineFlag : std::uint32_t {
   kBhFlagSlimState = 1U << 10U,           // thin_slim_madau2014 radiated below the thin value
   kBhFlagBindingLimited = 1U << 11U,      // mechanical channels limited by the ISCO binding energy
   kBhFlagNrRemnant = 1U << 12U,           // BR2009/BMR2012 remnant applied at the last merger
+  // Inner rate below 1e-3 mdot_E (mdot_E = 16 L_E/c^2): the thin-regime
+  // continuation was used. NOT validated; the thick state is order C8.
+  kBhFlagLowAccretionContinuation = 1U << 13U,
+  kBhFlagHeadOnMerger = 1U << 14U,         // zero orbital angular momentum at the last merger
+  kBhFlagInflowLimitedByDisk = 1U << 15U,  // disk angular momentum could not supply the inflow
 };
 
 // Trivially copyable, fixed-layout row (bytes are the persistent schema).
@@ -120,6 +128,20 @@ struct BlackHoleEngineRecord {
   std::uint64_t radiation_emission_cursor = 0U;
   std::uint64_t mechanical_event_cursor = 0U;
   std::uint64_t schema2_reserved = 0U;
+  // ---------------------------------------------------- schema 3 (order C2)
+  // Persistent vector loss ledgers (code units). Together with the disk and
+  // spin vectors they close the angular momentum of everything captured.
+  std::array<double, 3> radiated_angular_momentum_code{};          // excess over the 0.998 spin cap
+  std::array<double, 3> jet_angular_momentum_code{};               // removed by the BZ jet
+  std::array<double, 3> wind_angular_momentum_code{};              // left the disk with the wind
+  std::array<double, 3> untracked_angular_momentum_code{};         // inner share when no spin is evolved
+  std::array<double, 3> merger_unresolved_angular_momentum_code{};  // unresolved inspiral plus GW loss
+  std::array<double, 3> gw_momentum_code{};                        // (E/c^2) v_cm of merger GW losses
+  std::array<double, 3> mass_defect_momentum_code{};               // (dm_defect) v of the escaping mass-energy
+  double gw_energy_code = 0.0;
+  double low_accretion_mass_code = 0.0;  // inner mass accreted below 1e-3 mdot_E
+  double low_accretion_time_code = 0.0;  // proper time spent there while accreting
+  double held_inflow_mass_code = 0.0;    // inflow refused for lack of disk angular momentum (stayed in disk)
 
   [[nodiscard]] double pendingEjectaMassCode() const noexcept { return pending_wind_mass_code; }
   [[nodiscard]] double dynamicalMassCode() const noexcept {
@@ -131,6 +153,14 @@ struct BlackHoleEngineRecord {
 // (schema 1 ended with two uint32 lanes, so the first appended double starts
 // exactly at the old sizeof).
 inline constexpr std::size_t k_bh_engine_record_v1_bytes = offsetof(BlackHoleEngineRecord, birth_time_code);
+
+inline constexpr std::size_t k_bh_engine_record_v2_bytes =
+    offsetof(BlackHoleEngineRecord, radiated_angular_momentum_code);
+
+// Refuses invalid persistent input: non-finite values, non-positive horizon
+// mass, negative reservoirs, or |a| > 1 beyond rounding when (G, c) are given.
+void validateBlackHoleEngineRecord(const BlackHoleEngineRecord& record, double newton_g_code = 0.0,
+                                   double speed_of_light_code = 0.0);
 
 // Cursor helpers: interval -> stored cursor and back.
 [[nodiscard]] constexpr std::uint64_t bhEventCursorFor(std::uint64_t interval_index) noexcept {
