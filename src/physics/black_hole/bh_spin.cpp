@@ -180,6 +180,7 @@ using V3 = std::array<double, 3>;
   return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
 }
 constexpr double k_thorne_spin_cap = 0.998;
+constexpr double k_antiparallel_sine = 1.0e-12;  // rounding-level tilt
 constexpr double k_low_accretion_ratio = 1.0e-3;  // mdot / mdot_E, mdot_E = 16 L_E/c^2
 
 [[nodiscard]] bool finite3(const V3& v) noexcept {
@@ -276,6 +277,9 @@ BhSpinIntervalResult evolveBhSpinInterval(const BhSpinIntervalInputs& in) {
     if (jn > 0.0 && jdn > 0.0) {
       const double cosang = dot3(j, jd) / (jn * jdn);
       if (cosang < -jdn / (2.0 * jn)) s = -1.0;
+      // Exactly antiparallel: the alignment torque is a cross product and
+      // vanishes, so the flow stays counter-aligned whatever |J_d| is.
+      if (cosang < 0.0 && norm(cross3(j, jd)) <= k_antiparallel_sine * jn * jdn) s = -1.0;
     }
     const double signed_a = s * a;
     const double e_isco = kerrIscoEnergy(signed_a);
@@ -453,7 +457,9 @@ BhRemnantResult barausseRezzollaRemnant(const BhRemnantInputs& in) {
     afin[k] = (a1[k] + a2[k] * q2 + l_mag * q * lhat[k]) / ((1.0 + q) * (1.0 + q));
   }
   double af = norm(afin);
+  V3 clipped{};  // dimensionless spin removed by the cap
   if (af > k_thorne_spin_cap) {
+    for (std::size_t k = 0; k < 3; ++k) clipped[k] = afin[k] * (1.0 - k_thorne_spin_cap / af);
     for (double& x : afin) x *= k_thorne_spin_cap / af;
     af = k_thorne_spin_cap;
   }
@@ -466,6 +472,9 @@ BhRemnantResult barausseRezzollaRemnant(const BhRemnantInputs& in) {
   out.radiated_energy_code = std::max(e_frac, 0.0) * mtot * c * c;
   out.mass_code = mtot - out.radiated_energy_code / (c * c);
   out.final_spin = af;
+  for (std::size_t k = 0; k < 3; ++k) {
+    out.capped_angular_momentum_code[k] = clipped[k] * g * out.mass_code * out.mass_code / c;
+  }
   for (std::size_t k = 0; k < 3; ++k) out.spin_angular_momentum_code[k] = afin[k] * g * out.mass_code * out.mass_code / c;
   out.valid = std::isfinite(out.mass_code) && out.mass_code > 0.0;
   return out;

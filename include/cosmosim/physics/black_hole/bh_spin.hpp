@@ -96,6 +96,8 @@ struct BlandfordZnajekResult {
 //   a = c |J| / (G M^2), j = J/|J| (j = j_d when J = 0)
 //   alignment (King et al. 2005 via Cenci et al. 2021 eq. 12):
 //       s = +1 if j.j_d >= -|J_d| / (2 |J|), else -1 (counter-aligned ISCO)
+//       also -1 when j_d is exactly antiparallel to j (the torque below vanishes,
+//       so the flow stays counter-aligned whatever |J_d| is)
 //   accretion (Fiacconi et al. 2018 eq. 8):  dJ = s |l_isco(s a)| (G M/c) dm0 j
 //   binding energy available: B = (1 - E_isco(s a)) dm0 c^2
 //   mechanical channels: E_mech = min(f_mech dm0 c^2, B) (flag binding_limited)
@@ -195,6 +197,7 @@ struct BhRemnantResult {
   std::array<double, 3> spin_angular_momentum_code{};
   double radiated_energy_code = 0.0;
   double final_spin = 0.0;
+  std::array<double, 3> capped_angular_momentum_code{};  // excess over the 0.998 cap
   bool valid = true;
 };
 [[nodiscard]] BhRemnantResult barausseRezzollaRemnant(const BhRemnantInputs& inputs);

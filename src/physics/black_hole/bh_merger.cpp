@@ -170,6 +170,7 @@ BhBinaryMergerResult mergeBlackHoleBinary(const BhBinaryMergerInputs& in) {
     total_in[k] = in.survivor.spin_angular_momentum_code[k] + in.absorbed.spin_angular_momentum_code[k] + orbital[k];
   }
   m.flags &= ~(kBhFlagNrRemnant | kBhFlagHeadOnMerger);
+  std::array<double, 3> capped_excess{};
   if (out.head_on) {
     m.flags |= kBhFlagHeadOnMerger;  // spins summed; no fit applies, no GW energy booked
   } else if (in.apply_remnant_fit) {
@@ -187,17 +188,18 @@ BhBinaryMergerResult mergeBlackHoleBinary(const BhBinaryMergerInputs& in) {
     out.radiated_energy_code = rem.radiated_energy_code;
     m.horizon_mass_code = rem.mass_code;
     m.spin_angular_momentum_code = rem.spin_angular_momentum_code;
+    capped_excess = rem.capped_angular_momentum_code;
     m.flags |= kBhFlagNrRemnant;
   }
-  // Spin cap (also applied to the fit inside barausseRezzollaRemnant). Without
-  // a fit the excess over 0.998 is booked as radiated.
-  std::array<double, 3> capped_excess{};
+  // Spin cap: the excess over 0.998 is booked as radiated, whether it was
+  // clipped inside the fit or here (no fit).
   const double jn = norm3(m.spin_angular_momentum_code);
   const double jmax = 0.998 * g * m.horizon_mass_code * m.horizon_mass_code / c;
   if (jn > jmax) {
     for (std::size_t k = 0; k < 3; ++k) {
-      capped_excess[k] = m.spin_angular_momentum_code[k] * (1.0 - jmax / jn);
-      m.spin_angular_momentum_code[k] -= capped_excess[k];
+      const double excess = m.spin_angular_momentum_code[k] * (1.0 - jmax / jn);
+      capped_excess[k] += excess;
+      m.spin_angular_momentum_code[k] -= excess;
     }
   }
   const double gw_mass = out.radiated_energy_code / (c * c);

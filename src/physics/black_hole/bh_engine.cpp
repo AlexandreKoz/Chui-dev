@@ -380,6 +380,28 @@ std::vector<BhSupportReply> evaluateWithdrawal(const core::SimulationState& stat
   return out;
 }
 
+// Particle and legacy sidecar lanes of one BH: finite, positive mass.
+void validateBlackHoleParticle(const core::SimulationState& state, std::size_t bh_row, std::size_t p) {
+  const double values[] = {state.particles.mass_code[p],
+                           state.particles.position_x_comoving[p],
+                           state.particles.position_y_comoving[p],
+                           state.particles.position_z_comoving[p],
+                           state.particles.velocity_x_peculiar[p],
+                           state.particles.velocity_y_peculiar[p],
+                           state.particles.velocity_z_peculiar[p],
+                           state.black_holes.subgrid_mass_code[bh_row],
+                           state.black_holes.cumulative_accreted_mass_code[bh_row],
+                           state.black_holes.cumulative_feedback_energy_code[bh_row],
+                           state.black_holes.duty_cycle_total_time_code[bh_row],
+                           state.black_holes.duty_cycle_active_time_code[bh_row]};
+  for (const double v : values) {
+    if (!std::isfinite(v)) throw std::domain_error("BlackHoleEngine: non-finite black hole particle value");
+  }
+  if (!(state.particles.mass_code[p] > 0.0)) {
+    throw std::domain_error("BlackHoleEngine: non-positive black hole particle mass");
+  }
+}
+
 void mergeReplies(std::vector<LocalBh>& bhs, std::span<const BhSupportReply> replies, BhSupportRound round,
                   std::vector<BhRadiusBinSums>* bins) {
   for (const BhSupportReply& r : replies) {
@@ -438,6 +460,13 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
   BlackHoleEngineStore store(state);
   (void)store.adoptLegacyBlackHoles(state);
   std::vector<LocalBh> bhs = collectLocalBlackHoles(state, store);
+  // Invalid input is refused here, on every rank, before anything is changed.
+  collectiveStage(exchange, "bh.input.validate", [&] {
+    for (const LocalBh& bh : bhs) {
+      validateBlackHoleEngineRecord(bh.record, ctx.frame.newtonGCode(), ctx.frame.speedOfLightCode());
+      validateBlackHoleParticle(state, bh.bh_row, bh.particle_row);
+    }
+  });
   report.local_black_holes = bhs.size();
   const std::uint32_t rank = exchange.worldRank();
   const double dt = ctx.dt_proper_code;
@@ -719,7 +748,9 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
       }
       const double held = requested_inner - sres.accreted_mass_code;
       if (held > 1.0e-12 * requested_inner) spin_flags |= kBhFlagInflowLimitedByDisk;
-      return sres.accreted_mass_code;
+      // The sum over substeps can exceed the request by rounding; never drain
+      // more than the disk integrator offered.
+      return std::min(sres.accreted_mass_code, requested_inner);
     };
     // Angular momentum leaving the disk vector with drained mass. With spin the
     // inner share was already debited; the wind takes the disk's mean specific

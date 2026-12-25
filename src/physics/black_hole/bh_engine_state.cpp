@@ -20,13 +20,20 @@ static_assert(k_bh_engine_record_v1_bytes % alignof(double) == 0U && k_bh_engine
               "schema-2 fields must be strictly appended to the schema-1 row");
 
 void validateBlackHoleEngineRecord(const BlackHoleEngineRecord& r, double g, double c) {
-  const double values[] = {r.horizon_mass_code, r.disk_mass_code, r.pending_wind_mass_code,
-                           r.disk_angular_momentum_code[0], r.disk_angular_momentum_code[1],
-                           r.disk_angular_momentum_code[2], r.spin_angular_momentum_code[0],
-                           r.spin_angular_momentum_code[1], r.spin_angular_momentum_code[2]};
-  for (const double v : values) {
-    if (!std::isfinite(v)) throw std::domain_error("BlackHoleEngineRecord: non-finite value");
-  }
+  // Every floating-point field of the persistent row: the three contiguous
+  // runs of doubles around the integer counters.
+  const auto requireFinite = [&r](std::size_t begin, std::size_t end) {
+    const auto* bytes = reinterpret_cast<const std::byte*>(&r);
+    for (std::size_t at = begin; at < end; at += sizeof(double)) {
+      double v = 0.0;
+      std::memcpy(&v, bytes + at, sizeof(v));
+      if (!std::isfinite(v)) throw std::domain_error("BlackHoleEngineRecord: non-finite value");
+    }
+  };
+  requireFinite(0U, offsetof(BlackHoleEngineRecord, interval_index));
+  requireFinite(offsetof(BlackHoleEngineRecord, birth_time_code),
+                offsetof(BlackHoleEngineRecord, radiation_emission_cursor));
+  requireFinite(k_bh_engine_record_v2_bytes, sizeof(BlackHoleEngineRecord));
   if (!(r.horizon_mass_code > 0.0) || !(r.disk_mass_code >= 0.0) || !(r.pending_wind_mass_code >= 0.0)) {
     throw std::domain_error("BlackHoleEngineRecord: non-positive horizon mass or negative reservoir");
   }
