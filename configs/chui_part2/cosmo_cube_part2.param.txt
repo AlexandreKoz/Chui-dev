@@ -61,6 +61,8 @@ treepm_enable_window_deconvolution = true
 treepm_update_cadence_steps = 1
 
 [physics]
+# Gas at z = 24 is near 12 K; the 100 K default would heat it.
+temperature_floor_k = 1.0
 enable_cooling = true
 enable_star_formation = true
 star_formation_model = effective_multiphase_tng_like

@@ -137,7 +137,19 @@ void checkCosmologicalGasDecksUseDualEnergy(const std::filesystem::path& config_
   }
 }
 
+// Gas at z = 24 is near 12 K, so these decks must not floor it at the default
+// 100 K (owner's choice of 1 K).
+void checkNewerCosmologicalDecksKeepColdGas(const std::filesystem::path& config_root) {
+  for (const char* name : {"chui_part2/cosmo_cube_part2", "chui_part3/cosmo_cube_part3",
+                           "chui_final/cosmo_cube_final", "chui_final/cosmo_cube_wss09_experimental_final"}) {
+    const auto frozen =
+        cosmosim::core::loadFrozenConfigFromFile(config_root / (std::string(name) + ".param.txt"));
+    assert(frozen.config.physics.temperature_floor_k == 1.0);
+  }
+}
+
 int main() {
+  checkNewerCosmologicalDecksKeepColdGas(std::filesystem::path(COSMOSIM_SOURCE_DIR) / "configs");
   const std::filesystem::path source_dir = COSMOSIM_SOURCE_DIR;
   checkCosmologicalGasDecksUseDualEnergy(source_dir / "configs");
   checkArepoComparisonDeck(source_dir / "configs/chui_firstlight_32_smoke.param.txt", 15.0);
