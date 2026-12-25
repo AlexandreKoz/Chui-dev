@@ -283,6 +283,12 @@ struct DistributedAmrHydroExchange {
   // returned here instead of being skipped; the caller merges them with the
   // inbound remote entries (mergeFluxRegisterEntriesByKey) and applies once.
   std::vector<FluxRegisterEntry>* deferred_local_flux_registers = nullptr;
+  // Set by a level sweep whose remote_patches hold only the neighbours of the
+  // levels it advances. The periodic tiling of a local patch with no active
+  // cell cannot be judged from them, so the caller must already have checked
+  // every local patch against all-level neighbours. Otherwise the sweep checks
+  // every local patch.
+  bool remote_patches_cover_swept_levels_only = false;
 };
 
 // G2.3: combine register halves with the same register_key (local coarse
