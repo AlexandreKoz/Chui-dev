@@ -700,6 +700,73 @@ class GravityRuntimeImpl final : public GravityRuntime {
     //    before its first write, so a refusal leaves the runtime (journal
     //    included) exactly as it was; the caller fails collectively.
     restoreTransactionalForceEndpoint(opening_endpoint, restored_state, layout_certificate);
+    discardRejectedAttempt();
+  }
+  [[nodiscard]] std::uint64_t globalStepForceSnapshotBytes() const noexcept override {
+    const std::uint64_t doubles = static_cast<std::uint64_t>(
+        m_particle_accel_x.size() + m_particle_accel_y.size() + m_particle_accel_z.size() +
+        m_cell_accel_x.size() + m_cell_accel_y.size() + m_cell_accel_z.size());
+    return doubles * sizeof(double) +
+        static_cast<std::uint64_t>(m_particle_force_cache_valid.size() + m_cell_force_cache_valid.size());
+  }
+  void captureGlobalStepForces(
+      const core::SimulationState& state, GlobalStepForceSnapshot& snapshot) const override {
+    snapshot.captured = false;
+    if (m_config.numerics.treepm_pm_reuse_policy == core::TreePmPmReusePolicy::kStaleWithinCadence) {
+      return;
+    }
+    snapshot.particle_x_comoving = m_particle_accel_x;
+    snapshot.particle_y_comoving = m_particle_accel_y;
+    snapshot.particle_z_comoving = m_particle_accel_z;
+    snapshot.cell_x_comoving = m_cell_accel_x;
+    snapshot.cell_y_comoving = m_cell_accel_y;
+    snapshot.cell_z_comoving = m_cell_accel_z;
+    snapshot.particle_valid = m_particle_force_cache_valid;
+    snapshot.cell_valid = m_cell_force_cache_valid;
+    snapshot.cache_valid = m_force_cache_valid;
+    snapshot.particle_rows_current =
+        m_force_cache_particle_index_generation == state.particleIndexGeneration();
+    snapshot.cell_rows_current =
+        m_force_cache_cell_index_generation == state.cellIndexGeneration() &&
+        m_force_cache_gas_identity_generation == state.gasCellIdentityGeneration();
+    snapshot.source_current = m_force_cache_source_generation == state.gravitySourceGeneration();
+    snapshot.has_long_range_field = m_has_long_range_field;
+    snapshot.committed_field_version = m_last_committed_field_version;
+    snapshot.captured = true;
+  }
+  void rollbackGlobalStepTransaction(
+      const GlobalStepForceSnapshot& snapshot, const core::SimulationState& restored_state) override {
+    if (!m_cycle_transaction_open || !snapshot.captured) {
+      throw std::logic_error("global-step gravity rollback without an open transaction and saved forces");
+    }
+    // Copy into the existing capacity: a rejected attempt never shrinks it.
+    const auto restore = [](const auto& saved, auto& live) { live.assign(saved.begin(), saved.end()); };
+    restore(snapshot.particle_x_comoving, m_particle_accel_x);
+    restore(snapshot.particle_y_comoving, m_particle_accel_y);
+    restore(snapshot.particle_z_comoving, m_particle_accel_z);
+    restore(snapshot.cell_x_comoving, m_cell_accel_x);
+    restore(snapshot.cell_y_comoving, m_cell_accel_y);
+    restore(snapshot.cell_z_comoving, m_cell_accel_z);
+    restore(snapshot.particle_valid, m_particle_force_cache_valid);
+    restore(snapshot.cell_valid, m_cell_force_cache_valid);
+    // The caller advanced the row and source generations; a stamp that was
+    // current at capture stays current, a stale one stays stale.
+    m_force_cache_valid = snapshot.cache_valid;
+    m_force_cache_particle_index_generation =
+        snapshot.particle_rows_current ? restored_state.particleIndexGeneration() : 0U;
+    m_force_cache_cell_index_generation =
+        snapshot.cell_rows_current ? restored_state.cellIndexGeneration() : 0U;
+    m_force_cache_gas_identity_generation =
+        snapshot.cell_rows_current ? restored_state.gasCellIdentityGeneration() : 0U;
+    m_force_cache_source_generation =
+        snapshot.source_current ? restored_state.gravitySourceGeneration() : 0U;
+    m_has_long_range_field = snapshot.has_long_range_field;
+    m_last_committed_field_version = snapshot.committed_field_version;
+    discardRejectedAttempt();
+  }
+
+ private:
+  void discardRejectedAttempt() {
     // 2. Diagnostics: the attempt's trajectory counts move to execution cost.
     m_long_range_refresh_count -= m_pending_long_range_refreshes;
     m_long_range_reuse_count -= m_pending_long_range_reuses;
@@ -737,6 +804,8 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_borrowed_eligibility_certificate_valid = false;
     m_source_predicted_inactive_count = 0U;
   }
+
+ public:
   [[nodiscard]] bool cycleTransactionOpen() const noexcept override { return m_cycle_transaction_open; }
   void initializeModuleStateAtStartup(const core::SimulationState& state, const core::IntegratorState& integrator,
                                       bool restoring_from_restart) override {

@@ -1629,3 +1629,17 @@ whatever cell took the old row. Regrid now remaps both sidecars (`cosmosim/amr/a
 surviving host is followed by `gas_cell_id`. A split or merged host is replaced by the new cell containing the
 particle position limited to the old host cell. The old cell's centre was rejected as a fallback: it is the corner
 shared by all eight children. Tracer `mass_fraction_of_host` is not rescaled.
+
+## 2026-12-25 — Rung-zero global-step retry with gas (BAR-B02, MHD-F8)
+
+Decision: a rejected rung-zero step is rolled back from the step-opening state copy plus a row-aligned copy of the
+particle and gas-cell force cache, admitted with it before allocation. A journal design was rejected: a regrid or a new
+star changes rows, so it would copy nearly the whole state anyway.
+
+Interface changes (additive; only `GravityRuntime` implementers must change): `GlobalStepForceSnapshot` and three
+methods on `GravityRuntime`; test-only `global_step_test_reject_*` fields on `ReferenceWorkflowOptions`. The stage audit
+now accepts a retry of the same step index at a shorter interval. No config, restart or snapshot schema changes.
+
+Consequences: with `global_step_max_retries > 0` each step holds one force-cache copy more. Not supported with
+`treepm_pm_reuse_policy = stale_within_cadence`.
+

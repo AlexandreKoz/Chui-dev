@@ -34,6 +34,20 @@ std::uint64_t amrPreparedGhostWorkspaceBytes(
 
 std::uint64_t amrPreparedGhostWorkspaceBytes(
     std::size_t patch_count, std::size_t prepared_ghost_count, bool dual_energy_auxiliary) {
+  return amrPreparedGhostWorkspaceBytes(patch_count, prepared_ghost_count, dual_energy_auxiliary, false);
+}
+
+std::uint64_t amrPreparedGhostWorkspaceBytes(
+    std::size_t patch_count, std::size_t prepared_ghost_count, bool dual_energy_auxiliary,
+    bool ism_regime_gate) {
+  // BAR-B03: with the ISM regime gate each prepared ghost also retains one
+  // closure record.
+  const std::uint64_t closure_bytes = ism_regime_gate
+      ? core::checkedMemoryBytesAdd(
+            static_cast<std::uint64_t>(core::checkedSizeMultiply(
+                prepared_ghost_count, sizeof(hydro::HydroGhostClosure), "AMR prepared ghost closure")),
+            64U, "AMR prepared ghost closure alignment")
+      : 0U;
   const std::size_t offset_count = core::checkedSizeAdd(
       patch_count, 1U, "AMR prepared ghost offsets");
   // P1-55-01: with dual energy the snapshot also retains one auxiliary rho*e
@@ -44,7 +58,7 @@ std::uint64_t amrPreparedGhostWorkspaceBytes(
                 prepared_ghost_count, sizeof(double), "AMR prepared ghost auxiliary energy")),
             64U, "AMR prepared ghost auxiliary alignment")
       : 0U;
-  return core::checkedMemoryBytesAdd(auxiliary_bytes, core::checkedMemoryBytesAdd(
+  return core::checkedMemoryBytesAdd(closure_bytes, core::checkedMemoryBytesAdd(auxiliary_bytes, core::checkedMemoryBytesAdd(
       static_cast<std::uint64_t>(core::checkedSizeMultiply(
           prepared_ghost_count, sizeof(hydro::HydroConservedState),
           "AMR prepared ghost states")),
@@ -52,7 +66,8 @@ std::uint64_t amrPreparedGhostWorkspaceBytes(
           static_cast<std::uint64_t>(core::checkedSizeMultiply(
               offset_count, sizeof(std::size_t), "AMR prepared ghost offsets")),
           256U, "AMR prepared ghost alignment"),
-      "AMR prepared ghost coexistence"), "AMR prepared ghost auxiliary coexistence");
+      "AMR prepared ghost coexistence"), "AMR prepared ghost auxiliary coexistence"),
+      "AMR prepared ghost closure coexistence");
 }
 
 namespace {
@@ -2027,7 +2042,7 @@ void accumulateDiagnostics(ProductionAmrHydroDiagnostics& lhs, const ProductionA
   lhs.reflux.dual_energy_reflux_cells += rhs.reflux.dual_energy_reflux_cells;
   lhs.reflux.dual_energy_reflux_thermal_correction_code += rhs.reflux.dual_energy_reflux_thermal_correction_code;
   lhs.ism_regime_gate_remote_ghosts += rhs.ism_regime_gate_remote_ghosts;
-  lhs.ism_regime_gate_owner_proxied_ghosts += rhs.ism_regime_gate_owner_proxied_ghosts;
+  lhs.ism_regime_gate_mixed_ghosts += rhs.ism_regime_gate_mixed_ghosts;
 }
 
 [[nodiscard]] std::vector<std::uint32_t> activeRowsForLevel(
@@ -2758,8 +2773,18 @@ struct AmrSynchronizedSweepWorkspace {
   }
   const std::size_t ghost_offset_count = core::checkedSizeAdd(
       geometries.size(), 1U, "AMR prepared ghost offsets");
+  // I01: the ISM regime tag owns the effective/resolved split of every row.
+  const bool regime_gate_active =
+      global_source_context.thermodynamic_closure != nullptr && hydro::ismRegimeGateActive(state);
+  const hydro::HydroSourceContext ghost_closure_context{
+      .update = update,
+      .thermodynamic_closure = global_source_context.thermodynamic_closure,
+      .redshift = global_source_context.redshift};
+  const std::span<const std::uint8_t> regime_tags = regime_gate_active
+      ? std::span<const std::uint8_t>(state.gas_composition.ism_regime_tag)
+      : std::span<const std::uint8_t>{};
   const std::uint64_t prepared_ghost_bytes = amrPreparedGhostWorkspaceBytes(
-      geometries.size(), prepared_ghost_count, dual_energy_auxiliary);
+      geometries.size(), prepared_ghost_count, dual_energy_auxiliary, regime_gate_active);
   core::GovernedScratchArena prepared_ghost_arena(
       options.regrid_memory_governor, core::MemoryClass::kPhaseResident,
       prepared_ghost_bytes, "amr.ghosts.step_start_snapshots");
@@ -2768,6 +2793,8 @@ struct AmrSynchronizedSweepWorkspace {
   // P1-55-01: auxiliary rho*e of each prepared ghost, formed by the ghost
   // filler with the same source coverage/time as prepared_ghost_states.
   std::pmr::vector<double> prepared_ghost_auxiliary(prepared_ghost_arena.resource());
+  // BAR-B03: regime of each donor-built ghost, formed with its conserved state.
+  std::pmr::vector<hydro::HydroGhostClosure> prepared_ghost_closure(prepared_ghost_arena.resource());
   prepared_ghost_offsets.reserve(ghost_offset_count);
   prepared_ghost_offsets.push_back(0U);
   for (std::size_t patch_index = 0; patch_index < geometries.size(); ++patch_index) {
@@ -2783,14 +2810,22 @@ struct AmrSynchronizedSweepWorkspace {
   if (dual_energy_auxiliary) {
     prepared_ghost_auxiliary.assign(prepared_ghost_count, std::numeric_limits<double>::quiet_NaN());
   }
+  if (regime_gate_active) {
+    prepared_ghost_closure.resize(prepared_ghost_count);
+  }
   diagnostics.prepared_ghost_capacity_bytes = core::checkedMemoryBytesAdd(
+      core::checkedMemoryBytesAdd(
+          static_cast<std::uint64_t>(core::checkedSizeMultiply(
+              prepared_ghost_states.capacity(), sizeof(hydro::HydroConservedState),
+              "AMR prepared ghost actual capacity")),
+          static_cast<std::uint64_t>(core::checkedSizeMultiply(
+              prepared_ghost_auxiliary.capacity(), sizeof(double),
+              "AMR prepared ghost auxiliary actual capacity")),
+          "AMR prepared ghost actual coexistence"),
       static_cast<std::uint64_t>(core::checkedSizeMultiply(
-          prepared_ghost_states.capacity(), sizeof(hydro::HydroConservedState),
-          "AMR prepared ghost actual capacity")),
-      static_cast<std::uint64_t>(core::checkedSizeMultiply(
-          prepared_ghost_auxiliary.capacity(), sizeof(double),
-          "AMR prepared ghost auxiliary actual capacity")),
-      "AMR prepared ghost actual coexistence");
+          prepared_ghost_closure.capacity(), sizeof(hydro::HydroGhostClosure),
+          "AMR prepared ghost closure actual capacity")),
+      "AMR prepared ghost total coexistence");
   for (std::size_t patch_index = 0; patch_index < geometries.size(); ++patch_index) {
     if (!patchRequiresGhostFill(patch_index)) {
       continue;
@@ -2949,7 +2984,14 @@ struct AmrSynchronizedSweepWorkspace {
             ? options.periodic_box_extent_comoving : std::array<double, 3>{0.0, 0.0, 0.0},
         .physical_boundary_kind = options.physical_boundary_kind,
         .domain_origin_comoving = options.domain_origin_comoving,
-        .domain_extent_comoving = options.domain_extent_comoving});
+        .domain_extent_comoving = options.domain_extent_comoving,
+        .ghost_closure = regime_gate_active
+            ? std::span<hydro::HydroGhostClosure>(prepared_ghost_closure)
+                  .subspan(prepared_ghost_offsets[patch_index], geometries[patch_index].geometry.ghost_cells.size())
+            : std::span<hydro::HydroGhostClosure>{},
+        .ism_regime_tag_by_row = regime_tags,
+        .closure_context = &ghost_closure_context,
+        .dual_energy = solver.numericsPolicy().dual_energy});
     for (std::size_t slot = 0; slot < local_source_indices.size(); ++slot) {
       ghost_views.push_back(AmrHydroGhostFillPatch{
           .geometry = &geometries[local_source_indices[slot]],
@@ -2964,7 +3006,8 @@ struct AmrSynchronizedSweepWorkspace {
               ? &state.amr_temporal_boundary_history
               : nullptr,
           .enable_temporal_coarse_to_fine = options.enable_temporal_coarse_to_fine,
-          .requires_ghost_fill = false});
+          .requires_ghost_fill = false,
+          .ism_regime_tag_by_row = regime_tags});
     }
     addGhostDiagnostics(
         diagnostics.ghost_fill,
@@ -3040,26 +3083,6 @@ struct AmrSynchronizedSweepWorkspace {
   // byte per real+ghost cell of the largest patch).
   std::vector<std::uint8_t> regime_gate;
   std::vector<std::uint32_t> regime_dense_rows;
-  std::vector<std::uint8_t> regime_slot_resolved;
-  const bool regime_gate_active =
-      global_source_context.thermodynamic_closure != nullptr && hydro::ismRegimeGateActive(state);
-  // Owner-authoritative regime tags of every remote boundary cell delivered
-  // by the directed exchange (sorted by stable id; bounded by the already
-  // admitted remote boundary payload).
-  std::vector<std::pair<std::uint64_t, std::uint8_t>> remote_regime_tags;
-  if (regime_gate_active && distributed_exchange != nullptr) {
-    std::size_t remote_cells = 0U;
-    for (const DistributedAmrRemotePatch& remote : distributed_exchange->remote_patches) {
-      remote_cells += remote.boundary_cells.size();
-    }
-    remote_regime_tags.reserve(remote_cells);
-    for (const DistributedAmrRemotePatch& remote : distributed_exchange->remote_patches) {
-      for (const AmrHydroSparseRemoteCell& cell : remote.boundary_cells) {
-        remote_regime_tags.emplace_back(cell.gas_cell_id, cell.ism_regime_tag);
-      }
-    }
-    std::sort(remote_regime_tags.begin(), remote_regime_tags.end());
-  }
   core::GovernedScratchArena parent_mirror_arena(
       options.regrid_memory_governor, core::MemoryClass::kScratchArena,
       AmrParentMirrorIndex::workspaceBytes(state), "amr.parent_mirror.index");
@@ -3206,11 +3229,11 @@ struct AmrSynchronizedSweepWorkspace {
     // I01 (v10 §4.3): the ISM regime tag owns the effective/resolved split,
     // so the hydro closure and the effective-ISM relaxation source see the
     // SAME decision as the source stage's thermochemistry and the derived
-    // P/c_s refresh used by the CFL. Real rows use their own tag; ghost rows
-    // the tag of their origin cell (physical/self ghosts: in-patch source
-    // cell; imported ghosts: origin gas-cell id). An origin whose tag is not
-    // locally known (remote MPI ghost) keeps the closure's own decision.
+    // P/c_s refresh used by the CFL. Real rows use their own tag, physical and
+    // self ghosts that of their in-patch source cell, and donor-built ghosts
+    // the record the ghost filler formed from all their donors (BAR-B03).
     std::span<const std::uint8_t> patch_regime_gate;
+    std::span<const hydro::HydroGhostClosure> patch_ghost_closure;
     if (regime_gate_active) {
       const hydro::HydroPatchGeometry& gate_geometry = patch_geometry.geometry;
       regime_dense_rows.assign(gate_geometry.cellCount(), core::kInvalidGasCellRow);
@@ -3220,49 +3243,22 @@ struct AmrSynchronizedSweepWorkspace {
         }
       }
       (void)hydro::buildIsmRegimeGate(state, gate_geometry, regime_dense_rows, regime_gate);
-      // Every imported ghost row takes the regime of ONE authoritative tag:
-      // its origin cell's (local row, or the owner tag shipped in the MPI
-      // payload). No row ever falls back to the closure's own
-      // density/temperature criterion (that would be a second authority).
-      const std::size_t slots = gate_geometry.ghost_cells.size();
-      regime_slot_resolved.assign(slots, 0U);
-      for (std::size_t slot = 0; slot < slots; ++slot) {
-        if (hydro::ismRegimeSelfGhost(gate_geometry.ghost_cells[slot])) regime_slot_resolved[slot] = 1U;
-      }
-      for (const AmrHydroGhostDescriptor& ghost : patch_geometry.ghosts) {
-        if (ghost.ghost_slot >= slots || ghost.source_gas_cell_id == 0U ||
-            regime_slot_resolved[ghost.ghost_slot] != 0U) {
-          continue;
-        }
-        const std::size_t storage = gate_geometry.ghost_cells[ghost.ghost_slot].ghost_cell;
-        if (storage >= regime_gate.size()) continue;
-        if (const auto origin = state.rowForGasCellId(ghost.source_gas_cell_id); origin.has_value()) {
-          regime_gate[storage] = hydro::ismRegimeAllowsEffectiveClosure(state, *origin);
-        } else {
-          const auto it = std::lower_bound(
-              remote_regime_tags.begin(), remote_regime_tags.end(),
-              std::pair<std::uint64_t, std::uint8_t>{ghost.source_gas_cell_id, 0U});
-          if (it == remote_regime_tags.end() || it->first != ghost.source_gas_cell_id ||
-              it->second == k_amr_remote_ism_regime_tag_unknown) {
+      patch_ghost_closure = std::span<const hydro::HydroGhostClosure>(prepared_ghost_closure)
+                                .subspan(prepared_begin, gate_geometry.ghost_cells.size());
+      for (std::size_t slot = 0; slot < patch_ghost_closure.size(); ++slot) {
+        const hydro::HydroGhostClosure& record = patch_ghost_closure[slot];
+        const hydro::HydroGhostCell& ghost = gate_geometry.ghost_cells[slot];
+        if (record.gate == hydro::k_hydro_ghost_closure_gate_unset) {
+          if (!hydro::ismRegimeSelfGhost(ghost)) {
             // Fail closed (voted by the caller's sweep-failure protocol).
             throw std::runtime_error(
-                "I01: imported ghost origin gas cell " + std::to_string(ghost.source_gas_cell_id) +
-                " has no authoritative ISM regime tag (not local and not in the remote payload)");
+                "I01: imported ghost has no ISM regime record from its donors");
           }
-          regime_gate[storage] = it->second == core::k_gas_ism_regime_effective ? 1U : 0U;
-          ++diagnostics.ism_regime_gate_remote_ghosts;
+          continue;
         }
-        regime_slot_resolved[ghost.ghost_slot] = 1U;
-      }
-      // Composite imported ghosts without a single origin (multi-source edge
-      // averages) take the tag of the adjacent owner cell they serve.
-      for (std::size_t slot = 0; slot < slots; ++slot) {
-        if (regime_slot_resolved[slot] != 0U) continue;
-        const hydro::HydroGhostCell& ghost = gate_geometry.ghost_cells[slot];
-        if (ghost.ghost_cell < regime_gate.size() && ghost.owner_real_cell < gate_geometry.cellCount()) {
-          regime_gate[ghost.ghost_cell] = regime_gate[ghost.owner_real_cell];
-          ++diagnostics.ism_regime_gate_owner_proxied_ghosts;
-        }
+        if (ghost.ghost_cell < regime_gate.size()) regime_gate[ghost.ghost_cell] = record.gate;
+        if (record.imported_donor) ++diagnostics.ism_regime_gate_remote_ghosts;
+        if (record.pressure_comoving > 0.0) ++diagnostics.ism_regime_gate_mixed_ghosts;
       }
       patch_regime_gate = regime_gate;
     }
@@ -3278,7 +3274,9 @@ struct AmrSynchronizedSweepWorkspace {
         .thermodynamic_closure = global_source_context.thermodynamic_closure,
         .redshift = global_source_context.redshift,
         .face_mass_flux_sink = global_source_context.face_mass_flux_sink,
-        .effective_closure_allowed = patch_regime_gate};
+        .effective_closure_allowed = patch_regime_gate,
+        .ghost_closure = patch_ghost_closure,
+        .ghost_closure_first_row = patch_geometry.geometry.cellCount()};
 
     const auto widths = cellWidths(patch_geometry.patch);
     // Audit F1 follow-up: predictor Courant factors are dt/(a dx), matching

@@ -61,6 +61,17 @@ struct AmrHydroGhostFillPatch {
   // Appended last; defaults preserve existing designated initializers.
   std::array<double, 3> domain_origin_comoving{0.0, 0.0, 0.0};
   std::array<double, 3> domain_extent_comoving{0.0, 0.0, 0.0};
+  // I01 / BAR-B03 ISM regime of donor-built ghosts. Active when the TARGET
+  // provides `ghost_closure` (one record per ghost slot, default-initialized);
+  // then the target also needs `closure_context` (closure, scale factor,
+  // redshift) and every local source `ism_regime_tag_by_row` (the composition
+  // tag lane, indexed by state row). Sparse remote donors carry their own tag.
+  // Ghosts whose donors share a tag get that gate; otherwise the record holds
+  // the donor-averaged pressure and signal speed (see HydroGhostClosure).
+  std::span<hydro::HydroGhostClosure> ghost_closure;
+  std::span<const std::uint8_t> ism_regime_tag_by_row;
+  const hydro::HydroSourceContext* closure_context = nullptr;
+  hydro::HydroDualEnergyPolicy dual_energy{};
 };
 
 // P1-55-01 / H02 dual-energy contract of fillAmrHydroGhostCells: when the

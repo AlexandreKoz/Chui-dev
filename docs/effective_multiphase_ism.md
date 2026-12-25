@@ -100,6 +100,17 @@ effective_ism_net_energy_adjustment_code
 
 They are not merged with the star-birth internal-energy sink, ordinary radiative cooling loss, or resolved stellar-feedback injection. Latest and cumulative values are restart persistent in the `effective_multiphase_ism` module sidecar.
 
+## Regime of AMR ghost cells
+
+With a gas composition sidecar, the per-cell ISM regime tag decides which cells receive this closure. A physical or in-patch periodic ghost takes the tag of its source cell. A ghost built from donor cells (same level, coarse to fine, fine to coarse, edge and MPI ghosts) follows its donors:
+
+- **Donors share a tag.** The ghost's averaged conserved state is closed under that tag.
+- **Donors differ** (fine-to-coarse averages). Each donor is closed under its own tag, with the same primitive recovery as a real cell. The ghost pressure is the plain mean of the donor pressures, because the donors have equal volume. The squared signal speed is weighted by donor mass.
+
+The ghost's mass, momentum and energy are the donor average in both cases, and coarse-fine fluxes are still refluxed, so conservation does not depend on this choice. The mixed pressure is not the output of one equation of state applied to the ghost state. It is formed at the step start, and the private hydro shadow replay keeps that value for both halfsteps.
+
+Interface notes: `HydroSourceContext` gained `ghost_closure` records, `ProductionAmrHydroDiagnostics::ism_regime_gate_owner_proxied_ghosts` became `ism_regime_gate_mixed_ghosts`, and `amrPreparedGhostWorkspaceBytes` takes an optional regime-gate flag so the records are admitted before allocation. Nothing persisted changes.
+
 ## Star-formation rate and birth mass
 
 The unresolved cold mass is \(M_{\rm cold}=x_{\rm cold}M_g\). For the default `initial_ssp_mass` convention,

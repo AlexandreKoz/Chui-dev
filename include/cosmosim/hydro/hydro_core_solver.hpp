@@ -397,6 +397,25 @@ class HydroFaceMassFluxSink {
                                       std::size_t neighbor_cell, double mass_transfer_code) = 0;
 };
 
+// Closure record of one imported ghost cell, formed by the AMR ghost filler
+// from the donors that build its conserved state.
+inline constexpr std::uint8_t k_hydro_ghost_closure_gate_unset = 0xFFU;
+struct HydroGhostClosure {
+  // > 0 only for a ghost whose donors disagree on the ISM regime: the mean of
+  // the donor pressures and the mass-weighted mean of the donor squared signal
+  // speeds, each donor closed under its own tag. They replace the closure of
+  // the ghost's averaged conserved state.
+  double pressure_comoving = 0.0;
+  double signal_speed_squared_code = 0.0;
+  // Regime gate of the ghost (0/1, see effective_closure_allowed), or unset
+  // when the filler did not build this ghost from donors.
+  std::uint8_t gate = k_hydro_ghost_closure_gate_unset;
+  // Some donor was on the effective-EOS branch (mixed ghosts only).
+  bool uses_effective_ism = false;
+  // Some donor came from another MPI rank (telemetry).
+  bool imported_donor = false;
+};
+
 struct HydroSourceContext {
   HydroUpdateContext update;
   // Scale-free comoving gravitational kernel A from TreePM. The comoving
@@ -431,6 +450,10 @@ struct HydroSourceContext {
   // 1 = the effective closure may apply. Keeps hydro closure, relaxation and
   // thermochemistry mutually exclusive per cell.
   std::span<const std::uint8_t> effective_closure_allowed;
+  // Ghost closure records; entry i belongs to SOLVER row
+  // ghost_closure_first_row + i. Empty = none.
+  std::span<const HydroGhostClosure> ghost_closure;
+  std::size_t ghost_closure_first_row = 0;
 };
 
 [[nodiscard]] inline bool effectiveClosureAllowed(const HydroSourceContext& context, std::size_t cell_index) noexcept {
@@ -610,6 +633,18 @@ struct HydroDualEnergyPolicy {
   // conservative update, or when E - K is non-positive.
   double thermal_fraction_switch = 1.0e-3;
 };
+
+// Primitive state of one conserved state exactly as HydroCoreSolver recovers it
+// for a cell: dual-energy thermal selection (auxiliary rho*e; NaN = none), then
+// the thermodynamic closure of `source_context` when `closure_allowed`.
+[[nodiscard]] HydroPrimitiveState hydroClosedPrimitive(
+    const HydroConservedState& cell,
+    double auxiliary_internal_energy_density,
+    std::size_t cell_index,
+    double adiabatic_index,
+    const HydroSourceContext& source_context,
+    const HydroDualEnergyPolicy& dual_energy,
+    bool closure_allowed);
 
 struct HydroNumericsPolicy {
   HydroIntegrationScheme integration_scheme = HydroIntegrationScheme::kMusclHancock;
