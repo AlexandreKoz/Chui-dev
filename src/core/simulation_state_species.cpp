@@ -2117,6 +2117,13 @@ std::vector<AmrPatchMigrationRecord> SimulationState::packAmrPatchMigrationRecor
         record.radiation_flux_x_comoving = slice(radiation.flux_x_comoving);
         record.radiation_flux_y_comoving = slice(radiation.flux_y_comoving);
         record.radiation_flux_z_comoving = slice(radiation.flux_z_comoving);
+        if (!radiation.species_remainder_mass_code.empty()) {
+          const auto first = radiation.species_remainder_mass_code.begin() +
+              static_cast<std::ptrdiff_t>(radiation.speciesRemainderOffset(rr));
+          record.radiation_species_remainder_mass_code.assign(
+              first, first + static_cast<std::ptrdiff_t>(n / radiation.group_count *
+                                                         RadiationMomentSoa::k_species_remainder_count));
+        }
         found = true;
         break;
       }
@@ -2150,7 +2157,7 @@ struct AmrPatchMigrationBuilder::Impl {
     bool radiation_begun = false;
     RadiationPatchRecord radiation{};
     std::size_t radiation_count = 0U;
-    std::array<std::size_t, 4> radiation_written{};
+    std::array<std::size_t, 5> radiation_written{};  // four moment lanes, then the remainder
     std::vector<PendingFluxRegisterRecord> pending;
     std::vector<AmrTemporalBoundaryHistoryRecord> history;
   };
@@ -2559,6 +2566,14 @@ AmrPatchMigrationBuilder::AmrPatchMigrationBuilder(SimulationState& state,
     impl.radiation.flux_x_comoving.resize(total);
     impl.radiation.flux_y_comoving.resize(total);
     impl.radiation.flux_z_comoving.resize(total);
+    // Zero where a source holds no remainder.
+    const bool remainder = !old.species_remainder_mass_code.empty() ||
+        std::any_of(inbound.begin(), inbound.end(),
+                    [](const AmrPatchInboundShape& shape) { return shape.has_species_remainder; });
+    if (remainder) {
+      impl.radiation.species_remainder_mass_code.assign(
+          total / old.group_count * RadiationMomentSoa::k_species_remainder_count, 0.0);
+    }
     impl.radiation.patches.reserve(records);
     std::size_t cursor = 0U;
     for (const RadiationPatchRecord& rr : old.patches) {
@@ -2574,6 +2589,14 @@ AmrPatchMigrationBuilder::AmrPatchMigrationBuilder(SimulationState& state,
       copy(old.flux_x_comoving, impl.radiation.flux_x_comoving);
       copy(old.flux_y_comoving, impl.radiation.flux_y_comoving);
       copy(old.flux_z_comoving, impl.radiation.flux_z_comoving);
+      if (!old.species_remainder_mass_code.empty()) {
+        std::copy_n(old.species_remainder_mass_code.begin() +
+                        static_cast<std::ptrdiff_t>(old.speciesRemainderOffset(rr)),
+                    n / old.group_count * RadiationMomentSoa::k_species_remainder_count,
+                    impl.radiation.species_remainder_mass_code.begin() +
+                        static_cast<std::ptrdiff_t>(cursor / old.group_count *
+                                                    RadiationMomentSoa::k_species_remainder_count));
+      }
       cursor += n;
       impl.radiation.patches.push_back(kept);
     }
@@ -2605,6 +2628,7 @@ std::uint64_t AmrPatchMigrationBuilder::estimateCandidateBytes(
                                 state.magnetic_faces.face_flux_y_comoving.size()),
                             state.magnetic_faces.face_flux_z_comoving.size());
   std::uint64_t values = state.radiation.energy_density_comoving.size();
+  bool remainder = !state.radiation.species_remainder_mass_code.empty();
   for (const AmrPatchInboundShape& shape : inbound) {
     cell_rows = add(cell_rows, shape.cell_count);
     if (shape.has_magnetic_faces) {
@@ -2614,6 +2638,7 @@ std::uint64_t AmrPatchMigrationBuilder::estimateCandidateBytes(
       values = add(values, mul(mul(static_cast<std::uint64_t>(shape.cell_dims[0]) * shape.cell_dims[1],
                                    shape.cell_dims[2]), state.radiation.group_count));
     }
+    remainder = remainder || shape.has_species_remainder;
   }
   // Per patch row: PatchSoa, masks, ids and sorted-map nodes; per cell row:
   // CellSoa (48), GasCellSidecar (96), identity record and the publish-time
@@ -2629,6 +2654,10 @@ std::uint64_t AmrPatchMigrationBuilder::estimateCandidateBytes(
   bytes = add(bytes, mul(add(state.magnetic_faces.patches.size(), inbound.size()),
                          sizeof(MagneticFacePatchRecord)));
   bytes = add(bytes, mul(values, 4U * sizeof(double)));
+  if (remainder && state.radiation.group_count != 0U) {
+    bytes = add(bytes, mul(values / state.radiation.group_count,
+                           RadiationMomentSoa::k_species_remainder_count * sizeof(double)));
+  }
   bytes = add(bytes, mul(add(state.radiation.patches.size(), inbound.size()), sizeof(RadiationPatchRecord)));
   bytes = add(bytes, mul(add(state.black_holes.size(), state.tracers.size()), sizeof(std::uint32_t)));
   bytes = add(bytes, mul(state.pending_flux_registers.size(), 2U * sizeof(PendingFluxRegisterRecord)));
@@ -2815,8 +2844,12 @@ void AmrPatchMigrationBuilder::writeRadiationValues(std::size_t slot, std::size_
                                                     std::span<const double> values) {
   Impl& impl = *m_impl;
   Impl::Slot& s = impl.begunSlot(slot, "writeRadiationValues");
-  if (!s.radiation_begun || lane >= 4U || first != s.radiation_written[lane] ||
-      values.size() > s.radiation_count - s.radiation_written[lane]) {
+  const std::size_t remainder_count = s.shape.has_species_remainder && impl.state.radiation.group_count != 0U
+      ? s.radiation_count / impl.state.radiation.group_count * RadiationMomentSoa::k_species_remainder_count
+      : 0U;
+  const std::size_t lane_count = lane == 4U ? remainder_count : s.radiation_count;
+  if (!s.radiation_begun || lane > 4U || first != s.radiation_written[lane] ||
+      values.size() > lane_count - s.radiation_written[lane]) {
     throw std::invalid_argument(
         "commitAmrPatchMigration: inbound radiation record disagrees with the spectral definition or patch");
   }
@@ -2827,6 +2860,13 @@ void AmrPatchMigrationBuilder::writeRadiationValues(std::size_t slot, std::size_
     throw std::invalid_argument("commitAmrPatchMigration: negative inbound radiation energy");
   }
   RadiationMomentSoa& r = impl.radiation;
+  if (lane == 4U) {
+    std::copy(values.begin(), values.end(),
+              r.species_remainder_mass_code.begin() +
+                  static_cast<std::ptrdiff_t>(r.speciesRemainderOffset(s.radiation) + first));
+    s.radiation_written[lane] += values.size();
+    return;
+  }
   AlignedVector<double>& target = lane == 0U ? r.energy_density_comoving
       : (lane == 1U ? r.flux_x_comoving : (lane == 2U ? r.flux_y_comoving : r.flux_z_comoving));
   std::copy(values.begin(), values.end(),
@@ -2900,8 +2940,11 @@ void AmrPatchMigrationBuilder::finishPatch(std::size_t slot) {
     }
   }
   if (impl.radiative) {
-    if (!s.radiation_begun ||
-        std::any_of(s.radiation_written.begin(), s.radiation_written.end(),
+    const std::size_t remainder_count = s.shape.has_species_remainder
+        ? s.radiation_count / impl.radiation.group_count * RadiationMomentSoa::k_species_remainder_count
+        : 0U;
+    if (!s.radiation_begun || s.radiation_written[4] != remainder_count ||
+        std::any_of(s.radiation_written.begin(), s.radiation_written.begin() + 4,
                     [&s](std::size_t n) { return n != s.radiation_count; })) {
       throw std::invalid_argument(
           "commitAmrPatchMigration: inbound radiation record disagrees with the spectral definition or patch");
@@ -3189,6 +3232,7 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
     shape.cell_dims = {inbound.patch.cell_dim_x, inbound.patch.cell_dim_y, inbound.patch.cell_dim_z};
     shape.has_magnetic_faces = inbound.has_magnetic_faces;
     shape.has_radiation = inbound.has_radiation;
+    shape.has_species_remainder = !inbound.radiation_species_remainder_mass_code.empty();
     for (const GasCellMigrationRecord& gas_record : inbound.gas_cell_records) {
       shape.explicit_sparse_rows +=
           migrationPayloadHasExplicitSparseRow(gas_record.fields, gas_composition) ? 1U : 0U;
@@ -3231,6 +3275,9 @@ void SimulationState::commitAmrPatchMigration(const AmrPatchMigrationCommit& com
       builder.writeRadiationValues(slot, 1U, 0U, inbound.radiation_flux_x_comoving);
       builder.writeRadiationValues(slot, 2U, 0U, inbound.radiation_flux_y_comoving);
       builder.writeRadiationValues(slot, 3U, 0U, inbound.radiation_flux_z_comoving);
+      if (!inbound.radiation_species_remainder_mass_code.empty()) {
+        builder.writeRadiationValues(slot, 4U, 0U, inbound.radiation_species_remainder_mass_code);
+      }
     }
     for (const PendingFluxRegisterRecord& pending : inbound.pending_flux_register_records) {
       builder.addPendingFluxRegister(slot, pending);
