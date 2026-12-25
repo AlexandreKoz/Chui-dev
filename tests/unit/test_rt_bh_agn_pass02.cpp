@@ -182,6 +182,7 @@ p::SourceTransactionPlan heating(const c::SimulationState& s, double q, std::uin
   inc.delta.total_energy_code = q;
   plan.cells.push_back(inc);
   plan.source_increment = inc.delta.negated();
+  plan.owner_gated = true;  // cases without a donor image stand in for an owner-checked producer
   return plan;
 }
 

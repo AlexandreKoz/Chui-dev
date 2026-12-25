@@ -301,6 +301,7 @@ std::vector<BhSupportReply> evaluateWithdrawal(const core::SimulationState& stat
     plans[qi].owner_rank = routed[qi].origin_rank;
     plans[qi].evaluation_scale_factor = ctx.frame.scale_factor;
     plans[qi].intended_time_code = ctx.time_end_code;
+    plans[qi].owner_gated = true;  // bhAccretionOwnerCloses() on the owner rank, before the vote
   }
   for (const Request& rq : requests) {
     const std::uint32_t row = rq.row;
@@ -430,6 +431,80 @@ void mergeReplies(std::vector<LocalBh>& bhs, std::span<const BhSupportReply> rep
 }
 
 }  // namespace
+
+bool bhAccretionOwnerCloses(const BhAccretionOwnerImage& image, double* residual, std::string* failure) {
+  const BlackHoleEngineRecord& b = image.before;
+  const BlackHoleEngineRecord& a = image.after;
+  const ConservedIncrement& w = image.withdrawn;
+  double worst = 0.0;
+  const char* failed = nullptr;
+  // |after - before - withdrawn| relative to the magnitudes of the terms.
+  const auto check = [&](const char* name, double difference, double scale) {
+    const double r = std::abs(difference) / std::max(scale, 1.0e-300);
+    if (!(r <= k_bh_owner_closure_tolerance) && failed == nullptr) failed = name;
+    worst = std::isfinite(r) ? std::max(worst, r) : std::numeric_limits<double>::infinity();
+  };
+
+  const double defect = a.cumulative_mass_defect_code - b.cumulative_mass_defect_code;
+  check("mass", a.dynamicalMassCode() + defect - b.dynamicalMassCode() - w.mass_code,
+        std::abs(a.dynamicalMassCode()) + std::abs(b.dynamicalMassCode()) + std::abs(defect) + std::abs(w.mass_code));
+  check("captured energy",
+        a.cumulative_captured_gas_energy_code - b.cumulative_captured_gas_energy_code - w.total_energy_code,
+        std::abs(a.cumulative_captured_gas_energy_code) + std::abs(b.cumulative_captured_gas_energy_code) +
+            std::abs(w.total_energy_code));
+
+  // Momentum: the particle plus what the escaping mass-energy carried away.
+  Vec3 momentum{};
+  double momentum_scale = 0.0;
+  for (std::size_t k = 0; k < 3; ++k) {
+    const double after = a.dynamicalMassCode() * image.velocity_after[k];
+    const double carried = a.mass_defect_momentum_code[k] - b.mass_defect_momentum_code[k];
+    const double before = image.particle_mass_before_code * image.velocity_before[k];
+    momentum[k] = after + carried - before - w.momentum_code[k];
+    momentum_scale += std::abs(after) + std::abs(carried) + std::abs(before) + std::abs(w.momentum_code[k]);
+  }
+  check("momentum", norm(momentum), momentum_scale);
+
+  const auto ledgers = [](const BlackHoleEngineRecord& r) {
+    return std::array<const std::array<double, 3>*, 7>{
+        &r.disk_angular_momentum_code,      &r.spin_angular_momentum_code, &r.wind_angular_momentum_code,
+        &r.radiated_angular_momentum_code,  &r.jet_angular_momentum_code,  &r.untracked_angular_momentum_code,
+        &r.merger_unresolved_angular_momentum_code};
+  };
+  Vec3 angular{};
+  double angular_scale = norm(w.angular_momentum_code);
+  for (std::size_t k = 0; k < 3; ++k) angular[k] = -w.angular_momentum_code[k];
+  const auto before_ledgers = ledgers(b);
+  const auto after_ledgers = ledgers(a);
+  for (std::size_t i = 0; i < after_ledgers.size(); ++i) {
+    for (std::size_t k = 0; k < 3; ++k) angular[k] += (*after_ledgers[i])[k] - (*before_ledgers[i])[k];
+    angular_scale += norm(*after_ledgers[i]) + norm(*before_ledgers[i]);
+  }
+  check("angular momentum", norm(angular), angular_scale);
+
+  for (std::size_t e = 0; e < k_chemical_element_count; ++e) {
+    const double before = b.disk_element_mass_code[e] + b.pending_wind_element_mass_code[e];
+    const double after = a.disk_element_mass_code[e] + a.pending_wind_element_mass_code[e];
+    const double inner = image.inner_element_mass_code[e];
+    check("element mass", after + inner - before - w.element_mass_code[e],
+          std::abs(after) + std::abs(inner) + std::abs(before) + std::abs(w.element_mass_code[e]));
+  }
+  {
+    const double before = b.disk_metal_mass_code + b.pending_wind_metal_mass_code;
+    const double after = a.disk_metal_mass_code + a.pending_wind_metal_mass_code;
+    check("metal mass", after + image.inner_metal_mass_code - before - w.metal_mass_code,
+          std::abs(after) + std::abs(image.inner_metal_mass_code) + std::abs(before) + std::abs(w.metal_mass_code));
+  }
+
+  if (residual != nullptr) *residual = worst;
+  if (failed == nullptr) return true;
+  if (failure != nullptr) {
+    std::ostringstream msg;
+    msg << "accretion " << failed << " does not close against the gas withdrawal (residual " << worst << ")";
+    *failure = msg.str();
+  }
+  return false;
+}
 
 BlackHoleEngine::BlackHoleEngine(BlackHoleEngineParameters p) : m_parameters(std::move(p)) {
   if (m_parameters.model.model != core::BhEngineModelConfig::kReferenceV1) {
@@ -639,6 +714,11 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     BhLaneStage& lane = lanes[bi_owner];
     BlackHoleEngineRecord& rec = bh.record;
     validateBlackHoleEngineRecord(rec, ctx.frame.newtonGCode(), ctx.frame.speedOfLightCode());
+    BhAccretionOwnerImage owner_image;
+    owner_image.before = rec;
+    owner_image.withdrawn = bh.withdrawn;
+    owner_image.withdrawn.angular_momentum_code = bh.withdrawn_angular_momentum;
+    owner_image.velocity_before = bh.velocity;
     const double requested = bh.request_hot + bh.request_cold;
     const double withdrawn = bh.withdrawn.mass_code;
     rec.cumulative_supply_requested_mass_code += requested;
@@ -833,11 +913,13 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
       const double out = rec.disk_element_mass_code[e] * drain_fraction;
       rec.disk_element_mass_code[e] -= out;
       rec.pending_wind_element_mass_code[e] += out * wind_fraction;
+      owner_image.inner_element_mass_code[e] = out - out * wind_fraction;
     }
     {
       const double out = rec.disk_metal_mass_code * drain_fraction;
       rec.disk_metal_mass_code -= out;
       rec.pending_wind_metal_mass_code += out * wind_fraction;
+      owner_image.inner_metal_mass_code = out - out * wind_fraction;
     }
     rec.pending_wind_mass_code += wind;
     rec.cumulative_inner_inflow_mass_code += inner;
@@ -886,6 +968,14 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     rec.cumulative_capture_dissipation_code += ke_before - ke_after;  // >= 0: inelastic capture
     // The escaping mass-energy (rest-energy equivalent) carries momentum.
     for (std::size_t a = 0; a < 3; ++a) rec.mass_defect_momentum_code[a] += (m_capture - rec.dynamicalMassCode()) * v_new[a];
+    owner_image.after = rec;
+    owner_image.particle_mass_before_code = m_old;
+    owner_image.velocity_after = v_new;
+    std::string image_failure;
+    if (!bhAccretionOwnerCloses(owner_image, nullptr, &image_failure)) {
+      throw std::runtime_error("BlackHoleEngine: owner postimage of BH " + std::to_string(bh.id) + ": " +
+                               image_failure);
+    }
     velocity_overlay[static_cast<std::uint32_t>(p)] = v_new;
     mass_overlay[static_cast<std::uint32_t>(p)] = rec.dynamicalMassCode();
     lane.subgrid_mass = rec.horizon_mass_code;
@@ -1030,6 +1120,8 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
 
   for (const LocalBh& bh : bhs) store.put(bh.id, bh.record);
   prepared_sidecar = state.sidecars.prepare(store.buildBlock(state));
+  // The publication below must not allocate: size the row list before the vote.
+  report.touched_gas_rows.reserve(report.touched_gas_rows.size() + withdrawal_batch.preparedRowCount());
   } catch (const std::exception& e) {
     owner_ok = false;
     owner_failure = e.what();

@@ -48,11 +48,13 @@
 //    no allocation after authorization (no-fail commit), and records the
 //    pre-commit specific internal energy of each touched row so dependent
 //    thermodynamic caches can be refreshed by the single refresh contract.
+//  * RBA-F06: every plan declares a donor image or an owner-side check.
 
 #include <array>
 #include <compare>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -154,6 +156,11 @@ struct SourceTransactionPlan {
   ConservedIncrement external_increment{};
   // Pass 02 (A09): independent donor image and closure options.
   DonorImage donor{};
+  // RBA-F06: source_increment is often derived from the negated gas delta, so
+  // its ledger closure alone cannot fail. validate() refuses a plan that
+  // neither declares a donor image nor is owner_gated: the producer checks the
+  // source owner's staged postimage itself, before the commit vote.
+  bool owner_gated = false;
   bool check_angular_momentum = false;
   // Tolerances (relative to the transferred magnitude, with absolute floors).
   double relative_tolerance = 1.0e-12;
@@ -209,6 +216,10 @@ class SourceTransactionBatch {
   [[nodiscard]] std::span<const SourceTransactionPlan> plans() const noexcept { return m_plans; }
   [[nodiscard]] TransactionPhase phase() const noexcept { return m_phase; }
 
+  // Rows commit() will touch; valid after prepare(). Callers reserve their own
+  // row lists with it before the commit vote.
+  [[nodiscard]] std::size_t preparedRowCount() const noexcept { return m_rows.size(); }
+
   // Pure checks; returns false (and sets the report failure) on rejection.
   [[nodiscard]] bool prepare(const core::SimulationState& state);
   [[nodiscard]] bool validate();
@@ -237,6 +248,7 @@ class SourceTransactionBatch {
   SourceDonorVersionProvider m_version;
   std::vector<SourceTransactionPlan> m_plans;
   std::vector<RowAggregate> m_rows;
+  std::optional<CompositionLayout> m_layout;     // built in prepare(): commit() does not allocate
   std::vector<std::uint32_t> m_touched;          // sized in prepare()
   std::vector<SourceTouchedRow> m_touched_rows;  // sized in prepare()
   TransactionPhase m_phase = TransactionPhase::kPlanned;

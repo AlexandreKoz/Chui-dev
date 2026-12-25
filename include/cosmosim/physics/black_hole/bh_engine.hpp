@@ -18,8 +18,10 @@
 // the PROPER interval dt_proper_code = physical_seconds / time_si_per_code;
 // densities/lengths/volumes proper; velocities peculiar.
 
+#include <array>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "cosmosim/core/config_rt_bh_agn.hpp"
@@ -27,6 +29,7 @@
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/physics/rt_bh_agn_frame.hpp"
+#include "cosmosim/physics/source_transaction.hpp"
 
 namespace cosmosim::core {
 // Defined in cosmosim/core/config.hpp; only referenced by const reference here.
@@ -63,6 +66,30 @@ struct BlackHoleEngineParameters {
   double bz_phi = 0.0;     // 47 * physics.agn_jet_mad_flux_fraction
   double bz_kappa = 0.053;
 };
+
+// RBA-F06: the BH owner's independent check of one accretion interval, run
+// before the commit vote. `before`/`after` are the owner's record at the start
+// of the interval and its staged postimage; `withdrawn` is what the recipient
+// ranks plan to take from the gas (positive). Mass, captured energy, momentum,
+// angular momentum, elements and metals must each satisfy
+// after - before == withdrawn. Vector ledgers move amounts between entries that
+// can cancel, so residuals are relative to the sum of the magnitudes of the
+// entries, not to the net component.
+struct BhAccretionOwnerImage {
+  BlackHoleEngineRecord before{};
+  BlackHoleEngineRecord after{};
+  ConservedIncrement withdrawn{};  // angular_momentum_code is about the BH
+  double particle_mass_before_code = 0.0;
+  std::array<double, 3> velocity_before{};
+  std::array<double, 3> velocity_after{};
+  // Disk elements and metals handed to the hole by the inner engine: they
+  // leave the record's element ledgers with the accreted mass.
+  std::array<double, k_chemical_element_count> inner_element_mass_code{};
+  double inner_metal_mass_code = 0.0;
+};
+inline constexpr double k_bh_owner_closure_tolerance = 1.0e-10;  // as the AGN owner gate
+[[nodiscard]] bool bhAccretionOwnerCloses(const BhAccretionOwnerImage& image, double* residual = nullptr,
+                                          std::string* failure = nullptr);
 
 struct BhIntervalContext {
   ProperFrameContext frame{};
