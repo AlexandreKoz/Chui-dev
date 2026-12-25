@@ -162,6 +162,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 | D8 | Virtual observatory and its file formats | `EXP-O01` to `O04` | D7 |
 | B8 | Recursive magnetic AMR subcycling, including across ranks | MHD recursive AMR tier | A2, B4, B5 |
 | C10 | Nonideal RMHD, combined recursive stepping and cosmological reduced light speed | RBA conditional tier, now mandatory | B3, B8, C7 |
+| A12 | **Proposed, not started:** hierarchical time steps for gas runs (`orders/a12.md`) | extends `BAR-T02`; owner decides whether mandatory | A2, A3, A4, owner's go-ahead |
 | Lead | Configuration, example decks, CMake and capability table | `EXP-I02`, `I05`, `I06` | Every order |
 
 ## Merge, test and machine rules
