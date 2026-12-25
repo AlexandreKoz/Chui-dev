@@ -1,8 +1,8 @@
 # Requirement register
 
 One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
-It was not re-derived from the code, except where noted. Rows touched by pull requests merged up to #203
-(`swarm/integration` at `a53bf9e`) are updated from those pull requests and their reviews; see
+It was not re-derived from the code, except where noted. Rows touched by pull requests merged up to #205
+(`swarm/integration` at `0724811`) are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -30,7 +30,7 @@ From `bar_baryonic_audit_20261223.md` section 3. The plan places orders by findi
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `BAR-H01` | Godunov hydrodynamics | A11 | yes | yes | not mapped | no | no |
 | `BAR-H02` | Dual energy and EOS (`B03`) | A5, A11 | partial | yes | partial | no | no |
-| `BAR-C01` | Hybrid chemistry (`B02`, `B04`, `B08`; rate data) | A3, A7, A11 | yes | yes | not mapped | no | no |
+| `BAR-C01` | Hybrid chemistry (`B02`, `B04`, `B08`; rate data) | A3, A7, A11 | yes | yes | partial | no | no |
 | `BAR-C02` | Fixed reference chemistry (rate data) | A3, A11 | yes | yes | not mapped | no | no |
 | `BAR-C03` | Adaptive chemistry (`B06`) | A6 | yes | yes | not mapped | no | no |
 | `BAR-C04` | Shadow chemistry and hydro | A6 | yes | yes | not mapped | no | no |
@@ -258,7 +258,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `a53bf9e` (#203). "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `0724811` (#205). #196 is this register's own update. "Accepted" is the verdict of a separate review thread on
 the merged change. Open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 A row not listed here was not changed. No row is source complete.
 
@@ -290,6 +290,8 @@ A row not listed here was not changed. No row is source complete.
 | #195 | none | accepted | `BAR-G01` | Gas parent particles match their cells across ranks at step end |
 | #202 | A2 follow-up | accepted | `MHD-F8`, `BAR-T01` | A retried step rebuilds the long-range mesh |
 | #203 | none | accepted | `BAR-D01` | Open boundaries take inflow composition from the edge cell |
+| #204 | none | accepted | `BAR-C01`, `EXP-I05` | H2 dissociation stays finite in hot gas; settings let more cosmological decks run |
+| #205 | none | accepted | `BAR-A01` | Regrid no longer gives new gas cells the IDs of other particles |
 
 ### Full suite evidence
 
@@ -302,6 +304,6 @@ A row not listed here was not changed. No row is source complete.
 | `a772b11` | #175, #176, #179 | 480 passed, 1 skipped, 0 failed |
 | `8d8fb5f` | #180, #174, #181 | 480 passed, 1 skipped, 0 failed |
 | `6cf6ba6` | #177, #182, #173, #178, #185, #183, #186 | 500 passed, 0 skipped, 0 failed |
+| `7eaae06` | #187, #188, #190, #184, #194, #189, #192, #193, #197, #201, #199, #200, #191, #195, #198, #202, #203, #204 | 527 passed, 0 failed, with the 6 slowest tests left out (result reported by the owner; no log in `reviews/`) |
 
-No completed full run covers anything merged after `6cf6ba6`: #187, #188, #190, #184, #194, #189, #192, #193, #197,
-#201, #199, #200, #191, #195, #198, #202 and #203. A run on a newer tip was started on 25 December 2026.
+The 6 slowest tests have not completed at `7eaae06`, and no full run covers #205.

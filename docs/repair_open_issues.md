@@ -1,3 +1,20 @@
+## 2026-12-25 — hot-gas chemistry, cosmological deck settings and regrid cell IDs, PRs #204, #205 (MERGED; items OPEN)
+
+- **FIXED (#204).** H2 dissociation became NaN above about 5e6 K; the reference cooling behind the effective-multiphase
+  table threw with `treecool_table`.
+- **CHANGED (#204, owner's choice).** Six cosmological gas decks use dual energy at 1e-2; `cosmo_cube_part2`, `part3`
+  and both `final` decks use a 1 K temperature floor.
+- **OPEN (#204).** The older cooling code keeps cooling neutral gas far below 1e4 K down to the floor, and converts
+  energy to temperature with the ionized molecular weight 0.59, so neutral gas reads about half its temperature. About
+  1% of cells are still hotter than adiabatic after one step. The `final` decks stop on the missing SSP yield table.
+- **OPEN (minor, #204).** With a helium fraction of exactly zero, the H2 critical density is 0/0 in the hot range.
+- **FIXED (#205).** AMR regrid numbered new gas cells from the highest gas cell ID, so they could repeat dark matter
+  IDs; two ranks wrote a snapshot with duplicated `ParticleIDs`.
+- **OPEN (#205).** Multi-rank snapshot verification does not check ID uniqueness across ranks. Snapshots already written
+  are not repaired, and a checkpoint with duplicated IDs resumes without error.
+- **OPEN (minor, #205 review).** A particle ID of 2^63-1 or 2^63-2 pushes new cell IDs into the half reserved for
+  generated particles, with no error.
+
 ## 2026-12-25 — empty ranks, periodic subcycling and composition communication cap, PRs #197, #201 (MERGED; items OPEN)
 
 - **FIXED (#197, #201).** Subcycled AMR and predictive (stellar forecast) refinement failed on a rank without gas, and
@@ -86,11 +103,11 @@
 ## 2026-12-25 — cosmological initial conditions and example decks, PR #198 (MERGED; items OPEN)
 
 - **ADDED.** `tools/monofonic/make_cosmo_ics.py` and `a_begin` for seven periodic cosmological gas decks.
-- **OPEN.** `cosmo_cube` and `cube_effective_multiphase` stop at step 2 in cooling; `cube_mhd_ref_v01` stops with
-  `MHD_NONPOSITIVE_STATE`; both `final` cube decks stop at start (unhandled `UvBackgroundModel` value); hydrogen rates
-  become NaN above about 5e6 K. The owner chose dual energy at 1e-2 on the non-MHD gas decks and no UV heating in the
-  star-formation table with a UV table file; neither is merged.
-- **OPEN (cause not established).** With physics sources on, the gas heats 17 to 20 times in the first step.
+- **OPEN.** `cube_mhd_ref_v01` stops with `MHD_NONPOSITIVE_STATE`.
+- **UPDATED 2026-12-25 (PR #204).** The other cooling stops, the `UvBackgroundModel` stop and the hot-gas NaN are fixed;
+  see that date.
+- **OPEN (partly explained).** With physics sources on, the gas heats 17 to 20 times in the first step. PR #204 found
+  that the 100 K default floor heats 12 K gas; `cosmo_cube` and `cube_effective_multiphase` keep that floor.
 - **OPEN.** Zoom and isolated decks are outside monofonIC's scope; the final decks also need the SSP yield table.
 
 ## 2026-12-25 — photochemistry and radiation ledgers, PRs #175, #181, #182 (MERGED; items OPEN)
