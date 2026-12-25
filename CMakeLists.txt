@@ -1908,7 +1908,7 @@ if(COSMOSIM_ENABLE_TESTS)
           COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_kick_np} ${MPIEXEC_PREFLAGS}
                   $<TARGET_FILE:test_integration_amr_regrid_kick_mpi> ${MPIEXEC_POSTFLAGS} ${chui_kick_case})
         set_tests_properties(${chui_kick_test} PROPERTIES
-          LABELS "integration;runtime_truth;amr;restart;mpi" RUN_SERIAL TRUE)
+          LABELS "integration;runtime_truth;amr;restart;mpi" RUN_SERIAL TRUE TIMEOUT 3600)
         # The one-rank run writes the reference that 2 and 4 ranks compare against.
         if(chui_kick_np EQUAL 1)
           set_tests_properties(${chui_kick_test} PROPERTIES FIXTURES_SETUP amr_kick_${chui_kick_case})

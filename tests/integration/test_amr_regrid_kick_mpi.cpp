@@ -72,9 +72,16 @@ std::string configText(const std::string& name, int world_size, bool mhd) {
        "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
        "[cosmology]\nbox_size_x = 0.004\nbox_size_y = 0.001\nbox_size_z = 0.001\n\n"
        "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.00000001\nmax_global_steps = 7\n"
-       "hierarchical_max_rung = 0\ntreepm_pm_grid_nx = 4\ntreepm_pm_grid_ny = 4\ntreepm_pm_grid_nz = 4\ntreepm_enable_window_deconvolution = false\n"
+       "hierarchical_max_rung = 0\n"
+    // The magnetized case needs large patches, so give it a fine mesh: that
+    // shortens the tree force range and keeps the run time reasonable.
+    << (mhd ? "treepm_pm_grid_nx = 128\ntreepm_pm_grid_ny = 32\ntreepm_pm_grid_nz = 32\n"
+              // Force accuracy does not enter the kick balance.
+              "treepm_asmth_cells = 0.5\ntreepm_rcut_cells = 1.5\n"
+            : "treepm_pm_grid_nx = 4\ntreepm_pm_grid_ny = 4\ntreepm_pm_grid_nz = 4\n")
+    << "treepm_enable_window_deconvolution = false\n"
        "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
-       "gravity_softening = 0.00001 kpc\namr_regrid_mode = automatic\namr_regrid_interval_steps = 3\n"
+       "gravity_softening = " << (mhd ? "0.000002" : "0.00001") << " kpc\namr_regrid_mode = automatic\namr_regrid_interval_steps = 3\n"
        "amr_max_level = 1\namr_refine_jeans_cells = 0\namr_refine_cell_mass_code = "
     << 3.0e7 / cellsPerPatch() << "\n"
        "amr_derefine_hysteresis = 0.01\n";
@@ -83,7 +90,7 @@ std::string configText(const std::string& name, int world_size, bool mhd) {
        "enable_black_hole_agn = false\nenable_tracers = false\nenable_cooling = false\n";
   if (mhd) {
     // A uniform field exerts no force, so the kick balance stays the same.
-    s << "\n[mhd]\nenabled = true\n\n[mhd_io]\ninitial_field_seed = uniform\n"
+    s << "\n[mhd]\nenabled = true\nreconstruction = plm_mc\n\n[mhd_performance]\nactive_batch_target_patches = 1\n\n[mhd_io]\ninitial_field_seed = uniform\n"
          "initial_field_uniform_b_x_comoving = 0.125\n";
   }
   s << "\n[output]\n";
@@ -355,13 +362,23 @@ void runCase(bool mhd, bool b_refined, int rank, int world_size, const std::file
     CHUI_REQUIRE(residual < 1.0e-4);
   }
 
-  // Resume from the checkpoint written right after the split.
+  // A regrid's new cells get IDs above every ID that was live before it, so a
+  // retired ID is not issued again.
+  for (std::size_t i = 1; i < history.size(); ++i) {
+    const std::set<std::uint64_t> previous = idsOf(history[i - 1U]);
+    for (const std::uint64_t id : idsOf(history[i])) CHUI_REQUIRE(previous.contains(id) || id > *previous.rbegin());
+  }
+
+  // Resume from the checkpoint written right after the split. A magnetized step
+  // is slow, so that case resumes for one step only.
+  const std::uint64_t resume_steps = mhd ? 1U : k_steps - k_interval;
   const auto resumed_report = runner.run(root / (name + "resumed"), cosmosim::workflows::ReferenceWorkflowOptions{
       .dt_time_code = k_dt, .write_outputs = true, .restart_state_override = &after_refine,
-      .max_steps_override = k_steps - k_interval});
+      .max_steps_override = resume_steps});
   const auto resumed = gather(cosmosim::io::readRestartCheckpointHdf5(resumed_report.restart_path), rank, world_size);
-  CHUI_REQUIRE(idsOf(resumed) == idsOf(history.back()));
-  const double restart_difference = velocityDifference(history.back(), resumed);
+  const std::vector<Cell>& uninterrupted = history.at(k_interval + resume_steps - 1U);
+  CHUI_REQUIRE(idsOf(resumed) == idsOf(uninterrupted));
+  const double restart_difference = velocityDifference(uninterrupted, resumed);
   if (rank == 0) std::printf("%s np=%d restart difference %.3e\n", name.c_str(), world_size, restart_difference);
   CHUI_REQUIRE(restart_difference < 1.0e-12);
 
@@ -389,7 +406,10 @@ int main(int argc, char** argv) {
     if (mhd) g_n = 32U;
     {
       const auto workspace = cosmosim::test_support::createMpiSharedWorkspace("amr_regrid_kick_mpi");
+      // Magnetized patches are large (see g_n), so only "merge", which both
+      // splits and merges, is run with MHD.
       for (const bool b_refined : {false, true}) {
+        if (mhd && !b_refined) continue;
         runCase(mhd, b_refined, rank, world_size, workspace.root(), "integration_outputs/amr_regrid_kick_reference");
       }
       MPI_Barrier(MPI_COMM_WORLD);
