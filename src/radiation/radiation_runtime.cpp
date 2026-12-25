@@ -208,18 +208,21 @@ constexpr std::array<physics::ChemicalSpecies, 3> k_absorber_species{
     physics::ChemicalSpecies::kHI, physics::ChemicalSpecies::kHeI, physics::ChemicalSpecies::kHeII};
 
 // Adds one cell's net ionization masses (HI, HeI, HeII) to the five species
-// (HI, HII, HeI, HeII, HeIII), each held as lane plus remainder. Returns what
-// was recorded as ionized from each of the three absorbers.
+// (HI, HII, HeI, HeII, HeIII), each held as lane plus remainder. Returns the
+// recorded change of value plus remainder for each of the three ionizations.
+// HeII -> HeIII is read from HeIII, unless HeIII is the largest helium lane: a
+// large lane cannot resolve a small change, so it is then read from HeI and HeII.
 [[nodiscard]] std::array<double, 3> applyPhotoEvents(std::array<double, 5>& value, std::array<double, 5>& rest,
                                                      const std::array<double, 3>& event_mass) noexcept {
   auto add = [&](std::size_t s, double delta) { return addWithRemainder(value[s], rest[s], delta); };
+  const bool mostly_heiii = value[4] > value[2] && value[4] > value[3];
   const double h = -add(0U, -event_mass[0]);
   (void)add(1U, event_mass[0]);
   const double he1 = -add(2U, -event_mass[1]);
-  (void)add(3U, event_mass[1]);
-  (void)add(3U, -event_mass[2]);
-  const double he2 = add(4U, event_mass[2]);
-  return {h, he1, he2};
+  const double heii_gain = add(3U, event_mass[1]);
+  const double heii_loss = add(3U, -event_mass[2]);
+  const double heiii_gain = add(4U, event_mass[2]);
+  return {h, he1, mostly_heiii ? he1 - (heii_gain + heii_loss) : heiii_gain};
 }
 
 }  // namespace

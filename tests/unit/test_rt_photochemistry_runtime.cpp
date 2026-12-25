@@ -426,6 +426,40 @@ void testFaintLightAccumulates() {
   }
 }
 
+// Strong light on gas that ends fully ionized: the events become far smaller
+// than the ionized species, so the recorded change has to be read from the side
+// that can resolve it.
+void testStrongLightToFullIonization() {
+  for (const double x : {0.0, 1.0 - 1.0e-10}) {
+    for (const double luminosity : {5.0, 500.0}) {
+      core::SimulationState state = makeState();
+      const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+      auto lane = [&](ph::ChemicalSpecies sp) { return layout.speciesLane(static_cast<std::size_t>(sp)); };
+      for (std::uint32_t row = 0; row < 8U; ++row) {
+        const double h = state.gas_composition.value(lane(ph::ChemicalSpecies::kHI), row);
+        const double he = state.gas_composition.value(lane(ph::ChemicalSpecies::kHeI), row);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHI), row, (1.0 - x) * h);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHII), row, x * h);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeI), row, (1.0 - x) * he);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeII), row, 0.5 * x * he);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeIII), row, 0.5 * x * he);
+      }
+      r::RadiationRuntimeSettings s = settings(1.0);
+      s.config.max_subcycles = 1000000U;
+      const r::RadiationRuntime rt(s);
+      r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
+      for (double& e : state.radiation.energy_density_comoving) e = 1.0;
+      r::RadiationIntervalInputs in;
+      in.dt_proper_code = 20.0;
+      for (std::uint32_t g = 0; g < s.spectrum.groupCount(); ++g) in.sources.push_back({0U, 3U, g, luminosity});
+      for (std::uint64_t n = 1U; n <= 20U; ++n) {
+        in.interval_index = n;
+        CHUI_REQUIRE(rt.advanceInterval(state, in).photon_event_residual <= 1.0e-9);
+      }
+    }
+  }
+}
+
 // A memory limit with room for the step but not for the new remainder lane
 // refuses, and leaves the state without one.
 void testRemainderIsAdmitted() {
@@ -465,6 +499,7 @@ void testRemainderIsAdmitted() {
 
 int main() {
   testFaintLightAccumulates();
+  testStrongLightToFullIonization();
   testRemainderIsAdmitted();
   testJointRecombinationLedger();
   testPhotochemistryEnergyClosure();
