@@ -237,10 +237,13 @@ std::uint64_t admitAndMeasure(core::SimulationState& state, const core::PhysicsC
 void testCompositionAdmission(const core::PhysicsConfig& physics, std::uint32_t rows,
                               bool explicit_sparse_row) {
   core::SimulationState state = makeBareState(rows);
-  CHUI_REQUIRE(refusedBeforeAllocation(state, physics, 64U));
+  CHUI_REQUIRE(rows == 0U || refusedBeforeAllocation(state, physics, 64U));  // zero rows need no bytes
   const std::uint64_t owned = admitAndMeasure(state, physics, true);
   CHUI_REQUIRE(owned > 0U || rows == 0U);
   auto& sidecar = state.gas_composition;
+  // The reservation is sized before allocating, so the forecast must be exact.
+  CHUI_REQUIRE(owned == core::GasCompositionSidecar::forecastCapacityBytes(
+                            sidecar.descriptor(), sidecar.sparseLaneCount(), rows, 0U));
   if (explicit_sparse_row) {
     CHUI_REQUIRE(sidecar.sparseStorageEnabled());
     cosmosim::core::RetainedCapacityTransaction capacity([&sidecar] { return sidecar.ownedCapacityBytes(); });
@@ -252,7 +255,7 @@ void testCompositionAdmission(const core::PhysicsConfig& physics, std::uint32_t 
   const std::vector<double> row = rows > 1U ? sidecar.packRow(1U) : std::vector<double>{};
   ph::packGasCompositionIntoModuleSidecar(state);
   sidecar = core::GasCompositionSidecar{};
-  CHUI_REQUIRE(refusedBeforeAllocation(state, physics, 64U));
+  CHUI_REQUIRE(rows == 0U || refusedBeforeAllocation(state, physics, 64U));  // zero rows need no bytes
   const std::uint64_t restored = admitAndMeasure(state, physics, false);
   CHUI_REQUIRE(rows == 0U || restored >= owned);
   CHUI_REQUIRE(sidecar.rowCount() == rows);
