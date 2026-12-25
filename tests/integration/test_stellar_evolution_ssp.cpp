@@ -6,6 +6,12 @@
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/physics/stellar_evolution.hpp"
 
+// EXP-S01: a star age always needs the run's cosmology background; there is no
+// overload that builds a default one.
+template <typename Keeper>
+concept AgesWithoutBackground = requires(const Keeper& keeper) { keeper.evaluateStarAgeYears(0.2, 0.5); };
+static_assert(!AgesWithoutBackground<cosmosim::physics::StellarEvolutionBookkeeper>);
+
 int main() {
   cosmosim::core::SimulationState state;
   state.resizeParticles(1);

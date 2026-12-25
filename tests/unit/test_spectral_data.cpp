@@ -209,6 +209,14 @@ void testBoltzmannTableCosmologyMetadata() {
   CHUI_REQUIRE(!accepted("# omega_cdm: " + num(omega_cdm + 0.01) + "\n"));
   CHUI_REQUIRE(!accepted("# h: not_a_number\n"));
   CHUI_REQUIRE(!accepted("# h: nan\n"));
+  // The refusal says which convention the density keys use.
+  std::string reason;
+  try {
+    (void)s::parseBoltzmannTransferEpoch("# omega_b: 0.0224\n" + chuiTable(9.0, 0.0), req, bg);
+  } catch (const std::runtime_error& error) {
+    reason = error.what();
+  }
+  CHUI_REQUIRE(reason.find("not Omega h^2") != std::string::npos);
 }
 
 // EXT-RA05-T01: frequency axis Gauss-Legendre channel averages.
