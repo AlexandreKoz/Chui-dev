@@ -777,6 +777,7 @@ add_library(cosmosim_observables STATIC
   src/observables/cmb_secondaries.cpp
   src/observables/radio_transfer.cpp
   src/observables/fits_writer.cpp
+  src/observables/lightcone_product.cpp
   src/observables/observable_pipeline.cpp)
 
 # CHUI-EXT-PHYS-REF-v1 N01-N05 massive-neutrino methods: PM spectral source
