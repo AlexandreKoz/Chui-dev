@@ -1655,3 +1655,14 @@ cell without the scratch term, and raised it after review showed that thin patch
 Consequences: every legal patch is inside the limit (2^3 PLM meets it exactly). A rank over the limit refuses the
 interval on every rank before a stage buffer exists. Stage B no longer reserves a second owner map. No config, restart or
 snapshot schema changes.
+
+## 2026-12-25 — What the MHD communication budget counts
+
+Decision (owner): only MHD and composition traffic counts against `mhd_performance.mhd_comm_budget_mib_per_rank`. The
+composition donor exchange used to count every governed communication lease, so gravity's TreePM arena alone stopped a
+4-rank MHD run with composition at the 64 MiB default. Rejected: keeping the rule and requiring 128 MiB, and releasing
+the arena during the hydro step.
+
+The MHD leases are recognised by owner label. If the governor has pooled live bytes under `<other>`, the whole
+communication class is counted, as before. A new MHD communication label must be added to the list in
+`HydroAmrRuntime`.
