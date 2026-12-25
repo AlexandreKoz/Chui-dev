@@ -122,8 +122,24 @@ void checkRmhdAndRtBhAgnDecks(const std::filesystem::path& config_root) {
 
 }  // namespace
 
+// The cosmological gas decks start with cold, fast-moving gas, whose thermal
+// energy the total-energy update alone cannot resolve (owner's choice of eta).
+// The MHD deck is excluded: MHD requires dual energy off.
+void checkCosmologicalGasDecksUseDualEnergy(const std::filesystem::path& config_root) {
+  for (const char* name : {"cosmo_cube", "cosmo_cube/cube_effective_multiphase_tng_like_v01",
+                           "chui_part2/cosmo_cube_part2", "chui_part3/cosmo_cube_part3",
+                           "chui_final/cosmo_cube_final", "chui_final/cosmo_cube_wss09_experimental_final"}) {
+    const auto frozen =
+        cosmosim::core::loadFrozenConfigFromFile(config_root / (std::string(name) + ".param.txt"));
+    assert(frozen.config.numerics.hydro_dual_energy ==
+           cosmosim::core::HydroDualEnergyConfigMode::kThermalFraction);
+    assert(frozen.config.numerics.hydro_dual_energy_eta == 1.0e-2);
+  }
+}
+
 int main() {
   const std::filesystem::path source_dir = COSMOSIM_SOURCE_DIR;
+  checkCosmologicalGasDecksUseDualEnergy(source_dir / "configs");
   checkArepoComparisonDeck(source_dir / "configs/chui_firstlight_32_smoke.param.txt", 15.0);
   checkArepoComparisonDeck(source_dir / "configs/treepm_evolved_snapshot_fast.param.txt", 15.0);
   checkArepoComparisonDeck(
