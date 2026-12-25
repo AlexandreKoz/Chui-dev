@@ -728,6 +728,24 @@ observable pipeline (`observables.enabled`), never into snapshots:
 All files are written to `*.partial` and renamed on success. UVH5 / Measurement Set are not
 written (adapter not implemented).
 
+## Evolving lightcone products (order D5, EXP-S03-b)
+
+No science-snapshot or restart schema version changes. With `lightcone.enabled` the run directory holds:
+
+* `<stem>_lightcone_shells/shell_step<N>.fits`: one file per accepted step inside `max_redshift`, BITPIX −64,
+  axes `[TAN_E1, TAN_E2, PLANE]`. Planes: Compton-y, electron optical depth, kSZ screened by the electrons of
+  this shell only, dispersion measure in m⁻². `AEMITMIN`/`AEMITMAX` give the emission scale factors.
+* `<stem>_lightcone_manifest.txt` (`chui_lightcone_manifest_v1`): `config_hash`, `observer_scale_factor`, and one
+  `shell = <step> <a_begin> <a_end> <sha256> <file>` row per shell, replaced atomically after each shell.
+* When the run reaches `numerics.a_end`: `<stem>_lightcone_{compton_y,tau_e,ksz_dt_over_t,dispersion_measure}.fits`
+  (the sum of the shells; kSZ is screened by all nearer shells) and `<stem>_lightcone_summary.txt`
+  (`chui_lightcone_summary_v1`, with the replication and missing-mode metadata).
+
+Resume: a restart must use the same configuration and run directory. Shells later than the restored step are
+removed; the run is refused if the remaining shells do not reach the restored scale factor, if a shell does not
+match its SHA-256, or if the manifest belongs to another configuration. The previous state needed for time
+interpolation is rebuilt from the restored state, so the restart format is unchanged.
+
 ## Radiation science moments (continuation v02, F04; NOT_RUN)
 
 Every science snapshot of an RT-enabled run carries `/Radiation/Moments` (`science_schema =
