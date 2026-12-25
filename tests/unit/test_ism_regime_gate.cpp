@@ -1,6 +1,4 @@
 // I01 single ISM-regime authority fixture.
-// NOT COMPILED OR RUN in this handoff (the owner reserves build/test stages).
-//
 // v10 §4.3: the effective-EOS closure (pressure, signal speed, relaxation)
 // and resolved thermochemistry must never act on the same gas. With an
 // enabled composition sidecar the per-row ISM regime tag is the single
@@ -13,9 +11,11 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 
 #include "../support/amr_test_domain.hpp"
+#include "cosmosim/amr/amr_ghost_fill.hpp"
 #include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
@@ -292,10 +292,121 @@ void checkMixedDonorGhostIgnoresChildPosition() {
   }
 }
 
+// Filler contract on the same hierarchy. `remote` hands the fine donors over as
+// sparse MPI cells carrying the owner's tag; `unknown_tag` strips that tag.
+[[nodiscard]] std::vector<h::HydroGhostClosure> coarseGhostClosure(
+    core::SimulationState state, const h::HydroThermodynamicClosure& closure, bool remote,
+    bool unknown_tag, std::size_t& face_slot) {
+  namespace a = cosmosim::amr;
+  const auto patches = a::buildProductionAmrPatchDescriptors(state);
+  a::AmrHydroGeometryOptions coarse_options;
+  coarse_options.boundary_classes[1] = a::AmrHydroBoundaryClass::kCoarseFine;
+  a::AmrHydroGeometryOptions fine_options;
+  fine_options.boundary_classes[0] = a::AmrHydroBoundaryClass::kCoarseFine;
+  auto coarse = a::buildAmrHydroPatchGeometry(state, patches[0], coarse_options);
+  auto fine = a::buildAmrHydroPatchGeometry(state, patches[1], fine_options);
+  auto coarse_soa = a::loadAmrHydroConservedState(state, coarse, k_gamma);
+  auto fine_soa = a::loadAmrHydroConservedState(state, fine, k_gamma);
+  const std::span<const std::uint8_t> tags(state.gas_composition.ism_regime_tag);
+  const h::HydroSourceContext context{.update = {}, .thermodynamic_closure = &closure};
+  std::vector<h::HydroGhostClosure> records(coarse.geometry.ghost_cells.size());
+  std::vector<a::AmrHydroGhostFillPatch> views{{.geometry = &coarse, .conserved = &coarse_soa}};
+  views[0].ghost_closure = records;
+  views[0].ism_regime_tag_by_row = tags;
+  views[0].closure_context = &context;
+  std::vector<a::AmrHydroSparseRemoteCell> cells;
+  std::vector<a::AmrHydroSparseGhostSource> sources;
+  if (remote) {
+    for (std::size_t cell = 0; cell < k_fine; ++cell) {
+      const std::uint32_t row = fine.real_cells[cell].local_cell_row;
+      cells.push_back({.patch_local_cell = static_cast<std::uint32_t>(cell),
+                       .gas_cell_id = state.gas_cells.gas_cell_id[row],
+                       .conserved = fine_soa.loadCell(cell),
+                       .internal_energy_code = state.gas_cells.internal_energy_code[row],
+                       .ism_regime_tag = unknown_tag ? a::k_amr_remote_ism_regime_tag_unknown : tags[row]});
+    }
+    sources.push_back({.patch = &patches[1], .owner_rank = 1, .cells = cells});
+  } else {
+    views.push_back({.geometry = &fine, .conserved = &fine_soa});
+    views[1].requires_ghost_fill = false;
+    views[1].ism_regime_tag_by_row = tags;
+  }
+  (void)a::fillAmrHydroGhostCells(views, sources, k_gamma);
+  for (const auto& ghost : coarse.geometry.ghost_cells) {
+    if (ghost.owner_real_cell == 1U && ghost.axis == h::HydroFaceAxis::kX &&
+        ghost.side == h::HydroFaceSide::kUpper && ghost.transverse_axis > 2U) {
+      face_slot = ghost.ghost_slot;
+      break;
+    }
+  }
+  return records;
+}
+
+// The mixed ghost carries the mean of its donors' own pressures; a ghost with
+// agreeing donors only carries their gate.
+void checkMixedDonorAverage() {
+  const StubEffectiveClosure closure;
+  std::size_t slot = 0U;
+  // Three of the eight donors effective (stub EOS: 4x ideal), u = 4, rho = 1.
+  const auto mixed_state = mixedDonorState({0U, 3U, 11U});
+  const auto mixed = coarseGhostClosure(mixed_state, closure, false, false, slot);
+  const double ideal = (k_gamma - 1.0) * 4.0;
+  const double expected = ideal * (5.0 + 3.0 * 4.0) / 8.0;
+  assert(std::abs(mixed[slot].pressure_comoving - expected) <= 1.0e-13 * expected);
+  assert(std::abs(mixed[slot].signal_speed_squared_code - k_gamma * expected) <= 1.0e-13 * expected);
+  assert(mixed[slot].uses_effective_ism && !mixed[slot].imported_donor);
+
+  const auto imported = coarseGhostClosure(mixed_state, closure, true, false, slot);
+  assert(imported[slot].imported_donor);
+  assert(imported[slot].pressure_comoving == mixed[slot].pressure_comoving);
+  assert(imported[slot].signal_speed_squared_code == mixed[slot].signal_speed_squared_code);
+
+  const auto resolved = coarseGhostClosure(mixedDonorState({}), closure, false, false, slot);
+  assert(resolved[slot].gate == 0U && resolved[slot].pressure_comoving == 0.0);
+  const auto effective =
+      coarseGhostClosure(mixedDonorState({0U, 1U, 2U, 3U, 8U, 9U, 10U, 11U}), closure, false, false, slot);
+  assert(effective[slot].gate == 1U && effective[slot].pressure_comoving == 0.0);
+
+  bool refused = false;
+  try {
+    (void)coarseGhostClosure(mixed_state, closure, true, true, slot);
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  assert(refused);
+}
+
+// The production sweep uses the record (mixed ghosts counted, no owner proxy),
+// stays conservative through reflux, and admits the records before allocating.
+void checkMixedDonorSweep() {
+  const StubEffectiveClosure closure;
+  auto state = mixedDonorState({0U, 3U, 11U});
+  const auto mass = [](const core::SimulationState& s) {
+    double total = 0.0;
+    for (std::size_t r = 0; r < k_coarse + k_fine; ++r) {
+      total += s.gas_cells.density_code[r] * (r < k_coarse ? 0.125 : 0.015625);
+    }
+    return total;
+  };
+  const double mass_before = mass(state);
+  const auto diagnostics = advanceMixedDonors(state, closure);
+  assert(diagnostics.ism_regime_gate_mixed_ghosts > 0U);
+  assert(diagnostics.reflux.complete_register_count > 0U);
+  assert(std::abs(mass(state) - mass_before) <= 1.0e-12 * mass_before);
+  auto uniform = mixedDonorState({});
+  assert(advanceMixedDonors(uniform, closure).ism_regime_gate_mixed_ghosts == 0U);
+
+  namespace a = cosmosim::amr;
+  assert(a::amrPreparedGhostWorkspaceBytes(2U, 12U, false, true) >=
+         a::amrPreparedGhostWorkspaceBytes(2U, 12U, false, false) + 12U * sizeof(h::HydroGhostClosure));
+}
+
 }  // namespace
 
 int main() {
   checkMixedDonorGhostIgnoresChildPosition();
+  checkMixedDonorAverage();
+  checkMixedDonorSweep();
   checkGateHelpers();
   checkRefreshAgreesWithGate();
   checkSolverHonoursGate();
