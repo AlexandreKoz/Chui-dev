@@ -251,6 +251,58 @@ void testAmrBoundaryPayloadCarriesDepthAndCanonicalMetalMass() {
   assert(refused);
 }
 
+// Offsets on the wire are x-fastest lattice positions whatever the dense-row
+// order; this patch stores its 2x2x2 cells z-fastest.
+void testAmrBoundaryPayloadFollowsLatticeNotRowOrder() {
+  cosmosim::core::SimulationState state;
+  state.resizeCells(8U);
+  state.resizePatches(1U);
+  state.patches.patch_id[0] = 91U;
+  state.patches.extent_x_comoving[0] = 1.0;
+  state.patches.extent_y_comoving[0] = 1.0;
+  state.patches.extent_z_comoving[0] = 1.0;
+  state.patches.cell_dim_x[0] = 2U;
+  state.patches.cell_dim_y[0] = 2U;
+  state.patches.cell_dim_z[0] = 2U;
+  state.patches.cell_count[0] = 8U;
+  std::vector<cosmosim::core::GasCellIdentityRecord> identities;
+  for (std::uint32_t row = 0U; row < 8U; ++row) {
+    const std::uint32_t i = row / 4U;
+    const std::uint32_t j = (row / 2U) % 2U;
+    const std::uint32_t k = row % 2U;
+    state.cells.patch_index[row] = 0U;
+    state.cells.center_x_comoving[row] = 0.25 + 0.5 * i;
+    state.cells.center_y_comoving[row] = 0.25 + 0.5 * j;
+    state.cells.center_z_comoving[row] = 0.25 + 0.5 * k;
+    state.cells.mass_code[row] = 1.0;
+    state.gas_cells.gas_cell_id[row] = 500U + i + 2U * (j + 2U * k);
+    state.gas_cells.density_code[row] = 1.0;
+    state.gas_cells.pressure_code[row] = 1.0;
+    state.gas_cells.internal_energy_code[row] = 1.0;
+    state.gas_cells.temperature_code[row] = 1.0;
+    state.gas_cells.sound_speed_code[row] = 1.0;
+    identities.push_back(cosmosim::core::GasCellIdentityRecord{
+        .gas_cell_id = state.gas_cells.gas_cell_id[row],
+        .parent_particle_id = std::nullopt,
+        .owning_patch_id = 91U,
+        .local_cell_row = row});
+  }
+  state.gas_cell_identity.assign(std::move(identities));
+
+  cosmosim::parallel::AmrPatchBoundaryCellRequest request;
+  request.patch_id = 91U;
+  request.boundary_face_mask = static_cast<std::uint8_t>(cosmosim::parallel::AmrPatchBoundaryFace::kXLower);
+  request.boundary_face_depths[0] = 1U;
+  std::vector<cosmosim::parallel::AmrPatchCellPayloadRecord> payload;
+  cosmosim::workflows::internal::fillMigrationAmrPatchBoundaryCellPayloadChunk(
+      state, 0, std::span<const cosmosim::parallel::AmrPatchBoundaryCellRequest>(&request, 1U), 0U, 8U, payload);
+  assert(payload.size() == 4U);
+  for (const auto& record : payload) {
+    assert(record.local_cell_offset % 2U == 0U);
+    assert(record.gas_cell_id == 500U + record.local_cell_offset);
+  }
+}
+
 void testAmrMigrationWireCarriesPendingSynchronizationState() {
   cosmosim::core::AmrPatchMigrationRecord record;
   record.patch.patch_id = 501U;
@@ -474,6 +526,7 @@ int main() {
   testTruncatedAndFragmentPacketsFailClosed();
   testPacketCapacityIsIndependentOfLogicalTraffic();
   testAmrBoundaryPayloadCarriesDepthAndCanonicalMetalMass();
+  testAmrBoundaryPayloadFollowsLatticeNotRowOrder();
   testAmrMigrationWireCarriesPendingSynchronizationState();
   return 0;
 }
