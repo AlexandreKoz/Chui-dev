@@ -49,7 +49,19 @@ PrimordialCompositionPolicy primordialPolicyFromConfig(const core::PhysicsConfig
   return PrimordialCompositionPolicy{.helium_mass_fraction = physics.chemistry_primordial_helium_mass_fraction};
 }
 
-bool ensureGasCompositionInitialized(core::SimulationState& state, const core::PhysicsConfig& physics) {
+GasCompositionInitialization prepareGasCompositionInitialization(
+    const core::SimulationState& state, const core::PhysicsConfig& physics, core::MemoryGovernor* governor) {
+  GasCompositionInitialization result;
+  result.initialized =
+      ensureGasCompositionInitialized(const_cast<core::SimulationState&>(state), physics, governor);
+  return result;
+}
+
+void publishGasCompositionInitialization(core::SimulationState&, GasCompositionInitialization&&,
+                                         core::MemoryGovernor*) {}
+
+bool ensureGasCompositionInitialized(core::SimulationState& state, const core::PhysicsConfig& physics,
+                                     core::MemoryGovernor*) {
   if (!part2ThermochemistrySelected(physics)) {
     if (state.gas_composition.enabled()) {
       throw std::runtime_error(
