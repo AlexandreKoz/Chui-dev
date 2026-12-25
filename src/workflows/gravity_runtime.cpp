@@ -763,6 +763,9 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_has_long_range_field = snapshot.has_long_range_field;
     m_last_committed_field_version = snapshot.committed_field_version;
     discardRejectedAttempt();
+    // The rejected attempt may have overwritten the mesh of the last accepted
+    // state. The next solve rebuilds it, even where cadence says reuse.
+    m_rebuild_long_range_mesh = true;
   }
 
  private:
@@ -2529,6 +2532,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
           "certified its restart state");
     }
     gravity::TreePmProfileEvent tree_pm_profile;
+    // A rebuild repeats the reused field's build (same version, scale factor and
+    // sources), so it is not a cadence refresh and counts as the planned reuse.
+    const bool solve_long_range_mesh = decision.refresh_long_range_field ||
+        (m_rebuild_long_range_mesh && !m_tree_pm_options.short_range_only);
     m_tree_pm_coordinator.solveActiveSetWithPmCadence(
         source_snapshot.pos_x_comoving,
         source_snapshot.pos_y_comoving,
@@ -2536,12 +2543,12 @@ class GravityRuntimeImpl final : public GravityRuntime {
         source_snapshot.mass_code,
         accumulator,
         m_tree_pm_options,
-        decision.refresh_long_range_field,
+        solve_long_range_mesh,
         &tree_pm_profile,
         &m_last_tree_pm_diagnostics,
         softening_view);
-    const std::uint64_t expected_pm_solve_count =
-        decision.refresh_long_range_field ? 1U : 0U;
+    const std::uint64_t expected_pm_solve_count = solve_long_range_mesh ? 1U : 0U;
+    if (solve_long_range_mesh) m_rebuild_long_range_mesh = false;
     if (m_last_tree_pm_diagnostics.pm_solve_count != expected_pm_solve_count ||
         m_last_tree_pm_diagnostics.pm_reuse_count !=
             (m_tree_pm_options.short_range_only ? 0U : 1U - expected_pm_solve_count)) {
@@ -4284,6 +4291,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
   gravity::TreePmDiagnostics m_last_tree_pm_diagnostics{};
   parallel::DecompositionRuntimeMeasurements m_last_decomposition_measurements{};
   bool m_has_long_range_field = false;
+  bool m_rebuild_long_range_mesh = false;
   std::uint64_t m_last_committed_field_version = 0;
   std::uint64_t m_long_range_refresh_count = 0;
   std::uint64_t m_long_range_reuse_count = 0;
