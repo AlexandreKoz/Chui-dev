@@ -482,7 +482,13 @@ EffectiveMultiphaseEosConfig makeEffectiveMultiphaseEosConfig(
 CoolingRateProvider makeEffectiveIsmReferenceCoolingProvider(
     const core::PhysicsConfig& physics_config) {
   CoolingModelConfig config;
-  config.uv_background_model = physics_config.uv_background_model;
+  // A tabulated UV background gives per-ion rates that this z = 0 hot-phase
+  // reference cannot use. It applies no UV heating then (owner's choice); the
+  // thermochemistry source still applies the table to the gas.
+  config.uv_background_model =
+      physics_config.uv_background_model == core::UvBackgroundModel::kTreecoolTable
+          ? core::UvBackgroundModel::kNone
+          : physics_config.uv_background_model;
   config.self_shielding_model = physics_config.self_shielding_model;
   config.temperature_floor_k = physics_config.temperature_floor_k;
   config.enable_metal_line_cooling = false;

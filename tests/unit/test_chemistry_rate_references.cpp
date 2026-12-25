@@ -103,6 +103,12 @@ void testGloverAbel2008Reaction9() {
   }
   // Cold gas: no underflow to NaN.
   CHUI_REQUIRE(std::isfinite(rates::collisionalDissociationH2ByH(10.0, 1.0, 1.0, 0.0, 0.0)));
+  // Hot gas: the eq. 17 critical density underflows to zero above about 5e6 K.
+  // The eq. 13 weight then takes its limit of 1, the LTE rate.
+  for (const double t : {5.2e6, 1.0e7, 1.0e8, 1.0e9}) {
+    CHUI_REQUIRE(near(rates::collisionalDissociationH2ByH(t, 3.0e-3, 0.9, 0.0, 0.08),
+                      rates::collisionalDissociationH2ByHLte(t), 1.0e-12));
+  }
   // R16 is present in the manifest and balanced.
   bool found = false;
   for (const auto& r : hybridLightNetworkManifest().reactions) found = found || r.id == "R16";
