@@ -1323,6 +1323,13 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         throw std::runtime_error("RadiationRuntime: GLOBAL photon/ionization exchange does not close (residual " +
                                  std::to_string(report.photon_event_residual) + "); nothing committed");
       }
+      // Without recombination net equals gross, so the committed lanes keep
+      // meeting the same 1e-9 gate against absorbed photons as before C3.
+      if (!joint && global[kPhotons] > 0.0 &&
+          !(std::abs(global[kNet] - global[kPhotons]) <= 1.0e-9 * global[kPhotons])) {
+        throw std::runtime_error("RadiationRuntime: GLOBAL committed ionization does not match absorbed photons; "
+                                 "nothing committed");
+      }
       // Species stoichiometry: the committed composition change must equal
       // gross photo-events minus recombinations. Applies with no light too.
       const double mismatch = std::abs(global[kNet] - (global[kEvents] - global[kRecombinations]));
