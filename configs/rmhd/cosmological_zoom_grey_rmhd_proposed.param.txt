@@ -2,8 +2,9 @@
 # NOT QUALIFIED). Full speed of light only: the cosmological reduced-speed-
 # of-light equation is not derived (RT companion 4) and is refused.
 # REQUIRED BEFORE A RUN (not bundled):
-#  * zoom initial conditions (ic_file, GADGET/AREPO bridge metadata) and the
-#    zoom region file, chosen by the qualification campaign;
+#  * zoom initial conditions (ic_file) with mode.ic_convention and its unit and
+#    frame metadata (the deck is refused until they are declared) and the zoom
+#    region file, chosen by the qualification campaign;
 #  * cosmological magnetic seed (mhd_io.initial_field_*), comoving B_c = a^2 B.
 # Grey constant opacity is a REFERENCE model; it is not an astrophysical
 # cosmological opacity and this deck is for coupling/persistence exercises
@@ -39,3 +40,9 @@ rt_rmhd_coupling = ideal_reference
 
 [mhd]
 enabled = true
+
+[numerics]
+# MHD admission requires the global-step transaction to own retries. A rejected
+# step of a gas run still stops with an explicit error until gas rollback exists,
+# and the transaction copies the full state every step.
+global_step_max_retries = 1

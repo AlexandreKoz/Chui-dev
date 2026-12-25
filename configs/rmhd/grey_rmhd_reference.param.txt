@@ -4,8 +4,12 @@
 # Purpose: R10 radiation-modified magnetosonic wave / magnetized thermal
 # relaxation / radiation-pressure acceleration on magnetized gas
 # (docs/architecture/chui_rmhd_integration_specification_v01.md section 12).
-# No dataset is required. Radiative cooling is owned by the RT exchange, so
-# thermochemistry cooling is disabled (single radiative-cooling authority).
+# Radiative cooling is owned by the RT exchange, so thermochemistry cooling is
+# disabled (single radiative-cooling authority).
+# REQUIRED BEFORE A RUN (not bundled): 3D initial conditions (the built-in
+# generated gas is a single row of cells, too thin for MHD reconstruction) and a
+# magnetic seed (mhd_io.initial_field_*). The deck is admitted, then stops at
+# the missing seed.
 schema_version = 1
 
 [mode]
@@ -29,6 +33,10 @@ rt_rmhd_coupling = ideal_reference
 enabled = true
 
 [numerics]
+# MHD admission requires the global-step transaction to own retries. A rejected
+# step of a gas run still stops with an explicit error until gas rollback exists,
+# and the transaction copies the full state every step.
+global_step_max_retries = 1
 # Isolated/open gravity has no periodic assignment window (docs/configuration.md,
 # "Migration note (isolated/open window deconvolution)").
 treepm_enable_window_deconvolution = false
