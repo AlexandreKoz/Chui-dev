@@ -75,3 +75,7 @@ A separate gate set for `entropy_v1`, containing these tests, is required before
 
 1. Find where the 1e-4 energy deficit comes from: run the failing case with gravity off, with expansion off, and at
    two resolutions. If it does not shrink with resolution, or one source term causes it, stop and show the owner.
+
+Result (2026-12-25): gravity off and expansion off do not change the error. The worst deficit grows from 16 to 32
+to 64 cells per side (1.4e-6, 4.5e-6, 3.6e-5 of E at equal time), so the condition's stop rule applies and solver work
+waits for the owner. The finer initial conditions also add small-scale structure; a fixed-field test was not run.
