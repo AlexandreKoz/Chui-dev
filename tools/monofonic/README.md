@@ -32,9 +32,15 @@ temperature and both monofonIC configs under `/InitialConditionSource`.
 - Cosmology, box size and start epoch (`a_begin = 0.04`, z = 24) come from the deck.
 - 64^3 gas cells and 64^3 dark-matter particles by default (`--grid`), seed 12345 (`--seed`).
 - Gas: one cell per lattice site, density and velocity from monofonIC's Eulerian grid fields.
-- Dark matter: second-order LPT particles from the same random field.
+- Dark matter: second-order LPT particles from the same random field, on a lattice staggered by half a cell from
+  the gas cell centres.
 - Radiation and neutrino mass are off, matching CHUI's flat matter-plus-Lambda background.
 - Eisenstein-Hu transfer function. Gas starts by following the dark matter, with no separate baryon
   fluctuations and no relative velocity.
 - Uniform gas temperature of 12 K (`--temperature`), a textbook estimate of adiabatic cooling after
   decoupling. monofonIC provides none. Neutral gas, mean molecular weight 1.22.
+
+## Checking the placement
+
+`tests/python/test_monofonic_ics.py` also runs monofonIC itself when `CHUI_MONOFONIC` (the executable) and
+`CHUI_MONOFONIC_SOURCE` (its checkout) are set, and checks that gas and dark-matter fields have no relative shift.

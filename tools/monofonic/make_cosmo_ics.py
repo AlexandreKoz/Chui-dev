@@ -119,10 +119,14 @@ def combine(deck: dict[str, float], dm_path: Path, gas_path: Path, output_path: 
     spacing = box_kpc / grid
 
     with h5py.File(dm_path, "r") as dm:
-        # monofonIC positions are in Mpc/h. Its unperturbed lattice starts at 0;
-        # shift by half a cell so that gas cells and particles share centres.
-        dm_position = np.mod(dm["PartType1/Coordinates"][()] * (1000.0 / h) + 0.5 * spacing, box_kpc)
-        dm_velocity = dm["PartType1/Velocities"][()]
+        # The gas fields are sampled on the points i * spacing. monofonIC writes the
+        # particles on those points as PartType1 and a second set, displaced by the
+        # same fields, half a cell away as PartType0. Use the second set: particles
+        # on gas cell centres would give gravity pairs at zero separation. Cell
+        # centres are at (i + 1/2) * spacing here, so both move by half a cell.
+        # monofonIC positions are in Mpc/h.
+        dm_position = np.mod(dm["PartType0/Coordinates"][()] * (1000.0 / h) + 0.5 * spacing, box_kpc)
+        dm_velocity = dm["PartType0/Velocities"][()]
     if len(dm_position) != cells:
         raise ValueError(f"expected {cells} dark-matter particles, got {len(dm_position)}")
 
