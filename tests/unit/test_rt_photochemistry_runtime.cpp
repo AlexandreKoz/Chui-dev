@@ -271,6 +271,15 @@ void testJointRecombinationLedger() {
   const r::RadiationIntervalReport plain = rt.advanceInterval(state, in);
   CHUI_REQUIRE(plain.photo_recombinations_count == 0.0 && plain.photo_recombination_emission_erg == 0.0);
   checkStoichiometry(plain);
+  // Dark without recombination: nothing happens, so the residual stays finite.
+  for (const bool ionized : {false, true}) {
+    core::SimulationState quiet = makeState();
+    if (ionized) ionize(quiet);
+    r::allocateRadiationState(quiet, rt.settings().spectrum, 1.0, 1.0, 0U);
+    const r::RadiationIntervalReport none = rt.advanceInterval(quiet, in);
+    CHUI_REQUIRE(none.photo_events_count == 0.0 && none.photo_recombinations_count == 0.0);
+    CHUI_REQUIRE(none.photo_species_residual == 0.0);
+  }
 }
 
 }  // namespace

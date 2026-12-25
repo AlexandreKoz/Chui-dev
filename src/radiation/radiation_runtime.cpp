@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/physics/source_transaction.hpp"
@@ -886,15 +887,19 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   auto guarded = [&](const char* phase, const auto& work) -> bool {
     bool ok = false;
     std::string error;
+    std::exception_ptr failure;
     try {
       ok = work();
       // After the work: the work may itself contain collectives, which every
       // rank must still enter.
       physics::bhMaybeInjectCollectiveFault(phase, rank);
     } catch (const std::exception& e) {
+      failure = std::current_exception();
       error = e.what();
       if (error.empty()) error = "unspecified exception";
     }
+    // A communicator fault is terminal: rethrow it unchanged, with no vote.
+    core::rethrowTerminalCommunicatorFault(failure);
     std::uint64_t verdict = !error.empty() ? 2U : (ok ? 0U : 1U);
     if (distributed) verdict = mpi->allreduceMaxUint64(verdict);
     if (verdict == 2U) {
@@ -1336,8 +1341,10 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       const double allowed = RadiationIntervalReport::k_species_ledger_gate *
               (global[kEvents] + global[kRecombinations]) +
           64.0 * std::numeric_limits<double>::epsilon() * global[kAbsorbers];
-      report.photo_species_residual =
-          mismatch / std::max(global[kEvents] + global[kRecombinations], 1.0e-300);
+      // With no events there is nothing to be relative to (the absolute gate
+      // below still applies), so the residual is reported as zero.
+      const double reactions = global[kEvents] + global[kRecombinations];
+      report.photo_species_residual = reactions > 0.0 ? mismatch / reactions : 0.0;
       if (!(mismatch <= allowed)) {
         throw std::runtime_error("RadiationRuntime: GLOBAL species change does not match photo-events minus "
                                  "recombinations (residual " + std::to_string(report.photo_species_residual) +
