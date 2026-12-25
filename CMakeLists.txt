@@ -1190,6 +1190,18 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_distributed_rays_mpi_np${chui_rays_np}
         PROPERTIES LABELS "extended_physics;mpi;distributed;integration")
     endforeach()
+    # D5 (EXP-S03-b): evolving lightcone, ranks, retry and restart.
+    add_executable(test_integration_lightcone_mpi tests/integration/test_lightcone_mpi.cpp)
+    target_include_directories(test_integration_lightcone_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_lightcone_mpi PRIVATE cosmosim_all)
+    foreach(chui_lightcone_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_lightcone_mpi_np${chui_lightcone_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_lightcone_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_lightcone_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_lightcone_mpi_np${chui_lightcone_np}
+        PROPERTIES LABELS "extended_physics;mpi;distributed;integration;restart" RUN_SERIAL TRUE TIMEOUT 1800)
+    endforeach()
     # Continuation v02 (F01): distributed RT halo/reflux equivalence (NOT RUN).
     add_executable(test_integration_rt_distributed_halo_mpi tests/integration/test_rt_distributed_halo_mpi.cpp)
     target_include_directories(test_integration_rt_distributed_halo_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
