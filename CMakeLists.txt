@@ -1403,6 +1403,26 @@ if(COSMOSIM_ENABLE_TESTS)
     cosmosim_mark_runtime_truth_test(
       integration_reference_workflow_distributed_hydro_mpi_two_rank
       mpi distributed restart hydro gas workflow conservation integration)
+
+    # Rank-boundary ghosts for patches whose rows are not in lattice order. The
+    # 1-rank run writes the reference the 2- and 4-rank runs compare against.
+    add_executable(test_integration_amr_ghost_row_order_mpi
+      tests/integration/test_amr_ghost_row_order_mpi.cpp)
+    target_link_libraries(test_integration_amr_ghost_row_order_mpi PRIVATE cosmosim_all)
+    foreach(cosmosim_row_order_ranks IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_amr_ghost_row_order_mpi_np${cosmosim_row_order_ranks}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_row_order_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_ghost_row_order_mpi>
+                ${CMAKE_CURRENT_BINARY_DIR}/amr_ghost_row_order_reference.bin ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_amr_ghost_row_order_mpi_np${cosmosim_row_order_ranks}
+        PROPERTIES PROCESSORS ${cosmosim_row_order_ranks} TIMEOUT 300
+                   LABELS "mpi;distributed;amr;hydro;integration")
+    endforeach()
+    set_tests_properties(integration_amr_ghost_row_order_mpi_np1
+      PROPERTIES FIXTURES_SETUP amr_ghost_row_order_reference)
+    set_tests_properties(integration_amr_ghost_row_order_mpi_np2 integration_amr_ghost_row_order_mpi_np4
+      PROPERTIES FIXTURES_REQUIRED amr_ghost_row_order_reference)
   endif()
 
   add_executable(test_unit_simulation_state tests/unit/test_simulation_state.cpp)
