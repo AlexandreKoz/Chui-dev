@@ -55,6 +55,30 @@ void testSidecarPrepareIsSideEffectFree() {
   CHUI_REQUIRE(s.sidecars.find("fresh")->payload[0] == std::byte{5U});
 }
 
+// RBA-F06: blocks that must appear together. Two new modules cannot be
+// published one by one (the second publish terminates), so they are prepared
+// and published as one group; a discarded group leaves the registry untouched.
+void testSidecarGroupPublication() {
+  c::SimulationState s;
+  s.sidecars.upsert(blockNamed("existing", 1U));
+  { auto discarded = s.sidecars.prepareGroup({blockNamed("a", 2U), blockNamed("existing", 2U)}); }
+  CHUI_REQUIRE(s.sidecars.size() == 1U && s.sidecars.find("existing")->payload[0] == std::byte{1U});
+  auto group = s.sidecars.prepareGroup({blockNamed("a", 2U), blockNamed("existing", 3U), blockNamed("b", 4U)});
+  CHUI_REQUIRE(group.valid() && s.sidecars.find("a") == nullptr);
+  s.sidecars.publish(group);
+  CHUI_REQUIRE(!group.valid() && s.sidecars.size() == 3U);
+  CHUI_REQUIRE(s.sidecars.find("a")->payload[0] == std::byte{2U});
+  CHUI_REQUIRE(s.sidecars.find("existing")->payload[0] == std::byte{3U});
+  CHUI_REQUIRE(s.sidecars.find("b")->payload[0] == std::byte{4U});
+  bool refused = false;
+  try {
+    (void)s.sidecars.prepareGroup({blockNamed("c", 1U), blockNamed("c", 2U)});
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused && s.sidecars.size() == 3U);
+}
+
 // E02: an injected local failure inside a collective stage is agreed and
 // rethrown as BhCollectiveFailure at the same protocol point; the stage body
 // never runs, so nothing is published.
@@ -329,6 +353,7 @@ void testF07PeriodicWrap() {
 
 int main() {
   testSidecarPrepareIsSideEffectFree();
+  testSidecarGroupPublication();
   testCollectiveStageFaultInjection();
   testBhBuildBlockStagedPopulation();
   testMadauSlimFit();

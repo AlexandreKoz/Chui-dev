@@ -719,6 +719,32 @@ class ModuleSidecarRegistry {
     BlockMap::node_type m_node;   // new module: inserted as a node
     BlockMap m_replacement;       // new module: private pre-sized table
   };
+  // Several blocks that must become visible together (RBA-F06). Two blocks
+  // prepared one by one for modules not yet present each size their private
+  // table for size()+1, so the second publish() cannot follow the first.
+  // prepareGroup() performs every fallible step for all of them; publish()
+  // then installs all with no allocation, validation or throw. Same rules as
+  // PreparedBlock otherwise. Module names in one group must be distinct.
+  class PreparedGroup {
+   public:
+    PreparedGroup() = default;
+    PreparedGroup(PreparedGroup&&) noexcept = default;
+    PreparedGroup& operator=(PreparedGroup&&) noexcept = default;
+    PreparedGroup(const PreparedGroup&) = delete;
+    PreparedGroup& operator=(const PreparedGroup&) = delete;
+    [[nodiscard]] bool valid() const noexcept { return m_owner != nullptr; }
+
+   private:
+    friend class ModuleSidecarRegistry;
+    const ModuleSidecarRegistry* m_owner = nullptr;
+    std::size_t m_size_at_prepare = 0U;
+    std::vector<ModuleSidecarBlock> m_existing;  // swapped into their slots
+    std::vector<BlockMap::node_type> m_nodes;    // inserted as new nodes
+    BlockMap m_replacement;                      // private table sized for size()+new
+  };
+  [[nodiscard]] PreparedGroup prepareGroup(std::vector<ModuleSidecarBlock> blocks);
+  void publish(PreparedGroup& prepared) noexcept;
+
   // Legacy entry: structure allocations are charged to the caller's active
   // StructuralGrowthLimit, if any, and are otherwise unbounded.
   [[nodiscard]] PreparedBlock prepare(ModuleSidecarBlock block);

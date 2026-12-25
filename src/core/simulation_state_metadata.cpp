@@ -373,9 +373,9 @@ namespace {
 // than the live table (so publication never shrinks the structure measure)
 // and enough for one more element at the maximum load factor.
 template <class Map>
-[[nodiscard]] std::size_t replacementBucketRequest(const Map& live) noexcept {
+[[nodiscard]] std::size_t replacementBucketRequest(const Map& live, std::size_t added = 1U) noexcept {
   const double load = std::max(static_cast<double>(live.max_load_factor()), 1.0e-3);
-  const auto needed = static_cast<std::size_t>(std::ceil(static_cast<double>(live.size() + 1U) / load));
+  const auto needed = static_cast<std::size_t>(std::ceil(static_cast<double>(live.size() + added) / load));
   return std::max(live.bucket_count(), needed);
 }
 }  // namespace
@@ -483,6 +483,64 @@ void ModuleSidecarRegistry::publish(PreparedBlock& prepared) noexcept {
     if (replacement.bucket_count() != buckets) std::terminate();
     // The old (now empty) live table moves into the prepared block and its
     // bucket array is freed when the prepared block is destroyed.
+    m_sidecars.swap(replacement);
+  }
+  prepared.m_owner = nullptr;
+}
+
+ModuleSidecarRegistry::PreparedGroup ModuleSidecarRegistry::prepareGroup(std::vector<ModuleSidecarBlock> blocks) {
+  std::size_t added = 0U;
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    validateModuleSidecarBlock(blocks[i]);
+    for (std::size_t j = 0; j < i; ++j) {
+      if (blocks[j].module_name == blocks[i].module_name) {
+        throw std::invalid_argument("module sidecar group names '" + blocks[i].module_name + "' twice");
+      }
+    }
+    if (m_sidecars.find(std::string_view(blocks[i].module_name)) == m_sidecars.end()) ++added;
+  }
+  PreparedGroup prepared;
+  prepared.m_owner = this;
+  prepared.m_size_at_prepare = m_sidecars.size();
+  prepared.m_existing.reserve(blocks.size() - added);
+  prepared.m_nodes.reserve(added);
+  if (added > 0U) {
+    prepared.m_replacement.max_load_factor(m_sidecars.max_load_factor());
+    prepared.m_replacement.rehash(replacementBucketRequest(m_sidecars, added));
+  }
+  for (ModuleSidecarBlock& block : blocks) {
+    if (m_sidecars.find(std::string_view(block.module_name)) != m_sidecars.end()) {
+      prepared.m_existing.push_back(std::move(block));
+    } else {
+      Key key(block.module_name.data(), block.module_name.size());
+      const auto staged = prepared.m_replacement.emplace(std::move(key), std::move(block)).first;
+      prepared.m_nodes.push_back(prepared.m_replacement.extract(staged));
+    }
+  }
+  return prepared;
+}
+
+void ModuleSidecarRegistry::publish(PreparedGroup& prepared) noexcept {
+  if (prepared.m_owner != this || prepared.m_size_at_prepare != m_sidecars.size()) std::terminate();
+  // Verify every binding before the first mutation.
+  for (const ModuleSidecarBlock& block : prepared.m_existing) {
+    if (m_sidecars.find(std::string_view(block.module_name)) == m_sidecars.end()) std::terminate();
+  }
+  for (const BlockMap::node_type& node : prepared.m_nodes) {
+    if (node.empty() || m_sidecars.find(std::string_view(node.key())) != m_sidecars.end()) std::terminate();
+  }
+  for (ModuleSidecarBlock& block : prepared.m_existing) {
+    using std::swap;
+    swap(m_sidecars.find(std::string_view(block.module_name))->second, block);
+  }
+  if (!prepared.m_nodes.empty()) {
+    BlockMap& replacement = prepared.m_replacement;
+    const std::size_t buckets = replacement.bucket_count();
+    while (!m_sidecars.empty()) {
+      (void)replacement.insert(m_sidecars.extract(m_sidecars.begin()));
+    }
+    for (BlockMap::node_type& node : prepared.m_nodes) (void)replacement.insert(std::move(node));
+    if (replacement.bucket_count() != buckets) std::terminate();
     m_sidecars.swap(replacement);
   }
   prepared.m_owner = nullptr;
