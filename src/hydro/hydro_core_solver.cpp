@@ -335,7 +335,10 @@ void maybeRecordFluxRegister(
   if (register_face.role == HydroFluxRegisterFaceRole::kNone) {
     return;
   }
-  const HydroConservedState oriented_flux = register_face.coarse_orientation_sign * flux_code;
+  // Reflux applies flux * area * dt / V with time dt, so the register takes the
+  // 1/a of the cell update here, at this (sub)step's own scale factor.
+  const HydroConservedState oriented_flux =
+      (register_face.coarse_orientation_sign / update.scale_factor) * flux_code;
   flux_register_sink->recordFaceFlux(HydroFluxRegisterRecord{
       .role = register_face.role,
       .register_key = register_face.register_key,
