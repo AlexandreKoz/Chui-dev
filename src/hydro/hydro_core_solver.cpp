@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstdlib>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -658,6 +657,10 @@ HydroCoreSolver::HydroCoreSolver(double adiabatic_index, HydroNumericsPolicy num
        m_numerics.dual_energy.thermal_fraction_switch >= 1.0)) {
     throw std::invalid_argument("HydroCoreSolver dual-energy thermal_fraction_switch must be in (0, 1)");
   }
+  if (!(m_numerics.dual_energy.neighbor_energy_switch >= 0.0 &&
+        m_numerics.dual_energy.neighbor_energy_switch < 1.0)) {
+    throw std::invalid_argument("HydroCoreSolver dual-energy neighbor_energy_switch must be in [0, 1)");
+  }
 }
 
 double HydroCoreSolver::adiabaticIndex() const { return m_adiabatic_index; }
@@ -787,7 +790,7 @@ void reserveHydroVector(std::vector<T>& values, std::size_t count) {
   add(plan.ctu_cells, sizeof(std::array<HydroConservedState, 3>));
   add(plan.ctu_ghost_cells, sizeof(std::array<HydroConservedState, 3>));
   add(plan.ctu_ghost_cells, sizeof(std::uint8_t));
-  add(plan.dual_energy_cells, 2U * sizeof(double));
+  add(plan.dual_energy_cells, 3U * sizeof(double));
   return bytes;
 }
 }  // namespace
@@ -844,6 +847,7 @@ std::uint64_t HydroScratchBuffers::prepareForActiveSet(
   reserveHydroVector(ctu_ghost_transverse_axis_mask, plan.ctu_ghost_cells);
   reserveHydroVector(aux_internal_energy_advection, plan.dual_energy_cells);
   reserveHydroVector(aux_velocity_divergence, plan.dual_energy_cells);
+  reserveHydroVector(neighbor_total_energy_max, plan.dual_energy_cells);
   // full_active_faces is a compatibility lane unused by the sparse solver.
   // Its pre-existing capacity is still included in ownedCapacityBytes().
   const std::uint64_t actual = ownedCapacityBytes();
@@ -897,6 +901,7 @@ std::uint64_t HydroScratchBuffers::ownedCapacityBytes() const {
   add(vectorCapacityBytes(ctu_ghost_transverse_axis_mask));
   add(vectorCapacityBytes(aux_internal_energy_advection));
   add(vectorCapacityBytes(aux_velocity_divergence));
+  add(vectorCapacityBytes(neighbor_total_energy_max));
   return total;
 }
 
@@ -1465,7 +1470,7 @@ void HydroCoreSolver::advancePatchActiveSetBatchedWithScratch(
   if (use_dual_energy) {
     scratch.aux_internal_energy_advection.assign(scratch.touched_cells.size(), 0.0);
     scratch.aux_velocity_divergence.assign(scratch.touched_cells.size(), 0.0);
-    scratch.neighbour_total_energy_max.assign(scratch.touched_cells.size(), 0.0);
+    scratch.neighbor_total_energy_max.assign(scratch.touched_cells.size(), 0.0);
   }
 
   const std::size_t real_cell_count = geometry.cellCount() == 0 ? conserved.size() : geometry.cellCount();
@@ -1934,11 +1939,11 @@ void HydroCoreSolver::advancePatchActiveSetBatchedWithScratch(
             (faceNormalVelocity(scratch.left_states[slot], face) +
              faceNormalVelocity(scratch.right_states[slot], face));
         if (face.neighbor_cell < conserved.size()) {
-          scratch.neighbour_total_energy_max[owner_slot] = std::max(scratch.neighbour_total_energy_max[owner_slot],
+          scratch.neighbor_total_energy_max[owner_slot] = std::max(scratch.neighbor_total_energy_max[owner_slot],
               conserved.loadCell(face.neighbor_cell).total_energy_density_comoving);
         }
         if (neighbor_slot != k_invalid_touched_slot) {
-          scratch.neighbour_total_energy_max[neighbor_slot] = std::max(scratch.neighbour_total_energy_max[neighbor_slot],
+          scratch.neighbor_total_energy_max[neighbor_slot] = std::max(scratch.neighbor_total_energy_max[neighbor_slot],
               conserved.loadCell(face.owner_cell).total_energy_density_comoving);
         }
         scratch.aux_internal_energy_advection[owner_slot] -= advected;
@@ -2043,16 +2048,12 @@ void HydroCoreSolver::advancePatchActiveSetBatchedWithScratch(
            updated.momentum_density_z_comoving * updated.momentum_density_z_comoving) /
           updated.mass_density_comoving;
       const double conservative_internal = updated.total_energy_density_comoving - new_kinetic;
-      static const double eta2 = [] {  // PROTOTYPE switch for comparison runs
-        const char* text = std::getenv("CHUI_PROTO_ETA2");
-        return text == nullptr ? 0.0 : std::atof(text);
-      }();
       const double nearby_energy = std::max(
-          updated.total_energy_density_comoving, scratch.neighbour_total_energy_max[touched_slot]);
+          updated.total_energy_density_comoving, scratch.neighbor_total_energy_max[touched_slot]);
       const bool conservative_reliable = conservative_internal > 0.0 &&
           conservative_internal >=
               m_numerics.dual_energy.thermal_fraction_switch * updated.total_energy_density_comoving &&
-          conservative_internal >= eta2 * nearby_energy;
+          conservative_internal >= m_numerics.dual_energy.neighbor_energy_switch * nearby_energy;
       double selected_internal = conservative_internal;
       if (!conservative_reliable && std::isfinite(auxiliary_internal) && auxiliary_internal > 0.0) {
         selected_internal = auxiliary_internal;

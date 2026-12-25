@@ -4044,6 +4044,12 @@ std::string restartConfigurationCompatibilityRecord(
         "hydro_riemann_solver", "hydro_dual_energy", "hydro_dual_energy_eta",
         "node_memory_admission", "node_memory_budget_bytes", "node_memory_reserve_bytes"});
   }
+  // Neighbourhood dual-energy threshold: inert here, because this migration
+  // path already requires numerics.hydro_dual_energy = off.
+  if (projected.find("\nhydro_dual_energy_neighbor_eta = ") != std::string::npos &&
+      restart.normalized_config_text.find("\nhydro_dual_energy_neighbor_eta = ") == std::string::npos) {
+    removeKeyLines({"hydro_dual_energy_neighbor_eta"});
+  }
   // Patch 52 key (T02 event publication-lag bound). A checkpoint written
   // before it carries no value; only the default (0 = no extra clip, lag
   // bounded by the accepted interval as before) is accepted on resume.

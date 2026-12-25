@@ -1709,6 +1709,7 @@ struct ConfigKeySpec {
       {"numerics.hydro_riemann_solver", "hllc"},
       {"numerics.hydro_dual_energy", "off"},
       {"numerics.hydro_dual_energy_eta", "1.0e-3"},
+      {"numerics.hydro_dual_energy_neighbor_eta", "1.0e-2"},
       {"numerics.max_global_steps", "1024"},
       {"numerics.hierarchical_max_rung", "0"},
       {"numerics.hierarchical_coarse_displacement_criterion", "max_speed_mesh"},
@@ -2907,6 +2908,11 @@ void validateConfig(const SimulationConfig& config) {
       config.numerics.hydro_dual_energy_eta >= 1.0) {
     throw ConfigError("numerics.hydro_dual_energy_eta must be finite and in (0, 1)");
   }
+  if (!std::isfinite(config.numerics.hydro_dual_energy_neighbor_eta) ||
+      config.numerics.hydro_dual_energy_neighbor_eta < 0.0 ||
+      config.numerics.hydro_dual_energy_neighbor_eta >= 1.0) {
+    throw ConfigError("numerics.hydro_dual_energy_neighbor_eta must be finite and in [0, 1)");
+  }
   if (!std::isfinite(config.numerics.amr_predictive_feedback_age_years) ||
       config.numerics.amr_predictive_feedback_age_years < 0.0 ||
       (config.numerics.amr_predictive_feedback_age_years > 0.0 &&
@@ -3916,6 +3922,7 @@ using internal::roundTripDoubleToString;
   stream << "hydro_dual_energy = "
          << hydroDualEnergyConfigModeToString(frozen.config.numerics.hydro_dual_energy) << '\n';
   stream << "hydro_dual_energy_eta = " << frozen.config.numerics.hydro_dual_energy_eta << '\n';
+  stream << "hydro_dual_energy_neighbor_eta = " << frozen.config.numerics.hydro_dual_energy_neighbor_eta << '\n';
   stream << "max_global_steps = " << frozen.config.numerics.max_global_steps << '\n';
   stream << "hierarchical_max_rung = " << frozen.config.numerics.hierarchical_max_rung << '\n';
   stream << "hierarchical_coarse_displacement_criterion = "
@@ -5032,6 +5039,10 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "numerics.hydro_dual_energy_eta",
                     defaultFor("numerics.hydro_dual_energy_eta")),
       "numerics.hydro_dual_energy_eta");
+  frozen.config.numerics.hydro_dual_energy_neighbor_eta = parseFloating(
+      requireString(entries, consumed, "numerics.hydro_dual_energy_neighbor_eta",
+                    defaultFor("numerics.hydro_dual_energy_neighbor_eta")),
+      "numerics.hydro_dual_energy_neighbor_eta");
   frozen.config.mhd.enabled = parseBool(
       requireString(entries, consumed, "mhd.enabled", defaultFor("mhd.enabled")),
       "mhd.enabled");

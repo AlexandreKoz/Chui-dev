@@ -20,6 +20,7 @@ void testDefaultsPreserveHistoricalPath() {
   CHUI_REQUIRE(frozen.config.numerics.hydro_riemann_solver == co::HydroRiemannSolverMode::kHllc);
   CHUI_REQUIRE(frozen.config.numerics.hydro_dual_energy == co::HydroDualEnergyConfigMode::kOff);
   CHUI_REQUIRE(frozen.config.parallel.node_memory_admission == co::NodeMemoryAdmissionMode::kOff);
+  CHUI_REQUIRE(frozen.config.numerics.hydro_dual_energy_neighbor_eta == 1.0e-2);
   CHUI_REQUIRE(frozen.normalized_text.find("hydro_reconstruction = piecewise_linear") != std::string::npos);
   CHUI_REQUIRE(frozen.normalized_text.find("node_memory_admission = off") != std::string::npos);
 }
@@ -29,6 +30,7 @@ void testRoundTrip() {
       "[mode]\nmode = zoom_in\n[numerics]\nhydro_reconstruction = piecewise_parabolic\n"
       "hydro_slope_limiter = van_leer\nhydro_integration_scheme = ctu\nhydro_riemann_solver = hlle\n"
       "hydro_dual_energy = thermal_fraction\nhydro_dual_energy_eta = 0.01\n"
+      "hydro_dual_energy_neighbor_eta = 0.03\n"
       "[parallel]\nnode_memory_admission = shared_equal\nnode_memory_budget_bytes = 34359738368\n"
       "node_memory_reserve_bytes = 1073741824\n",
       "hydro_numerics_roundtrip");
@@ -40,6 +42,7 @@ void testRoundTrip() {
     CHUI_REQUIRE(config->numerics.hydro_riemann_solver == co::HydroRiemannSolverMode::kHlle);
     CHUI_REQUIRE(config->numerics.hydro_dual_energy == co::HydroDualEnergyConfigMode::kThermalFraction);
     CHUI_REQUIRE(config->numerics.hydro_dual_energy_eta == 0.01);
+    CHUI_REQUIRE(config->numerics.hydro_dual_energy_neighbor_eta == 0.03);
     CHUI_REQUIRE(config->parallel.node_memory_admission == co::NodeMemoryAdmissionMode::kSharedEqual);
     CHUI_REQUIRE(config->parallel.node_memory_budget_bytes == 34359738368ULL);
     CHUI_REQUIRE(config->parallel.node_memory_reserve_bytes == 1073741824ULL);
@@ -65,6 +68,8 @@ void testFailClosedValidation() {
   CHUI_REQUIRE(rejects("[mode]\nmode = zoom_in\n[numerics]\nhydro_integration_scheme = rk3\n"));
   CHUI_REQUIRE(rejects("[mode]\nmode = zoom_in\n[numerics]\nhydro_riemann_solver = roe\n"));
   CHUI_REQUIRE(rejects("[mode]\nmode = zoom_in\n[numerics]\nhydro_dual_energy_eta = 1.5\n"));
+  CHUI_REQUIRE(rejects("[mode]\nmode = zoom_in\n[numerics]\nhydro_dual_energy_neighbor_eta = 1.0\n"));
+  CHUI_REQUIRE(rejects("[mode]\nmode = zoom_in\n[numerics]\nhydro_dual_energy_neighbor_eta = -0.1\n"));
   // A node budget without the admission mode would be silently ignored: refused.
   CHUI_REQUIRE(rejects("[mode]\nmode = zoom_in\n[parallel]\nnode_memory_budget_bytes = 1024\n"));
   CHUI_REQUIRE(rejects(

@@ -196,6 +196,24 @@ void testShockHeatingIsCapturedThroughTotalEnergy() {
   }
 }
 
+// A slow cell among fast ones: its E - K passes the local test against its own
+// small E although it can be pure truncation error of the neighbourhood. The
+// neighbourhood test keeps the auxiliary energy there; 0 disables it.
+void testSlowCellAmongFastNeighboursKeepsAuxiliaryEnergy() {
+  constexpr double speed = 100.0;
+  constexpr double aux = 0.5;
+  for (const double neighbor_switch : {1.0e-2, 0.0}) {
+    Box box = makeBox(true, 2.0 / 3.0, [](std::size_t) { return 1.0; },
+        [](std::size_t i) { return i == k_n / 2U ? 0.0 : speed; });
+    box.conserved.auxiliaryInternalEnergyDensityComoving()[k_n / 2U] = aux;  // E - K is 1
+    hy::HydroNumericsPolicy policy = dualOn();
+    policy.dual_energy.neighbor_energy_switch = neighbor_switch;
+    (void)step(box, hy::HydroCoreSolver(k_gamma, policy), 1.0e-9);
+    const double selected = box.conserved.auxiliaryInternalEnergyDensityComoving()[k_n / 2U];
+    CHUI_REQUIRE(std::abs(selected - (neighbor_switch > 0.0 ? aux : 1.0)) < 1.0e-3);
+  }
+}
+
 void testContracts() {
   const hy::HydroCoreSolver solver(k_gamma, dualOn());
   const hy::HydroActiveBatchPolicy planned = solver.requiredWorkspaceFeatures(hy::HydroActiveBatchPolicy{});
@@ -228,6 +246,7 @@ int main() {
   testColdContactBeyondTotalEnergyPrecision();
   testWarmFlowIsUntouched();
   testShockHeatingIsCapturedThroughTotalEnergy();
+  testSlowCellAmongFastNeighboursKeepsAuxiliaryEnergy();
   testContracts();
   return 0;
 }

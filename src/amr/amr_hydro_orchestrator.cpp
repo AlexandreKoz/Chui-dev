@@ -1665,6 +1665,34 @@ std::vector<FluxRegisterEntry> mergeFluxRegisterEntriesByKey(std::span<const Flu
   return merged;
 }
 
+namespace {
+
+// Largest total energy density among the face neighbours of one patch cell that
+// lie inside the same patch (canonical rows).
+[[nodiscard]] double largestInPatchNeighborEnergy(const core::SimulationState& state,
+                                                  const PatchDescriptor& patch,
+                                                  std::size_t cell,
+                                                  double adiabatic_index) {
+  const std::vector<std::uint32_t> row_by_cell =
+      rowsForPatchLocalCellOrder(state, patch, "applyFluxRegistersToSimulationState");
+  const std::array<std::size_t, 3> dims{patch.cell_dims[0], patch.cell_dims[1], patch.cell_dims[2]};
+  const std::array<std::size_t, 3> stride{1U, dims[0], dims[0] * dims[1]};
+  double largest = 0.0;
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::size_t index = (cell / stride[axis]) % dims[axis];
+    for (const bool upper : {false, true}) {
+      if (upper ? index + 1U >= dims[axis] : index == 0U) continue;
+      const std::uint32_t row = row_by_cell[upper ? cell + stride[axis] : cell - stride[axis]];
+      const hydro::HydroPrimitiveState neighbor = primitiveForRow(state, row, 1.0e-14, 1.0e-14, adiabatic_index);
+      largest = std::max(largest, hydro::HydroCoreSolver::conservedFromPrimitive(
+          neighbor, adiabatic_index).total_energy_density_comoving);
+    }
+  }
+  return largest;
+}
+
+}  // namespace
+
 RefluxDiagnostics applyFluxRegistersToSimulationState(
     core::SimulationState& state,
     std::span<const FluxRegisterEntry> entries,
@@ -1783,8 +1811,13 @@ RefluxDiagnostics applyFluxRegistersToSimulationState(
            conserved.momentum_density_z_comoving * conserved.momentum_density_z_comoving) /
           std::max(conserved.mass_density_comoving, 1.0e-14);
       const double thermal_conservative = conserved.total_energy_density_comoving - kinetic;
-      if (!(thermal_conservative > 0.0) ||
-          thermal_conservative < thermodynamic_cache.dual_energy_eta * conserved.total_energy_density_comoving) {
+      bool unreliable = !(thermal_conservative > 0.0) ||
+          thermal_conservative < thermodynamic_cache.dual_energy_eta * conserved.total_energy_density_comoving;
+      if (!unreliable && thermodynamic_cache.dual_energy_neighbor_eta > 0.0) {
+        unreliable = thermal_conservative < thermodynamic_cache.dual_energy_neighbor_eta *
+            largestInPatchNeighborEnergy(state, *patch_it, entry.coarse_cell_index, adiabatic_index);
+      }
+      if (unreliable) {
         // Keep the pre-reflux specific internal energy (the corrected E - K
         // is cancellation-dominated); mass, momentum, E and metals are still
         // corrected conservatively. Ledger the thermal correction.
