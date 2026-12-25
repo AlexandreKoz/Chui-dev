@@ -836,6 +836,15 @@ void validateGasCellIdRangeAvailable(
       throw std::invalid_argument("production AMR regrid gas-cell-id range collides with identity map");
     }
   }
+  // Gas-species particle rows share their cell's ID by design; any other species
+  // holding one of these IDs would be written twice into ParticleIDs.
+  for (std::size_t row = 0; row < state.particle_sidecar.particle_id.size(); ++row) {
+    const std::uint64_t particle_id = state.particle_sidecar.particle_id[row];
+    if (state.particle_sidecar.species_tag[row] != static_cast<std::uint32_t>(core::ParticleSpecies::kGas) &&
+        particle_id >= first_gas_cell_id && particle_id < last_exclusive) {
+      throw std::invalid_argument("production AMR regrid gas-cell-id range collides with a particle ID");
+    }
+  }
 }
 
 [[nodiscard]] std::uint64_t nextFreePatchId(const core::SimulationState& state, std::size_t count) {
@@ -857,6 +866,11 @@ void validateGasCellIdRangeAvailable(
       throw std::overflow_error("production AMR next gas-cell-id seed overflows uint64");
     }
     candidate = std::max(candidate, gas_cell_id + 1U);
+  }
+  // Same rule as the workflow's regrid ID window: start above particle IDs too,
+  // skipping the upper half reserved for particles born during a run.
+  for (const std::uint64_t particle_id : state.particle_sidecar.particle_id) {
+    if (particle_id < (std::uint64_t{1} << 63U)) candidate = std::max(candidate, particle_id + 1U);
   }
   validateGasCellIdRangeAvailable(state, candidate, count);
   return candidate;

@@ -1,3 +1,12 @@
+## 2026-12-25 — refined gas cells reused particle IDs (FIXED; snapshot check OPEN)
+
+- **FIXED.** The regrid ID window started above the highest gas cell ID only, so an input numbering gas before dark
+  matter gave new cells dark matter IDs. One rank stopped at the snapshot; two ranks wrote it as complete. The window
+  now also starts above every particle ID below 2^63 (run-born stars and black holes use the upper half). Evidence:
+  `integration_amr_regrid_kick_gas_mpi_np1`/`np2`/`np4`.
+- **Old output.** Snapshots already written by refined runs can hold IDs present in both `PartType0` and another type.
+- **OPEN.** The multi-rank single-file snapshot verification does not check that IDs are unique across ranks.
+
 ## 2026-12-24 — AMR regrid left the old active gas cells (FIXED; tracer host mass OPEN)
 
 - **FIXED.** The gas-cell scheduler only ever grew, so a regrid left the old cell set in place. After a

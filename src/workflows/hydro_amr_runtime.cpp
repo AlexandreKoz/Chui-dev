@@ -5875,6 +5875,13 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     for (const std::uint64_t id : context.state.gas_cells.gas_cell_id) {
       local_max_cell = std::max(local_max_cell, id);
     }
+    // A snapshot writes gas cell IDs and particle IDs as one ParticleIDs set, so
+    // new cells also start above every particle ID. The upper half of the range
+    // belongs to particles born during a run (stars, black holes); it is skipped.
+    constexpr std::uint64_t k_generated_particle_id_tag = std::uint64_t{1} << 63U;
+    for (const std::uint64_t id : context.state.particle_sidecar.particle_id) {
+      if (id < k_generated_particle_id_tag) local_max_cell = std::max(local_max_cell, id);
+    }
     const std::uint64_t global_max_patch = m_mpi_context.allreduceMaxUint64(local_max_patch);
     const std::uint64_t global_max_cell = m_mpi_context.allreduceMaxUint64(local_max_cell);
     const std::uint64_t patch_window = m_mpi_context.allreduceMaxUint64(plan.required_patch_ids);
