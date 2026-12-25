@@ -418,30 +418,50 @@ void testEquilibriumPrimordialRefused(const TableSpec& table) {
 
 }  // namespace
 
-int main() {
+// One registered ctest case per argument, so that each has its own time budget:
+// none           16^3 production-path checks under the real governor
+// match-ideal    32^3 ideal: tiled vs whole-patch and worker count
+// match-nonideal 32^3 Ohmic+Hall+ambipolar: the same
+// memory-ideal / memory-nonideal   32^3: 100 further accepted steps
+int main(int argc, char** argv) {
 #if COSMOSIM_ENABLE_HDF5
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
-  // Code diffusivity ~1e-2 at T_ref: a measurable Ohmic change per interval.
-  const TableSpec table = writeTable(core::UnitSystem{}, 1.0e-2);
-  testEquilibriumPrimordialRefused(table);
-  testTableLaneContact(table);
-  testUniformFractionInvariance(table);
-  testConstantMuNegativeControl(table);
-  testFaultsAndRetry(table);
-  testConstantCoefficientRegression(table);
-  std::filesystem::remove(table.path);
-  const TableSpec all_terms =
-      writeTable(core::UnitSystem{}, 1.0e-2, "chui_b1_all_terms_table", 0.3, 4.0, 1.0, 0.3, 0.5);
+  const std::string mode = argc > 1 ? argv[1] : "";
+  if (mode.empty()) {
+    // Code diffusivity ~1e-2 at T_ref: a measurable Ohmic change per interval.
+    const TableSpec table = writeTable(core::UnitSystem{}, 1.0e-2);
+    testEquilibriumPrimordialRefused(table);
+    testTableLaneContact(table);
+    testUniformFractionInvariance(table);
+    testConstantMuNegativeControl(table);
+    testFaultsAndRetry(table);
+    testConstantCoefficientRegression(table);
+    std::filesystem::remove(table.path);
+    return 0;
+  }
+  const TableSpec all_terms = writeTable(core::UnitSystem{}, 1.0e-2, "chui_b1_table_" + mode,
+                                         0.3, 4.0, 1.0, 0.3, 0.5);
   core::configureOpenMpThreads(4);
-  const std::vector<double> ideal_flux =
-      testTiledMatchesWholePatch(all_terms, Provider::kIdealOnly, "ideal");
-  const std::vector<double> nonideal_flux =
-      testTiledMatchesWholePatch(all_terms, Provider::kTable, "Ohmic+Hall+ambipolar");
-  // The non-ideal terms really act (the comparison above is not vacuous).
-  CHUI_REQUIRE(relativeDifference(ideal_flux, nonideal_flux) > 1.0e-9);
-  testTiledMemoryIsStable(all_terms, Provider::kIdealOnly, "ideal");
-  testTiledMemoryIsStable(all_terms, Provider::kTable, "Ohmic+Hall+ambipolar");
+  if (mode == "match-ideal") {
+    (void)testTiledMatchesWholePatch(all_terms, Provider::kIdealOnly, "ideal");
+  } else if (mode == "match-nonideal") {
+    const std::vector<double> nonideal_flux =
+        testTiledMatchesWholePatch(all_terms, Provider::kTable, "Ohmic+Hall+ambipolar");
+    // The non-ideal terms really act (the comparison above is not vacuous).
+    const MultiStepResult ideal = runLarge(all_terms, {.provider = Provider::kIdealOnly}, 1U);
+    CHUI_REQUIRE(relativeDifference(snapshot(ideal.state).fy, nonideal_flux) > 1.0e-9);
+  } else if (mode == "memory-ideal") {
+    testTiledMemoryIsStable(all_terms, Provider::kIdealOnly, "ideal");
+  } else if (mode == "memory-nonideal") {
+    testTiledMemoryIsStable(all_terms, Provider::kTable, "Ohmic+Hall+ambipolar");
+  } else {
+    std::fprintf(stderr, "unknown case '%s'\n", mode.c_str());
+    return 1;
+  }
   std::filesystem::remove(all_terms.path);
+#else
+  (void)argc;
+  (void)argv;
 #endif
   return 0;
 }

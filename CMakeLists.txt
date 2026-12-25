@@ -1561,6 +1561,16 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_integration_mhd_composition_production_path PRIVATE cosmosim_all)
   add_test(NAME integration_mhd_composition_production_path COMMAND test_integration_mhd_composition_production_path)
   set_tests_properties(integration_mhd_composition_production_path PROPERTIES SKIP_RETURN_CODE 77 LABELS "mhd;integration")
+  # B1 (MHD-21A): 32^3 tiled execution, one case per run so each has its own budget.
+  # The 101-step cases (memory-ideal, memory-nonideal) exceed the 120 s ctest
+  # timeout in a debug build; run them by passing the case name to the binary.
+  foreach(chui_b1_case IN ITEMS match-ideal match-nonideal)
+    string(REPLACE "-" "_" chui_b1_name ${chui_b1_case})
+    add_test(NAME integration_mhd_composition_tiled_${chui_b1_name}
+      COMMAND test_integration_mhd_composition_production_path ${chui_b1_case})
+    set_tests_properties(integration_mhd_composition_tiled_${chui_b1_name}
+      PROPERTIES SKIP_RETURN_CODE 77 LABELS "mhd;integration")
+  endforeach()
 
   # Pass 20A (R20-01/02/03): agreed composition mode before the first forecast
   # (bridge and production HydroAmrRuntime, fresh and restarted), one-rank
