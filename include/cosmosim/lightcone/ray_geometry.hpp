@@ -118,9 +118,11 @@ class LeafGeometry {
   [[nodiscard]] std::vector<RaySegment> trace(const std::array<double, 3>& start, const std::array<double, 3>& d,
                                               double max_length, std::size_t max_segments, double probe_cell_width,
                                               bool skip_uncovered) const;
-  // Distance from `pos` to the next owned leaf or bucket face along d.
+  // Distance from `pos` to the next owned leaf or bucket face along d, never
+  // below `min_progress`.
   [[nodiscard]] double uncoveredStep(const std::array<double, 3>& pos, const std::array<double, 3>& probe,
-                                     const std::array<double, 3>& d, double nudge) const noexcept;
+                                     const std::array<double, 3>& d, double nudge,
+                                     double min_progress) const noexcept;
   std::vector<LeafPatch> m_leaves;
   std::array<double, 3> m_origin{};
   std::array<double, 3> m_extent{};

@@ -183,6 +183,57 @@ void testOwnedSubsets() {
   }
 }
 
+// D1 review: rays through leaf edges and corners must terminate and, merged
+// over two owners, give the full trace's path length in every cell.
+void testOwnedEdgeAndCornerRays() {
+  std::vector<lc::LeafPatch> leaves;
+  for (std::uint32_t o = 0; o < 8U; ++o) {
+    lc::LeafPatch leaf;
+    leaf.patch_id = o + 1U;
+    leaf.origin = {0.5 * (o & 1U), 0.5 * ((o >> 1U) & 1U), 0.5 * ((o >> 2U) & 1U)};
+    leaf.extent = {0.5, 0.5, 0.5};
+    leaf.dims = {4U, 4U, 4U};
+    leaf.first_cell = 64U * o;
+    leaves.push_back(leaf);
+  }
+  constexpr double k_length = 2.5;
+  for (const auto boundary : {lc::RayBoundary::kPeriodic, lc::RayBoundary::kOpen}) {
+    const lc::LeafGeometry full(leaves, {0, 0, 0}, {1, 1, 1}, boundary);
+    for (const unsigned mask : {0x02U, 0x55U, 0x69U, 0x0FU, 0x80U}) {
+      std::vector<lc::LeafPatch> first;
+      std::vector<lc::LeafPatch> second;
+      for (std::size_t i = 0; i < leaves.size(); ++i) ((mask >> i) & 1U ? first : second).push_back(leaves[i]);
+      const lc::LeafGeometry a(first, {0, 0, 0}, {1, 1, 1}, boundary);
+      const lc::LeafGeometry b(second, {0, 0, 0}, {1, 1, 1}, boundary);
+      for (int code = 0; code < 27; ++code) {
+        std::array<double, 3> d{double(code % 3 - 1), double(code / 3 % 3 - 1), double(code / 9 - 1)};
+        const double norm = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (norm == 0.0) continue;
+        for (double& v : d) v /= norm;
+        for (const double x : {0.0, 0.125, 0.5, 0.625}) {
+          for (const double y : {0.0, 0.625}) {
+            for (const double z : {0.125, 0.625}) {
+              const std::array<double, 3> start{x, y, z};
+              std::vector<double> difference(512, 0.0);
+              for (const auto& seg : full.traceStraightRay(start, d, k_length, 256)) {
+                difference[seg.cell_row] += seg.length();
+              }
+              const auto merged = lc::mergeRankSegments(
+                  {a.traceOwnedRay(start, d, k_length, 256, 0.125), b.traceOwnedRay(start, d, k_length, 256, 0.125)});
+              if (!merged.empty()) {
+                const double end = merged.back().s_end;  // open rays leave the box early
+                lc::requireContiguousSegments(merged, end);
+              }
+              for (const auto& seg : merged) difference[seg.cell_row] -= seg.length();
+              for (const double v : difference) CHUI_REQUIRE(std::abs(v) <= 1.0e-9);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 // EXT-S03-T05: comoving distances (EdS analytic), shells, replication, time weights.
 void testLightconePlan() {
   c::CosmologyBackgroundConfig eds;
@@ -224,6 +275,7 @@ int main() {
   testAmrLeavesAndRefusals();
   testMerge();
   testOwnedSubsets();
+  testOwnedEdgeAndCornerRays();
   testLightconePlan();
   return 0;
 }

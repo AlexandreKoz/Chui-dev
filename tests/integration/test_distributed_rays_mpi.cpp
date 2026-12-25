@@ -242,6 +242,32 @@ int main(int argc, char** argv) {
       }
       require(refused, "a missing owner is reported as a gap on every rank", rank);
     }
+    // Failures that only the root can hit are raised on every rank.
+    if (size > 1) {
+      std::vector<Leaf> mine;
+      for (std::size_t i = 0; i < all.size(); ++i) {
+        if (static_cast<int>(i % static_cast<std::size_t>(size)) == rank) mine.push_back(all[i]);
+      }
+      const auto refusal = [&](const core::SimulationConfig& config) -> std::string {
+        try {
+          obs::ObservablePipeline pipeline(config, &mpi);
+          (void)pipeline.execute(build(mine, rank), 1, 0.5);
+        } catch (const std::exception& error) {
+          return error.what();
+        }
+        return {};
+      };
+      auto layout = makeConfig(base / "layout", 0);
+      layout.extended.instruments.enabled = true;
+      layout.extended.instruments.station_layout_path = "/nonexistent/layout.txt";
+      require(refusal(layout).find("cannot stat station layout") != std::string::npos,
+              "a missing station layout is reported on every rank", rank);
+      auto stem = makeConfig(base / "stem", 0);
+      stem.extended.observables.output_stem.assign(219, 's');  // the DM map file name exceeds NAME_MAX
+      require(refusal(stem).find("cannot open FITS output") != std::string::npos,
+              "a product that cannot be created is reported on every rank", rank);
+      require(mpi.allreduceSumUint64(1U) == static_cast<std::uint64_t>(size), "ranks still in step", rank);
+    }
     if (mpi.isRoot() && g_failures == 0) fs::remove_all(base);
     g_failures = static_cast<int>(mpi.allreduceSumUint64(static_cast<std::uint64_t>(g_failures)));
   }

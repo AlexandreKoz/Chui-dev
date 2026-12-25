@@ -238,7 +238,8 @@ std::vector<RaySegment> LeafGeometry::traceOwnedRay(const std::array<double, 3>&
 }
 
 double LeafGeometry::uncoveredStep(const std::array<double, 3>& pos, const std::array<double, 3>& probe,
-                                   const std::array<double, 3>& d, double nudge) const noexcept {
+                                   const std::array<double, 3>& d, double nudge,
+                                   double min_progress) const noexcept {
   std::array<double, 3> local{};  // pos in the same periodic image as the probe
   for (std::size_t a = 0; a < 3U; ++a) local[a] = probe[a] - nudge * d[a];
   // Next face of the probe's bucket: beyond it the candidate list changes.
@@ -250,7 +251,6 @@ double LeafGeometry::uncoveredStep(const std::array<double, 3>& pos, const std::
     const double face = m_origin[a] + (d[a] > 0.0 ? index + 1.0 : index) * width;
     step = std::min(step, (face - local[a]) / d[a]);
   }
-  step = std::max(step, nudge);
   // Entry into the nearest owned leaf of this bucket (slab test).
   const std::size_t b = bucketOf(probe);
   for (std::uint32_t i = m_bucket_begin[b]; i < m_bucket_begin[b + 1U]; ++i) {
@@ -270,7 +270,10 @@ double LeafGeometry::uncoveredStep(const std::array<double, 3>& pos, const std::
     }
     if (hit && enter < leave && enter > 0.0) step = std::min(step, enter);
   }
-  return step;
+  // A ray grazing a leaf edge or corner gives an entry (or face) distance below
+  // the spacing of s; the floor keeps every pass advancing. It is below the
+  // coverage tolerance, so it never opens a reportable gap.
+  return std::max(step, min_progress);
 }
 
 std::vector<RaySegment> LeafGeometry::trace(const std::array<double, 3>& start, const std::array<double, 3>& d,
@@ -298,7 +301,7 @@ std::vector<RaySegment> LeafGeometry::trace(const std::array<double, 3>& start, 
     LeafCellRef ref;
     if (!locate(probe, ref)) {
       if (skip_uncovered) {
-        const double t = std::min(uncoveredStep(pos, probe, d, nudge), max_length - s);
+        const double t = std::min(uncoveredStep(pos, probe, d, nudge, 1.0e-13 * max_length), max_length - s);
         for (std::size_t a = 0; a < 3U; ++a) pos[a] += t * d[a];
         s += t;
         if (m_boundary == RayBoundary::kPeriodic) pos = wrap(pos);

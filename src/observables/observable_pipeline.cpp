@@ -555,14 +555,16 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
   // admitted before it is loaded; the geometry construction peak and the
   // accessor volume lane are planned as epoch-long resident owners.
   std::uint64_t provider_bytes = 0U;
-  if (in.enabled && o.hi_cube && root) {
-    std::error_code size_error;
-    const std::uintmax_t layout_size = std::filesystem::file_size(in.station_layout_path, size_error);
-    if (size_error) throw std::runtime_error("cannot stat station layout '" + in.station_layout_path + "'");
-    // bytes string + istringstream copy + at most one Station per 8 bytes of text
-    provider_bytes = add(mul(layout_size, 2U, "layout text"),
-                         mul(layout_size / 8U + 1U, sizeof(instruments::Station) + 32U, "stations"), "providers");
-  }
+  collectively(m_mpi, "observables.provider_size", [&] {
+    if (in.enabled && o.hi_cube && root) {
+      std::error_code size_error;
+      const std::uintmax_t layout_size = std::filesystem::file_size(in.station_layout_path, size_error);
+      if (size_error) throw std::runtime_error("cannot stat station layout '" + in.station_layout_path + "'");
+      // bytes string + istringstream copy + at most one Station per 8 bytes of text
+      provider_bytes = add(mul(layout_size, 2U, "layout text"),
+                           mul(layout_size / 8U + 1U, sizeof(instruments::Station) + 32U, "stations"), "providers");
+    }
+  });
   const std::uint64_t geometry_bytes = lightcone::LeafGeometry::constructionBytes(state.patches, lo, extent, owner);
   std::uint64_t resident = add(add(provider_bytes, geometry_bytes, "observable residents"),
                                      mul(state.cells.size(), sizeof(double), "science accessor volumes"),
@@ -735,7 +737,9 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
       image.history.push_back(std::string("profile=") + core::forestProfileConfigToString(o.forest_profile) +
                               ";flux=channel_average_of_exp(-tau)");
       decorate("lya_flux", image);
-      if (root) forest_writer = std::make_unique<FitsStreamWriter>(stagedPath("lya_flux", ".fits"), image);
+      collectively(m_mpi, "observables.open_forest", [&] {
+        if (root) forest_writer = std::make_unique<FitsStreamWriter>(stagedPath("lya_flux", ".fits"), image);
+      });
     }
     VelocityAxis hi_axis;
     std::unique_ptr<FitsStreamWriter> hi_writer;
@@ -763,7 +767,9 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
                               ";transfer=" + core::hiTransferConfigToString(o.hi_transfer) +
                               ";channel=average_of_emergent_T_b");
       decorate("hi_cube", image);
-      if (root) hi_writer = std::make_unique<FitsStreamWriter>(stagedPath("hi_cube", ".fits"), image);
+      collectively(m_mpi, "observables.open_hi_cube", [&] {
+        if (root) hi_writer = std::make_unique<FitsStreamWriter>(stagedPath("hi_cube", ".fits"), image);
+      });
     }
     std::array<std::unique_ptr<FitsStreamWriter>, 4> map_writers;  // y, tau, ksz, dm
     const auto open_map = [&](std::size_t slot, const std::string& product, const std::string& unit,
@@ -773,7 +779,9 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
       image.bunit = unit;
       if (!note.empty()) image.history.push_back(note);
       decorate(product, image);
-      if (root) map_writers[slot] = std::make_unique<FitsStreamWriter>(stagedPath(product, ".fits"), image);
+      collectively(m_mpi, "observables.open_map", [&] {
+        if (root) map_writers[slot] = std::make_unique<FitsStreamWriter>(stagedPath(product, ".fits"), image);
+      });
     };
     if (o.sz_maps) {
       open_map(0, "compton_y", "dimensionless", "");
