@@ -1,4 +1,5 @@
 #include "cosmosim/physics/thermochemistry.hpp"
+#include "cosmosim/physics/equilibrium_particle_closure.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -190,6 +191,41 @@ double ThermochemistrySolver::totalElectronDensity(const ThermochemistryCellInpu
   return std::max(electronDensity(n, std::max<std::size_t>(m_species_count, k_hybrid_species_count)) +
                       input.metal_ion_electron_cm3,
                   0.0);
+}
+
+double equilibriumTemperatureK(const ThermochemistrySolver& solver, double adiabatic_index,
+                               const ThermochemistryCellInput& input, double specific_internal_energy_erg_g,
+                               NetworkState& state) {
+  const double rho = input.mass_density_cgs;
+  const double gm1 = adiabatic_index - 1.0;
+  const double n_h = input.gas_element_mass_fraction[0] * rho /
+      (chemicalElementInfo(ChemicalElement::kH).atomic_mass_amu * k_amu_g);
+  const double n_he = input.gas_element_mass_fraction[1] * rho /
+      (chemicalElementInfo(ChemicalElement::kHe).atomic_mass_amu * k_amu_g);
+  double lo = 1.0, hi = 1.0e10;
+  NetworkState n{};
+  for (int it = 0; it < 80; ++it) {
+    const double t = std::sqrt(lo * hi);
+    const RateEnvironment env = solver.environment(input, n, t);
+    n = solver.equilibriumPrimordialState(t, n_h, n_he, env);
+    const double ne = solver.totalElectronDensity(input, n);
+    const double t_of_u = gm1 * specific_internal_energy_erg_g * rho /
+        (k_boltzmann_erg_per_k * solver.particleDensity(input, n, ne));
+    if (t_of_u > t) lo = t; else hi = t;
+    if (hi / lo < 1.0 + 1.0e-10) break;
+  }
+  const double t = std::sqrt(lo * hi);
+  state = solver.equilibriumPrimordialState(t, n_h, n_he, solver.environment(input, n, t));
+  return t;
+}
+
+double equilibriumMeanMolecularWeightAmu(const ThermochemistrySolver& solver, double adiabatic_index,
+                                         const ThermochemistryCellInput& input,
+                                         double specific_internal_energy_erg_g) {
+  NetworkState n{};
+  (void)equilibriumTemperatureK(solver, adiabatic_index, input, specific_internal_energy_erg_g, n);
+  return ThermochemistrySolver::meanMolecularWeight(
+      input.mass_density_cgs, solver.particleDensity(input, n, solver.totalElectronDensity(input, n)));
 }
 
 bool ThermochemistrySolver::carbonIonizationOwnedByLadder() const noexcept {
@@ -462,19 +498,7 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
   };
   // Equilibrium backend: T(u) solved with the equilibrium ionization state.
   const auto equilibrium_temperature = [&](double u, NetworkState& n_out) {
-    double lo = 1.0, hi = 1.0e10;
-    NetworkState n{};
-    for (int it = 0; it < 80; ++it) {
-      const double t = std::sqrt(lo * hi);
-      const RateEnvironment env = environment(input, n, t);
-      n = equilibriumPrimordialState(t, n_h, n_he, env);
-      const double t_of_u = temperature_of(n, u);
-      if (t_of_u > t) lo = t; else hi = t;
-      if (hi / lo < 1.0 + 1.0e-10) break;
-    }
-    const double t = std::sqrt(lo * hi);
-    n_out = equilibriumPrimordialState(t, n_h, n_he, environment(input, n, t));
-    return t;
+    return equilibriumTemperatureK(*this, m_config.adiabatic_index, input, u, n_out);
   };
 
   const double u_floor_reference = [&] {

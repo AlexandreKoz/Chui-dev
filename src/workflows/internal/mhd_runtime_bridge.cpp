@@ -22,6 +22,7 @@
 #include "cosmosim/io/mhd_restart_state.hpp"
 #include "cosmosim/mhd/mhd_amr.hpp"
 #include "cosmosim/mhd/mhd_initial_conditions.hpp"
+#include "cosmosim/physics/equilibrium_particle_closure.hpp"
 #include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/workflows/hydro_amr_runtime.hpp"
 #include "parallel/internal/distributed_memory_support.hpp"
@@ -445,10 +446,12 @@ void MhdRuntimeBridge::applyCompositionMode(bool enabled, const core::Simulation
   // cell) are identical on every rank (the flag itself is collective).
   const bool changed = !m_composition_mode_prepared || enabled != m_composition_transport;
   CompositionModeCandidate candidate;
+  std::unique_ptr<EquilibriumClosure> equilibrium;
   std::exception_ptr failure;
   try {
     if (changed) {
       double model_mu_proton_masses = hydro::k_part1_reference_mean_molecular_weight;
+      equilibrium.reset();
       if (enabled) {
         if (m_governor != nullptr) {
           candidate.lease = m_governor->reserve(core::MemoryClass::kPersistentCache,
@@ -469,6 +472,21 @@ void MhdRuntimeBridge::applyCompositionMode(bool enabled, const core::Simulation
                   (1.66053906660e-24 / 1.67262192369e-24);
               break;
             case physics::CompositionParticleClosureKind::kUnsupported:
+              if (m_config.physics.thermochemistry_backend ==
+                  core::ThermochemistryBackendMode::kEquilibriumPrimordial) {
+                // MHD-21B: species are not stored, so mu follows the stage
+                // thermal state through the chemistry solver.
+                physics::BaryonicDataProducts data = physics::loadBaryonicDataProducts(m_config.physics);
+                physics::ThermochemistryOperatorConfig config =
+                    physics::makeThermochemistryOperatorConfig(m_config, m_units, data);
+                auto solver = std::make_unique<physics::ThermochemistrySolver>(config.solver);
+                equilibrium = std::make_unique<EquilibriumClosure>(EquilibriumClosure{
+                    std::move(data), std::move(config), std::move(solver),
+                    physics::CompositionLayout::make(
+                        physics::compositionLayoutRequestFromConfig(m_config.physics))});
+                candidate.lane = true;
+                break;
+              }
               fail("admission",
                    "MHD_UNSUPPORTED_PHYSICS: mhd_nonideal.coefficient_provider=table with an active gas "
                    "composition requires a stage-consistent particle closure: " +
@@ -477,16 +495,6 @@ void MhdRuntimeBridge::applyCompositionMode(bool enabled, const core::Simulation
               fail("admission",
                    "MHD_UNSUPPORTED_PHYSICS: composition transport requested but the configuration "
                    "selects no Part-2 composition model");
-          }
-          // Pass 19: the multi-rank stage-B donor path (remote donor responses on
-          // sidecar + D_A, deferred validation) has no production fixture yet;
-          // until it does, T-dependent coefficients with composition are refused
-          // on more than one rank (rank-invariant verdict).
-          if (m_mpi.isEnabled() && m_mpi.worldSize() > 1) {
-            fail("admission",
-                 "MHD_UNSUPPORTED_PHYSICS: mhd_nonideal.coefficient_provider=table with an active gas "
-                 "composition is admitted on a single rank only (distributed stage-consistent "
-                 "composition closure not yet fixture-verified; Pass 19 ledger)");
           }
         }
       }
@@ -522,6 +530,7 @@ void MhdRuntimeBridge::applyCompositionMode(bool enabled, const core::Simulation
   m_closure_reservation = std::move(candidate.lease);     // ... then their lease
   m_composition_transport = enabled;
   m_closure_lane = candidate.lane;
+  m_equilibrium = std::move(equilibrium);
   m_composition_mode_prepared = true;
   if (!rebind) return;
   // Re-admission with (or without) the face-mass / closure lanes at the next bind.
@@ -1753,8 +1762,15 @@ mhd::MhdLevelAdvanceOptions MhdRuntimeBridge::attemptOptions(const core::Simulat
   if (m_closure_lane) {
     options.particle_closure_start = [this, &state](std::size_t index, std::span<double> particle,
                                                     std::span<double> mass) {
+      m_equilibrium_delta = {};  // every attempt restarts from M^n
       fillParticleClosure(state, index, {}, particle, mass);
     };
+    if (m_equilibrium != nullptr) {
+      options.particle_closure_inverse_mu = [this, &state](std::size_t index, std::size_t cell, double rho,
+                                                           double pressure, double scale_factor) {
+        return equilibriumInverseMu(state, index, cell, rho, pressure, scale_factor);
+      };
+    }
   }
   if (publication != nullptr) {
     if (m_composition_transport) {
@@ -1778,6 +1794,22 @@ void MhdRuntimeBridge::fillParticleClosure(const core::SimulationState& state, s
     fail("composition",
          "particle closure: the composition sidecar is absent or does not match the configured layout");
   }
+  if (m_equilibrium != nullptr) {
+    // M_c only: P is set from the stage thermal state before it is sampled.
+    const core::GasCompositionLayoutDescriptor& d = sidecar.descriptor();
+    for (std::size_t cell = 0; cell < patch.rows.size(); ++cell) {
+      const std::size_t row = patch.rows[cell];
+      const auto lane = [&](std::size_t l) {
+        return sidecar.value(l, row) + (delta.empty() ? 0.0 : delta[l * sidecar.rowCount() + row]);
+      };
+      double total = 0.0;
+      for (std::uint32_t l = 0; l < d.element_lane_count; ++l) total += lane(d.element_lane_begin + l);
+      for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) total += lane(d.dust_lane_begin + l);
+      mass[cell] = total;
+      particle[cell] = std::numeric_limits<double>::quiet_NaN();
+    }
+    return;
+  }
   for (std::size_t cell = 0; cell < patch.rows.size(); ++cell) {
     const physics::CompositionParticleSample sample = m_closure.sample(sidecar, patch.rows[cell], delta);
     if (!sample.valid) {
@@ -1788,6 +1820,43 @@ void MhdRuntimeBridge::fillParticleClosure(const core::SimulationState& state, s
     particle[cell] = sample.particle_content_code;
     mass[cell] = sample.composition_mass_code;
   }
+}
+
+double MhdRuntimeBridge::equilibriumInverseMu(const core::SimulationState& state, std::size_t index,
+                                              std::size_t cell, double rho_comoving,
+                                              double pressure_comoving, double scale_factor) const {
+  const core::GasCompositionSidecar& sidecar = state.gas_composition;
+  const EquilibriumClosure& closure = *m_equilibrium;
+  const physics::ThermochemistryOperatorConfig& config = closure.config;
+  const std::size_t row = m_patches.at(index).rows.at(cell);
+  const auto lane = [&](std::size_t l) {
+    return sidecar.value(l, row) +
+        (m_equilibrium_delta.empty() ? 0.0 : m_equilibrium_delta[l * sidecar.rowCount() + row]);
+  };
+  const core::GasCompositionLayoutDescriptor& d = sidecar.descriptor();
+  double mass = 0.0;
+  for (std::uint32_t l = 0; l < d.element_lane_count; ++l) mass += lane(d.element_lane_begin + l);
+  for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) mass += lane(d.dust_lane_begin + l);
+  physics::ThermochemistryCellInput input;
+  const double frame = config.units.comoving ? 1.0 / (scale_factor * scale_factor * scale_factor) : 1.0;
+  input.mass_density_cgs = rho_comoving * frame * config.units.density_code_to_cgs;
+  const double u_code = pressure_comoving / ((config.solver.adiabatic_index - 1.0) * rho_comoving);
+  input.specific_internal_energy_erg_g =
+      u_code * config.units.velocity_code_to_cm_s * config.units.velocity_code_to_cm_s;
+  input.redshift = config.solver.cosmological ? std::max(0.0, 1.0 / scale_factor - 1.0) : 0.0;
+  for (std::size_t e = 0; e < physics::k_chemical_element_count; ++e) {
+    input.gas_element_mass_fraction[e] =
+        lane(closure.layout.elementLane(static_cast<physics::ChemicalElement>(e))) / mass;
+  }
+  if (!(mass > 0.0) || !(input.gas_element_mass_fraction[0] > 0.0)) {
+    fail("composition", "equilibrium particle closure: gas row " + std::to_string(row) + " has no hydrogen");
+  }
+  const double mu = physics::equilibriumMeanMolecularWeightAmu(
+      *closure.solver, config.solver.adiabatic_index, input, input.specific_internal_energy_erg_g);
+  if (!std::isfinite(mu) || !(mu > 0.0)) {
+    fail("composition", "equilibrium particle closure undefined for gas row " + std::to_string(row));
+  }
+  return 1.0 / mu;
 }
 
 void MhdRuntimeBridge::runPostIdealComposition(const core::SimulationState& state) {
@@ -1840,6 +1909,7 @@ void MhdRuntimeBridge::runPostIdealComposition(const core::SimulationState& stat
   failure = nullptr;
   try {
     if (m_closure_lane) {
+      m_equilibrium_delta = delta;
       for (std::size_t index = 0; index < m_patches.size(); ++index) {
         const auto lanes = m_stepper->particleClosureLanes(index);
         fillParticleClosure(state, index, delta, lanes.first, lanes.second);

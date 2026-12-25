@@ -188,7 +188,8 @@ std::vector<double> gatherResult(const co::SimulationState& state, std::size_t l
     v[0] = state.cells.mass_code[row];
     v[1] = state.gas_cells.velocity_x_peculiar[row];
     v[2] = state.gas_cells.internal_energy_code[row];
-    v[3] = state.gas_composition.mean_molecular_weight[row];
+    const double mu = state.gas_composition.mean_molecular_weight[row];
+    v[3] = std::isfinite(mu) ? mu : 0.0;
     for (std::size_t l = 0; l < lanes; ++l) v[4U + l] = state.gas_composition.value(l, row);
   }
   const auto face = [&](const auto& flux, std::size_t at) {
@@ -212,6 +213,8 @@ void requireValidRows(const co::SimulationState& state, const co::SimulationConf
     CHUI_REQUIRE(std::abs(fx::compositionMass(sidecar, row) - mass) <= ph::k_composition_reconcile_tolerance * mass);
     for (std::size_t l = 0; l < sidecar.laneCount(); ++l) CHUI_REQUIRE(sidecar.value(l, row) >= 0.0);
     const double mu = sidecar.mean_molecular_weight[row];
+    // equilibrium_primordial keeps no species, so its committed cache stays unknown.
+    if (closure.kind() == ph::CompositionParticleClosureKind::kUnsupported) continue;
     CHUI_REQUIRE(std::isfinite(mu) && mu > 0.0);
     if (closure.kind() == ph::CompositionParticleClosureKind::kStoredSpecies) {
       const ph::CompositionParticleSample sample = closure.sample(sidecar, row);

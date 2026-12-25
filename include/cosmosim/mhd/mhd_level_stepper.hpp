@@ -250,6 +250,16 @@ struct MhdLevelAdvanceOptions {
   // failure is agreed collectively and rejects the call/attempt.
   std::function<void(std::size_t index, std::span<double> particle, std::span<double> mass)>
       particle_closure_start{};
+  // MHD-21B (particle_closure_lane steppers only, optional): a closure whose
+  // particle number depends on the stage thermal state (ionization
+  // equilibrium). Returns x = P / M_c [1 / amu] of local patch `index`, cell
+  // `cell`, from its current comoving density and pressure. Called for every
+  // local cell before each halo exchange and coefficient sampling, which
+  // replaces P = x * M_c; M_c stays as the start/post-ideal hooks wrote it.
+  // Rank-local; a throw rejects the call/attempt collectively.
+  std::function<double(std::size_t index, std::size_t cell, double rho_comoving, double pressure_comoving,
+                       double scale_factor)>
+      particle_closure_inverse_mu{};
   // Pass 19 (M07-09/M07-10): COLLECTIVE hook entered by every rank inside
   // each attempt, after the ideal SSPRK2 stage (whose per-stage face mass
   // integrals faceMassIntegral() then describes) and before the second
@@ -909,6 +919,9 @@ class MhdLevelStepper {
   // Pass 19: values per halo cell (9 primitives, + x = P / M_c with the
   // particle-closure lane). Fixed at construction.
   std::size_t m_cell_values = 9U;
+  // options.particle_closure_inverse_mu of the current advance/forecast.
+  std::function<double(std::size_t, std::size_t, double, double, double)> m_closure_inverse_mu{};
+  void refreshStateDependentClosure(double scale_factor);
   void fillParticleClosureStart(const MhdLevelAdvanceOptions& options);
   void fillInteriorParticleClosure(std::size_t patch_index, BatchSlot& slot) const noexcept;
   bool m_allocated_mass_integrals = false;

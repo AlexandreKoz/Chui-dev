@@ -7,7 +7,7 @@
 //      at the first (or first restarted) timestep candidate WITHOUT any manual
 //      setCompositionTransport(): the table's temperature axis covers either
 //      only the cell-local mu or only the reference mu, so a wrong mu leaves
-//      the table. Table + composition is refused on every rank of a multi-rank
+//      the table. Table + composition is admitted on every rank of a multi-rank
 //      run, and a rank without its sidecar refuses every rank, before any
 //      magnetic state is seeded or a stepper is bound.
 //  A2  attempt leases bound the real buffers and are gone after a rejection;
@@ -300,15 +300,13 @@ void testMissingSidecarRefusedEverywhere(const parallel::MpiContext& mpi, const 
   requireEverywhere(mpi, rig.seedAndForecast() > 0.0, "the restored state is admitted");
 }
 
-void testDistributedTableRefusedBeforeBind(const parallel::MpiContext& mpi, const TableSpec& table) {
+// MHD-21B: table coefficients with composition are admitted on several ranks.
+void testDistributedTableAdmitted(const parallel::MpiContext& mpi, const TableSpec& table) {
   Rig rig(mpi, makeConfig(Backend::kFixedHybrid, Provider::kTable, table.path, 0.0), CompositionPattern::kContact);
-  const Snapshot before = snapshot(rig.state);
-  const auto refusal = refusalOf([&]() { (void)rig.seedAndForecast(); });
-  requireEverywhere(mpi, contains(refusal, "MHD_UNSUPPORTED_PHYSICS") || (refusal.has_value() && mpi.worldRank() != 0),
-                    "table coefficients with composition refused on every rank");
-  requireEverywhere(mpi, rig.state.magnetic_faces.patches.empty() && !rig.bridge->compositionTransportActive() &&
-                             sameSnapshot(before, snapshot(rig.state)),
-                    "the refusal precedes seeding and binding");
+  const double dt = rig.seedAndForecast();
+  requireEverywhere(mpi, rig.bridge->compositionTransportActive() && rig.bridge->particleClosureLaneActive() &&
+                             std::isfinite(dt) && dt > 0.0,
+                    "table coefficients with composition admitted on every rank");
 }
 
 // The production owner exactly as the TimeCoordinator drives it.
@@ -797,7 +795,7 @@ int run(const parallel::MpiContext& mpi, bool governed_case) {
   testTerminalFaultKeepsItsType(mpi, constant, clean);
   testMemoryContract(mpi, constant, clean);
   if (mpi.worldSize() > 1) {
-    testDistributedTableRefusedBeforeBind(mpi, table);
+    testDistributedTableAdmitted(mpi, table);
   } else {
     testFirstForecastSeesCellLocalMu(mpi);
     testGovernedForecastIsAdmitted(mpi);
