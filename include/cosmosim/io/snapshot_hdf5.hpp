@@ -321,9 +321,20 @@ void writeSnapshotSetCompletionMarker(
 // Compatibility entry points retained for existing callers. They now use the
 // explicit CHUI science-snapshot implementation rather than a merged dialect.
 
+// Compare the magnetic output of a closed science file with the live state, in
+// bounded chunks: Header magnetic attributes, this file's (or this rank's)
+// PartType0/MagneticField and MagneticPressure rows in gas_cell_id order, and,
+// when mhd.io.output_face_flux is set, its /MHD/FaceFlux patches and lanes.
+// Throws on any difference; a no-op when MHD is disabled.
+void verifyScienceSnapshotMagneticOutputHdf5(
+    const std::filesystem::path& input_path,
+    const SnapshotWritePayload& payload,
+    const SnapshotIoPolicy& policy = {});
+
 // Verify only the rank-owned hyperslabs of a collective single-file science
 // snapshot against the authoritative local state. The check is bounded and
-// does not materialize global state on rank 0.
+// does not materialize global state on rank 0. Includes the magnetic check
+// above.
 void verifySingleFileScienceSnapshotPartitionHdf5(
     const std::filesystem::path& input_path,
     const SnapshotWritePayload& payload,

@@ -1650,6 +1650,24 @@ if(COSMOSIM_ENABLE_TESTS)
     endforeach()
   endif()
 
+  # B2 (MHD-C20-04): snapshot readback of the magnetic output.
+  add_executable(test_integration_mhd_snapshot_readback_mpi
+    tests/integration/test_mhd_snapshot_readback_mpi.cpp)
+  target_include_directories(test_integration_mhd_snapshot_readback_mpi PRIVATE
+    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests)
+  target_link_libraries(test_integration_mhd_snapshot_readback_mpi PRIVATE cosmosim_all)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_readback_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_mhd_snapshot_readback_mpi_np${chui_readback_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_readback_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_mhd_snapshot_readback_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_mhd_snapshot_readback_mpi_np${chui_readback_np}
+        PROPERTIES PROCESSORS ${chui_readback_np} SKIP_RETURN_CODE 77 TIMEOUT 300
+                   LABELS "mpi;distributed;mhd;snapshot;integration")
+    endforeach()
+  endif()
+
   # Pass 20B (R20-06): the bounded donor phase of a magnetized composition
   # attempt against an allgather oracle, with faults and corrupted payloads.
   add_executable(test_integration_mhd_composition_donor_stream_mpi
