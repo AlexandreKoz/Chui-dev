@@ -187,6 +187,17 @@ const std::vector<ExtendedKeyDefault>& extendedPhysicsSectionKeyDefaults() {
       {"instruments.beam_reference_mhz", "0"},
       {"instruments.dish_diameter_m", "0"},
       {"instruments.source_distance_mpc", "0"},
+      {"lightcone.enabled", "false"},
+      {"lightcone.observer_x_mpc_comoving", "0"},
+      {"lightcone.observer_y_mpc_comoving", "0"},
+      {"lightcone.observer_z_mpc_comoving", "0"},
+      {"lightcone.axis_theta_deg", "0"},
+      {"lightcone.axis_phi_deg", "0"},
+      {"lightcone.field_of_view_deg", "0"},
+      {"lightcone.pixels_per_side", "0"},
+      {"lightcone.max_redshift", "0"},
+      {"lightcone.output_stem", "lightcone"},
+      {"lightcone.max_product_mib", "65536"},
   };
   return keys;
 }
@@ -239,6 +250,22 @@ void parseExtendedPhysicsSectionsAfterNeutrinos(const ExtendedKeyLookup& lookup,
   in.beam_reference_mhz = parseSectionDouble(lookup(key("beam_reference_mhz")), key("beam_reference_mhz"));
   in.dish_diameter_m = parseSectionDouble(lookup(key("dish_diameter_m")), key("dish_diameter_m"));
   in.source_distance_mpc = parseSectionDouble(lookup(key("source_distance_mpc")), key("source_distance_mpc"));
+  LightconeConfig& lc = config.extended.lightcone;
+  const auto number = [&](const char* name) {
+    const std::string full = std::string("lightcone.") + name;
+    return parseSectionDouble(lookup(full), full);
+  };
+  lc.enabled = parseSectionBool(lookup("lightcone.enabled"), "lightcone.enabled");
+  lc.observer_x_mpc_comoving = number("observer_x_mpc_comoving");
+  lc.observer_y_mpc_comoving = number("observer_y_mpc_comoving");
+  lc.observer_z_mpc_comoving = number("observer_z_mpc_comoving");
+  lc.axis_theta_deg = number("axis_theta_deg");
+  lc.axis_phi_deg = number("axis_phi_deg");
+  lc.field_of_view_deg = number("field_of_view_deg");
+  lc.pixels_per_side = parseSectionUint(lookup("lightcone.pixels_per_side"), "lightcone.pixels_per_side");
+  lc.max_redshift = number("max_redshift");
+  lc.output_stem = trimmedValue(lookup("lightcone.output_stem"));
+  lc.max_product_mib = parseSectionUint(lookup("lightcone.max_product_mib"), "lightcone.max_product_mib");
 }
 
 void appendExtendedPhysicsSectionsAfterNeutrinos(NormalizedConfigStream& stream, const ExtendedPhysicsConfig& extended) {
@@ -292,6 +319,20 @@ void appendExtendedPhysicsSectionsAfterNeutrinos(NormalizedConfigStream& stream,
     stream << "dish_diameter_m = " << in.dish_diameter_m << '\n';
     stream << "source_distance_mpc = " << in.source_distance_mpc << '\n';
   }
+  const LightconeConfig& lc = extended.lightcone;
+  if (lc.enabled) {
+    stream << "\n[lightcone]\nenabled = true\n";
+    stream << "observer_x_mpc_comoving = " << lc.observer_x_mpc_comoving << '\n';
+    stream << "observer_y_mpc_comoving = " << lc.observer_y_mpc_comoving << '\n';
+    stream << "observer_z_mpc_comoving = " << lc.observer_z_mpc_comoving << '\n';
+    stream << "axis_theta_deg = " << lc.axis_theta_deg << '\n';
+    stream << "axis_phi_deg = " << lc.axis_phi_deg << '\n';
+    stream << "field_of_view_deg = " << lc.field_of_view_deg << '\n';
+    stream << "pixels_per_side = " << lc.pixels_per_side << '\n';
+    stream << "max_redshift = " << lc.max_redshift << '\n';
+    stream << "output_stem = " << lc.output_stem << '\n';
+    stream << "max_product_mib = " << lc.max_product_mib << '\n';
+  }
 }
 
 void validateExtendedPhysicsSectionsAfterNeutrinos(const SimulationConfig& config) {
@@ -306,6 +347,39 @@ void validateExtendedPhysicsSectionsAfterNeutrinos(const SimulationConfig& confi
                        "MHD level stepper has no CR stage; CR state is not allocated on AMR patches, not carried "
                        "through halo/EMF exchange, regrid, migration or restart, and no SN/AGN feedback budget "
                        "debits CR energy (FAIL_CLOSED; see the extended-physics ledger, CR07)");
+  }
+  const LightconeConfig& lc = config.extended.lightcone;
+  if (!lc.enabled) {
+    requireSection(lc == LightconeConfig{},
+                   "lightcone.enabled=false but other [lightcone] keys differ from their defaults; those keys would "
+                   "have no effect. Remove them or set lightcone.enabled=true");
+  } else {
+    requireSection(buildModePolicy(config.mode).cosmological_comoving_frame,
+                   "lightcone needs a cosmological comoving run");
+    requireSection(config.numerics.integrator_time_variable == IntegratorTimeVariable::kScaleFactor ||
+                       config.numerics.integrator_time_variable == IntegratorTimeVariable::kLogScaleFactor,
+                   "lightcone places the observer at numerics.a_end: integrate in scale_factor or log_scale_factor");
+    requireSection(config.numerics.a_end <= 1.0 && config.numerics.a_begin < config.numerics.a_end,
+                   "lightcone needs numerics.a_begin < numerics.a_end <= 1");
+    requireSection(config.physics.thermochemistry_backend != ThermochemistryBackendMode::kLegacyCooling,
+                   "lightcone needs species-resolved composition lanes (n_e) from a Part 2 thermochemistry backend; "
+                   "the legacy cooling path carries no species and no value is substituted");
+    requireSection(config.numerics.hierarchical_max_rung == 0,
+                   "lightcone records gas runs, which require numerics.hierarchical_max_rung=0");
+    requireSection(!config.mhd.enabled,
+                   "lightcone is not admitted with mhd.enabled=true (not tested with magnetized composition transport)");
+    requireSection(lc.pixels_per_side >= 1U && lc.pixels_per_side <= 4096U,
+                   "lightcone.pixels_per_side must lie in [1, 4096]");
+    requireSection(lc.field_of_view_deg > 0.0 && lc.field_of_view_deg <= 120.0,
+                   "lightcone.field_of_view_deg must lie in (0, 120] (gnomonic square field)");
+    requireSection(lc.axis_theta_deg >= 0.0 && lc.axis_theta_deg <= 180.0 && std::abs(lc.axis_phi_deg) <= 360.0,
+                   "lightcone.axis_theta_deg must lie in [0, 180] and axis_phi_deg in [-360, 360]");
+    requireSection(lc.max_redshift > 0.0 && 1.0 / (1.0 + lc.max_redshift) < config.numerics.a_end,
+                   "lightcone.max_redshift must reach beyond the observer: 1/(1+max_redshift) < numerics.a_end");
+    requireSection(!lc.output_stem.empty() && lc.output_stem.find('/') == std::string::npos &&
+                       lc.output_stem.find("..") == std::string::npos,
+                   "lightcone.output_stem must be a plain file stem (no path separators)");
+    requireSection(lc.max_product_mib >= 1U, "lightcone.max_product_mib must be >= 1");
   }
   const InstrumentsConfig& in = config.extended.instruments;
   if (!in.enabled) {

@@ -46,6 +46,7 @@
 #include "workflows/internal/runtime_stage_resource_access.hpp"
 #include "workflows/internal/star_formation_geometry.hpp"
 #include "cosmosim/workflows/migration_balance_runtime.hpp"
+#include "cosmosim/workflows/analysis_runtime.hpp"
 #include "cosmosim/workflows/output_restart_runtime.hpp"
 
 namespace cosmosim::workflows {
@@ -1202,6 +1203,13 @@ void TimeCoordinator::runRungZeroSegment(
     FailureCoordinator(m_services).rethrowCollectiveFailure(
         magnetic_failure, "MHD magnetic-state initialization");
   }
+  const bool observe_accepted_states =
+      m_accepted_state_observer != nullptr && m_accepted_state_observer->recordsAcceptedStates();
+  if (observe_accepted_states) {
+    m_hydro_amr.prepareObservableGasState(state);
+    m_accepted_state_observer->beginAcceptedStates(
+        state, integrator_state.step_index, integrator_state.current_scale_factor);
+  }
 
   const std::uint64_t run_start_step_index = integrator_state.step_index;
   const std::uint64_t configured_segment_steps = options.max_steps_override > 0
@@ -1740,6 +1748,12 @@ void TimeCoordinator::runRungZeroSegment(
     }
     ensureSchedulersCoverState(state, particle_scheduler, gas_cell_scheduler);
     syncTimeBinsFromSchedulers(particle_scheduler, gas_cell_scheduler, state);
+    // The step is accepted (retries are behind us); record it before its
+    // output so a checkpoint never lies ahead of the recorded products.
+    if (observe_accepted_states) {
+      m_accepted_state_observer->recordAcceptedStep(
+          state, integrator_state.step_index, step_begin_scale_factor, integrator_state.current_scale_factor);
+    }
     if (integrator_state.last_completed_restart_safe &&
         integrator_state.last_completed_boundary_kind !=
             core::StepBoundaryKind::kLocalActiveBinStep) {

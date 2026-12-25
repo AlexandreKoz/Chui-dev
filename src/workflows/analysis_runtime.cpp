@@ -17,6 +17,7 @@
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/core/simulation_mode.hpp"
 #include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/observables/lightcone_product.hpp"
 #include "cosmosim/observables/observable_pipeline.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
@@ -40,6 +41,9 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
     // validateExtendedPhysicsConfig: species lanes, products; collective over ranks).
     if (config.extended.observables.enabled) {
       m_observables = std::make_unique<observables::ObservablePipeline>(config, &m_services.mpi_context);
+    }
+    if (config.extended.lightcone.enabled) {
+      m_lightcone = std::make_unique<observables::LightconeRecorder>(config, &m_services.mpi_context);
     }
   }
 
@@ -424,6 +428,22 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
            "optional_diagnostic_science_heavy=" + describe(m_science_heavy_pending) + "\n";
   }
 
+  [[nodiscard]] bool recordsAcceptedStates() const noexcept override { return m_lightcone != nullptr; }
+
+  void beginAcceptedStates(const core::SimulationState& state, std::uint64_t completed_step,
+                           double scale_factor) override {
+    if (m_lightcone != nullptr) {
+      m_lightcone->begin(state, completed_step, scale_factor, m_services.memory_governor);
+    }
+  }
+
+  void recordAcceptedStep(const core::SimulationState& state, std::uint64_t completed_step,
+                          double scale_factor_begin, double scale_factor_end) override {
+    if (m_lightcone != nullptr) {
+      m_lightcone->record(state, completed_step, scale_factor_begin, scale_factor_end, m_services.memory_governor);
+    }
+  }
+
   void finalizePending(std::uint64_t completed_step, double time_code,
                        double scale_factor) override {
     // A02-05: the run ends after an accepted step; its staged observable
@@ -458,6 +478,9 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
       });
       pending.clear();
     };
+    if (m_lightcone != nullptr) {
+      static_cast<void>(m_lightcone->finalize(completed_step));
+    }
     drop(m_science_light_pending, "science_light");
     drop(m_science_heavy_pending, "science_heavy");
   }
@@ -473,6 +496,7 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
   internal::OptionalDiagnosticCadence m_science_light_pending;
   internal::OptionalDiagnosticCadence m_science_heavy_pending;
   std::unique_ptr<observables::ObservablePipeline> m_observables;
+  std::unique_ptr<observables::LightconeRecorder> m_lightcone;
 };
 
 }  // namespace

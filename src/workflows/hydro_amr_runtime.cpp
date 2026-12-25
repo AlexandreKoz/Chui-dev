@@ -4251,6 +4251,11 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     m_mhd->ensureMagneticState(state, integrator, magnetizedDomain(state), /*allow_seed=*/true);
   }
 
+  void prepareObservableGasState(core::SimulationState& state) override {
+    prepareGasComposition(state, "observable composition preparation");
+    hydro::refreshGasTemperatureMirror(state, {}, m_temperature_k_per_internal_energy_code);
+  }
+
   void rederiveGasCompositionCaches(core::SimulationState& state) noexcept override {
     (void)m_composition_cache.rederiveAfterLayoutEvent(state, m_composition_closure,
                                                        m_temperature_k_per_internal_energy_code);
