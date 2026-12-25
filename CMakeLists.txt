@@ -1541,6 +1541,12 @@ if(COSMOSIM_ENABLE_TESTS)
   add_test(NAME unit_mhd_tiled_edge_consistency COMMAND test_unit_mhd_tiled_edge_consistency)
   set_tests_properties(unit_mhd_tiled_edge_consistency PROPERTIES LABELS "mhd;unit")
 
+  add_executable(test_unit_mhd_boundary_energy_budget
+    tests/unit/mhd/test_mhd_boundary_energy_budget.cpp)
+  target_link_libraries(test_unit_mhd_boundary_energy_budget PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_boundary_energy_budget COMMAND test_unit_mhd_boundary_energy_budget)
+  set_tests_properties(unit_mhd_boundary_energy_budget PROPERTIES LABELS "mhd;unit")
+
   add_executable(test_integration_mhd_amr_mpi_restarts
     tests/integration/test_mhd_amr_mpi_restarts.cpp)
   target_link_libraries(test_integration_mhd_amr_mpi_restarts PRIVATE
