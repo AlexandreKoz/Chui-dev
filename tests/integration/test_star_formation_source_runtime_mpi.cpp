@@ -12,6 +12,8 @@
 #include "../support/multirank_snapshot_layout.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/core/build_config.hpp"
+#include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/workflows/gravity_source_ownership.hpp"
 
@@ -410,6 +412,46 @@ std::string sidecarValue(std::string_view text, std::string_view key) {
 
 }  // namespace
 
+#if COSMOSIM_ENABLE_MPI
+// BAR-B04: a composition refusal on one rank stops every rank before any rank
+// publishes its sidecar.
+void runCompositionRefusalContract(int world_rank) {
+  namespace core = cosmosim::core;
+  namespace physics = cosmosim::physics;
+  core::SimulationState state;
+  state.resizeCells(64U);
+  std::vector<core::GasCellIdentityRecord> records;
+  for (std::uint32_t row = 0; row < 64U; ++row) {
+    state.cells.mass_code[row] = 1.0;
+    state.gas_cells.gas_cell_id[row] = 1U + static_cast<std::uint64_t>(world_rank) * 64U + row;
+    records.push_back({.gas_cell_id = state.gas_cells.gas_cell_id[row], .parent_particle_id = std::nullopt,
+                       .owning_patch_id = 1, .local_cell_row = row});
+  }
+  state.gas_cell_identity.assign(std::move(records));
+  core::PhysicsConfig config{};
+  config.thermochemistry_backend = core::ThermochemistryBackendMode::kFixedHybrid;
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{
+      .hard_limit_bytes = world_rank == 0 ? 256ULL : 0ULL});
+  const cosmosim::parallel::MpiContext mpi{};
+  std::exception_ptr failure;
+  physics::GasCompositionInitialization prepared;
+  try {
+    prepared = physics::prepareGasCompositionInitialization(state, config, &governor);
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  bool refused = false;
+  try {
+    mpi.rethrowCollectivePreparationFailure(failure, "test composition preparation");
+    physics::publishGasCompositionInitialization(state, std::move(prepared), &governor);
+  } catch (const std::exception&) {
+    refused = true;
+  }
+  assert(refused);
+  assert(!state.gas_composition.enabled());
+}
+#endif
+
 int main(int argc, char** argv) {
 #if COSMOSIM_ENABLE_MPI && COSMOSIM_ENABLE_HDF5
   MPI_Init(&argc, &argv);
@@ -431,6 +473,9 @@ int main(int argc, char** argv) {
   if (world_size != 2) {
     MPI_Finalize();
     return 0;
+  }
+  if (mode == "source_runtime") {
+    runCompositionRefusalContract(world_rank);
   }
   const auto initial_state = makeGlobalState();
   const auto frozen = cosmosim::core::loadFrozenConfigFromString(

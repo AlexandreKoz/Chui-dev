@@ -17,6 +17,8 @@
 
 #include "../support/test_require.hpp"
 #include "cosmosim/core/config.hpp"
+#include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/core/retained_capacity_transaction.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
@@ -188,9 +190,101 @@ void testUnresolvedStaysUnknown() {
   CHUI_REQUIRE(state.gas_cells.temperature_code[0] == 42.0);
 }
 
+// BAR-B04: composition creation and restart restore are admitted by the
+// memory governor before anything is allocated.
+core::SimulationState makeBareState(std::uint32_t rows) {
+  core::SimulationState state;
+  state.resizeCells(rows);
+  std::vector<core::GasCellIdentityRecord> records;
+  for (std::uint32_t row = 0; row < rows; ++row) {
+    state.cells.mass_code[row] = 1.0;
+    state.gas_cells.gas_cell_id[row] = 900U + row;
+    records.push_back({.gas_cell_id = 900U + row, .parent_particle_id = std::nullopt,
+                       .owning_patch_id = 1, .local_cell_row = row});
+  }
+  state.gas_cell_identity.assign(std::move(records));
+  return state;
+}
+
+bool refusedBeforeAllocation(core::SimulationState& state, const core::PhysicsConfig& physics,
+                             std::uint64_t limit) {
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{.hard_limit_bytes = limit});
+  try {
+    (void)ph::ensureGasCompositionInitialized(state, physics, &governor);
+  } catch (const core::MemoryAdmissionError&) {
+    const auto snapshot = governor.snapshot();
+    return !state.gas_composition.enabled() && state.gas_composition.ownedCapacityBytes() == 0U &&
+        snapshot.reserved_bytes == 0U && snapshot.committed_bytes == 0U &&
+        snapshot.baseline_owned_bytes == 0U;
+  }
+  return false;
+}
+
+// Success keeps exactly the retained capacity in the governor baseline.
+std::uint64_t admitAndMeasure(core::SimulationState& state, const core::PhysicsConfig& physics,
+                              bool expect_initialized) {
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{.hard_limit_bytes = 1U << 26U});
+  governor.setBaselineOwnedBytes(1000U);
+  CHUI_REQUIRE(ph::ensureGasCompositionInitialized(state, physics, &governor) == expect_initialized);
+  const std::uint64_t owned = state.gas_composition.ownedCapacityBytes();
+  const auto snapshot = governor.snapshot();
+  CHUI_REQUIRE(snapshot.baseline_owned_bytes == 1000U + owned);
+  CHUI_REQUIRE(snapshot.reserved_bytes == 0U && snapshot.committed_bytes == 0U);
+  CHUI_REQUIRE(snapshot.peak_accounted_bytes >= 1000U + owned);
+  return owned;
+}
+
+void testCompositionAdmission(const core::PhysicsConfig& physics, std::uint32_t rows,
+                              bool explicit_sparse_row) {
+  core::SimulationState state = makeBareState(rows);
+  CHUI_REQUIRE(rows == 0U || refusedBeforeAllocation(state, physics, 64U));  // zero rows need no bytes
+  const std::uint64_t owned = admitAndMeasure(state, physics, true);
+  CHUI_REQUIRE(owned > 0U || rows == 0U);
+  auto& sidecar = state.gas_composition;
+  // The reservation is sized before allocating, so the forecast must be exact.
+  CHUI_REQUIRE(owned == core::GasCompositionSidecar::forecastCapacityBytes(
+                            sidecar.descriptor(), sidecar.sparseLaneCount(), rows, 0U));
+  if (explicit_sparse_row) {
+    CHUI_REQUIRE(sidecar.sparseStorageEnabled());
+    cosmosim::core::RetainedCapacityTransaction capacity([&sidecar] { return sidecar.ownedCapacityBytes(); });
+    sidecar.planSparseRowCapacity(capacity, 1U);
+    capacity.execute(nullptr, core::MemoryClass::kCanonicalPersistent, "test.sparse");
+    sidecar.activateSparseRow(1U);
+    sidecar.setValue(sidecar.sparseLaneBegin(), 1U, 0.25);
+  }
+  const std::vector<double> row = rows > 1U ? sidecar.packRow(1U) : std::vector<double>{};
+  ph::packGasCompositionIntoModuleSidecar(state);
+  sidecar = core::GasCompositionSidecar{};
+  CHUI_REQUIRE(rows == 0U || refusedBeforeAllocation(state, physics, 64U));  // zero rows need no bytes
+  const std::uint64_t restored = admitAndMeasure(state, physics, false);
+  CHUI_REQUIRE(rows == 0U || restored >= owned);
+  CHUI_REQUIRE(sidecar.rowCount() == rows);
+  if (rows > 1U) {
+    const std::vector<double> after = sidecar.packRow(1U);
+    for (std::size_t i = 0; i < row.size(); ++i) {
+      CHUI_REQUIRE(after[i] == row[i] || (std::isnan(after[i]) && std::isnan(row[i])));
+    }
+  }
+}
+
+void testCompositionAdmissionCases() {
+  const core::PhysicsConfig dense = physicsFor(core::ThermochemistryBackendMode::kFixedHybrid);
+  testCompositionAdmission(dense, 4096U, false);
+  testCompositionAdmission(dense, 0U, false);
+  core::PhysicsConfig sparse = physicsFor(core::ThermochemistryBackendMode::kFixedDetailed);
+  sparse.chemistry_adaptive_selection = core::ChemistryAdaptiveSelectionConfig::kLocalV1;
+  testCompositionAdmission(sparse, 4096U, true);
+  // A run without Part 2 composition reserves and allocates nothing.
+  core::SimulationState state = makeBareState(8U);
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{.hard_limit_bytes = 64U});
+  CHUI_REQUIRE(!ph::ensureGasCompositionInitialized(state, core::PhysicsConfig{}, &governor));
+  CHUI_REQUIRE(governor.snapshot().peak_reserved_bytes == 0U && !state.gas_composition.enabled());
+}
+
 }  // namespace
 
 int main() {
+  testCompositionAdmissionCases();
   testRefreshRederivesMuBeforeTemperature();
   testLayoutEventsRederiveExactly();
   testUnresolvedStaysUnknown();

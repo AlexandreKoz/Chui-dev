@@ -1,5 +1,7 @@
 #include "cosmosim/core/gas_composition_sidecar.hpp"
 
+#include "cosmosim/core/memory_governor.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -513,6 +515,32 @@ std::uint64_t GasCompositionSidecar::ownedCapacityBytes() const noexcept {
             chemistry_cumulative_radiative_loss_erg.capacity() +
             chemistry_cumulative_heating_gain_erg.capacity() +
             mean_molecular_weight.capacity()) * sizeof(double);
+  return bytes;
+}
+
+std::uint64_t GasCompositionSidecar::forecastCapacityBytes(
+    const GasCompositionLayoutDescriptor& descriptor, std::size_t sparse_lane_count,
+    std::size_t row_count, std::size_t sparse_row_capacity) {
+  if (!descriptor.enabled()) return 0U;
+  if (sparse_lane_count > descriptor.lane_count) {
+    throw std::invalid_argument("GasCompositionSidecar forecast: sparse lanes exceed the layout");
+  }
+  constexpr const char* k_context = "gas composition capacity forecast";
+  const auto times = [](std::uint64_t a, std::uint64_t b) {
+    return checkedMemoryBytesMultiply(a, b, k_context);
+  };
+  const auto plus = [](std::uint64_t a, std::uint64_t b) { return checkedMemoryBytesAdd(a, b, k_context); };
+  // Per row: the dense lanes, the gas_cell_id mirror, ten double histories
+  // and the two tag bytes.
+  const std::uint64_t dense_lanes = descriptor.lane_count - sparse_lane_count;
+  const std::uint64_t row_bytes =
+      plus(times(plus(dense_lanes, 10U), sizeof(double)), sizeof(std::uint64_t) + 2U);
+  std::uint64_t bytes = times(row_count, row_bytes);
+  bytes = plus(bytes, times(sparse_lane_count, sizeof(std::uint32_t)));
+  if (sparse_lane_count != 0U) {
+    bytes = plus(bytes, times(sparse_row_capacity,
+                              plus(times(sparse_lane_count, sizeof(double)), sizeof(std::uint64_t))));
+  }
   return bytes;
 }
 
