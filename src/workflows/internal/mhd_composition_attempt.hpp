@@ -61,6 +61,21 @@ void admitCompositionSparseActivation(core::SimulationState& state,
                                       core::MemoryGovernor* governor,
                                       std::string_view owner_label);
 
+// Memory contract of the composition transport buffers (stage records and
+// deltas, accepted gas mass, remote donor rows and the owner map). It is a
+// limit of its own, beside MHD's 512 B per active cell (MP02), and is not
+// configurable:
+//   (16 L + 188) B per active cell + (16 L + 152) B per remote donor cell
+//   + 32 L B of fixed lane scratch per rank,          L = composition lanes.
+// 188 covers the thinnest legal patch (2^3 with PLM: 4.5 face records a cell).
+[[nodiscard]] std::uint64_t mhdCompositionLimitBytes(std::size_t lanes, std::uint64_t active_cells,
+                                                     std::uint64_t remote_cells);
+
+struct MhdCompositionMemoryContract {
+  std::uint64_t need_bytes = 0U;   // peak of the stage B coexistence on this rank
+  std::uint64_t limit_bytes = 0U;
+};
+
 class MhdCompositionAttempt {
  public:
   using RemoteOwnerMap = std::vector<std::pair<std::uint64_t, int>>;
@@ -96,12 +111,17 @@ class MhdCompositionAttempt {
   // Number of prepare() calls (one per attempt that reached the hook).
   [[nodiscard]] std::uint64_t preparedAttempts() const noexcept { return m_prepared_attempts; }
   void setStageFaultProbe(StageFaultProbe probe) { m_fault_probe = std::move(probe); }
+  // The contract as evaluated by the last prepare() on this rank.
+  [[nodiscard]] const MhdCompositionMemoryContract& memoryContract() const noexcept { return m_contract; }
+  // Test seam only: can lower the contract limit, never raise it.
+  void setMemoryContractCeilingForTest(std::uint64_t bytes) noexcept { m_contract_ceiling = bytes; }
 
  private:
   std::span<const double> prepare(std::span<const double> accepted_mass);
   std::span<const double> prepareStages(std::span<const double> accepted_mass);
   void commit() noexcept;
   void requirePublishableLayout() const;
+  void requireMemoryContract();
   void settleStage(physics::CompositionFluxAccumulator& flux, core::MemoryReservation& reservation,
                    std::uint64_t admitted_bytes, std::size_t stage);
 
@@ -116,6 +136,8 @@ class MhdCompositionAttempt {
   std::unique_ptr<physics::CompositionFluxAccumulator> m_stage_a;
   std::unique_ptr<physics::CompositionFluxAccumulator> m_stage_b;
   RemoteOwnerMap m_remote_owner;
+  MhdCompositionMemoryContract m_contract{};
+  std::uint64_t m_contract_ceiling = ~std::uint64_t{0};
   physics::CompositionTransportCommitReport m_last_commit{};
   bool m_committed = false;
   std::uint64_t m_prepared_attempts = 0U;

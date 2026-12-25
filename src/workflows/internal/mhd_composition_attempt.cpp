@@ -1,7 +1,9 @@
 #include "workflows/internal/mhd_composition_attempt.hpp"
 
+#include <algorithm>
 #include <exception>
 #include <stdexcept>
+#include <string>
 
 #include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
@@ -26,6 +28,18 @@ void admitCompositionSparseActivation(core::SimulationState& state,
       core::checkedSizeAdd(composition.sparseActiveRowCount(), activate,
                            "transport sparse composition row capacity"));
   sparse_capacity.execute(governor, core::MemoryClass::kCanonicalPersistent, owner_label);
+}
+
+std::uint64_t mhdCompositionLimitBytes(std::size_t lanes, std::uint64_t active_cells,
+                                       std::uint64_t remote_cells) {
+  constexpr const char* k_what = "MHD composition memory contract";
+  const auto per = [lanes](std::uint64_t fixed) {
+    return core::checkedMemoryBytesAdd(core::checkedMemoryBytesMultiply(16U, lanes, k_what), fixed, k_what);
+  };
+  return core::checkedMemoryBytesAdd(
+      core::checkedMemoryBytesAdd(core::checkedMemoryBytesMultiply(per(188U), active_cells, k_what),
+                                  core::checkedMemoryBytesMultiply(per(152U), remote_cells, k_what), k_what),
+      core::checkedMemoryBytesMultiply(32U, lanes, k_what), k_what);
 }
 
 MhdCompositionAttempt::MhdCompositionAttempt(core::SimulationState& state, MhdRuntimeBridge& bridge,
@@ -100,6 +114,36 @@ void MhdCompositionAttempt::settleStage(physics::CompositionFluxAccumulator& flu
   if (reservation.valid()) reservation.shrinkTo(flux.ownedCapacityBytes() + owners);
 }
 
+// Forecast of the largest coexistence of the attempt (settled stage A plus the
+// full stage B buffers), checked before stage A allocates anything. The caller
+// puts the refusal to the collective vote.
+void MhdCompositionAttempt::requireMemoryContract() {
+  constexpr const char* k_what = "MHD composition memory contract";
+  const std::size_t lanes = m_state.gas_composition.laneCount();
+  const std::uint64_t active = m_bridge.activeCellCount();
+  const std::uint64_t remote = m_bridge.compositionRemoteCellCount();
+  const std::uint64_t delta = physics::CompositionFluxAccumulator::deltaBufferBytes(lanes, m_state.cells.size());
+  std::uint64_t need = core::checkedMemoryBytesMultiply(m_state.cells.size(), sizeof(double), k_what);
+  // Settled stage A: delta, element budget and the owner map.
+  need = core::checkedMemoryBytesAdd(need, delta, k_what);
+  need = core::checkedMemoryBytesAdd(
+      need, physics::CompositionFluxAccumulator::laneScratchBytes(lanes), k_what);
+  need = core::checkedMemoryBytesAdd(
+      need, core::checkedMemoryBytesMultiply(remote, sizeof(RemoteOwnerMap::value_type), k_what), k_what);
+  // Stage B.
+  need = core::checkedMemoryBytesAdd(need, delta, k_what);
+  need = core::checkedMemoryBytesAdd(
+      need, m_bridge.compositionTransferStorageBytes(lanes, /*include_owner_map=*/false), k_what);
+  m_contract = {need, std::min(mhdCompositionLimitBytes(lanes, active, remote), m_contract_ceiling)};
+  if (m_contract.need_bytes > m_contract.limit_bytes) {
+    throw std::runtime_error("MHD composition transport memory contract: need " +
+                             std::to_string(m_contract.need_bytes) + " > limit " +
+                             std::to_string(m_contract.limit_bytes) + " bytes (lanes " + std::to_string(lanes) +
+                             ", active cells " + std::to_string(active) + ", remote cells " +
+                             std::to_string(remote) + ")");
+  }
+}
+
 std::span<const double> MhdCompositionAttempt::prepareStages(std::span<const double> accepted_mass) {
   const bool distributed = static_cast<bool>(m_distributed);
   for (std::size_t stage = 0; stage < 2U; ++stage) {
@@ -111,7 +155,10 @@ std::span<const double> MhdCompositionAttempt::prepareStages(std::span<const dou
     try {
       if (m_fault_probe) m_fault_probe(stage);
       if (m_state.gas_composition.enabled()) {
-        if (stage == 0U) requirePublishableLayout();
+        if (stage == 0U) {
+          requirePublishableLayout();
+          requireMemoryContract();
+        }
         // Per stage: one lanes x rows delta buffer, one record per leaf face
         // and the remote donor/correction rows of the distributed completion
         // (pass 20A: the exact counts, not six records per cell). The two
@@ -119,7 +166,10 @@ std::span<const double> MhdCompositionAttempt::prepareStages(std::span<const dou
         const std::uint64_t delta_bytes = physics::CompositionFluxAccumulator::deltaBufferBytes(
             m_state.gas_composition.laneCount(), m_state.cells.size());
         stage_bytes = core::checkedMemoryBytesAdd(
-            delta_bytes, m_bridge.compositionTransferStorageBytes(m_state.gas_composition.laneCount()),
+            delta_bytes,
+            // Stage A owns the remote owner map; stage B reuses it.
+            m_bridge.compositionTransferStorageBytes(m_state.gas_composition.laneCount(),
+                                                     /*include_owner_map=*/stage == 0U),
             "MHD composition stage buffers");
         if (m_governor != nullptr) {
           reservation = m_governor->reserve(core::MemoryClass::kPhaseResident, stage_bytes,
