@@ -985,7 +985,7 @@ reason. Required/refused combinations:
 
 | Predicate | Requirement |
 |---|---|
-| `numerics.global_step_max_retries` | `>= 1` (the global-step transaction owns MHD retries; until the gravity rollback of gas runs exists, a rejected step stops the run with an explicit error) |
+| `numerics.global_step_max_retries` | `>= 1` (the global-step transaction owns MHD retries: a numerically rejected step, with or without gas, is rolled back and retried at half the interval. Not supported with `treepm_pm_reuse_policy = stale_within_cadence`, whose reused mesh is not saved; a rejection then stops the run) |
 | `numerics.hierarchical_max_rung` | `0` (one synchronized interval for all leaves) |
 | `numerics.amr_time_stepping`, `mhd_amr.distributed_subcycling` | `synchronized`, `false` (tier `mhd_ref_amr_subcycled` not implemented) |
 | `numerics.amr_regrid_mode` | any (pass 06: `automatic` applies every refine/derefine as one gas + magnetic transaction, `MhdRuntimeBridge::applyMagnetizedRegridPlan`; patch dimensions must be even; development status, unvalidated) |

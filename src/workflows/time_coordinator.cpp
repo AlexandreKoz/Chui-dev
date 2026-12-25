@@ -1212,7 +1212,7 @@ void TimeCoordinator::runRungZeroSegment(
   // With numerics.global_step_max_retries > 0, the complete authoritative
   // step-start state (SimulationState incl. composition/star/module
   // sidecars and AMR hierarchy, integrator, both schedulers, pending output,
-  // gravity endpoint force) is captured under MemoryGovernor admission. A
+  // gravity force cache of particles and gas cells) is captured under MemoryGovernor admission. A
   // stage that rejects with kNumericalRetry on any rank (collective verdict)
   // restores everything and retries the SAME physical model with half the
   // interval (legal retry). Any other rejection kind (model downgrade,
@@ -1229,8 +1229,7 @@ void TimeCoordinator::runRungZeroSegment(
     std::optional<core::HierarchicalTimeBinScheduler> particles;
     std::optional<core::HierarchicalTimeBinScheduler> cells;
     internal::PendingOutputBoundary pending{};
-    TransactionalForceEndpoint force_endpoint{};
-    std::uint64_t layout_certificate = 0U;
+    GlobalStepForceSnapshot forces{};
     core::MemoryReservation reservation;
   };
   const std::uint32_t global_step_max_retries =
@@ -1239,14 +1238,6 @@ void TimeCoordinator::runRungZeroSegment(
   double global_step_retry_dt_limit = 0.0;
   bool test_rejection_armed =
       options.global_step_test_reject_point != GlobalStepTestRejectPoint::kNone;
-  const auto layoutCertificate = [&state]() {
-    std::uint64_t hash = 1469598103934665603ULL;
-    const auto mix = [&hash](std::uint64_t v) { hash ^= v; hash *= 1099511628211ULL; };
-    mix(state.particles.size());
-    for (const std::uint64_t id : state.particle_sidecar.particle_id) mix(id);
-    mix(state.cells.size());
-    return hash;
-  };
   while (integrator_state.step_index < target_step_index &&
          integrator_state.current_time_code < config.numerics.t_code_end) {
     const RuntimeConsoleReporter::Clock::time_point console_step_begin =
@@ -1267,8 +1258,10 @@ void TimeCoordinator::runRungZeroSegment(
               core::collectSchedulerMemoryReport(particle_scheduler, gas_cell_scheduler));
           retry_point.reservation = m_services.memory_governor->reserve(
               core::MemoryClass::kPhaseResident,
-              core::checkedMemoryBytesAdd(state_copy_bytes, scheduler_copy_bytes,
-                                          "global-step rollback state plus scheduler copy"),
+              core::checkedMemoryBytesAdd(
+                  core::checkedMemoryBytesAdd(state_copy_bytes, scheduler_copy_bytes,
+                                              "global-step rollback state plus scheduler copy"),
+                  m_gravity.globalStepForceSnapshotBytes(), "global-step rollback forces"),
               "time.global_step_rollback.state_copy");
           retry_point.reservation.commit();
         }
@@ -1277,14 +1270,7 @@ void TimeCoordinator::runRungZeroSegment(
         retry_point.particles.emplace(particle_scheduler);
         retry_point.cells.emplace(gas_cell_scheduler);
         retry_point.pending = pending_output;
-        retry_point.layout_certificate = layoutCertificate();
-        // Only the gas-free hierarchical driver keeps a complete row-aligned
-        // force endpoint. Without one the step still runs; a rejection that
-        // would need it is refused below instead of retried.
-        if (m_gravity.hierarchicalEndpointForceReusable(state, integrator_state)) {
-          m_gravity.captureTransactionalForceEndpoint(
-              state, retry_point.layout_certificate, retry_point.force_endpoint);
-        }
+        m_gravity.captureGlobalStepForces(state, retry_point.forces);
         const std::uint64_t gravity_bytes_before =
             core::memoryReportBaselineOwnedBytes(m_gravity.memoryReport());
         m_gravity.beginCycleTransaction();
@@ -1595,22 +1581,34 @@ void TimeCoordinator::runRungZeroSegment(
                                              : "retry limit exhausted") +
               "): " + rejection_reason);
         }
-        if (m_services.mpi_context.allreduceMaxUint64(retry_point.force_endpoint.valid ? 0U : 1U) != 0U) {
+        if (m_services.mpi_context.allreduceMaxUint64(retry_point.forces.captured ? 0U : 1U) != 0U) {
           throw std::runtime_error(
-              "global step rejected and not retryable (no transactional force endpoint exists for this run: "
-              "gravity rollback covers gas-free hierarchical runs only): " + rejection_reason);
+              "global step rejected and not retryable (the reused long-range mesh of "
+              "treepm_pm_reuse_policy=stale_within_cadence cannot be restored): " + rejection_reason);
         }
         std::exception_ptr restore_failure;
         try {
           const std::uint64_t generation_reached = state.gravitySourceGeneration();
+          const std::uint64_t particle_generation_at_opening = retry_point.state->particleIndexGeneration();
+          const std::uint64_t cell_generation_reached = state.cellIndexGeneration();
+          const std::uint64_t particle_generation_reached = state.particleIndexGeneration();
           state = std::move(*retry_point.state);
           while (state.gravitySourceGeneration() <= generation_reached) state.bumpGravitySourceGeneration();
-          state.bumpCellIndexGeneration();
+          // A rejected attempt may have regridded or formed particles: no cache
+          // stamped during it may match the restored or retried rows.
+          do {
+            state.bumpCellIndexGeneration();
+          } while (state.cellIndexGeneration() <= cell_generation_reached);
+          while (state.particleIndexGeneration() < particle_generation_reached ||
+                 (particle_generation_reached != particle_generation_at_opening &&
+                  state.particleIndexGeneration() <= particle_generation_reached)) {
+            state.bumpParticleIndexGeneration();
+          }
           integrator_state = retry_point.integrator;
           particle_scheduler = std::move(*retry_point.particles);
           gas_cell_scheduler = std::move(*retry_point.cells);
           pending_output = retry_point.pending;
-          m_gravity.rollbackCycleTransaction(retry_point.force_endpoint, state, retry_point.layout_certificate);
+          m_gravity.rollbackGlobalStepTransaction(retry_point.forces, state);
           m_source.restoreRollbackCheckpoint();
           integrator_state.pm_source_generation = state.gravitySourceGeneration();
           syncTimeBinsFromSchedulers(particle_scheduler, gas_cell_scheduler, state);
