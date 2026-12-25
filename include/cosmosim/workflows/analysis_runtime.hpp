@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,7 +35,8 @@ class AnalysisRuntime {
   // global step, before that step's output is written.
   [[nodiscard]] virtual bool recordsAcceptedStates() const noexcept = 0;
   virtual void beginAcceptedStates(
-      const core::SimulationState& state, std::uint64_t completed_step, double scale_factor) = 0;
+      const std::filesystem::path& run_directory, const core::SimulationState& state,
+      std::uint64_t completed_step, double scale_factor) = 0;
   virtual void recordAcceptedStep(const core::SimulationState& state, std::uint64_t completed_step,
                                   double scale_factor_begin, double scale_factor_end) = 0;
 

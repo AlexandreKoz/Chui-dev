@@ -72,9 +72,10 @@ class LightconeRecorder {
   // `mpi` (not owned) is required for a distributed run.
   explicit LightconeRecorder(const core::SimulationConfig& config, const parallel::MpiContext* mpi = nullptr);
 
-  // The state the run starts or resumes from.
-  void begin(const core::SimulationState& state, std::uint64_t step, double scale_factor,
-             core::MemoryGovernor* governor = nullptr);
+  // The state the run starts or resumes from. Everything is written under
+  // `directory` (the run directory).
+  void begin(const std::filesystem::path& directory, const core::SimulationState& state, std::uint64_t step,
+             double scale_factor, core::MemoryGovernor* governor = nullptr);
   // One accepted step ending in `state`.
   void record(const core::SimulationState& state, std::uint64_t step, double a_begin, double a_end,
               core::MemoryGovernor* governor = nullptr);
@@ -115,6 +116,7 @@ class LightconeRecorder {
   std::unique_ptr<lightcone::ComovingDistanceTable> m_distance;
   double m_a_observer = 1.0;
   std::array<double, 3> m_observer_code{};
+  std::filesystem::path m_directory;
   std::string m_config_hash;
   std::optional<Snapshot> m_previous;
   std::vector<LightconeShellRecord> m_shells;  // root only
