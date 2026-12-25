@@ -1647,10 +1647,13 @@ Consequences: with `global_step_max_retries > 0` each step holds one force-cache
 ## 2026-12-25 — Separate memory limit for MHD composition transport
 
 Decision (owner): the composition transport buffers get a counted limit of their own instead of a share of MHD's 512 B
-per active cell (MP02): `(16 L + 160)` B per active cell plus `(16 L + 152)` B per remote donor cell, `L` = lanes, plus
-`32 L` B of fixed lane scratch per rank. Rejected: counting them inside 512 B (refuses every MHD run with composition) and
-tiling the composition transport to fit (non-ideal runs still would not fit). The fixed scratch term was added during
-implementation so that 4-cell patches are not refused.
+per active cell (MP02): `(16 L + 160)` B per active cell plus `(16 L + 152)` B per remote donor cell, `L` = lanes.
 
-Consequences: a rank over the limit refuses the interval on every rank before a stage buffer exists. Stage B no longer
+Pending owner approval: the code also adds `32 L` B of fixed lane scratch per rank, which was not part of that decision.
+ Rejected: counting them inside 512 B (refuses every MHD run with composition) and
+tiling the composition transport to fit (non-ideal runs still would not fit). Without the fixed scratch term a
+4-cell patch is refused.
+
+Consequences: a rank over the limit refuses the interval on every rank before a stage buffer exists. Some thin patches
+that ran before are now refused (3x3x3 PPM; 8x4x2, 16x2x2 and 2x2x2 PLM). Stage B no longer
 reserves a second owner map. No config, restart or snapshot schema changes.
