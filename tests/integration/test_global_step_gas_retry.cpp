@@ -275,7 +275,11 @@ void runPatchCase(const std::filesystem::path& root, const std::string& name, in
   const auto read = cosmosim::io::readRestartCheckpointHdf5(retried.restart_path);
   const auto clean_read = cosmosim::io::readRestartCheckpointHdf5(clean.restart_path);
   if (!mhd && world_size == 1) CHUI_REQUIRE(read.state.patches.size() > 4U);  // the rejected step regridded
-  if (mhd) CHUI_REQUIRE(!read.state.magnetic_faces.face_flux_x_comoving.empty());
+  if (mhd) {  // ranks without a patch hold no faces
+    int faces = read.state.magnetic_faces.face_flux_x_comoving.empty() ? 0 : 1;
+    MPI_Allreduce(MPI_IN_PLACE, &faces, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    CHUI_REQUIRE(faces == 1);
+  }
   requireSame(read, clean_read);
 }
 
