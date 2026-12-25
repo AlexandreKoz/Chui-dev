@@ -433,7 +433,7 @@ int main(int argc, char** argv) {
   try {
     // argv[1]: "gas" or "mhd".
     const bool mhd = argc > 1 && std::string(argv[1]) == "mhd";
-    if (mhd) g_n = 32U;
+    if (mhd) g_n = 36U;
     {
       const auto workspace = cosmosim::test_support::createMpiSharedWorkspace("amr_regrid_kick_mpi");
       // Magnetized patches are large (see g_n), so only "merge", which both
