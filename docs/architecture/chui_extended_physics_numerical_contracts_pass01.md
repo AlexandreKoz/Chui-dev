@@ -373,7 +373,8 @@ crossing-beam M1 vs VET comparison, MPI/regrid RT, RT–MHD coupling.
   molecular lines, FRB populations.
 * **I05 pipeline.** `[observables]` → `ObservablePipeline` in `AnalysisRuntime::executeDiagnostics`
   (completed-step label, cadence) → leaf geometry + accessor → kernels → FITS (`.partial` + rename) and a
-  `chui_observables_summary_v1` text summary. Single rank, Part 2 thermochemistry required.
+  `chui_observables_summary_v1` text summary. Part 2 thermochemistry required. Several ranks: owned-leaf
+  tracing and ordered merge on the root (D1; `docs/configuration.md`, `[observables]`).
 * **Tests (`unit_observables_kernels`, NOT_RUN).** EXT-L01-T03 (Doppler core 2e-3, thin EW 1 %, damping
   wing 1 %, velocity-integral conservation 1e-3); EXT-RA01-T02 (1.823e18 column relation 1 %, two-layer
   ordered solution 1e-12, spin limits); EXT-C03-T01 (slab y 1e-14, kSZ sign, tSZ null 217.5 ± 1.5 GHz, ISW);
