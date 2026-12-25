@@ -953,7 +953,7 @@ struct PhysicsConfig {
   StellarPopulationModelConfig stellar_population_model = StellarPopulationModelConfig::kLegacyTable;
   SupernovaFeedbackModelConfig fb_supernova_model = SupernovaFeedbackModelConfig::kLegacy;
   double thermochemistry_relative_tolerance = 1.0e-4;
-  double thermochemistry_abundance_absolute_tolerance = 1.0e-12;
+  double thermochemistry_abundance_absolute_tolerance = 1.0e-15;
   double thermochemistry_analytic_relaxation_time_years = 1.0e6;
   double thermochemistry_analytic_equilibrium_temperature_k = 1.0e4;
   double isrf_g0_habing = 0.0;

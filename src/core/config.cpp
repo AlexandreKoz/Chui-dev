@@ -1961,7 +1961,7 @@ struct ConfigKeySpec {
       {"physics.stellar_population_model", "legacy_table"},
       {"physics.fb_supernova_model", "legacy"},
       {"physics.thermochemistry_relative_tolerance", "1.0e-4"},
-      {"physics.thermochemistry_abundance_absolute_tolerance", "1.0e-12"},
+      {"physics.thermochemistry_abundance_absolute_tolerance", "1.0e-15"},
       {"physics.thermochemistry_analytic_relaxation_time_years", "1.0e6"},
       {"physics.thermochemistry_analytic_equilibrium_temperature_k", "1.0e4"},
       {"physics.isrf_g0_habing", "0.0"},
@@ -5905,7 +5905,7 @@ using internal::roundTripDoubleToString;
   frozen.config.physics.thermochemistry_relative_tolerance = parseFloating(
       requireString(entries, consumed, "physics.thermochemistry_relative_tolerance", "1.0e-4"), "physics.thermochemistry_relative_tolerance");
   frozen.config.physics.thermochemistry_abundance_absolute_tolerance = parseFloating(
-      requireString(entries, consumed, "physics.thermochemistry_abundance_absolute_tolerance", "1.0e-12"), "physics.thermochemistry_abundance_absolute_tolerance");
+      requireString(entries, consumed, "physics.thermochemistry_abundance_absolute_tolerance", "1.0e-15"), "physics.thermochemistry_abundance_absolute_tolerance");
   frozen.config.physics.thermochemistry_analytic_relaxation_time_years = parseFloating(
       requireString(entries, consumed, "physics.thermochemistry_analytic_relaxation_time_years", "1.0e6"), "physics.thermochemistry_analytic_relaxation_time_years");
   frozen.config.physics.thermochemistry_analytic_equilibrium_temperature_k = parseFloating(
