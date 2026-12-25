@@ -244,6 +244,11 @@ Einstein-de Sitter (`omega_matter=1`, `omega_lambda=0`) is accepted.
     internal-energy lane initialized from the canonical `e`; the solver never
     overwrites `E`, and the resulting non-conservative thermal correction is
     ledgered in `dual_energy_sync_delta` (`docs/hydro_numerics.md` section 7).
+  - `hydro_dual_energy_neighbor_eta` (double in [0, 1), default `1.0e-2`, `0`
+    disables). With dual energy on, `E - K` must also reach this fraction of
+    the largest total energy density of the cell and its face neighbours.
+    Results differ from earlier versions. A checkpoint written before this key
+    existed resumes when dual energy is off, or with the key set to `0`.
   - Validation is fail-closed: unknown enum spellings and eta outside (0, 1)
     are rejected. All six keys appear in the normalized dump, so enabling them
     changes the normalized-config hash (reproducibility: intended).
@@ -812,7 +817,7 @@ Handoff: `docs/repair/chui_part2_thermochemistry_stellar_physics_20261103.md`.
 | `uv_background_model` | adds `treecool_table` | Part 2 backends accept only `none` or `treecool_table` (`hm12`/`fg20` are legacy analytic proxies). With `treecool_table`, the reference cooling behind the `effective_multiphase_tng_like` EOS table applies no UV heating; the table's rates still act through the thermochemistry source. |
 | `uv_background_table_path`, `uv_background_table_sha256` | "" | TREECOOL file and its SHA-256. Since Part 2.5 the checksum is **required** whenever a path is set (64 lower-case hex digits), for this pair and likewise for `metal_cooling_table_*` and `ssp_yield_table_*`. Data files are thereby bound to the config hash and restart identity. `tools/chui_data/validate_treecool.py` prints the value. |
 | `thermochemistry_relative_tolerance` | 1e-4, (0, 0.1) | stiff-solver relative tolerance |
-| `thermochemistry_abundance_absolute_tolerance` | 1e-12, (0, 1e-4] | per-H-nucleus abundance atol |
+| `thermochemistry_abundance_absolute_tolerance` | 1e-15, (0, 1e-4] | per-H-nucleus abundance atol. The free-electron seed of neutral gas is ~1e-10 and collisional ionization grows from it: 1e-12 could silently miss that ionization. The default was 1e-12, so results differ, and a checkpoint written with it resumes with `legacy_cooling`; with any other backend set `1.0e-12` to resume |
 | `thermochemistry_max_substeps`, `thermochemistry_max_newton_iterations` | 4096, 12 | step-attempt and Newton budgets; exhaustion rejects the stage (F2) |
 | `thermochemistry_analytic_relaxation_time_years`, `thermochemistry_analytic_equilibrium_temperature_k` | 1e6, 1e4 | REFERENCE backend only |
 | `isrf_g0_habing` | 0 | FUV field for H₂/CO photodissociation and photoelectric heating |
