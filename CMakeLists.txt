@@ -2025,6 +2025,13 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_amr_subcycling_empty_rank_mpi> ${MPIEXEC_POSTFLAGS})
       set_tests_properties(${chui_empty_test} PROPERTIES
         LABELS "integration;runtime_truth;amr;mpi" RUN_SERIAL TRUE TIMEOUT 300)
+      set(chui_empty_test integration_amr_predictive_empty_rank_mpi_np${chui_empty_np})
+      add_test(
+        NAME ${chui_empty_test}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_empty_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_subcycling_empty_rank_mpi> predictive ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(${chui_empty_test} PROPERTIES
+        LABELS "integration;runtime_truth;amr;mpi" RUN_SERIAL TRUE TIMEOUT 300)
     endforeach()
     # Recursive AMR subcycling in a periodic box with both levels on every rank.
     add_executable(test_integration_amr_subcycling_periodic_mpi tests/integration/test_amr_subcycling_periodic_mpi.cpp)
