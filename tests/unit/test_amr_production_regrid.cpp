@@ -173,6 +173,62 @@ void testRefineDerefineConservesHydroAndComposition() {
   CHUI_REQUIRE(saw_detailed);
 }
 
+// Refining a large leaf conserves every lane: the check must not trip on the
+// roundoff of its own summation over ~1e5 child rows.
+void testLargeLeafRefineKeepsLaneInventory() {
+  constexpr std::uint32_t side = 24U;
+  constexpr std::uint32_t count = side * side * side;
+  core::SimulationState state;
+  state.resizeCells(count);
+  state.resizePatches(1U);
+  const amr::PatchDescriptor root{.patch_id = 1U, .parent_patch_id = 0U, .level = 0U, .morton_key = 1U,
+                                  .origin_comov = {0.0, 0.0, 0.0}, .extent_comov = {1.0, 1.0, 1.0},
+                                  .cell_dims = {side, side, side}};
+  amr::writePatchDescriptorToStateRow(state, 0U, root);
+  state.patches.first_cell[0] = 0U;
+  state.patches.cell_count[0] = count;
+  state.patches.owning_rank[0] = 0;
+  std::vector<core::GasCellIdentityRecord> records;
+  records.reserve(count);
+  const double width = 1.0 / side;
+  for (std::uint32_t row = 0; row < count; ++row) {
+    state.cells.center_x_comoving[row] = (row % side + 0.5) * width;
+    state.cells.center_y_comoving[row] = ((row / side) % side + 0.5) * width;
+    state.cells.center_z_comoving[row] = (row / (side * side) + 0.5) * width;
+    state.cells.patch_index[row] = 0U;
+    state.cells.mass_code[row] = 0.1;
+    state.gas_cells.gas_cell_id[row] = 100U + row;
+    state.gas_cells.density_code[row] = 0.1 * count;
+    state.gas_cells.pressure_code[row] = 1.0;
+    state.gas_cells.internal_energy_code[row] = 1.0 / ((k_gamma - 1.0) * 0.1 * count);
+    state.gas_cells.sound_speed_code[row] = std::sqrt(k_gamma / (0.1 * count));
+    state.gas_cells.metal_mass_code[row] = 0.001;
+    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + row, .parent_particle_id = std::nullopt,
+                                                  .owning_patch_id = 1U, .local_cell_row = row});
+  }
+  state.gas_cell_identity.assign(std::move(records));
+  ph::enableGasComposition(state, ph::CompositionLayout::make({
+      .network = ph::CompositionNetworkKind::kHybridLight,
+      .dust = ph::CompositionDustKind::kTwoReservoirV1,
+      .sgs_energy = true}), {});
+  // Long double totals: an independent, more accurate reference than the code's.
+  const auto totals = [](const core::SimulationState& s) {
+    std::vector<long double> sums(s.gas_composition.laneCount(), 0.0L);
+    for (std::size_t lane = 0; lane < sums.size(); ++lane) {
+      for (const double v : s.gas_composition.lane(lane)) sums[lane] += v;
+    }
+    return sums;
+  };
+  const auto before = totals(state);
+  core::MemoryGovernor governor;
+  (void)amr::refineProductionPatchInSimulationState(state, root, regridOptions(state, governor));
+  CHUI_REQUIRE(state.cells.size() == 8U * count);
+  const auto after = totals(state);
+  for (std::size_t lane = 0; lane < before.size(); ++lane) {
+    CHUI_REQUIRE(close(static_cast<double>(after[lane]), static_cast<double>(before[lane]), 1.0e-13));
+  }
+}
+
 void testMemoryRefusalLeavesStateUntouched() {
   core::SimulationState state = makeRootState(true);
   const std::vector<double> lanes_before = laneTotals(state);
@@ -526,6 +582,7 @@ void testPhysicsIndicators() {
 int main() {
   testPhysicsIndicators();
   testRefineDerefineConservesHydroAndComposition();
+  testLargeLeafRefineKeepsLaneInventory();
   testMemoryRefusalLeavesStateUntouched();
   testBalanceAndMaxLevel();
   testRankStripedWindowsAreDisjoint();

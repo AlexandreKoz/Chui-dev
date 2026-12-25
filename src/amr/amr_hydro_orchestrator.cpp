@@ -1080,12 +1080,21 @@ struct CompositionRegridPlan {
   const std::size_t lanes = old.laneCount();
   std::vector<double> before(lanes, 0.0);
   std::vector<double> scale(lanes, 0.0);
+  // Neumaier sums: a plain running sum over ~1e5 rows drifts by more than the
+  // conservation check below tolerates.
+  const auto add = [](double& sum, double& carry, double value) {
+    const double next = sum + value;
+    carry += std::abs(sum) >= std::abs(value) ? (sum - next) + value : (value - next) + sum;
+    sum = next;
+  };
   for (std::size_t lane = 0; lane < lanes; ++lane) {
+    double carry = 0.0;
     for (std::size_t row = 0; row < old.rowCount(); ++row) {
       const double value = old.value(lane, row);
-      before[lane] += value;
+      add(before[lane], carry, value);
       scale[lane] += std::abs(value);
     }
+    before[lane] += carry;
   }
   for (std::size_t row = 0; row < plan.rowCount(); ++row) {
     const std::uint32_t begin = plan.offsets[row];
@@ -1190,13 +1199,15 @@ struct CompositionRegridPlan {
   }
   for (std::size_t lane = 0; lane < lanes; ++lane) {
     double after = 0.0;
+    double carry = 0.0;
     for (std::size_t row = 0; row < result.rowCount(); ++row) {
       const double value = result.value(lane, row);
       if (value < 0.0 || !std::isfinite(value)) {
         throw std::runtime_error("composition regrid produced a negative or non-finite lane value");
       }
-      after += value;
+      add(after, carry, value);
     }
+    after += carry;
     if (std::abs(after - before[lane]) > 1.0e-12 * std::max(scale[lane], 1.0e-300)) {
       throw std::runtime_error(
           "composition regrid changed a lane inventory beyond roundoff (lane " + std::to_string(lane) + ")");
