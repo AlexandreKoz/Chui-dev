@@ -134,9 +134,73 @@ void checkBestEffortNodeBand() {
   }
 }
 
+// BAR-B05: another rank may take node memory between the green-band test and
+// the take. This pool reproduces that interleaving deterministically.
+class RacingNodePool final : public cosmosim::core::NodeMemoryPool {
+ public:
+  explicit RacingNodePool(std::uint64_t capacity) : m_inner(capacity) {}
+  void armPeer(std::uint64_t bytes) { m_peer_bytes = bytes; }
+  [[nodiscard]] bool tryAcquire(std::uint64_t bytes) noexcept override { return m_inner.tryAcquire(bytes); }
+  // Not marked override so the fixture also builds against a pool interface
+  // without a conditional take.
+  [[nodiscard]] bool tryAcquireBelow(std::uint64_t bytes, std::uint64_t limit) noexcept {
+    runPeer();
+    return takeBelow(m_inner, bytes, limit);
+  }
+  void forceAcquire(std::uint64_t bytes) noexcept override { m_inner.forceAcquire(bytes); }
+  void release(std::uint64_t bytes) noexcept override { m_inner.release(bytes); }
+  [[nodiscard]] std::uint64_t capacityBytes() const noexcept override { return m_inner.capacityBytes(); }
+  [[nodiscard]] std::uint64_t usedBytes() const noexcept override {
+    const std::uint64_t used = m_inner.usedBytes();
+    runPeer();  // the reader's value is stale from here on
+    return used;
+  }
+
+ private:
+  template <class Pool>
+  static bool takeBelow(Pool& pool, std::uint64_t bytes, std::uint64_t limit) noexcept {
+    if constexpr (requires { pool.tryAcquireBelow(bytes, limit); }) {
+      return pool.tryAcquireBelow(bytes, limit);
+    } else {
+      return pool.tryAcquire(bytes);
+    }
+  }
+  void runPeer() const noexcept {
+    const std::uint64_t bytes = m_peer_bytes;
+    m_peer_bytes = 0U;
+    (void)m_inner.tryAcquire(bytes);
+  }
+  mutable cosmosim::core::ProcessLocalNodeMemoryPool m_inner;
+  mutable std::uint64_t m_peer_bytes = 0U;
+};
+
+void checkBestEffortNodeBandIsAtomic() {
+  RacingNodePool pool(1000U);  // node amber at 850
+  MemoryGovernor rank_a;
+  rank_a.attachNodePool(&pool);
+  MemoryReservation mandatory = rank_a.reserve(MemoryClass::kPhaseResident, 700U, "test.race.mandatory");
+  pool.armPeer(100U);  // the peer takes 100 while this rank decides
+  bool refused = false;
+  try {
+    MemoryReservation optional = rank_a.reserveBestEffort(MemoryClass::kDiagnostic, 100U, "test.race.optional");
+    (void)optional;
+  } catch (const MemoryAdmissionError&) {
+    refused = true;
+  }
+  assert(refused);
+  assert(pool.usedBytes() == 800U);  // only the two legitimate holders
+  // The hard limit for mandatory work is unchanged.
+  MemoryReservation rest = rank_a.reserve(MemoryClass::kPhaseResident, 200U, "test.race.to_capacity");
+  assert(pool.usedBytes() == 1000U);
+  mandatory.release();
+  rest.release();
+  rank_a.detachNodePool();
+}
+
 }  // namespace
 
 int main() {
+  checkBestEffortNodeBandIsAtomic();
   checkBestEffortBand();
   checkReclaimBeforeMandatoryRefusal();
   checkBestEffortNodeBand();

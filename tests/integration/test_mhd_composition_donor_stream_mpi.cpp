@@ -397,6 +397,31 @@ void directCases(const parallel::MpiContext& mpi, const core::FrozenConfig& conf
     requireEverywhere(mpi, sameBits(expected, direct.run(StreamSetup{}, governor, clean)),
                       label + ": repeat equals the reference");
   };
+  // B2 (MHD-C20-02): a cap that cannot hold the donor exchange is refused before
+  // the donor table exists. 256 B holds nothing; 8 KiB holds the borrowed ids
+  // but not the table.
+  for (const std::uint64_t cap : {std::uint64_t{256U}, std::uint64_t{8192U}}) {
+    auto flux = direct.records();
+    const std::uint64_t before = flux == nullptr ? 0U : flux->ownedCapacityBytes();
+    wi::CompositionDonorStreamOptions options;
+    options.governor = &governor;
+    options.communication_cap_bytes = cap;
+    options.sequence = 7U;
+    options.epoch = 11U;
+    wi::CompositionDonorStreamStats stats;
+    std::string message;
+    try {
+      wi::streamCompositionDonorFractions(mpi, direct.state, flux.get(), direct.owners, {}, options, stats);
+    } catch (const std::exception& error) {
+      message = error.what();
+    }
+    const std::string label = "donor cap " + std::to_string(cap);
+    requireEverywhere(mpi, mpi.allreduceMaxUint64(message.find("communication cap") != std::string::npos) == 1U,
+                      label + ": refused '" + message + "'");
+    requireEverywhere(mpi, flux == nullptr || flux->ownedCapacityBytes() == before,
+                      label + ": refused before the donor table was allocated");
+    requireEverywhere(mpi, released(), label + ": leases released");
+  }
   refused("correction fault", StreamSetup{}, "composition_correction:" + std::to_string(std::min(1, mpi.worldSize() - 1)),
           "composition_correction");
   const auto corrupt = [&](std::size_t offset, std::uint64_t value) {

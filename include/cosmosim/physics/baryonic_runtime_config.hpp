@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "cosmosim/core/config.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/chemical_network.hpp"
@@ -32,7 +33,23 @@ namespace cosmosim::physics {
 // explicit primordial + solar-pattern initialization policy; verifies the
 // layout when it is already present (e.g. restored from a restart). No-op
 // when Part 2 composition is not selected. Returns true if it initialized.
-bool ensureGasCompositionInitialized(core::SimulationState& state, const core::PhysicsConfig& physics);
+bool ensureGasCompositionInitialized(core::SimulationState& state, const core::PhysicsConfig& physics,
+                                     core::MemoryGovernor* governor = nullptr);
+
+// The same operation in two steps, for callers that must agree a refusal
+// across ranks before anything is published. prepare reserves every byte with
+// the governor before allocating and leaves the state untouched; publish moves
+// the built sidecar into the state and adds it to the governor baseline.
+struct GasCompositionInitialization {
+  bool required = false;     // a built sidecar is waiting for publication
+  bool initialized = false;  // fresh creation (not a restart restore)
+  core::GasCompositionSidecar sidecar;
+  core::MemoryReservation persistent;
+};
+[[nodiscard]] GasCompositionInitialization prepareGasCompositionInitialization(
+    const core::SimulationState& state, const core::PhysicsConfig& physics, core::MemoryGovernor* governor);
+void publishGasCompositionInitialization(core::SimulationState& state, GasCompositionInitialization&& prepared,
+                                         core::MemoryGovernor* governor);
 
 // Data products owned by the runtime (immutable, shared across cells).
 struct BaryonicDataProducts {

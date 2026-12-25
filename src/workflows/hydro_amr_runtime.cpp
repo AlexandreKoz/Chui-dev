@@ -4235,6 +4235,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   void initializeMagneticState(core::SimulationState& state,
                                const core::IntegratorState& integrator) override {
     if (m_mhd == nullptr) {
+      // BAR-B04: this is the one collective pre-step boundary every run passes,
+      // so composition is admitted here and a refusal stops all ranks together.
+      prepareGasComposition(state, "gas composition admission");
       return;
     }
     const std::uint64_t local_has_production_amr =
@@ -4258,14 +4261,17 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
 
  private:
   // COLLECTIVE: create / restore / check the composition sidecar of the
-  // configured model on every rank (voted), then re-derive the mu/T caches of
-  // rows a layout event recreated.
+  // configured model on every rank. Memory is admitted and the sidecar built
+  // aside, the outcome voted, and only then published; afterwards re-derive
+  // the mu/T caches of rows a layout event recreated.
   void prepareGasComposition(core::SimulationState& state, std::string_view phase) {
     std::exception_ptr failure;
+    physics::GasCompositionInitialization prepared;
     try {
-      (void)physics::ensureGasCompositionInitialized(state, m_config.physics);
+      prepared = physics::prepareGasCompositionInitialization(state, m_config.physics, m_memory_governor);
     } catch (...) { failure = std::current_exception(); }
     m_mpi_context.rethrowCollectivePreparationFailure(failure, phase);
+    physics::publishGasCompositionInitialization(state, std::move(prepared), m_memory_governor);
     rederiveGasCompositionCaches(state);
   }
 

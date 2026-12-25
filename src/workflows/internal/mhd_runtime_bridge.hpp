@@ -341,7 +341,11 @@ class MhdRuntimeBridge {
   // preparation of one stage retain besides the lanes x rows delta: one
   // record per leaf face, the element budget and, per remote donor cell, the
   // owner entry, its donor fractions and one outbound correction.
-  [[nodiscard]] std::uint64_t compositionTransferStorageBytes(std::size_t lanes) const;
+  [[nodiscard]] std::uint64_t compositionTransferStorageBytes(std::size_t lanes,
+                                                              bool include_owner_map = true) const;
+  // Cells of the bound local patches, and remote donor cells of this rank.
+  [[nodiscard]] std::uint64_t activeCellCount() const noexcept;
+  [[nodiscard]] std::uint64_t compositionRemoteCellCount() const noexcept { return m_remote_cells.size(); }
   // Pass 06: `stage` selects the SSPRK2 stage (0: dt F(U^n)/a_n with donors
   // at U^n; 1: (dt/2) F(U^(1))/a_{n+1} with donors at the stage-A state).
   [[nodiscard]] std::unique_ptr<physics::CompositionFluxAccumulator> buildCompositionTransfers(
