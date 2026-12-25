@@ -204,6 +204,9 @@ struct ProductionAmrHydroOptions {
 // per prepared ghost (+64 B alignment). The two-argument form is `false`.
 [[nodiscard]] std::uint64_t amrPreparedGhostWorkspaceBytes(
     std::size_t patch_count, std::size_t prepared_ghost_count, bool dual_energy_auxiliary);
+[[nodiscard]] std::uint64_t amrPreparedGhostWorkspaceBytes(
+    std::size_t patch_count, std::size_t prepared_ghost_count, bool dual_energy_auxiliary,
+    bool ism_regime_gate);
 
 struct ProductionAmrHydroDiagnostics {
   // Numerical-method telemetry accumulated from per-patch HydroProfileEvent.
@@ -251,8 +254,8 @@ struct ProductionAmrHydroDiagnostics {
   AmrHydroGhostFillDiagnostics ghost_fill;
   RefluxDiagnostics reflux;
   // I01 regime gate provenance of imported ghost rows (gate active only).
-  std::uint64_t ism_regime_gate_remote_ghosts = 0;         // owner tag from the MPI payload
-  std::uint64_t ism_regime_gate_owner_proxied_ghosts = 0;  // composite ghost: adjacent owner's tag
+  std::uint64_t ism_regime_gate_remote_ghosts = 0;  // at least one MPI donor
+  std::uint64_t ism_regime_gate_mixed_ghosts = 0;  // donors disagree: donor-averaged pressure
 };
 
 struct DistributedAmrRemotePatch {
@@ -280,6 +283,12 @@ struct DistributedAmrHydroExchange {
   // returned here instead of being skipped; the caller merges them with the
   // inbound remote entries (mergeFluxRegisterEntriesByKey) and applies once.
   std::vector<FluxRegisterEntry>* deferred_local_flux_registers = nullptr;
+  // Set by a level sweep whose remote_patches hold only the neighbours of the
+  // levels it advances. The periodic tiling of a local patch with no active
+  // cell cannot be judged from them, so the caller must already have checked
+  // every local patch against all-level neighbours. Otherwise the sweep checks
+  // every local patch.
+  bool remote_patches_cover_swept_levels_only = false;
 };
 
 // G2.3: combine register halves with the same register_key (local coarse

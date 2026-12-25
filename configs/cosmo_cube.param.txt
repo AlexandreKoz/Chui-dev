@@ -35,6 +35,7 @@ scalar_index_ns = 0.966
 box_size = 100 mpc
 
 [numerics]
+a_begin = 0.04
 time_begin_code = 0.0
 time_end_code = 1.0
 max_global_steps = 2048
@@ -43,6 +44,9 @@ amr_max_level = 9
 gravity_softening = 3.0 kpc
 gravity_solver = treepm
 hydro_solver = godunov_fv
+# Cold, fast gas needs the auxiliary thermal energy.
+hydro_dual_energy = thermal_fraction
+hydro_dual_energy_eta = 1.0e-2
 treepm_pm_grid = 64
 treepm_asmth_cells = 1.25
 treepm_rcut_cells = 6.25

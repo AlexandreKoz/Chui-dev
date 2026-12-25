@@ -271,7 +271,8 @@ StreamingMigrationResult streamMagnetizedMigration(
         putU64(out, static_cast<std::uint64_t>(shape.cell_dims[0]) |
                         (static_cast<std::uint64_t>(shape.cell_dims[1]) << 16U) |
                         (static_cast<std::uint64_t>(shape.cell_dims[2]) << 32U));
-        putU64(out, (shape.has_magnetic_faces ? 1U : 0U) | (shape.has_radiation ? 2U : 0U));
+        putU64(out, (shape.has_magnetic_faces ? 1U : 0U) | (shape.has_radiation ? 2U : 0U) |
+                        (shape.has_species_remainder ? 4U : 0U));
         putU64(out, shape.explicit_sparse_rows);
         putU64(out, patch.bytes());
         putU64(out, peer);
@@ -335,12 +336,13 @@ StreamingMigrationResult streamMagnetizedMigration(
         const std::uint64_t flags = getU64(payload, base + 4U);
         shape.has_magnetic_faces = (flags & 1U) != 0U;
         shape.has_radiation = (flags & 2U) != 0U;
+        shape.has_species_remainder = (flags & 4U) != 0U;
         shape.explicit_sparse_rows =
             core::checkedIntegralNarrow<std::uint32_t>(getU64(payload, base + 5U), "patch sparse rows");
         const std::uint64_t bytes = getU64(payload, base + 6U);
         const std::uint64_t dims_product = static_cast<std::uint64_t>(shape.cell_dims[0]) *
             shape.cell_dims[1] * shape.cell_dims[2];
-        if (getU64(payload, base + 7U) != self || flags > 3U || bytes == 0U || shape.cell_count == 0U ||
+        if (getU64(payload, base + 7U) != self || flags > 7U || (shape.has_species_remainder && !shape.has_radiation) || bytes == 0U || shape.cell_count == 0U ||
             ((shape.has_magnetic_faces || shape.has_radiation || dims_product != 0U) &&
              dims_product != shape.cell_count)) {
           throw std::runtime_error("streaming migration: invalid patch manifest entry");

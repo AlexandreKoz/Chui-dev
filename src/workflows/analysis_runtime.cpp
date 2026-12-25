@@ -60,6 +60,20 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
         view,
         {{RuntimeResourceKey::kDiagnostics, RuntimeResourceAccessMode::kWrite}});
     const auto canonical = core::StageScheduler::kickDriftKickOrder();
+    // A rejected global step leaves a partial trace. Its retry opens the SAME
+    // step index again with a strictly shorter interval; only that drops the
+    // partial trace. Every other deviation from the order still fails.
+    const std::size_t partial = m_audited_stage_count % canonical.size();
+    if (partial != 0U && context.stage == canonical.front() &&
+        context.integrator_state.step_index == m_audited_step_index &&
+        context.integrator_state.dt_time_code < m_audited_step_dt_time_code) {
+      m_stage_sequence->resize(m_stage_sequence->size() - partial);
+      m_audited_stage_count -= partial;
+    }
+    if (context.stage == canonical.front()) {
+      m_audited_step_index = context.integrator_state.step_index;
+      m_audited_step_dt_time_code = context.integrator_state.dt_time_code;
+    }
     if (context.stage != canonical[m_audited_stage_count % canonical.size()]) {
       throw std::logic_error("runtime audit observed a noncanonical KDK stage order");
     }
@@ -452,6 +466,8 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
   core::SimulationConfig m_config;
   std::vector<std::string>* m_stage_sequence = nullptr;
   std::uint64_t m_audited_stage_count = 0;
+  std::uint64_t m_audited_step_index = 0U;
+  double m_audited_step_dt_time_code = 0.0;
   const RuntimeServices& m_services;
   analysis::DiagnosticsEngine m_diagnostics;
   internal::OptionalDiagnosticCadence m_science_light_pending;

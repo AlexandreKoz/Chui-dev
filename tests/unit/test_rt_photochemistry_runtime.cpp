@@ -18,10 +18,12 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 #include "../support/test_require.hpp"
 #include "cosmosim/amr/amr_production_regrid.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
@@ -33,7 +35,11 @@ namespace core = cosmosim::core;
 namespace ph = cosmosim::physics;
 namespace r = cosmosim::radiation;
 
-core::SimulationState makeState() {
+// Dense row of a lattice cell (x-fastest index i + 2j + 4k) when the rows are
+// stored z-fastest; the same swap maps a row back to its lattice cell.
+std::uint32_t zFastest(std::uint32_t lattice) { return ((lattice & 1U) << 2U) | (lattice & 2U) | (lattice >> 2U); }
+
+core::SimulationState makeState(bool z_fastest = false) {
   core::SimulationState state;
   state.resizeCells(8U);
   state.resizePatches(1U);
@@ -46,19 +52,20 @@ core::SimulationState makeState() {
   state.patches.owning_rank[0] = 0;
   std::vector<core::GasCellIdentityRecord> records;
   for (std::uint32_t row = 0; row < 8U; ++row) {
-    const double rho = 1.0 + 0.25 * static_cast<double>(row % 3U);
-    state.cells.center_x_comoving[row] = 0.25 + 0.5 * static_cast<double>(row % 2U);
-    state.cells.center_y_comoving[row] = 0.25 + 0.5 * static_cast<double>((row / 2U) % 2U);
-    state.cells.center_z_comoving[row] = 0.25 + 0.5 * static_cast<double>(row / 4U);
+    const std::uint32_t at = z_fastest ? zFastest(row) : row;
+    const double rho = 1.0 + 0.25 * static_cast<double>(at % 3U);
+    state.cells.center_x_comoving[row] = 0.25 + 0.5 * static_cast<double>(at % 2U);
+    state.cells.center_y_comoving[row] = 0.25 + 0.5 * static_cast<double>((at / 2U) % 2U);
+    state.cells.center_z_comoving[row] = 0.25 + 0.5 * static_cast<double>(at / 4U);
     state.cells.patch_index[row] = 0U;
     state.cells.mass_code[row] = rho * 0.125;
-    state.gas_cells.gas_cell_id[row] = 100U + row;
+    state.gas_cells.gas_cell_id[row] = 100U + at;
     state.gas_cells.density_code[row] = rho;
     state.gas_cells.internal_energy_code[row] = 1.0;
     state.gas_cells.temperature_code[row] = 1.0e4;
     state.gas_cells.pressure_code[row] = (2.0 / 3.0) * rho;
-    state.gas_cells.velocity_x_peculiar[row] = 0.01 * static_cast<double>(row);
-    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + row, .parent_particle_id = std::nullopt,
+    state.gas_cells.velocity_x_peculiar[row] = 0.01 * static_cast<double>(at);
+    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + at, .parent_particle_id = std::nullopt,
                                                   .owning_patch_id = 1U, .local_cell_row = row});
   }
   state.gas_cell_identity.assign(std::move(records));
@@ -366,9 +373,169 @@ void testJointRecombinationLedger() {
   }
 }
 
+// Very faint light: each interval ionizes fewer atoms than the last digit of the
+// species lanes can hold. Every interval must be accepted, and lane plus
+// remainder must add up to the absorbed photons over many intervals.
+void testFaintLightAccumulates() {
+  for (const double x : {0.0, 2.0e-4, 0.5}) {
+    for (const double luminosity : {1.0e-6, 1.0e-12}) {
+      core::SimulationState state = makeState();
+      const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+      auto lane = [&](ph::ChemicalSpecies sp) { return layout.speciesLane(static_cast<std::size_t>(sp)); };
+      for (std::uint32_t row = 0; row < 8U; ++row) {
+        const double h = state.gas_composition.value(lane(ph::ChemicalSpecies::kHI), row);
+        const double he = state.gas_composition.value(lane(ph::ChemicalSpecies::kHeI), row);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHI), row, (1.0 - x) * h);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHII), row, x * h);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeI), row, (1.0 - x) * he);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeII), row, 0.5 * x * he);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeIII), row, 0.5 * x * he);
+      }
+      const r::RadiationRuntime rt(settings(1.0));
+      r::allocateRadiationState(state, rt.settings().spectrum, 1.0, 1.0, 0U);
+      const std::array<ph::ChemicalSpecies, 3> ionized{ph::ChemicalSpecies::kHII, ph::ChemicalSpecies::kHeII,
+                                                       ph::ChemicalSpecies::kHeIII};
+      const std::array<std::size_t, 3> slot{1U, 3U, 4U};  // remainder order HI, HII, HeI, HeII, HeIII
+      const std::array<double, 3> charges{1.0, 1.0, 2.0};
+      std::array<std::array<double, 8>, 3> start{};
+      for (std::size_t i = 0; i < 3U; ++i) {
+        for (std::uint32_t row = 0; row < 8U; ++row) start[i][row] = state.gas_composition.value(lane(ionized[i]), row);
+      }
+      r::RadiationIntervalInputs in;
+      in.dt_proper_code = 0.02;
+      for (std::uint32_t g = 0; g < rt.settings().spectrum.groupCount(); ++g) {
+        in.sources.push_back({0U, 3U, g, luminosity});
+      }
+      double absorbed = 0.0;
+      for (std::uint64_t n = 1U; n <= 40U; ++n) {
+        in.interval_index = n;
+        const r::RadiationIntervalReport rep = rt.advanceInterval(state, in);
+        CHUI_REQUIRE(rep.photon_event_residual <= 1.0e-9);
+        absorbed += rep.photons_absorbed_count;
+      }
+      CHUI_REQUIRE(absorbed > 0.0);
+      const auto& rem = state.radiation.species_remainder_mass_code;
+      CHUI_REQUIRE(rem.size() == 40U);
+      const double l = rt.settings().coupling.length_cm_per_code;
+      double committed = 0.0;
+      for (std::size_t i = 0; i < 3U; ++i) {
+        const double per_mass = rt.settings().coupling.density_cgs_per_code * l * l * l /
+                                (ph::chemicalSpeciesInfo(ionized[i]).mass_amu * 1.66053906660e-24);
+        for (std::uint32_t row = 0; row < 8U; ++row) {
+          committed += charges[i] * per_mass *
+                       ((state.gas_composition.value(lane(ionized[i]), row) - start[i][row]) + rem[5U * row + slot[i]]);
+        }
+      }
+      CHUI_REQUIRE(std::abs(committed - absorbed) <= 1.0e-9 * absorbed);
+    }
+  }
+}
+
+// Strong light on gas that ends fully ionized: the events become far smaller
+// than the ionized species, so the recorded change has to be read from the side
+// that can resolve it.
+void testStrongLightToFullIonization() {
+  for (const double x : {0.0, 1.0 - 1.0e-10}) {
+    for (const double luminosity : {5.0, 500.0}) {
+      core::SimulationState state = makeState();
+      const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+      auto lane = [&](ph::ChemicalSpecies sp) { return layout.speciesLane(static_cast<std::size_t>(sp)); };
+      for (std::uint32_t row = 0; row < 8U; ++row) {
+        const double h = state.gas_composition.value(lane(ph::ChemicalSpecies::kHI), row);
+        const double he = state.gas_composition.value(lane(ph::ChemicalSpecies::kHeI), row);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHI), row, (1.0 - x) * h);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHII), row, x * h);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeI), row, (1.0 - x) * he);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeII), row, 0.5 * x * he);
+        state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeIII), row, 0.5 * x * he);
+      }
+      r::RadiationRuntimeSettings s = settings(1.0);
+      s.config.max_subcycles = 1000000U;
+      const r::RadiationRuntime rt(s);
+      r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
+      for (double& e : state.radiation.energy_density_comoving) e = 1.0;
+      r::RadiationIntervalInputs in;
+      in.dt_proper_code = 20.0;
+      for (std::uint32_t g = 0; g < s.spectrum.groupCount(); ++g) in.sources.push_back({0U, 3U, g, luminosity});
+      for (std::uint64_t n = 1U; n <= 20U; ++n) {
+        in.interval_index = n;
+        CHUI_REQUIRE(rt.advanceInterval(state, in).photon_event_residual <= 1.0e-9);
+      }
+    }
+  }
+}
+
+// The order in which a patch stores its gas rows is not physics: the same gas
+// stored z-fastest must end in the same state at every position.
+void testRowOrderIndependence() {
+  auto run = [](bool z_fastest) {
+    core::SimulationState state = makeState(z_fastest);
+    const r::RadiationRuntime rt(settings(1.0));
+    r::allocateRadiationState(state, rt.settings().spectrum, 1.0, 1.0, 0U);
+    r::RadiationIntervalInputs in;
+    in.dt_proper_code = 0.02;
+    for (std::uint32_t g = 0; g < rt.settings().spectrum.groupCount(); ++g) in.sources.push_back({0U, 1U, g, 50.0});
+    for (std::uint64_t n = 1U; n <= 3U; ++n) {
+      in.interval_index = n;
+      (void)rt.advanceInterval(state, in);
+    }
+    return state;
+  };
+  const core::SimulationState x = run(false);
+  const core::SimulationState z = run(true);
+  const auto layout = ph::CompositionLayout::fromDescriptor(x.gas_composition.descriptor());
+  const std::size_t hii = layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHII));
+  for (std::uint32_t row = 0; row < 8U; ++row) {
+    const std::uint32_t other = zFastest(row);
+    CHUI_REQUIRE(x.gas_composition.value(hii, row) == z.gas_composition.value(hii, other));
+    CHUI_REQUIRE(x.gas_cells.internal_energy_code[row] == z.gas_cells.internal_energy_code[other]);
+    CHUI_REQUIRE(x.gas_cells.velocity_x_peculiar[row] == z.gas_cells.velocity_x_peculiar[other]);
+  }
+  CHUI_REQUIRE(x.radiation.energy_density_comoving == z.radiation.energy_density_comoving);
+}
+
+// A memory limit with room for the step but not for the new remainder lane
+// refuses, and leaves the state without one.
+void testRemainderIsAdmitted() {
+  auto run = [](std::uint64_t limit, bool preallocated, std::uint64_t* peak) {
+    core::MemoryGovernor governor(core::MemoryGovernorPolicy{.hard_limit_bytes = limit});
+    r::RadiationRuntimeSettings s = settings(1.0);
+    s.governor = &governor;
+    core::SimulationState state = makeState();
+    r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
+    for (double& e : state.radiation.energy_density_comoving) e = 1.0;
+    if (preallocated) state.radiation.species_remainder_mass_code.assign(40U, 0.0);
+    r::RadiationIntervalInputs in;
+    in.dt_proper_code = 0.02;
+    bool accepted = true;
+    {
+      const r::RadiationRuntime rt(s);
+      try {
+        (void)rt.advanceInterval(state, in);
+      } catch (const std::runtime_error&) {
+        accepted = false;
+      }
+    }
+    if (!accepted) CHUI_REQUIRE(state.radiation.species_remainder_mass_code.empty());
+    if (peak != nullptr) *peak = governor.snapshot().peak_accounted_bytes;
+    return accepted;
+  };
+  std::uint64_t with = 0U;
+  std::uint64_t without = 0U;
+  CHUI_REQUIRE(run(1ULL << 30U, true, &with));
+  CHUI_REQUIRE(run(1ULL << 30U, false, &without));
+  CHUI_REQUIRE(without >= with + 40U * sizeof(double));
+  CHUI_REQUIRE(run(with, true, nullptr));
+  CHUI_REQUIRE(!run(with, false, nullptr));
+}
+
 }  // namespace
 
 int main() {
+  testRowOrderIndependence();
+  testFaintLightAccumulates();
+  testStrongLightToFullIonization();
+  testRemainderIsAdmitted();
   testJointRecombinationLedger();
   testPhotochemistryEnergyClosure();
   testJointRecombinationRetry();

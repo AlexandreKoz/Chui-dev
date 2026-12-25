@@ -2,6 +2,8 @@
 
 #include "cosmosim/lightcone/ray_geometry.hpp"
 
+#include "cosmosim/amr/amr_patch_indexing.hpp"  // header-only lookup; no amr link dependency
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -104,8 +106,11 @@ std::uint64_t LeafGeometry::constructionBytes(const core::PatchSoa& patches, std
     return a * b;
   };
   std::uint64_t leaves = 0U;
+  std::uint64_t rows_end = 0U;  // extent of the lattice-to-row map
   for (std::size_t p = 0; p < patches.size(); ++p) {
-    if (selected(p)) ++leaves;
+    if (!selected(p)) continue;
+    ++leaves;
+    rows_end = std::max(rows_end, static_cast<std::uint64_t>(patches.first_cell[p]) + patches.cell_count[p]);
   }
   if (leaves == 0U) return 0U;
   // Same default bucket rule as the constructor.
@@ -132,12 +137,13 @@ std::uint64_t LeafGeometry::constructionBytes(const core::PatchSoa& patches, std
   std::uint64_t bytes = mul(mul(leaves, sizeof(LeafPatch)), 2U);            // built list + member
   bytes = add(bytes, mul(mul(total + 1U, sizeof(std::uint32_t)), 2U));     // counts + m_bucket_begin
   bytes = add(bytes, mul(incidences, sizeof(std::uint32_t)));
+  bytes = add(bytes, mul(rows_end, sizeof(std::uint32_t)));
   return bytes;
 }
 
 LeafGeometry LeafGeometry::fromPatches(const core::PatchSoa& patches, std::array<double, 3> domain_origin,
                                        std::array<double, 3> domain_extent, RayBoundary boundary,
-                                       std::optional<std::uint32_t> owner_rank) {
+                                       std::optional<std::uint32_t> owner_rank, const core::CellSoa* cells) {
   std::vector<LeafPatch> leaves;
   for (std::size_t p = 0; p < patches.size(); ++p) {
     if (patches.cell_count[p] == 0U) continue;  // metadata-only parent: never a leaf
@@ -159,7 +165,38 @@ LeafGeometry LeafGeometry::fromPatches(const core::PatchSoa& patches, std::array
     }
     leaves.push_back(leaf);
   }
-  return LeafGeometry(std::move(leaves), domain_origin, domain_extent, boundary);
+  LeafGeometry geometry(std::move(leaves), domain_origin, domain_extent, boundary);
+  if (cells == nullptr) return geometry;
+  std::size_t rows_end = 0U;
+  for (const LeafPatch& leaf : geometry.m_leaves) {
+    const std::size_t count = static_cast<std::size_t>(leaf.dims[0]) * leaf.dims[1] * leaf.dims[2];
+    rows_end = std::max(rows_end, leaf.first_cell + count);
+  }
+  if (rows_end > cells->size()) throw std::out_of_range("patch cell range exceeds the cell rows");
+  constexpr std::uint32_t unset = std::numeric_limits<std::uint32_t>::max();
+  geometry.m_rows.assign(rows_end, unset);
+  for (const LeafPatch& leaf : geometry.m_leaves) {
+    amr::PatchDescriptor patch;
+    patch.patch_id = leaf.patch_id;
+    patch.origin_comov = leaf.origin;
+    patch.extent_comov = leaf.extent;
+    for (std::size_t a = 0; a < 3U; ++a) patch.cell_dims[a] = static_cast<std::uint16_t>(leaf.dims[a]);
+    const std::uint32_t count = leaf.dims[0] * leaf.dims[1] * leaf.dims[2];
+    for (std::uint32_t row = leaf.first_cell; row < leaf.first_cell + count; ++row) {
+      const std::size_t slot =
+          leaf.first_cell + amr::patchLocalCellForPoint(patch,
+                                                        {cells->center_x_comoving[row], cells->center_y_comoving[row],
+                                                         cells->center_z_comoving[row]},
+                                                        "leaf ray geometry")
+                                .linear_index;
+      if (geometry.m_rows[slot] != unset) {
+        throw std::runtime_error("patch " + std::to_string(leaf.patch_id) +
+                                 ": cell centres do not cover its lattice");
+      }
+      geometry.m_rows[slot] = row;
+    }
+  }
+  return geometry;
 }
 
 LeafGeometry LeafGeometry::uniformGrid(std::array<std::uint32_t, 3> dims, std::array<double, 3> domain_origin,
@@ -194,7 +231,7 @@ bool LeafGeometry::locate(const std::array<double, 3>& point, LeafCellRef& out) 
       const double u = std::floor((point[a] - leaf.origin[a]) / width);
       out.ijk[a] = static_cast<std::uint32_t>(std::clamp(u, 0.0, static_cast<double>(leaf.dims[a] - 1U)));
     }
-    out.cell_row = leaf.first_cell + out.ijk[0] + leaf.dims[0] * (out.ijk[1] + leaf.dims[1] * out.ijk[2]);
+    out.cell_row = rowOf(leaf, out.ijk);
     return true;
   }
   return false;
@@ -224,8 +261,14 @@ double LeafGeometry::cellWidth(std::uint32_t leaf, std::size_t axis) const {
   return patch.extent.at(axis) / static_cast<double>(patch.dims.at(axis));
 }
 
+std::uint32_t LeafGeometry::rowOf(const LeafPatch& leaf, const std::array<std::uint32_t, 3>& ijk) const noexcept {
+  const std::uint32_t slot = leaf.first_cell + ijk[0] + leaf.dims[0] * (ijk[1] + leaf.dims[1] * ijk[2]);
+  return m_rows.empty() ? slot : m_rows[slot];
+}
+
 std::uint64_t LeafGeometry::indexBytes() const noexcept {
-  return (m_bucket_begin.size() + m_bucket_leaves.size()) * sizeof(std::uint32_t) + m_leaves.size() * sizeof(LeafPatch);
+  return (m_bucket_begin.size() + m_bucket_leaves.size()) * sizeof(std::uint32_t) + m_leaves.size() * sizeof(LeafPatch) +
+         m_rows.size() * sizeof(std::uint32_t);
 }
 
 std::vector<std::uint32_t> LeafGeometry::leavesAlong(const std::array<double, 3>& origin,
@@ -360,8 +403,8 @@ void LeafGeometry::traceLeaf(std::uint32_t l, const std::array<double, 3>& origi
       }
       RaySegment segment;
       segment.patch_id = leaf.patch_id;
-      segment.cell_row = static_cast<std::uint32_t>(
-          leaf.first_cell + ijk[0] + leaf.dims[0] * (ijk[1] + leaf.dims[1] * ijk[2]));
+      segment.cell_row = rowOf(leaf, {static_cast<std::uint32_t>(ijk[0]), static_cast<std::uint32_t>(ijk[1]),
+                                      static_cast<std::uint32_t>(ijk[2])});
       segment.leaf = l;
       segment.s_begin = s;
       segment.s_end = t;

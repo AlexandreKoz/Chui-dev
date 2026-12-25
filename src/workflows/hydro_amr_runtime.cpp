@@ -5622,8 +5622,11 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
           m_mpi_context, local_predictive_points);
       failure = nullptr;
       try {
-        const std::vector<amr::PatchDescriptor> descriptors =
-            amr::buildProductionAmrPatchDescriptors(context.state);
+        // A rank may hold no gas; it owns no host cell to force.
+        std::vector<amr::PatchDescriptor> descriptors;
+        if (context.state.cells.size() != 0U) {
+          descriptors = amr::buildProductionAmrPatchDescriptors(context.state);
+        }
         struct PatchLookupEntry {
           std::size_t descriptor_index = 0U;
           double lower_x = 0.0;

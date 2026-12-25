@@ -20,6 +20,11 @@
 #include "../support/test_require.hpp"
 #include "../unit/mhd/mhd_test_fixtures.hpp"
 #include "workflows/internal/mhd_runtime_bridge.hpp"
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
+#include "cosmosim/amr/amr_production_regrid.hpp"
+#include "cosmosim/core/config.hpp"
+#include "cosmosim/core/memory_accounting.hpp"
+#include "cosmosim/mhd/mhd_geometry.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/mhd/mhd_initial_conditions.hpp"
 #include "cosmosim/mhd/mhd_level_stepper.hpp"
@@ -543,6 +548,308 @@ void testClosureLane(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool
   requireAll(mpi, governor.snapshot().accounted_bytes == 0U, "lane stepper leaked reservations");
 }
 
+// MHD-F1: constrained dynamic regrid on non-cubic cells through the production
+// bridge. The root is split into eight leaves spread over the ranks, one leaf is
+// refined, then its x neighbour on another rank, which has to receive the
+// existing fine faces. Every owned leaf must match the one-rank run.
+namespace regrid {
+
+namespace amr = cosmosim::amr;
+namespace core = cosmosim::core;
+namespace wi = cosmosim::workflows::internal;
+
+constexpr std::uint16_t k_leaf = 32U;
+constexpr std::uint64_t k_cells = 32U * 32U * 32U;
+constexpr std::array<double, 3> k_extent{1.0, 0.7, 1.9};
+
+const char* k_config = R"(
+[units]
+length_unit = mpc
+coordinate_frame = comoving
+
+[mode]
+mode = zoom_in
+ic_file = zoom_ics.hdf5
+ic_convention = gadget_arepo_bridge_v1
+ic_bridge_source_length_unit_to_si = 3.0856775814913673e19
+ic_bridge_source_mass_unit_to_si = 1.98847e30
+ic_bridge_source_velocity_unit_to_si = 1000
+ic_bridge_coordinate_frame = comoving
+ic_bridge_velocity_convention = physical_peculiar
+ic_bridge_length_hubble_exponent = 0
+ic_bridge_length_scale_factor_exponent = 0
+ic_bridge_mass_hubble_exponent = 0
+ic_bridge_mass_scale_factor_exponent = 0
+ic_bridge_velocity_hubble_exponent = 0
+ic_bridge_velocity_scale_factor_exponent = 0
+zoom_high_res_region = true
+zoom_region_file = region_zoom.hdf5
+zoom_region_radius = 1.0
+
+[cosmology]
+box_size = 50000 kpc
+omega_matter = 0.31
+omega_lambda = 0.69
+
+[numerics]
+global_step_max_retries = 1
+t_code_begin = 0.0
+t_code_end = 1.0
+gravity_softening = 2.5 kpc
+
+[output]
+output_stem = snapshot
+restart_stem = restart
+
+[physics]
+enable_cooling = false
+
+[mhd]
+enabled = true
+
+[mhd_io]
+initial_field_seed = uniform
+initial_field_uniform_b_x_comoving = 0.4
+)";
+
+core::SimulationState makeRoot() {
+  core::SimulationState state;
+  state.resizeCells(k_cells);
+  state.resizePatches(1U);
+  const amr::PatchDescriptor root{.patch_id = 1U, .parent_patch_id = 0U, .level = 0U,
+                                  .morton_key = 1U, .origin_comov = {0.0, 0.0, 0.0},
+                                  .extent_comov = {k_extent[0], k_extent[1], k_extent[2]},
+                                  .cell_dims = {k_leaf, k_leaf, k_leaf}};
+  amr::writePatchDescriptorToStateRow(state, 0U, root);
+  state.patches.first_cell[0] = 0U;
+  state.patches.cell_count[0] = k_cells;
+  state.patches.owning_rank[0] = 0;
+  std::vector<core::GasCellIdentityRecord> records;
+  for (std::uint32_t row = 0; row < k_cells; ++row) {
+    const std::array<std::size_t, 3> c{row % k_leaf, (row / k_leaf) % k_leaf,
+                                       row / (k_leaf * k_leaf)};
+    state.cells.center_x_comoving[row] = k_extent[0] * (c[0] + 0.5) / k_leaf;
+    state.cells.center_y_comoving[row] = k_extent[1] * (c[1] + 0.5) / k_leaf;
+    state.cells.center_z_comoving[row] = k_extent[2] * (c[2] + 0.5) / k_leaf;
+    state.cells.patch_index[row] = 0U;
+    state.cells.mass_code[row] = 1.0 / static_cast<double>(k_cells);
+    state.gas_cells.gas_cell_id[row] = 100U + row;
+    state.gas_cells.density_code[row] = 1.0;
+    state.gas_cells.pressure_code[row] = 1.0;
+    state.gas_cells.internal_energy_code[row] = 1.0 / (k_gamma - 1.0);
+    state.gas_cells.sound_speed_code[row] = std::sqrt(k_gamma);
+    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + row,
+                                                  .parent_particle_id = std::nullopt,
+                                                  .owning_patch_id = 1U, .local_cell_row = row});
+  }
+  state.gas_cell_identity.assign(std::move(records));
+  return state;
+}
+
+// A periodic, fully three-dimensional solenoidal field.
+void setTwistedField(core::SimulationState& state) {
+  const auto record = state.magnetic_faces.patches.at(0U);
+  const MhdPatchGeometry g = magneticPatchGeometry(record);
+  const MhdEdgePotential potential = [](MhdAxis axis, std::array<double, 3> x, double length) {
+    x[static_cast<std::size_t>(axis)] += 0.5 * length;
+    const std::array<double, 3> t{k_two_pi * x[0] / k_extent[0], k_two_pi * x[1] / k_extent[1],
+                                  k_two_pi * x[2] / k_extent[2]};
+    const std::size_t a = static_cast<std::size_t>(axis);
+    return 0.02 * (a + 1U) * std::sin(t[0] + 0.3 * a) * std::cos(t[1] + a) *
+           std::sin(t[2] + 0.7) * length;
+  };
+  const auto lane = [](auto& values, std::size_t offset, std::size_t count) {
+    return std::span<double>(values).subspan(offset, count);
+  };
+  (void)seedFaceFlux(g, {0.4, 0.05, 0.02}, potential,
+                     lane(state.magnetic_faces.face_flux_x_comoving, record.flux_x_offset, g.faceCountX()),
+                     lane(state.magnetic_faces.face_flux_y_comoving, record.flux_y_offset, g.faceCountY()),
+                     lane(state.magnetic_faces.face_flux_z_comoving, record.flux_z_offset, g.faceCountZ()));
+}
+
+// Lattice position of a patch, independent of rank-striped IDs.
+std::array<double, 4> key(const core::SimulationState& state, std::size_t p) {
+  const auto d = amr::patchDescriptorFromStateRow(state, static_cast<std::uint32_t>(p));
+  return {static_cast<double>(d.level), d.origin_comov[0], d.origin_comov[1], d.origin_comov[2]};
+}
+
+std::size_t find(const core::SimulationState& state, const std::array<double, 4>& wanted) {
+  for (std::size_t p = 0; p < state.patches.size(); ++p) {
+    if (key(state, p) == wanted) return p;
+  }
+  return state.patches.size();
+}
+
+std::array<std::vector<double>, 3> faceLanes(const core::SimulationState& state, std::size_t p) {
+  for (const auto& r : state.magnetic_faces.patches) {
+    if (r.patch_id != state.patches.patch_id[p]) continue;
+    const MhdPatchGeometry g = magneticPatchGeometry(r);
+    const auto copy = [](const auto& values, std::size_t offset, std::size_t count) {
+      return std::vector<double>(values.begin() + static_cast<std::ptrdiff_t>(offset),
+                                 values.begin() + static_cast<std::ptrdiff_t>(offset + count));
+    };
+    return {copy(state.magnetic_faces.face_flux_x_comoving, r.flux_x_offset, g.faceCountX()),
+            copy(state.magnetic_faces.face_flux_y_comoving, r.flux_y_offset, g.faceCountY()),
+            copy(state.magnetic_faces.face_flux_z_comoving, r.flux_z_offset, g.faceCountZ())};
+  }
+  throw std::runtime_error("patch has no magnetic record");
+}
+
+std::vector<double> gasValues(const core::SimulationState& state, std::size_t p) {
+  std::vector<double> out;
+  const std::uint32_t first = state.patches.first_cell[p];
+  for (std::uint32_t row = first; row < first + state.patches.cell_count[p]; ++row) {
+    out.push_back(state.gas_cells.density_code[row]);
+    out.push_back(state.gas_cells.internal_energy_code[row]);
+  }
+  return out;
+}
+
+// Collective over `mpi`; only the rank holding `target` lists an operation.
+void refine(const MpiContext& mpi, wi::MhdRuntimeBridge& bridge, core::SimulationState& state,
+            MemoryGovernor& governor, const std::array<double, 4>& target) {
+  std::uint64_t max_patch = 0U;
+  std::uint64_t max_cell = 0U;
+  for (const auto id : state.patches.patch_id) max_patch = std::max(max_patch, id);
+  for (const auto id : state.gas_cells.gas_cell_id) max_cell = std::max(max_cell, id);
+  max_patch = mpi.allreduceMaxUint64(max_patch);
+  max_cell = mpi.allreduceMaxUint64(max_cell);
+  amr::ProductionAmrRegridPlan plan{};
+  const std::size_t p = find(state, target);
+  if (p < state.patches.size()) {
+    amr::ProductionAmrRegridOperation op{};
+    op.kind = amr::AmrRegridOperationKind::kRefine;
+    op.patch = amr::patchDescriptorFromStateRow(state, static_cast<std::uint32_t>(p));
+    op.new_patch_ids = 8U;
+    op.new_gas_cell_ids = 8U * k_cells;
+    plan.operations.push_back(op);
+    plan.required_patch_ids = 8U;
+    plan.required_gas_cell_ids = 8U * k_cells;
+  }
+  amr::ProductionAmrHydroOptions options{};
+  options.adiabatic_index = k_gamma;
+  options.regrid_memory_governor = &governor;
+  const auto window = amr::rankStripedAmrRegridIdWindow(
+      max_patch, max_cell, mpi.worldRank(), mpi.worldSize(), 8U, 8U * k_cells);
+  (void)bridge.applyMagnetizedRegridPlan(state, plan, window, options, 1.0);
+}
+
+struct Run {
+  core::SimulationState state;
+  MemoryGovernor governor{MemoryGovernorPolicy{}};
+  std::unique_ptr<wi::MhdRuntimeBridge> bridge;
+  core::IntegratorState integrator{};
+  wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, k_extent, core::BoundaryCondition::kPeriodic};
+  std::array<std::array<double, 4>, 2> targets{};
+  std::array<std::vector<double>, 3> parent_of_second;
+
+  // `mpi` is the communicator of the two constrained refinements.
+  Run(const core::FrozenConfig& frozen, const MpiContext& mpi) : state(makeRoot()) {
+    const MpiContext serial(false, 1, 0);
+    const auto baseline = [this] {
+      return core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state));
+    };
+    governor.setBaselineOwnedBytes(baseline());
+    {
+      // Replicated on every rank: seed and split the root into eight leaves.
+      wi::MhdRuntimeBridge setup(frozen.config, serial, &governor, core::UnitSystem{});
+      setup.ensureMagneticState(state, integrator, domain, true);
+      setTwistedField(state);
+      refine(serial, setup, state, governor, key(state, 0U));
+    }
+    CHUI_REQUIRE(state.patches.size() == 8U);
+    targets = {std::array<double, 4>{1.0, 0.0, 0.0, 0.0},
+               std::array<double, 4>{1.0, 0.5 * k_extent[0], 0.0, 0.0}};
+    parent_of_second = faceLanes(state, find(state, targets[1]));
+    // Keep only the owned leaves: octant index modulo the world size.
+    core::AmrPatchMigrationCommit commit{};
+    commit.world_rank = mpi.worldRank();
+    commit.magnetic_identity = wi::agreeMagneticMigrationIdentity(state, frozen.config, mpi);
+    for (std::size_t p = 0; p < state.patches.size(); ++p) {
+      const auto k = key(state, p);
+      const int octant = (k[1] > 0.0 ? 1 : 0) + (k[2] > 0.0 ? 2 : 0) + (k[3] > 0.0 ? 4 : 0);
+      state.patches.owning_rank[p] = static_cast<std::uint32_t>(mpi.worldRank());
+      if (octant % mpi.worldSize() != mpi.worldRank()) {
+        commit.outbound_local_patch_indices.push_back(static_cast<std::uint32_t>(p));
+      }
+    }
+    if (mpi.worldSize() > 1) state.commitAmrPatchMigration(commit);
+    governor.setBaselineOwnedBytes(baseline());
+    bridge = std::make_unique<wi::MhdRuntimeBridge>(frozen.config, mpi, &governor, core::UnitSystem{});
+    bridge->ensureMagneticState(state, integrator, domain, false);
+    for (const auto& target : targets) {
+      refine(mpi, *bridge, state, governor, target);
+      (void)bridge->stableTimeStep(state, integrator, domain, false);  // rebind
+    }
+  }
+};
+
+void testNonCubicRegrid(const MpiContext& mpi) {
+  const core::FrozenConfig frozen = core::loadFrozenConfigFromString(k_config, "mhd_regrid_mpi");
+  const Run reference(frozen, MpiContext(false, 1, 0));
+  const Run run(frozen, mpi);
+  CHUI_REQUIRE(reference.state.patches.size() == 6U + 16U);
+  requireAll(mpi, mpi.allreduceSumUint64(run.state.patches.size()) == 6U + 16U,
+             "distributed regrid produced a different leaf count");
+  double face_difference = 0.0;
+  double gas_difference = 0.0;
+  double divergence = 0.0;
+  double sum_error = 0.0;
+  std::uint64_t checked_subfaces = 0U;
+  for (std::size_t p = 0; p < run.state.patches.size(); ++p) {
+    const auto k = key(run.state, p);
+    const std::size_t q = find(reference.state, k);
+    CHUI_REQUIRE(q < reference.state.patches.size());
+    const auto lanes = faceLanes(run.state, p);
+    const auto expected = faceLanes(reference.state, q);
+    for (std::size_t a = 0; a < 3U; ++a) {
+      face_difference = std::max(face_difference, maxDifference(lanes[a], expected[a]));
+    }
+    gas_difference = std::max(gas_difference,
+                              maxDifference(gasValues(run.state, p), gasValues(reference.state, q)));
+    for (const auto& r : run.state.magnetic_faces.patches) {
+      if (r.patch_id != run.state.patches.patch_id[p]) continue;
+      const MhdPatchGeometry g = magneticPatchGeometry(r);
+      divergence = std::max(divergence, maxNormalizedFaceDivergence(
+          g, lanes[0], lanes[1], lanes[2],
+          magneticDivergenceNormalizer(g, lanes[0], lanes[1], lanes[2])));
+    }
+    // Children of the second refinement: each parent x face is its four subfaces.
+    const auto& origin = run.targets[1];
+    const bool child = k[0] == 2.0 && k[1] >= origin[1] && k[1] < origin[1] + 0.5 * k_extent[0] &&
+                       k[2] < 0.5 * k_extent[1] && k[3] < 0.5 * k_extent[2];
+    if (!child) continue;
+    const std::size_t n = k_leaf;
+    const std::array<std::size_t, 3> offset{(k[1] > origin[1] ? n / 2U : 0U),
+                                            (k[2] > 0.0 ? n / 2U : 0U), (k[3] > 0.0 ? n / 2U : 0U)};
+    for (std::size_t kk = 0; kk < n / 2U; ++kk) {
+      for (std::size_t j = 0; j < n / 2U; ++j) {
+        for (std::size_t i = 0; i <= n / 2U; ++i) {
+          double sum = 0.0;
+          for (std::size_t s = 0; s < 4U; ++s) {
+            sum += lanes[0][2U * i + (n + 1U) * ((2U * j + (s & 1U)) + n * (2U * kk + (s >> 1U)))];
+          }
+          const double parent = run.parent_of_second[0][(offset[0] + i) +
+              (n + 1U) * ((offset[1] + j) + n * (offset[2] + kk))];
+          sum_error = std::max(sum_error, std::abs(sum - parent) / std::abs(parent));
+          checked_subfaces += 4U;
+        }
+      }
+    }
+  }
+  std::cout << "rank " << mpi.worldRank() << " regrid: face diff " << face_difference
+            << ", gas diff " << gas_difference << ", divergence " << divergence
+            << ", parent-sum error " << sum_error << '\n';
+  requireAll(mpi, mpi.allreduceSumUint64(checked_subfaces) == 8U * 16U * 16U * 17U * 4U,
+             "parent face sum check did not cover the refined leaf");
+  requireAll(mpi, divergence <= 1.0e-12, "regrid divergence exceeds 1e-12");
+  requireAll(mpi, sum_error <= 1.0e-12, "children do not sum to the parent face flux");
+  requireAll(mpi, face_difference <= 1.0e-13 && gas_difference <= 1.0e-13,
+             "distributed regrid differs from the one-rank run by more than 1e-13");
+}
+
+}  // namespace regrid
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -559,6 +866,7 @@ int main(int argc, char** argv) {
       testRefusalAndRetry(mpi, transport);
       testClosureLane(mpi, transport, false);
       testClosureLane(mpi, transport, true);
+      regrid::testNonCubicRegrid(mpi);
     } catch (const std::exception& error) {
       std::cerr << "rank " << transport.rank() << ": " << error.what() << '\n';
       exit_code = 1;

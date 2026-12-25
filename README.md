@@ -258,6 +258,9 @@ outputs/<run_name>/
     └── ...
 ```
 
+For the cosmological gas decks, [`tools/monofonic/`](tools/monofonic/README.md) makes the initial-condition
+file with monofonIC.
+
 The `.hdf5` files are standard HDF5 and can be opened with h5py or any
 GADGET/AREPO-aware tool. The `.complete` files mark finished snapshots.
 DMO runs need no other data. Runs with baryonic physics can use published

@@ -700,6 +700,76 @@ class GravityRuntimeImpl final : public GravityRuntime {
     //    before its first write, so a refusal leaves the runtime (journal
     //    included) exactly as it was; the caller fails collectively.
     restoreTransactionalForceEndpoint(opening_endpoint, restored_state, layout_certificate);
+    discardRejectedAttempt();
+  }
+  [[nodiscard]] std::uint64_t globalStepForceSnapshotBytes() const noexcept override {
+    const std::uint64_t doubles = static_cast<std::uint64_t>(
+        m_particle_accel_x.size() + m_particle_accel_y.size() + m_particle_accel_z.size() +
+        m_cell_accel_x.size() + m_cell_accel_y.size() + m_cell_accel_z.size());
+    return doubles * sizeof(double) +
+        static_cast<std::uint64_t>(m_particle_force_cache_valid.size() + m_cell_force_cache_valid.size());
+  }
+  void captureGlobalStepForces(
+      const core::SimulationState& state, GlobalStepForceSnapshot& snapshot) const override {
+    snapshot.captured = false;
+    if (m_config.numerics.treepm_pm_reuse_policy == core::TreePmPmReusePolicy::kStaleWithinCadence) {
+      return;
+    }
+    snapshot.particle_x_comoving = m_particle_accel_x;
+    snapshot.particle_y_comoving = m_particle_accel_y;
+    snapshot.particle_z_comoving = m_particle_accel_z;
+    snapshot.cell_x_comoving = m_cell_accel_x;
+    snapshot.cell_y_comoving = m_cell_accel_y;
+    snapshot.cell_z_comoving = m_cell_accel_z;
+    snapshot.particle_valid = m_particle_force_cache_valid;
+    snapshot.cell_valid = m_cell_force_cache_valid;
+    snapshot.cache_valid = m_force_cache_valid;
+    snapshot.particle_rows_current =
+        m_force_cache_particle_index_generation == state.particleIndexGeneration();
+    snapshot.cell_rows_current =
+        m_force_cache_cell_index_generation == state.cellIndexGeneration() &&
+        m_force_cache_gas_identity_generation == state.gasCellIdentityGeneration();
+    snapshot.source_current = m_force_cache_source_generation == state.gravitySourceGeneration();
+    snapshot.has_long_range_field = m_has_long_range_field;
+    snapshot.committed_field_version = m_last_committed_field_version;
+    snapshot.captured = true;
+  }
+  void rollbackGlobalStepTransaction(
+      const GlobalStepForceSnapshot& snapshot, const core::SimulationState& restored_state) override {
+    if (!m_cycle_transaction_open || !snapshot.captured) {
+      throw std::logic_error("global-step gravity rollback without an open transaction and saved forces");
+    }
+    // Copy into the existing capacity: a rejected attempt never shrinks it.
+    const auto restore = [](const auto& saved, auto& live) { live.assign(saved.begin(), saved.end()); };
+    restore(snapshot.particle_x_comoving, m_particle_accel_x);
+    restore(snapshot.particle_y_comoving, m_particle_accel_y);
+    restore(snapshot.particle_z_comoving, m_particle_accel_z);
+    restore(snapshot.cell_x_comoving, m_cell_accel_x);
+    restore(snapshot.cell_y_comoving, m_cell_accel_y);
+    restore(snapshot.cell_z_comoving, m_cell_accel_z);
+    restore(snapshot.particle_valid, m_particle_force_cache_valid);
+    restore(snapshot.cell_valid, m_cell_force_cache_valid);
+    // The caller advanced the row and source generations; a stamp that was
+    // current at capture stays current, a stale one stays stale.
+    m_force_cache_valid = snapshot.cache_valid;
+    m_force_cache_particle_index_generation =
+        snapshot.particle_rows_current ? restored_state.particleIndexGeneration() : 0U;
+    m_force_cache_cell_index_generation =
+        snapshot.cell_rows_current ? restored_state.cellIndexGeneration() : 0U;
+    m_force_cache_gas_identity_generation =
+        snapshot.cell_rows_current ? restored_state.gasCellIdentityGeneration() : 0U;
+    m_force_cache_source_generation =
+        snapshot.source_current ? restored_state.gravitySourceGeneration() : 0U;
+    m_has_long_range_field = snapshot.has_long_range_field;
+    m_last_committed_field_version = snapshot.committed_field_version;
+    discardRejectedAttempt();
+    // The rejected attempt may have overwritten the mesh of the last accepted
+    // state. The next solve rebuilds it, even where cadence says reuse.
+    m_rebuild_long_range_mesh = true;
+  }
+
+ private:
+  void discardRejectedAttempt() {
     // 2. Diagnostics: the attempt's trajectory counts move to execution cost.
     m_long_range_refresh_count -= m_pending_long_range_refreshes;
     m_long_range_reuse_count -= m_pending_long_range_reuses;
@@ -737,6 +807,8 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_borrowed_eligibility_certificate_valid = false;
     m_source_predicted_inactive_count = 0U;
   }
+
+ public:
   [[nodiscard]] bool cycleTransactionOpen() const noexcept override { return m_cycle_transaction_open; }
   void initializeModuleStateAtStartup(const core::SimulationState& state, const core::IntegratorState& integrator,
                                       bool restoring_from_restart) override {
@@ -1744,6 +1816,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
       // cache hit, where the full force-refresh process preflight is skipped.
       admitAllParticleIndexScratch();
       applyCachedKick(context);
+      reconcileGasParticleMirrorsAfterKick(context);
       return;
     }
 
@@ -2459,6 +2532,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
           "certified its restart state");
     }
     gravity::TreePmProfileEvent tree_pm_profile;
+    // A rebuild repeats the reused field's build (same version, scale factor and
+    // sources), so it is not a cadence refresh and counts as the planned reuse.
+    const bool solve_long_range_mesh = decision.refresh_long_range_field ||
+        (m_rebuild_long_range_mesh && !m_tree_pm_options.short_range_only);
     m_tree_pm_coordinator.solveActiveSetWithPmCadence(
         source_snapshot.pos_x_comoving,
         source_snapshot.pos_y_comoving,
@@ -2466,12 +2543,12 @@ class GravityRuntimeImpl final : public GravityRuntime {
         source_snapshot.mass_code,
         accumulator,
         m_tree_pm_options,
-        decision.refresh_long_range_field,
+        solve_long_range_mesh,
         &tree_pm_profile,
         &m_last_tree_pm_diagnostics,
         softening_view);
-    const std::uint64_t expected_pm_solve_count =
-        decision.refresh_long_range_field ? 1U : 0U;
+    const std::uint64_t expected_pm_solve_count = solve_long_range_mesh ? 1U : 0U;
+    if (solve_long_range_mesh) m_rebuild_long_range_mesh = false;
     if (m_last_tree_pm_diagnostics.pm_solve_count != expected_pm_solve_count ||
         m_last_tree_pm_diagnostics.pm_reuse_count !=
             (m_tree_pm_options.short_range_only ? 0U : 1U - expected_pm_solve_count)) {
@@ -2971,6 +3048,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
 
     if (is_kick_stage && !hierarchical) {
       applyActiveKickFromFreshForce(context);
+      reconcileGasParticleMirrorsAfterKick(context);
     }
 
     constexpr std::uint32_t no_scatter_row =
@@ -3186,6 +3264,16 @@ class GravityRuntimeImpl final : public GravityRuntime {
     applyGasCellKdkKick(context.state, cell_index, ax, ay, az, kick_factor, hubble_drag);
   }
 
+  // The closing kick is the last gas mutation of a step, before analysis, output
+  // and migration. Collective: every rank must pass here, whatever it kicked.
+  void reconcileGasParticleMirrorsAfterKick(core::StepContext& context) const {
+    if (context.stage == core::IntegrationStage::kGravityKickPost) {
+      internal::reconcileParentParticleCompatibilityMirrors(
+          context.state, m_services.mpi_context, m_services.memory_governor,
+          "gravity post-kick gas compatibility mirror");
+    }
+  }
+
   void applyActiveKickFromFreshForce(core::StepContext& context) {
     const double kick_factor = kickFactorForStage(context);
     const double hubble_drag = hubbleDragFactorForStage(context);
@@ -3229,13 +3317,6 @@ class GravityRuntimeImpl final : public GravityRuntime {
           m_active_accel_z[static_cast<std::size_t>(active_slot)],
           kick_factor,
           hubble_drag);
-    }
-    if (context.stage == core::IntegrationStage::kGravityKickPost &&
-        !context.active_set.cell_indices.empty()) {
-      internal::synchronizeParentParticleCompatibilityMirrors(
-          context.state,
-          static_cast<std::uint32_t>(std::max(m_services.mpi_context.worldRank(), 0)),
-          "gravity post-kick gas compatibility mirror");
     }
   }
 
@@ -3361,11 +3442,6 @@ class GravityRuntimeImpl final : public GravityRuntime {
           m_cell_accel_z[cell_index],
           kick_factor,
           hubble_drag);
-    }
-    if (context.stage == core::IntegrationStage::kGravityKickPost &&
-        !context.active_set.cell_indices.empty()) {
-      internal::synchronizeParentParticleCompatibilityMirrors(
-          context.state, local_rank, "gravity post-kick gas compatibility mirror");
     }
   }
 
@@ -4215,6 +4291,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
   gravity::TreePmDiagnostics m_last_tree_pm_diagnostics{};
   parallel::DecompositionRuntimeMeasurements m_last_decomposition_measurements{};
   bool m_has_long_range_field = false;
+  bool m_rebuild_long_range_mesh = false;
   std::uint64_t m_last_committed_field_version = 0;
   std::uint64_t m_long_range_refresh_count = 0;
   std::uint64_t m_long_range_reuse_count = 0;

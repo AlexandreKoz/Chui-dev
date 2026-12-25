@@ -195,7 +195,7 @@ core::SimulationState makeState(const core::FrozenConfig& frozen, bool magnetize
 
 // Grey M1 moments on the same leaves (zero patches on a rank without gas, but
 // still initialized, as every rank of an RT run is).
-void addRadiation(core::SimulationState& state) {
+void addRadiation(core::SimulationState& state, bool remainder) {
   core::RadiationMomentSoa& moments = state.radiation;
   moments.spectral_profile = "grey";
   moments.spectral_definition_sha256 = std::string(64U, 'a');
@@ -219,6 +219,9 @@ void addRadiation(core::SimulationState& state) {
       moments.flux_x_comoving.push_back(0.1 * energy);
       moments.flux_y_comoving.push_back(0.0);
       moments.flux_z_comoving.push_back(0.0);
+      for (int s = 0; remainder && s < 5; ++s) {
+        moments.species_remainder_mass_code.push_back(1.0e-24 * static_cast<double>(s + 1) * energy);
+      }
     }
   }
 }
@@ -278,6 +281,7 @@ struct OutputOptions {
   bool face_flux = true;
   bool magnetized = true;
   bool radiation = false;
+  bool remainder = true;  // radiation: carry a photochemistry remainder
   int ranks = 0;  // parallel.mpi_ranks_expected; 0 = the world size
 };
 
@@ -470,6 +474,36 @@ void requireSnapshot(
   }
 }
 
+#if COSMOSIM_ENABLE_HDF5
+// A checkpoint of /state/radiation version 1 (no remainder dataset) still loads,
+// with a zero (empty) remainder. An empty remainder adds nothing to the payload
+// digest, so relabelling the group reproduces the version 1 layout.
+void requireVersionOneLoads(const std::filesystem::path& restart_path) {
+  const std::filesystem::path copy = restart_path.parent_path() / "radiation_group_v1.hdf5";
+  std::filesystem::copy_file(restart_path, copy);
+  {
+    const hid_t file = H5Fopen(copy.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+    CHUI_REQUIRE(file >= 0);
+    CHUI_REQUIRE(H5Ldelete(file, "/state/radiation/species_remainder_mass_code", H5P_DEFAULT) >= 0);
+    const hid_t group = H5Gopen2(file, "/state/radiation", H5P_DEFAULT);
+    CHUI_REQUIRE(group >= 0);
+    const hid_t attribute = H5Aopen(group, "schema_version", H5P_DEFAULT);
+    CHUI_REQUIRE(attribute >= 0);
+    std::uint32_t version = 0U;
+    CHUI_REQUIRE(H5Aread(attribute, H5T_NATIVE_UINT32, &version) >= 0 && version == 2U);
+    version = 1U;
+    CHUI_REQUIRE(H5Awrite(attribute, H5T_NATIVE_UINT32, &version) >= 0);
+    H5Aclose(attribute);
+    H5Gclose(group);
+    H5Fclose(file);
+  }
+  const io::RestartReadResult old = io::readRestartCheckpointHdf5(copy);
+  CHUI_REQUIRE(old.payload_integrity_verified);
+  CHUI_REQUIRE(old.state.radiation.species_remainder_mass_code.empty());
+  CHUI_REQUIRE(!old.state.radiation.energy_density_comoving.empty());
+}
+#endif
+
 void requireRestart(
     const Outputs& outputs,
     const OutputOptions& options,
@@ -499,7 +533,11 @@ void requireRestart(
   if (options.radiation) {
     CHUI_REQUIRE(restart.state.radiation.energy_density_comoving == state.radiation.energy_density_comoving);
     CHUI_REQUIRE(restart.state.radiation.flux_x_comoving == state.radiation.flux_x_comoving);
+    CHUI_REQUIRE(restart.state.radiation.species_remainder_mass_code == state.radiation.species_remainder_mass_code);
   }
+#if COSMOSIM_ENABLE_HDF5
+  if (options.radiation && !options.remainder && g_size == 1) requireVersionOneLoads(outputs.report.restart_path);
+#endif
   workflows::internal::validateRestartResumeTopologyOrThrow(restart, frozen.config, frozen, mpi);
 }
 
@@ -514,7 +552,7 @@ void runCase(
   const core::FrozenConfig frozen = makeConfig(options, table);
   const std::string provider_sha = options.radiation ? std::string() : table_sha;
   core::SimulationState state = makeState(frozen, options.magnetized, provider_sha);
-  if (options.radiation) addRadiation(state);
+  if (options.radiation) addRadiation(state, options.remainder);
   const auto owned_governor = makeGovernor(state);
   core::MemoryGovernor& governor = *owned_governor;
   const Outputs outputs = writeOutputs(frozen, state, mpi, governor, root / name, true, true);
@@ -1089,6 +1127,8 @@ void run() {
 #endif
   runCase("disabled", {.layout = "sharded", .face_flux = false, .magnetized = false}, root, table, table_sha, mpi);
   runCase("radiation", {.layout = "sharded", .face_flux = true, .radiation = true}, root, table, table_sha, mpi);
+  runCase("radiation_no_remainder", {.layout = "sharded", .face_flux = true, .radiation = true, .remainder = false},
+          root, table, table_sha, mpi);
   testNodePressure(root, table, table_sha, mpi);
   testStagingCap(root);
   testRestartSetFaults(root, table, table_sha, mpi);

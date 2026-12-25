@@ -517,6 +517,12 @@ MhdAmrSynchronizer::TransferResult MhdAmrSynchronizer::prolongFaceFluxesConstrai
     }
     return out;
   };
+  const std::array<double, 3> width{parent_geometry.dx_comoving, parent_geometry.dy_comoving,
+                                    parent_geometry.dz_comoving};
+  const auto transverse_weight = [&width](std::size_t d, std::size_t t) {
+    const double ratio = width[d] / width[t];
+    return 1.0 / (1.0 + ratio * ratio);
+  };
   for (std::size_t k = 0; k < n[2]; ++k) {
     for (std::size_t j = 0; j < n[1]; ++j) {
       for (std::size_t i = 0; i < n[0]; ++i) {
@@ -552,8 +558,11 @@ MhdAmrSynchronizer::TransferResult MhdAmrSynchronizer::prolongFaceFluxesConstrai
           const std::size_t t1 = (d + 1U) % 3U;
           const std::size_t t2 = (d + 2U) % 3U;
           const double q0 = -(p2[t1] + p1[t2]);
-          const double q1 = -0.5 * p12[t2];
-          const double q2 = -0.5 * p12[t1];
+          // Toth-Roe (REF 7.2): each cross term is shared between two face
+          // directions according to the squared cell widths, so the interior
+          // field keeps the parent curl on non-cubic cells (0.5 when cubic).
+          const double q1 = -transverse_weight(d, t1) * p12[t2];
+          const double q2 = -transverse_weight(d, t2) * p12[t1];
           std::span<double> values = lane(child, d);
           for (std::size_t q = 0; q < 4U; ++q) {
             const double s1 = (q & 1U) != 0U ? 1.0 : -1.0;
