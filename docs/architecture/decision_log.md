@@ -1643,3 +1643,26 @@ now accepts a retry of the same step index at a shorter interval. No config, res
 Consequences: with `global_step_max_retries > 0` each step holds one force-cache copy more. Not supported with
 `treepm_pm_reuse_policy = stale_within_cadence`.
 
+
+## 2026-12-25 — Separate memory limit for MHD composition transport
+
+Decision (owner): the composition transport buffers get a counted limit of their own instead of a share of MHD's 512 B
+per active cell (MP02): `(16 L + 188)` B per active cell plus `(16 L + 152)` B per remote donor cell plus `32 L` B of
+lane scratch per rank, `L` = lanes. Rejected: counting them inside 512 B (refuses every MHD run with composition) and
+tiling the composition transport to fit (non-ideal runs still would not fit). The owner first chose 160 B per active
+cell without the scratch term, and raised it after review showed that thin patches which ran before would be refused.
+
+Consequences: every legal patch is inside the limit (2^3 PLM meets it exactly). A rank over the limit refuses the
+interval on every rank before a stage buffer exists. Stage B no longer reserves a second owner map. No config, restart or
+snapshot schema changes.
+
+## 2026-12-25 — What the MHD communication budget counts
+
+Decision (owner): only MHD and composition traffic counts against `mhd_performance.mhd_comm_budget_mib_per_rank`. The
+composition donor exchange used to count every governed communication lease, so gravity's TreePM arena alone stopped a
+4-rank MHD run with composition at the 64 MiB default. Rejected: keeping the rule and requiring 128 MiB, and releasing
+the arena during the hydro step.
+
+The MHD leases are recognised by owner label. If the governor has pooled live bytes under `<other>`, the whole
+communication class is counted, as before. A new MHD communication label must be added to the list in
+`HydroAmrRuntime`.

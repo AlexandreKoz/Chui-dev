@@ -229,6 +229,7 @@ static_assert(std::is_trivially_copyable_v<PredictiveRefinementPoint>);
           ? hydro::HydroDualEnergyMode::kThermalFraction
           : hydro::HydroDualEnergyMode::kOff;
   policy.dual_energy.thermal_fraction_switch = config.numerics.hydro_dual_energy_eta;
+  policy.dual_energy.neighbor_energy_switch = config.numerics.hydro_dual_energy_neighbor_eta;
   return policy;
 }
 
@@ -2637,6 +2638,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
             m_solver.numericsPolicy().dual_energy.mode))},
         {"reference_dual_energy_eta", std::to_string(
             m_solver.numericsPolicy().dual_energy.thermal_fraction_switch)},
+        {"reference_dual_energy_neighbor_eta", std::to_string(
+            m_solver.numericsPolicy().dual_energy.neighbor_energy_switch)},
         {"production_reconstruction", std::string(hydro::hydroReconstructionSchemeToString(
             hydroReconstructionSchemeFromConfig(m_config)))},
         {"production_limiter", std::string(hydro::hydroSlopeLimiterToString(
@@ -2738,7 +2741,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         .scale_factor = scale_factor,
         .redshift = redshift,
         .dual_energy = m_solver.numericsPolicy().dual_energy.mode != hydro::HydroDualEnergyMode::kOff,
-        .dual_energy_eta = m_solver.numericsPolicy().dual_energy.thermal_fraction_switch};
+        .dual_energy_eta = m_solver.numericsPolicy().dual_energy.thermal_fraction_switch,
+        .dual_energy_neighbor_eta = m_solver.numericsPolicy().dual_energy.neighbor_energy_switch};
   }
 
   // Validation predicate of the fixed-grid hydro transaction: every staged
@@ -4235,6 +4239,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   void initializeMagneticState(core::SimulationState& state,
                                const core::IntegratorState& integrator) override {
     if (m_mhd == nullptr) {
+      // BAR-B04: this is the one collective pre-step boundary every run passes,
+      // so composition is admitted here and a refusal stops all ranks together.
+      prepareGasComposition(state, "gas composition admission");
       return;
     }
     const std::uint64_t local_has_production_amr =
@@ -4258,14 +4265,17 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
 
  private:
   // COLLECTIVE: create / restore / check the composition sidecar of the
-  // configured model on every rank (voted), then re-derive the mu/T caches of
-  // rows a layout event recreated.
+  // configured model on every rank. Memory is admitted and the sidecar built
+  // aside, the outcome voted, and only then published; afterwards re-derive
+  // the mu/T caches of rows a layout event recreated.
   void prepareGasComposition(core::SimulationState& state, std::string_view phase) {
     std::exception_ptr failure;
+    physics::GasCompositionInitialization prepared;
     try {
-      (void)physics::ensureGasCompositionInitialized(state, m_config.physics);
+      prepared = physics::prepareGasCompositionInitialization(state, m_config.physics, m_memory_governor);
     } catch (...) { failure = std::current_exception(); }
     m_mpi_context.rethrowCollectivePreparationFailure(failure, phase);
+    physics::publishGasCompositionInitialization(state, std::move(prepared), m_memory_governor);
     rederiveGasCompositionCaches(state);
   }
 
@@ -5014,6 +5024,32 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     }
   }
 
+  // Live communication leases that count against mhd_comm_budget_mib_per_rank:
+  // MHD's own. Gravity's and other modules' buffers are bounded by the
+  // governor's hard limit only (owner decision, 2026-12-25).
+  [[nodiscard]] std::uint64_t liveMhdCommunicationBytes() const {
+    constexpr std::array<std::string_view, 8> k_mhd_owners{
+        "mhd_level.exchange_peers",     "mhd_level.exchange_staging",
+        "mhd_level.exchange_transport", "mhd_level.exchange_probe",
+        "mhd.level_stepper.exchange",   "mhd_runtime.directory",
+        "mhd_runtime.composition_neighbour_wire", "mhd_runtime.regrid_authority_wire"};
+    std::uint64_t bytes = 0U;
+    bool unattributed = false;
+    for (const core::MemoryOwnerTelemetry& owner : m_memory_governor->ownerTelemetry()) {
+      // Past its slot count the governor pools owners as "<other>".
+      if (owner.label == "<other>") unattributed = owner.live_bytes != 0U;
+      if (std::find(k_mhd_owners.begin(), k_mhd_owners.end(), owner.label) != k_mhd_owners.end()) {
+        bytes = core::checkedMemoryBytesAdd(bytes, owner.live_bytes, "MHD communication owners");
+      }
+    }
+    if (!unattributed) return bytes;
+    // An MHD lease could be in the pool: count the whole class rather than less.
+    const core::MemoryGovernorSnapshot snapshot = m_memory_governor->snapshot();
+    const auto comm = static_cast<std::size_t>(core::MemoryClass::kCommunication);
+    return core::checkedMemoryBytesAdd(snapshot.committed_by_class[comm], snapshot.reserved_by_class[comm],
+                                       "MHD communication class");
+  }
+
   // Pass 20B (R20-06): the magnetized donor phase. Same physics as above
   // (stage-B donors from M^n + D_A, half reversal of D_A, prepared privately,
   // committed by the MHD attempt), but every exchange is windowed under the
@@ -5034,12 +5070,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
           remote_cell_owner.capacity() * sizeof(remote_cell_owner[0]), m_mhd->compositionMetadataBytes(),
           "MHD composition live communication bytes");
       if (m_memory_governor != nullptr) {
-        const core::MemoryGovernorSnapshot snapshot = m_memory_governor->snapshot();
-        const auto comm = static_cast<std::size_t>(core::MemoryClass::kCommunication);
-        live = core::checkedMemoryBytesAdd(
-            live, core::checkedMemoryBytesAdd(snapshot.committed_by_class[comm], snapshot.reserved_by_class[comm],
-                                              "MHD composition live communication bytes"),
-            "MHD composition live communication bytes");
+        live = core::checkedMemoryBytesAdd(live, liveMhdCommunicationBytes(),
+                                           "MHD composition live communication bytes");
       }
       options.coexisting_bytes = live;
       options.sequence = context.integrator_state.step_index;

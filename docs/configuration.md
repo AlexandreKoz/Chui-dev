@@ -244,6 +244,11 @@ Einstein-de Sitter (`omega_matter=1`, `omega_lambda=0`) is accepted.
     internal-energy lane initialized from the canonical `e`; the solver never
     overwrites `E`, and the resulting non-conservative thermal correction is
     ledgered in `dual_energy_sync_delta` (`docs/hydro_numerics.md` section 7).
+  - `hydro_dual_energy_neighbor_eta` (double in [0, 1), default `1.0e-2`, `0`
+    disables). With dual energy on, `E - K` must also reach this fraction of
+    the largest total energy density of the cell and its face neighbours.
+    Results differ from earlier versions. A checkpoint written before this key
+    existed resumes when dual energy is off, or with the key set to `0`.
   - Validation is fail-closed: unknown enum spellings and eta outside (0, 1)
     are rejected. All six keys appear in the normalized dump, so enabling them
     changes the normalized-config hash (reproducibility: intended).
@@ -1053,6 +1058,9 @@ authoritative `/MHD/FaceFlux` group in the v7 snapshot (same schema as v26
 `/state/mhd`).
 
 Pass 05 (M05-02) communication budget semantics:
+Only MHD and composition traffic counts against this budget: the MHD communication leases, the composition owner map,
+neighbour metadata and donor exchange. Other modules' buffers, such as gravity's TreePM arena, are limited by the memory
+governor alone.
 `mhd_performance.mhd_comm_budget_mib_per_rank` bounds ONE exchange round of the
 MHD level stepper including the wire send staging, the received payloads, the
 bounded all-to-all round buffers inside the transport, per-peer headers and

@@ -2060,7 +2060,14 @@ void MhdRuntimeBridge::resolveCompositionNeighbours(const core::SimulationState&
   m_mpi.rethrowCollectivePreparationFailure(failure, "MHD composition identity assembly");
 }
 
-std::uint64_t MhdRuntimeBridge::compositionTransferStorageBytes(std::size_t lanes) const {
+std::uint64_t MhdRuntimeBridge::activeCellCount() const noexcept {
+  std::uint64_t cells = 0U;
+  for (const LocalPatch& patch : m_patches) cells += patch.geometry.cellCount();
+  return cells;
+}
+
+std::uint64_t MhdRuntimeBridge::compositionTransferStorageBytes(std::size_t lanes,
+                                                                bool include_owner_map) const {
   using Accumulator = physics::CompositionFluxAccumulator;
   std::uint64_t faces = 0U;
   for (const LocalPatch& patch : m_patches) {
@@ -2068,7 +2075,8 @@ std::uint64_t MhdRuntimeBridge::compositionTransferStorageBytes(std::size_t lane
                                         "MHD composition transfer faces");
   }
   const std::uint64_t per_remote =
-      Accumulator::remoteCellBytes(lanes) + sizeof(std::pair<std::uint64_t, int>);
+      Accumulator::remoteCellBytes(lanes) +
+      (include_owner_map ? sizeof(std::pair<std::uint64_t, int>) : 0U);
   return core::checkedMemoryBytesAdd(
       checkedBytesMultiply(faces, Accumulator::recordBytes(), "MHD composition transfer records"),
       core::checkedMemoryBytesAdd(

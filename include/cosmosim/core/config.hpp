@@ -726,6 +726,8 @@ struct NumericsConfig {
   // Dual-energy switch eta in (0, 1): use the auxiliary internal energy when
   // the conservative thermal energy falls below eta times the total energy.
   double hydro_dual_energy_eta = 1.0e-3;
+  // Neighbourhood threshold of the same switch; 0 disables it.
+  double hydro_dual_energy_neighbor_eta = 1.0e-2;
   int max_global_steps = 1024;
   // Zero retains the safe global KDK default. Nonzero selects the provisional
   // synchronized collisionless DMO hierarchy; scientific qualification pending.

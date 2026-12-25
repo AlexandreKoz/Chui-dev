@@ -212,6 +212,28 @@ void exchange(const parallel::MpiContext& mpi_context, const CompositionDonorStr
   return it->second;
 }
 
+// begin + the temporary cursor of PeerGroups::build; charged even with no entry.
+[[nodiscard]] std::uint64_t peerOffsetBytes(std::size_t peers) {
+  return mul(peers + 1U, 2U * sizeof(std::size_t));
+}
+
+void requireWithinCap(std::uint64_t need, std::uint64_t cap) {
+  if (need > cap) {
+    throw core::MemoryAdmissionError(
+        "composition donor stream: communication cap cannot hold one entry per peer: need " +
+        std::to_string(need) + " > cap " + std::to_string(cap) + " bytes");
+  }
+}
+
+[[nodiscard]] core::MemoryReservation admitBytes(core::MemoryGovernor* governor, std::uint64_t bytes) {
+  core::MemoryReservation lease;
+  if (governor != nullptr) {
+    lease = governor->reserve(core::MemoryClass::kCommunication, bytes, k_owner);
+    lease.commit();
+  }
+  return lease;
+}
+
 // Indices 0..count-1 grouped by destination rank, ascending within a group.
 struct PeerGroups {
   std::vector<std::size_t> begin;
@@ -260,49 +282,81 @@ void streamCompositionDonorFractions(
   const auto peers = static_cast<std::size_t>(mpi_context.worldSize());
   const int me = mpi_context.worldRank();
   Layout layout;
+  // Leases are declared before the storage they cover, so they outlive it.
+  core::MemoryReservation index_lease;
   PeerGroups groups;
   std::span<double> table;
-  core::MemoryReservation index_lease;
   std::uint64_t index_bytes = 0U;
   std::uint64_t table_bytes = 0U;  // the accumulator's donor table (stage-leased)
   std::size_t response_bytes = sizeof(std::uint64_t);
+  const std::size_t request_bytes = sizeof(std::uint64_t);
+  std::uint64_t fixed = 0U;
+  std::uint64_t per_entry = 0U;  // window buffers of one entry to every peer
+  std::uint64_t reference_bytes = 0U;
   std::exception_ptr failure;
+  // Admit the borrowed-record upper bound before any id is collected.
+  core::MemoryReservation reference_lease;
+  std::vector<std::uint64_t> ids;
   try {
     parallel::internal::injectMpiTestFault(mpi_context, "composition_donor_request");
     if (options.communication_cap_bytes == 0U) refuse("a nonzero communication cap is required");
     layout = layoutOf(state);
     response_bytes = sizeof(std::uint64_t) + layout.lanes * sizeof(double);
-    if (flux != nullptr) {
-      std::vector<std::uint64_t> ids = flux->requiredRemoteDonorIds();
-      if (!ids.empty()) {
-        index_bytes = add(mul(ids.size(), sizeof(std::uint32_t)), mul(peers + 1U, 2U * sizeof(std::size_t)));
-        if (options.governor != nullptr) {
-          index_lease = options.governor->reserve(core::MemoryClass::kCommunication, index_bytes, k_owner);
-          index_lease.commit();
-        }
-        const std::size_t count = ids.size();
-        groups.build(count, peers, me, remote_owner, [&](std::size_t i) { return ids[i]; });
-        table_bytes = mul(count, response_bytes);
-        ids.shrink_to_fit();
-        table = flux->beginRemoteDonorFractions(std::move(ids), layout.lanes);
-      }
-    }
-    if (groups.begin.empty()) groups.begin.assign(peers + 1U, 0U);
+    // Per entry and per peer: a request id out, an id held for the owner, a
+    // response record out; headers, parsers and views are fixed.
+    fixed = add(
+        mul(peers, 3U * sizeof(WindowHeader) + sizeof(std::span<const std::uint8_t>) * 2U +
+                       4U * sizeof(std::uint64_t)),
+        add(WindowParser::storageBytes(peers, request_bytes), WindowParser::storageBytes(peers, response_bytes)));
+    per_entry = mul(peers, 2U * request_bytes + response_bytes);
+    if (flux != nullptr) reference_bytes = mul(flux->remoteDonorReferenceCount(), sizeof(std::uint64_t));
+    const std::uint64_t need = add(reference_bytes, peerOffsetBytes(peers));
+    requireWithinCap(add(options.coexisting_bytes, add(need, add(fixed, per_entry))),
+                     options.communication_cap_bytes);
+    reference_lease = admitBytes(options.governor, need);
   } catch (...) {
     failure = std::current_exception();
   }
+  mpi_context.rethrowCollectivePreparationFailure(failure, "composition donor stream preflight");
 
-  // Per entry and per peer: a request id out, an id held for the owner, a
-  // response record out; headers, parsers and views are fixed.
-  const std::size_t request_bytes = sizeof(std::uint64_t);
+  // With the unique count known, admit the index and check the table against
+  // the cap before either exists.
+  failure = nullptr;
+  try {
+    if (reference_bytes != 0U) ids = flux->requiredRemoteDonorIds();
+    index_bytes = add(mul(ids.size(), sizeof(std::uint32_t)), peerOffsetBytes(peers));
+    table_bytes = mul(ids.size(), response_bytes);
+    const std::uint64_t exchange_live =
+        add(add(index_bytes, table_bytes), add(fixed, per_entry));
+    const std::uint64_t dedup_live =  // the id buffer and its trimmed copy
+        add(reference_bytes, add(mul(ids.size(), sizeof(std::uint64_t)), peerOffsetBytes(peers)));
+    requireWithinCap(add(options.coexisting_bytes, std::max(exchange_live, dedup_live)),
+                     options.communication_cap_bytes);
+    index_lease = admitBytes(options.governor, index_bytes);
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  mpi_context.rethrowCollectivePreparationFailure(failure, "composition donor stream index admission");
+
+  failure = nullptr;
+  try {
+    if (!ids.empty()) {
+      const std::size_t count = ids.size();
+      groups.build(count, peers, me, remote_owner, [&](std::size_t i) { return ids[i]; });
+      ids.shrink_to_fit();
+      table = flux->beginRemoteDonorFractions(std::move(ids), layout.lanes);
+    } else {
+      std::vector<std::uint64_t>().swap(ids);
+      groups.begin.assign(peers + 1U, 0U);
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  reference_lease = {};
+
   CompositionDonorStreamOptions phase = options;
   phase.coexisting_bytes = add(options.coexisting_bytes, add(index_bytes, table_bytes));
-  const std::uint64_t fixed = add(
-      mul(peers, 3U * sizeof(WindowHeader) + sizeof(std::span<const std::uint8_t>) * 2U +
-                     4U * sizeof(std::uint64_t)),
-      add(WindowParser::storageBytes(peers, request_bytes), WindowParser::storageBytes(peers, response_bytes)));
-  std::uint64_t window = windowEntries(mpi_context, phase, fixed,
-                                       mul(peers, 2U * request_bytes + response_bytes), failure);
+  std::uint64_t window = windowEntries(mpi_context, phase, fixed, per_entry, failure);
   // No larger than the largest request list anywhere.
   const std::uint64_t largest = mpi_context.allreduceMaxUint64(groups.largest());
   window = std::min(window, std::max<std::uint64_t>(largest, 1U));
@@ -485,8 +539,8 @@ void streamCompositionCorrections(
   const auto peers = static_cast<std::size_t>(mpi_context.worldSize());
   const int me = mpi_context.worldRank();
   Layout layout;
+  core::MemoryReservation index_lease;  // outlives the groups it covers
   PeerGroups groups;
-  core::MemoryReservation index_lease;
   std::uint64_t index_bytes = 0U;
   std::uint64_t population_bytes = 0U;  // the accumulator's corrections (stage-leased)
   std::size_t record_bytes = sizeof(std::uint64_t);
@@ -495,13 +549,17 @@ void streamCompositionCorrections(
     if (options.communication_cap_bytes == 0U) refuse("a nonzero communication cap is required");
     layout = layoutOf(state);
     record_bytes = sizeof(std::uint64_t) + layout.lanes * sizeof(double);
-    if (flux != nullptr && !flux->outboundRemoteCorrections().empty()) {
+    const std::size_t count = flux != nullptr ? flux->outboundRemoteCorrections().size() : 0U;
+    index_bytes = add(mul(count, sizeof(std::uint32_t)), peerOffsetBytes(peers));
+    if (count != 0U) {
       const auto& outbound = flux->outboundRemoteCorrections();
-      index_bytes = add(mul(outbound.size(), sizeof(std::uint32_t)), mul(peers + 1U, 2U * sizeof(std::size_t)));
-      if (options.governor != nullptr) {
-        index_lease = options.governor->reserve(core::MemoryClass::kCommunication, index_bytes, k_owner);
-        index_lease.commit();
-      }
+      population_bytes = mul(count, sizeof(outbound[0]) + layout.lanes * sizeof(double));
+    }
+    requireWithinCap(add(options.coexisting_bytes, add(index_bytes, population_bytes)),
+                     options.communication_cap_bytes);
+    index_lease = admitBytes(options.governor, index_bytes);
+    if (count != 0U) {
+      const auto& outbound = flux->outboundRemoteCorrections();
       for (std::size_t i = 0U; i < outbound.size(); ++i) {
         if (outbound[i].lane_delta_code.size() != layout.lanes ||
             (i != 0U && outbound[i - 1U].gas_cell_id >= outbound[i].gas_cell_id)) {
@@ -510,7 +568,6 @@ void streamCompositionCorrections(
       }
       groups.build(outbound.size(), peers, me, remote_owner,
                    [&](std::size_t i) { return outbound[i].gas_cell_id; });
-      population_bytes = mul(outbound.size(), sizeof(outbound[0]) + layout.lanes * sizeof(double));
     }
     if (groups.begin.empty()) groups.begin.assign(peers + 1U, 0U);
   } catch (...) {

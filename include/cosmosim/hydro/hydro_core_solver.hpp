@@ -632,6 +632,11 @@ struct HydroDualEnergyPolicy {
   // eta: use the auxiliary internal energy when (E - K) < eta * E after the
   // conservative update, or when E - K is non-positive.
   double thermal_fraction_switch = 1.0e-3;
+  // eta2: also require E - K >= eta2 * the largest total energy density of the
+  // cell (after the update) and its active-face neighbours (before it). A slow
+  // cell among fast ones can pass the local test on truncation error alone.
+  // 0 disables the neighbourhood test.
+  double neighbor_energy_switch = 0.0;
 };
 
 // Primitive state of one conserved state exactly as HydroCoreSolver recovers it
@@ -694,6 +699,7 @@ struct HydroScratchBuffers {
   // dt/(a V) and the face area), consumed by the auxiliary update.
   std::vector<double> aux_internal_energy_advection;
   std::vector<double> aux_velocity_divergence;
+  std::vector<double> neighbor_total_energy_max;
   HydroScratchHighWater high_water{};
 
   // Admit and physically prepare every vector used by the sparse solver before

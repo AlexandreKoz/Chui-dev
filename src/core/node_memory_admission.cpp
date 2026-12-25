@@ -305,6 +305,21 @@ bool AtomicCounterNodeMemoryPool::tryAcquire(std::uint64_t bytes) noexcept {
   }
 }
 
+bool AtomicCounterNodeMemoryPool::tryAcquireBelow(std::uint64_t bytes, std::uint64_t limit_bytes) noexcept {
+  std::atomic_ref<std::uint64_t> counter(*m_counter);
+  std::uint64_t used = counter.load(std::memory_order_relaxed);
+  while (true) {
+    if (used >= limit_bytes || bytes >= limit_bytes - used || bytes > m_capacity_bytes ||
+        used > m_capacity_bytes - bytes) {
+      return false;
+    }
+    if (counter.compare_exchange_weak(used, used + bytes, std::memory_order_acq_rel,
+                                      std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+}
+
 void AtomicCounterNodeMemoryPool::forceAcquire(std::uint64_t bytes) noexcept {
   std::atomic_ref<std::uint64_t> counter(*m_counter);
   std::uint64_t used = counter.load(std::memory_order_relaxed);
@@ -341,6 +356,9 @@ ProcessLocalNodeMemoryPool::ProcessLocalNodeMemoryPool(std::uint64_t capacity_by
     : m_pool(&m_counter, capacity_bytes) {}
 
 bool ProcessLocalNodeMemoryPool::tryAcquire(std::uint64_t bytes) noexcept { return m_pool.tryAcquire(bytes); }
+bool ProcessLocalNodeMemoryPool::tryAcquireBelow(std::uint64_t bytes, std::uint64_t limit_bytes) noexcept {
+  return m_pool.tryAcquireBelow(bytes, limit_bytes);
+}
 void ProcessLocalNodeMemoryPool::forceAcquire(std::uint64_t bytes) noexcept { m_pool.forceAcquire(bytes); }
 void ProcessLocalNodeMemoryPool::release(std::uint64_t bytes) noexcept { m_pool.release(bytes); }
 std::uint64_t ProcessLocalNodeMemoryPool::capacityBytes() const noexcept { return m_pool.capacityBytes(); }
