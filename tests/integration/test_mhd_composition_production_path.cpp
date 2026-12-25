@@ -360,7 +360,8 @@ double relativeDifference(const std::vector<double>& a, const std::vector<double
   return scale > 0.0 ? difference / scale : difference;
 }
 
-void testTiledMatchesWholePatch(const TableSpec& table, Provider provider, const char* label) {
+// Returns the tiled magnetic y flux, so callers can show the two physics sets differ.
+std::vector<double> testTiledMatchesWholePatch(const TableSpec& table, Provider provider, const char* label) {
   const MultiStepResult whole = runLarge(table, {.provider = provider, .governed = false}, 1U);
   const MultiStepResult tiled = runLarge(table, {.provider = provider}, 1U);
   const Snapshot a = snapshot(whole.state);
@@ -383,6 +384,7 @@ void testTiledMatchesWholePatch(const TableSpec& table, Provider provider, const
   const MultiStepResult serial = runLarge(table, {.provider = provider, .batch = 1U}, 1U);
   core::configureOpenMpThreads(4);
   CHUI_REQUIRE(sameSnapshot(b, snapshot(serial.state)));
+  return b.fy;
 }
 
 void testTiledMemoryIsStable(const TableSpec& table, Provider provider, const char* label) {
@@ -431,8 +433,12 @@ int main() {
   const TableSpec all_terms =
       writeTable(core::UnitSystem{}, 1.0e-2, "chui_b1_all_terms_table", 0.3, 4.0, 1.0, 0.3, 0.5);
   core::configureOpenMpThreads(4);
-  testTiledMatchesWholePatch(all_terms, Provider::kIdealOnly, "ideal");
-  testTiledMatchesWholePatch(all_terms, Provider::kTable, "Ohmic+Hall+ambipolar");
+  const std::vector<double> ideal_flux =
+      testTiledMatchesWholePatch(all_terms, Provider::kIdealOnly, "ideal");
+  const std::vector<double> nonideal_flux =
+      testTiledMatchesWholePatch(all_terms, Provider::kTable, "Ohmic+Hall+ambipolar");
+  // The non-ideal terms really act (the comparison above is not vacuous).
+  CHUI_REQUIRE(relativeDifference(ideal_flux, nonideal_flux) > 1.0e-9);
   testTiledMemoryIsStable(all_terms, Provider::kIdealOnly, "ideal");
   testTiledMemoryIsStable(all_terms, Provider::kTable, "Ohmic+Hall+ambipolar");
   std::filesystem::remove(all_terms.path);
