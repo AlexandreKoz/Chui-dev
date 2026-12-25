@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "cosmosim/core/build_config.hpp"
+#include "cosmosim/core/config.hpp"
 #if COSMOSIM_ENABLE_MPI
 #include <mpi.h>
 #endif
@@ -36,9 +37,11 @@
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/physics/black_hole/bh_engine_state.hpp"
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_transport.hpp"
+#include "cosmosim/workflows/reference_workflow.hpp"
 
 namespace {
 
@@ -175,6 +178,93 @@ int faultAfter(int rc) {
 }
 #endif
 
+// RBA-F07 (order C4), hosted here because this binary is already registered on
+// 2 and 4 ranks: AGN injection refinement through the production workflow while
+// at least one rank holds no gas cell. One root patch, so one rank has all gas.
+void testAgnRegridWithEmptyRank(int rank, int size) {
+  constexpr double L = 0.001;
+  const std::string text =
+      "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
+      "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
+      "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
+      "[cosmology]\nbox_size_x = 0.001\nbox_size_y = 0.001\nbox_size_z = 0.001\n\n"
+      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.000000003\nmax_global_steps = 3\n"
+      "hierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
+      "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
+      "gravity_softening = 0.00001 kpc\namr_regrid_mode = automatic\namr_max_level = 1\n"
+      "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e30\n\n[physics]\n"
+      "enable_cooling = false\nenable_black_hole_agn = true\nbh_engine_model = reference_v1\n"
+      "bh_supply_model = bondi\nbh_disk_viscous_time_years = 1.0e7\n"
+      "bh_kernel_radius_min_kpc_phys = 0.0003\nbh_kernel_radius_max_kpc_phys = 0.0003\n"
+      "bh_kernel_target_gas_mass_code = 1.0e8\nagn_feedback_model = channels_v1\n"
+      "agn_thermal_mode = reservoir\nagn_thermal_delta_t_k = 1.0e12\nagn_thermal_efficiency = 0.005\n"
+      "agn_refinement_enabled = true\nagn_refinement_injection_cells = 1\n\n[output]\n"
+      "run_name = agn_regrid_mpi\noutput_directory = out\noutput_stem = snapshot\n"
+      "restart_stem = restart\nwrite_restarts = false\n\n[parallel]\nmpi_ranks_expected = " +
+      std::to_string(size) +
+      "\nomp_threads = 1\ngpu_devices = 0\ndeterministic_reduction = true\n"
+      "decomposition_runtime_rebalance_enabled = false\n";
+
+  core::SimulationState state;
+  state.resizeParticles(2);
+  state.resizeCells(1);
+  state.resizePatches(1);
+  const double mass = 1.0e15 * L * L * L;
+  state.patches.patch_id[0] = 9101U;
+  state.patches.first_cell[0] = 0U;
+  state.patches.cell_count[0] = 1U;
+  state.patches.extent_x_comoving[0] = state.patches.extent_y_comoving[0] = state.patches.extent_z_comoving[0] = L;
+  state.patches.cell_dim_x[0] = state.patches.cell_dim_y[0] = state.patches.cell_dim_z[0] = 1U;
+  for (std::uint32_t i = 0; i < 2U; ++i) {
+    state.particles.position_x_comoving[i] = state.particles.position_y_comoving[i] =
+        state.particles.position_z_comoving[i] = 0.5 * L;
+    state.particle_sidecar.particle_id[i] = 9201U + i;
+    state.particle_sidecar.sfc_key[i] = 9201U + i;
+  }
+  state.particles.mass_code[0] = mass;
+  state.particle_sidecar.species_tag[0] = static_cast<std::uint32_t>(core::ParticleSpecies::kGas);
+  state.particles.mass_code[1] = 1.0e10;
+  state.particle_sidecar.species_tag[1] = static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole);
+  state.cells.center_x_comoving[0] = state.cells.center_y_comoving[0] = state.cells.center_z_comoving[0] = 0.5 * L;
+  state.cells.mass_code[0] = mass;
+  state.cells.patch_index[0] = 0U;
+  state.gas_cells.gas_cell_id[0] = 9301U;
+  state.gas_cells.parent_particle_id[0] = 9201U;
+  state.gas_cells.density_code[0] = 1.0e15;
+  state.gas_cells.pressure_code[0] = 1.0e3;
+  state.gas_cells.internal_energy_code[0] = 1.0e-3;
+  state.gas_cells.temperature_code[0] = 100.0;
+  state.gas_cells.sound_speed_code[0] = 1.0e-3;
+  state.species.count_by_species.fill(0);
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)] = 1;
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kBlackHole)] = 1;
+  state.black_holes.resize(1);
+  state.black_holes.particle_index[0] = 1U;
+  state.black_holes.host_cell_index[0] = 0U;
+  state.black_holes.subgrid_mass_code[0] = 1.0e10;
+  state.rebuildSpeciesIndex();
+  state.replaceGasCellIdentityRecords(
+      {{.gas_cell_id = 9301U, .parent_particle_id = 9201U, .owning_patch_id = 9101U, .local_cell_row = 0U}});
+  {
+    cosmosim::physics::BlackHoleEngineStore store(state);
+    cosmosim::physics::BlackHoleEngineRecord record{};
+    record.horizon_mass_code = 1.0e10;
+    record.pending_thermal_energy_code = 1.0;
+    store.put(9202U, record);
+    state.sidecars.upsert(store.buildBlock(state));
+  }
+
+  const auto frozen = core::loadFrozenConfigFromString(text, "agn_regrid_mpi");
+  cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
+  const auto report = runner.run("integration_outputs/agn_regrid_mpi_np" + std::to_string(size),
+      cosmosim::workflows::ReferenceWorkflowOptions{.dt_time_code = 1.0e-9, .write_outputs = false,
+                                                    .initial_state_override = &state, .max_steps_override = 3U});
+  if (rank == 0) {
+    std::cout << "AGN regrid np=" << size << ": " << report.global_cell_count << " gas cells\n";
+  }
+  require(report.global_cell_count == 8U, "AGN refinement with an empty rank", rank);
+}
+
 }  // namespace
 
 #if COSMOSIM_ENABLE_MPI
@@ -202,6 +292,7 @@ int main(int argc, char** argv) {
     const par::MpiContext mpi;
     const int rank = mpi.worldRank();
     const int size = std::max(1, mpi.worldSize());
+    testAgnRegridWithEmptyRank(rank, size);
     const std::vector<Leaf> all = tiling();
     std::vector<Leaf> mine;
     for (std::size_t i = 0; i < all.size(); ++i) {

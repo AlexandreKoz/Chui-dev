@@ -18,12 +18,10 @@
 //      gas, faces, composition, mu, T and accepted telemetry bitwise
 //      unchanged, and the same-runtime retry reproduces the clean run bitwise.
 //
-// Evidence class: except for the governed forecast (refused by MP02) and the
-// accepted-mass growth (ideal MHD, admitted) the bridge runs WITHOUT a
-// MemoryGovernor, so MP02 admission is not evaluated. This is transaction and
-// coupling evidence, not production admission: the governed table +
-// composition run stays BLOCKED by MP02
-// (integration_mhd_composition_production_path, Pass 21).
+// Evidence class: except for the governed forecast and the accepted-mass growth
+// (ideal MHD) the bridge runs WITHOUT a MemoryGovernor, so MP02 admission is
+// not evaluated. This is transaction and coupling evidence; the governed
+// table + composition run is integration_mhd_composition_production_path.
 
 #include <algorithm>
 #include <array>
@@ -384,34 +382,32 @@ void testFirstForecastSeesCellLocalMu(const parallel::MpiContext& mpi) {
   std::filesystem::remove(reference.path);
 }
 
-// The governed production owner still refuses under MP02 (Pass 21): asserted,
-// not bypassed. The refused plan is the one WITH the composition lanes.
-void testGovernedForecastRefusesMp02(const parallel::MpiContext& mpi, const TableSpec& table) {
-  const auto refusedBytes = [&](bool composition) {
-    core::FrozenConfig frozen = unitBoxConfig(table);
-    core::SimulationState state = makeState(frozen.config, CompositionPattern::kContact);
-    core::MemoryGovernor governor(core::MemoryGovernorPolicy{});
-    governor.setBaselineOwnedBytes(
-        core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state)));
-    std::string text;
-    if (composition) {
-      RuntimeRig rig(mpi, std::move(frozen), &governor);
-      try {
-        (void)rig.firstForecast(state);
-      } catch (const mhd::MhdError& error) {
-        CHUI_REQUIRE(error.code() == mhd::MhdErrorCode::kMemoryBudgetExceeded);
-        text = error.what();
-      }
-    }
-    CHUI_REQUIRE(governor.snapshot().reserved_bytes == 0U);
-    return text;
+// MHD-21A: the governed production owner admits table + composition under MP02
+// (kernels on patch tiles) and its forecast equals the ungoverned whole-patch
+// one. The table is built with the CONFIGURED units the owner converts with.
+// (Before tiled execution this case asserted the MP02 refusal; that refusal
+// came before any coefficient was sampled.)
+void testGovernedForecastIsAdmitted(const parallel::MpiContext& mpi) {
+  const core::UnitsConfig unit_names = makeConfig(Backend::kFixedHybrid, Provider::kConstant, {}, 0.0).config.units;
+  const core::UnitSystem units =
+      core::makeUnitSystem(unit_names.length_unit, unit_names.mass_unit, unit_names.velocity_unit);
+  const TableSpec table = writeTable(units, 1.0e-2, "chui_b1_table_governed_forecast", 0.3, 4.0, 1.0);
+  const auto forecast = [&](core::MemoryGovernor* governor, core::SimulationState& state) {
+    RuntimeRig rig(mpi, unitBoxConfig(table), governor);
+    const double dt = rig.firstForecast(state);
+    if (governor != nullptr) CHUI_REQUIRE(governor->snapshot().reserved_bytes == 0U);
+    return dt;
   };
-  const std::string refusal = refusedBytes(true);
-  if (refusal.empty()) {
-    std::fprintf(stderr, "NOTE: governed table + composition is admitted; update the Pass 21 ledger\n");
-    return;
-  }
-  CHUI_REQUIRE(refusal.find("MP02") != std::string::npos);
+  core::SimulationState whole = makeState(unitBoxConfig(table).config, CompositionPattern::kContact);
+  const double expected = forecast(nullptr, whole);
+  core::SimulationState state = makeState(unitBoxConfig(table).config, CompositionPattern::kContact);
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{});
+  governor.setBaselineOwnedBytes(
+      core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state)));
+  const double dt = forecast(&governor, state);
+  CHUI_REQUIRE(std::isfinite(dt) && dt > 0.0);
+  CHUI_REQUIRE(std::abs(dt - expected) <= 1.0e-12 * expected);
+  std::filesystem::remove(table.path);
 }
 
 // ---------------------------------------------------------------------------
@@ -760,7 +756,7 @@ int run(const parallel::MpiContext& mpi, bool governed_case) {
     testDistributedTableRefusedBeforeBind(mpi, table);
   } else {
     testFirstForecastSeesCellLocalMu(mpi);
-    testGovernedForecastRefusesMp02(mpi, table);
+    testGovernedForecastIsAdmitted(mpi);
     testAttemptLeases(mpi, constant, clean);
     testSparseGrowthSurvivesLaterRejection(mpi, table);
     testTableLaneTransaction(mpi, table);

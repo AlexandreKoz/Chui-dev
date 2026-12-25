@@ -203,6 +203,16 @@ struct MhdLevelStepperConfig {
   // for temperature-dependent coefficients with an active composition;
   // false keeps the pre-pass-19 layout and memory exactly.
   bool particle_closure_lane = false;
+  // MHD-21A: allow admitMemory() to run the kernels tile by tile when the
+  // whole-patch plan does not fit the MP02 per-cell cap or the governor. The
+  // level-resident images, halo exchange, stage barriers, owners and rollback
+  // are unchanged; only the batch scratch shrinks. false (default) keeps the
+  // whole-patch reference execution.
+  bool tiled_execution = false;
+  // With tiled_execution: 0 lets admitMemory() choose (whole patch first, then
+  // 16 and 8 cells per axis); 4..32 forces that tile size from construction
+  // (tests and measurements).
+  std::uint32_t tile_cells = 0U;
 };
 
 struct MhdLevelAdvanceOptions {
@@ -340,6 +350,10 @@ struct MhdLevelMemoryPlan {
   // denominator of the batch scratch: scratch is never diluted over cells
   // that are not in the active batch).
   std::uint64_t batch_active_cells = 0U;
+  // MHD-21A: planned tile size per axis (0 = whole patches). With tiles,
+  // batch_patches counts batch slots, and batch_active_cells is the smallest
+  // local patch: a patch is active while its tiles are processed.
+  std::uint32_t tile_cells = 0U;
   [[nodiscard]] std::uint64_t phasePlusScratchBytes() const noexcept {
     return level_resident_bytes + external_phase_resident_bytes + batch_scratch_bytes;
   }
@@ -651,6 +665,19 @@ class MhdLevelStepper {
     MhdTransportStageDiagnostics transport{};
     std::uint64_t slope_fallbacks = 0U;
     double stable_dt = 0.0;
+    // MHD-21A: tile-sized kernel outputs (unused with whole patches).
+    MhdGasStateSoa tile_increment{};
+    MhdEdgeEmfStorage tile_emf{};
+    MhdBoundaryFaceFluxes tile_records{};
+    MhdDoubleArray tile_energy_rate;
+    std::array<MhdDoubleArray, 3> tile_mass{};
+  };
+
+  // MHD-21A: one box of a local patch's cells.
+  struct Tile {
+    std::size_t patch = 0U;
+    std::array<std::size_t, 3> first{};
+    std::array<std::size_t, 3> cells{};
   };
 
   enum class NonIdealPhase : std::uint8_t { kEmf = 0, kEnergy = 1 };
@@ -746,6 +773,26 @@ class MhdLevelStepper {
   void forEachLocalPatchBatched(Fn&& fn);
   void prepareSlot(std::size_t patch, BatchSlot& slot, double scale_factor);
   void fillExternalGhosts(std::size_t patch, BatchSlot& slot, double scale_factor);
+  template <class Fn>
+  void forEachBatched(std::size_t count, Fn&& fn);
+  [[nodiscard]] MhdPrimitiveState prolongedPrimitive(const ProlongCell& recipe,
+                                                     const BatchSlot& slot,
+                                                     std::uint64_t& fallbacks) const;
+
+  // MHD-21A tiled execution.
+  void setTiling(std::size_t tile_cells, std::size_t slot_count);
+  [[nodiscard]] bool narrowTiling();
+  [[nodiscard]] MhdPatchGeometry tileGeometry(const Tile& tile) const noexcept;
+  // Per-lane largest slot shape of a patch: the patch itself, or its largest tile.
+  [[nodiscard]] MhdPatchGeometry slotGeometry(const PatchRuntime& patch) const noexcept;
+  [[nodiscard]] MhdPatchBoundary tileBoundary(const Tile& tile) const noexcept;
+  void prepareTile(const Tile& tile, BatchSlot& slot, double scale_factor);
+  void evaluateIdealTile(const Tile& tile, BatchSlot& slot, std::size_t stage, double weight,
+                         double scale_factor, double hubble, bool expansion);
+  void evaluateNonIdealEmfTile(const Tile& tile, BatchSlot& slot, MhdNonIdealOperatorKind kind,
+                               double scale_factor);
+  void applyNonIdealEnergyTile(const Tile& tile, BatchSlot& slot, double scale_factor);
+  void applyPatchEdgeRules();
 
   // Reconciliation and overrides (collective).
   void reconcileGasRecords();
@@ -839,6 +886,8 @@ class MhdLevelStepper {
   std::uint64_t m_interface_face_count = 0U;
 
   std::vector<BatchSlot> m_slots;
+  std::vector<Tile> m_tiles;           // MHD-21A: empty = whole patches
+  std::size_t m_tile_cells = 0U;       // 0 = whole patches
   std::vector<double> m_exchange_scratch;
   CommunicationWorkspace m_communication;
   std::uint64_t m_communication_cap = 0U;

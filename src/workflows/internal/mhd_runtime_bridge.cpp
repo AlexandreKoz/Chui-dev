@@ -1404,6 +1404,9 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     stepper_config.topology_governor = m_governor;
     stepper_config.comm_budget_bytes = m_config.mhd.performance.mhd_comm_budget_mib_per_rank * k_mib;
     stepper_config.particle_closure_lane = m_closure_lane;  // pass 19
+    // MHD-21A: run the kernels on patch tiles when whole-patch scratch exceeds
+    // the MP02 limit or the governor refuses it.
+    stepper_config.tiled_execution = true;
     m_stepper = std::make_unique<mhd::MhdLevelStepper>(m_policy, m_level_domain, std::move(bindings),
                                                        m_remote, stepper_config);
   } catch (...) {
