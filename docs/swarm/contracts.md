@@ -55,9 +55,14 @@ stage-local rollback (MHD SSPRK2) is not a whole-step rollback.
   plan, prepare (scratch image, no state change), validate (ledger closure), authorize (unanimous vote), commit in
   ascending `gas_cell_id` order without allocation.
 - A plan is checked against the cell index generation; a stale one is rejected.
-- The independent donor image is checked only when a plan declares one, and several producers derive the source
-  increment from the negated gas delta **(audit, `RBA-F06`)**.
-- Sidecar rows are published separately from the gas commit, not as one group **(audit, `RBA-F06`)**.
+- Since A4, `validate()` refuses a plan that neither declares a `DonorImage` nor sets `owner_gated`. An
+  `owner_gated` producer checks the source owner's staged postimage itself before the vote
+  (`bhAccretionOwnerCloses`, the AGN owner gate). Seeding declares an image. A new producer must do one of the two.
+- Module sidecar blocks that must appear together go through `ModuleSidecarRegistry::prepareGroup`. A caller reserves
+  its own result lists with `preparedRowCount()` before the vote; BH withdrawal and the RT commit allocate nothing
+  after it. Black hole mergers and halo seeding still have fallible steps after their first write.
+- A `RadiationIntervalCandidate` is sealed against the geometry, moments and gas it was solved from. Callers agree on
+  `RadiationRuntime::candidateIsCurrent` before their vote; `publishInterval` terminates on a stale candidate.
 - Star formation, stellar feedback and thermochemistry have their own commit paths in `SourceRuntime`.
   Source-controller counters and ledgers outside `SimulationState` are covered by `captureRollbackCheckpoint`.
 - Replay protection is by persisted per-source, per-channel cursors.
