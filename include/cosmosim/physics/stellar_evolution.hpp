@@ -205,11 +205,6 @@ class StellarEvolutionBookkeeper {
       double formation_scale_factor,
       double current_scale_factor,
       const core::LambdaCdmBackground& background) const;
-  // Compatibility overload. It intentionally uses the same persisted age
-  // authority and is not called by production SourceRuntime.
-  [[nodiscard]] double evaluateStarAgeYears(
-      double formation_scale_factor,
-      double current_scale_factor) const;
 
   [[nodiscard]] StellarEvolutionStepReport evaluateElapsedYears(
       const core::SimulationState& state,

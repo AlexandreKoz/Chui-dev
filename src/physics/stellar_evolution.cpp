@@ -576,14 +576,6 @@ double StellarEvolutionBookkeeper::evaluateStarAgeYears(
       k_seconds_per_year;
 }
 
-double StellarEvolutionBookkeeper::evaluateStarAgeYears(
-    double formation_scale_factor,
-    double current_scale_factor) const {
-  // Preserve source compatibility without retaining the old logarithmic proxy.
-  const core::LambdaCdmBackground reference_background;
-  return evaluateStarAgeYears(formation_scale_factor, current_scale_factor, reference_background);
-}
-
 StellarEvolutionRuntimeView StellarEvolutionBookkeeper::makeRuntimeView(
     core::SimulationState& state,
     std::span<const std::uint32_t> active_star_indices) const {

@@ -252,7 +252,8 @@ void parseChuiV1(const RawTable& table, const BoltzmannLoadRequest& request,
       fail(request.path, "unparseable " + key + " metadata '" + it->second + "'");
     }
     if (std::abs(value - configured) > 1.0e-6 * std::abs(configured)) {
-      fail(request.path, key + " " + it->second + " differs from the configured value " + std::to_string(configured));
+      fail(request.path, key + " " + it->second + " differs from the configured value " + std::to_string(configured) +
+                             (key == "h" ? "" : " (the value is Omega, not Omega h^2)"));
     }
   };
   match("h", background.config().hubble_param);
