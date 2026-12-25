@@ -42,6 +42,7 @@
 #include "cosmosim/workflows/runtime_console_reporter.hpp"
 #include "workflows/internal/cartesian_gas_cell_layout.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
+#include "workflows/internal/mpi_stage_collective_decision.hpp"
 #include "workflows/internal/runtime_stage_resource_access.hpp"
 #include "workflows/internal/star_formation_geometry.hpp"
 #include "cosmosim/workflows/migration_balance_runtime.hpp"
@@ -1236,6 +1237,8 @@ void TimeCoordinator::runRungZeroSegment(
       static_cast<std::uint32_t>(std::max(config.numerics.global_step_max_retries, 0));
   std::uint32_t global_step_retries = 0U;
   double global_step_retry_dt_limit = 0.0;
+  bool test_rejection_armed =
+      options.global_step_test_reject_point != GlobalStepTestRejectPoint::kNone;
   const auto layoutCertificate = [&state]() {
     std::uint64_t hash = 1469598103934665603ULL;
     const auto mix = [&hash](std::uint64_t v) { hash ^= v; hash *= 1099511628211ULL; };
@@ -1529,9 +1532,48 @@ void TimeCoordinator::runRungZeroSegment(
       bool rejected = false;
       std::uint64_t illegal = 0U;
       std::string rejection_reason;
+      const std::size_t stars_at_step_begin = state.star_particles.size();
+      const bool test_rejection_step = test_rejection_armed &&
+          integrator_state.step_index == options.global_step_test_reject_step;
       try {
-        executeSingleStep(
-            state, integrator_state, active_set, cosmology_background, &workspace, &mode_policy, &profiler,
+        m_lifecycle.executeSingleStepWithDispatcher(
+            state, integrator_state, active_set,
+            [&](core::StepContext& context, bool require_output_safe_boundary) {
+              dispatchStage(context, require_output_safe_boundary);
+              if (!test_rejection_step || !test_rejection_armed) return;
+              bool here = false;
+              switch (options.global_step_test_reject_point) {
+                case GlobalStepTestRejectPoint::kNone:
+                  break;
+                case GlobalStepTestRejectPoint::kAfterHydro:
+                  here = context.stage == core::IntegrationStage::kHydroUpdate;
+                  break;
+                case GlobalStepTestRejectPoint::kAfterSecondSourceHalf:
+                  here = context.stage == core::IntegrationStage::kSourceTerms &&
+                      context.source_split_phase == core::SourceSplitPhase::kStrangPostHalf;
+                  break;
+                case GlobalStepTestRejectPoint::kAfterStarFormation:
+                  here = context.stage == core::IntegrationStage::kSourceTerms &&
+                      m_services.mpi_context.allreduceMaxUint64(
+                          context.state.star_particles.size() > stars_at_step_begin ? 1U : 0U) != 0U;
+                  break;
+              }
+              if (!here) return;
+              test_rejection_armed = false;
+              const internal::MpiStageCollectiveDecision decision(m_services.mpi_context);
+              core::StageTransaction transaction(
+                  "test.global_step_rejection", m_services.memory_governor, &decision);
+              (void)transaction.prepare([] {});
+              (void)transaction.validate(
+                  m_services.mpi_context.worldRank() != options.global_step_test_reject_rank,
+                  options.global_step_test_reject_fatal ? core::StageRejectionKind::kResourceRefused
+                                                        : core::StageRejectionKind::kNumericalRetry,
+                  "forced global-step test rejection");
+              throw core::StageTransactionRejected(
+                  transaction.outcome().rejection,
+                  "forced global-step test rejection: " + transaction.outcome().reason);
+            },
+            cosmology_background, &workspace, &mode_policy, &profiler,
             particle_scheduler.currentTick(), requested_boundary);
       } catch (const core::StageTransactionRejected& rejection) {
         rejected = true;
