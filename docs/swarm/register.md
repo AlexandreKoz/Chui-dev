@@ -1,14 +1,16 @@
 # Requirement register
 
 One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
-It was not re-derived from the code, except where noted.
+It was not re-derived from the code, except where noted. Rows touched by pull requests merged up to #190
+(`swarm/integration` at `da8c427`) are updated from those pull requests and their reviews; see
+[Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
 | --- | --- |
 | Source written | `yes`, `partial`, `no` |
 | Reachable | From a `.param.txt` run: `yes`, `partial`, `no`, or `refused` (startup rejects it) |
-| Tested | `partial`: the audit names tests or a partial verdict for it. `no`: none, or the path cannot run. `not mapped`: no test has been tied to this row yet |
-| Validated | Scientific validation. `no` everywhere: no gate is certified and no row has passed independent review |
+| Tested | `partial`: the audit names tests or a partial verdict for it, or a merged pull request added a test for part of it. `no`: none, or the path cannot run. `not mapped`: no test has been tied to this row yet |
+| Validated | Scientific validation. `no` everywhere: no gate is certified. Pull request reviews checked code changes; they are not scientific validation |
 | Perf. measured | `no` everywhere: no requirement has a performance measurement on record |
 
 A row is source complete only when the five conditions in `plan.md` hold. No row is marked complete here.
@@ -17,8 +19,8 @@ The `baseline.md` suite results cover the tests that exist; they do not show tha
 ## Closed by PR #169 (`2d3f359`)
 
 The audits read `6eee1a5`. PR #169 fixed two defects inside `BAR-B01` and `MHD-C20-03`: the crash after derefinement
-and the missed gravity kick for cells created by refinement. It has single-process tests only. It closes no row: A1 still
-has to prove the fix across ranks and restart, and A2 still owns gas-step rollback.
+and the missed gravity kick for cells created by refinement. It had single-process tests only and closed no row. PR #177
+(A1) has since proved the fix on 1, 2 and 4 ranks and across restart, and PR #187 (A2) added gas-step rollback.
 
 ## Baryonic families (24)
 
@@ -27,24 +29,24 @@ From `bar_baryonic_audit_20261223.md` section 3. The plan places orders by findi
 | ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `BAR-H01` | Godunov hydrodynamics | A11 | yes | yes | not mapped | no | no |
-| `BAR-H02` | Dual energy and EOS (`B03`) | A5, A11 | partial | yes | not mapped | no | no |
+| `BAR-H02` | Dual energy and EOS (`B03`) | A5, A11 | partial | yes | partial | no | no |
 | `BAR-C01` | Hybrid chemistry (`B02`, `B04`, `B08`; rate data) | A3, A7, A11 | yes | yes | not mapped | no | no |
 | `BAR-C02` | Fixed reference chemistry (rate data) | A3, A11 | yes | yes | not mapped | no | no |
 | `BAR-C03` | Adaptive chemistry (`B06`) | A6 | yes | yes | not mapped | no | no |
 | `BAR-C04` | Shadow chemistry and hydro | A6 | yes | yes | not mapped | no | no |
-| `BAR-I01` | Effective and resolved ISM (`B03`) | A5 | partial | yes | not mapped | no | no |
+| `BAR-I01` | Effective and resolved ISM (`B03`) | A5 | partial | yes | partial | no | no |
 | `BAR-I02` | Subgrid turbulence | A11 | yes | yes | not mapped | no | no |
-| `BAR-S01` | Star formation (`B01`, `B02`) | A1, A2, A11 | yes | yes | not mapped | no | no |
+| `BAR-S01` | Star formation (`B01`, `B02`) | A1, A2, A11 | yes | yes | partial | no | no |
 | `BAR-S02` | Stellar populations (yield tables) | A7, A11 | partial | yes | not mapped | no | no |
 | `BAR-F01` | Supernovae (`B01`, `B02`) | A2, A11 | yes | yes | not mapped | no | no |
 | `BAR-F02` | Winds and pre-supernova (wind table) | A11 | partial | yes | not mapped | no | no |
-| `BAR-D01` | Elements, dust and diffusion | A3, A7 | partial | yes | not mapped | no | no |
+| `BAR-D01` | Elements, dust and diffusion | A3, A7 | partial | yes | partial | no | no |
 | `BAR-A01` | Automatic AMR (`B01`) | A1 | yes | partial | partial | no | no |
 | `BAR-A02` | Recursive AMR | A2 | yes | yes | not mapped | no | no |
 | `BAR-A03` | Physics-aware refinement indicators | A1, A11 | yes | yes | not mapped | no | no |
 | `BAR-A04` | Predictive and cost-aware AMR (`B07`) | A7 | yes | yes | not mapped | no | no |
 | `BAR-G01` | TreePM and KDK | A1, A2, A11 | yes | yes | partial | no | no |
-| `BAR-T01` | Time authority (`B02`) | A2 | yes | partial | not mapped | no | no |
+| `BAR-T01` | Time authority (`B02`) | A2 | yes | partial | partial | no | no |
 | `BAR-T02` | Multirate stepping | A1, A2 | yes | partial | not mapped | no | no |
 | `BAR-M01` | Memory governance (`B04`, `B05`) | A3 | partial | partial | not mapped | no | no |
 | `BAR-M02` | CPU execution | A7 | yes | yes | not mapped | no | no |
@@ -57,16 +59,16 @@ Residual defects and passes from `mhd_completion_audit_20261223.md`.
 
 | ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `MHD-C20-01` | Restart set visible only after collective acceptance | C1 | partial | yes | partial | no | no |
+| `MHD-C20-01` | Restart set visible only after collective acceptance | C1 | yes | yes | partial | no | no |
 | `MHD-C20-02` | Donor cap before donor allocation | B2 | partial | yes | partial | no | no |
 | `MHD-C20-03` | Derefinement (PR #169) and gas-step rollback | A1, A2 | partial | partial | partial | no | no |
 | `MHD-C20-04` | Verify magnetic output on readback | B2 | partial | yes | partial | no | no |
-| `MHD-21A` | Tiled execution within 512 B per cell | B1 | partial | refused | no | no | no |
+| `MHD-21A` | Tiled execution within 512 B per cell | B1 | partial | partial | partial | no | no |
 | `MHD-21B` | Composition chemistry on the real pipeline | B3 | partial | refused | no | no | no |
 | `MHD-F1` | Anisotropic constrained transfer | B4 | partial | partial | partial | no | no |
 | `MHD-F2` | Edge EMF and Riemann consistency | B5 | partial | yes | partial | no | no |
 | `MHD-F3` | Non-ideal energy closure | B5 | partial | yes | partial | no | no |
-| `MHD-F8` | Whole-step retry | A2 | partial | partial | no | no | no |
+| `MHD-F8` | Whole-step retry | A2 | partial | partial | partial | no | no |
 
 ## MHD general, ideal and non-ideal gates (27)
 
@@ -112,7 +114,7 @@ Audit section 7.2: none is qualified. `MP10` applies only if the GPU tier is ena
 | `MHD-MP02` | 512 B per active cell | B1, B7 | partial | yes | partial | no | no |
 | `MHD-MP03` | 64 MiB communication per rank | B7 | partial | yes | partial | no | no |
 | `MHD-MP04` | Workstation memory ceiling | B7 | partial | yes | no | no | no |
-| `MHD-MP05` | Growth over 100 intervals | B7 | partial | yes | no | no | no |
+| `MHD-MP05` | Growth over 100 intervals | B7 | partial | yes | partial | no | no |
 | `MHD-MP06` | Old and new coexistence before mutation | B7 | partial | yes | partial | no | no |
 | `MHD-MP07` | Zero cost when disabled | B7 | partial | yes | no | no | no |
 | `MHD-MP08` | 8 MiB extra I/O staging | B7 | partial | yes | partial | no | no |
@@ -148,16 +150,16 @@ Audit section 3, in its order. `RBA-K` numbers are new; findings `RBA-F01` to `F
 | `RBA-K01` | P0 typed config, legacy compatibility, units | Lead | partial | partial | not mapped | no | no |
 | `RBA-K02` | P0 shared source transaction (`F05`, `F06`) | A4 | partial | yes | partial | no | no |
 | `RBA-K03` | P0 Bondi, cold torque and suppressed supply | C6 | yes | yes | not mapped | no | no |
-| `RBA-K04` | P0 instantaneous comparator and disk reservoir | C2 | partial | yes | not mapped | no | no |
+| `RBA-K04` | P0 instantaneous comparator and disk reservoir | C2 | partial | yes | partial | no | no |
 | `RBA-K05` | P0 halo seeding | C6 | partial | partial | not mapped | no | no |
 | `RBA-K06` | P0 orbit and unresolved friction | C6 | partial | partial | not mapped | no | no |
-| `RBA-K07` | P0 bound-pair merger | C6 | partial | partial | not mapped | no | no |
+| `RBA-K07` | P0 bound-pair merger | C6 | partial | partial | partial | no | no |
 | `RBA-K08` | P0 AGN thermal, kinetic, wind and jet | A4 | partial | yes | not mapped | no | no |
 | `RBA-K09` | P0 AGN radiative channel | C3 | yes | yes | not mapped | no | no |
 | `RBA-K10` | P0 AGN injection resolution (`F07`) | C4 | partial | yes | partial | no | no |
 | `RBA-K11` | P0 M1 radiation | C7 | yes | yes | partial | no | no |
 | `RBA-K12` | P0 grey RHD and ideal grey RMHD | C7 | partial | partial | partial | no | no |
-| `RBA-K13` | P0 ionizing H and He (`F09`) | C5 | partial | refused | not mapped | no | no |
+| `RBA-K13` | P0 ionizing H and He (`F09`) | C5 | partial | refused | partial | no | no |
 | `RBA-K14` | P0 stellar and AGN spectral coupling | C5 | partial | refused | not mapped | no | no |
 | `RBA-K15` | P0 cosmological full light speed | C5 | partial | partial | not mapped | no | no |
 | `RBA-K16` | P0 reduced light speed | C10 | partial | partial | not mapped | no | no |
@@ -167,9 +169,9 @@ Audit section 3, in its order. `RBA-K` numbers are new; findings `RBA-F01` to `F
 | `RBA-K20` | P0 OpenMP and memory governance | A3, C9 | partial | partial | not mapped | no | no |
 | `RBA-K21` | P1 resolved inward supply | C8 | partial | refused | not mapped | no | no |
 | `RBA-K22` | P1 vector disk and Kerr spin (`F01` to `F03`) | C2 | partial | yes | partial | no | no |
-| `RBA-K23` | P1 thick, thin, slim disks (`F08`) | C2, C8 | partial | partial | not mapped | no | no |
-| `RBA-K24` | P1 spin-powered jet (`F03`) | C2 | partial | partial | not mapped | no | no |
-| `RBA-K25` | P1 merger remnant and recoil (`F04`) | C2, C8 | partial | partial | not mapped | no | no |
+| `RBA-K23` | P1 thick, thin, slim disks (`F08`) | C2, C8 | partial | partial | partial | no | no |
+| `RBA-K24` | P1 spin-powered jet (`F03`) | C2 | partial | partial | partial | no | no |
+| `RBA-K25` | P1 merger remnant and recoil (`F04`) | C2, C8 | partial | partial | partial | no | no |
 | `RBA-K26` | P1 delayed binaries | C8 | no | no | no | no | no |
 | `RBA-K27` | P1 alternative physical seeds | C8 | no | no | no | no | no |
 | `RBA-K28` | P1 CT magnetic jets | B6 | partial | refused | not mapped | no | no |
@@ -195,18 +197,18 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 | `EXP-F02` | P0 Photochemistry and source providers | C5 | partial | refused | not mapped | no | no |
 | `EXP-F03` | P0 Remap, migration, CT, RT and MHD sync | C7 | partial | partial | partial | no | no |
 | `EXP-F04` | P0 Radiation output and checkpoints | A10 | partial | partial | partial | no | no |
-| `EXP-S01` | P0 One cosmological background | D2 | partial | yes | not mapped | no | no |
-| `EXP-S02` | P0 Tables and data providers | D2 | partial | partial | not mapped | no | no |
-| `EXP-S03-a` | P0 Distributed ray geometry | D1 | partial | partial | not mapped | no | no |
+| `EXP-S01` | P0 One cosmological background | D2 | partial | yes | partial | no | no |
+| `EXP-S02` | P0 Tables and data providers | D2 | partial | partial | partial | no | no |
+| `EXP-S03-a` | P0 Distributed ray geometry | D1 | yes | yes | partial | no | no |
 | `EXP-S03-b` | P1 Evolving lightcone | D5 | partial | no | not mapped | no | no |
-| `EXP-N01` | P0 Per-eigenstate neutrino background | D2 | yes | yes | not mapped | no | no |
-| `EXP-N02` | P0 Species initial conditions | D2 | partial | partial | not mapped | no | no |
+| `EXP-N01` | P0 Per-eigenstate neutrino background | D2 | yes | yes | partial | no | no |
+| `EXP-N02` | P0 Species initial conditions | D2 | partial | partial | partial | no | no |
 | `EXP-N03` | P0 Neutrino PM response | A8 | partial | yes | partial | no | no |
 | `EXP-N04` | P1 Neutrino particles | A9 | partial | refused | no | no | no |
 | `EXP-N05-a` | P0 Species power spectra | A8 | partial | partial | not mapped | no | no |
 | `EXP-N05-b` | P1 Particle diagnostics | A9 | partial | no | not mapped | no | no |
 | `EXP-R01` | P0 M1 with H and He coupling | C5 | partial | partial | not mapped | no | no |
-| `EXP-R02-a` | P0 Ionizing photon accounting | C5 | partial | refused | not mapped | no | no |
+| `EXP-R02-a` | P0 Ionizing photon accounting | C5 | partial | refused | partial | no | no |
 | `EXP-R02-b` | P1 FUV to hard X-ray providers | C9 | no | no | no | no | no |
 | `EXP-R03` | P1 VET, ordinates, FLD | C9 | partial | no | not mapped | no | no |
 | `EXP-R04` | P1 Causal direct rays | C9 | partial | no | not mapped | no | no |
@@ -247,3 +249,40 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 | `EXP-I04` | P0 Memory admission of full live set | A3 | partial | partial | not mapped | no | no |
 | `EXP-I05` | P0 Example decks and integrated tests | Lead | partial | partial | partial | no | no |
 | `EXP-I06` | P0 Build registration and capability docs | Lead | partial | yes | not mapped | no | no |
+
+## Merged pull requests
+
+Every pull request merged into `swarm/integration` up to #190. "Accepted" is the verdict of a separate review thread on
+the merged change. Open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
+A row not listed here was not changed. No row is source complete.
+
+| PR | Order | Review | Rows | What the evidence shows |
+| --- | --- | --- | --- | --- |
+| #170 | Phase 0 | accepted | none | Register, baseline, contracts and two startup refusals |
+| #171 | C1 | accepted | `MHD-C20-01` | Commit order fixed; faults injected on 1, 2 and 4 ranks. No multi-node filesystem |
+| #172, #179 | D2 | accepted | `EXP-S01`, `S02`, `N01`, `N02` | Declared CMB temperature and table cosmology checks. All four stay as partial or yes as before |
+| #173, #183, #190 | D1 | accepted | `EXP-S03-a` | Distributed rays through AMR leaves, any patch row order. Not validated, not measured |
+| #174 | C2 | accepted | `RBA-K04`, `K07`, `K22` to `K25` | Disk, spin and merger ledgers close in tests. No `.param.txt` run with black holes on several ranks |
+| #175, #181 | C3 | accepted | `RBA-K02`, `K13`, `EXP-R02-a` | Photon, species and energy ledgers (`F05`, ledger part of `F09`, `EXP-A06-01`, `A06-05`). Photoionization is still refused at startup |
+| #176 | none | no report found | none | `python-debug` builds and passes at `fd82c21` |
+| #177 | A1 | accepted | `BAR-A01`, `MHD-C20-03` | Every cell gets its kick on 1, 2 and 4 ranks, with restart, MHD on and off |
+| #178 | B1 | accepted | `MHD-21A`, `MP02`, `MP05` | Tiled kernels meet 512 B as the code counts it. Composition buffers are not counted |
+| #180 | none | accepted | `EXP-I05` | Some refused example decks now start. The BH/AGN cluster run holds no black hole |
+| #182 | none | accepted | `RBA-K12` | The grey RHD reference deck completes |
+| #185 | C4 | accepted | `RBA-K10` | AGN refinement finds every cell and keeps the target width (`F07`). `K30` unchanged |
+| #186 | none | accepted | `BAR-D01` | Ghost exchange, metal diffusion and velocity gradient no longer assume x-fastest rows |
+| #187 | A2 | accepted | `BAR-S01`, `T01` (`B02`); `MHD-F8`, `C20-03` | Rung-zero gas steps retry on 1, 2 and 4 ranks |
+| #188 | A5 | accepted | `BAR-H02`, `I01` | Mixed ISM ghosts average donor pressures (`B03`, owner's choice) |
+
+### Full suite evidence
+
+`mpi-hdf5-fftw-debug` on `swarm/integration`; logs are in the project's `reviews/` folder.
+
+| Commit | Adds | Result |
+| --- | --- | --- |
+| `fd82c21` | #170 | 478 passed, 1 skipped, 2 failed (TreePM on 2 and 4 ranks) |
+| `136407e` | #172, #171 | 480 passed, 1 skipped, 0 failed |
+| `a772b11` | #175, #176, #179 | 480 passed, 1 skipped, 0 failed |
+| `8d8fb5f` | #180, #174, #181 | 480 passed, 1 skipped, 0 failed |
+
+No completed full run covers #177, #182, #173, #178, #185, #183, #186, #187, #188 or #190.
