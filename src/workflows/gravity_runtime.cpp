@@ -3299,11 +3299,11 @@ class GravityRuntimeImpl final : public GravityRuntime {
           kick_factor,
           hubble_drag);
     }
-    if (context.stage == core::IntegrationStage::kGravityKickPost &&
-        !context.active_set.cell_indices.empty()) {
-      internal::synchronizeParentParticleCompatibilityMirrors(
-          context.state,
-          static_cast<std::uint32_t>(std::max(m_services.mpi_context.worldRank(), 0)),
+    // Last gas mutation of the step, before analysis, output and migration.
+    // Collective on every rank: the earlier mirror updates see only local parents.
+    if (context.stage == core::IntegrationStage::kGravityKickPost) {
+      internal::reconcileParentParticleCompatibilityMirrors(
+          context.state, m_services.mpi_context, m_services.memory_governor,
           "gravity post-kick gas compatibility mirror");
     }
   }
@@ -3431,10 +3431,12 @@ class GravityRuntimeImpl final : public GravityRuntime {
           kick_factor,
           hubble_drag);
     }
-    if (context.stage == core::IntegrationStage::kGravityKickPost &&
-        !context.active_set.cell_indices.empty()) {
-      internal::synchronizeParentParticleCompatibilityMirrors(
-          context.state, local_rank, "gravity post-kick gas compatibility mirror");
+    // Last gas mutation of the step, before analysis, output and migration.
+    // Collective on every rank: the earlier mirror updates see only local parents.
+    if (context.stage == core::IntegrationStage::kGravityKickPost) {
+      internal::reconcileParentParticleCompatibilityMirrors(
+          context.state, m_services.mpi_context, m_services.memory_governor,
+          "gravity post-kick gas compatibility mirror");
     }
   }
 
