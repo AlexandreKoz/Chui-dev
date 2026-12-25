@@ -1524,7 +1524,8 @@ current branch and repaired (not compiled or run):
   owner tag from the payload; a remote origin without a tag now fails closed
   (voted sweep failure) instead of falling back to the closure's own
   criterion. Composite edge ghosts without a single origin take the adjacent
-  owner cell's tag (counted `ism_regime_gate_owner_proxied_ghosts`). The
+  owner cell's tag (counted `ism_regime_gate_owner_proxied_ghosts`;
+  **superseded 2026-12-25, PR #188:** donor-pressure averaging replaced this). The
   validator refuses invalid tags. Fixture: `unit_migration_wire` extended.
 * **C03/C04 chemistry-shadow cap (P1/P2, confirmed):** rows are counted as
   key-selected before the cap (`selected`); the adaptive controller acts only
@@ -1542,7 +1543,7 @@ current branch and repaired (not compiled or run):
 * **C04 chronology approximations (P2):** no change; the captured-forcing
   scope is labelled in the publication payload and the handoff document. It
   remains a sampled numerical-disagreement diagnostic, never an accuracy
-  bound for a full galaxy-formation evolution. **SUPERSEDED 2026-12-25 (PR #188):** donor-pressure averaging replaced this; see that date.
+  bound for a full galaxy-formation evolution.
 
 **External data (local, git-ignored `chui_data/`, never committed):** the four
 recovered tables match the registry SHA-256 exactly (S02 NuGrid+W7, F02 SB99,
