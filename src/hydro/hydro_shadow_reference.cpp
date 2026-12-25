@@ -481,6 +481,8 @@ struct SampleView {
   std::array<double, 5> epoch_hubble_code{};
   const HydroThermodynamicClosure* closure = nullptr;
   std::span<const std::uint8_t> effective_closure_allowed{};
+  std::span<const HydroGhostClosure> ghost_closure{};
+  std::size_t ghost_closure_first_row = 0;
   double source_redshift = 0.0;
   std::span<const HydroCellSourceProperties> captured_properties{};
   bool source_properties_captured = false;
@@ -593,6 +595,8 @@ class PrivateHydroEngine {
     source.update = sub;
     source.thermodynamic_closure = sample.closure;
     source.effective_closure_allowed = sample.effective_closure_allowed;
+    source.ghost_closure = sample.ghost_closure;
+    source.ghost_closure_first_row = sample.ghost_closure_first_row;
     source.redshift = sub.comoving_coordinates && sub.scale_factor > 0.0
         ? std::max(0.0, 1.0 / sub.scale_factor - 1.0) : sample.source_redshift;
     source.face_mass_flux_sink = sink;
@@ -1125,6 +1129,7 @@ HydroShadowReference::Sample HydroShadowReference::captureImpl(const HydroShadow
                                                 sizeof(std::size_t)));
     retained = checkedAdd(retained, vectorBytes(before.size(), sizeof(std::size_t)));  // slot map
     retained = checkedAdd(retained, vectorBytes(before.size(), 2U * sizeof(std::uint8_t)));  // regime gates
+    retained = checkedAdd(retained, vectorBytes(geometry.ghost_cells.size(), sizeof(HydroGhostClosure)));
     retained = checkedAdd(retained, vectorBytes(count, sizeof(HydroCellSourceProperties) + 2U));
     retained = checkedAdd(retained, checkedMul(spec.source_terms.size(),
                                                sizeof(std::unique_ptr<HydroSourceTerm>) + 512U));
@@ -1196,6 +1201,8 @@ HydroShadowReference::Sample HydroShadowReference::captureImpl(const HydroShadow
           source_context.effective_closure_allowed.begin(),
           source_context.effective_closure_allowed.begin() + static_cast<std::ptrdiff_t>(gate_rows));
     }
+    sample.ghost_closure.assign(source_context.ghost_closure.begin(), source_context.ghost_closure.end());
+    sample.ghost_closure_first_row = source_context.ghost_closure_first_row;
     if (!spec.source_terms.empty()) {
       sample.captured_properties.reserve(count);
       for (std::size_t row = 0; row < count; ++row) {
@@ -1550,6 +1557,8 @@ void HydroShadowReference::runHydroComparison(Sample& sample) noexcept {
     view.epoch_hubble_code = sample.epoch_hubble_code;
     view.closure = sample.closure;
     view.effective_closure_allowed = sample.effective_closure_allowed;
+    view.ghost_closure = sample.ghost_closure;
+    view.ghost_closure_first_row = sample.ghost_closure_first_row;
     view.source_redshift = sample.source_redshift;
     view.captured_properties = sample.captured_properties;
     view.source_properties_captured = sample.source_properties_captured;
@@ -1973,6 +1982,8 @@ void HydroShadowReference::runChronology(ChronologyRecord& record, Sample& sampl
     view.epoch_hubble_code = sample.epoch_hubble_code;
     view.closure = sample.closure;
     view.effective_closure_allowed = sample.effective_closure_allowed;
+    view.ghost_closure = sample.ghost_closure;
+    view.ghost_closure_first_row = sample.ghost_closure_first_row;
     view.source_redshift = sample.source_redshift;
     view.captured_properties = sample.captured_properties;
     view.source_properties_captured = sample.source_properties_captured;
