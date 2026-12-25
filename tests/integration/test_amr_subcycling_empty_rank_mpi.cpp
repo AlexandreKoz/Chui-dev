@@ -1,5 +1,8 @@
 // Recursive AMR subcycling with a rank that holds no gas: the run must finish
 // with every rank in the same collectives, refluxing across the ranks that do.
+//
+// "predictive": the same run with automatic regridding and the stellar-forecast
+// refinement on, whose patch lookup every rank enters.
 #include <mpi.h>
 
 #include <cmath>
@@ -33,7 +36,7 @@ constexpr double k_dt = 1.0e-6;
 std::uint32_t patchCount(int world_size) { return world_size == 2 ? 1U : 2U; }
 constexpr double k_mass_tol = 1.0e-12;
 
-std::string configText(const std::string& name, int world_size) {
+std::string configText(const std::string& name, int world_size, bool predictive) {
   std::ostringstream s;
   s.precision(17);
   s << "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
@@ -45,7 +48,8 @@ std::string configText(const std::string& name, int world_size) {
        "treepm_pm_grid_nx = " << 16U * patchCount(world_size) << "\ntreepm_pm_grid_ny = 16\ntreepm_pm_grid_nz = 16\ntreepm_asmth_cells = 1.5\ntreepm_rcut_cells = 4.5\n"
        "treepm_enable_window_deconvolution = false\ntreepm_update_cadence_steps = 1\n"
        "treepm_allow_diagnostic_naive_dft = true\ngravity_softening = 0.00001 kpc\n"
-       "amr_regrid_mode = off\namr_max_level = 1\n\n"
+       "amr_max_level = 1\namr_regrid_mode = "
+    << (predictive ? "automatic\namr_predictive_feedback_age_years = 1.0e6" : "off") << "\n\n"
        "[physics]\nenable_star_formation = false\nenable_stellar_evolution = false\nenable_feedback = false\n"
        "enable_black_hole_agn = false\nenable_tracers = false\nenable_cooling = false\n\n[output]\n";
   if (world_size > 1) s << cosmosim::test_support::k_multirank_snapshot_layout;
@@ -121,10 +125,12 @@ int main(int argc, char** argv) {
   MPI_Comm_size(MPI_COMM_WORLD, &world_size);
   try {
     CHUI_REQUIRE(world_size == 2 || world_size == 4);
-    const auto workspace = cosmosim::test_support::createMpiSharedWorkspace("amr_subcycling_empty_rank");
+    const bool predictive = argc > 1 && std::string(argv[1]) == "predictive";
+    const auto workspace = cosmosim::test_support::createMpiSharedWorkspace(
+        predictive ? "amr_subcycling_empty_rank_predictive" : "amr_subcycling_empty_rank");
     const co::SimulationState initial = makeState(world_size);
     const wf::ReferenceWorkflowRunner runner(
-        co::loadFrozenConfigFromString(configText("empty_rank", world_size), "empty_rank"));
+        co::loadFrozenConfigFromString(configText("empty_rank", world_size, predictive), "empty_rank"));
     const auto report = runner.run(workspace.root() / "run",
                                    {.dt_time_code = k_dt, .write_outputs = true,
                                     .initial_state_override = &initial, .max_steps_override = 3U});

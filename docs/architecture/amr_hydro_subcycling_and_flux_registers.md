@@ -177,3 +177,11 @@ history to carry over; gas with hierarchical rungs needs an identity-keyed remap
 ### Step-start ghost snapshot ownership
 
 The synchronized production path admits one contiguous PhaseResident ghost snapshot arena before preparing patches. It stores `G` conserved shell states and `P+1` immutable offsets, with checked bound `G*sizeof(HydroConservedState)+(P+1)*sizeof(size_t)+256`. Only patches requiring ghost fill contribute to G. No full-patch snapshot is added. The arena remains live through the numerical sweep and is released after its final use. The public `amrPreparedGhostWorkspaceBytes` helper exposes this exact implementation bound for testing/admission; it does not include local source SoAs, ghost-fill temporary searches, or solver scratch. Fixed-key flux preparation is transactional and reuses existing vector capacity after clear; a failed fresh allocation is retried with a fresh admitted arena.
+
+## Periodic tiling check in distributed level sweeps
+
+A patch face on a periodic axis must touch a neighbour patch, or the step is refused. A distributed level sweep
+exchanges only the neighbours of the levels it advances, so the recursive driver checks every local patch once, against
+the all-level neighbours, before any level advances. Its level sweeps set
+`DistributedAmrHydroExchange::remote_patches_cover_swept_levels_only` and check only patches with active cells. Every
+other sweep checks every local patch. A caller that sets the flag must do the full check itself.
