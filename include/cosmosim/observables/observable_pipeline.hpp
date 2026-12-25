@@ -16,7 +16,14 @@
 //   sz_maps: Compton-y, tau_e, optically thin snapshot kSZ Delta T/T images;
 //   dispersion_map: DM image (RM only when a magnetic sample is attached).
 // The pipeline never mutates the state; any unavailable input refuses with
-// the provider reason (no zero substitution). Single rank only (admission).
+// the provider reason (no zero substitution).
+//
+// Distributed rays (D1, EXP-S03-a): each rank traces its owned leaves and
+// samples the gas on them; the root orders one bounded batch of sightlines at
+// a time, checks that the segments tile each ray (no overlap, no gap) and runs
+// the unchanged line/SZ/DM kernels. Only the root writes and publishes files.
+// With MPI, execute() and publishStaged() are COLLECTIVE: every rank calls
+// them in the same order, and a failure on one rank is raised on all.
 //
 // Corrective pass 04:
 //  * A01-02 memory: every population-scale buffer is planned with checked
@@ -52,6 +59,10 @@
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/observables/line_transfer.hpp"
 
+namespace cosmosim::parallel {
+class MpiContext;
+}
+
 namespace cosmosim::observables {
 
 struct ObservablePipelineReport {
@@ -73,7 +84,8 @@ struct ObservableMemoryPlan {
   std::uint64_t visibility_channel_batch = 0;  // channels per visibility record
   std::uint64_t sky_component_batch = 0;       // fixed (deterministic order)
   std::uint64_t oskar_channel_batch = 0;       // simultaneously open per-channel sky files
-  std::uint64_t sightline_bytes = 0;           // per-sightline transient segment storage
+  std::uint64_t ray_batch = 0;                 // sightlines exchanged per gather (1 on a single rank)
+  std::uint64_t sightline_bytes = 0;           // segment storage of one sightline plus the ray batch samples
   std::uint64_t row_batch_bytes = 0;           // streamed product buffers of one row batch
   std::uint64_t forest_power_bytes = 0;        // pass-2 read-back of one sightline + FFT
   std::uint64_t instrument_bytes = 0;          // visibility batch + sky batch (or OSKAR batch)
@@ -97,7 +109,7 @@ inline constexpr std::uint64_t k_observable_oskar_open_file_bytes = 65536U;
 [[nodiscard]] ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config,
                                                         std::uint64_t max_segments_per_sightline,
                                                         std::uint64_t station_count, std::uint64_t budget_bytes,
-                                                        std::uint64_t resident_bytes = 0U);
+                                                        std::uint64_t resident_bytes = 0U, int world_size = 1);
 
 // Continuation (A04-05): checked UPPER BOUND of the on-disk bytes of one epoch
 // for the actual station count and channel batching: FITS headers + padded
@@ -113,7 +125,9 @@ inline constexpr std::uint64_t k_observable_oskar_open_file_bytes = 65536U;
 
 class ObservablePipeline {
  public:
-  explicit ObservablePipeline(const core::SimulationConfig& config);
+  // `mpi` (not owned, must outlive the pipeline) is required when the state is
+  // one rank's part of a distributed run; null means the state is complete.
+  explicit ObservablePipeline(const core::SimulationConfig& config, const parallel::MpiContext* mpi = nullptr);
   [[nodiscard]] bool due(std::uint64_t step) const noexcept;
   // Computes the epoch into a STAGING directory (nothing is visible in the
   // output directory). `governor` may be null only in unit fixtures.
@@ -126,6 +140,11 @@ class ObservablePipeline {
 
  private:
   [[nodiscard]] std::filesystem::path stagingRoot() const;
+  [[nodiscard]] bool distributed() const noexcept;
+  [[nodiscard]] bool writesProducts() const noexcept;  // single rank, or the root
+  void publishStagedFiles();
+
+  const parallel::MpiContext* m_mpi = nullptr;
 
   core::SimulationConfig m_config;
   core::UnitSystem m_units;
