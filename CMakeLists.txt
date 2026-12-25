@@ -1791,6 +1791,10 @@ if(COSMOSIM_ENABLE_TESTS)
       COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/python/test_compare_dmo_arepo.py)
     set_tests_properties(python_compare_dmo_arepo_identity PROPERTIES
       SKIP_RETURN_CODE 77 LABELS "offline_tools;h5py;validation;identity")
+    add_test(NAME python_monofonic_ics
+      COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/python/test_monofonic_ics.py)
+    set_tests_properties(python_monofonic_ics PROPERTIES
+      SKIP_RETURN_CODE 77 LABELS "offline_tools;h5py;initial_conditions")
     # Agent code-navigation index (tools/ctx): scanner, CMake test-registry
     # parsing, fault-log packs, and doc_routes.json pointing at real docs.
     add_test(NAME python_tools_ctx
