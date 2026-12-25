@@ -19,7 +19,8 @@
 //  4. Deep ghost layers: with ghost_layers = 3 every same-level boundary face
 //     has neighbor_plus and neighbor_plus2 stencil cells (full PPM order).
 //  5. Fail closed: a hierarchy leaving a periodic box face without any
-//     wrapped neighbour patch is refused (std::runtime_error), never closed.
+//     wrapped neighbour patch is refused (std::runtime_error), never closed,
+//     also when the only active patch is away from the gap.
 //  6. Distributed planner: two patches on different ranks that meet only
 //     across the periodic wrap produce a boundary request only when the
 //     periodic topology is supplied; the requested depth scales with the
@@ -27,9 +28,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "cosmosim/amr/amr_hydro_orchestrator.hpp"
@@ -270,6 +273,69 @@ void testUntiledPeriodicBoxFailsClosed() {
   CHUI_REQUIRE(refused);
 }
 
+// One rank, no remote patches: enough to drive the distributed entry points.
+class NoPeerHooks final : public amr::RecursiveAmrDistributedHooks {
+ public:
+  void reduceFailure(std::exception_ptr failure, const char*) override {
+    if (failure != nullptr) std::rethrow_exception(failure);
+  }
+  void globalLevelUnion(std::array<std::uint64_t, 4>&) override {}
+  std::uint64_t globalMax(std::uint64_t value) override { return value; }
+  std::span<const amr::PatchDescriptor> prepare(double) override { return {}; }
+  std::span<const amr::DistributedAmrRemotePatch> beginLevelSweep(int, int, int, double, double, bool) override {
+    return {};
+  }
+  void exchangeLevelFluxRegisters(core::SimulationState&, std::span<const amr::FluxRegisterEntry>,
+                                  const amr::ProductionAmrHydroOptions&) override {}
+  void captureLevelEnd(int, int, double) override {}
+  void retireLevel(int) noexcept override {}
+};
+
+// Patches 100, 101, 102 of a four-patch row: the gap is at x in [0.75, 1). Only
+// patch 101, which touches neighbours on both sides, is active.
+void testUntiledBoxFailsClosedAwayFromTheActivePatch() {
+  core::SimulationState tiled = makeTiledState(4U, std::vector<CellInit>(k_cells));
+  tiled.resizeCells(6U);
+  tiled.resizePatches(3U);
+  std::vector<core::GasCellIdentityRecord> records;
+  for (std::uint32_t row = 0; row < 6U; ++row) {
+    records.push_back(core::GasCellIdentityRecord{
+        .gas_cell_id = 7000U + row, .parent_particle_id = std::nullopt,
+        .owning_patch_id = 100U + row / 2U, .local_cell_row = row});
+  }
+  tiled.gas_cell_identity.assign(std::move(records));
+
+  const std::vector<std::uint32_t> active{2U, 3U};
+  const auto options = periodicOptions(hy::HydroReconstructionScheme::kPiecewiseConstant);
+  const hy::HydroCoreSolver solver(k_gamma);
+  hy::HllcRiemannSolver riemann;
+  const hy::HydroUpdateContext update{.dt_code = 0.01, .scale_factor = 1.0, .hubble_rate_code = 0.0};
+  const hy::HydroSourceContext source_context{.update = update};
+  const auto refused = [](const auto& call) {
+    try {
+      call();
+    } catch (const std::runtime_error& error) {
+      return std::string(error.what()).find("does not tile") != std::string::npos;
+    }
+    return false;
+  };
+  CHUI_REQUIRE(refused([&] {
+    core::SimulationState state = tiled;
+    (void)amr::advanceProductionAmrHydro(state, active, update, source_context, solver, riemann, {}, options);
+  }));
+  CHUI_REQUIRE(refused([&] {
+    core::SimulationState state = tiled;
+    (void)amr::advanceDistributedProductionAmrHydro(
+        state, active, update, source_context, solver, riemann, {}, options, amr::DistributedAmrHydroExchange{});
+  }));
+  CHUI_REQUIRE(refused([&] {
+    core::SimulationState state = tiled;
+    NoPeerHooks hooks;
+    (void)amr::advanceDistributedProductionAmrHydroRecursive(
+        state, active, update, source_context, solver, riemann, {}, options, 0, 0U, hooks);
+  }));
+}
+
 void testDistributedPlannerSeesWrappedPeer() {
   namespace parallel = cosmosim::parallel;
   const parallel::AmrPatchPayloadRecord lower{
@@ -311,6 +377,7 @@ int main() {
   testDeepGhostLayersGiveFullPpmStencils();
   testDeepLayerWrapsIntoTheTargetPatchItself();
   testUntiledPeriodicBoxFailsClosed();
+  testUntiledBoxFailsClosedAwayFromTheActivePatch();
   testDistributedPlannerSeesWrappedPeer();
   return 0;
 }

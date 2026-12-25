@@ -15,6 +15,8 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
+#include "cosmosim/amr/amr_patch_indexing.hpp"
 #include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
@@ -748,12 +750,27 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       for (std::size_t r = 0; r < rad.patches.size(); ++r) {
         const auto it = patch_by_id.find(rad.patches[r].patch_id);
         if (it == patch_by_id.end()) throw std::runtime_error("RadiationRuntime: record without hydro patch");
+        // Radiation cells are x-fastest lattice positions; the patch's gas rows
+        // may be stored in any order, so each row is placed by its geometry.
         const std::uint32_t first = state.patches.first_cell[it->second];
-        for (std::size_t c0 = 0; c0 < cell_base[r + 1U] - cell_base[r]; ++c0) {
+        const std::size_t count = cell_base[r + 1U] - cell_base[r];
+        if (std::size_t{first} + count > state.gas_cells.size() || std::size_t{first} + count > state.cells.size()) {
+          throw std::out_of_range("RadiationRuntime: gas row out of range");
+        }
+        const amr::PatchDescriptor patch = amr::patchDescriptorFromStateRow(state, it->second);
+        const auto unset = std::numeric_limits<std::uint32_t>::max();
+        const auto placed = gas_const.row.begin() + static_cast<std::ptrdiff_t>(cell_base[r]);
+        std::fill_n(placed, count, unset);
+        for (std::uint32_t row = first; row < first + count; ++row) {
+          const std::size_t at = amr::patchLocalCellForRow(state, patch, row, "RadiationRuntime").linear_index;
+          if (at >= count || placed[static_cast<std::ptrdiff_t>(at)] != unset) {
+            throw std::runtime_error("RadiationRuntime: gas rows do not cover the patch lattice once");
+          }
+          placed[static_cast<std::ptrdiff_t>(at)] = row;
+        }
+        for (std::size_t c0 = 0; c0 < count; ++c0) {
           const std::size_t k = cell_base[r] + c0;
-          const std::uint32_t row = first + static_cast<std::uint32_t>(c0);
-          if (row >= state.gas_cells.size()) throw std::out_of_range("RadiationRuntime: gas row out of range");
-          gas_const.row[k] = row;
+          const std::uint32_t row = gas_const.row[k];
           const double rho = in.frame_end.properDensity(state.gas_cells.density_code[row]);
           const double uu = state.gas_cells.internal_energy_code[row];
           const double tt = state.gas_cells.temperature_code[row];

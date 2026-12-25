@@ -1421,6 +1421,18 @@ if(COSMOSIM_ENABLE_TESTS)
     add_executable(test_integration_amr_ghost_row_order_mpi
       tests/integration/test_amr_ghost_row_order_mpi.cpp)
     target_link_libraries(test_integration_amr_ghost_row_order_mpi PRIVATE cosmosim_all)
+    add_executable(test_integration_gas_particle_mirror_mpi tests/integration/test_gas_particle_mirror_mpi.cpp)
+    target_include_directories(test_integration_gas_particle_mirror_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_gas_particle_mirror_mpi PRIVATE cosmosim_all MPI::MPI_CXX)
+    foreach(cosmosim_mirror_ranks IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_gas_particle_mirror_mpi_np${cosmosim_mirror_ranks}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_mirror_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_gas_particle_mirror_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_gas_particle_mirror_mpi_np${cosmosim_mirror_ranks}
+        PROPERTIES PROCESSORS ${cosmosim_mirror_ranks} TIMEOUT 300
+                   LABELS "mpi;distributed;amr;hydro;integration")
+    endforeach()
     foreach(cosmosim_row_order_ranks IN ITEMS 1 2 4)
       add_test(
         NAME integration_amr_ghost_row_order_mpi_np${cosmosim_row_order_ranks}
@@ -1565,6 +1577,29 @@ if(COSMOSIM_ENABLE_TESTS)
     set_tests_properties(integration_mhd_nonideal_reference_${cosmosim_mhd_case} PROPERTIES
       TIMEOUT 1800 LABELS "mhd;integration")
   endforeach()
+
+  add_executable(test_unit_mhd_energy_closure tests/unit/mhd/test_mhd_energy_closure.cpp)
+  target_link_libraries(test_unit_mhd_energy_closure PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_energy_closure COMMAND test_unit_mhd_energy_closure)
+  set_tests_properties(unit_mhd_energy_closure PROPERTIES LABELS "mhd;unit")
+
+  add_executable(test_unit_mhd_tiled_edge_consistency
+    tests/unit/mhd/test_mhd_tiled_edge_consistency.cpp)
+  target_link_libraries(test_unit_mhd_tiled_edge_consistency PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_tiled_edge_consistency COMMAND test_unit_mhd_tiled_edge_consistency)
+  set_tests_properties(unit_mhd_tiled_edge_consistency PROPERTIES LABELS "mhd;unit")
+
+  add_executable(test_unit_mhd_boundary_energy_budget
+    tests/unit/mhd/test_mhd_boundary_energy_budget.cpp)
+  target_link_libraries(test_unit_mhd_boundary_energy_budget PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_boundary_energy_budget COMMAND test_unit_mhd_boundary_energy_budget)
+  set_tests_properties(unit_mhd_boundary_energy_budget PROPERTIES LABELS "mhd;unit")
+
+  add_executable(test_unit_mhd_expanding_energy_budget
+    tests/unit/mhd/test_mhd_expanding_energy_budget.cpp)
+  target_link_libraries(test_unit_mhd_expanding_energy_budget PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_expanding_energy_budget COMMAND test_unit_mhd_expanding_energy_budget)
+  set_tests_properties(unit_mhd_expanding_energy_budget PROPERTIES LABELS "mhd;unit")
 
   add_executable(test_integration_mhd_amr_mpi_restarts
     tests/integration/test_mhd_amr_mpi_restarts.cpp)
@@ -1756,6 +1791,10 @@ if(COSMOSIM_ENABLE_TESTS)
       COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/python/test_compare_dmo_arepo.py)
     set_tests_properties(python_compare_dmo_arepo_identity PROPERTIES
       SKIP_RETURN_CODE 77 LABELS "offline_tools;h5py;validation;identity")
+    add_test(NAME python_monofonic_ics
+      COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/python/test_monofonic_ics.py)
+    set_tests_properties(python_monofonic_ics PROPERTIES
+      SKIP_RETURN_CODE 77 LABELS "offline_tools;h5py;initial_conditions")
     # Agent code-navigation index (tools/ctx): scanner, CMake test-registry
     # parsing, fault-log packs, and doc_routes.json pointing at real docs.
     add_test(NAME python_tools_ctx
@@ -1980,7 +2019,7 @@ if(COSMOSIM_ENABLE_TESTS)
     # A2: a rejected global step with gas is rolled back and retried.
     add_executable(test_integration_global_step_gas_retry_mpi tests/integration/test_global_step_gas_retry.cpp)
     target_link_libraries(test_integration_global_step_gas_retry_mpi PRIVATE cosmosim_all)
-    foreach(chui_retry_case IN ITEMS sources regrid mhd)
+    foreach(chui_retry_case IN ITEMS sources hydro regrid mhd)
       foreach(chui_retry_np IN ITEMS 1 2 4)
         set(chui_retry_test integration_global_step_gas_retry_${chui_retry_case}_mpi_np${chui_retry_np})
         add_test(
@@ -1989,6 +2028,51 @@ if(COSMOSIM_ENABLE_TESTS)
                   $<TARGET_FILE:test_integration_global_step_gas_retry_mpi> ${MPIEXEC_POSTFLAGS} ${chui_retry_case})
         set_tests_properties(${chui_retry_test} PROPERTIES
           LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
+      endforeach()
+    endforeach()
+    # Recursive AMR subcycling with a rank that holds no gas.
+    add_executable(test_integration_amr_subcycling_empty_rank_mpi tests/integration/test_amr_subcycling_empty_rank_mpi.cpp)
+    target_link_libraries(test_integration_amr_subcycling_empty_rank_mpi PRIVATE cosmosim_all)
+    foreach(chui_empty_np IN ITEMS 2 4)
+      set(chui_empty_test integration_amr_subcycling_empty_rank_mpi_np${chui_empty_np})
+      add_test(
+        NAME ${chui_empty_test}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_empty_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_subcycling_empty_rank_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(${chui_empty_test} PROPERTIES
+        LABELS "integration;runtime_truth;amr;mpi" RUN_SERIAL TRUE TIMEOUT 300)
+      set(chui_empty_test integration_amr_predictive_empty_rank_mpi_np${chui_empty_np})
+      add_test(
+        NAME ${chui_empty_test}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_empty_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_subcycling_empty_rank_mpi> predictive ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(${chui_empty_test} PROPERTIES
+        LABELS "integration;runtime_truth;amr;mpi" RUN_SERIAL TRUE TIMEOUT 300)
+    endforeach()
+    # Recursive AMR subcycling in a periodic box with both levels on every rank.
+    add_executable(test_integration_amr_subcycling_periodic_mpi tests/integration/test_amr_subcycling_periodic_mpi.cpp)
+    target_link_libraries(test_integration_amr_subcycling_periodic_mpi PRIVATE cosmosim_all)
+    foreach(chui_periodic_np IN ITEMS 2 4)
+      set(chui_periodic_test integration_amr_subcycling_periodic_mpi_np${chui_periodic_np})
+      add_test(
+        NAME ${chui_periodic_test}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_periodic_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_subcycling_periodic_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(${chui_periodic_test} PROPERTIES
+        LABELS "integration;runtime_truth;amr;mpi" RUN_SERIAL TRUE TIMEOUT 300)
+    endforeach()
+    # Comoving AMR reflux across ranks, and a retried global step at a != 1.
+    add_executable(test_integration_comoving_amr_reflux_mpi tests/integration/test_comoving_amr_reflux_mpi.cpp)
+    target_link_libraries(test_integration_comoving_amr_reflux_mpi PRIVATE cosmosim_all)
+    foreach(chui_reflux_case IN ITEMS conserve retry)
+      foreach(chui_reflux_np IN ITEMS 1 2 4)
+        set(chui_reflux_test integration_comoving_amr_reflux_${chui_reflux_case}_mpi_np${chui_reflux_np})
+        add_test(
+          NAME ${chui_reflux_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_reflux_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_comoving_amr_reflux_mpi> ${MPIEXEC_POSTFLAGS} ${chui_reflux_case})
+        set_tests_properties(${chui_reflux_test} PROPERTIES
+          LABELS "integration;runtime_truth;amr;reflux;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
       endforeach()
     endforeach()
     add_executable(test_integration_star_formation_source_runtime_mpi tests/integration/test_star_formation_source_runtime_mpi.cpp)

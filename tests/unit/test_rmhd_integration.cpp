@@ -61,6 +61,10 @@ c::SimulationState makeMagnetizedRadiationGas(double u, double vx) {
   s.resizeCells(k_n * k_n * k_n);
   const double dx = k_extent / k_n;
   for (std::size_t row = 0; row < s.cells.size(); ++row) {
+    s.cells.center_x_comoving[row] = dx * (static_cast<double>(row % k_n) + 0.5);
+    s.cells.center_y_comoving[row] = dx * (static_cast<double>((row / k_n) % k_n) + 0.5);
+    s.cells.center_z_comoving[row] = dx * (static_cast<double>(row / (k_n * k_n)) + 0.5);
+    s.cells.patch_index[row] = 0U;
     s.cells.mass_code[row] = dx * dx * dx;
     s.gas_cells.density_code[row] = 1.0;
     s.gas_cells.internal_energy_code[row] = u;
