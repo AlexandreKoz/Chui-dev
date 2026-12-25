@@ -204,6 +204,9 @@ struct ProductionAmrHydroOptions {
 // per prepared ghost (+64 B alignment). The two-argument form is `false`.
 [[nodiscard]] std::uint64_t amrPreparedGhostWorkspaceBytes(
     std::size_t patch_count, std::size_t prepared_ghost_count, bool dual_energy_auxiliary);
+[[nodiscard]] std::uint64_t amrPreparedGhostWorkspaceBytes(
+    std::size_t patch_count, std::size_t prepared_ghost_count, bool dual_energy_auxiliary,
+    bool ism_regime_gate);
 
 struct ProductionAmrHydroDiagnostics {
   // Numerical-method telemetry accumulated from per-patch HydroProfileEvent.
@@ -251,8 +254,8 @@ struct ProductionAmrHydroDiagnostics {
   AmrHydroGhostFillDiagnostics ghost_fill;
   RefluxDiagnostics reflux;
   // I01 regime gate provenance of imported ghost rows (gate active only).
-  std::uint64_t ism_regime_gate_remote_ghosts = 0;         // owner tag from the MPI payload
-  std::uint64_t ism_regime_gate_owner_proxied_ghosts = 0;  // composite ghost: adjacent owner's tag
+  std::uint64_t ism_regime_gate_remote_ghosts = 0;  // at least one MPI donor
+  std::uint64_t ism_regime_gate_mixed_ghosts = 0;  // donors disagree: donor-averaged pressure
 };
 
 struct DistributedAmrRemotePatch {

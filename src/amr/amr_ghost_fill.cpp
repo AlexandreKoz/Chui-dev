@@ -651,6 +651,68 @@ void selectSourceCells(
   return sum / static_cast<double>(selection.cells.size());
 }
 
+[[nodiscard]] bool localDonorEffective(const AmrHydroGhostFillPatch& source, std::size_t cell) {
+  const std::size_t row = source.geometry->real_cells.at(cell).local_cell_row;
+  return row < source.ism_regime_tag_by_row.size() &&
+      source.ism_regime_tag_by_row[row] == core::k_gas_ism_regime_effective;
+}
+
+[[nodiscard]] bool donorEffective(const SelectedSourceCell& source) {
+  if (source.patch != nullptr) {
+    return localDonorEffective(*source.patch, source.cell);
+  }
+  const AmrHydroSparseRemoteCell* remote_cell = findSparseRemoteCell(*source.sparse_remote, source.cell);
+  if (remote_cell == nullptr || remote_cell->ism_regime_tag == k_amr_remote_ism_regime_tag_unknown) {
+    // Fail closed: a second authority must never stand in for the owner's tag.
+    throw std::runtime_error(
+        "fillAmrHydroGhostCells: imported ghost origin gas cell " +
+        std::to_string(remote_cell == nullptr ? 0U : remote_cell->gas_cell_id) +
+        " has no authoritative ISM regime tag");
+  }
+  return remote_cell->ism_regime_tag == core::k_gas_ism_regime_effective;
+}
+
+// BAR-B03: regime of one donor-built ghost. Donors of a ghost have equal
+// volume, so the pressure is their plain mean and the squared signal speed is
+// their mass-weighted mean. The ghost's conserved state is not touched.
+void recordGhostClosure(
+    AmrHydroGhostFillPatch& target,
+    const AmrHydroGhostDescriptor& descriptor,
+    const CellSelection& selection,
+    double adiabatic_index) {
+  if (target.ghost_closure.empty()) {
+    return;
+  }
+  hydro::HydroGhostClosure& record = target.ghost_closure[descriptor.ghost_slot];
+  std::size_t effective = 0U;
+  for (const SelectedSourceCell& source : selection.cells) {
+    effective += donorEffective(source) ? 1U : 0U;
+    record.imported_donor = record.imported_donor || source.sparse_remote != nullptr;
+  }
+  if (effective == 0U || effective == selection.cells.size()) {
+    record.gate = effective == 0U ? 0U : 1U;
+    return;
+  }
+  double pressure_sum = 0.0;
+  double mass_sum = 0.0;
+  double mass_signal_sum = 0.0;
+  for (const SelectedSourceCell& source : selection.cells) {
+    const hydro::HydroConservedState cell = source.patch != nullptr
+        ? source.patch->conserved->loadCell(source.cell)
+        : findSparseRemoteCell(*source.sparse_remote, source.cell)->conserved;
+    const hydro::HydroPrimitiveState primitive = hydro::hydroClosedPrimitive(
+        cell, sourceAuxiliary(source), descriptor.ghost_cell, adiabatic_index, *target.closure_context,
+        target.dual_energy, donorEffective(source));
+    pressure_sum += primitive.pressure_comoving;
+    mass_sum += cell.mass_density_comoving;
+    mass_signal_sum += cell.mass_density_comoving * primitive.signal_speed_squared_code;
+    record.uses_effective_ism = record.uses_effective_ism || primitive.uses_effective_ism;
+  }
+  record.pressure_comoving = pressure_sum / static_cast<double>(selection.cells.size());
+  record.signal_speed_squared_code = mass_signal_sum / mass_sum;
+  record.gate = 0U;
+}
+
 [[nodiscard]] double cellAuxiliary(const hydro::HydroConservedStateSoa& soa, std::size_t cell) {
   if (!soa.auxiliaryInternalEnergyEnabled()) {
     return std::numeric_limits<double>::quiet_NaN();
@@ -1153,6 +1215,9 @@ void fillAmrGhost(
     target.conserved->storeCell(descriptor.ghost_cell, applyParity(target.conserved->loadCell(target_cell)));
     storeGhostAuxiliary(target, descriptor.ghost_cell, cellAuxiliary(*target.conserved, target_cell), diagnostics);
     descriptor.fill_status = AmrHydroGhostFillStatus::kFilledSameLevel;
+    if (!target.ghost_closure.empty()) {
+      target.ghost_closure[descriptor.ghost_slot].gate = localDonorEffective(target, target_cell) ? 1U : 0U;
+    }
     selection.cells.clear();
     if (descriptor.edge_stencil && descriptor.source_gas_cell_id == 0U &&
         target_cell < target.geometry->gas_cell_ids.size()) {
@@ -1264,6 +1329,7 @@ void fillAmrGhost(
     }
     target.conserved->storeCell(descriptor.ghost_cell, averageSourceState(selection));
     storeGhostAuxiliary(target, descriptor.ghost_cell, averageSourceAuxiliary(selection), diagnostics);
+    recordGhostClosure(target, descriptor, selection, adiabatic_index);
     descriptor.fill_status = AmrHydroGhostFillStatus::kFilledSameLevel;
     ++diagnostics.same_level_ghosts_filled;
     return;
@@ -1279,6 +1345,7 @@ void fillAmrGhost(
     }
     target.conserved->storeCell(descriptor.ghost_cell, averageSourceState(selection));
     storeGhostAuxiliary(target, descriptor.ghost_cell, averageSourceAuxiliary(selection), diagnostics);
+    recordGhostClosure(target, descriptor, selection, adiabatic_index);
     descriptor.fill_status = AmrHydroGhostFillStatus::kFilledFineToCoarse;
     ++diagnostics.fine_to_coarse_ghosts_filled;
     return;
@@ -1301,6 +1368,7 @@ void fillAmrGhost(
     }
     target.conserved->storeCell(descriptor.ghost_cell, averageSourceState(selection));
     storeGhostAuxiliary(target, descriptor.ghost_cell, averageSourceAuxiliary(selection), diagnostics);
+    recordGhostClosure(target, descriptor, selection, adiabatic_index);
     descriptor.fill_status = AmrHydroGhostFillStatus::kFilledCoarseToFineTemporal;
     ++diagnostics.coarse_to_fine_ghosts_filled;
     ++diagnostics.temporal_coarse_to_fine_ghosts_filled;
@@ -1368,6 +1436,7 @@ void fillAmrGhost(
                         auxiliary_valid ? inv_count * accumulated_auxiliary
                                         : std::numeric_limits<double>::quiet_NaN(),
                         diagnostics);
+    recordGhostClosure(target, descriptor, selection, adiabatic_index);
     descriptor.fill_status = AmrHydroGhostFillStatus::kFilledCoarseToFineTemporal;
     ++diagnostics.coarse_to_fine_ghosts_filled;
     ++diagnostics.temporal_coarse_to_fine_ghosts_filled;
@@ -1387,6 +1456,7 @@ void fillAmrGhost(
   }
   target.conserved->storeCell(descriptor.ghost_cell, averageSourceState(selection));
   storeGhostAuxiliary(target, descriptor.ghost_cell, averageSourceAuxiliary(selection), diagnostics);
+  recordGhostClosure(target, descriptor, selection, adiabatic_index);
   descriptor.fill_status = AmrHydroGhostFillStatus::kFilledCoarseToFine;
   ++diagnostics.coarse_to_fine_ghosts_filled;
 }
@@ -1824,6 +1894,12 @@ AmrHydroGhostFillDiagnostics fillAmrHydroGhostCells(
     if (staleRemotePatch(patch)) {
       markStaleRemoteTarget(patch, diagnostics);
       continue;
+    }
+    if (!patch.ghost_closure.empty() &&
+        (patch.closure_context == nullptr ||
+         patch.ghost_closure.size() != patch.geometry->geometry.ghost_cells.size())) {
+      throw std::invalid_argument(
+          "fillAmrHydroGhostCells: ghost closure needs a closure context and one record per ghost slot");
     }
     validateTargetPhysicalFacesOnDomainWalls(patch, diagnostics);
     hydro::fillHydroBoundaryGhostCells(*patch.conserved, patch.geometry->geometry, adiabatic_index);

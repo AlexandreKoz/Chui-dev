@@ -80,6 +80,33 @@ struct TransactionalForceEndpoint {
   void release() noexcept;
 };
 
+// Force cache of a rung-zero (non-hierarchical) global step, saved at the step
+// opening so a rejected step can be retried, with or without gas cells. It is
+// row-aligned with the SimulationState copy the same rollback restores. Empty
+// lanes are legal (the first step has no force yet). `captured` is false when
+// the run cannot be restored from these lanes alone: with
+// treepm_pm_reuse_policy=stale_within_cadence the long-range mesh is reused
+// across steps and is not saved.
+struct GlobalStepForceSnapshot {
+  std::vector<double> particle_x_comoving;
+  std::vector<double> particle_y_comoving;
+  std::vector<double> particle_z_comoving;
+  std::vector<double> cell_x_comoving;
+  std::vector<double> cell_y_comoving;
+  std::vector<double> cell_z_comoving;
+  std::vector<std::uint8_t> particle_valid;
+  std::vector<std::uint8_t> cell_valid;
+  bool cache_valid = false;
+  // Whether each cache stamp matched the state at capture.
+  bool particle_rows_current = false;
+  bool cell_rows_current = false;
+  bool source_current = false;
+  // Long-range field bookkeeping: the version checks compare against it.
+  bool has_long_range_field = false;
+  std::uint64_t committed_field_version = 0U;
+  bool captured = false;
+};
+
 // Narrow read surface consumed by hydro/source orchestration. Dense-row
 // acceleration mirrors are invalidated by particle migration through
 // commitParticleDecompositionChange().
@@ -171,6 +198,19 @@ class GravityRuntime : public GravityAccelerationProvider,
       const core::SimulationState& restored_state,
       std::uint64_t layout_certificate) = 0;
   [[nodiscard]] virtual bool cycleTransactionOpen() const noexcept = 0;
+  // Rung-zero global-step rollback (CHUI swarm order A2).
+  // * globalStepForceSnapshotBytes: bytes a capture will allocate, so the
+  //   caller can admit them first.
+  // * captureGlobalStepForces: copies the force cache for `state`.
+  // * rollbackGlobalStepTransaction: the counterpart of beginCycleTransaction
+  //   for the global step. Restores the cache for `restored_state` (without
+  //   allocating) and discards the rejected attempt exactly as
+  //   rollbackCycleTransaction does.
+  [[nodiscard]] virtual std::uint64_t globalStepForceSnapshotBytes() const noexcept = 0;
+  virtual void captureGlobalStepForces(
+      const core::SimulationState& state, GlobalStepForceSnapshot& snapshot) const = 0;
+  virtual void rollbackGlobalStepTransaction(
+      const GlobalStepForceSnapshot& snapshot, const core::SimulationState& restored_state) = 0;
   // Pass 04 (M04-01): after a rollback whose caller restored only part of the
   // state (the multirate PM-cycle rollback restores particle lanes, not the
   // module sidecar registry), re-publish runtime-owned module sidecars from

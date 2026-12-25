@@ -26,6 +26,15 @@ class RuntimeModuleRegistry;
 // Integration-layer ownership note:
 // This runner intentionally lives outside core/ because it assembles analysis, physics,
 // and I/O callbacks into a concrete end-to-end workflow.
+// Point inside a global step where the test-only rejection seam fires.
+enum class GlobalStepTestRejectPoint : std::uint8_t {
+  kNone = 0,
+  kAfterHydro,
+  kAfterSecondSourceHalf,
+  // After the first source stage that leaves any rank with more stars.
+  kAfterStarFormation,
+};
+
 struct ReferenceWorkflowOptions {
   std::uint64_t step_index = 0;
   double dt_time_code = 0.0;
@@ -85,6 +94,19 @@ struct ReferenceWorkflowOptions {
   // local maximum mass every block (the uncached reference for the
   // scheduler-preparation caches; results must be bitwise identical).
   bool hierarchical_test_disable_preparation_caches = false;
+
+  // Test-only seam (numerics.global_step_max_retries > 0): reject one global
+  // step once, at the chosen point, through the production collective
+  // StageTransaction vote, so the whole-step rollback and retry run. The
+  // rejection happens in the step whose opening step_index equals
+  // global_step_test_reject_step; only global_step_test_reject_rank votes to
+  // reject (its peers follow as kPeerRejected). `fatal` reports a resource
+  // refusal instead of a numerical retry, which must stop the run.
+  // kNone (default) in production; never weakens a check.
+  GlobalStepTestRejectPoint global_step_test_reject_point = GlobalStepTestRejectPoint::kNone;
+  std::uint64_t global_step_test_reject_step = 0;
+  int global_step_test_reject_rank = 0;
+  bool global_step_test_reject_fatal = false;
 
   // Test/embedding composition seam. Built-in production descriptors are
   // registered first; callers may add independent descriptors before the

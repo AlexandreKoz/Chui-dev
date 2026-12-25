@@ -148,20 +148,14 @@ void validateActiveSet(const HydroActiveSetView& active_set, const HydroConserve
 // non-positive or a fraction smaller than eta of E, where its cancellation
 // error dominates; then rho e_aux supplies e, P = (gamma-1) rho e and c^2.
 [[nodiscard]] bool selectDualEnergyThermalState(
-    const HydroConservedStateSoa& conserved,
-    std::size_t cell_index,
+    double rho_e_aux,
     const HydroConservedState& cell,
     const HydroDualEnergyPolicy& dual_energy,
     double adiabatic_index,
     HydroPrimitiveState& primitive) {
-  if (dual_energy.mode == HydroDualEnergyMode::kOff || !conserved.auxiliaryInternalEnergyEnabled()) {
+  if (dual_energy.mode == HydroDualEnergyMode::kOff) {
     return false;
   }
-  const std::span<const double> auxiliary = conserved.auxiliaryInternalEnergyDensityComoving();
-  if (cell_index >= auxiliary.size()) {
-    return false;
-  }
-  const double rho_e_aux = auxiliary[cell_index];
   if (!std::isfinite(rho_e_aux) || !(rho_e_aux > 0.0)) {
     return false;
   }
@@ -187,22 +181,24 @@ void validateActiveSet(const HydroActiveSetView& active_set, const HydroConserve
     double adiabatic_index,
     const HydroSourceContext& source_context,
     const HydroDualEnergyPolicy& dual_energy) {
-  const HydroConservedState cell = conserved.loadCell(cell_index);
-  HydroPrimitiveState primitive = HydroCoreSolver::primitiveFromConserved(cell, adiabatic_index);
-  (void)selectDualEnergyThermalState(conserved, cell_index, cell, dual_energy, adiabatic_index, primitive);
-  if (source_context.thermodynamic_closure != nullptr && effectiveClosureAllowed(source_context, cell_index)) {
-    const HydroThermodynamicClosureResult closure =
-        source_context.thermodynamic_closure->evaluate(
-            cell_index,
-            cell,
-            primitive,
-            source_context.update.scale_factor,
-            source_context.redshift);
-    if (closure.valid && closure.pressure_comoving > 0.0 &&
-        closure.signal_speed_squared_code > 0.0) {
-      primitive.pressure_comoving = closure.pressure_comoving;
-      primitive.signal_speed_squared_code = closure.signal_speed_squared_code;
-      primitive.uses_effective_ism = closure.uses_effective_ism;
+  double rho_e_aux = std::numeric_limits<double>::quiet_NaN();
+  if (conserved.auxiliaryInternalEnergyEnabled()) {
+    const std::span<const double> auxiliary = conserved.auxiliaryInternalEnergyDensityComoving();
+    if (cell_index < auxiliary.size()) {
+      rho_e_aux = auxiliary[cell_index];
+    }
+  }
+  HydroPrimitiveState primitive = hydroClosedPrimitive(
+      conserved.loadCell(cell_index), rho_e_aux, cell_index, adiabatic_index, source_context, dual_energy,
+      effectiveClosureAllowed(source_context, cell_index));
+  if (cell_index >= source_context.ghost_closure_first_row &&
+      cell_index - source_context.ghost_closure_first_row < source_context.ghost_closure.size()) {
+    const HydroGhostClosure& ghost =
+        source_context.ghost_closure[cell_index - source_context.ghost_closure_first_row];
+    if (ghost.pressure_comoving > 0.0) {
+      primitive.pressure_comoving = ghost.pressure_comoving;
+      primitive.signal_speed_squared_code = ghost.signal_speed_squared_code;
+      primitive.uses_effective_ism = ghost.uses_effective_ism;
     }
   }
   return primitive;
@@ -928,6 +924,34 @@ HydroConservedState HydroCoreSolver::conservedFromPrimitive(
   conserved.metal_mass_density_comoving = primitive.rho_comoving *
       std::clamp(primitive.metallicity_mass_fraction, 0.0, 1.0);
   return conserved;
+}
+
+HydroPrimitiveState hydroClosedPrimitive(
+    const HydroConservedState& cell,
+    double auxiliary_internal_energy_density,
+    std::size_t cell_index,
+    double adiabatic_index,
+    const HydroSourceContext& source_context,
+    const HydroDualEnergyPolicy& dual_energy,
+    bool closure_allowed) {
+  HydroPrimitiveState primitive = HydroCoreSolver::primitiveFromConserved(cell, adiabatic_index);
+  (void)selectDualEnergyThermalState(auxiliary_internal_energy_density, cell, dual_energy, adiabatic_index, primitive);
+  if (source_context.thermodynamic_closure != nullptr && closure_allowed) {
+    const HydroThermodynamicClosureResult closure =
+        source_context.thermodynamic_closure->evaluate(
+            cell_index,
+            cell,
+            primitive,
+            source_context.update.scale_factor,
+            source_context.redshift);
+    if (closure.valid && closure.pressure_comoving > 0.0 &&
+        closure.signal_speed_squared_code > 0.0) {
+      primitive.pressure_comoving = closure.pressure_comoving;
+      primitive.signal_speed_squared_code = closure.signal_speed_squared_code;
+      primitive.uses_effective_ism = closure.uses_effective_ism;
+    }
+  }
+  return primitive;
 }
 
 HydroPrimitiveState HydroCoreSolver::primitiveFromConserved(
