@@ -694,6 +694,7 @@ struct HydroScratchBuffers {
   // dt/(a V) and the face area), consumed by the auxiliary update.
   std::vector<double> aux_internal_energy_advection;
   std::vector<double> aux_velocity_divergence;
+  std::vector<double> neighbour_total_energy_max;  // PROTOTYPE
   HydroScratchHighWater high_water{};
 
   // Admit and physically prepare every vector used by the sparse solver before
