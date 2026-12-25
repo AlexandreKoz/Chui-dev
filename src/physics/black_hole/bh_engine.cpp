@@ -380,6 +380,28 @@ std::vector<BhSupportReply> evaluateWithdrawal(const core::SimulationState& stat
   return out;
 }
 
+// Particle and legacy sidecar lanes of one BH: finite, positive mass.
+void validateBlackHoleParticle(const core::SimulationState& state, std::size_t bh_row, std::size_t p) {
+  const double values[] = {state.particles.mass_code[p],
+                           state.particles.position_x_comoving[p],
+                           state.particles.position_y_comoving[p],
+                           state.particles.position_z_comoving[p],
+                           state.particles.velocity_x_peculiar[p],
+                           state.particles.velocity_y_peculiar[p],
+                           state.particles.velocity_z_peculiar[p],
+                           state.black_holes.subgrid_mass_code[bh_row],
+                           state.black_holes.cumulative_accreted_mass_code[bh_row],
+                           state.black_holes.cumulative_feedback_energy_code[bh_row],
+                           state.black_holes.duty_cycle_total_time_code[bh_row],
+                           state.black_holes.duty_cycle_active_time_code[bh_row]};
+  for (const double v : values) {
+    if (!std::isfinite(v)) throw std::domain_error("BlackHoleEngine: non-finite black hole particle value");
+  }
+  if (!(state.particles.mass_code[p] > 0.0)) {
+    throw std::domain_error("BlackHoleEngine: non-positive black hole particle mass");
+  }
+}
+
 void mergeReplies(std::vector<LocalBh>& bhs, std::span<const BhSupportReply> replies, BhSupportRound round,
                   std::vector<BhRadiusBinSums>* bins) {
   for (const BhSupportReply& r : replies) {
@@ -438,6 +460,13 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
   BlackHoleEngineStore store(state);
   (void)store.adoptLegacyBlackHoles(state);
   std::vector<LocalBh> bhs = collectLocalBlackHoles(state, store);
+  // Invalid input is refused here, on every rank, before anything is changed.
+  collectiveStage(exchange, "bh.input.validate", [&] {
+    for (const LocalBh& bh : bhs) {
+      validateBlackHoleEngineRecord(bh.record, ctx.frame.newtonGCode(), ctx.frame.speedOfLightCode());
+      validateBlackHoleParticle(state, bh.bh_row, bh.particle_row);
+    }
+  });
   report.local_black_holes = bhs.size();
   const std::uint32_t rank = exchange.worldRank();
   const double dt = ctx.dt_proper_code;
@@ -609,6 +638,7 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     LocalBh& bh = bhs[bi_owner];
     BhLaneStage& lane = lanes[bi_owner];
     BlackHoleEngineRecord& rec = bh.record;
+    validateBlackHoleEngineRecord(rec, ctx.frame.newtonGCode(), ctx.frame.speedOfLightCode());
     const double requested = bh.request_hot + bh.request_cold;
     const double withdrawn = bh.withdrawn.mass_code;
     rec.cumulative_supply_requested_mass_code += requested;
@@ -633,6 +663,109 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     total.interval_index = ctx.interval_index;
     total.interval_begin_code = ctx.time_begin_code;
     total.interval_end_code = ctx.time_end_code;
+    // Kerr spin / thin-slim state / BZ jet (P1-BH02/BH03/AGN03): evolved on the
+    // SAME substeps as the disk, so the disk is debited exactly what the hole
+    // gains and inflow the disk cannot supply stays in it (order C2).
+    const bool spin_active = M.spin_model == core::BhSpinModelConfig::kKerrThinDisk;
+    std::uint32_t spin_flags = 0U;
+    bool spin_clamped = false;
+    bool spin_capped_substeps = false;
+    // Accretes up to `requested_inner` over h; returns the accepted mass.
+    auto accrete = [&](double requested_inner, double h) -> double {
+      if (!spin_active) {
+        const BhEmissionBudget sub = computeBhEmissionBudget(ledger, requested_inner, h, horizon, P.efficiencies,
+                                                             M.eddington_reference_efficiency, edd);
+        horizon += sub.horizon_mass_increment_code;
+        defect += sub.mass_defect_code;
+        total.radiative_energy_code += sub.radiative_energy_code;
+        total.thermal_energy_code += sub.thermal_energy_code;
+        total.kick_energy_code += sub.kick_energy_code;
+        total.wind_energy_code += sub.wind_energy_code;
+        total.jet_energy_code += sub.jet_energy_code;
+        return requested_inner;
+      }
+      BhSpinIntervalInputs spin_in;
+      spin_in.mass_code = horizon;
+      spin_in.spin_angular_momentum_code = rec.spin_angular_momentum_code;
+      spin_in.disk_angular_momentum_code = rec.disk_angular_momentum_code;
+      spin_in.inner_mass_code = requested_inner;
+      spin_in.dt_code = h;
+      spin_in.newton_g_code = ctx.frame.newtonGCode();
+      spin_in.speed_of_light_code = ctx.frame.speedOfLightCode();
+      spin_in.eddington_luminosity_per_mass_code = eddingtonLuminosityCode(horizon, edd) / horizon;
+      spin_in.msun_per_mass_code = P.msun_per_mass_code;
+      spin_in.myr_per_time_code = P.myr_per_time_code;
+      spin_in.warp_xi = M.spin_warp_xi;
+      spin_in.disk_alpha = M.spin_disk_alpha;
+      spin_in.slim_state = M.accretion_state_model == core::BhAccretionStateModelConfig::kThinSlimMadau2014;
+      spin_in.mechanical_fraction = P.efficiencies.thermal + P.efficiencies.kick + P.efficiencies.wind +
+          (P.bz_jet ? 0.0 : P.efficiencies.jet);
+      spin_in.bz_jet = P.bz_jet;
+      spin_in.bz_phi = P.bz_phi;
+      spin_in.bz_kappa = P.bz_kappa;
+      spin_in.max_relative_mass_step = M.disk_max_relative_bh_mass_change;
+      const BhSpinIntervalResult sres = evolveBhSpinInterval(spin_in);
+      const double c2 = spin_in.speed_of_light_code * spin_in.speed_of_light_code;
+      const double rest = sres.accreted_mass_code * c2;
+      const double scale = sres.requested_mechanical_energy_code > 0.0
+          ? sres.mechanical_energy_code / sres.requested_mechanical_energy_code
+          : 0.0;
+      total.radiative_energy_code += sres.radiated_energy_code;
+      total.thermal_energy_code += P.efficiencies.thermal * rest * scale;
+      total.kick_energy_code += P.efficiencies.kick * rest * scale;
+      total.wind_energy_code += P.efficiencies.wind * rest * scale;
+      total.jet_energy_code += (P.bz_jet ? sres.bz_energy_code : P.efficiencies.jet * rest * scale);
+      defect += horizon + sres.accreted_mass_code - sres.mass_code;  // E_rad + E_mech + E_BZ over c^2
+      horizon = sres.mass_code;
+      rec.spin_angular_momentum_code = sres.spin_angular_momentum_code;
+      for (std::size_t a = 0; a < 3; ++a) {
+        rec.disk_angular_momentum_code[a] += sres.disk_angular_momentum_change_code[a];
+        rec.radiated_angular_momentum_code[a] += sres.saturation_angular_momentum_code[a];
+        rec.jet_angular_momentum_code[a] += sres.bz_angular_momentum_code[a];
+      }
+      rec.cumulative_spin_extracted_energy_code += sres.bz_energy_code;
+      rec.low_accretion_mass_code += sres.low_accretion_mass_code;
+      rec.low_accretion_time_code += sres.low_accretion_time_code;
+      report.bz_jet_energy_code += sres.bz_energy_code;
+      report.low_accretion_mass_code += sres.low_accretion_mass_code;
+      report.spin_saturation_angular_momentum_code += std::sqrt(
+          sres.saturation_angular_momentum_code[0] * sres.saturation_angular_momentum_code[0] +
+          sres.saturation_angular_momentum_code[1] * sres.saturation_angular_momentum_code[1] +
+          sres.saturation_angular_momentum_code[2] * sres.saturation_angular_momentum_code[2]);
+      if (sres.accreted_mass_code > 0.0) {
+        spin_flags &= ~kBhFlagCounterAlignedDisk;
+        if (sres.counter_aligned) spin_flags |= kBhFlagCounterAlignedDisk;
+      }
+      if (spin_in.slim_state && sres.advected_energy_code > 1.0e-12 * sres.binding_energy_code) {
+        spin_flags |= kBhFlagSlimState;  // photon trapping advected part of the binding energy
+      }
+      if (sres.binding_limited) spin_flags |= kBhFlagBindingLimited;
+      if (sres.low_accretion_mass_code > 0.0) spin_flags |= kBhFlagLowAccretionContinuation;
+      spin_clamped = spin_clamped || sres.slim_fit_clamped;
+      spin_capped_substeps = spin_capped_substeps || sres.substeps_capped;
+      if (!sres.area_theorem_satisfied) {
+        throw std::runtime_error("BlackHoleEngine: BZ extraction violated the horizon area theorem (refused)");
+      }
+      const double held = requested_inner - sres.accreted_mass_code;
+      if (held > 1.0e-12 * requested_inner) spin_flags |= kBhFlagInflowLimitedByDisk;
+      // The sum over substeps can exceed the request by rounding; never drain
+      // more than the disk integrator offered.
+      return std::min(sres.accreted_mass_code, requested_inner);
+    };
+    // Angular momentum leaving the disk vector with drained mass. With spin the
+    // inner share was already debited; the wind takes the disk's mean specific
+    // J. Without spin the hole stores none, so the inner share is booked too.
+    auto removeDiskAngularMomentum = [&](double wind_out, double inner_out, double disk_left) {
+      const double untracked = spin_active ? 0.0 : inner_out;
+      const double pool = disk_left + wind_out + untracked;
+      if (!(pool > 0.0)) return;
+      for (std::size_t a = 0; a < 3; ++a) {
+        const double specific = rec.disk_angular_momentum_code[a] / pool;
+        rec.wind_angular_momentum_code[a] += specific * wind_out;
+        rec.untracked_angular_momentum_code[a] += specific * untracked;
+        rec.disk_angular_momentum_code[a] -= specific * (wind_out + untracked);
+      }
+    };
     if (M.disk_model == core::BhDiskModelConfig::kScalarReservoir) {
       // Supply S enters uniformly over the interval: undo the instantaneous
       // credit above and integrate with S = withdrawn/dt.
@@ -653,102 +786,45 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
         din.wind_loading = M.disk_wind_loading;
         din.dt_code = h;
         if (M.eddington_cap == core::BhEddingtonCapConfig::kReferenceRate) {
+          // Threshold: mdot_Edd,ref = L_Edd / (eps_ref c^2), eps_ref = 0.1 by default.
           din.inner_rate_cap_code = eddingtonReferenceRateCode(horizon, M.eddington_reference_efficiency, edd);
         }
         const BhDiskStepResult dres = integrateScalarDisk(din);
         if (dres.capped_time_code > 0.0) rec.flags |= kBhFlagEddingtonCapped;
-        const BhEmissionBudget sub = computeBhEmissionBudget(ledger, dres.inner_mass_code, h, horizon, P.efficiencies,
-                                                             M.eddington_reference_efficiency, edd);
-        horizon += sub.horizon_mass_increment_code;
-        defect += sub.mass_defect_code;
-        total.radiative_energy_code += sub.radiative_energy_code;
-        total.thermal_energy_code += sub.thermal_energy_code;
-        total.kick_energy_code += sub.kick_energy_code;
-        total.wind_energy_code += sub.wind_energy_code;
-        total.jet_energy_code += sub.jet_energy_code;
-        inner += dres.inner_mass_code;
-        wind += dres.wind_mass_code;
-        drained += dres.drained_mass_code;
-        m_disk = dres.disk_mass_end_code;
+        const double accepted = accrete(dres.inner_mass_code, h);
+        const double share = dres.inner_mass_code > 0.0 ? accepted / dres.inner_mass_code : 0.0;
+        const double wind_k = dres.wind_mass_code * share;
+        const double held = (dres.inner_mass_code - accepted) + (dres.wind_mass_code - wind_k);
+        const double disk_left = dres.disk_mass_end_code + held;
+        removeDiskAngularMomentum(wind_k, accepted, disk_left);
+        inner += accepted;
+        wind += wind_k;
+        drained += accepted + wind_k;
+        rec.held_inflow_mass_code += held;
+        report.held_inflow_mass_code += held;
+        m_disk = disk_left;
       }
       report.disk_substeps += n;
       if ((rec.flags & kBhFlagEddingtonCapped) != 0U) ++report.eddington_capped;
       rec.disk_mass_code = m_disk;
     } else {
-      inner = rec.disk_mass_code;  // instantaneous: everything withdrawn reaches the engine now
+      // Instantaneous: everything withdrawn reaches the engine now.
+      const double available = rec.disk_mass_code;
+      inner = accrete(available, dt);
       drained = inner;
-      const BhEmissionBudget sub = computeBhEmissionBudget(ledger, inner, dt, horizon, P.efficiencies,
-                                                           M.eddington_reference_efficiency, edd);
-      horizon += sub.horizon_mass_increment_code;
-      defect += sub.mass_defect_code;
-      total.radiative_energy_code = sub.radiative_energy_code;
-      total.thermal_energy_code = sub.thermal_energy_code;
-      total.kick_energy_code = sub.kick_energy_code;
-      total.wind_energy_code = sub.wind_energy_code;
-      total.jet_energy_code = sub.jet_energy_code;
-      rec.disk_mass_code = 0.0;
+      removeDiskAngularMomentum(0.0, inner, available - inner);
+      rec.held_inflow_mass_code += available - inner;
+      report.held_inflow_mass_code += available - inner;
+      rec.disk_mass_code = available - inner;
     }
-    // Pass 03 (P1-BH02/BH03/AGN03): Kerr spin / thin-slim state / BZ jet.
-    // Replaces the constant-efficiency partition of this interval by the
-    // spin-dependent one (horizon gains dm0 - (E_rad + E_mech)/c^2 per
-    // substep, BZ extraction removes rotational energy and J), see
-    // evolveBhSpinInterval. The disk-loop Eddington cap above used the
-    // constant reference efficiency (recorded approximation).
-    if (M.spin_model == core::BhSpinModelConfig::kKerrThinDisk && rec.horizon_mass_code > 0.0) {
-      BhSpinIntervalInputs spin_in;
-      spin_in.mass_code = rec.horizon_mass_code;
-      spin_in.spin_angular_momentum_code = rec.spin_angular_momentum_code;
-      spin_in.disk_angular_momentum_code = rec.disk_angular_momentum_code;
-      spin_in.inner_mass_code = inner;
-      spin_in.dt_code = dt;
-      spin_in.newton_g_code = ctx.frame.newtonGCode();
-      spin_in.speed_of_light_code = ctx.frame.speedOfLightCode();
-      spin_in.eddington_luminosity_per_mass_code = eddingtonLuminosityCode(rec.horizon_mass_code, edd) / rec.horizon_mass_code;
-      spin_in.msun_per_mass_code = P.msun_per_mass_code;
-      spin_in.myr_per_time_code = P.myr_per_time_code;
-      spin_in.warp_xi = M.spin_warp_xi;
-      spin_in.disk_alpha = M.spin_disk_alpha;
-      spin_in.slim_state = M.accretion_state_model == core::BhAccretionStateModelConfig::kThinSlimMadau2014;
-      spin_in.mechanical_fraction = P.efficiencies.thermal + P.efficiencies.kick + P.efficiencies.wind +
-          (P.bz_jet ? 0.0 : P.efficiencies.jet);
-      spin_in.bz_jet = P.bz_jet;
-      spin_in.bz_phi = P.bz_phi;
-      spin_in.bz_kappa = P.bz_kappa;
-      spin_in.max_relative_mass_step = M.disk_max_relative_bh_mass_change;
-      const BhSpinIntervalResult sres = evolveBhSpinInterval(spin_in);
-      const double c2 = spin_in.speed_of_light_code * spin_in.speed_of_light_code;
-      const double rest = inner * c2;
-      const double scale = sres.requested_mechanical_energy_code > 0.0
-          ? sres.mechanical_energy_code / sres.requested_mechanical_energy_code
-          : 0.0;
-      total.radiative_energy_code = sres.radiated_energy_code;
-      total.thermal_energy_code = P.efficiencies.thermal * rest * scale;
-      total.kick_energy_code = P.efficiencies.kick * rest * scale;
-      total.wind_energy_code = P.efficiencies.wind * rest * scale;
-      total.jet_energy_code = (P.bz_jet ? sres.bz_energy_code : P.efficiencies.jet * rest * scale);
-      horizon = sres.mass_code;
-      defect = rec.horizon_mass_code + inner - sres.mass_code;  // E_rad + E_mech + E_BZ over c^2
-      rec.spin_angular_momentum_code = sres.spin_angular_momentum_code;
-      for (std::size_t a = 0; a < 3; ++a) rec.disk_angular_momentum_code[a] += sres.disk_torque_reaction_code[a];
-      rec.cumulative_spin_extracted_energy_code += sres.bz_energy_code;
-      report.bz_jet_energy_code += sres.bz_energy_code;
-      report.spin_saturation_angular_momentum_code += std::sqrt(
-          sres.saturation_angular_momentum_code[0] * sres.saturation_angular_momentum_code[0] +
-          sres.saturation_angular_momentum_code[1] * sres.saturation_angular_momentum_code[1] +
-          sres.saturation_angular_momentum_code[2] * sres.saturation_angular_momentum_code[2]);
-      rec.flags &= ~(kBhFlagCounterAlignedDisk | kBhFlagSlimState | kBhFlagBindingLimited);
-      if (sres.counter_aligned) rec.flags |= kBhFlagCounterAlignedDisk;
-      if (spin_in.slim_state && sres.advected_energy_code > 1.0e-12 * sres.binding_energy_code) {
-        rec.flags |= kBhFlagSlimState;  // photon trapping advected part of the binding energy
-      }
-      if (sres.binding_limited) rec.flags |= kBhFlagBindingLimited;
-      if (sres.counter_aligned) ++report.spin_counter_aligned;
-      if (sres.slim_fit_clamped) ++report.spin_slim_fit_clamped;
-      if (sres.binding_limited) ++report.spin_binding_limited;
-      if (sres.substeps_capped) ++report.spin_substeps_capped;
-      if (!sres.area_theorem_satisfied) {
-        throw std::runtime_error("BlackHoleEngine: BZ extraction violated the horizon area theorem (refused)");
-      }
+    if (spin_active) {
+      rec.flags &= ~(kBhFlagCounterAlignedDisk | kBhFlagSlimState | kBhFlagBindingLimited |
+                     kBhFlagLowAccretionContinuation | kBhFlagInflowLimitedByDisk);
+      rec.flags |= spin_flags;
+      if ((spin_flags & kBhFlagCounterAlignedDisk) != 0U) ++report.spin_counter_aligned;
+      if (spin_clamped) ++report.spin_slim_fit_clamped;
+      if ((spin_flags & kBhFlagBindingLimited) != 0U) ++report.spin_binding_limited;
+      if (spin_capped_substeps) ++report.spin_substeps_capped;
     }
     // Disk composition drains proportionally (inner engine + wind).
     const double drain_fraction = disk_before > 0.0 ? std::clamp(drained / disk_before, 0.0, 1.0) : 0.0;
@@ -763,10 +839,6 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
       rec.disk_metal_mass_code -= out;
       rec.pending_wind_metal_mass_code += out * wind_fraction;
     }
-    // Angular momentum of drained material leaves the disk vector (P0 keeps
-    // no spin: the inner part is recorded with the horizon mass, the wind part
-    // leaves with the ejecta; vector J evolution is P1).
-    for (std::size_t a = 0; a < 3; ++a) rec.disk_angular_momentum_code[a] *= (1.0 - drain_fraction);
     rec.pending_wind_mass_code += wind;
     rec.cumulative_inner_inflow_mass_code += inner;
     rec.cumulative_disk_wind_mass_code += wind;
@@ -812,6 +884,8 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     const double ke_before = 0.5 * m_old * dot(bh.velocity, bh.velocity) + bh.withdrawn_kinetic;
     const double ke_after = 0.5 * m_capture * dot(v_new, v_new);
     rec.cumulative_capture_dissipation_code += ke_before - ke_after;  // >= 0: inelastic capture
+    // The escaping mass-energy (rest-energy equivalent) carries momentum.
+    for (std::size_t a = 0; a < 3; ++a) rec.mass_defect_momentum_code[a] += (m_capture - rec.dynamicalMassCode()) * v_new[a];
     velocity_overlay[static_cast<std::uint32_t>(p)] = v_new;
     mass_overlay[static_cast<std::uint32_t>(p)] = rec.dynamicalMassCode();
     lane.subgrid_mass = rec.horizon_mass_code;
@@ -1017,6 +1091,15 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     const std::vector<BhMergerPair> pairs = selectDisjointMergerPairs(cand, crit, ctx.frame, P.box);
     if (!pairs.empty()) {
       std::vector<std::uint32_t> outbound;
+      // Order C2: validate and compute every remnant first, so invalid input is
+      // refused before any particle or record changes.
+      struct StagedMerger {
+        Vec3 position{};
+        Vec3 velocity{};
+        BhBinaryMergerResult result{};
+      };
+      std::vector<StagedMerger> staged;
+      staged.reserve(pairs.size());
       for (const BhMergerPair& pair : pairs) {
         const LocalBh& s = bhs[pair.survivor_index];
         const LocalBh& a = bhs[pair.absorbed_index];
@@ -1024,38 +1107,37 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
         const double ma = state.particles.mass_code[a.particle_row];
         const double mt = ms + ma;
         const Vec3 d = P.box.delta(s.position, a.position);
-        Vec3 pos{s.position[0] + d[0] * ma / mt, s.position[1] + d[1] * ma / mt, s.position[2] + d[2] * ma / mt};
-        pos = P.box.wrap(pos);
-        const Vec3 vel{(ms * s.velocity[0] + ma * a.velocity[0]) / mt, (ms * s.velocity[1] + ma * a.velocity[1]) / mt,
-                       (ms * s.velocity[2] + ma * a.velocity[2]) / mt};
-        BlackHoleEngineRecord merged = mergeBlackHoleEngineRecords(store.get(s.id), store.get(a.id), a.id);
-        // Pass 03 (P1-BH04): numerical-relativity remnant (BR2009 final spin,
-        // BMR2012 radiated energy; no recoil) when the spin model is active.
-        // The radiated GW energy leaves the horizon mass and is booked in the
-        // relativistic mass-defect ledger; the pair momentum is conserved.
-        if (M.spin_model == core::BhSpinModelConfig::kKerrThinDisk) {
-          const BlackHoleEngineRecord rs = store.get(s.id);
-          const BlackHoleEngineRecord ra = store.get(a.id);
-          BhRemnantInputs rin;
-          rin.mass1_code = rs.horizon_mass_code;
-          rin.mass2_code = ra.horizon_mass_code;
-          rin.spin1_code = rs.spin_angular_momentum_code;
-          rin.spin2_code = ra.spin_angular_momentum_code;
-          const Vec3 rel = properOffset(ctx.frame, d);
-          const Vec3 vrel{a.velocity[0] - s.velocity[0], a.velocity[1] - s.velocity[1], a.velocity[2] - s.velocity[2]};
-          rin.orbital_axis = cross(rel, vrel);
-          rin.newton_g_code = ctx.frame.newtonGCode();
-          rin.speed_of_light_code = ctx.frame.speedOfLightCode();
-          const BhRemnantResult rem = barausseRezzollaRemnant(rin);
-          if (rem.valid) {
-            const double c2 = rin.speed_of_light_code * rin.speed_of_light_code;
-            merged.horizon_mass_code = rem.mass_code;
-            merged.spin_angular_momentum_code = rem.spin_angular_momentum_code;
-            merged.cumulative_mass_defect_code += rem.radiated_energy_code / c2;
-            merged.flags |= kBhFlagNrRemnant;
-            report.merger_radiated_energy_code += rem.radiated_energy_code;
-            ++report.nr_remnants;
-          }
+        StagedMerger out;
+        out.position = P.box.wrap(
+            Vec3{s.position[0] + d[0] * ma / mt, s.position[1] + d[1] * ma / mt, s.position[2] + d[2] * ma / mt});
+        BhBinaryMergerInputs in;
+        in.survivor = store.get(s.id);
+        in.absorbed = store.get(a.id);
+        in.absorbed_id = a.id;
+        in.survivor_mass_code = ms;
+        in.absorbed_mass_code = ma;
+        in.relative_position_proper = properOffset(ctx.frame, d);
+        for (std::size_t q = 0; q < 3; ++q) {
+          out.velocity[q] = (ms * s.velocity[q] + ma * a.velocity[q]) / mt;
+          in.relative_velocity[q] = a.velocity[q] - s.velocity[q];
+        }
+        in.centre_of_mass_velocity = out.velocity;
+        in.newton_g_code = ctx.frame.newtonGCode();
+        in.speed_of_light_code = ctx.frame.speedOfLightCode();
+        in.apply_remnant_fit = M.spin_model == core::BhSpinModelConfig::kKerrThinDisk;
+        out.result = mergeBlackHoleBinary(in);
+        staged.push_back(out);
+      }
+      for (std::size_t k = 0; k < pairs.size(); ++k) {
+        const BhMergerPair& pair = pairs[k];
+        const LocalBh& s = bhs[pair.survivor_index];
+        const LocalBh& a = bhs[pair.absorbed_index];
+        const BlackHoleEngineRecord& merged = staged[k].result.record;
+        const Vec3& pos = staged[k].position;
+        const Vec3& vel = staged[k].velocity;
+        if (staged[k].result.nr_remnant) {
+          report.merger_radiated_energy_code += staged[k].result.radiated_energy_code;
+          ++report.nr_remnants;
         }
         store.put(s.id, merged);
         store.erase(a.id);
