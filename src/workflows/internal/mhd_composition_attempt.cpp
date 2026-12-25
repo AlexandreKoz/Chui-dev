@@ -37,7 +37,7 @@ std::uint64_t mhdCompositionLimitBytes(std::size_t lanes, std::uint64_t active_c
     return core::checkedMemoryBytesAdd(core::checkedMemoryBytesMultiply(16U, lanes, k_what), fixed, k_what);
   };
   return core::checkedMemoryBytesAdd(
-      core::checkedMemoryBytesAdd(core::checkedMemoryBytesMultiply(per(160U), active_cells, k_what),
+      core::checkedMemoryBytesAdd(core::checkedMemoryBytesMultiply(per(188U), active_cells, k_what),
                                   core::checkedMemoryBytesMultiply(per(152U), remote_cells, k_what), k_what),
       core::checkedMemoryBytesMultiply(32U, lanes, k_what), k_what);
 }

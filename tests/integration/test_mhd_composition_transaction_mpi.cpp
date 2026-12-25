@@ -732,11 +732,11 @@ void testTableLaneTransaction(const parallel::MpiContext& mpi, const TableSpec& 
   testOneRankFault(mpi, config, clean, OneRankFault::kPublication, 0);
 }
 
-// The composition buffers have their own limit, (16L+160) B per active cell
+// The composition buffers have their own limit, (16L+188) B per active cell
 // plus (16L+152) B per remote cell and 32L B of lane scratch. One rank over it
 // refuses the interval everywhere before a stage buffer exists; the retry runs.
 void testMemoryContract(const parallel::MpiContext& mpi, const core::FrozenConfig& config, const CleanRun& clean) {
-  CHUI_REQUIRE(wi::mhdCompositionLimitBytes(19U, 1000U, 10U) == 1000U * 464U + 10U * 456U + 32U * 19U);
+  CHUI_REQUIRE(wi::mhdCompositionLimitBytes(19U, 1000U, 10U) == 1000U * 492U + 10U * 456U + 32U * 19U);
   CHUI_REQUIRE(wi::mhdCompositionLimitBytes(0U, 0U, 0U) == 0U);
   Rig rig(mpi, config, CompositionPattern::kContact);
   (void)rig.seedAndForecast();
@@ -753,6 +753,26 @@ void testMemoryContract(const parallel::MpiContext& mpi, const core::FrozenConfi
   requireEverywhere(mpi, contract.need_bytes <= contract.limit_bytes &&
                              (!rig.state.gas_composition.enabled() || contract.need_bytes > 0U),
                     "the accepted interval is inside the contract");
+}
+
+// The thinnest legal patch: 2^3 cells with PLM has 4.5 face records per cell,
+// the most any patch can have. The limit must admit it.
+void testThinPatchInsideContract(const parallel::MpiContext& mpi) {
+  core::FrozenConfig frozen = makeConfig(Backend::kFixedHybrid, Provider::kIdealOnly, {}, 0.0);
+  frozen.config.mhd.reconstruction = core::MhdReconstructionConfigMode::kPlmMc;
+  const core::UnitSystem units{};
+  core::SimulationState state = makeState(frozen.config, CompositionPattern::kContact, 0U, 0U, 2U);
+  wi::MhdRuntimeBridge bridge(frozen.config, mpi, nullptr, units);
+  const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, core::BoundaryCondition::kPeriodic};
+  core::IntegratorState integrator{};
+  bridge.ensureMagneticState(state, integrator, domain, /*allow_seed=*/true);
+  integrator.dt_time_code = 0.5 * bridge.stableTimeStep(state, integrator, domain, false);
+  core::StepContext context{.state = state, .integrator_state = integrator};
+  wi::MhdCompositionAttempt attempt(state, bridge, nullptr, mpi, {});
+  const wi::MhdRuntimeBridge::CompositionAttemptHooks hooks = attempt.hooks();
+  bridge.advance(context, domain, 1.0, &hooks);
+  CHUI_REQUIRE(attempt.committed());
+  CHUI_REQUIRE(attempt.memoryContract().need_bytes <= attempt.memoryContract().limit_bytes);
 }
 
 int run(const parallel::MpiContext& mpi, bool governed_case) {
@@ -784,6 +804,7 @@ int run(const parallel::MpiContext& mpi, bool governed_case) {
     testAttemptLeases(mpi, constant, clean);
     testSparseGrowthSurvivesLaterRejection(mpi, table);
     testTableLaneTransaction(mpi, table);
+    testThinPatchInsideContract(mpi);
   }
   std::filesystem::remove(table.path);
   return 0;

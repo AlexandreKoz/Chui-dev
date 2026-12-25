@@ -65,8 +65,9 @@ void admitCompositionSparseActivation(core::SimulationState& state,
 // deltas, accepted gas mass, remote donor rows and the owner map). It is a
 // limit of its own, beside MHD's 512 B per active cell (MP02), and is not
 // configurable:
-//   (16 L + 160) B per active cell + (16 L + 152) B per remote donor cell
+//   (16 L + 188) B per active cell + (16 L + 152) B per remote donor cell
 //   + 32 L B of fixed lane scratch per rank,          L = composition lanes.
+// 188 covers the thinnest legal patch (2^3 with PLM: 4.5 face records a cell).
 [[nodiscard]] std::uint64_t mhdCompositionLimitBytes(std::size_t lanes, std::uint64_t active_cells,
                                                      std::uint64_t remote_cells);
 
