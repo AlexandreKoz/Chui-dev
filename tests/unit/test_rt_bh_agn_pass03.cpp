@@ -4,9 +4,9 @@
 // it exercises; see docs/architecture/chui_rt_bh_agn_implementation_pass03_status.md.
 #include "../support/test_require.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -205,73 +205,124 @@ void testEqualMassRemnant() {
   CHUI_REQUIRE(!p::barausseRezzollaRemnant(in).valid);  // head-on: no fit applies (refused)
 }
 
-// E06/E07: queue block round trip and the lattice coverage property: every
-// cubic cell of width w >= 2 s whose centre lies in the support contains a
-// kept lattice point.
-void testRefinementQueueAndLatticeCoverage() {
+p::AgnRefinementRequest refinementRequest(double x, double radius, double required) {
   p::AgnRefinementRequest r{};
   r.bh_id = 9U;
-  r.position_stored = {0.5, 0.5, 0.5};
-  r.support_radius_stored = 0.1;
-  r.required_cell_width_stored = 0.02;
-  r.coarsest_cell_width_stored = 0.08;
-  r.required_cell_width_proper = 0.02;
-  r.current_cell_width_proper = 0.08;
+  r.position_stored = {x, 0.5, 0.5};
+  r.support_radius_stored = radius;
+  r.required_cell_width_stored = required;
+  r.coarsest_cell_width_stored = 2.0 * required;
+  r.required_cell_width_proper = required;
+  r.current_cell_width_proper = 2.0 * required;
   r.interval_index = 3U;
+  return r;
+}
+
+// A cubic leaf patch of one cell, so patch width and cell width coincide.
+p::AgnRefinementPatch leaf(std::uint64_t id, double x, double y, double z, double w, int level) {
+  p::AgnRefinementPatch out{};
+  out.patch_id = id;
+  out.origin_stored = {x, y, z};
+  out.extent_stored = {w, w, w};
+  out.cell_width_stored = w;
+  out.level = level;
+  return out;
+}
+
+bool has(const std::vector<std::uint64_t>& ids, std::uint64_t id) {
+  return std::binary_search(ids.begin(), ids.end(), id);
+}
+
+constexpr std::array<double, 3> k_open{0.0, 0.0, 0.0};
+constexpr auto k_refine = p::AgnRefinementPass::kRefine;
+constexpr auto k_derefine = p::AgnRefinementPass::kDerefine;
+
+// E06/E07: queue block round trip, including two ranks' payloads end to end.
+void testRefinementQueueRoundTrip() {
+  const auto r = refinementRequest(0.5, 0.1, 0.02);
   c::SimulationState s;
   s.sidecars.upsert(p::buildAgnRefinementQueueBlock(std::vector<p::AgnRefinementRequest>{r}));
   const auto loaded = p::loadAgnRefinementQueue(s);
   CHUI_REQUIRE(loaded.size() == 1U && loaded[0].bh_id == 9U && loaded[0].interval_index == 3U);
-  CHUI_REQUIRE(loaded[0].coarsest_cell_width_stored == 0.08);
-  const auto lattice = p::agnRefinementLatticeCover(loaded[0], p::k_agn_refinement_max_points_per_request);
-  CHUI_REQUIRE(!lattice.budget_limited);
-  const double w = 0.08;
-  const int n = static_cast<int>(std::round(1.0 / w));
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j < n; ++j) {
-      for (int k = 0; k < n; ++k) {
-        const std::array<double, 3> lo{i * w, j * w, k * w};
-        const std::array<double, 3> ctr{lo[0] + 0.5 * w, lo[1] + 0.5 * w, lo[2] + 0.5 * w};
-        const double d2 = (ctr[0] - 0.5) * (ctr[0] - 0.5) + (ctr[1] - 0.5) * (ctr[1] - 0.5) + (ctr[2] - 0.5) * (ctr[2] - 0.5);
-        if (d2 > 0.1 * 0.1) continue;
-        bool hit = false;
-        for (const auto& pt : lattice.points_stored) {
-          if (pt[0] >= lo[0] && pt[0] < lo[0] + w && pt[1] >= lo[1] && pt[1] < lo[1] + w && pt[2] >= lo[2] &&
-              pt[2] < lo[2] + w) {
-            hit = true;
-            break;
-          }
-        }
-        CHUI_REQUIRE(hit);
+  CHUI_REQUIRE(loaded[0].required_cell_width_stored == 0.02);
+  auto bytes = s.sidecars.find(p::k_agn_refinement_queue_module)->payload;
+  const auto one = bytes;
+  bytes.insert(bytes.end(), one.begin(), one.end());
+  CHUI_REQUIRE(p::decodeAgnRefinementQueue(bytes).size() == 2U);
+  bytes.pop_back();
+  bool threw = false;
+  try {
+    (void)p::decodeAgnRefinementQueue(bytes);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHUI_REQUIRE(threw);
+}
+
+// RBA-F07: a large support with a fine target (more cells than the retired
+// 4096-point budget could cover) selects every too-wide cell that touches it.
+void testF07EveryCellFound() {
+  const double w = 0.02;
+  std::vector<p::AgnRefinementPatch> patches;
+  for (int i = 0; i < 50; ++i) {
+    for (int j = 0; j < 50; ++j) {
+      for (int k = 0; k < 50; ++k) {
+        patches.push_back(leaf(static_cast<std::uint64_t>(patches.size()), i * w, j * w, k * w, w, 0));
       }
     }
+  }
+  const std::vector<p::AgnRefinementRequest> requests{refinementRequest(0.5, 0.4, 0.01)};
+  const auto selected = p::selectAgnRefinementPatches(requests, patches, k_open, k_refine, 4);
+  for (const auto& patch : patches) {
+    double d2 = 0.0;
+    for (std::size_t a = 0; a < 3U; ++a) {
+      const double d = patch.origin_stored[a] + 0.5 * w - 0.5;
+      d2 += d * d;
+    }
+    if (d2 <= 0.4 * 0.4) CHUI_REQUIRE(has(selected, patch.patch_id));
+    const double outer = 0.4 + 0.5 * std::sqrt(3.0) * w;
+    if (d2 > outer * outer + 1.0e-12) CHUI_REQUIRE(!has(selected, patch.patch_id));
   }
 }
 
-// RBA-F07 fail-first probe against the point lattice: a large support must not
-// skip a too-wide cell.
-void testF07EveryCellFound() {
-  p::AgnRefinementRequest r{};
-  r.position_stored = {0.5, 0.5, 0.5};
-  r.support_radius_stored = 0.4;
-  r.required_cell_width_stored = 0.01;
-  r.coarsest_cell_width_stored = 0.02;
-  const auto lattice = p::agnRefinementLatticeCover(r, p::k_agn_refinement_max_points_per_request);
-  const double w = 0.02;
-  int missed = 0;
-  for (int i = 0; i < 50; ++i) {
-    bool hit = false;
-    const double lo = i * w;
-    for (const auto& pt : lattice.points_stored) {
-      if (pt[0] >= lo && pt[0] < lo + w && pt[1] >= 0.5 && pt[1] < 0.5 + w && pt[2] >= 0.5 && pt[2] < 0.5 + w) {
-        hit = true;
-        break;
-      }
-    }
-    if (!hit && std::abs(lo + 0.5 * w - 0.5) <= 0.39) ++missed;
-  }
-  std::fprintf(stderr, "F07: %d too-wide cells inside the support get no lattice point\n", missed);
-  CHUI_REQUIRE(missed == 0);
+// RBA-F07: with mixed widths only too-wide patches refine; a derefine pass
+// keeps patches whose parent would exceed the target.
+void testF07TargetWidthKept() {
+  const std::vector<p::AgnRefinementPatch> patches{
+      leaf(1U, 0.40, 0.45, 0.45, 0.1, 1),    // too wide
+      leaf(2U, 0.50, 0.45, 0.45, 0.05, 2),   // at target
+      leaf(3U, 0.50, 0.50, 0.50, 0.025, 3),  // finer than target
+      leaf(4U, 0.90, 0.90, 0.90, 0.1, 1)};   // outside
+  const std::vector<p::AgnRefinementRequest> requests{refinementRequest(0.5, 0.06, 0.05)};
+  const auto refine = p::selectAgnRefinementPatches(requests, patches, k_open, k_refine, 6);
+  CHUI_REQUIRE(refine == std::vector<std::uint64_t>{1U});
+  const auto keep = p::selectAgnRefinementPatches(requests, patches, k_open, k_derefine, 6);
+  CHUI_REQUIRE((keep == std::vector<std::uint64_t>{1U, 2U}));
+  // At max_level the too-wide patch is left to the unresolved policy.
+  CHUI_REQUIRE(p::selectAgnRefinementPatches(requests, patches, k_open, k_refine, 1).empty());
+}
+
+// RBA-F07: a face neighbour outside the support is refined when 2:1 balance
+// would otherwise block the target for good, and then protected.
+void testF07BalanceBuffer() {
+  const std::vector<p::AgnRefinementPatch> patches{
+      leaf(1U, 0.4, 0.4, 0.4, 0.1, 2),   // intersects, needs level 3
+      leaf(2U, 0.2, 0.3, 0.3, 0.2, 1),   // face neighbour, outside
+      leaf(3U, 0.0, 0.3, 0.3, 0.2, 1)};  // second neighbour, only kept unmerged
+  const std::vector<p::AgnRefinementRequest> requests{refinementRequest(0.46, 0.05, 0.05)};
+  const auto refine = p::selectAgnRefinementPatches(requests, patches, k_open, k_refine, 6);
+  CHUI_REQUIRE((refine == std::vector<std::uint64_t>{1U, 2U}));
+  const auto keep = p::selectAgnRefinementPatches(requests, patches, k_open, k_derefine, 6);
+  // Patch 3 is not refined, but merging it would break 2:1 with refined patch 2.
+  CHUI_REQUIRE((keep == std::vector<std::uint64_t>{1U, 2U, 3U}));
+}
+
+// RBA-F07: the support wraps across a periodic face.
+void testF07PeriodicWrap() {
+  const std::vector<p::AgnRefinementPatch> patches{leaf(1U, 0.9, 0.45, 0.45, 0.1, 0)};
+  const std::vector<p::AgnRefinementRequest> requests{refinementRequest(0.02, 0.05, 0.05)};
+  CHUI_REQUIRE(p::selectAgnRefinementPatches(requests, patches, k_open, k_refine, 4).empty());
+  CHUI_REQUIRE(p::selectAgnRefinementPatches(requests, patches, {1.0, 1.0, 1.0}, k_refine, 4).size() == 1U);
 }
 
 }  // namespace
@@ -286,7 +337,10 @@ int main() {
   testAlignmentTorqueConservesMagnitude();
   testBzAreaTheorem();
   testEqualMassRemnant();
-  testRefinementQueueAndLatticeCoverage();
+  testRefinementQueueRoundTrip();
   testF07EveryCellFound();
+  testF07TargetWidthKept();
+  testF07BalanceBuffer();
+  testF07PeriodicWrap();
   return 0;
 }

@@ -5058,6 +5058,107 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         });
   }
 
+  // RBA-F07: appends to forced_rows every local row of the patches that the
+  // AGN requests force (refine pass) or protect (derefine pass). Collective.
+  void forceAgnRefinementRows(
+      core::StepContext& context,
+      const amr::ProductionAmrHydroOptions& amr_options,
+      amr::ProductionAmrRegridPolicy& policy,
+      core::MemoryReservation& reservation,
+      std::vector<std::uint32_t>& forced_rows) {
+    std::exception_ptr failure;
+    std::span<const std::byte> local_requests;
+    try {
+      // Validates module name and schema before the raw payload is exchanged.
+      if (!physics::loadAgnRefinementQueue(context.state).empty()) {
+        local_requests = context.state.sidecars.find(physics::k_agn_refinement_queue_module)->payload;
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    m_mpi_context.rethrowCollectivePreparationFailure(failure, "AGN refinement queue load");
+    const std::uint64_t request_bytes =
+        m_mpi_context.allreduceSumUint64(static_cast<std::uint64_t>(local_requests.size()));
+    if (request_bytes == 0U) return;
+    const std::uint64_t patch_count =
+        m_mpi_context.allreduceSumUint64(static_cast<std::uint64_t>(context.state.patches.size()));
+    std::vector<physics::AgnRefinementPatch> local_patches;
+    failure = nullptr;
+    try {
+      if (m_memory_governor != nullptr) {
+        // Gathered bytes and typed copies coexist; descriptors, goals,
+        // selected IDs and forced rows are bounded by the counts below.
+        const std::uint64_t total = 2U * request_bytes +
+            patch_count * (3U * sizeof(physics::AgnRefinementPatch) + sizeof(amr::PatchDescriptor) +
+                           sizeof(int) + sizeof(std::uint64_t)) +
+            context.state.cells.size() * sizeof(std::uint32_t);
+        reservation = m_memory_governor->reserve(
+            core::MemoryClass::kScratchArena, total, "hydro.amr_regrid.agn_refinement");
+        reservation.commit();
+      }
+      for (const amr::PatchDescriptor& patch : amr::buildProductionAmrPatchDescriptors(context.state)) {
+        physics::AgnRefinementPatch out{};
+        out.patch_id = patch.patch_id;
+        out.level = static_cast<std::int32_t>(patch.level);
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          out.origin_stored[axis] = patch.origin_comov[axis];
+          out.extent_stored[axis] = patch.extent_comov[axis];
+          out.cell_width_stored = std::max(
+              out.cell_width_stored, patch.extent_comov[axis] / static_cast<double>(patch.cell_dims[axis]));
+        }
+        local_patches.push_back(out);
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    m_mpi_context.rethrowCollectivePreparationFailure(failure, "AGN refinement preparation");
+
+    const std::vector<std::uint8_t> gathered_requests = m_mpi_context.allgatherBytesBounded(
+        std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(local_requests.data()), local_requests.size()));
+    const std::vector<std::uint8_t> gathered_patches = m_mpi_context.allgatherBytesBounded(
+        std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(local_patches.data()),
+            local_patches.size() * sizeof(physics::AgnRefinementPatch)));
+    failure = nullptr;
+    try {
+      const std::vector<physics::AgnRefinementRequest> requests =
+          physics::decodeAgnRefinementQueue(std::as_bytes(std::span(gathered_requests)));
+      if (gathered_patches.size() % sizeof(physics::AgnRefinementPatch) != 0U) {
+        throw std::runtime_error("AGN refinement patch all-gather returned a partial record");
+      }
+      std::vector<physics::AgnRefinementPatch> patches(
+          gathered_patches.size() / sizeof(physics::AgnRefinementPatch));
+      if (!patches.empty()) {
+        std::memcpy(patches.data(), gathered_patches.data(), gathered_patches.size());
+      }
+      std::array<double, 3> period{0.0, 0.0, 0.0};
+      if (amr_options.physical_boundary_kind == hydro::HydroBoundaryKind::kPeriodic) {
+        period = amr_options.periodic_box_extent_comoving;
+      }
+      const std::vector<std::uint64_t> selected = physics::selectAgnRefinementPatches(
+          requests, patches, period,
+          policy.pass == amr::AmrRegridPassKind::kRefineOnly ? physics::AgnRefinementPass::kRefine
+                                                             : physics::AgnRefinementPass::kDerefine,
+          static_cast<int>(policy.max_level));
+      for (std::uint32_t row = 0U; row < context.state.cells.size(); ++row) {
+        const auto* identity = context.state.gas_cell_identity.findByLocalRow(row);
+        if (identity == nullptr) {
+          throw std::runtime_error("AGN refinement found a gas row without identity");
+        }
+        if (std::binary_search(selected.begin(), selected.end(), identity->owning_patch_id)) {
+          forced_rows.push_back(row);
+        }
+      }
+      std::sort(forced_rows.begin(), forced_rows.end());
+      forced_rows.erase(std::unique(forced_rows.begin(), forced_rows.end()), forced_rows.end());
+      policy.forced_refine_rows = forced_rows;
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    m_mpi_context.rethrowCollectivePreparationFailure(failure, "AGN refinement patch selection");
+  }
+
   // CHUI Part 3 Checkpoint B: automatic production refine/derefine (F6).
   // Runs after the AMR hydro sweep, its reflux and composition commit, i.e.
   // at a synchronized hierarchy boundary of the accepted interval; the
@@ -5331,26 +5432,16 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     // forced-refinement path (mandatory class: requested by the physics
     // operator); the points are all-gathered like the stellar forecasts.
     const bool agn_refinement = m_config.physics.agn.refinement_enabled && m_source_runtime != nullptr;
-    const bool predictive_enabled = predictive_age > 0.0 || lookahead_years > 0.0 || agn_refinement;
+    const bool predictive_enabled = predictive_age > 0.0 || lookahead_years > 0.0;
     failure = nullptr;
     try {
       if (predictive_enabled) {
         // Local current/drifted event positions: one or two per star,
         // admitted before allocation (no hidden growth in the loop below).
-        // Pass 03 (E06/E07): typed requests from the persistent queue (the
-        // single authority, restored by rollback and restart), expanded to a
-        // bounded lattice cover of each support.
-        const std::vector<physics::AgnRefinementRequest> agn_requests =
-            agn_refinement ? physics::loadAgnRefinementQueue(context.state)
-                           : std::vector<physics::AgnRefinementRequest>{};
-        const std::size_t maximum_points = core::checkedSizeAdd(
-            (predictive_age > 0.0 || lookahead_years > 0.0)
-                ? core::checkedSizeMultiply(context.state.star_particles.size(), lookahead_years > 0.0 ? 2U : 1U,
-                                            "predictive refinement local position capacity")
-                : std::size_t{0},
-            core::checkedSizeMultiply(agn_requests.size(), physics::k_agn_refinement_max_points_per_request,
-                                      "AGN refinement request points"),
-            "predictive refinement local position capacity");
+        const std::size_t maximum_points = (predictive_age > 0.0 || lookahead_years > 0.0)
+            ? core::checkedSizeMultiply(context.state.star_particles.size(), lookahead_years > 0.0 ? 2U : 1U,
+                                        "predictive refinement local position capacity")
+            : std::size_t{0};
         if (m_memory_governor != nullptr && maximum_points > 0U) {
           predictive_local_reservation = m_memory_governor->reserve(
               core::MemoryClass::kPhaseResident,
@@ -5387,28 +5478,6 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         const double drift_scale = m_config.units.coordinate_frame == core::CoordinateFrame::kComoving
             ? 1.0 / a : 1.0;
         const double lookahead_code = lookahead_years * k_year_s / m_units.timeSiPerCode();
-        // Pass 03 (E06): lattice cover of every request support (stored
-        // comoving, periodic wrap); see agn_refinement_queue.hpp for the
-        // coverage argument. The pass-02 seven-point heuristic is retired.
-        for (const physics::AgnRefinementRequest& request : agn_requests) {
-          const physics::AgnRefinementLattice lattice =
-              physics::agnRefinementLatticeCover(request, physics::k_agn_refinement_max_points_per_request);
-          if (lattice.budget_limited) ++m_agn_refinement_budget_limited;
-          for (const auto& lp : lattice.points_stored) {
-            PredictiveRefinementPoint point{.x_comoving = lp[0], .y_comoving = lp[1], .z_comoving = lp[2]};
-            double* coordinates[3] = {&point.x_comoving, &point.y_comoving, &point.z_comoving};
-            bool inside = true;
-            for (std::size_t c = 0; c < 3U; ++c) {
-              const double box = amr_options.periodic_box_extent_comoving[c];
-              if (amr_options.physical_boundary_kind == hydro::HydroBoundaryKind::kPeriodic && box > 0.0) {
-                *coordinates[c] -= box * std::floor(*coordinates[c] / box);
-              } else if (box > 0.0 && (*coordinates[c] < 0.0 || *coordinates[c] >= box)) {
-                inside = false;  // extreme outside a non-periodic domain: no host patch
-              }
-            }
-            if (inside) local_predictive_points.push_back(point);
-          }
-        }
         for (std::size_t s = 0;
              (predictive_age > 0.0 || lookahead_years > 0.0) && s < context.state.star_particles.size(); ++s) {
           const double age = context.state.star_particles.stellar_age_years_last[s];
@@ -5675,6 +5744,14 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       m_last_predictive_forecast_events = m_mpi_context.allreduceSumUint64(local_forecast_events);
     } else {
       m_last_predictive_forecast_events = 0U;
+    }
+
+    // RBA-F07: AGN injection resolution. The persistent queue (the single
+    // authority, restored by rollback and restart) is intersected with every
+    // leaf patch of every rank; see agn_refinement_queue.hpp.
+    core::MemoryReservation agn_refinement_reservation;  // outlives forced_rows use
+    if (agn_refinement) {
+      forceAgnRefinementRows(context, amr_options, policy, agn_refinement_reservation, forced_rows);
     }
 
     amr::ProductionAmrRegridPlan plan;
@@ -6218,7 +6295,6 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   std::uint64_t m_last_geometry_proof_patches = 0U;
   std::uint64_t m_last_geometry_proof_residual_points = 0U;
   std::uint64_t m_geometry_proof_count = 0U;
-  std::uint64_t m_agn_refinement_budget_limited = 0U;  // pass 03 (E06): lattice covers clipped by the point budget
   core::UnitSystem m_units;
   std::uint32_t m_current_world_rank = 0;
   double m_temperature_k_per_internal_energy_code = 0.0;
