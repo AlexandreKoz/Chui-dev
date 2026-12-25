@@ -221,11 +221,38 @@ std::vector<Cell> gather(const cosmosim::io::RestartReadResult& restart, int ran
   return global;
 }
 
-bool contains(const Cell& outer, const Cell& inner) {
-  for (std::size_t d = 0; d < 3U; ++d) {
-    if (std::abs(inner.center[d] - outer.center[d]) > 0.5 * outer.width) return false;
+// Leaf cells looked up by geometry, so that the checks stay near linear in the
+// cell count (the magnetized case has several hundred thousand cells).
+using CellKey = std::array<long long, 4>;
+
+CellKey keyOf(const std::array<double, 3>& point, double width) {
+  return {std::llround(std::log2(width / L) * 1.0e3),
+          static_cast<long long>(std::floor(point[0] / width)), static_cast<long long>(std::floor(point[1] / width)),
+          static_cast<long long>(std::floor(point[2] / width))};
+}
+
+std::map<CellKey, const Cell*> indexByPosition(const std::vector<Cell>& cells) {
+  std::map<CellKey, const Cell*> index;
+  for (const Cell& cell : cells) CHUI_REQUIRE(index.emplace(keyOf(cell.center, cell.width), &cell).second);
+  return index;
+}
+
+// The cells of the earlier step that `cell` came from: the same region, its
+// coarser parent, or its eight finer children.
+std::vector<const Cell*> sourcesOf(const std::map<CellKey, const Cell*>& before, const Cell& cell) {
+  for (const double width : {cell.width, 2.0 * cell.width}) {
+    const auto it = before.find(keyOf(cell.center, width));
+    if (it != before.end()) return {it->second};
   }
-  return true;
+  std::vector<const Cell*> children;
+  for (int child = 0; child < 8; ++child) {
+    std::array<double, 3> center = cell.center;
+    for (int d = 0; d < 3; ++d) center[d] += ((child >> d) & 1 ? 0.25 : -0.25) * cell.width;
+    const auto it = before.find(keyOf(center, 0.5 * cell.width));
+    CHUI_REQUIRE(it != before.end());
+    children.push_back(it->second);
+  }
+  return children;
 }
 
 double norm(const std::array<double, 3>& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
@@ -234,12 +261,12 @@ double norm(const std::array<double, 3>& v) { return std::sqrt(v[0] * v[0] + v[1
 double kickResidual(const std::vector<Cell>& before, const std::vector<Cell>& after) {
   const double h = 0.5 * k_dt;
   double worst = 0.0;
+  const std::map<CellKey, const Cell*> index = indexByPosition(before);
   for (const Cell& cell : after) {
     std::array<double, 3> momentum{};
     double weight = 0.0;
-    for (const Cell& source : before) {
-      const bool from = source.width >= cell.width ? contains(source, cell) : contains(cell, source);
-      if (!from) continue;
+    for (const Cell* source_cell : sourcesOf(index, cell)) {
+      const Cell& source = *source_cell;
       CHUI_REQUIRE(norm(source.accel) > 0.0);
       for (std::size_t d = 0; d < 3U; ++d) momentum[d] += source.mass * (source.velocity[d] + h * source.accel[d]);
       weight += source.mass;
@@ -267,11 +294,11 @@ double velocityDifference(const std::vector<Cell>& a, const std::vector<Cell>& b
   CHUI_REQUIRE(a.size() == b.size());
   double scale = 0.0;
   double worst = 0.0;
+  const std::map<CellKey, const Cell*> index = indexByPosition(b);
   for (const Cell& cell : a) {
-    const auto match = std::find_if(b.begin(), b.end(), [&](const Cell& other) {
-      return other.width == cell.width && contains(cell, other);
-    });
-    CHUI_REQUIRE(match != b.end());
+    const auto found = index.find(keyOf(cell.center, cell.width));
+    CHUI_REQUIRE(found != index.end());
+    const Cell* match = found->second;
     scale = std::max(scale, norm(cell.velocity));
     worst = std::max(worst, norm({cell.velocity[0] - match->velocity[0], cell.velocity[1] - match->velocity[1],
                                   cell.velocity[2] - match->velocity[2]}));
@@ -340,7 +367,8 @@ void runCase(bool mhd, bool b_refined, int rank, int world_size, const std::file
     CHUI_REQUIRE(history[i].size() == patches * cellsPerPatch());
   }
   if (b_refined) {
-    for (const std::uint64_t id : idsOf(history.front())) CHUI_REQUIRE(!idsOf(history.back()).contains(id));
+    const std::set<std::uint64_t> last = idsOf(history.back());
+    for (const std::uint64_t id : idsOf(history.front())) CHUI_REQUIRE(!last.contains(id));
   }
   std::map<std::uint64_t, std::size_t> per_rank;
   for (const Cell& cell : history[k_interval - 1U]) ++per_rank[cell.rank];
@@ -359,6 +387,7 @@ void runCase(bool mhd, bool b_refined, int rank, int world_size, const std::file
     const double residual = kickResidual(history[n], history[n + 1U]);
     if (rank == 0) std::printf("%s np=%d step %zu->%zu kick residual %.3e\n", name.c_str(), world_size, n + 1U,
                                n + 2U, residual);
+    std::fflush(stdout);
     CHUI_REQUIRE(residual < 1.0e-4);
   }
 
@@ -366,7 +395,8 @@ void runCase(bool mhd, bool b_refined, int rank, int world_size, const std::file
   // retired ID is not issued again.
   for (std::size_t i = 1; i < history.size(); ++i) {
     const std::set<std::uint64_t> previous = idsOf(history[i - 1U]);
-    for (const std::uint64_t id : idsOf(history[i])) CHUI_REQUIRE(previous.contains(id) || id > *previous.rbegin());
+    const std::set<std::uint64_t> current = idsOf(history[i]);
+    for (const std::uint64_t id : current) CHUI_REQUIRE(previous.contains(id) || id > *previous.rbegin());
   }
 
   // Resume from the checkpoint written right after the split. A magnetized step
