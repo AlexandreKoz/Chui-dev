@@ -25,8 +25,10 @@
 //   * Capacity: at most `max_segments` segments per ray; reaching the limit
 //     throws (bounded memory; never truncates silently).
 // MPI: each rank builds the geometry of its locally owned leaves (owner_rank
-// filter) and traces with traceOwnedRay, which skips the parts of the ray that
-// other ranks own. The ray owner orders all ranks' segments with
+// filter) and traces with traceOwnedRay. It uses no probe step: every entry and
+// exit is an exact face distance, so even a piece far shorter than the nudge of
+// traceStraightRay (a ray passing next to an edge) has exactly one owner, and
+// parts of the ray that other ranks own produce no segment. The ray owner orders all ranks' segments with
 // mergeRankSegments and verifies with requireContiguousSegments that they tile
 // the whole ray (no overlap, no gap) before any ordered transfer.
 
@@ -93,13 +95,13 @@ class LeafGeometry {
   [[nodiscard]] std::vector<RaySegment> traceStraightRay(const std::array<double, 3>& start,
                                                          const std::array<double, 3>& unit_direction,
                                                          double max_length, std::size_t max_segments) const;
-  // As traceStraightRay, but this geometry may cover only part of the domain:
-  // parts of the ray outside its leaves produce no segment (s still advances).
-  // `probe_cell_width` is the finest cell width of the WHOLE tiling, so face
-  // ties resolve the same way for every partition.
+  // Exact segments inside this geometry's leaves, which may cover only part of
+  // the domain; in increasing s. Pieces shorter than 1e-13 max_length are
+  // dropped. Unlike traceStraightRay, a piece shorter than the probe nudge is
+  // reported in its own cell, not folded into the next one.
   [[nodiscard]] std::vector<RaySegment> traceOwnedRay(const std::array<double, 3>& start,
                                                       const std::array<double, 3>& unit_direction, double max_length,
-                                                      std::size_t max_segments, double probe_cell_width) const;
+                                                      std::size_t max_segments) const;
   [[nodiscard]] std::size_t leafCount() const noexcept { return m_leaves.size(); }
   [[nodiscard]] std::size_t cellCount() const noexcept { return m_cell_count; }
   [[nodiscard]] const LeafPatch& leaf(std::size_t i) const { return m_leaves.at(i); }
@@ -115,14 +117,15 @@ class LeafGeometry {
 
  private:
   [[nodiscard]] std::size_t bucketOf(const std::array<double, 3>& p) const noexcept;
-  [[nodiscard]] std::vector<RaySegment> trace(const std::array<double, 3>& start, const std::array<double, 3>& d,
-                                              double max_length, std::size_t max_segments, double probe_cell_width,
-                                              bool skip_uncovered) const;
-  // Distance from `pos` to the next owned leaf or bucket face along d, never
-  // below `min_progress`.
-  [[nodiscard]] double uncoveredStep(const std::array<double, 3>& pos, const std::array<double, 3>& probe,
-                                     const std::array<double, 3>& d, double nudge,
-                                     double min_progress) const noexcept;
+  // Leaves listed in any bucket the ray piece [s_begin, s_end] of one periodic image crosses.
+  [[nodiscard]] std::vector<std::uint32_t> leavesAlong(const std::array<double, 3>& origin,
+                                                       const std::array<double, 3>& d,
+                                                       const std::array<bool, 3>& parallel, double s_begin,
+                                                       double s_end) const;
+  // Appends the cell segments of that piece inside leaf `l`.
+  void traceLeaf(std::uint32_t l, const std::array<double, 3>& origin, const std::array<double, 3>& d,
+                 const std::array<bool, 3>& parallel, double s_begin, double s_end, double shortest,
+                 std::size_t max_segments, std::vector<RaySegment>& segments) const;
   std::vector<LeafPatch> m_leaves;
   std::array<double, 3> m_origin{};
   std::array<double, 3> m_extent{};

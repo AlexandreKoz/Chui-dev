@@ -40,9 +40,7 @@ benchmark authored as test source. Reference status vocabulary:
   Newtonian TreePM evolves no relativistic perturbations. No Einstein–Boltzmann evolution.
 * **Single authority.** `cosmologyBackgroundConfigFromSimulation` is the only config→background path;
   the three base construction sites (`config.cpp` integration authority, `time_coordinator.cpp`
-  cosmology dt, `reference_workflow.cpp` runtime) were switched to it. Inherited exception recorded in
-  the ledger: `StellarEvolutionBookkeeper::evaluateStarAgeYears(a_f, a)` overload builds a default
-  background (pre-existing; not used by the RT stellar provider of this pass).
+  cosmology dt, `reference_workflow.cpp` runtime) were switched to it.
 * **Benchmarks (test source `unit_cosmological_background`, NOT_RUN).** EXT-N01-T01 FD limits and
   table-vs-quadrature 1e-9; EXT-S01-T01 Ω_γh² = 2.4728e-5 and n_γ = 410.7 cm⁻³ at 2.7255 K
   (**recalled lead** values, 2e-4/1e-3 tolerances); EXT-N01-T02 massless/NR limits from the number
