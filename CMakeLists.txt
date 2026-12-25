@@ -2014,6 +2014,18 @@ if(COSMOSIM_ENABLE_TESTS)
           LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
       endforeach()
     endforeach()
+    # Recursive AMR subcycling with a rank that holds no gas.
+    add_executable(test_integration_amr_subcycling_empty_rank_mpi tests/integration/test_amr_subcycling_empty_rank_mpi.cpp)
+    target_link_libraries(test_integration_amr_subcycling_empty_rank_mpi PRIVATE cosmosim_all)
+    foreach(chui_empty_np IN ITEMS 2 4)
+      set(chui_empty_test integration_amr_subcycling_empty_rank_mpi_np${chui_empty_np})
+      add_test(
+        NAME ${chui_empty_test}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_empty_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_subcycling_empty_rank_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(${chui_empty_test} PROPERTIES
+        LABELS "integration;runtime_truth;amr;mpi" RUN_SERIAL TRUE TIMEOUT 300)
+    endforeach()
     # Comoving AMR reflux across ranks, and a retried global step at a != 1.
     add_executable(test_integration_comoving_amr_reflux_mpi tests/integration/test_comoving_amr_reflux_mpi.cpp)
     target_link_libraries(test_integration_comoving_amr_reflux_mpi PRIVATE cosmosim_all)

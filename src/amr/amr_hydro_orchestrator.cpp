@@ -3795,7 +3795,7 @@ ProductionAmrHydroDiagnostics advanceProductionAmrHydroRecursiveImpl(
   std::vector<std::vector<std::uint32_t>> rows_by_level;
   std::vector<std::uint32_t> ratio_to_next;
   try {
-  descriptors = buildProductionAmrPatchDescriptors(state);
+  if (!empty_rank) descriptors = buildProductionAmrPatchDescriptors(state);
   requireCapacity(descriptors, state.patches.size());
   levels.reserve(level_count);
   requireCapacity(levels, level_count);
