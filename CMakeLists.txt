@@ -1578,6 +1578,29 @@ if(COSMOSIM_ENABLE_TESTS)
       TIMEOUT 1800 LABELS "mhd;integration")
   endforeach()
 
+  add_executable(test_unit_mhd_energy_closure tests/unit/mhd/test_mhd_energy_closure.cpp)
+  target_link_libraries(test_unit_mhd_energy_closure PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_energy_closure COMMAND test_unit_mhd_energy_closure)
+  set_tests_properties(unit_mhd_energy_closure PROPERTIES LABELS "mhd;unit")
+
+  add_executable(test_unit_mhd_tiled_edge_consistency
+    tests/unit/mhd/test_mhd_tiled_edge_consistency.cpp)
+  target_link_libraries(test_unit_mhd_tiled_edge_consistency PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_tiled_edge_consistency COMMAND test_unit_mhd_tiled_edge_consistency)
+  set_tests_properties(unit_mhd_tiled_edge_consistency PROPERTIES LABELS "mhd;unit")
+
+  add_executable(test_unit_mhd_boundary_energy_budget
+    tests/unit/mhd/test_mhd_boundary_energy_budget.cpp)
+  target_link_libraries(test_unit_mhd_boundary_energy_budget PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_boundary_energy_budget COMMAND test_unit_mhd_boundary_energy_budget)
+  set_tests_properties(unit_mhd_boundary_energy_budget PROPERTIES LABELS "mhd;unit")
+
+  add_executable(test_unit_mhd_expanding_energy_budget
+    tests/unit/mhd/test_mhd_expanding_energy_budget.cpp)
+  target_link_libraries(test_unit_mhd_expanding_energy_budget PRIVATE cosmosim_mhd)
+  add_test(NAME unit_mhd_expanding_energy_budget COMMAND test_unit_mhd_expanding_energy_budget)
+  set_tests_properties(unit_mhd_expanding_energy_budget PROPERTIES LABELS "mhd;unit")
+
   add_executable(test_integration_mhd_amr_mpi_restarts
     tests/integration/test_mhd_amr_mpi_restarts.cpp)
   target_link_libraries(test_integration_mhd_amr_mpi_restarts PRIVATE
@@ -1885,7 +1908,7 @@ if(COSMOSIM_ENABLE_TESTS)
 
   # CHUI-RT-BH-AGN-REF-v1 pass-01 verification sources (written, NOT RUN).
   # CHUI-EXT-PHYS-REF-v1 unit/reference test sources (NOT RUN in source-only pass 01).
-  foreach(cosmosim_ext_phys_unit IN ITEMS cosmological_background spectral_data neutrino_methods lightcone_geometry rhd_reference_backends cosmic_ray_transport observables_kernels instrument_rime extended_physics_config radiation_regrid_remap)
+  foreach(cosmosim_ext_phys_unit IN ITEMS cosmological_background spectral_data neutrino_methods lightcone_geometry rhd_reference_backends cosmic_ray_transport observables_kernels instrument_rime extended_physics_config radiation_regrid_remap radiation_remainder)
     add_executable(test_unit_${cosmosim_ext_phys_unit} tests/unit/test_${cosmosim_ext_phys_unit}.cpp)
     target_link_libraries(test_unit_${cosmosim_ext_phys_unit} PRIVATE cosmosim_all)
     target_compile_definitions(test_unit_${cosmosim_ext_phys_unit} PRIVATE COSMOSIM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

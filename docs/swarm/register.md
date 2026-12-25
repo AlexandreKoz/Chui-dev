@@ -68,6 +68,12 @@ Residual defects and passes from `mhd_completion_audit_20261223.md`.
 | `MHD-F3` | Non-ideal energy closure | B5 | partial | yes | partial | no | no |
 | `MHD-F8` | Whole-step retry | A2 | partial | partial | no | no | no |
 
+**Order B5 (PRs #189 and #192).** `MHD-F2` and `MHD-F3` stay partial.
+
+- `MHD-N06` was left out of B5 and moves to B7, by the owner's choice on 25 December 2026. The MHD stepper has no
+  forcing interface, so B7 needs one, or another way to force a manufactured solution.
+- Open under `MHD-F3`: the gravity and cooling work terms of the energy budget.
+
 ## MHD general, ideal and non-ideal gates (27)
 
 All are `NOT_QUALIFIED` in the audit (section 7.1). `Tested` repeats its partial or incomplete verdict.

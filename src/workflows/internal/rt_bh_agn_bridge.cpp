@@ -482,6 +482,12 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
     std::optional<core::RadiationMomentSoa> staged_radiation;  // E02: published by move after agreement
     core::MemoryReservation staged_radiation_reservation;
     std::uint64_t staged_baseline_before = 0U;
+    // Photochemistry remainder of an already initialized state that holds none
+    // (version 1 checkpoint): admitted and staged like the moments.
+    core::AlignedVector<double> staged_remainder;
+    core::MemoryReservation remainder_reservation;
+    const bool photochemistry =
+        m_radiation->settings().coupling_model == radiation::RadiationCouplingModel::kPhotoionization;
     try {
       // A05-07: allocation keys on the RT identity, not on local emptiness: a
       // zero-work rank is initialized once (metadata, zero records) and keeps
@@ -499,7 +505,11 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
           const std::uint64_t values = core::checkedMemoryBytesMultiply(
               cells, m_radiation->settings().spectrum.groupCount(), "RT values");
           const std::uint64_t bytes = core::checkedMemoryBytesAdd(
-              core::checkedMemoryBytesMultiply(values, 4U * sizeof(double), "RT moments"),
+              core::checkedMemoryBytesAdd(
+                  core::checkedMemoryBytesMultiply(values, 4U * sizeof(double), "RT moments"),
+                  core::checkedMemoryBytesMultiply(photochemistry ? cells : 0U,
+                      core::RadiationMomentSoa::k_species_remainder_count * sizeof(double), "RT species remainder"),
+                  "RT canonical state"),
               core::checkedMemoryBytesMultiply(state.patches.size(), sizeof(core::RadiationPatchRecord), "RT records"),
               "RT canonical state");
           staged_baseline_before = m_governor->snapshot().baseline_owned_bytes;
@@ -510,6 +520,11 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
         staged_radiation = radiation::buildRadiationState(state, m_radiation->settings().spectrum,
                                                           m_config.physics.rt.c_fraction, in.scale_factor_begin, rank);
         staged_radiation->speed_of_light_code = m_radiation->settings().coupling.c_code;  // A05-08 cone mirror
+        if (photochemistry) {
+          staged_radiation->species_remainder_mass_code.assign(
+              staged_radiation->energy_density_comoving.size() / staged_radiation->group_count *
+                  core::RadiationMomentSoa::k_species_remainder_count, 0.0);
+        }
         if (staged_radiation->spectral_definition_sha256 != m_radiation->settings().spectrum.sha256) {
           throw std::runtime_error("staged spectral definition hash differs from the configured RT spectrum");
         }
@@ -527,6 +542,19 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
             state.radiation.speed_of_light_code != m_radiation->settings().coupling.c_code) {
           throw std::runtime_error("stored RT speed of light mirror differs from the configured c (refused; "
                                    "never silently re-scaled)");
+        }
+        if (photochemistry && state.radiation.species_remainder_mass_code.empty() &&
+            !state.radiation.energy_density_comoving.empty()) {
+          const std::size_t count = state.radiation.energy_density_comoving.size() / state.radiation.group_count *
+              core::RadiationMomentSoa::k_species_remainder_count;
+          if (m_governor != nullptr) {
+            staged_baseline_before = m_governor->snapshot().baseline_owned_bytes;
+            remainder_reservation = m_governor->reserve(core::MemoryClass::kCanonicalPersistent,
+                core::checkedMemoryBytesMultiply(count, sizeof(double), "RT species remainder"),
+                "radiation.species_remainder");
+            remainder_reservation.commit();
+          }
+          staged_remainder.assign(count, 0.0);
         }
       }
       rin.dt_proper_code = dt_proper;
@@ -552,12 +580,25 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
                 static_cast<std::uint64_t>(state.radiation.energy_density_comoving.capacity()) +
                     state.radiation.flux_x_comoving.capacity() + state.radiation.flux_y_comoving.capacity() +
                     state.radiation.flux_z_comoving.capacity(),
-                sizeof(double), "RT moments"),
+                sizeof(double), "RT moments") +
+                core::checkedMemoryBytesMultiply(state.radiation.species_remainder_mass_code.capacity(),
+                                                 sizeof(double), "RT species remainder"),
             core::checkedMemoryBytesMultiply(state.radiation.patches.capacity(), sizeof(core::RadiationPatchRecord),
                                              "RT records"),
             "RT canonical state");
         staged_radiation_reservation.reconcileBaselineOwnedAndRelease(
             core::checkedMemoryBytesAdd(staged_baseline_before, owned, "RT baseline"));
+      }
+    }
+
+    if (!staged_remainder.empty()) {
+      state.radiation.species_remainder_mass_code = std::move(staged_remainder);
+      if (remainder_reservation.valid()) {
+        remainder_reservation.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(
+            staged_baseline_before,
+            core::checkedMemoryBytesMultiply(state.radiation.species_remainder_mass_code.capacity(), sizeof(double),
+                                             "RT species remainder"),
+            "RT baseline"));
       }
     }
 

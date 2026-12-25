@@ -41,6 +41,8 @@ struct AmrPatchInboundShape {
   std::array<std::uint16_t, 3> cell_dims{};
   bool has_magnetic_faces = false;
   bool has_radiation = false;
+  // Radiation payload carries a non-empty photochemistry remainder.
+  bool has_species_remainder = false;
   // Number of inbound cells carrying an explicit adaptive-sparse composition
   // row (capacity admitted before the cells arrive; 0 for dense layouts).
   std::uint32_t explicit_sparse_rows = 0U;

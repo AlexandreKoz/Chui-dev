@@ -174,6 +174,14 @@ void addRadiation(core::SimulationState& state, const Shape& shape, const std::a
     r.flux_y_comoving[v] = -1.0e-4 * static_cast<double>(v % 5U);
     r.flux_z_comoving[v] = 1.0e-5 * static_cast<double>(v % 3U);
   }
+  // The photochemistry remainder moves with its cell; the unmagnetized cases
+  // keep it empty (zero).
+  if (shape.magnetized) {
+    r.species_remainder_mass_code.resize(offset / r.group_count * 5U);
+    for (std::uint64_t v = 0U; v < r.species_remainder_mass_code.size(); ++v) {
+      r.species_remainder_mass_code[v] = 1.0e-24 * static_cast<double>(v % 1009U);
+    }
+  }
 }
 
 // Rank 0 holds everything; peers hold nothing but the same layout.
@@ -489,6 +497,11 @@ Words serialize(const Fixture& f, int rank, bool& ownership_ok) {
       put(v, r.flux_x_comoving.at(i));
       put(v, r.flux_y_comoving.at(i));
       put(v, r.flux_z_comoving.at(i));
+    }
+    const std::uint64_t cells = count / r.group_count;
+    for (std::uint64_t i = 0U; i < cells * 5U; ++i) {
+      put(v, r.species_remainder_mass_code.empty()
+                 ? 0.0 : r.species_remainder_mass_code.at(r.speciesRemainderOffset(entry) + i));
     }
     record(9U, entry.patch_id, v);
   }
