@@ -1,9 +1,11 @@
-## 2026-12-25 — empty-rank subcycling and composition communication cap (OPEN)
+## 2026-12-25 — empty ranks, periodic subcycling and composition communication cap, PRs #197, #201 (MERGED; items OPEN)
 
-- **OPEN (fix assigned, branch `swarm/empty-rank-subcycling`).** Subcycled AMR fails when a rank holds no gas
-  (`src/amr/amr_hydro_orchestrator.cpp:3798`).
-- **OPEN (being looked at in the composition memory proposal).** An MHD run with composition on 4 ranks stops at the
-  default 64 MiB communication limit. The limit is unchanged.
+- **FIXED (#197, #201).** Subcycled AMR and predictive (stellar forecast) refinement failed on a rank without gas, and
+  subcycling failed in a periodic box when one rank held both a coarse and a fine patch.
+- **LIMIT (#201).** A caller that sets `remote_patches_cover_swept_levels_only` must check periodic tiling itself.
+- **OPEN (tests).** `integration_amr_regrid_kick_mhd` was not run on 2 or 4 ranks for #201.
+- **OPEN.** An MHD run with composition on 4 ranks stops at the default 64 MiB communication limit. The owner chose
+  that only MHD and composition traffic counts against the MHD communication budget; not yet implemented.
 
 ## 2026-12-25 — gas step retry, regrid kicks and mixed ISM ghosts, PRs #177, #187, #188 (MERGED; items OPEN)
 
@@ -12,8 +14,11 @@
 - **ADDED (#187).** Rung-zero gas steps retry after a numerical rejection (`BAR-B02`, `MHD-F8`), tested on 1, 2 and 4
   ranks.
 - **FIXED (#188).** A ghost over donors with different ISM tags averages donor pressures (`BAR-B03`).
-- **OPEN (untested, #187 review).** Retry with black holes, AGN, radiative transfer, tracers, cooling or runtime
-  rebalancing; a retry over composition tiles; a governor refusal of the rollback memory.
+- **FIXED (#202).** After a rebalance, a retried step could stop with "TreePM long-range reuse requested without a
+  compatible PM field on every rank". Rollback now rebuilds the mesh.
+- **OPEN (tests, #187 and #202).** Black hole, AGN, radiative transfer, tracer and cooling retries passed small
+  uncommitted probes (no tracer particles, module sidecars not compared) and have no test in the suite. A retry over
+  composition tiles and a governor refusal of the rollback memory are untested.
 - **OPEN (#187).** A rejection still stops the run with `treepm_pm_reuse_policy = stale_within_cadence`.
 - **OPEN (#177 review).** With a fixed timestep above the run's gravity limit, results differ between rank counts by up
   to about 1e-4 (velocity). Cause not established.
@@ -26,33 +31,67 @@
 
 - **ADDED.** MHD kernels run on patch tiles when the whole-patch plan exceeds MP02 (`MHD-21A`).
 - **OPEN.** Composition-transport buffers (about 436 B/cell at peak, measured in review) are not counted in the 512 B
-  per active cell check. They do not fit under it and need their own memory contract. The limit is unchanged.
+  per active cell check. They do not fit under it. The limit is unchanged. The owner chose a separate counted limit for
+  composition transport (25 December 2026); not yet implemented.
 - **OPEN.** `table` + composition on several ranks is still refused (`MHD-21B`).
 - **OPEN (tests).** Tiling with walls, open sides or several patches has no committed test. Tiled runs can count a
   fallback twice and over-count coefficient evaluations.
 - **OPEN (docs).** `docs/configuration.md` still says composition MHD is refused for lack of tiled execution; the new
   public fields in `mhd_level_stepper.hpp` have no documentation.
 
-## 2026-12-25 — AMR patch row order assumed x-fastest, PRs #186, #190 (FIXED in part; OPEN)
+## 2026-12-25 — AMR patch row order assumed x-fastest, PRs #186, #190, #194, #199, #200 (FIXED; items OPEN)
 
-- **FIXED.** Ghost exchange between ranks, metal/SGS diffusion, the time-step velocity gradient (#186) and sightline
-  ray geometry (#190) locate cells by their centres. Results change for patches not stored x-fastest.
-- **OPEN.** `src/radiation/radiation_runtime.cpp` still assumes x-fastest rows (PR #194, not merged). The MHD bridge and
-  temporal history are not audited.
+- **FIXED.** Ghost exchange between ranks, metal/SGS diffusion, the time-step velocity gradient (#186), sightline ray
+  geometry (#190), coupled radiation (#194), the magnetized refinement admissibility check and migration of temporal
+  history (#200) locate cells by position. Results change for patches not stored x-fastest. #199 corrects a test
+  fixture that #194 broke.
+- **Affected past runs.** Gas runs from an initial-condition file that is not x-fastest, on 2 or more ranks or with
+  metal diffusion; also their sightline observables and coupled radiation.
+- **OPEN (not run).** The MHD composition path was only read with z-fastest rows. Grey thermal radiation has no
+  row-order test.
 - **OPEN (minor, #186 review).** The time step builds two row maps over all cells outside the memory governor.
 
-## 2026-12-25 — findings on the integration branch not fixed by a merged PR (OPEN)
+## 2026-12-25 — reflux, gas particle mirrors and open-boundary composition, PRs #193, #195, #203 (MERGED; items OPEN)
 
-- **OPEN (fix in review, PR #193).** AMR reflux ignores the scale factor, so mass, momentum, energy and metals are not
-  conserved at `a != 1`. It also stops composition runs with "accepted gas mass of row N exceeds the transported
-  element+dust mass" in a cosmological probe.
-- **OPEN (fix under way, PR #195).** A gas parent particle on a different rank from its cell keeps its old mass and
-  velocity after rebalancing or a split startup. Gas state and gravity are not affected; restarts and diagnostics that
-  read gas particles are.
-- **OPEN (not investigated).** With a full-physics deck and rebalancing off, 1 and 2 ranks end with slightly different
-  gas and star mass (about 1e-6 and 6e-4 relative). Hydro only matches.
-- **OPEN (cause not established).** The generated-IC hybrid chemistry deck fails with the same composition mass message
-  (PR #173); not shown to be the reflux defect.
+- **FIXED (#193).** AMR reflux ignored the scale factor, so mass, momentum, energy and metals were not conserved at
+  `a != 1`. Rerun past cosmological and zoom runs with gas and refinement. A checkpoint from an older build with an
+  incomplete pending register at `a != 1` holds fluxes without the `1/a`.
+- **OPEN (#193).** MHD and radiation reflux at `a != 1` were read, not run. The workflow retry test has no pending
+  register at the rejection point.
+- **FIXED (#195).** A gas parent particle on another rank from its cell kept its old mass and velocity. It is
+  reconciled after the closing gravity kick; values inside a step can still be old.
+- **OPEN (minor, #195 review).** A gas-free multi-rank run reserves 96 B per particle at each closing kick.
+- **FIXED (#203).** Open boundaries took inflow composition and SGS energy from the opposite face of the patch. Past
+  runs with an open hydro boundary, transported composition and inflow are affected, including the
+  `isolated_galaxy_part2`, `part3`, `final` and `isolated_galaxy_hi_cube_rime` decks.
+- **OPEN (#203).** The MHD composition path was not checked, and no run used the SGS energy lane.
+- **OPEN.** With stellar evolution on, a round-off-size change (rank count, or tree opening angle on one rank) grows to
+  differences of 34 to 47 percent in velocity and different star particles by step 5 of a 512-cell test. The discrete
+  choice that amplifies it is not identified.
+- **OPEN (cause not established).** The generated-IC hybrid chemistry deck fails with "accepted gas mass of row N
+  exceeds the transported element+dust mass" (PR #173).
+
+## 2026-12-25 — MHD energy budget and prolongation, PRs #189, #191, #192 (MERGED; items OPEN)
+
+- **FIXED (#189).** `joule_heating_integral` and `hall_work_integral` were stage sums instead of time integrals and
+  counted conducting-wall edges. Evolution was not affected.
+- **FIXED (#191).** Anisotropic ratio-2 prolongation weights the interior cross terms by squared cell widths
+  (Tóth–Roe). This supersedes the decision-log statement that Tóth–Roe equivalence is not claimed.
+- **OPEN (`MHD-F3`).** Gravity and cooling work terms of the energy budget. The expanding-box test converges at second
+  order and is not a 1e-9 closure.
+- **OPEN (`MHD-N06`).** Moved to B7; the stepper has no forcing interface.
+- **OPEN (`MHD-F1`).** Mixed refine and coarsen is untested; a linear field picks up a false current at patch edges
+  when the parent patch is given alone.
+
+## 2026-12-25 — cosmological initial conditions and example decks, PR #198 (MERGED; items OPEN)
+
+- **ADDED.** `tools/monofonic/make_cosmo_ics.py` and `a_begin` for seven periodic cosmological gas decks.
+- **OPEN.** `cosmo_cube` and `cube_effective_multiphase` stop at step 2 in cooling; `cube_mhd_ref_v01` stops with
+  `MHD_NONPOSITIVE_STATE`; both `final` cube decks stop at start (unhandled `UvBackgroundModel` value); hydrogen rates
+  become NaN above about 5e6 K. The owner chose dual energy at 1e-2 on the non-MHD gas decks and no UV heating in the
+  star-formation table with a UV table file; neither is merged.
+- **OPEN (cause not established).** With physics sources on, the gas heats 17 to 20 times in the first step.
+- **OPEN.** Zoom and isolated decks are outside monofonIC's scope; the final decks also need the SSP yield table.
 
 ## 2026-12-25 — photochemistry and radiation ledgers, PRs #175, #181, #182 (MERGED; items OPEN)
 
@@ -81,8 +120,8 @@
   each interval and must not be summed.
 - **OPEN (#185).** No test with gas split across ranks or a restart of a refined support; a source with no pending
   budget drops its request; the memory reservation omits the all-gather receive buffer; balance buffers compare every
-  patch pair. By reading, the stellar predictive refinement path has the same empty-rank defect as the one fixed
-  (untested). `docs/output_schema.md` does not say that every source with a pending budget writes a row.
+  patch pair. The stellar predictive refinement path had the same empty-rank defect (fixed by #201).
+  `docs/output_schema.md` does not say that every source with a pending budget writes a row.
 
 ## 2026-12-25 — distributed sightlines and cosmology inputs, PRs #172, #173, #179, #183, #190 (MERGED; items OPEN)
 

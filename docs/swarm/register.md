@@ -1,8 +1,8 @@
 # Requirement register
 
 One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
-It was not re-derived from the code, except where noted. Rows touched by pull requests merged up to #184
-(`swarm/integration` at `7e87b8b`) are updated from those pull requests and their reviews; see
+It was not re-derived from the code, except where noted. Rows touched by pull requests merged up to #203
+(`swarm/integration` at `a53bf9e`) are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -42,9 +42,9 @@ From `bar_baryonic_audit_20261223.md` section 3. The plan places orders by findi
 | `BAR-F02` | Winds and pre-supernova (wind table) | A11 | partial | yes | not mapped | no | no |
 | `BAR-D01` | Elements, dust and diffusion | A3, A7 | partial | yes | partial | no | no |
 | `BAR-A01` | Automatic AMR (`B01`) | A1 | yes | partial | partial | no | no |
-| `BAR-A02` | Recursive AMR | A2 | yes | yes | not mapped | no | no |
+| `BAR-A02` | Recursive AMR | A2 | yes | yes | partial | no | no |
 | `BAR-A03` | Physics-aware refinement indicators | A1, A11 | yes | yes | not mapped | no | no |
-| `BAR-A04` | Predictive and cost-aware AMR (`B07`) | A7 | yes | yes | not mapped | no | no |
+| `BAR-A04` | Predictive and cost-aware AMR (`B07`) | A7 | yes | yes | partial | no | no |
 | `BAR-G01` | TreePM and KDK | A1, A2, A11 | yes | yes | partial | no | no |
 | `BAR-T01` | Time authority (`B02`) | A2 | yes | partial | partial | no | no |
 | `BAR-T02` | Multirate stepping | A1, A2 | yes | partial | not mapped | no | no |
@@ -258,7 +258,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `7e87b8b` (#184). "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `a53bf9e` (#203). "Accepted" is the verdict of a separate review thread on
 the merged change. Open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 A row not listed here was not changed. No row is source complete.
 
@@ -280,6 +280,16 @@ A row not listed here was not changed. No row is source complete.
 | #187 | A2 | accepted | `BAR-S01`, `T01` (`B02`); `MHD-F8`, `C20-03` | Rung-zero gas steps retry on 1, 2 and 4 ranks |
 | #188 | A5 | accepted | `BAR-H02`, `I01` | Mixed ISM ghosts average donor pressures (`B03`, owner's choice) |
 | #184 | none | accepted | `EXP-R02-a`, `RBA-K13` | Faint light is no longer refused: a per-cell species remainder is kept, restarted and migrated |
+| #194, #199 | none | accepted | `RBA-K11`, `K18` | Coupled radiation places gas rows by cell centre; an RMHD test fixture it broke is corrected |
+| #189, #192 | B5 | accepted | `MHD-F2`, `F3` | Heating diagnostic corrected; energy budget tests. Both rows stay partial |
+| #193 | none | accepted | `BAR-A02` | AMR reflux divides by the scale factor; tested on 1, 2 and 4 ranks |
+| #197, #201 | none | accepted | `BAR-A02`, `A04` | Subcycling and predictive refinement work with an empty rank and in periodic boxes with mixed levels |
+| #198 | none | accepted | `EXP-I05` | monofonIC initial conditions for seven decks; not all of them run |
+| #200 | none | accepted | `MHD-F1` | Magnetized refinement check and patch migration place cells by position |
+| #191 | B4 | accepted | `MHD-F1` | Anisotropic interior prolongation weighted by squared widths. F1 stays partial |
+| #195 | none | accepted | `BAR-G01` | Gas parent particles match their cells across ranks at step end |
+| #202 | A2 follow-up | accepted | `MHD-F8`, `BAR-T01` | A retried step rebuilds the long-range mesh |
+| #203 | none | accepted | `BAR-D01` | Open boundaries take inflow composition from the edge cell |
 
 ### Full suite evidence
 
@@ -291,5 +301,7 @@ A row not listed here was not changed. No row is source complete.
 | `136407e` | #172, #171 | 480 passed, 1 skipped, 0 failed |
 | `a772b11` | #175, #176, #179 | 480 passed, 1 skipped, 0 failed |
 | `8d8fb5f` | #180, #174, #181 | 480 passed, 1 skipped, 0 failed |
+| `6cf6ba6` | #177, #182, #173, #178, #185, #183, #186 | 500 passed, 0 skipped, 0 failed |
 
-No completed full run covers #177, #182, #173, #178, #185, #183, #186, #187, #188, #190 or #184.
+No completed full run covers anything merged after `6cf6ba6`: #187, #188, #190, #184, #194, #189, #192, #193, #197,
+#201, #199, #200, #191, #195, #198, #202 and #203. A run on a newer tip was started on 25 December 2026.
