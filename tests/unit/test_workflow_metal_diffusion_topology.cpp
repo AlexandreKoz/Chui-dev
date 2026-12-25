@@ -234,10 +234,42 @@ void testRemoteNeighbourCreatesOneRemoteFace() {
   assert(saw_direct && saw_wrap);
 }
 
+// Dense rows may be stored in any order; faces must join geometric neighbours.
+void testFacesFollowCellGeometryNotRowOrder() {
+  cosmosim::core::SimulationState state;
+  state.resizeCells(8U);
+  state.resizePatches(1U);
+  setPatch(state, 0U, 0U, 8U, 2U, 2U, 2U, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0);
+  std::uint32_t row = 0U;
+  for (std::uint32_t i = 0U; i < 2U; ++i) {
+    for (std::uint32_t j = 0U; j < 2U; ++j) {
+      for (std::uint32_t k = 0U; k < 2U; ++k, ++row) {  // z-fastest rows
+        state.cells.center_x_comoving[row] = 0.5 + static_cast<double>(i);
+        state.cells.center_y_comoving[row] = 0.5 + static_cast<double>(j);
+        state.cells.center_z_comoving[row] = 0.5 + static_cast<double>(k);
+      }
+    }
+  }
+  const std::vector<std::uint8_t> owned_leaf(8U, 1U);
+  const auto topology = cosmosim::workflows::internal::buildMetalDiffusionTopology(
+      state, owned_leaf, 0U, 1.0, cosmosim::core::BoundaryCondition::kOpen);
+  assert(topology.faces.size() == 12U);
+  for (const auto& face : topology.faces) {
+    const double delta[3] = {
+        state.cells.center_x_comoving[face.right_cell] - state.cells.center_x_comoving[face.left_cell],
+        state.cells.center_y_comoving[face.right_cell] - state.cells.center_y_comoving[face.left_cell],
+        state.cells.center_z_comoving[face.right_cell] - state.cells.center_z_comoving[face.left_cell]};
+    for (std::uint8_t axis = 0U; axis < 3U; ++axis) {
+      assert(delta[axis] == (axis == face.axis ? 1.0 : 0.0));
+    }
+  }
+}
+
 }  // namespace
 
 
 int main() {
+  testFacesFollowCellGeometryNotRowOrder();
   testSameLevelPatchBoundaryTransfersConservatively();
   testCoarseFineOverlapSplitsFaceArea();
   testPeriodicWrapIsARealDiffusionInterface();

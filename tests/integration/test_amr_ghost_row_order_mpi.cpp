@@ -20,6 +20,8 @@
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
 
 #if COSMOSIM_ENABLE_MPI
 #include <mpi.h>
@@ -140,6 +142,23 @@ core::SimulationState makeState(int world_size) {
   return state;
 }
 
+// Hydrogen, helium and oxygen lanes consistent with each cell's metal mass.
+void addComposition(core::SimulationState& state, const core::SimulationConfig& config) {
+  namespace ph = cosmosim::physics;
+  const ph::CompositionLayout layout =
+      ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(config.physics));
+  ph::enableGasComposition(state, layout, {});
+  auto& sidecar = state.gas_composition;
+  for (std::uint32_t row = 0U; row < k_cells; ++row) {
+    for (std::size_t lane = 0U; lane < sidecar.laneCount(); ++lane) sidecar.setValue(lane, row, 0.0);
+    const double mass = state.cells.mass_code[row];
+    const double metals = state.gas_cells.metal_mass_code[row];
+    sidecar.setValue(layout.elementLane(ph::ChemicalElement::kH), row, 0.76 * (mass - metals));
+    sidecar.setValue(layout.elementLane(ph::ChemicalElement::kHe), row, 0.24 * (mass - metals));
+    sidecar.setValue(layout.elementLane(ph::ChemicalElement::kO), row, metals);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -156,10 +175,13 @@ int main(int argc, char** argv) {
   const std::filesystem::path reference_path = argv[1];
   const bool metal_diffusion = argc == 3;
 
-  const core::SimulationState initial = makeState(world_size);
+  const auto config =
+      core::loadFrozenConfigFromString(configText(world_size, metal_diffusion), "test_amr_ghost_row_order_mpi");
+  core::SimulationState initial = makeState(world_size);
+  // Multi-rank diffusion transports the element lanes, so it needs the composition sidecar.
+  if (metal_diffusion) addComposition(initial, config.config);
   auto workspace = cosmosim::test_support::createMpiSharedWorkspace("cosmosim_amr_ghost_row_order");
-  cosmosim::workflows::ReferenceWorkflowRunner runner(
-      core::loadFrozenConfigFromString(configText(world_size, metal_diffusion), "test_amr_ghost_row_order_mpi"));
+  cosmosim::workflows::ReferenceWorkflowRunner runner(config);
   const auto report = runner.run(workspace.root() / "run", cosmosim::workflows::ReferenceWorkflowOptions{
       .write_outputs = true, .initial_state_override = &initial, .max_steps_override = 2});
   const auto restart = cosmosim::io::readRestartCheckpointHdf5(report.restart_path);

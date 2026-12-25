@@ -1,5 +1,8 @@
 #include "workflows/internal/metal_diffusion_topology.hpp"
 
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
+#include "cosmosim/amr/amr_patch_indexing.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -68,6 +71,28 @@ struct NeighborAccumulator {
       [](std::uint8_t value) { return value != 0U; });
 }
 
+// Dense row of each x-fastest lattice cell of a patch. Rows may be stored in any
+// order, so each cell is located by the geometry of its centre.
+void fillPatchRowsByLatticeCell(
+    const core::SimulationState& state,
+    std::uint32_t patch_index,
+    std::vector<std::uint32_t>& row_by_lattice) {
+  const amr::PatchDescriptor patch = amr::patchDescriptorFromStateRow(state, patch_index);
+  const std::uint32_t first = state.patches.first_cell[patch_index];
+  const std::uint32_t count = state.patches.cell_count[patch_index];
+  constexpr std::uint32_t k_unset = std::numeric_limits<std::uint32_t>::max();
+  row_by_lattice.assign(count, k_unset);
+  for (std::uint32_t dense_row = first; dense_row < first + count; ++dense_row) {
+    const std::size_t lattice =
+        amr::patchLocalCellForRow(state, patch, dense_row, "metal diffusion topology").linear_index;
+    if (lattice >= row_by_lattice.size() || row_by_lattice[lattice] != k_unset) {
+      throw std::runtime_error(
+          "owned leaf diffusion patch cell centres do not cover its Cartesian lattice");
+    }
+    row_by_lattice[lattice] = dense_row;
+  }
+}
+
 }  // namespace
 
 std::uint64_t metalDiffusionTopologyConstructionBoundBytes(
@@ -100,6 +125,7 @@ std::uint64_t metalDiffusionTopologyConstructionBoundBytes(
   bytes = add(bytes, mul(add(interior, matched), sizeof(physics::MetalDiffusionFace)));        // faces
   bytes = add(bytes, mul(mul(2U, matched), sizeof(RemoteDiffusionFace)));                       // remote faces (+growth)
   bytes = add(bytes, mul(state.cells.size(), sizeof(double)));                                  // strain
+  bytes = add(bytes, mul(state.cells.size(), sizeof(std::uint32_t)));                           // lattice row map
   bytes = add(bytes, mul(matched, sizeof(PatchBoundaryFace)));                                  // boundary list
   bytes = add(bytes, mul(matched, k_map_node_bytes + 2U * sizeof(std::size_t)));                // plane map
   bytes = add(bytes, mul(matched, k_set_node_bytes));                                           // unique sets
@@ -130,6 +156,7 @@ MetalDiffusionTopologyResult buildMetalDiffusionTopology(
   MetalDiffusionTopologyResult result;
   result.strain_magnitude_code.assign(state.cells.size(), 0.0);
   std::vector<PatchBoundaryFace> patch_boundary_faces;
+  std::vector<std::uint32_t> row_by_lattice;
   {
     // Exact capacity (matches metalDiffusionTopologyConstructionBoundBytes):
     // no geometric-growth slack in the boundary list.
@@ -218,10 +245,11 @@ MetalDiffusionTopologyResult buildMetalDiffusionTopology(
       continue;
     }
 
-    const auto row = [first, nx, ny](
+    fillPatchRowsByLatticeCell(state, patch_index, row_by_lattice);
+    const auto row = [&row_by_lattice, nx, ny](
                          std::uint32_t i, std::uint32_t j,
                          std::uint32_t k) -> std::uint32_t {
-      return first + i + nx * (j + ny * k);
+      return row_by_lattice[i + nx * (j + ny * k)];
     };
     const auto addTopologyFace = [&](std::uint32_t left,
                                      std::uint32_t right,

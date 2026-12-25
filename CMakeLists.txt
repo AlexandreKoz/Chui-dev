@@ -1423,6 +1423,22 @@ if(COSMOSIM_ENABLE_TESTS)
       PROPERTIES FIXTURES_SETUP amr_ghost_row_order_reference)
     set_tests_properties(integration_amr_ghost_row_order_mpi_np2 integration_amr_ghost_row_order_mpi_np4
       PROPERTIES FIXTURES_REQUIRED amr_ghost_row_order_reference)
+    foreach(cosmosim_row_order_ranks IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_amr_metal_diffusion_row_order_mpi_np${cosmosim_row_order_ranks}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_row_order_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_ghost_row_order_mpi>
+                ${CMAKE_CURRENT_BINARY_DIR}/amr_metal_diffusion_row_order_reference.bin metal-diffusion
+                ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_amr_metal_diffusion_row_order_mpi_np${cosmosim_row_order_ranks}
+        PROPERTIES PROCESSORS ${cosmosim_row_order_ranks} TIMEOUT 300
+                   LABELS "mpi;distributed;amr;hydro;integration")
+    endforeach()
+    set_tests_properties(integration_amr_metal_diffusion_row_order_mpi_np1
+      PROPERTIES FIXTURES_SETUP amr_metal_diffusion_row_order_reference)
+    set_tests_properties(
+      integration_amr_metal_diffusion_row_order_mpi_np2 integration_amr_metal_diffusion_row_order_mpi_np4
+      PROPERTIES FIXTURES_REQUIRED amr_metal_diffusion_row_order_reference)
   endif()
 
   add_executable(test_unit_simulation_state tests/unit/test_simulation_state.cpp)
