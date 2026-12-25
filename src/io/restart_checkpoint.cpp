@@ -3838,14 +3838,16 @@ std::string restartConfigurationCompatibilityRecord(
   // A key added without changing this run: the checkpoint lacks it, the current
   // value cannot act (or is the historical behaviour) and nothing else differs.
   if (restart.payload_integrity_verified &&
-      restart.normalized_config_text.find("\nhydro_dual_energy_neighbor_eta = ") == std::string::npos &&
-      (current.config.numerics.hydro_dual_energy == core::HydroDualEnergyConfigMode::kOff ||
-       current.config.numerics.hydro_dual_energy_neighbor_eta == 0.0)) {
+      restart.normalized_config_text.find("\nhydro_dual_energy_neighbor_eta = ") == std::string::npos) {
     std::string without = current.normalized_text;
     const auto position = without.find("\nhydro_dual_energy_neighbor_eta = ");
     if (position != std::string::npos) {
       without.erase(position, without.find('\n', position + 1U) - position);
       if (without == restart.normalized_config_text) {
+        if (current.config.numerics.hydro_dual_energy != core::HydroDualEnergyConfigMode::kOff &&
+            current.config.numerics.hydro_dual_energy_neighbor_eta != 0.0) {
+          fail("checkpoint predates numerics.hydro_dual_energy_neighbor_eta; set it to 0 to resume");
+        }
         return "restart_config_compatibility_begin=inert_added_keys_v1\n"
                "added_key=numerics.hydro_dual_energy_neighbor_eta\n"
                "original_normalized_hash_hex=" + restart.normalized_config_hash_hex + "\n"

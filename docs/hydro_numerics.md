@@ -338,9 +338,12 @@ Selectable: `hydro_dual_energy = off` (reference: thermal energy is always
   must also be `>= eta2 E_max`, where `E_max` is the largest total energy
   density of the cell (after the update) and its active-face neighbours (before
   it). A slow cell among fast ones can otherwise pass the local test on
-  truncation error. The cost: shocks in gas whose bulk speed is many times the
-  velocity jump lose more of their heat (at a ratio of 30 in a 1D colliding
-  stream test with `eta = 1e-2`, 75 percent lost against 54 percent without).
+  truncation error. The cost is shock heat in fast bulk flow. The runtime
+  rebuilds `E` from the kept `e` at every step, so heat that the selection
+  rejects is gone. In a 1D colliding-stream test with `eta = 1e-2`, bulk speed
+  6 times the collision speed loses 15 percent of the shock heat (6 percent
+  with `eta2 = 0`). From a ratio of 10 all of it is lost with either setting;
+  with dual energy off it is kept.
 * **No total-energy overwrite.** The solver never modifies `E`. The runtime
   stores `e` from the selected lane value; the resulting change of the
   canonical thermal energy, `sum (rho e_sel - (E - K)) V`, is the complete
