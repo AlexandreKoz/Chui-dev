@@ -114,6 +114,87 @@ co::SimulationState makeState() {
   return state;
 }
 
+// A row of 1 or 4 root patches along x with n^3 cells each, for the regrid and
+// magnetized cases. With 4 roots the dense first patch splits at step 3.
+constexpr double L = 0.001;
+
+std::string patchConfig(const std::string& name, int world_size, bool mhd, std::uint32_t n) {
+  std::ostringstream s;
+  s.precision(17);
+  s << "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
+       "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
+       "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
+       "[cosmology]\nbox_size_x = " << (mhd ? L : 4.0 * L) << "\nbox_size_y = " << L << "\nbox_size_z = " << L
+    << "\n\n[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.00000001\nmax_global_steps = 7\n"
+       "hierarchical_max_rung = 0\nglobal_step_max_retries = 1\n"
+    << (mhd ? "treepm_pm_grid_nx = 32\ntreepm_pm_grid_ny = 32\ntreepm_pm_grid_nz = 32\n"
+              "treepm_asmth_cells = 0.5\ntreepm_rcut_cells = 1.5\n"
+            : "treepm_pm_grid_nx = 4\ntreepm_pm_grid_ny = 4\ntreepm_pm_grid_nz = 4\n")
+    << "treepm_enable_window_deconvolution = false\ntreepm_update_cadence_steps = 1\n"
+       "treepm_allow_diagnostic_naive_dft = true\ngravity_softening = " << (mhd ? "0.000002" : "0.00001")
+    << " kpc\namr_regrid_mode = " << (mhd ? "off" : "automatic") << "\n";
+  if (!mhd) {
+    s << "amr_regrid_interval_steps = 3\namr_max_level = 1\namr_refine_jeans_cells = 0\n"
+         "amr_refine_cell_mass_code = " << 3.0e7 / (n * n * n) << "\namr_derefine_hysteresis = 0.01\n";
+  }
+  s << "\n[physics]\nenable_star_formation = false\nenable_stellar_evolution = false\nenable_feedback = false\n"
+       "enable_black_hole_agn = false\nenable_tracers = false\nenable_cooling = false\n";
+  if (mhd) {
+    s << "\n[mhd]\nenabled = true\nreconstruction = plm_mc\n\n[mhd_performance]\nactive_batch_target_patches = 1\n\n"
+         "[mhd_io]\ninitial_field_seed = uniform\ninitial_field_uniform_b_x_comoving = 0.125\n";
+  }
+  s << "\n[output]\n";
+  if (world_size > 1) s << cosmosim::test_support::k_multirank_snapshot_layout;
+  s << "run_name = " << name
+    << "\noutput_directory = out\noutput_stem = snapshot\nrestart_stem = restart\n"
+       "snapshot_interval_steps = 1\nwrite_restarts = true\n\n[parallel]\nmpi_ranks_expected = "
+    << world_size
+    << "\nomp_threads = 1\ngpu_devices = 0\ndeterministic_reduction = true\n"
+       "decomposition_runtime_rebalance_enabled = false\n";
+  return s.str();
+}
+
+co::SimulationState patchState(int world_size, std::uint32_t roots, std::uint32_t n) {
+  const std::uint32_t cells = n * n * n;
+  const double dx = L / n;
+  co::SimulationState state;
+  state.resizeCells(roots * cells);
+  state.resizePatches(roots);
+  std::vector<co::GasCellIdentityRecord> ids;
+  for (std::uint32_t k = 0; k < roots; ++k) {
+    const double density = k == 0U ? 8.0e16 : 1.0e15;
+    state.patches.patch_id[k] = 9101U + k;
+    state.patches.first_cell[k] = k * cells;
+    state.patches.cell_count[k] = cells;
+    state.patches.owning_rank[k] = world_size > 1 && k > 0U ? 1U : 0U;
+    state.patches.origin_x_comoving[k] = k * L;
+    state.patches.extent_x_comoving[k] = L;
+    state.patches.extent_y_comoving[k] = L;
+    state.patches.extent_z_comoving[k] = L;
+    state.patches.cell_dim_x[k] = static_cast<std::uint16_t>(n);
+    state.patches.cell_dim_y[k] = static_cast<std::uint16_t>(n);
+    state.patches.cell_dim_z[k] = static_cast<std::uint16_t>(n);
+    for (std::uint32_t c = 0; c < cells; ++c) {
+      const std::uint32_t row = k * cells + c;
+      state.cells.center_x_comoving[row] = k * L + (c % n + 0.5) * dx;
+      state.cells.center_y_comoving[row] = ((c / n) % n + 0.5) * dx;
+      state.cells.center_z_comoving[row] = (c / (n * n) + 0.5) * dx;
+      state.cells.mass_code[row] = density * dx * dx * dx;
+      state.cells.patch_index[row] = k;
+      state.gas_cells.gas_cell_id[row] = 9301U + row;
+      state.gas_cells.density_code[row] = density;
+      state.gas_cells.pressure_code[row] = 1.0e3;
+      state.gas_cells.internal_energy_code[row] = 1.0e-3;
+      state.gas_cells.temperature_code[row] = 100.0;
+      state.gas_cells.sound_speed_code[row] = 1.0e-3;
+      ids.push_back({.gas_cell_id = 9301U + row, .parent_particle_id = std::nullopt,
+                     .owning_patch_id = 9101U + k, .local_cell_row = row});
+    }
+  }
+  state.replaceGasCellIdentityRecords(std::move(ids));
+  return state;
+}
+
 wf::ReferenceWorkflowReport runOnce(const std::filesystem::path& root, const std::string& name, int world_size,
                                     wf::ReferenceWorkflowOptions options) {
   const auto frozen = co::loadFrozenConfigFromString(configText(name, world_size), name);
@@ -143,10 +224,59 @@ void requireSame(const cosmosim::io::RestartReadResult& a, const cosmosim::io::R
   same(s.gas_cells.density_code, t.gas_cells.density_code);
   same(s.gas_cells.internal_energy_code, t.gas_cells.internal_energy_code);
   same(s.gas_cells.metal_mass_code, t.gas_cells.metal_mass_code);
+  same(s.patches.patch_id, t.patches.patch_id);
+  same(s.magnetic_faces.face_flux_x_comoving, t.magnetic_faces.face_flux_x_comoving);
+  same(s.magnetic_faces.face_flux_y_comoving, t.magnetic_faces.face_flux_y_comoving);
+  same(s.magnetic_faces.face_flux_z_comoving, t.magnetic_faces.face_flux_z_comoving);
+  for (const char* module : {"star_formation", "stellar_evolution"}) {
+    const auto text = [module](const co::SimulationState& state) {
+      const auto* block = state.sidecars.find(module);
+      if (block == nullptr) return std::string();
+      std::istringstream lines(std::string(reinterpret_cast<const char*>(block->payload.data()), block->payload.size()));
+      std::string kept;
+      // The configuration hash names the run, which differs between the two.
+      for (std::string line; std::getline(lines, line);) {
+        if (!line.starts_with("configuration_hash=")) kept += line + "\n";
+      }
+      return kept;
+    };
+    CHUI_REQUIRE(text(s) == text(t));
+  }
   same(s.star_particles.birth_key, t.star_particles.birth_key);
   same(s.star_particles.birth_mass_code, t.star_particles.birth_mass_code);
   same(a.gravity_force_cache.particle_accel_x_comoving, b.gravity_force_cache.particle_accel_x_comoving);
   same(a.gravity_force_cache.cell_accel_x_comoving, b.gravity_force_cache.cell_accel_x_comoving);
+}
+
+// Rejects the last step of `steps` and compares with `steps - 1` full steps
+// followed by one step at half the interval.
+void runPatchCase(const std::filesystem::path& root, const std::string& name, int rank, int world_size, bool mhd,
+                  std::uint64_t steps) {
+  constexpr double k_patch_dt = 1.0e-10;
+  const std::uint32_t n = mhd ? 36U : 4U;
+  const auto frozen = co::loadFrozenConfigFromString(patchConfig(name, world_size, mhd, n), name);
+  const wf::ReferenceWorkflowRunner runner(frozen);
+  const co::SimulationState initial = patchState(world_size, mhd ? 1U : 4U, n);
+  if (rank == 0) std::printf("case %s np=%d\n", name.c_str(), world_size);
+  std::fflush(stdout);
+  const auto opening = runner.run(root / (name + "_opening"),
+                                  {.dt_time_code = k_patch_dt, .write_outputs = true,
+                                   .initial_state_override = &initial, .max_steps_override = steps - 1U});
+  const auto opening_read = cosmosim::io::readRestartCheckpointHdf5(opening.restart_path);
+  const auto clean = runner.run(root / (name + "_clean"),
+                                {.dt_time_code = 0.5 * k_patch_dt, .write_outputs = true,
+                                 .restart_state_override = &opening_read, .max_steps_override = 1});
+  const auto retried = runner.run(
+      root / name, {.dt_time_code = k_patch_dt, .write_outputs = true, .initial_state_override = &initial,
+                    .max_steps_override = steps,
+                    .global_step_test_reject_point = wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf,
+                    .global_step_test_reject_step = steps - 1U,
+                    .global_step_test_reject_rank = world_size - 1});
+  const auto read = cosmosim::io::readRestartCheckpointHdf5(retried.restart_path);
+  const auto clean_read = cosmosim::io::readRestartCheckpointHdf5(clean.restart_path);
+  if (!mhd && world_size == 1) CHUI_REQUIRE(read.state.patches.size() > 4U);  // the rejected step regridded
+  if (mhd) CHUI_REQUIRE(!read.state.magnetic_faces.face_flux_x_comoving.empty());
+  requireSame(read, clean_read);
 }
 
 struct Case {
@@ -164,7 +294,18 @@ int main(int argc, char** argv) {
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &world_size);
   try {
-    {
+    const std::string mode = argc > 1 ? argv[1] : "sources";
+    if (mode != "sources") {
+      const auto workspace = cosmosim::test_support::createMpiSharedWorkspace("global_step_gas_retry_" + mode);
+      if (mode == "regrid") {
+        // Step 3 splits the dense patch; its rejection must undo the regrid.
+        runPatchCase(workspace.root(), "regrid", rank, world_size, false, 3U);
+      } else {
+        CHUI_REQUIRE(mode == "mhd");
+        runPatchCase(workspace.root(), "mhd", rank, world_size, true, 2U);
+      }
+      MPI_Barrier(MPI_COMM_WORLD);
+    } else {
       const auto workspace = cosmosim::test_support::createMpiSharedWorkspace("global_step_gas_retry");
       const std::filesystem::path root = workspace.root();
       // The last rank rejects: on several ranks it owns no gas.

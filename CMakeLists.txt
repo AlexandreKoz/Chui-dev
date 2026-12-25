@@ -1920,14 +1920,16 @@ if(COSMOSIM_ENABLE_TESTS)
     # A2: a rejected global step with gas is rolled back and retried.
     add_executable(test_integration_global_step_gas_retry_mpi tests/integration/test_global_step_gas_retry.cpp)
     target_link_libraries(test_integration_global_step_gas_retry_mpi PRIVATE cosmosim_all)
-    foreach(chui_retry_np IN ITEMS 1 2 4)
-      set(chui_retry_test integration_global_step_gas_retry_mpi_np${chui_retry_np})
-      add_test(
-        NAME ${chui_retry_test}
-        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_retry_np} ${MPIEXEC_PREFLAGS}
-                $<TARGET_FILE:test_integration_global_step_gas_retry_mpi> ${MPIEXEC_POSTFLAGS})
-      set_tests_properties(${chui_retry_test} PROPERTIES
-        LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 900)
+    foreach(chui_retry_case IN ITEMS sources regrid mhd)
+      foreach(chui_retry_np IN ITEMS 1 2 4)
+        set(chui_retry_test integration_global_step_gas_retry_${chui_retry_case}_mpi_np${chui_retry_np})
+        add_test(
+          NAME ${chui_retry_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_retry_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_global_step_gas_retry_mpi> ${MPIEXEC_POSTFLAGS} ${chui_retry_case})
+        set_tests_properties(${chui_retry_test} PROPERTIES
+          LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
+      endforeach()
     endforeach()
     add_executable(test_integration_star_formation_source_runtime_mpi tests/integration/test_star_formation_source_runtime_mpi.cpp)
     target_link_libraries(test_integration_star_formation_source_runtime_mpi PRIVATE cosmosim_all)
