@@ -77,3 +77,30 @@ This legacy module is preserved unchanged as `physics.bh_engine_model =
 legacy_host_cell` (default). The reference engine, disk reservoir, ledgers,
 mergers, seeding and AGN channels are documented in `docs/rt_bh_agn.md`; the
 two never run for the same source interval.
+
+## AGN injection refinement (RBA-F07)
+
+With `physics.agn_refinement_enabled = true`, the target cell width of a source
+is `2 R / physics.agn_refinement_injection_cells`, with `R` its kernel radius.
+
+* Every source with a pending mechanical budget writes a request to
+  `chui_agn_refinement_queue_v1` at each AGN evaluation, also when its support
+  is already resolved, or has no recipient cell yet. (Earlier revisions wrote
+  only unresolved supports.) `coarsest_cell_width` is 0 when there is no
+  recipient. The record layout and schema are unchanged.
+* The AMR regrid planner intersects every leaf patch of every rank with each
+  request's sphere (periodic minimum image). There is no sample lattice and no
+  point budget. A refine pass forces intersecting patches whose cell width
+  exceeds the target, plus the face neighbours that 2:1 balance requires. A
+  derefine pass protects patches whose merge would exceed the target or undo
+  that balance. `selectAgnRefinementPatches` states the exact rule.
+* Public interface: `agnRefinementLatticeCover`, `AgnRefinementLattice` and
+  `k_agn_refinement_max_points_per_request` are removed;
+  `decodeAgnRefinementQueue` and `selectAgnRefinementPatches` replace them.
+* Forced refinements stay in the optional budget class
+  (`numerics.amr_regrid_max_operations`), so a large support can take several
+  regrids. At `amr_max_level`, `physics.agn_unresolved_policy` decides.
+* A source with no pending budget at an evaluation writes no request, and the
+  next derefine pass may then merge its support.
+* Downstream criteria (shocks, cooling length, shear) are not implemented; the
+  specification sets no thresholds for them.

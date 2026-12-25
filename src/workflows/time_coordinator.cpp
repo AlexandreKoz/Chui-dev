@@ -430,6 +430,7 @@ struct LocalGasCellCflMetadata {
           core::CoordinateFrame::kComoving
       ? std::max(scale_factor, 1.0e-12)
       : 1.0;
+  const internal::StarFormationLatticeRows lattice_rows = internal::buildStarFormationLatticeRows(state);
   for (std::uint32_t cell_index = 0; cell_index < state.cells.size(); ++cell_index) {
     const internal::StarFormationPatchCellGeometry geometry =
         internal::starFormationPatchCellGeometry(state, cell_index);
@@ -451,7 +452,7 @@ struct LocalGasCellCflMetadata {
         velocity_gradient.grad[component][axis] =
             internal::starFormationDerivativeAtCell(
                 velocity_fields[component], geometry, static_cast<int>(axis),
-                spacing_phys_code[axis], cell_index);
+                spacing_phys_code[axis], cell_index, lattice_rows);
         gradient_valid = gradient_valid &&
             std::isfinite(velocity_gradient.grad[component][axis]);
       }

@@ -242,6 +242,80 @@ int main(int argc, char** argv) {
       }
       require(refused, "a missing owner is reported as a gap on every rank", rank);
     }
+    // Sightlines lying in cell and leaf faces of a box that is not a power of
+    // two: every rank count must put them on the same side of each face.
+    if (size > 1) {
+      std::vector<Leaf> scaled = all;
+      for (Leaf& leaf : scaled) {
+        for (double& x : leaf.origin) x *= 0.7;
+        leaf.extent *= 0.7;
+      }
+      std::vector<Leaf> mine;
+      for (std::size_t i = 0; i < scaled.size(); ++i) {
+        if (static_cast<int>(i % static_cast<std::size_t>(size)) == rank) mine.push_back(scaled[i]);
+      }
+      for (int axis = 0; axis < 3; ++axis) {
+        for (const int per_side : {8, 14}) {
+          const std::string tag = "faces" + std::to_string(axis) + "_" + std::to_string(per_side);
+          try {
+            auto config = makeConfig(base / (tag + "_distributed"), axis);
+            config.extended.observables.sightlines_per_side = static_cast<std::uint32_t>(per_side);
+            obs::ObservablePipeline pipeline(config, &mpi);
+            const auto report = pipeline.execute(build(mine, rank), 1, 0.5);
+            pipeline.publishStaged();
+            if (mpi.isRoot()) {
+              config.output.output_directory = (base / (tag + "_reference")).string();
+              obs::ObservablePipeline single(config);
+              const auto reference = single.execute(build(scaled, 0), 1, 0.5);
+              single.publishStaged();
+              compare(generation(base / (tag + "_reference"), reference),
+                      generation(base / (tag + "_distributed"), report), rank);
+            }
+          } catch (const std::exception& error) {
+            require(false, tag + ": " + error.what(), rank);
+          }
+        }
+      }
+    }
+    // The OSKAR export is a folder product: it publishes with its manifest.
+    {
+      std::vector<Leaf> mine;
+      for (std::size_t i = 0; i < all.size(); ++i) {
+        if (static_cast<int>(i % static_cast<std::size_t>(size)) == rank) mine.push_back(all[i]);
+      }
+      const fs::path dir = base / "oskar";
+      const fs::path layout = base / "oskar_layout.txt";
+      const std::string stations = "a 0 0 0\nb 100 0 0\nc 0 100 0\n";
+      if (mpi.isRoot()) {
+        fs::create_directories(base);
+        std::ofstream(layout) << stations;
+      }
+      (void)mpi.allreduceSumUint64(0U);  // the layout exists before anyone reads it
+      try {
+        auto config = makeConfig(dir, 2);
+        auto& in = config.extended.instruments;
+        in.enabled = true;
+        in.backend = core::InstrumentBackendConfig::kOskarExport;
+        in.station_layout_path = layout.string();
+        in.station_layout_sha256 = core::internal::sha256Hex(stations);
+        in.source_distance_mpc = 10.0;
+        in.time_steps = 2;
+        config.mode.mode = core::SimulationMode::kIsolatedGalaxy;
+        config.extended.observables.lyman_alpha_forest = false;
+        obs::ObservablePipeline pipeline(config, &mpi);
+        (void)pipeline.execute(build(mine, rank), 1, 1.0);
+        pipeline.publishStaged();
+        if (mpi.isRoot()) {
+          require(fs::exists(dir / "observables_manifest_step1.txt"), "OSKAR epoch has a manifest", rank);
+          const fs::path published = generation(dir, {});
+          require(!published.empty() &&
+                      fs::is_regular_file(published / "observables_oskar_inputs_step1" / "sky_model_ch0.osm"),
+                  "OSKAR export published", rank);
+        }
+      } catch (const std::exception& error) {
+        require(false, std::string("OSKAR: ") + error.what(), rank);
+      }
+    }
     // Failures that only the root can hit are raised on every rank.
     if (size > 1) {
       std::vector<Leaf> mine;

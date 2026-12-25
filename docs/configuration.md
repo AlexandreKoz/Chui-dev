@@ -1171,6 +1171,7 @@ argument of `comptonCoolingCoefficient` keep existing callers unchanged.
 
 A `chui_v1` transfer table may declare `h`, `omega_b` and `omega_cdm` header keys. A declared value
 that differs from the run by more than 1e-6 relative is refused. Tables without the keys still load.
+`omega_b` and `omega_cdm` are density parameters Ω, not Ωh².
 
 ### `[neutrinos]` (N02–N05)
 
@@ -1201,7 +1202,8 @@ lanes).
 With several MPI ranks each rank traces only the leaf patches it owns (`patches.owning_rank`) and the root
 orders one bounded batch of sightlines at a time, refuses a gap or an overlap between ranks, runs the line, SZ
 and dispersion kernels and alone writes and publishes the products. Products agree with a single-rank run of
-the same leaf tiling to round-off (`integration_distributed_rays_mpi_np{1,2,4}`). Ranks exchange raw sample
+the same leaf tiling to round-off (`integration_distributed_rays_mpi_np{1,2,4}`). A sightline lying in a cell face
+takes the upper side on every rank count. Ranks exchange raw sample
 records, so they must share one architecture.
 
 `max_product_mib` (default `65536`, i.e. 64 GiB; corrective pass 04, A01-02) is the explicit on-disk size
@@ -1220,7 +1222,8 @@ power uses the common ensemble mean, and the HI cube FITS axis order is `[VRAD, 
 `phase_centre_ra_deg`, `phase_centre_dec_deg`, `hour_angle_start_deg`, `integration_s`, `time_steps`,
 `time_subsamples`, `channel_subsamples` [1, 64], `sefd_jy` (0 = noiseless), `noise_seed`, `beam` =
 `none|gaussian|airy` (+ `beam_fwhm_deg`, `beam_reference_mhz` / `dish_diameter_m`), `source_distance_mpc`
-(isolated runs only). Observes the `observables.hi_cube` product of the same step.
+(isolated runs only). Observes the `observables.hi_cube` product of the same step. `oskar_export` publishes
+its inputs as a folder product, listed as one `member` of the observables manifest.
 
 ### `[physics]` addition (F02)
 

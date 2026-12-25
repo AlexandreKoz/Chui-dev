@@ -199,12 +199,12 @@ ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config, 
   if (o.hi_cube) per_segment += sizeof(LineSegment);
   if (o.sz_maps) per_segment += sizeof(SzSegment);
   if (o.dispersion_map) per_segment += sizeof(DispersionSegment);
-  // Distributed: the merge holds a second segment list, and each sample of the
-  // ray batch exists up to five times on the root (send, gather round, gathered
-  // bytes, decoded records, stable-sort scratch).
+  // Each sample exists twice on one rank (traced and ordered) and, distributed,
+  // up to five times on the root (send, gather round, gathered bytes, decoded
+  // records, stable-sort scratch).
   const bool distributed = world_size > 1;
-  if (distributed) per_segment += sizeof(lightcone::RaySegment);
-  const std::uint64_t sample_bytes = mul(distributed ? 5U : 1U, sizeof(RaySample), "ray sample bytes");
+  per_segment += sizeof(lightcone::RaySegment);  // the ordered merge holds a second list
+  const std::uint64_t sample_bytes = mul(distributed ? 5U : 2U, sizeof(RaySample), "ray sample bytes");
   const std::uint64_t segment_bytes = mul(max_segments, per_segment, "observable sightline segment bytes");
   const std::uint64_t ray_bytes = mul(max_segments, sample_bytes, "observable ray sample bytes");
   std::uint64_t ray_batch = distributed ? std::min<std::uint64_t>(n, k_ray_gather_batch) : 1U;
@@ -425,7 +425,17 @@ void ObservablePipeline::publishStagedFiles() {
   for (const std::string& name : m_staged_files) {
     const fs::path member = out / m_staged_generation / name;
     std::error_code ec;
-    if (!fs::is_regular_file(member, ec)) {
+    // A member is a file, or a folder product (the OSKAR export) holding files.
+    std::size_t files = 0U;
+    if (fs::is_directory(member, ec)) {
+      for (const auto& entry : fs::recursive_directory_iterator(member)) {
+        syncPath(entry.path());
+        if (entry.is_regular_file()) ++files;
+      }
+    } else if (fs::is_regular_file(member, ec)) {
+      files = 1U;
+    }
+    if (files == 0U) {
       throw std::runtime_error("observables: staged member '" + member.string() + "' is missing; not published");
     }
     syncPath(member);
@@ -518,24 +528,12 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
     }
     if (dims[axis] > 0U) min_spacing_axis = std::min(min_spacing_axis, extent[axis] / dims[axis]);
   }
-  double finest_width = std::numeric_limits<double>::infinity();
-  for (std::size_t p = 0; p < state.patches.size(); ++p) {
-    if (state.patches.cell_count[p] == 0U || (owner && state.patches.owning_rank[p] != *owner)) continue;
-    const std::array<double, 3> extent{state.patches.extent_x_comoving[p], state.patches.extent_y_comoving[p],
-                                       state.patches.extent_z_comoving[p]};
-    const std::array<std::uint32_t, 3> dims{state.patches.cell_dim_x[p], state.patches.cell_dim_y[p],
-                                            state.patches.cell_dim_z[p]};
-    for (std::size_t ax = 0; ax < 3U; ++ax) {
-      if (dims[ax] > 0U) finest_width = std::min(finest_width, extent[ax] / dims[ax]);
-    }
-  }
   if (parallel_run) {
     for (std::size_t ax = 0; ax < 3U; ++ax) {
       lo[ax] = m_mpi->allreduceMinDouble(lo[ax]);
       hi[ax] = -m_mpi->allreduceMinDouble(-hi[ax]);
     }
     min_spacing_axis = m_mpi->allreduceMinDouble(min_spacing_axis);
-    finest_width = m_mpi->allreduceMinDouble(finest_width);
     populated = m_mpi->allreduceSumUint64(populated);
   }
   if (!(hi[0] > lo[0]) || !std::isfinite(min_spacing_axis)) {
@@ -910,7 +908,7 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
       }
       if (o.dispersion_map) map_rows[3][local] = integrateDispersion(dm_segments).dm_m2;
     };
-    // Root: orders the segments that different ranks sampled on one ray.
+    // Root: orders the segments sampled on one ray and checks that they tile it.
     const auto order = [&](std::span<const RaySample> unordered) {
       std::vector<lightcone::RaySegment> segments(unordered.size());
       for (std::size_t s_index = 0; s_index < unordered.size(); ++s_index) {
@@ -950,10 +948,10 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
             std::array<double, 3> start = lo;
             start[t1] = lo[t1] + (static_cast<double>(q % n) + 0.5) / static_cast<double>(n) * extent[t1];
             start[t2] = lo[t2] + (static_cast<double>(j0 + q / n) + 0.5) / static_cast<double>(n) * extent[t2];
+            // One tracer for every rank count, so a sightline lying in a face
+            // falls on the same side of it on one rank and on several.
             const auto segments =
-                parallel_run ? geometry->traceOwnedRay(start, dir, los_length_code, plan.max_segments_per_sightline,
-                                                       finest_width)
-                             : geometry->traceStraightRay(start, dir, los_length_code, plan.max_segments_per_sightline);
+                geometry->traceOwnedRay(start, dir, los_length_code, plan.max_segments_per_sightline);
             if (!parallel_run) samples.reserve(segments.size());
             for (const auto& seg : segments) samples.push_back(sample(seg, q));
           }
@@ -978,11 +976,7 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
             std::size_t end = begin;
             while (end < samples.size() && samples[end].sightline == q) ++end;
             const std::span<const RaySample> own(samples.data() + begin, end - begin);
-            if (parallel_run) {
-              transfer(order(own), q);
-            } else {
-              transfer(own, q);
-            }
+            transfer(order(own), q);  // also refuses a hole in the tiling
             begin = end;
           }
         });

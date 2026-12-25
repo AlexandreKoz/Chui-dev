@@ -487,31 +487,38 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     q.parameters.fill(0.0);
     q.parameters[kCosHalfAngle] = cos_half;
     r.flags &= ~kBhFlagPendingFeedbackHeld;
-    if (!(st[kCells] > 0.0) || !(st[kSumOmega] > 0.0)) {
+    // Refinement adequacy (A14): COARSEST recipient width vs injection
+    // diameter / N_j, plus the kernel-weighted unresolved mass fraction.
+    // RBA-F07: every active source keeps its request, resolved or not, so a
+    // later derefine pass cannot merge the support above the target width. It
+    // is written before the support check: a support smaller than its coarse
+    // host cell has no recipient at all and still needs refinement.
+    const bool has_support = st[kCells] > 0.0 && st[kSumOmega] > 0.0;
+    double required = 0.0;
+    double coarsest = 0.0;
+    if (m_config.refinement_enabled) {
+      required = 2.0 * q.kernel_radius_proper / m_config.refinement_injection_cells;
+      coarsest = st[kMaxCellWidth];
+      const double unresolved_fraction = st[kSumWeightMass] > 0.0 ? st[kUnresolvedMass] / st[kSumWeightMass] : 0.0;
+      report.max_unresolved_mass_fraction = std::max(report.max_unresolved_mass_fraction, unresolved_fraction);
+      AgnRefinementRequest request{s.id, s.position, q.support_radius_stored, required, coarsest, unresolved_fraction};
+      request.interval_index = ctx.interval_index;
+      request.required_cell_width_stored = ctx.frame.storedLength(required);
+      request.coarsest_cell_width_stored = ctx.frame.storedLength(coarsest);
+      report.refinement_requests.push_back(request);
+    }
+    if (!has_support) {
       r.flags |= kBhFlagPendingFeedbackHeld;
       ++report.held_no_support;
       continue;
     }
     const double m_bh = q.bh_mass_code;
-    // Refinement adequacy (A14): COARSEST recipient width vs injection
-    // diameter / N_j, plus the kernel-weighted unresolved mass fraction.
-    if (m_config.refinement_enabled) {
-      const double required = 2.0 * q.kernel_radius_proper / m_config.refinement_injection_cells;
-      const double coarsest = st[kMaxCellWidth];
-      const double unresolved_fraction = st[kSumWeightMass] > 0.0 ? st[kUnresolvedMass] / st[kSumWeightMass] : 0.0;
-      report.max_unresolved_mass_fraction = std::max(report.max_unresolved_mass_fraction, unresolved_fraction);
-      if (coarsest > required) {
-        AgnRefinementRequest request{s.id, s.position, q.support_radius_stored, required, coarsest, unresolved_fraction};
-        request.interval_index = ctx.interval_index;
-        request.required_cell_width_stored = ctx.frame.storedLength(required);
-        request.coarsest_cell_width_stored = ctx.frame.storedLength(coarsest);
-        report.refinement_requests.push_back(request);
-        ++report.unresolved_injection;
-        if (m_config.unresolved_policy == core::AgnUnresolvedPolicyConfig::kHoldUntilResolved) {
-          r.flags |= kBhFlagPendingFeedbackHeld;
-          ++report.held_unresolved;
-          continue;  // every mechanical budget retained until the support is resolved
-        }
+    if (m_config.refinement_enabled && coarsest > required) {
+      ++report.unresolved_injection;
+      if (m_config.unresolved_policy == core::AgnUnresolvedPolicyConfig::kHoldUntilResolved) {
+        r.flags |= kBhFlagPendingFeedbackHeld;
+        ++report.held_unresolved;
+        continue;  // every mechanical budget retained until the support is resolved
       }
     }
     // Thermal (no momentum: never part of the overlap rule).

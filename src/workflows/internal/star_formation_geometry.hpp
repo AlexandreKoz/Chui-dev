@@ -3,8 +3,12 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <unordered_set>
+#include <vector>
 
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
+#include "cosmosim/amr/amr_patch_indexing.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 
 namespace cosmosim::workflows::internal {
@@ -13,9 +17,6 @@ struct StarFormationPatchCellGeometry {
   bool valid = false;
   std::uint32_t patch_index = 0;
   std::uint32_t local_index = 0;
-  std::uint32_t ix = 0;
-  std::uint32_t iy = 0;
-  std::uint32_t iz = 0;
   std::uint32_t nx = 0;
   std::uint32_t ny = 0;
   std::uint32_t nz = 0;
@@ -55,9 +56,6 @@ struct StarFormationPatchCellGeometry {
   geometry.valid = true;
   geometry.patch_index = patch_index;
   geometry.local_index = local_index;
-  geometry.ix = local_index % nx;
-  geometry.iy = (local_index / nx) % ny;
-  geometry.iz = local_index / (nx * ny);
   geometry.nx = nx;
   geometry.ny = ny;
   geometry.nz = nz;
@@ -68,12 +66,36 @@ struct StarFormationPatchCellGeometry {
   return geometry;
 }
 
-[[nodiscard]] inline std::uint32_t starFormationPatchRow(
-    const StarFormationPatchCellGeometry& geometry,
-    std::uint32_t ix,
-    std::uint32_t iy,
-    std::uint32_t iz) {
-  return geometry.first_cell + ix + geometry.nx * (iy + geometry.ny * iz);
+// Dense rows of a patch may be stored in any order. A slot is first_cell plus the
+// x-fastest lattice index, located by the geometry of the cell centre.
+struct StarFormationLatticeRows {
+  std::vector<std::uint32_t> row_by_slot;
+  std::vector<std::uint32_t> slot_by_row;
+};
+
+[[nodiscard]] inline StarFormationLatticeRows buildStarFormationLatticeRows(
+    const core::SimulationState& state) {
+  constexpr std::uint32_t k_unset = std::numeric_limits<std::uint32_t>::max();
+  StarFormationLatticeRows lattice;
+  lattice.row_by_slot.assign(state.cells.size(), k_unset);
+  lattice.slot_by_row.assign(state.cells.size(), k_unset);
+  for (std::uint32_t row = 0U; row < state.cells.size(); ++row) {
+    const StarFormationPatchCellGeometry geometry = starFormationPatchCellGeometry(state, row);
+    if (!geometry.valid) {
+      continue;
+    }
+    const std::uint32_t slot = geometry.first_cell + static_cast<std::uint32_t>(
+        amr::patchLocalCellForRow(
+            state, amr::patchDescriptorFromStateRow(state, geometry.patch_index), row,
+            "star-formation patch gradient").linear_index);
+    if (lattice.row_by_slot[slot] != k_unset) {
+      throw std::runtime_error(
+          "star-formation patch gradient: cell centres do not cover the patch lattice");
+    }
+    lattice.row_by_slot[slot] = row;
+    lattice.slot_by_row[row] = slot;
+  }
+  return lattice;
 }
 
 [[nodiscard]] inline double starFormationDerivativeAtCell(
@@ -81,34 +103,30 @@ struct StarFormationPatchCellGeometry {
     const StarFormationPatchCellGeometry& geometry,
     int axis,
     double physical_spacing,
-    std::uint32_t center_row) {
-  if (!(physical_spacing > 0.0) || center_row >= field.size()) {
+    std::uint32_t center_row,
+    const StarFormationLatticeRows& lattice) {
+  if (!(physical_spacing > 0.0) || center_row >= field.size() || !geometry.valid ||
+      center_row >= lattice.slot_by_row.size() ||
+      lattice.slot_by_row[center_row] >= lattice.row_by_slot.size()) {
     return std::numeric_limits<double>::quiet_NaN();
   }
-  std::uint32_t coordinate = 0U;
-  std::uint32_t dimension = 0U;
-  if (axis == 0) {
-    coordinate = geometry.ix;
-    dimension = geometry.nx;
-  } else if (axis == 1) {
-    coordinate = geometry.iy;
+  const std::uint32_t local = lattice.slot_by_row[center_row] - geometry.first_cell;
+  std::uint32_t stride = 1U;
+  std::uint32_t dimension = geometry.nx;
+  if (axis == 1) {
+    stride = geometry.nx;
     dimension = geometry.ny;
-  } else {
-    coordinate = geometry.iz;
+  } else if (axis == 2) {
+    stride = geometry.nx * geometry.ny;
     dimension = geometry.nz;
   }
+  const std::uint32_t coordinate = (local / stride) % (dimension == 0U ? 1U : dimension);
   if (dimension <= 1U) {
     return 0.0;
   }
 
   const auto row_with_axis = [&](std::uint32_t value) {
-    if (axis == 0) {
-      return starFormationPatchRow(geometry, value, geometry.iy, geometry.iz);
-    }
-    if (axis == 1) {
-      return starFormationPatchRow(geometry, geometry.ix, value, geometry.iz);
-    }
-    return starFormationPatchRow(geometry, geometry.ix, geometry.iy, value);
+    return lattice.row_by_slot[geometry.first_cell + local - coordinate * stride + value * stride];
   };
 
   if (coordinate > 0U && coordinate + 1U < dimension) {
