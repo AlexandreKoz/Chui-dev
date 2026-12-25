@@ -64,8 +64,9 @@ std::vector<Leaf> tiling() {
   return leaves;
 }
 
-// State holding `leaves`; gas values depend only on the cell centre.
-core::SimulationState build(const std::vector<Leaf>& leaves, int owner) {
+// State holding `leaves`; gas values depend only on the cell centre. Dense rows
+// of a patch may be stored in any order: `z_fastest` is the D1 layout.
+core::SimulationState build(const std::vector<Leaf>& leaves, int owner, bool z_fastest = false) {
   core::SimulationState state;
   const std::size_t cells = 64U * leaves.size();
   state.resizeCells(cells);
@@ -93,10 +94,13 @@ core::SimulationState build(const std::vector<Leaf>& leaves, int owner) {
         leaf.extent;
     state.patches.cell_dim_x[p] = state.patches.cell_dim_y[p] = state.patches.cell_dim_z[p] = 4;
     for (std::size_t c = 0; c < 64U; ++c) {
-      const std::size_t row = 64U * p + c;
+      const std::size_t row = 64U * p + (z_fastest ? c / 16U + 4U * ((c / 4U) % 4U) + 16U * (c % 4U) : c);
       const double x = leaf.origin[0] + (static_cast<double>(c % 4U) + 0.5) * leaf.extent / 4.0;
       const double y = leaf.origin[1] + (static_cast<double>((c / 4U) % 4U) + 0.5) * leaf.extent / 4.0;
       const double z = leaf.origin[2] + (static_cast<double>(c / 16U) + 0.5) * leaf.extent / 4.0;
+      state.cells.center_x_comoving[row] = x;
+      state.cells.center_y_comoving[row] = y;
+      state.cells.center_z_comoving[row] = z;
       const double wave = 1.0 + 0.5 * std::sin(6.0 * x) * std::cos(5.0 * y) + 0.3 * z;
       state.gas_cells.temperature_code[row] = 1.0e4 * wave;
       state.gas_cells.velocity_x_peculiar[row] = 40.0 * std::sin(7.0 * z);
@@ -211,7 +215,8 @@ int main(int argc, char** argv) {
         const fs::path ref_dir = base / (tag + "_reference");
         const fs::path dist_dir = base / (tag + "_distributed");
         try {
-          const core::SimulationState local = build(mine, rank);
+          // z-fastest rows against the x-fastest single-rank reference.
+          const core::SimulationState local = build(mine, rank, true);
           core::MemoryGovernor governor;
           obs::ObservablePipeline pipeline(makeConfig(dist_dir, axis), &mpi);
           const auto report = pipeline.execute(local, 1, 0.5, &governor);
