@@ -3823,7 +3823,8 @@ std::string restartConfigurationCompatibilityRecord(
   if (restart.normalized_config_hash_hex == current.provenance.config_hash_hex) {
     if (restart.normalized_config_text != current.normalized_text) fail("hash agrees but normalized text differs");
     // Preserve a previous migration record across subsequent exact resumes.
-    for (const std::string revision : {"treepm_normalized_defaults_v2", "treepm_normalized_defaults_v1"}) {
+    for (const std::string revision : {"inert_added_keys_v1", "treepm_normalized_defaults_v2",
+                                       "treepm_normalized_defaults_v1"}) {
       const std::string historical_begin = "restart_config_compatibility_begin="+revision+"\n";
       const std::string historical_end = "restart_config_compatibility_end="+revision+"\n";
       const auto begin = restart.provenance.derived_runtime_state.find(historical_begin);
@@ -3833,6 +3834,25 @@ std::string restartConfigurationCompatibilityRecord(
       return restart.provenance.derived_runtime_state.substr(begin,end+historical_end.size()-begin);
     }
     return {};
+  }
+  // A key added without changing this run: the checkpoint lacks it, the current
+  // value cannot act (or is the historical behaviour) and nothing else differs.
+  if (restart.payload_integrity_verified &&
+      restart.normalized_config_text.find("\nhydro_dual_energy_neighbor_eta = ") == std::string::npos &&
+      (current.config.numerics.hydro_dual_energy == core::HydroDualEnergyConfigMode::kOff ||
+       current.config.numerics.hydro_dual_energy_neighbor_eta == 0.0)) {
+    std::string without = current.normalized_text;
+    const auto position = without.find("\nhydro_dual_energy_neighbor_eta = ");
+    if (position != std::string::npos) {
+      without.erase(position, without.find('\n', position + 1U) - position);
+      if (without == restart.normalized_config_text) {
+        return "restart_config_compatibility_begin=inert_added_keys_v1\n"
+               "added_key=numerics.hydro_dual_energy_neighbor_eta\n"
+               "original_normalized_hash_hex=" + restart.normalized_config_hash_hex + "\n"
+               "derived_normalized_hash_hex=" + current.provenance.config_hash_hex + "\n"
+               "restart_config_compatibility_end=inert_added_keys_v1\n";
+      }
+    }
   }
   // This exact historical default projection is also valid for the current
   // fully verified v24 checkpoint. v24 adds output-cadence integrity but does
