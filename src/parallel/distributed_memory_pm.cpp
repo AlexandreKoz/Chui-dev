@@ -233,8 +233,10 @@ void validateAmrFluxRegisterPayloadRecord(const AmrFluxRegisterPayloadRecord& re
   if (record.axis > 2U || record.orientation > 1U) {
     throw std::invalid_argument("AMR flux-register payload carries invalid face identity");
   }
-  if (record.face_area_comov <= 0.0 || record.coarse_area_comov <= 0.0 ||
-      record.fine_area_comov <= 0.0 || record.dt_code <= 0.0) {
+  // A record from the fine side of a rank boundary carries no coarse faces (and
+  // the reverse), so only a side that contributed faces must have an area.
+  if (record.face_area_comov <= 0.0 || (record.coarse_face_count != 0U && record.coarse_area_comov <= 0.0) ||
+      (record.fine_face_count != 0U && record.fine_area_comov <= 0.0) || record.dt_code <= 0.0) {
     throw std::invalid_argument("AMR flux-register payload requires positive area and timestep metadata");
   }
   if (record.coarse_face_count == 0U && record.fine_face_count == 0U) {
