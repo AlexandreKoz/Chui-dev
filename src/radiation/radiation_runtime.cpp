@@ -207,6 +207,21 @@ constexpr double k_amu_g = 1.66053906660e-24;
 constexpr std::array<physics::ChemicalSpecies, 3> k_absorber_species{
     physics::ChemicalSpecies::kHI, physics::ChemicalSpecies::kHeI, physics::ChemicalSpecies::kHeII};
 
+// Adds one cell's net ionization masses (HI, HeI, HeII) to the five species
+// (HI, HII, HeI, HeII, HeIII), each held as lane plus remainder. Returns what
+// was recorded as ionized from each of the three absorbers.
+[[nodiscard]] std::array<double, 3> applyPhotoEvents(std::array<double, 5>& value, std::array<double, 5>& rest,
+                                                     const std::array<double, 3>& event_mass) noexcept {
+  auto add = [&](std::size_t s, double delta) { return addWithRemainder(value[s], rest[s], delta); };
+  const double h = -add(0U, -event_mass[0]);
+  (void)add(1U, event_mass[0]);
+  const double he1 = -add(2U, -event_mass[1]);
+  (void)add(3U, event_mass[1]);
+  (void)add(3U, -event_mass[2]);
+  const double he2 = add(4U, event_mass[2]);
+  return {h, he1, he2};
+}
+
 }  // namespace
 
 std::uint64_t radiationCanonicalBytes(std::uint64_t cells, std::uint32_t groups) {
@@ -1296,22 +1311,19 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           const double m_hi = event_mass(0U, physics::ChemicalSpecies::kHI);
           const double m_hei = event_mass(1U, physics::ChemicalSpecies::kHeI);
           const double m_heii = event_mass(2U, physics::ChemicalSpecies::kHeII);
-          tr.cell = k;
-          tr.lane_value = {hi0, lane(physics::ChemicalSpecies::kHII), hei0, heii0,
-                           lane(physics::ChemicalSpecies::kHeIII)};
+          tr.cell = static_cast<std::uint32_t>(k);
+          tr.event_mass = {m_hi, m_hei, m_heii};
+          std::array<double, 5> value{hi0, lane(physics::ChemicalSpecies::kHII), hei0, heii0,
+                                      lane(physics::ChemicalSpecies::kHeIII)};
+          std::array<double, 5> rest{};
           if (!rad.species_remainder_mass_code.empty()) {
             std::copy_n(rad.species_remainder_mass_code.begin() + static_cast<std::ptrdiff_t>(5U * k), 5U,
-                        tr.remainder.begin());
+                        rest.begin());
           }
-          auto add = [&](std::size_t s, double delta) {
-            return addWithRemainder(tr.lane_value[s], tr.remainder[s], delta);
-          };
-          const double recorded_h = -add(0U, -m_hi);
-          (void)add(1U, m_hi);
-          const double recorded_he1 = -add(2U, -m_hei);
-          (void)add(3U, m_hei);
-          (void)add(3U, -m_heii);
-          const double recorded_he2 = add(4U, m_heii);
+          const std::array<double, 3> recorded = applyPhotoEvents(value, rest, tr.event_mass);
+          const double recorded_h = recorded[0];
+          const double recorded_he1 = recorded[1];
+          const double recorded_he2 = recorded[2];
           if (m_hi != 0.0 || m_hei != 0.0 || m_heii != 0.0) transfers.push_back(tr);
           // Volume-weighted counts (A05-03): comoving density x comoving cm^3.
           auto count = [&](double h_mass, double he1_mass, double he2_mass) {
@@ -1560,9 +1572,18 @@ void RadiationRuntime::publishInterval(core::SimulationState& state, RadiationIn
     std::array<std::span<double>, 5> lanes{};
     for (std::size_t i = 0; i < lanes.size(); ++i) lanes[i] = state.gas_composition.lane(candidate.species_lane[i]);
     for (const RadiationIntervalCandidate::SpeciesTransfer& tr : candidate.transfers) {
-      for (std::size_t i = 0; i < tr.lane_value.size(); ++i) {
-        lanes[i][tr.row] = tr.lane_value[i];
-        rad.species_remainder_mass_code[tr.cell * tr.remainder.size() + i] = tr.remainder[i];
+      // Same arithmetic as the gated prepare pass, on the same stored values.
+      std::array<double, 5> value{};
+      std::array<double, 5> rest{};
+      const std::size_t first = 5U * static_cast<std::size_t>(tr.cell);
+      for (std::size_t i = 0; i < value.size(); ++i) {
+        value[i] = lanes[i][tr.row];
+        rest[i] = rad.species_remainder_mass_code[first + i];
+      }
+      (void)applyPhotoEvents(value, rest, tr.event_mass);
+      for (std::size_t i = 0; i < value.size(); ++i) {
+        lanes[i][tr.row] = value[i];
+        rad.species_remainder_mass_code[first + i] = rest[i];
       }
     }
   }
@@ -1603,9 +1624,10 @@ std::uint64_t radiationIntervalWorkspaceBytes(std::size_t nvalues, std::size_t n
     bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(hydro_patches, 64U, "RT patch map"),
                                   "RT patch map");
     // Compact gas delta (row + dE + dp, 40 B) + touched row (4 B), plus the
-    // composition transfer (row, cell, 5 lane values and 5 remainders) for
+    // composition transfer (48 B covers row, cell and 3 event masses) for
     // photochemistry.
-    const std::uint64_t staged = 40U + 4U + (photo ? sizeof(RadiationIntervalCandidate::SpeciesTransfer) : 0U);
+    static_assert(sizeof(RadiationIntervalCandidate::SpeciesTransfer) <= 48U);
+    const std::uint64_t staged = 40U + 4U + (photo ? 48U : 0U);
     bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(ncells, staged, "RT commit staging"),
                                   "RT commit staging");
   }

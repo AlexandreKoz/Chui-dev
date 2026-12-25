@@ -199,9 +199,8 @@ struct RadiationIntervalCandidate {
   };
   struct SpeciesTransfer {
     std::uint32_t row = 0U;
-    std::array<double, 5> lane_value{};  // HI, HII, HeI, HeII, HeIII (code mass)
-    std::size_t cell = 0U;               // radiation cell (remainder index / 5)
-    std::array<double, 5> remainder{};   // part of each species the lane cannot hold
+    std::uint32_t cell = 0U;             // radiation cell (remainder index / 5)
+    std::array<double, 3> event_mass{};  // net HI, HeI and HeII ionization (code mass)
   };
   std::vector<GasDelta> gas_deltas;
   std::vector<SpeciesTransfer> transfers;
