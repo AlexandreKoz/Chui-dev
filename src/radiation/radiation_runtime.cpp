@@ -1,5 +1,7 @@
 #include "cosmosim/radiation/radiation_runtime.hpp"
 
+#include "cosmosim/radiation/radiation_remainder.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -333,6 +335,11 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
         "RT regrid records");
     bytes = core::checkedMemoryBytesAdd(
         bytes, core::checkedMemoryBytesMultiply(max_changed_cells, sizeof(double), "RT coverage"), "RT coverage");
+    if (!old.species_remainder_mass_code.empty()) {
+      bytes = core::checkedMemoryBytesAdd(bytes, core::checkedMemoryBytesMultiply(offset / ng,
+          core::RadiationMomentSoa::k_species_remainder_count * sizeof(double), "RT regrid remainder"),
+          "RT regrid remainder");
+    }
     bytes = core::checkedMemoryBytesAdd(
         bytes, core::checkedMemoryBytesMultiply(old.group_edges_ev.size(), sizeof(double), "RT edges"), "RT edges");
     reservation = governor->reserve(core::MemoryClass::kCanonicalPersistent, bytes, "radiation.regrid_moments");
@@ -361,6 +368,11 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
     return d == 0 ? r.cell_width_x_comoving : (d == 1 ? r.cell_width_y_comoving : r.cell_width_z_comoving);
   };
   const auto n = [](const core::RadiationPatchRecord& r, int d) { return d == 0 ? r.nx : (d == 1 ? r.ny : r.nz); };
+  // The photochemistry remainder is a mass per cell (extensive): a split
+  // divides it among the children by volume, a merge sums it.
+  constexpr std::size_t k_rem = core::RadiationMomentSoa::k_species_remainder_count;
+  const bool remainder = !old.species_remainder_mass_code.empty();
+  if (remainder) out.species_remainder_mass_code.assign(offset / ng * k_rem, 0.0);
   for (std::size_t ri = 0; ri < out.patches.size(); ++ri) {
     const core::RadiationPatchRecord& nr = out.patches[ri];
     const std::size_t ncells = static_cast<std::size_t>(nr.nx) * nr.ny * nr.nz;
@@ -375,6 +387,13 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
                   out.flux_y_comoving.begin() + static_cast<std::ptrdiff_t>(nr.value_offset));
       std::copy_n(old.flux_z_comoving.begin() + static_cast<std::ptrdiff_t>(orr.value_offset), count,
                   out.flux_z_comoving.begin() + static_cast<std::ptrdiff_t>(nr.value_offset));
+      if (remainder) {
+        std::copy_n(old.species_remainder_mass_code.begin() +
+                        static_cast<std::ptrdiff_t>(old.speciesRemainderOffset(orr)),
+                    ncells * k_rem,
+                    out.species_remainder_mass_code.begin() +
+                        static_cast<std::ptrdiff_t>(out.speciesRemainderOffset(nr)));
+      }
       continue;
     }
     std::fill_n(covered.begin(), ncells, 0.0);
@@ -430,6 +449,13 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
                     out.flux_y_comoving[dst] += weight * old.flux_y_comoving[src];
                     out.flux_z_comoving[dst] += weight * old.flux_z_comoving[src];
                   }
+                  if (remainder) {
+                    const double share = overlap / (w(orr, 0) * w(orr, 1) * w(orr, 2));
+                    for (std::size_t q = 0; q < k_rem; ++q) {
+                      out.species_remainder_mass_code[out.speciesRemainderOffset(nr) + nc * k_rem + q] +=
+                          share * old.species_remainder_mass_code[old.speciesRemainderOffset(orr) + oc * k_rem + q];
+                    }
+                  }
                 }
               }
             }
@@ -449,7 +475,8 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
   const std::uint64_t old_owned = core::checkedMemoryBytesAdd(
       core::checkedMemoryBytesMultiply(
           static_cast<std::uint64_t>(old.energy_density_comoving.capacity()) + old.flux_x_comoving.capacity() +
-              old.flux_y_comoving.capacity() + old.flux_z_comoving.capacity() + old.group_edges_ev.capacity(),
+              old.flux_y_comoving.capacity() + old.flux_z_comoving.capacity() + old.group_edges_ev.capacity() +
+              old.species_remainder_mass_code.capacity(),
           sizeof(double), "RT old lanes"),
       core::checkedMemoryBytesMultiply(old.patches.capacity(), sizeof(core::RadiationPatchRecord), "RT old records"),
       "RT old owned");
@@ -459,7 +486,8 @@ void remapRadiationAfterRegrid(core::SimulationState& state, std::uint32_t rank,
     const std::uint64_t new_owned = core::checkedMemoryBytesAdd(
         core::checkedMemoryBytesMultiply(
             static_cast<std::uint64_t>(nw.energy_density_comoving.capacity()) + nw.flux_x_comoving.capacity() +
-                nw.flux_y_comoving.capacity() + nw.flux_z_comoving.capacity() + nw.group_edges_ev.capacity(),
+                nw.flux_y_comoving.capacity() + nw.flux_z_comoving.capacity() + nw.group_edges_ev.capacity() +
+                nw.species_remainder_mass_code.capacity(),
             sizeof(double), "RT new lanes"),
         core::checkedMemoryBytesMultiply(nw.patches.capacity(), sizeof(core::RadiationPatchRecord), "RT new records"),
         "RT new owned");
@@ -602,7 +630,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   enum Lane : std::size_t {
     kDEgas, kAbsDEgas, kDErad, kEradAfter, kEmitted, kBoundary, kDPx, kDPy, kDPz, kAbsDP, kDGx, kDGy, kDGz,
     kBGx, kBGy, kBGz, kEvents, kPhotons, kRecombinations, kNet, kAbsorbers,
-    kAbsorbed, kChemical, kEmission, kRepresentation, kEnergyScale, kLaneCount
+    kAbsorbed, kChemical, kEmission, kRepresentation, kEnergyScale, kSolverNet, kLaneCount
   };
   std::vector<double> ledger_local;
   GlobalSumBuffers ledger_buffers;
@@ -646,6 +674,11 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         work = core::checkedMemoryBytesAdd(
             work, core::checkedMemoryBytesMultiply(ncells, 2U * 3U * sizeof(double), "RT recombination lanes"),
             "RT recombination lanes");
+      }
+      if (photo && rad.species_remainder_mass_code.empty()) {
+        work = core::checkedMemoryBytesAdd(work, core::checkedMemoryBytesMultiply(ncells,
+            core::RadiationMomentSoa::k_species_remainder_count * sizeof(double), "RT species remainder"),
+            "RT species remainder");
       }
       // The topology admits its own phases (expanded remote CSR, ghosts,
       // slots, halo/reflux payloads: A05-06) through the same governor and
@@ -1159,7 +1192,8 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   CompensatedSum abs_d_pgas;
   CompensatedSum gross_events;
   CompensatedSum gross_recombinations;
-  CompensatedSum net_ionizations;
+  CompensatedSum net_ionizations;         // committed: lane plus remainder change
+  CompensatedSum solver_net_ionizations;  // from the solver's final absorbers
   CompensatedSum absorber_count;  // scale of the lane round-off floor
   CompensatedSum chemical_erg;    // ionization energy change of the committed lanes
   CompensatedSum absorber_erg;    // ionization energy scale of its round-off floor
@@ -1167,7 +1201,13 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   try {
     if (coupled) {
       gas_deltas.reserve(cell_base.back());
-      if (photo) transfers.reserve(cell_base.back());
+      if (photo) {
+        transfers.reserve(cell_base.back());
+        if (rad.species_remainder_mass_code.empty()) {
+          candidate.fresh_species_remainder.assign(
+              cell_base.back() * core::RadiationMomentSoa::k_species_remainder_count, 0.0);
+        }
+      }
       // Pass 02 (D04): the report's touched-row list is sized BEFORE the
       // collective commit vote; publication allocates nothing.
       report.touched_gas_rows.reserve(cell_base.back());
@@ -1247,23 +1287,48 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
             throw std::runtime_error("RadiationRuntime: photochemistry transfer is not a non-negative ionization "
                                      "at row " + std::to_string(row));
           }
-          tr.lane_value = {hi1, lane(physics::ChemicalSpecies::kHII) + d_h, hei1, heii1,
-                           lane(physics::ChemicalSpecies::kHeIII) + d_he2};
-          if (d_h != 0.0 || d_he1 != 0.0 || d_he2 != 0.0) transfers.push_back(tr);
+          // The committed species come from the solver's photon events (net of
+          // recombinations), not from differences of rounded species values:
+          // what a lane cannot hold stays in the cell's remainder.
+          auto event_mass = [&](std::size_t a, physics::ChemicalSpecies sp) {
+            return to_mass(gas.events[a][k] - (joint ? gas.recombinations[a][k] : 0.0), sp);
+          };
+          const double m_hi = event_mass(0U, physics::ChemicalSpecies::kHI);
+          const double m_hei = event_mass(1U, physics::ChemicalSpecies::kHeI);
+          const double m_heii = event_mass(2U, physics::ChemicalSpecies::kHeII);
+          tr.cell = k;
+          tr.lane_value = {hi0, lane(physics::ChemicalSpecies::kHII), hei0, heii0,
+                           lane(physics::ChemicalSpecies::kHeIII)};
+          if (!rad.species_remainder_mass_code.empty()) {
+            std::copy_n(rad.species_remainder_mass_code.begin() + static_cast<std::ptrdiff_t>(5U * k), 5U,
+                        tr.remainder.begin());
+          }
+          auto add = [&](std::size_t s, double delta) {
+            return addWithRemainder(tr.lane_value[s], tr.remainder[s], delta);
+          };
+          const double recorded_h = -add(0U, -m_hi);
+          (void)add(1U, m_hi);
+          const double recorded_he1 = -add(2U, -m_hei);
+          (void)add(3U, m_hei);
+          (void)add(3U, -m_heii);
+          const double recorded_he2 = add(4U, m_heii);
+          if (m_hi != 0.0 || m_hei != 0.0 || m_heii != 0.0) transfers.push_back(tr);
           // Volume-weighted counts (A05-03): comoving density x comoving cm^3.
-          const double events_from_lanes =
-              (d_h / (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHI).mass_amu * k_amu_g) +
-               d_he1 / (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHeI).mass_amu * k_amu_g) +
-               d_he2 / (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHeII).mass_amu * k_amu_g)) /
-              mass * rho_cgs * a_end3 * vol_comoving_cm3;
-          net_ionizations.add(events_from_lanes);
+          auto count = [&](double h_mass, double he1_mass, double he2_mass) {
+            return (h_mass / (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHI).mass_amu * k_amu_g) +
+                    he1_mass / (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHeI).mass_amu * k_amu_g) +
+                    he2_mass / (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHeII).mass_amu * k_amu_g)) /
+                   mass * rho_cgs * a_end3 * vol_comoving_cm3;
+          };
+          net_ionizations.add(count(recorded_h, recorded_he1, recorded_he2));
+          solver_net_ionizations.add(count(d_h, d_he1, d_he2));
           {
             const double count_per_mass = 1.0 / mass * rho_cgs * a_end3 * vol_comoving_cm3 / k_amu_g;
             const double m_h = physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHI).mass_amu;
             const double m_he = physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHeI).mass_amu;
-            chemical_erg.add((d_h / m_h * k_ionization_potential_hi_ev +
-                              d_he1 / m_he * k_ionization_potential_hei_ev +
-                              d_he2 / m_he * k_ionization_potential_heii_ev) * count_per_mass * k_ev_erg);
+            chemical_erg.add((recorded_h / m_h * k_ionization_potential_hi_ev +
+                              recorded_he1 / m_he * k_ionization_potential_hei_ev +
+                              recorded_he2 / m_he * k_ionization_potential_heii_ev) * count_per_mass * k_ev_erg);
             absorber_erg.add((hi0 / m_h * k_ionization_potential_hi_ev + hei0 / m_he * k_ionization_potential_hei_ev +
                               heii0 / m_he * k_ionization_potential_heii_ev) * count_per_mass * k_ev_erg);
           }
@@ -1329,6 +1394,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     local[kRecombinations] = report.photo_recombinations_count;
     local[kNet] = report.photo_net_ionizations_count;
     local[kAbsorbers] = absorber_count.value();
+    local[kSolverNet] = solver_net_ionizations.value();
     local[kAbsorbed] = report.photo_absorbed_energy_erg;
     local[kChemical] = report.photo_chemical_energy_change_erg;
     local[kEmission] = report.photo_recombination_emission_erg;
@@ -1398,8 +1464,9 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         throw std::runtime_error("RadiationRuntime: GLOBAL photon/ionization exchange does not close (residual " +
                                  std::to_string(report.photon_event_residual) + "); nothing committed");
       }
-      // Without recombination net equals gross, so the committed lanes keep
-      // meeting the same 1e-9 gate against absorbed photons as before C3.
+      // Without recombination net equals gross, so the committed species (lane
+      // plus remainder) keep meeting the same 1e-9 gate against absorbed
+      // photons as before C3.
       if (!joint && global[kPhotons] > 0.0 &&
           !(std::abs(global[kNet] - global[kPhotons]) <= 1.0e-9 * global[kPhotons])) {
         throw std::runtime_error("RadiationRuntime: GLOBAL committed ionization does not match absorbed photons; "
@@ -1407,7 +1474,10 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       }
       // Species stoichiometry: the committed composition change must equal
       // gross photo-events minus recombinations. Applies with no light too.
-      const double mismatch = std::abs(global[kNet] - (global[kEvents] - global[kRecombinations]));
+      // Both the committed species and the solver's final absorbers are held
+      // to it.
+      const double reacted = global[kEvents] - global[kRecombinations];
+      const double mismatch = std::max(std::abs(global[kNet] - reacted), std::abs(global[kSolverNet] - reacted));
       const double allowed = RadiationIntervalReport::k_species_ledger_gate *
               (global[kEvents] + global[kRecombinations]) +
           64.0 * std::numeric_limits<double>::epsilon() * global[kAbsorbers];
@@ -1464,6 +1534,9 @@ void RadiationRuntime::publishInterval(core::SimulationState& state, RadiationIn
     rad.flux_z_comoving[i] = candidate.gz[i] * candidate.flux_scale;
   }
   rad.scale_factor = candidate.scale_factor_end;
+  if (!candidate.fresh_species_remainder.empty()) {
+    rad.species_remainder_mass_code.swap(candidate.fresh_species_remainder);
+  }
   for (const RadiationIntervalCandidate::GasDelta& d : candidate.gas_deltas) {
     const std::uint32_t row = d.row;
     const double m = state.cells.mass_code[row];
@@ -1487,7 +1560,10 @@ void RadiationRuntime::publishInterval(core::SimulationState& state, RadiationIn
     std::array<std::span<double>, 5> lanes{};
     for (std::size_t i = 0; i < lanes.size(); ++i) lanes[i] = state.gas_composition.lane(candidate.species_lane[i]);
     for (const RadiationIntervalCandidate::SpeciesTransfer& tr : candidate.transfers) {
-      for (std::size_t i = 0; i < tr.lane_value.size(); ++i) lanes[i][tr.row] = tr.lane_value[i];
+      for (std::size_t i = 0; i < tr.lane_value.size(); ++i) {
+        lanes[i][tr.row] = tr.lane_value[i];
+        rad.species_remainder_mass_code[tr.cell * tr.remainder.size() + i] = tr.remainder[i];
+      }
     }
   }
   candidate.ready = false;
@@ -1527,8 +1603,9 @@ std::uint64_t radiationIntervalWorkspaceBytes(std::size_t nvalues, std::size_t n
     bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(hydro_patches, 64U, "RT patch map"),
                                   "RT patch map");
     // Compact gas delta (row + dE + dp, 40 B) + touched row (4 B), plus the
-    // composition transfer (row + 5 lane values, 48 B) for photochemistry.
-    const std::uint64_t staged = 40U + 4U + (photo ? 48U : 0U);
+    // composition transfer (row, cell, 5 lane values and 5 remainders) for
+    // photochemistry.
+    const std::uint64_t staged = 40U + 4U + (photo ? sizeof(RadiationIntervalCandidate::SpeciesTransfer) : 0U);
     bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(ncells, staged, "RT commit staging"),
                                   "RT commit staging");
   }

@@ -200,9 +200,13 @@ struct RadiationIntervalCandidate {
   struct SpeciesTransfer {
     std::uint32_t row = 0U;
     std::array<double, 5> lane_value{};  // HI, HII, HeI, HeII, HeIII (code mass)
+    std::size_t cell = 0U;               // radiation cell (remainder index / 5)
+    std::array<double, 5> remainder{};   // part of each species the lane cannot hold
   };
   std::vector<GasDelta> gas_deltas;
   std::vector<SpeciesTransfer> transfers;
+  // Zero remainder lane, staged when the state holds none; swapped in at publish.
+  core::AlignedVector<double> fresh_species_remainder;
   std::array<std::size_t, 5> species_lane{};
   double flux_scale = 1.0;            // c / c_hat
   double scale_factor_end = 1.0;
