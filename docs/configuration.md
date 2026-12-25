@@ -1053,6 +1053,9 @@ authoritative `/MHD/FaceFlux` group in the v7 snapshot (same schema as v26
 `/state/mhd`).
 
 Pass 05 (M05-02) communication budget semantics:
+Only MHD and composition traffic counts against this budget: the MHD communication leases, the composition owner map,
+neighbour metadata and donor exchange. Other modules' buffers, such as gravity's TreePM arena, are limited by the memory
+governor alone.
 `mhd_performance.mhd_comm_budget_mib_per_rank` bounds ONE exchange round of the
 MHD level stepper including the wire send staging, the received payloads, the
 bounded all-to-all round buffers inside the transport, per-peer headers and

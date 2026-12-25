@@ -175,7 +175,8 @@ co::SimulationState barState(std::size_t count, int world_size) {
 // magnetized cases. With 4 roots the dense first patch splits at step 3.
 constexpr double L = 0.001;
 
-std::string patchConfig(const std::string& name, int world_size, bool mhd, std::uint32_t n) {
+std::string patchConfig(const std::string& name, int world_size, bool mhd, std::uint32_t n,
+                        bool composition = false) {
   std::ostringstream s;
   s.precision(17);
   s << "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
@@ -195,7 +196,12 @@ std::string patchConfig(const std::string& name, int world_size, bool mhd, std::
          "amr_refine_cell_mass_code = " << 3.0e7 / (n * n * n) << "\namr_derefine_hysteresis = 0.01\n";
   }
   s << "\n[physics]\nenable_star_formation = false\nenable_stellar_evolution = false\nenable_feedback = false\n"
-       "enable_black_hole_agn = false\nenable_tracers = false\nenable_cooling = false\n";
+       "enable_black_hole_agn = false\nenable_tracers = false\nenable_cooling = "
+    << (composition ? "true" : "false") << "\n";  // a Part 2 backend requires cooling
+  if (composition) {
+    s << "thermochemistry_backend = fixed_hybrid\nthermochemistry_allow_unqualified_rates = true\n"
+         "uv_background_model = none\nmetal_species_mode = core_elements\n";
+  }
   if (mhd) {
     s << "\n[mhd]\nenabled = true\nreconstruction = plm_mc\n\n[mhd_performance]\nactive_batch_target_patches = 1\n\n"
          "[mhd_io]\ninitial_field_seed = uniform\ninitial_field_uniform_b_x_comoving = 0.125\n";
@@ -359,10 +365,11 @@ void requireSameById(const co::SimulationState& a, const co::SimulationState& b,
 // followed by one step at half the interval.
 void runPatchCase(const std::filesystem::path& root, const std::string& name, int rank, int world_size, bool mhd,
                   std::uint64_t steps,
-                  wf::GlobalStepTestRejectPoint point = wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf) {
+                  wf::GlobalStepTestRejectPoint point = wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf,
+                  bool composition = false) {
   constexpr double k_patch_dt = 1.0e-10;
-  const std::uint32_t n = mhd ? 36U : 4U;
-  const auto frozen = co::loadFrozenConfigFromString(patchConfig(name, world_size, mhd, n), name);
+  const std::uint32_t n = composition ? 24U : (mhd ? 36U : 4U);
+  const auto frozen = co::loadFrozenConfigFromString(patchConfig(name, world_size, mhd, n, composition), name);
   const wf::ReferenceWorkflowRunner runner(frozen);
   const co::SimulationState initial = patchState(world_size, mhd ? 1U : 4U, n);
   if (rank == 0) std::printf("case %s np=%d\n", name.c_str(), world_size);
@@ -459,6 +466,12 @@ int main(int argc, char** argv) {
       } else {
         CHUI_REQUIRE(mode == "mhd");
         runPatchCase(workspace.root(), "mhd", rank, world_size, true, 2U);
+        // With composition the donor exchange runs under the MHD communication
+        // budget (default 64 MiB), which gravity's TreePM buffers must not fill.
+        if (world_size == 4) {
+          runPatchCase(workspace.root(), "mhd_composition", rank, world_size, true, 2U,
+                       wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf, /*composition=*/true);
+        }
       }
       MPI_Barrier(MPI_COMM_WORLD);
     } else {
