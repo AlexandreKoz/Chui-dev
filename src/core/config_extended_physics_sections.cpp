@@ -361,9 +361,11 @@ void validateExtendedPhysicsSectionsAfterNeutrinos(const SimulationConfig& confi
                    "lightcone places the observer at numerics.a_end: integrate in scale_factor or log_scale_factor");
     requireSection(config.numerics.a_end <= 1.0 && config.numerics.a_begin < config.numerics.a_end,
                    "lightcone needs numerics.a_begin < numerics.a_end <= 1");
-    requireSection(config.physics.thermochemistry_backend != ThermochemistryBackendMode::kLegacyCooling,
-                   "lightcone needs species-resolved composition lanes (n_e) from a Part 2 thermochemistry backend; "
-                   "the legacy cooling path carries no species and no value is substituted");
+    requireSection(config.physics.thermochemistry_backend == ThermochemistryBackendMode::kFixedHybrid ||
+                       config.physics.thermochemistry_backend == ThermochemistryBackendMode::kFixedDetailed,
+                   "lightcone needs species-resolved composition lanes (n_e): use "
+                   "physics.thermochemistry_backend=fixed_hybrid or fixed_detailed. Other backends store no species "
+                   "and no electron density is substituted");
     requireSection(config.numerics.hierarchical_max_rung == 0,
                    "lightcone records gas runs, which require numerics.hierarchical_max_rung=0");
     requireSection(!config.mhd.enabled,

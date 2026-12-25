@@ -430,10 +430,10 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
 
   [[nodiscard]] bool recordsAcceptedStates() const noexcept override { return m_lightcone != nullptr; }
 
-  void beginAcceptedStates(const core::SimulationState& state, std::uint64_t completed_step,
-                           double scale_factor) override {
+  void beginAcceptedStates(const std::filesystem::path& run_directory, const core::SimulationState& state,
+                           std::uint64_t completed_step, double scale_factor) override {
     if (m_lightcone != nullptr) {
-      m_lightcone->begin(state, completed_step, scale_factor, m_services.memory_governor);
+      m_lightcone->begin(run_directory, state, completed_step, scale_factor, m_services.memory_governor);
     }
   }
 

@@ -150,8 +150,7 @@ double LightconeRecorder::emissionLimit() const noexcept {
 }
 
 std::filesystem::path LightconeRecorder::manifestPath() const {
-  return fs::path(m_config.output.output_directory) /
-         (m_config.extended.lightcone.output_stem + "_lightcone_manifest.txt");
+  return m_directory / (m_config.extended.lightcone.output_stem + "_lightcone_manifest.txt");
 }
 
 bool LightconeRecorder::distributed() const noexcept {
@@ -250,7 +249,7 @@ void LightconeRecorder::writeManifest() const {
 }
 
 void LightconeRecorder::reconcile(std::uint64_t step, double a) {
-  const fs::path out(m_config.output.output_directory);
+  const fs::path& out = m_directory;
   fs::create_directories(out);
   m_shells.clear();
   std::vector<LightconeShellRecord> later;
@@ -299,8 +298,9 @@ void LightconeRecorder::reconcile(std::uint64_t step, double a) {
   fs::remove(out / (stem + "_lightcone_summary.txt"), ignored);
 }
 
-void LightconeRecorder::begin(const core::SimulationState& state, std::uint64_t step, double a,
-                              core::MemoryGovernor* governor) {
+void LightconeRecorder::begin(const fs::path& directory, const core::SimulationState& state, std::uint64_t step,
+                              double a, core::MemoryGovernor* governor) {
+  m_directory = directory;
   m_config_hash = state.metadata.normalized_config_hash_hex;
   m_previous.reset();
   collectively(m_mpi, "lightcone.reconcile", [&] {
@@ -513,7 +513,7 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
                                std::to_string(lc.max_product_mib) + " MiB");
     }
     const std::string directory = lc.output_stem + "_lightcone_shells";
-    fs::create_directories(fs::path(m_config.output.output_directory) / directory);
+    fs::create_directories(m_directory / directory);
     LightconeShellRecord shell;
     shell.step = step;
     shell.a_begin = a_far;
@@ -528,7 +528,7 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
     image.real_keys.emplace_back("AEMITMIN", a_far);
     image.real_keys.emplace_back("AEMITMAX", a_near);
     image.data = planes;
-    const fs::path path = fs::path(m_config.output.output_directory) / shell.file;
+    const fs::path path = m_directory / shell.file;
     writeFitsImage(path.string(), image);
     syncPath(path);
     syncPath(path.parent_path());
@@ -540,11 +540,12 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
 }
 
 bool LightconeRecorder::finalize(std::uint64_t step) {
+  m_previous.reset();  // the run is over: give the held state and its lease back
   std::uint64_t complete = 0U;
   collectively(m_mpi, "lightcone.finalize", [&] {
     if (!isRoot() || m_shells.empty() || !sameScaleFactor(m_shells.back().a_end, m_a_observer)) return;
     const core::LightconeConfig& lc = m_config.extended.lightcone;
-    const fs::path out(m_config.output.output_directory);
+    const fs::path& out = m_directory;
     const std::size_t rays = static_cast<std::size_t>(lc.pixels_per_side) * lc.pixels_per_side;
     std::array<std::vector<double>, k_planes> maps;
     for (auto& map : maps) map.assign(rays, 0.0);

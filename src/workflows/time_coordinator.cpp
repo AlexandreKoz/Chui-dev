@@ -1208,7 +1208,7 @@ void TimeCoordinator::runRungZeroSegment(
   if (observe_accepted_states) {
     m_hydro_amr.prepareObservableGasState(state);
     m_accepted_state_observer->beginAcceptedStates(
-        state, integrator_state.step_index, integrator_state.current_scale_factor);
+        report.shared_run_directory, state, integrator_state.step_index, integrator_state.current_scale_factor);
   }
 
   const std::uint64_t run_start_step_index = integrator_state.step_index;
