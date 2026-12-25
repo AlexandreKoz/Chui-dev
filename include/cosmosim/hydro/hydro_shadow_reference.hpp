@@ -420,6 +420,9 @@ class HydroShadowReference final {
     std::vector<std::unique_ptr<HydroSourceTerm>> shadow_sources;
     std::vector<HydroCellSourceProperties> captured_properties;
     std::vector<std::uint8_t> effective_closure_allowed;
+    // BAR-B03: step-start ghost closure records, replayed for every halfstep.
+    std::vector<HydroGhostClosure> ghost_closure;
+    std::size_t ghost_closure_first_row = 0;
     const HydroThermodynamicClosure* closure = nullptr;
     double source_redshift = 0.0;
     std::vector<HydroShadowGhostProvenance> provenance;
