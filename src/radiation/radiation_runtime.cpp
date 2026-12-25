@@ -81,7 +81,9 @@ struct GasVar {
   // independent of the magnetic energy, which the exchange never changes
   // (magnetic face flux is MHD truth; u is the thermal-only lane).
   std::vector<double> etot;  // dE density since interval opening
-  std::vector<double> px, py, pz;   // proper code momentum density
+  // Momentum density INCREMENT since the opening (proper code). One substep
+  // changes it by a few ulp of rho v, which a running total would round away.
+  std::vector<double> px, py, pz;
   // Photochemistry: absorber densities HI, HeI, HeII and the ionization
   // events of the interval, both COMOVING (proper cm^-3 x a^3, so a count per
   // comoving cell volume is scale-factor independent), the photoheating
@@ -713,9 +715,9 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           const double vy = state.gas_cells.velocity_y_peculiar[row];
           const double vz = state.gas_cells.velocity_z_peculiar[row];
           gas.etot[k] = 0.0;  // R02: increment lane (opening state read from the canonical row)
-          gas.px[k] = rho * vx;
-          gas.py[k] = rho * vy;
-          gas.pz[k] = rho * vz;
+          gas.px[k] = 0.0;
+          gas.py[k] = 0.0;
+          gas.pz[k] = 0.0;
           if (photo) {
             const double mass = physics::compositionGasMass(state.gas_composition, row);
             const double rho_cgs = rho * m_settings.coupling.density_cgs_per_code;
@@ -779,18 +781,24 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
                            rad.patches[r].cell_width_z_comoving * length_cm3;  // comoving cm^3
     }
   }
+  // Opening momentum density, from the unmutated canonical rows.
+  auto openingMomentum = [&](std::size_t k) {
+    const std::uint32_t row = gas_const.row[k];
+    const double rho = gas_const.density[k];
+    return std::array<double, 3>{rho * state.gas_cells.velocity_x_peculiar[row],
+                                 rho * state.gas_cells.velocity_y_peculiar[row],
+                                 rho * state.gas_cells.velocity_z_peculiar[row]};
+  };
   // Pass 02 (R02): thermal energy density of work cell k from the increment
   // lanes and the unmutated canonical opening row (no cancellation between
   // large kinetic terms; magnetic energy never enters).
   auto thermalDensity = [&](const GasVar& gw, std::size_t k) {
     const std::uint32_t row = gas_const.row[k];
     const double rho = gas_const.density[k];
-    const double p0x = rho * state.gas_cells.velocity_x_peculiar[row];
-    const double p0y = rho * state.gas_cells.velocity_y_peculiar[row];
-    const double p0z = rho * state.gas_cells.velocity_z_peculiar[row];
-    const double dpx = gw.px[k] - p0x;
-    const double dpy = gw.py[k] - p0y;
-    const double dpz = gw.pz[k] - p0z;
+    const auto [p0x, p0y, p0z] = openingMomentum(k);
+    const double dpx = gw.px[k];
+    const double dpy = gw.py[k];
+    const double dpz = gw.pz[k];
     const double dk = (p0x * dpx + p0y * dpy + p0z * dpz + 0.5 * (dpx * dpx + dpy * dpy + dpz * dpz)) / rho;
     return rho * state.gas_cells.internal_energy_code[row] + gw.etot[k] - dk;
   };
@@ -808,7 +816,8 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           RadiationMatterCell cell;
           cell.density = rho;
           cell.temperature_per_specific_energy = gas_const.tpu[k];
-          cell.velocity = {gw.px[k] / rho, gw.py[k] / rho, gw.pz[k] / rho};
+          const std::array<double, 3> p0 = openingMomentum(k);
+          cell.velocity = {(p0[0] + gw.px[k]) / rho, (p0[1] + gw.py[k]) / rho, (p0[2] + gw.pz[k]) / rho};
           cell.specific_internal_energy = thermalDensity(gw, k) / rho;
           if (!(cell.specific_internal_energy > 0.0)) return false;
           const std::size_t vi = value_index(r, 0U, c0);
@@ -834,7 +843,9 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         }
         PhotochemistryCell cell;
         cell.density_code = rho;
-        cell.momentum_code = {gw.px[k], gw.py[k], gw.pz[k]};
+        const std::array<double, 3> p0 = openingMomentum(k);
+        cell.momentum_code = {p0[0] + gw.px[k], p0[1] + gw.py[k], p0[2] + gw.pz[k]};
+        const std::array<double, 3> p_in = cell.momentum_code;
         for (std::size_t a = 0; a < 3; ++a) cell.absorber_cm3[a] = gw.absorber[a][k] / a3;
         if (m_settings.joint_recombination) {
           // Totals and temperature of the opening composition (read-only);
@@ -869,9 +880,9 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           w.gy[vi] = sc_g[g][1] * a4;
           w.gz[vi] = sc_g[g][2] * a4;
         }
-        gw.px[k] = cell.momentum_code[0];
-        gw.py[k] = cell.momentum_code[1];
-        gw.pz[k] = cell.momentum_code[2];
+        gw.px[k] += cell.momentum_code[0] - p_in[0];
+        gw.py[k] += cell.momentum_code[1] - p_in[1];
+        gw.pz[k] += cell.momentum_code[2] - p_in[2];
         for (std::size_t a = 0; a < 3; ++a) {
           gw.absorber[a][k] = cell.absorber_cm3[a] * a3;
           gw.events[a][k] += res.events_cm3[a] * a3;
@@ -1178,7 +1189,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           GasDelta d;
           d.row = row;
           d.energy = gas.etot[k] * vol;  // R02: increment lane
-          d.momentum = {(gas.px[k] - rho * vx) * vol, (gas.py[k] - rho * vy) * vol, (gas.pz[k] - rho * vz) * vol};
+          d.momentum = {gas.px[k] * vol, gas.py[k] * vol, gas.pz[k] * vol};
           d_egas.add(d.energy);
           abs_d_egas.add(std::abs(d.energy));
           for (int q = 0; q < 3; ++q) {
