@@ -154,9 +154,8 @@ void testOwnedSubsets() {
     for (const std::array<double, 3>& start :
          {std::array<double, 3>{0.0, 0.1, 0.2}, std::array<double, 3>{0.6, 0.7, 0.05}}) {
       const auto expected = full.traceStraightRay(start, d, 2.5, 256);
-      const double width = full.finestCellWidth();
-      const auto merged = lc::mergeRankSegments({a.traceOwnedRay(start, d, 2.5, 256, width),
-                                                 b.traceOwnedRay(start, d, 2.5, 256, width)});
+      const auto merged = lc::mergeRankSegments({a.traceOwnedRay(start, d, 2.5, 256),
+                                                 b.traceOwnedRay(start, d, 2.5, 256)});
       lc::requireContiguousSegments(merged, 2.5);
       // Slivers below the coverage tolerance are not physical segments.
       std::vector<lc::RaySegment> real;
@@ -174,7 +173,7 @@ void testOwnedSubsets() {
       CHUI_REQUIRE(e == real.size());
       bool gap = false;
       try {
-        lc::requireContiguousSegments(a.traceOwnedRay(start, d, 2.5, 256, width), 2.5);
+        lc::requireContiguousSegments(a.traceOwnedRay(start, d, 2.5, 256), 2.5);
       } catch (const std::runtime_error&) {
         gap = true;
       }
@@ -219,7 +218,7 @@ void testOwnedEdgeAndCornerRays() {
                 difference[seg.cell_row] += seg.length();
               }
               const auto merged = lc::mergeRankSegments(
-                  {a.traceOwnedRay(start, d, k_length, 256, 0.125), b.traceOwnedRay(start, d, k_length, 256, 0.125)});
+                  {a.traceOwnedRay(start, d, k_length, 256), b.traceOwnedRay(start, d, k_length, 256)});
               if (!merged.empty()) {
                 const double end = merged.back().s_end;  // open rays leave the box early
                 lc::requireContiguousSegments(merged, end);
@@ -228,6 +227,50 @@ void testOwnedEdgeAndCornerRays() {
               for (const double v : difference) CHUI_REQUIRE(std::abs(v) <= 1.0e-9);
             }
           }
+        }
+      }
+    }
+  }
+}
+
+// Rays passing closer to a leaf edge than any probe step: every tiny piece has
+// one owner, so two owners tile the ray and match the full trace's total.
+void testOwnedNearEdgeRays() {
+  for (const double box : {1.0, 0.7}) {
+    const double h = box / 3.0;
+    std::vector<lc::LeafPatch> first;
+    std::vector<lc::LeafPatch> second;
+    std::vector<lc::LeafPatch> all;
+    for (std::uint32_t o = 0; o < 27U; ++o) {
+      lc::LeafPatch leaf;
+      leaf.patch_id = o + 1U;
+      leaf.origin = {h * (o % 3U), h * ((o / 3U) % 3U), h * (o / 9U)};
+      leaf.extent = {h, h, h};
+      leaf.dims = {4U, 4U, 4U};
+      leaf.first_cell = 64U * o;
+      all.push_back(leaf);
+      (o == 4U ? second : first).push_back(leaf);
+    }
+    for (const auto boundary : {lc::RayBoundary::kOpen, lc::RayBoundary::kPeriodic}) {
+      const std::array<double, 3> extent{box, box, box};
+      const lc::LeafGeometry full(all, {0, 0, 0}, extent, boundary);
+      const lc::LeafGeometry a(first, {0, 0, 0}, extent, boundary);
+      const lc::LeafGeometry b(second, {0, 0, 0}, extent, boundary);
+      for (const double offset : {1e-6, 3e-8, 1e-9, 1e-11, 0.0, -1e-9, -3e-8}) {
+        for (const double z : {0.1 * box, h}) {
+          const std::array<double, 3> start{0.5 * h, 0.5 * h - offset * box, z};
+          const std::array<double, 3> d{std::sqrt(0.5), std::sqrt(0.5), 0.0};
+          const double length = 2.5 * box;
+          const auto expected = full.traceStraightRay(start, d, length, 512);
+          const auto merged = lc::mergeRankSegments(
+              {a.traceOwnedRay(start, d, length, 512), b.traceOwnedRay(start, d, length, 512)});
+          lc::requireContiguousSegments(merged, expected.back().s_end);
+          CHUI_REQUIRE(closeAbs(merged.back().s_end, expected.back().s_end, 1.0e-12 * box));
+          std::vector<double> difference(64U * 27U, 0.0);
+          for (const auto& seg : expected) difference[seg.cell_row] += seg.length();
+          for (const auto& seg : merged) difference[seg.cell_row] -= seg.length();
+          // The full trace folds pieces below its probe step into the next cell.
+          for (const double v : difference) CHUI_REQUIRE(std::abs(v) <= 2.0e-6 * box);
         }
       }
     }
@@ -276,6 +319,7 @@ int main() {
   testMerge();
   testOwnedSubsets();
   testOwnedEdgeAndCornerRays();
+  testOwnedNearEdgeRays();
   testLightconePlan();
   return 0;
 }
