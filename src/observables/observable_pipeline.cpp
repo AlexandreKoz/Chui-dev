@@ -637,7 +637,7 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
     if (geometry_bytes > 0U) {
       geometry.emplace(lightcone::LeafGeometry::fromPatches(
           state.patches, lo, extent, cosmological ? lightcone::RayBoundary::kPeriodic : lightcone::RayBoundary::kOpen,
-          owner));
+          owner, &state.cells));
     }
     gas_accessor.emplace(state, m_units, a);
   });

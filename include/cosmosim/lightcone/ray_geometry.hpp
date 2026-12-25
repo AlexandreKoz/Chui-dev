@@ -7,8 +7,10 @@
 // Geometry contract
 //   * Leaves are the populated patches (cell_count > 0) of core::PatchSoa;
 //     metadata-only parents own no cells, so covered parents can never be
-//     traversed (no double counting). Cell rows follow the canonical
-//     amr::linearPatchCellIndex order i + nx (j + ny k) from first_cell.
+//     traversed (no double counting). A patch owns the rows from first_cell.
+//     With `cells` given to fromPatches they may be stored in any order: each
+//     row is located by its cell centre (amr::patchLocalCellForPoint). Without
+//     it they must follow amr::linearPatchCellIndex order i + nx (j + ny k).
 //   * Point location uses a uniform bucket index over the domain (each leaf
 //     listed in every bucket it overlaps): O(1) expected per lookup instead
 //     of a scan over all patches. Leaves are half-open boxes [lo, hi).
@@ -79,6 +81,7 @@ class LeafGeometry {
   // patches WITHOUT allocating: leaf descriptors (built list + moved copy),
   // the two bucket count/offset vectors and the bucket-leaf incidences.
   // With `owner_rank`, only patches whose owning_rank matches are leaves.
+  // Includes the lattice-to-row map that fromPatches() builds from `cells`.
   [[nodiscard]] static std::uint64_t constructionBytes(const core::PatchSoa& patches,
                                                        std::array<double, 3> domain_origin,
                                                        std::array<double, 3> domain_extent,
@@ -86,7 +89,8 @@ class LeafGeometry {
   // Throws when no leaf is selected: a rank without leaves builds no geometry.
   [[nodiscard]] static LeafGeometry fromPatches(const core::PatchSoa& patches, std::array<double, 3> domain_origin,
                                                 std::array<double, 3> domain_extent, RayBoundary boundary,
-                                                std::optional<std::uint32_t> owner_rank = std::nullopt);
+                                                std::optional<std::uint32_t> owner_rank = std::nullopt,
+                                                const core::CellSoa* cells = nullptr);
   // A single uniform n_x x n_y x n_z grid filling the domain (rows 0..N-1).
   [[nodiscard]] static LeafGeometry uniformGrid(std::array<std::uint32_t, 3> dims, std::array<double, 3> domain_origin,
                                                 std::array<double, 3> domain_extent, RayBoundary boundary);
@@ -116,6 +120,8 @@ class LeafGeometry {
   [[nodiscard]] double cellWidth(std::uint32_t leaf, std::size_t axis) const;
 
  private:
+  // Dense row of lattice cell ijk of a leaf.
+  [[nodiscard]] std::uint32_t rowOf(const LeafPatch& leaf, const std::array<std::uint32_t, 3>& ijk) const noexcept;
   [[nodiscard]] std::size_t bucketOf(const std::array<double, 3>& p) const noexcept;
   // Leaves listed in any bucket the ray piece [s_begin, s_end] of one periodic image crosses.
   [[nodiscard]] std::vector<std::uint32_t> leavesAlong(const std::array<double, 3>& origin,
@@ -133,6 +139,7 @@ class LeafGeometry {
   std::size_t m_buckets = 1;
   std::vector<std::uint32_t> m_bucket_begin;  // CSR offsets, size buckets^3 + 1
   std::vector<std::uint32_t> m_bucket_leaves;
+  std::vector<std::uint32_t> m_rows;  // lattice slot -> dense row; empty: identity
   std::size_t m_cell_count = 0;
   double m_finest_width = 0.0;
 };
