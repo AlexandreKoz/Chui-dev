@@ -242,6 +242,62 @@ void checkStoichiometry(const r::RadiationIntervalReport& rep) {
   CHUI_REQUIRE(rep.photo_species_residual <= 1.0e-9);
 }
 
+// EXP-A06-01 energy closure, checked here from the report terms. The gas term
+// is taken from the reported exchange, not from the gate's own arithmetic.
+void checkEnergy(const r::RadiationIntervalReport& rep, const r::RadiationRuntimeSettings& s) {
+  const double gas = rep.gas_energy_exchange_code * s.coupling.energy_density_cgs_per_code *
+                     std::pow(s.coupling.length_cm_per_code, 3.0);
+  const double scale = std::abs(rep.photo_absorbed_energy_erg) + rep.photo_recombination_emission_erg;
+  CHUI_REQUIRE(scale > 0.0);
+  CHUI_REQUIRE(std::abs(rep.photo_absorbed_energy_erg -
+                        (gas + rep.photo_chemical_energy_change_erg + rep.photo_recombination_emission_erg +
+                         rep.photo_representation_energy_erg)) <= 1.0e-9 * scale);
+  CHUI_REQUIRE(rep.photo_energy_residual <= 1.0e-9);
+}
+
+void testPhotochemistryEnergyClosure() {
+  r::RadiationRuntimeSettings s = settings(1.0);
+  s.joint_recombination = true;
+  checkEnergy(runJoint(1.0, 0.02, 1.0, 5.0), s);
+  const r::RadiationIntervalReport dark = runJoint(1.0, 0.02, 0.0, 0.0);
+  CHUI_REQUIRE(dark.photo_absorbed_energy_erg == 0.0 && dark.photo_chemical_energy_change_erg < 0.0);
+  checkEnergy(dark, s);
+  checkEnergy(runJoint(1.0, 2.0, 100.0, 500.0), s);
+  r::RadiationRuntimeSettings reduced = settings(0.1);
+  reduced.joint_recombination = true;
+  checkEnergy(runJoint(0.1, 2.0, 100.0, 500.0), reduced);
+  // Recombination off (production default).
+  core::SimulationState state = makeState();
+  const r::RadiationRuntime rt(settings(1.0));
+  r::allocateRadiationState(state, rt.settings().spectrum, 1.0, 1.0, 0U);
+  for (double& e : state.radiation.energy_density_comoving) e = 1.0;
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = 0.02;
+  const r::RadiationIntervalReport plain = rt.advanceInterval(state, in);
+  CHUI_REQUIRE(plain.photo_absorbed_energy_erg > 0.0);
+  checkEnergy(plain, rt.settings());
+}
+
+// A rejected substep must leave no trace in any ledger: a very bright source in
+// mostly ionized gas makes the local solve reject substeps and retry.
+void testJointRecombinationRetry() {
+  core::SimulationState state = makeState();
+  ionize(state);
+  r::RadiationRuntimeSettings s = settings(1.0);
+  s.joint_recombination = true;
+  s.config.max_retries = 16U;
+  const r::RadiationRuntime rt(s);
+  r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = 0.5;
+  for (std::uint32_t g = 0; g < s.spectrum.groupCount(); ++g) in.sources.push_back({0U, 3U, g, 5.0e4});
+  const r::RadiationIntervalReport rep = rt.advanceInterval(state, in);
+  CHUI_REQUIRE(rep.retries > 0U);
+  CHUI_REQUIRE(rep.photon_event_residual <= 1.0e-9);
+  checkStoichiometry(rep);
+  checkEnergy(rep, s);
+}
+
 void testJointRecombinationLedger() {
   const r::RadiationIntervalReport dim = runJoint(1.0, 0.02, 1.0, 5.0);
   CHUI_REQUIRE(dim.photons_absorbed_count > 0.0);
@@ -286,6 +342,8 @@ void testJointRecombinationLedger() {
 
 int main() {
   testJointRecombinationLedger();
+  testPhotochemistryEnergyClosure();
+  testJointRecombinationRetry();
   testCoupledIntervalsAndChronology(1.0);
   testCoupledIntervalsAndChronology(0.1);
   testGreyPathHasNoPhotoExchange();

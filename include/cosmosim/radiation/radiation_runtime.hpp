@@ -134,6 +134,12 @@ struct RadiationIntervalReport {
   double photo_species_residual = 0.0;      // |net - (events - recombinations)| / (events + recombinations); 0 with no events
   double photo_recombination_emission_erg = 0.0;  // leaves the gas (optically thin, case A)
   static constexpr double k_species_ledger_gate = 1.0e-9;
+  // Energy closure of the photochemistry exchange (EXP-A06-01). absorbed =
+  // gas gain + ionization energy change + recombination light + representation.
+  double photo_absorbed_energy_erg = 0.0;         // measured on the radiation lanes
+  double photo_chemical_energy_change_erg = 0.0;  // from the committed species lanes
+  double photo_energy_residual = 0.0;             // GLOBAL |mismatch| / (|absorbed| + recombination light)
+  static constexpr double k_photo_energy_gate = 1.0e-9;
   double photons_absorbed_count = 0.0;      // radiation side, same accepted weights
   double photon_event_residual = 0.0;       // |events - photons| / photons (gate 1e-9)
   double photoheating_erg = 0.0;            // added to gas total energy
