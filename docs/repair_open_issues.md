@@ -2,6 +2,8 @@
 
 Measured at commit `091c851a`, `mpi-hdf5-fftw-release`, 4-core cloud machine, monofonIC ICs (seed 12345), z = 24 to 23.
 Single short runs, so read timings as rough. Nothing below changes code or has had its accuracy checked.
+Logs, stage timers, callgrind output, decks and commands are in the project folder under `perf/cosmo_cube_20261225/`
+(not in the repository).
 
 **Where the time goes**
 
@@ -15,13 +17,15 @@ Single short runs, so read timings as rough. Nothing below changes code or has h
 
 | Setting | Wall time | Note |
 |---|---|---|
-| `omp_threads = 4` | 9.6 s | gravity 8.4 to 2.5 s; `hydro_update` unchanged (6.4 to 6.1 s) |
+| `omp_threads = 4` | 9.6 s | gravity 8.4 to 2.5 s; `hydro_update` unchanged (6.4 to 6.1 s); results not compared with 1 thread |
 | 4 MPI ranks, 1 thread | 6.1 s | gravity about 3x and `hydro_update` about 3x faster; results not compared with 1 rank |
 | adaptive acceptance, Gaussian pair lookup, group walk (all `treepm_*`, experimental) | 13.1 s | gravity about 30% faster; force error not measured |
 
 **Code candidates, largest first (not implemented)**
 
-1. Thermochemistry is not threaded: the per-cell work in `executeThermochemistryInterval` is the natural OpenMP loop.
+1. Thermochemistry is not threaded. The per-cell loop is in `BaryonicSourceStage::prepare`
+   (`src/physics/baryonic_source_stage.cpp`). It adds into shared ledgers and appends staged rows in order, so
+   threading it needs per-row slots and a fixed-order sum, or results would change with the thread count.
 2. Rate and cooling functions repeat `pow`/`exp` for one temperature (`cooling::primordial`,
    `rates::h2DissociationCriticalDensity`, the collisional rates). Caching per-temperature powers or tabulating would
    help; tabulation changes results and needs an owner decision.
@@ -31,8 +35,27 @@ Single short runs, so read timings as rough. Nothing below changes code or has h
    ghost cell (about 3% here). A ghost-slot-to-face index would keep results identical.
 6. Regrid cost itself (32^3 step 4) has not been profiled.
 
-**Refinement growth.** With the 1 K floor, the Jeans criterion refined every cell at the first regrids of the 16^3 and
-32^3 runs. This dominates cost and is a resolution and physics choice for the owner, not an optimisation.
+**Refinement growth.** Measured: every cell refined at the first regrids of the 16^3 and 32^3 runs, and this
+dominates cost. Guess, not measured: the cause is the Jeans criterion on cold gas; `amr_refine_jump_threshold = 0.5` is
+also on and no per-criterion count was taken. A higher temperature floor may well not stop it. Refinement settings are a
+resolution and physics choice for the owner, not an optimisation.
+
+## 2026-12-25 — hot-gas chemistry, cosmological deck settings and regrid cell IDs, PRs #204, #205 (MERGED; items OPEN)
+
+- **FIXED (#204).** H2 dissociation became NaN above about 5e6 K; the reference cooling behind the effective-multiphase
+  table threw with `treecool_table`.
+- **CHANGED (#204, owner's choice).** Six cosmological gas decks use dual energy at 1e-2; `cosmo_cube_part2`, `part3`
+  and both `final` decks use a 1 K temperature floor.
+- **OPEN (#204).** The older cooling code keeps cooling neutral gas far below 1e4 K down to the floor, and converts
+  energy to temperature with the ionized molecular weight 0.59, so neutral gas reads about half its temperature. About
+  1% of cells are still hotter than adiabatic after one step. The `final` decks stop on the missing SSP yield table.
+- **OPEN (minor, #204).** With a helium fraction of exactly zero, the H2 critical density is 0/0 in the hot range.
+- **FIXED (#205).** AMR regrid numbered new gas cells from the highest gas cell ID, so they could repeat dark matter
+  IDs; two ranks wrote a snapshot with duplicated `ParticleIDs`.
+- **OPEN (#205).** Multi-rank snapshot verification does not check ID uniqueness across ranks. Snapshots already written
+  are not repaired, and a checkpoint with duplicated IDs resumes without error.
+- **OPEN (minor, #205 review).** A particle ID of 2^63-1 or 2^63-2 pushes new cell IDs into the half reserved for
+  generated particles, with no error.
 
 ## 2026-12-25 — empty ranks, periodic subcycling and composition communication cap, PRs #197, #201 (MERGED; items OPEN)
 
@@ -122,11 +145,11 @@ Single short runs, so read timings as rough. Nothing below changes code or has h
 ## 2026-12-25 — cosmological initial conditions and example decks, PR #198 (MERGED; items OPEN)
 
 - **ADDED.** `tools/monofonic/make_cosmo_ics.py` and `a_begin` for seven periodic cosmological gas decks.
-- **OPEN.** `cosmo_cube` and `cube_effective_multiphase` stop at step 2 in cooling; `cube_mhd_ref_v01` stops with
-  `MHD_NONPOSITIVE_STATE`; both `final` cube decks stop at start (unhandled `UvBackgroundModel` value); hydrogen rates
-  become NaN above about 5e6 K. The owner chose dual energy at 1e-2 on the non-MHD gas decks and no UV heating in the
-  star-formation table with a UV table file; neither is merged.
-- **OPEN (cause not established).** With physics sources on, the gas heats 17 to 20 times in the first step.
+- **OPEN.** `cube_mhd_ref_v01` stops with `MHD_NONPOSITIVE_STATE`.
+- **UPDATED 2026-12-25 (PR #204).** The other cooling stops, the `UvBackgroundModel` stop and the hot-gas NaN are fixed;
+  see that date.
+- **OPEN (partly explained).** With physics sources on, the gas heats 17 to 20 times in the first step. PR #204 found
+  that the 100 K default floor heats 12 K gas; `cosmo_cube` and `cube_effective_multiphase` keep that floor.
 - **OPEN.** Zoom and isolated decks are outside monofonIC's scope; the final decks also need the SSP yield table.
 
 ## 2026-12-25 — photochemistry and radiation ledgers, PRs #175, #181, #182 (MERGED; items OPEN)

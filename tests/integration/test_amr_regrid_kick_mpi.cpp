@@ -104,6 +104,42 @@ std::string configText(const std::string& name, int world_size, bool mhd) {
   return s.str();
 }
 
+constexpr std::uint64_t k_reserved_id = 0x8000000000000001ULL;
+
+// Gas is numbered before dark matter (the usual GADGET order): a particle just
+// above the highest cell ID must not be reused by a regrid. The second particle
+// sits in the reserved upper half used by stars and black holes formed in a run,
+// which must not move the start of the new cell IDs. Both live away from A, on
+// the last owning rank, and are too light to affect the kick balance.
+void addDarkMatter(co::SimulationState& state, int world_size) {
+  std::uint64_t max_cell = 0U;
+  for (const std::uint64_t id : state.gas_cells.gas_cell_id) max_cell = std::max(max_cell, id);
+  state.resizeParticles(2U);
+  const std::array<std::uint64_t, 2> ids{max_cell + 10U, k_reserved_id};
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    state.particles.position_x_comoving[i] = 1.25 * L + 0.5 * L * static_cast<double>(i);
+    state.particles.position_y_comoving[i] = 0.5 * L;
+    state.particles.position_z_comoving[i] = 0.5 * L;
+    state.particles.mass_code[i] = 1.0e-6;
+    state.particle_sidecar.particle_id[i] = ids[i];
+    state.particle_sidecar.sfc_key[i] = ids[i];
+    state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(co::ParticleSpecies::kDarkMatter);
+    state.particle_sidecar.owning_rank[i] = world_size > 1 ? 1U : 0U;
+  }
+  state.species.count_by_species.fill(0);
+  state.species.count_by_species[static_cast<std::size_t>(co::ParticleSpecies::kDarkMatter)] = 2;
+  state.rebuildSpeciesIndex();
+}
+
+void refineB(co::SimulationState& state) {
+  co::MemoryGovernor governor;
+  governor.setBaselineOwnedBytes(co::memoryReportBaselineOwnedBytes(co::collectSimulationMemoryReport(state)));
+  cosmosim::amr::ProductionAmrHydroOptions options;
+  options.regrid_memory_governor = &governor;
+  (void)cosmosim::amr::refineProductionPatchInSimulationState(
+      state, cosmosim::amr::patchDescriptorFromStateRow(state, 1U), options);
+}
+
 // Every rank builds the same global state; the workflow keeps the rows it owns.
 co::SimulationState makeState(int world_size, bool b_refined) {
   co::SimulationState state;
@@ -149,13 +185,8 @@ co::SimulationState makeState(int world_size, bool b_refined) {
   }
   state.replaceGasCellIdentityRecords(std::move(ids));
 
-  if (!b_refined) return state;
-  co::MemoryGovernor governor;
-  governor.setBaselineOwnedBytes(co::memoryReportBaselineOwnedBytes(co::collectSimulationMemoryReport(state)));
-  cosmosim::amr::ProductionAmrHydroOptions options;
-  options.regrid_memory_governor = &governor;
-  (void)cosmosim::amr::refineProductionPatchInSimulationState(
-      state, cosmosim::amr::patchDescriptorFromStateRow(state, 1U), options);
+  if (b_refined) refineB(state);
+  addDarkMatter(state, world_size);
   return state;
 }
 
@@ -221,6 +252,33 @@ std::vector<Cell> gather(const cosmosim::io::RestartReadResult& restart, int ran
   return global;
 }
 
+std::set<std::uint64_t> idsOf(const std::vector<Cell>& cells) {
+  std::set<std::uint64_t> ids;
+  for (const Cell& cell : cells) ids.insert(cell.id);
+  return ids;
+}
+
+// No particle ID may be reused by a gas cell, on any rank.
+void requireDisjointParticleIds(const co::SimulationState& s, const std::vector<Cell>& cells, int world_size) {
+  const auto& local = s.particle_sidecar.particle_id;
+  const int local_count = static_cast<int>(local.size());
+  std::vector<int> counts(static_cast<std::size_t>(world_size), 0);
+  std::vector<int> offsets(static_cast<std::size_t>(world_size), 0);
+  MPI_Allgather(&local_count, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+  int total = 0;
+  for (int r = 0; r < world_size; ++r) {
+    offsets[static_cast<std::size_t>(r)] = total;
+    total += counts[static_cast<std::size_t>(r)];
+  }
+  CHUI_REQUIRE(total == 2);
+  std::vector<std::uint64_t> particles(static_cast<std::size_t>(total));
+  MPI_Allgatherv(local.data(), local_count, MPI_UINT64_T, particles.data(), counts.data(), offsets.data(),
+                 MPI_UINT64_T, MPI_COMM_WORLD);
+  const std::set<std::uint64_t> cell_ids = idsOf(cells);
+  for (const std::uint64_t id : particles) CHUI_REQUIRE(!cell_ids.contains(id));
+  for (const std::uint64_t id : cell_ids) CHUI_REQUIRE(id < k_reserved_id);
+}
+
 // Leaf cells looked up by geometry, so that the checks stay near linear in the
 // cell count (the magnetized case has several hundred thousand cells).
 using CellKey = std::array<long long, 4>;
@@ -280,12 +338,6 @@ double kickResidual(const std::vector<Cell>& before, const std::vector<Cell>& af
     worst = std::max(worst, norm(error) / (h * norm(cell.accel)));
   }
   return worst;
-}
-
-std::set<std::uint64_t> idsOf(const std::vector<Cell>& cells) {
-  std::set<std::uint64_t> ids;
-  for (const Cell& cell : cells) ids.insert(cell.id);
-  return ids;
 }
 
 // Largest difference in velocity between cells of two runs, matched by position,
@@ -353,6 +405,7 @@ void runCase(bool mhd, bool b_refined, int rank, int world_size, const std::file
     auto restart = cosmosim::io::readRestartCheckpointHdf5(checkpointPath(report.restart_path, step));
     CHUI_REQUIRE(restart.integrator_state.step_index == step);
     history.push_back(gather(restart, rank, world_size));
+    requireDisjointParticleIds(restart.state, history.back(), world_size);
     if (step == k_interval) after_refine = std::move(restart);
   }
 
