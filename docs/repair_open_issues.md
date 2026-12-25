@@ -1,3 +1,39 @@
+## 2026-12-25 — performance: possible speed-ups for `cosmo_cube_final` (OPEN)
+
+Measured at commit `091c851a`, `mpi-hdf5-fftw-release`, 4-core cloud machine, monofonIC ICs (seed 12345), z = 24 to 23.
+Single short runs, so read timings as rough. Nothing below changes code or has had its accuracy checked.
+
+**Where the time goes**
+
+- 16^3, 5 steps, callgrind (instruction share, one regrid from 4,096 to 32,768 cells): thermochemistry interval 60%,
+  TreePM solve 28% (short-range walk 24%). `libm` `pow` 21%, `exp` 9%, `erf` 3%. Chemistry is inside `hydro_update`.
+- 32^3, 3 unrefined steps, stage timers: `hydro_update` (with chemistry) 6.4 s, the three gravity stages 8.4 s.
+- 32^3, step 4 (regrid, 32,768 to 262,144 cells) took 25 s and step 5 took 97 s, against 4 to 6 s before.
+- 64^3: steps 1 to 3 took 137 to 206 s and step 4 took 1,323 s (not profiled).
+
+**Run settings (32^3, 3 steps, whole run wall time; 1 rank, 1 thread = 15.7 s)**
+
+| Setting | Wall time | Note |
+|---|---|---|
+| `omp_threads = 4` | 9.6 s | gravity 8.4 to 2.5 s; `hydro_update` unchanged (6.4 to 6.1 s) |
+| 4 MPI ranks, 1 thread | 6.1 s | gravity about 3x and `hydro_update` about 3x faster; results not compared with 1 rank |
+| adaptive acceptance, Gaussian pair lookup, group walk (all `treepm_*`, experimental) | 13.1 s | gravity about 30% faster; force error not measured |
+
+**Code candidates, largest first (not implemented)**
+
+1. Thermochemistry is not threaded: the per-cell work in `executeThermochemistryInterval` is the natural OpenMP loop.
+2. Rate and cooling functions repeat `pow`/`exp` for one temperature (`cooling::primordial`,
+   `rates::h2DissociationCriticalDensity`, the collisional rates). Caching per-temperature powers or tabulating would
+   help; tabulation changes results and needs an owner decision.
+3. `electronDensity` and `ThermochemistrySolver::particleDensity` together are about 5% and are recomputed often.
+4. Cold neutral gas at z = 23 pays the full network cost. Any skip criterion is a physics choice.
+5. `refreshTraceableGhostSourceIds` (`src/amr/amr_hydro_orchestrator.cpp`) scans every face of a patch for each
+   ghost cell (about 3% here). A ghost-slot-to-face index would keep results identical.
+6. Regrid cost itself (32^3 step 4) has not been profiled.
+
+**Refinement growth.** With the 1 K floor, the Jeans criterion refined every cell at the first regrids of the 16^3 and
+32^3 runs. This dominates cost and is a resolution and physics choice for the owner, not an optimisation.
+
 ## 2026-12-25 — empty ranks, periodic subcycling and composition communication cap, PRs #197, #201 (MERGED; items OPEN)
 
 - **FIXED (#197, #201).** Subcycled AMR and predictive (stellar forecast) refinement failed on a rank without gas, and
