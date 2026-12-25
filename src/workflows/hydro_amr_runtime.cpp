@@ -5096,7 +5096,12 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
             core::MemoryClass::kScratchArena, total, "hydro.amr_regrid.agn_refinement");
         reservation.commit();
       }
-      for (const amr::PatchDescriptor& patch : amr::buildProductionAmrPatchDescriptors(context.state)) {
+      // A rank may hold no gas; it still joins both all-gathers below.
+      std::vector<amr::PatchDescriptor> descriptors;
+      if (context.state.cells.size() != 0U) {
+        descriptors = amr::buildProductionAmrPatchDescriptors(context.state);
+      }
+      for (const amr::PatchDescriptor& patch : descriptors) {
         physics::AgnRefinementPatch out{};
         out.patch_id = patch.patch_id;
         out.level = static_cast<std::int32_t>(patch.level);
