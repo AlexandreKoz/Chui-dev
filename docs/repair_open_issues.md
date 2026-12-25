@@ -8,7 +8,7 @@ Logs, stage timers, callgrind output, decks and commands are in the project fold
 **Where the time goes**
 
 - 16^3, 5 steps, callgrind (instruction share, one regrid from 4,096 to 32,768 cells): thermochemistry interval 60%,
-  TreePM solve 28% (short-range walk 24%). `libm` `pow` 21%, `exp` 9%, `erf` 3%. Chemistry is inside `hydro_update`.
+  TreePM solve 28% (short-range walk 24%). `libm` `pow` 18%, `exp` 9%, `erf` 3%. Chemistry is inside `hydro_update`.
 - 32^3, 3 unrefined steps, stage timers: `hydro_update` (with chemistry) 6.4 s, the three gravity stages 8.4 s.
 - 32^3, step 4 (regrid, 32,768 to 262,144 cells) took 25 s and step 5 took 97 s, against 4 to 6 s before.
 - 64^3: steps 1 to 3 took 137 to 206 s and step 4 took 1,323 s (not profiled).
