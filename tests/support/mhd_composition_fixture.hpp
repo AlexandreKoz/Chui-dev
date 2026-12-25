@@ -112,7 +112,8 @@ inline std::string backendName(Backend backend) {
 }
 
 inline core::FrozenConfig makeConfig(Backend backend, Provider provider, const std::filesystem::path& table,
-                              double eta_constant_cgs) {
+                              double eta_constant_cgs, const std::string& extra = {},
+                              bool all_nonideal_terms = false) {
   std::string text(k_base_config);
   text += "\n[physics]\nthermochemistry_backend = " + backendName(backend) +
       "\nmetal_species_mode = core_elements\nenable_cooling = true\nuv_background_model = none\n";
@@ -126,6 +127,7 @@ inline core::FrozenConfig makeConfig(Backend backend, Provider provider, const s
     return core::loadFrozenConfigFromString(text, "mhd_composition_production_path");
   }
   text += "\n[mhd_nonideal]\nenabled = true\nohmic_enabled = true\n";
+  if (all_nonideal_terms) text += "hall_enabled = true\nambipolar_enabled = true\n";
   if (provider == Provider::kTable) {
     text += "coefficient_provider = table\ncoefficient_table_path = " + table.string() +
         "\ncomposition_id = solar\ngrain_model_id = none\n";
@@ -134,6 +136,7 @@ inline core::FrozenConfig makeConfig(Backend backend, Provider provider, const s
     std::snprintf(buffer, sizeof(buffer), "%.17g", eta_constant_cgs);
     text += "coefficient_provider = constant\neta_ohmic_phys_cgs = " + std::string(buffer) + "\n";
   }
+  text += extra;
   return core::loadFrozenConfigFromString(text, "mhd_composition_production_path");
 }
 
@@ -187,7 +190,8 @@ struct TableSpec {
 
 inline TableSpec writeTable(const core::UnitSystem& units, double eta_code_target,
                             const std::string& tag = "chui_pass19_composition_table_v1",
-                            double mu_low = 0.3, double mu_high = 4.0, double log_t_margin = 1.0) {
+                            double mu_low = 0.3, double mu_high = 4.0, double log_t_margin = 1.0,
+                            double hall_ratio = 0.0, double ambipolar_ratio = 0.0) {
   const mhd::MhdPhysicalPropertyModel model{.units = &units, .mean_molecular_weight = 1.0};
   // mu (proton masses) of the fixture spans roughly [0.5, 2.5]; |B| spans
   // the seeded field [0.3, 0.7]. Axes are widened by +-1 dex.
@@ -210,8 +214,8 @@ inline TableSpec writeTable(const core::UnitSystem& units, double eta_code_targe
         (void)r;
         (void)b;
         ohmic.push_back(spec.eta_ref_cgs * std::pow(10.0, t) / spec.t_ref_k);
-        hall.push_back(0.0);
-        ambipolar.push_back(0.0);
+        hall.push_back(hall_ratio * ohmic.back());
+        ambipolar.push_back(ambipolar_ratio * ohmic.back());
       }
     }
   }
@@ -222,7 +226,10 @@ inline TableSpec writeTable(const core::UnitSystem& units, double eta_code_targe
       zero_ohmic.push_back(spec.eta_ref_cgs * std::pow(10.0, t) / spec.t_ref_k);
     }
   }
-  std::vector<double> zero(axis_rho.size() * axis_t.size(), 0.0);
+  std::vector<double> zero_hall = zero_ohmic;
+  std::vector<double> zero_ambipolar = zero_ohmic;
+  for (double& v : zero_hall) v *= hall_ratio;
+  for (double& v : zero_ambipolar) v *= ambipolar_ratio;
   const hid_t file = H5Fcreate(spec.path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
   const hid_t root = H5Gopen2(file, "/", H5P_DEFAULT);
   writeAttribute(root, "ContractId", "chui_mhd_transport_table_v1");
@@ -238,8 +245,8 @@ inline TableSpec writeTable(const core::UnitSystem& units, double eta_code_targe
   writeDoubles(file, "/EtaHallCgs", {2, 2, 2, 1, 1}, hall, "cm^2/s");
   writeDoubles(file, "/EtaAmbipolarCgs", {2, 2, 2, 1, 1}, ambipolar, "cm^2/s");
   writeDoubles(file, "/BZeroLimit/EtaOhmicCgs", {2, 2, 1, 1}, zero_ohmic, "cm^2/s");
-  writeDoubles(file, "/BZeroLimit/EtaHallCgs", {2, 2, 1, 1}, zero, "cm^2/s");
-  writeDoubles(file, "/BZeroLimit/EtaAmbipolarCgs", {2, 2, 1, 1}, zero, "cm^2/s");
+  writeDoubles(file, "/BZeroLimit/EtaHallCgs", {2, 2, 1, 1}, zero_hall, "cm^2/s");
+  writeDoubles(file, "/BZeroLimit/EtaAmbipolarCgs", {2, 2, 1, 1}, zero_ambipolar, "cm^2/s");
   H5Fclose(file);
   return spec;
 }

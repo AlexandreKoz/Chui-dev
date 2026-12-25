@@ -20,6 +20,7 @@
 #include "cosmosim/core/openmp_runtime.hpp"
 #include "cosmosim/core/terminal_fault.hpp"
 #include "mhd/internal/mhd_nonideal_slot_layout.hpp"
+#include "mhd/internal/mhd_tile_plan.hpp"
 
 #if COSMOSIM_HAVE_OPENMP
 #include <omp.h>
@@ -316,6 +317,37 @@ class RollbackGuard {
   bool m_active = true;
 };
 
+// MHD-21A: a tile stores its own edges. Along each transverse axis it takes
+// planes [first, first + extent); only the last tile also takes the upper
+// patch plane, so every patch edge is written once.
+void copyOwnedEdges(MhdEdgeEmfStorage& to, const MhdEdgeEmfStorage& from,
+                    const MhdPatchGeometry& patch, const MhdPatchGeometry& tile,
+                    const std::array<std::size_t, 3>& first) noexcept {
+  const std::array<std::size_t, 3> n{patch.nx, patch.ny, patch.nz};
+  const std::array<std::size_t, 3> t{tile.nx, tile.ny, tile.nz};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::span<const double> source = emfLane(from, axis);
+    std::span<double> target = emfLane(to, axis);
+    std::array<std::size_t, 3> count = t;
+    for (std::size_t other = 0; other < 3U; ++other) {
+      if (other != axis && first[other] + t[other] == n[other]) {
+        ++count[other];
+      }
+    }
+    for (std::size_t k = 0; k < count[2]; ++k) {
+      for (std::size_t j = 0; j < count[1]; ++j) {
+        for (std::size_t i = 0; i < count[0]; ++i) {
+          target[edgeIndex(patch, axis, static_cast<std::int64_t>(first[0] + i),
+                           static_cast<std::int64_t>(first[1] + j),
+                           static_cast<std::int64_t>(first[2] + k))] =
+              source[edgeIndex(tile, axis, static_cast<std::int64_t>(i),
+                               static_cast<std::int64_t>(j), static_cast<std::int64_t>(k))];
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -349,6 +381,16 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
   const std::size_t slots =
       std::min<std::size_t>(m_config.batch_patches, std::max<std::size_t>(m_local.size(), 1U));
   m_slots.resize(m_local.empty() ? 0U : slots);
+  if (m_config.tile_cells != 0U) {
+    if (!m_config.tiled_execution || m_config.tile_cells < internal::k_min_tile_cells ||
+        m_config.tile_cells > internal::k_max_tile_cells ||
+        m_config.tile_cells < m_policy.ghostCells()) {
+      throw MhdError(MhdErrorCode::kInvalidField,
+                     makeContext("mhd_level_stepper",
+                                 "tile_cells requires tiled_execution and lies in [4, 32]"));
+    }
+    setTiling(m_config.tile_cells, m_config.batch_patches);
+  }
   m_communication_cap = m_config.comm_budget_bytes;
 }
 
@@ -1368,7 +1410,11 @@ void MhdLevelStepper::exchangeHalo(double scale_factor) {
 
 template <class Fn>
 void MhdLevelStepper::forEachLocalPatchBatched(Fn&& fn) {
-  const std::size_t count = m_local.size();
+  forEachBatched(m_local.size(), std::forward<Fn>(fn));
+}
+
+template <class Fn>
+void MhdLevelStepper::forEachBatched(std::size_t count, Fn&& fn) {
   const std::size_t slots = m_slots.size();
   if (count == 0U) {
     return;
@@ -1396,6 +1442,38 @@ void MhdLevelStepper::forEachLocalPatchBatched(Fn&& fn) {
       }
     }
   }
+}
+
+MhdPrimitiveState MhdLevelStepper::prolongedPrimitive(const ProlongCell& recipe,
+                                                      const BatchSlot& slot,
+                                                      std::uint64_t& fallbacks) const {
+  const double* center =
+      slot.cell_samples.data() + m_cell_values * static_cast<std::size_t>(recipe.center);
+  std::array<double, 9> value{};
+  for (std::size_t lane = 0; lane < 9U; ++lane) {
+    value[lane] = center[lane];
+  }
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::int32_t minus = recipe.neighbour[2U * axis];
+    const std::int32_t plus = recipe.neighbour[2U * axis + 1U];
+    if (minus < 0 || plus < 0) {
+      ++fallbacks;
+      continue;
+    }
+    const double* lower = slot.cell_samples.data() + m_cell_values * static_cast<std::size_t>(minus);
+    const double* upper = slot.cell_samples.data() + m_cell_values * static_cast<std::size_t>(plus);
+    const double offset = 0.25 * static_cast<double>(recipe.half[axis]);
+    for (std::size_t lane = 0; lane < 9U; ++lane) {
+      value[lane] += offset * minmod(center[lane] - lower[lane], upper[lane] - center[lane]);
+    }
+  }
+  MhdPrimitiveState state = unpackPrimitive(value.data());
+  if (!(state.rho_comoving > 0.0) || !(state.pressure_comoving > 0.0) ||
+      !std::isfinite(state.rho_comoving) || !std::isfinite(state.pressure_comoving)) {
+    state = unpackPrimitive(center);
+    ++fallbacks;
+  }
+  return state;
 }
 
 void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slot,
@@ -1464,39 +1542,15 @@ void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slo
   // pressure stay positive by construction); a missing neighbour sample
   // (physical boundary or a two-level jump) gives a counted zero slope.
   for (const ProlongCell& recipe : plan.prolong_cells) {
-    const double* center =
-        slot.cell_samples.data() + m_cell_values * static_cast<std::size_t>(recipe.center);
-    std::array<double, 9> value{};
-    for (std::size_t lane = 0; lane < 9U; ++lane) {
-      value[lane] = center[lane];
-    }
-    for (std::size_t axis = 0; axis < 3U; ++axis) {
-      const std::int32_t minus = recipe.neighbour[2U * axis];
-      const std::int32_t plus = recipe.neighbour[2U * axis + 1U];
-      if (minus < 0 || plus < 0) {
-        ++slot.slope_fallbacks;
-        continue;
-      }
-      const double* lower = slot.cell_samples.data() + m_cell_values * static_cast<std::size_t>(minus);
-      const double* upper = slot.cell_samples.data() + m_cell_values * static_cast<std::size_t>(plus);
-      const double offset = 0.25 * static_cast<double>(recipe.half[axis]);
-      for (std::size_t lane = 0; lane < 9U; ++lane) {
-        value[lane] += offset * minmod(center[lane] - lower[lane], upper[lane] - center[lane]);
-      }
-    }
-    MhdPrimitiveState state = unpackPrimitive(value.data());
-    if (!(state.rho_comoving > 0.0) || !(state.pressure_comoving > 0.0) ||
-        !std::isfinite(state.rho_comoving) || !std::isfinite(state.pressure_comoving)) {
-      state = unpackPrimitive(center);
-      ++slot.slope_fallbacks;
-    }
+    const MhdPrimitiveState state = prolongedPrimitive(recipe, slot, slot.slope_fallbacks);
     primitives.store(recipe.dst, state);
     if (m_cell_values == 10U) {
       // Pass 19: the particle closure of a prolonged ghost is the coarse
       // centre value (piecewise constant: no slope, so x stays a convex
       // value of the coarse closure and the coefficient sample is the
       // coarse cell's own composition).
-      primitives.inverse_mu_amu[primitives.index(recipe.dst)] = center[9];
+      primitives.inverse_mu_amu[primitives.index(recipe.dst)] =
+          slot.cell_samples[m_cell_values * static_cast<std::size_t>(recipe.center) + 9U];
     }
   }
   for (const ProlongFace& recipe : plan.prolong_faces) {
@@ -1941,9 +1995,9 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
   slot_layout.owns_edge_outputs = false;
   std::array<std::size_t, k_nonideal_slot_lanes> nonideal_counts{};
   for (const PatchRuntime& patch : m_local) {
-    slot_layout.maxWith(mhdStageWorkspaceLayout(patch.binding.geometry, m_policy.reconstruction,
+    slot_layout.maxWith(mhdStageWorkspaceLayout(slotGeometry(patch), m_policy.reconstruction,
                                                 /*owns_edge_outputs=*/false));
-    const auto counts = nonIdealSlotCounts(patch.binding.geometry);
+    const auto counts = nonIdealSlotCounts(slotGeometry(patch));
     for (std::size_t lane = 0; lane < counts.size(); ++lane) {
       nonideal_counts[lane] = std::max(nonideal_counts[lane], counts[lane]);
     }
@@ -1958,7 +2012,36 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       reserveNonIdealSlot(slot.nonideal, nonideal_counts);
     }
     for (const PatchRuntime& patch : m_local) {
-      slot.workspace.resize(patch.binding.geometry, m_policy.reconstruction);
+      const MhdPatchGeometry shape = slotGeometry(patch);
+      if (!m_tiles.empty()) {
+        // Allocate each tile lane once at its largest shape; later tiles
+        // re-shape inside that capacity.
+        if (shape.cellCount() > slot.tile_increment.size()) {
+          slot.tile_increment.resize(shape.cellCount());
+        }
+        slot.tile_emf.reserveLanes(shape.edgeCountX(), shape.edgeCountY(), shape.edgeCountZ());
+        const std::array<std::size_t, 3> face_counts{shape.faceCountX(), shape.faceCountY(),
+                                                     shape.faceCountZ()};
+        const std::array<std::size_t, 3> plane{shape.ny * shape.nz, shape.nx * shape.nz,
+                                               shape.nx * shape.ny};
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          const std::size_t record_count = plane[axis] * MhdBoundaryFaceFluxes::k_values_per_face;
+          for (MhdDoubleArray& lane : slot.tile_records.values[axis]) {
+            if (record_count > lane.size()) {
+              lane.resize(record_count, 0.0);
+            }
+          }
+          if ((mass_integrals || m_allocated_mass_integrals) &&
+              face_counts[axis] > slot.tile_mass[axis].size()) {
+            slot.tile_mass[axis].resize(face_counts[axis], 0.0);
+          }
+        }
+        if ((nonideal || m_allocated_nonideal) &&
+            shape.cellCount() > slot.tile_energy_rate.size()) {
+          slot.tile_energy_rate.resize(shape.cellCount(), 0.0);
+        }
+      }
+      slot.workspace.resize(shape, m_policy.reconstruction);
       if (m_cell_values == 10U) {
         slot.workspace.primitives.enableParticleClosureLane(true);  // follows later resizes
       }
@@ -2080,7 +2163,8 @@ std::span<const double> MhdLevelStepper::stage0Energy(const PatchRuntime& patch)
 }
 
 bool MhdLevelStepper::rklEmfLentFromSlots() const noexcept {
-  return !m_local.empty() && m_slots.size() == m_local.size();
+  // A tile slot cannot host a patch-sized EMF.
+  return m_tiles.empty() && !m_local.empty() && m_slots.size() == m_local.size();
 }
 
 void MhdLevelStepper::lendRklEmf() {
@@ -2167,6 +2251,20 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
                                  MhdLevelAdvanceResult& result) {
   exchangeHalo(scale_factor);
   collective("ideal.evaluate", [&]() {
+    if (!m_tiles.empty()) {
+      const std::size_t stage = alpha == 0.0 ? 0U : 1U;
+      if (m_track_mass_integrals) {
+        for (PatchRuntime& patch : m_local) {
+          for (MhdDoubleArray& lane : patch.mass_integral[stage]) {
+            lane.fill(0.0);
+          }
+        }
+      }
+      forEachBatched(m_tiles.size(), [&](std::size_t index, BatchSlot& slot) {
+        evaluateIdealTile(m_tiles[index], slot, stage, weight, scale_factor, hubble, expansion);
+      });
+      applyPatchEdgeRules();
+    } else {
     forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
       PatchRuntime& patch = m_local[index];
       prepareSlot(index, slot, scale_factor);
@@ -2197,6 +2295,7 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
                                     expansion, weight, slot.workspace, patch.increment,
                                     slot.counters, m_track_mass_integrals ? &mass_target : nullptr);
     });
+    }
     for (BatchSlot& slot : m_slots) {
       counters += slot.counters;
       slot.counters = MhdStageCounters{};
@@ -2282,6 +2381,12 @@ double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, doubl
     for (BatchSlot& slot : m_slots) {
       slot.stable_dt = std::numeric_limits<double>::infinity();
     }
+    if (!m_tiles.empty()) {
+      forEachBatched(m_tiles.size(), [&](std::size_t index, BatchSlot& slot) {
+        evaluateNonIdealEmfTile(m_tiles[index], slot, kind, scale_factor);
+      });
+      applyPatchEdgeRules();
+    } else {
     forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
       PatchRuntime& patch = m_local[index];
       prepareSlot(index, slot, scale_factor);
@@ -2299,6 +2404,7 @@ double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, doubl
       m_nonideal->computeEmf(kind, patch.binding.geometry, patch.boundary, slot.workspace.staggered,
                              scale_factor, slot.nonideal, slot.workspace.emf, slot.transport);
     });
+    }
     for (BatchSlot& slot : m_slots) {
       local_stable = std::min(local_stable, slot.stable_dt);
       diagnostics += slot.transport;
@@ -2311,6 +2417,11 @@ double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, doubl
       m_transport->size() > 1 ? m_transport->allreduceMinDouble(local_stable) : local_stable;
   reconcileEdges();
   collective("nonideal.energy", [&]() {
+    if (!m_tiles.empty()) {
+      forEachBatched(m_tiles.size(), [&](std::size_t index, BatchSlot& slot) {
+        applyNonIdealEnergyTile(m_tiles[index], slot, scale_factor);
+      });
+    } else {
     forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
       PatchRuntime& patch = m_local[index];
       prepareSlot(index, slot, scale_factor);
@@ -2321,6 +2432,7 @@ double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, doubl
                                   scale_factor, 1.0, slot.nonideal, patch.energy_rate.span());
       copyRecords(patch.energy_records, slot.nonideal.boundary_energy);
     });
+    }
     for (BatchSlot& slot : m_slots) {
       slot.slope_fallbacks = 0U;  // already counted by the EMF pass
     }
@@ -2599,19 +2711,26 @@ void MhdLevelStepper::forecastNonIdeal(const MhdStageContext& interval,
     std::array<double, k_max_batch_slots> slot_h{};
     slot_d.fill(std::numeric_limits<double>::infinity());
     slot_h.fill(std::numeric_limits<double>::infinity());
-    forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
-      PatchRuntime& patch = m_local[index];
-      prepareSlot(index, slot, interval.scale_factor);
+    const auto sample = [&](const MhdPatchGeometry& geometry, BatchSlot& slot) {
       const NonIdealCoefficientLease lease(slot.workspace, slot.nonideal);
-      slot.nonideal.resize(patch.binding.geometry, false);
-      m_nonideal->evaluateCoefficients(patch.binding.geometry, slot.workspace.primitives,
-                                       interval.scale_factor, slot.nonideal, slot.transport);
+      slot.nonideal.resize(geometry, false);
+      m_nonideal->evaluateCoefficients(geometry, slot.workspace.primitives, interval.scale_factor,
+                                       slot.nonideal, slot.transport);
       const auto s = static_cast<std::size_t>(&slot - m_slots.data());
-      slot_d[s] = std::min(slot_d[s], m_nonideal->diffusionStableTimeStep(patch.binding.geometry,
-                                                                           slot.nonideal));
-      slot_h[s] = std::min(slot_h[s],
-                           m_nonideal->hallStableTimeStep(patch.binding.geometry, slot.nonideal));
-    });
+      slot_d[s] = std::min(slot_d[s], m_nonideal->diffusionStableTimeStep(geometry, slot.nonideal));
+      slot_h[s] = std::min(slot_h[s], m_nonideal->hallStableTimeStep(geometry, slot.nonideal));
+    };
+    if (!m_tiles.empty()) {
+      forEachBatched(m_tiles.size(), [&](std::size_t index, BatchSlot& slot) {
+        prepareTile(m_tiles[index], slot, interval.scale_factor);
+        sample(tileGeometry(m_tiles[index]), slot);
+      });
+    } else {
+      forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
+        prepareSlot(index, slot, interval.scale_factor);
+        sample(m_local[index].binding.geometry, slot);
+      });
+    }
     for (std::size_t s = 0; s < m_slots.size(); ++s) {
       dt_diffusion = std::min(dt_diffusion, slot_d[s]);
       dt_hall = std::min(dt_hall, slot_h[s]);
@@ -2709,7 +2828,8 @@ void MhdLevelStepper::validateAccepted(double scale_factor, MhdLevelAdvanceResul
 
 std::uint64_t MhdLevelStepper::topologyCapacityBytes() const noexcept {
   std::uint64_t bytes = m_topo.capacity() * sizeof(TopoPatch) +
-      m_local.capacity() * sizeof(PatchRuntime) + m_slots.capacity() * sizeof(BatchSlot);
+      m_local.capacity() * sizeof(PatchRuntime) + m_slots.capacity() * sizeof(BatchSlot) +
+      m_tiles.capacity() * sizeof(Tile);
   for (const auto& bins : m_bins) {
     bytes += bins.capacity() * sizeof(bins.front());
   }
@@ -2760,7 +2880,10 @@ MhdLevelCapacityBreakdown MhdLevelStepper::measuredCapacity() const noexcept {
   for (const BatchSlot& slot : m_slots) {
     bytes += slot.workspace.ownedCapacityBytes() + slot.nonideal.ownedCapacityBytes() +
         slot.cell_samples.ownedCapacityBytes() + slot.face_samples.ownedCapacityBytes() +
-        slot.values.capacity() * sizeof(double);
+        slot.values.capacity() * sizeof(double) + slot.tile_increment.ownedCapacityBytes() +
+        slot.tile_emf.ownedCapacityBytes() + slot.tile_records.ownedCapacityBytes() +
+        slot.tile_energy_rate.ownedCapacityBytes() + slot.tile_mass[0].ownedCapacityBytes() +
+        slot.tile_mass[1].ownedCapacityBytes() + slot.tile_mass[2].ownedCapacityBytes();
     measured.max_slot_signal_bytes =
         std::max(measured.max_slot_signal_bytes, slot.workspace.signals.ownedCapacityBytes());
   }
@@ -2828,6 +2951,7 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
   std::uint32_t max_face_samples = 0U;
   std::size_t max_item_values = 0U;
   std::size_t max_padded_cells = 0U;  // pass 19: inverse_mu_amu slot lane
+  std::uint64_t tile_output_bytes = 0U;  // MHD-21A: tile-sized kernel outputs
   for (const PatchRuntime& patch : m_local) {
     const MhdPatchGeometry& geo = patch.binding.geometry;
     const std::size_t cells = geo.cellCount();
@@ -2874,16 +2998,29 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     }
     plan.level_resident_bytes += resident;
     plan.active_cells += cells;
+    const MhdPatchGeometry shape = slotGeometry(patch);
     slot_layout.maxWith(
-        mhdStageWorkspaceLayout(geo, m_policy.reconstruction, /*owns_edge_outputs=*/false));
+        mhdStageWorkspaceLayout(shape, m_policy.reconstruction, /*owns_edge_outputs=*/false));
     if (m_cell_values == 10U) {
       const std::size_t ghost = m_policy.ghostCells();
-      max_padded_cells = std::max(max_padded_cells, (geo.nx + 2U * ghost) *
-                                                        (geo.ny + 2U * ghost) *
-                                                        (geo.nz + 2U * ghost));
+      max_padded_cells = std::max(max_padded_cells, (shape.nx + 2U * ghost) *
+                                                        (shape.ny + 2U * ghost) *
+                                                        (shape.nz + 2U * ghost));
+    }
+    if (!m_tiles.empty()) {
+      std::uint64_t bytes = 6U * lane(shape.cellCount()) + lane(shape.edgeCountX()) +
+          lane(shape.edgeCountY()) + lane(shape.edgeCountZ()) +
+          record_bytes(shape, MhdBoundaryFaceFluxes::k_values_per_face);
+      if (nonideal) {
+        bytes += lane(shape.cellCount());
+      }
+      if (mass_integrals) {
+        bytes += lane(shape.faceCountX()) + lane(shape.faceCountY()) + lane(shape.faceCountZ());
+      }
+      tile_output_bytes = std::max(tile_output_bytes, bytes);
     }
     if (nonideal) {
-      const auto counts = nonIdealSlotCounts(geo);
+      const auto counts = nonIdealSlotCounts(shape);
       for (std::size_t index = 0; index < counts.size(); ++index) {
         nonideal_counts[index] = std::max(nonideal_counts[index], counts[index]);
       }
@@ -2904,6 +3041,7 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     per_slot += count == 0U ? 0U : lane(count);
   }
   plan.slot_signal_bytes = slot_layout.signalBytes();
+  per_slot += tile_output_bytes;
   per_slot += lane(max_padded_cells) +
       lane(m_cell_values * static_cast<std::size_t>(max_cell_samples)) +
       lane(static_cast<std::size_t>(max_face_samples)) + max_item_values * sizeof(double);
@@ -2919,6 +3057,14 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
         cells += m_local[p].binding.geometry.cellCount();
       }
       smallest = std::min(smallest, cells);
+    }
+    plan.batch_active_cells = smallest;
+  }
+  if (!m_tiles.empty()) {
+    plan.tile_cells = static_cast<std::uint32_t>(m_tile_cells);
+    std::uint64_t smallest = std::numeric_limits<std::uint64_t>::max();
+    for (const PatchRuntime& patch : m_local) {
+      smallest = std::min<std::uint64_t>(smallest, patch.binding.geometry.cellCount());
     }
     plan.batch_active_cells = smallest;
   }
@@ -2969,8 +3115,15 @@ void MhdLevelStepper::admitMemory(core::MemoryGovernor& governor, const MhdLevel
 
     const auto* topology_governor = m_admission_governor != nullptr
         ? m_admission_governor : m_config.topology_governor;
+    const bool may_tile =
+        m_config.tiled_execution && !m_local.empty() && ownedCapacityBytes() == 0U;
     for (;;) {
       plan = planMemory(mode, limits);
+      if (may_tile &&
+          plan.bytesPerActiveCell() > static_cast<double>(limits.scratch_bytes_per_active_cell) &&
+          narrowTiling()) {
+        continue;
+      }
       require_scratch_limit();
       replace_phase = !m_admission.admitted() || m_admission_governor != &governor ||
           m_admission.phaseResidentBytes() < plan.level_resident_bytes ||
@@ -2984,8 +3137,13 @@ void MhdLevelStepper::admitMemory(core::MemoryGovernor& governor, const MhdLevel
         phase_replacement = MhdMemoryAdmission(governor, aggregate, 1U, false, "mhd_level_stepper");
         break;
       } catch (const MhdError& error) {
-        if (error.code() != MhdErrorCode::kMemoryBudgetExceeded || m_slots.size() <= 1U ||
-            ownedCapacityBytes() != 0U) throw;
+        if (error.code() != MhdErrorCode::kMemoryBudgetExceeded || ownedCapacityBytes() != 0U) {
+          throw;
+        }
+        if (m_slots.size() <= 1U) {
+          if (may_tile && narrowTiling()) continue;
+          throw;
+        }
       }
       m_slots.resize(std::max<std::size_t>(1U, m_slots.size() / 2U));
     }
@@ -3322,6 +3480,604 @@ MhdConservationBudget MhdLevelStepper::levelBudget(double scale_factor) {
         m_transport->allreduceMaxDouble(total.divergence_max_normalized);
   }
   return total;
+}
+
+// ---------------------------------------------------------------------------
+// MHD-21A: tiled kernel execution
+//
+// A tile is a box of one patch's cells. The unchanged kernels run on a
+// tile-sized geometry in a tile-sized slot, with ghost data taken from the
+// immutable stage state (the patch's own gas and faces, or the same halo items
+// a whole patch uses). Fluxes on a face shared by two tiles come from bitwise
+// identical inputs; each tile applies them to its own cells only, and every
+// level-resident face, edge and record is written by exactly one tile, so the
+// result does not depend on tile or worker order.
+// ---------------------------------------------------------------------------
+
+void MhdLevelStepper::setTiling(std::size_t tile_cells, std::size_t slot_count) {
+  m_tiles.clear();
+  m_tile_cells = tile_cells;
+  if (tile_cells != 0U) {
+    for (std::size_t index = 0; index < m_local.size(); ++index) {
+      const MhdPatchGeometry& g = m_local[index].binding.geometry;
+      const std::array<std::size_t, 3> n{g.nx, g.ny, g.nz};
+      std::array<std::size_t, 3> count{};
+      for (std::size_t axis = 0; axis < 3U; ++axis) {
+        count[axis] = internal::tileCountAlong(n[axis], tile_cells);
+      }
+      for (std::size_t k = 0; k < count[2]; ++k) {
+        for (std::size_t j = 0; j < count[1]; ++j) {
+          for (std::size_t i = 0; i < count[0]; ++i) {
+            const std::array<std::size_t, 3> at{i, j, k};
+            Tile tile{};
+            tile.patch = index;
+            for (std::size_t axis = 0; axis < 3U; ++axis) {
+              const auto range = internal::tileRange(n[axis], count[axis], at[axis]);
+              tile.first[axis] = range[0];
+              tile.cells[axis] = range[1];
+            }
+            m_tiles.push_back(tile);
+          }
+        }
+      }
+    }
+  }
+  const std::size_t units = tile_cells == 0U ? m_local.size() : m_tiles.size();
+  const std::size_t slots =
+      std::min<std::size_t>(slot_count, std::max<std::size_t>(units, 1U));
+  m_slots.clear();
+  m_slots.resize(m_local.empty() ? 0U : slots);
+}
+
+// Next admission candidate: tiles of 16 then 8 cells per axis (or only the
+// forced size), halving the slot count within one size.
+bool MhdLevelStepper::narrowTiling() {
+  if (m_tile_cells != 0U && m_slots.size() > 1U) {
+    setTiling(m_tile_cells, m_slots.size() / 2U);
+    return true;
+  }
+  if (m_config.tile_cells != 0U) {
+    return false;
+  }
+  const std::size_t previous = m_tile_cells;
+  const std::size_t previous_slots = m_slots.size();
+  for (const std::size_t candidate : {std::size_t{16U}, std::size_t{8U}}) {
+    if (previous != 0U && candidate >= previous) {
+      continue;
+    }
+    setTiling(candidate, m_config.batch_patches);
+    if (m_tiles.size() > m_local.size()) {
+      return true;
+    }
+  }
+  setTiling(previous, previous_slots);
+  return false;
+}
+
+MhdPatchGeometry MhdLevelStepper::tileGeometry(const Tile& tile) const noexcept {
+  MhdPatchGeometry geometry = m_local[tile.patch].binding.geometry;
+  geometry.nx = tile.cells[0];
+  geometry.ny = tile.cells[1];
+  geometry.nz = tile.cells[2];
+  return geometry;
+}
+
+MhdPatchGeometry MhdLevelStepper::slotGeometry(const PatchRuntime& patch) const noexcept {
+  MhdPatchGeometry geometry = patch.binding.geometry;
+  if (m_tile_cells != 0U) {
+    const auto largest = [this](std::size_t cells) {
+      const std::size_t count = internal::tileCountAlong(cells, m_tile_cells);
+      return (cells + count - 1U) / count;
+    };
+    geometry.nx = largest(geometry.nx);
+    geometry.ny = largest(geometry.ny);
+    geometry.nz = largest(geometry.nz);
+  }
+  return geometry;
+}
+
+// Boundary kinds of a tile's sides: the patch kinds where the tile spans the
+// axis; otherwise only physical walls and open sides it touches remain.
+MhdPatchBoundary MhdLevelStepper::tileBoundary(const Tile& tile) const noexcept {
+  const PatchRuntime& patch = m_local[tile.patch];
+  const MhdPatchGeometry& g = patch.binding.geometry;
+  MhdPatchBoundary boundary = patch.boundary;
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::size_t extent = extentAlong(g, axis);
+    if (tile.cells[axis] == extent) {
+      continue;
+    }
+    const auto side = [](MhdBoundaryKind kind, bool touches) {
+      return touches && (kind == MhdBoundaryKind::kOpen ||
+                         kind == MhdBoundaryKind::kReflectingConductingWall)
+          ? kind
+          : MhdBoundaryKind::kNeighborPatch;
+    };
+    boundary.lower[axis] = side(patch.boundary.lower[axis], tile.first[axis] == 0U);
+    boundary.upper[axis] =
+        side(patch.boundary.upper[axis], tile.first[axis] + tile.cells[axis] == extent);
+  }
+  return boundary;
+}
+
+// The tile equivalent of prepareSlot(): every value equals the one the
+// whole-patch cube holds at the same patch coordinate.
+void MhdLevelStepper::prepareTile(const Tile& tile, BatchSlot& slot, double scale_factor) {
+  PatchRuntime& patch = m_local[tile.patch];
+  const MhdPatchGeometry& g = patch.binding.geometry;
+  if (!(scale_factor > 0.0) || !std::isfinite(scale_factor)) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   makeContext("mhd_primitive_recovery", "non-positive scale factor"));
+  }
+  slot.workspace.resize(tileGeometry(tile), m_policy.reconstruction);
+  MhdPrimitivePatch& primitives = slot.workspace.primitives;
+  MhdStaggeredFieldPatch& staggered = slot.workspace.staggered;
+  const auto ghost = static_cast<std::ptrdiff_t>(m_policy.ghostCells());
+  const auto staggered_ghost = static_cast<std::ptrdiff_t>(k_mhd_staggered_tangential_ghost);
+  const std::array<std::ptrdiff_t, 3> t{static_cast<std::ptrdiff_t>(tile.cells[0]),
+                                        static_cast<std::ptrdiff_t>(tile.cells[1]),
+                                        static_cast<std::ptrdiff_t>(tile.cells[2])};
+  const std::array<std::ptrdiff_t, 3> first{static_cast<std::ptrdiff_t>(tile.first[0]),
+                                            static_cast<std::ptrdiff_t>(tile.first[1]),
+                                            static_cast<std::ptrdiff_t>(tile.first[2])};
+  const std::array<std::ptrdiff_t, 3> n{static_cast<std::ptrdiff_t>(g.nx),
+                                        static_cast<std::ptrdiff_t>(g.ny),
+                                        static_cast<std::ptrdiff_t>(g.nz)};
+  std::array<internal::TileAxisMap, 3> map{};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    map[axis] = internal::makeTileAxisMap(tile.first[axis], tile.cells[axis],
+                                          extentAlong(g, axis), m_policy.ghostCells(),
+                                          patch.boundary.lower[axis], patch.boundary.upper[axis]);
+  }
+  const bool closure = m_cell_values == 10U;
+  // A wall image negates the normal velocity and the tangential field.
+  const auto mirror = [](MhdPrimitiveState state, const std::array<bool, 3>& odd) {
+    if (odd[0]) {
+      state.vel_x_peculiar = -state.vel_x_peculiar;
+      state.by_comoving = -state.by_comoving;
+      state.bz_comoving = -state.bz_comoving;
+    }
+    if (odd[1]) {
+      state.vel_y_peculiar = -state.vel_y_peculiar;
+      state.bz_comoving = -state.bz_comoving;
+      state.bx_comoving = -state.bx_comoving;
+    }
+    if (odd[2]) {
+      state.vel_z_peculiar = -state.vel_z_peculiar;
+      state.bx_comoving = -state.bx_comoving;
+      state.by_comoving = -state.by_comoving;
+    }
+    return state;
+  };
+
+  // Cells held by this patch (tile cells and ghosts).
+  const std::span<const double> phi_x = patch.binding.faces.phi_x;
+  const std::span<const double> phi_y = patch.binding.faces.phi_y;
+  const std::span<const double> phi_z = patch.binding.faces.phi_z;
+  std::size_t bad = 0U;
+  for (std::ptrdiff_t k = -ghost; k < t[2] + ghost; ++k) {
+    const std::ptrdiff_t pk = map[2].at(k);
+    if (pk < 0 || pk >= n[2]) continue;
+    for (std::ptrdiff_t j = -ghost; j < t[1] + ghost; ++j) {
+      const std::ptrdiff_t pj = map[1].at(j);
+      if (pj < 0 || pj >= n[1]) continue;
+      for (std::ptrdiff_t i = -ghost; i < t[0] + ghost; ++i) {
+        const std::ptrdiff_t pi = map[0].at(i);
+        if (pi < 0 || pi >= n[0]) continue;
+        const auto ui = static_cast<std::size_t>(pi);
+        const auto uj = static_cast<std::size_t>(pj);
+        const auto uk = static_cast<std::size_t>(pk);
+        const std::size_t cell = g.cellIndex(ui, uj, uk);
+        MhdPrimitiveState state{};
+        if (!m_operator.recoverCellPrimitive(
+                patch.binding.gas->loadGas(cell),
+                MhdStepOperator::cellFieldFromFaces(g, phi_x, phi_y, phi_z, ui, uj, uk),
+                scale_factor, state)) {
+          ++bad;
+          continue;
+        }
+        const MhdIndex3 local{i, j, k};
+        primitives.store(local, mirror(state, {map[0].odd(i), map[1].odd(j), map[2].odd(k)}));
+        if (closure) {
+          primitives.inverse_mu_amu[primitives.index(local)] =
+              patch.closure_particle[cell] / patch.closure_mass[cell];
+        }
+      }
+    }
+  }
+  if (bad != 0U) {
+    MhdFailureContext failure = makeContext(
+        "mhd_level_stepper",
+        std::to_string(bad) + " inadmissible cell(s) at stage preparation (no floor applied)");
+    failure.patch_id = patch.binding.patch_id;
+    failure.geometry_generation = patch.binding.geometry_generation;
+    failure.scale_factor = scale_factor;
+    throw MhdError(MhdErrorCode::kNonPositiveState, std::move(failure));
+  }
+
+  // Staggered faces held by this patch.
+  const double inverse_sqrt_a = 1.0 / std::sqrt(scale_factor);
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::span<const double> lane = std::as_const(*this).faceLane(patch, axis);
+    const double inverse_area = 1.0 / faceArea(g, axis);
+    const std::size_t a = (axis + 1U) % 3U;
+    const std::size_t b = (axis + 2U) % 3U;
+    for (std::ptrdiff_t cb = -staggered_ghost; cb < t[b] + staggered_ghost; ++cb) {
+      const std::ptrdiff_t pb = map[b].at(cb);
+      if (pb < 0 || pb >= n[b]) continue;
+      for (std::ptrdiff_t ca = -staggered_ghost; ca < t[a] + staggered_ghost; ++ca) {
+        const std::ptrdiff_t pa = map[a].at(ca);
+        if (pa < 0 || pa >= n[a]) continue;
+        const double sign = map[a].odd(ca) != map[b].odd(cb) ? -1.0 : 1.0;
+        for (std::ptrdiff_t f = 0; f <= t[axis]; ++f) {
+          std::array<std::ptrdiff_t, 3> p{};
+          p[axis] = first[axis] + f;
+          p[a] = pa;
+          p[b] = pb;
+          const double value = lane[faceIndex(g, axis, p[0], p[1], p[2])];
+          if (!std::isfinite(value)) {
+            throw MhdError(MhdErrorCode::kInvalidField,
+                           makeContext("mhd_primitive_recovery", "non-finite face flux"));
+          }
+          MhdIndex3 local{};
+          local[axis] = f;
+          local[a] = ca;
+          local[b] = cb;
+          staggered.at(static_cast<MhdAxis>(axis), local) =
+              sign * (value * inverse_area * inverse_sqrt_a);
+        }
+      }
+    }
+    // Same guard as the whole-patch ghost fill: the two boundary planes of a
+    // self-periodic patch are one logical face set.
+    if (patch.boundary.lower[axis] == MhdBoundaryKind::kPeriodic && tile.first[axis] == 0U) {
+      for (std::size_t cb = 0; cb < tile.cells[b]; ++cb) {
+        for (std::size_t ca = 0; ca < tile.cells[a]; ++ca) {
+          std::array<std::int64_t, 3> p{};
+          p[a] = static_cast<std::int64_t>(tile.first[a] + ca);
+          p[b] = static_cast<std::int64_t>(tile.first[b] + cb);
+          const double lower = lane[faceIndex(g, axis, p[0], p[1], p[2])];
+          p[axis] = n[axis];
+          if (lower != lane[faceIndex(g, axis, p[0], p[1], p[2])]) {
+            throw MhdError(MhdErrorCode::kInvalidField,
+                           makeContext("mhd_induction",
+                                       "periodic patch carries different face fluxes on its two "
+                                       "boundary planes of the same logical face set"));
+          }
+        }
+      }
+    }
+  }
+
+  // Neighbour-side values: the patch halo items, clipped to this tile.
+  const HaloPlan& plan = patch.halo;
+  const auto cellLocals = [&](std::size_t axis, std::int64_t lo, std::int64_t hi) {
+    return internal::tileLocalsIn(map[axis], -ghost, t[axis] + ghost, lo, hi);
+  };
+  // Face lattice of normal `normal`: faces 0..t along it, staggered ghosts across.
+  const auto faceLocals = [&](std::size_t axis, std::size_t normal, std::int64_t lo,
+                              std::int64_t hi) {
+    if (axis != normal) {
+      return internal::tileLocalsIn(map[axis], -staggered_ghost, t[axis] + staggered_ghost, lo, hi);
+    }
+    internal::TileLocalList list{};
+    for (std::ptrdiff_t f = 0; f <= t[axis]; ++f) {
+      const std::ptrdiff_t p = first[axis] + f;
+      if (p >= lo && p < hi) {
+        list.local[list.count] = f;
+        list.patch[list.count] = p;
+        ++list.count;
+      }
+    }
+    return list;
+  };
+  for (const Item& item : plan.items) {
+    const bool cell_item =
+        item.kind == ItemKind::kGhostCellDirect || item.kind == ItemKind::kGhostCellRestricted;
+    const bool face_item =
+        item.kind == ItemKind::kGhostFaceDirect || item.kind == ItemKind::kGhostFaceRestricted;
+    std::array<internal::TileLocalList, 3> list{};
+    if (cell_item || face_item) {
+      for (std::size_t axis = 0; axis < 3U; ++axis) {
+        list[axis] = cell_item
+            ? cellLocals(axis, item.dst_box.lo[axis], item.dst_box.hi[axis])
+            : faceLocals(axis, item.axis, item.dst_box.lo[axis], item.dst_box.hi[axis]);
+      }
+      if (list[0].count == 0U || list[1].count == 0U || list[2].count == 0U) {
+        continue;
+      }
+    }
+    const double* values = nullptr;
+    if (m_topo[item.src].local != k_npos) {
+      slot.values.resize(itemValueCount(item));
+      computeItemValues(item, scale_factor, std::as_writable_bytes(std::span(slot.values)));
+      values = slot.values.data();
+    } else {
+      values = patch.halo_import.data() + item.import_offset;
+    }
+    if (item.kind == ItemKind::kSampleCellDirect || item.kind == ItemKind::kSampleCellRestricted) {
+      std::copy(values, values + m_cell_values,
+                slot.cell_samples.data() + m_cell_values * item.slot);
+      continue;
+    }
+    if (item.kind == ItemKind::kSampleFaceDirect) {
+      slot.face_samples[item.slot] = values[0];
+      continue;
+    }
+    if (!cell_item && !face_item) {
+      throw MhdError(MhdErrorCode::kStaleGeometry,
+                     makeContext("mhd_level_halo", "non-halo item in a halo plan"));
+    }
+    const std::int64_t width_x = item.dst_box.hi[0] - item.dst_box.lo[0];
+    const std::int64_t width_y = item.dst_box.hi[1] - item.dst_box.lo[1];
+    const std::size_t per_value = cell_item ? m_cell_values : 1U;
+    for (std::size_t lk = 0; lk < list[2].count; ++lk) {
+      for (std::size_t lj = 0; lj < list[1].count; ++lj) {
+        for (std::size_t li = 0; li < list[0].count; ++li) {
+          const std::int64_t offset = (list[0].patch[li] - item.dst_box.lo[0]) +
+              width_x * ((list[1].patch[lj] - item.dst_box.lo[1]) +
+                         width_y * (list[2].patch[lk] - item.dst_box.lo[2]));
+          const double* value = values + per_value * static_cast<std::size_t>(offset);
+          const MhdIndex3 local{list[0].local[li], list[1].local[lj], list[2].local[lk]};
+          if (cell_item) {
+            primitives.store(local, mirror(unpackPrimitive(value),
+                                           {map[0].odd(local[0]), map[1].odd(local[1]),
+                                            map[2].odd(local[2])}));
+            if (closure) {
+              primitives.inverse_mu_amu[primitives.index(local)] = value[9];
+            }
+          } else {
+            const std::size_t a = (item.axis + 1U) % 3U;
+            const std::size_t b = (item.axis + 2U) % 3U;
+            const double sign = map[a].odd(local[a]) != map[b].odd(local[b]) ? -1.0 : 1.0;
+            staggered.at(static_cast<MhdAxis>(item.axis), local) = sign * value[0];
+          }
+        }
+      }
+    }
+  }
+  // Coarse -> fine ghosts. The first tile of a patch also evaluates the
+  // recipes it does not need, so slope fallbacks are counted as for a patch.
+  const bool counts_fallbacks =
+      tile.first[0] == 0U && tile.first[1] == 0U && tile.first[2] == 0U;
+  std::uint64_t ignored_fallbacks = 0U;
+  for (const ProlongCell& recipe : plan.prolong_cells) {
+    std::array<internal::TileLocalList, 3> list{};
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      const auto q = static_cast<std::int64_t>(recipe.dst[axis]);
+      list[axis] = cellLocals(axis, q, q + 1);
+    }
+    const bool needed = list[0].count != 0U && list[1].count != 0U && list[2].count != 0U;
+    if (!needed && !counts_fallbacks) continue;
+    const MhdPrimitiveState state = prolongedPrimitive(
+        recipe, slot, counts_fallbacks ? slot.slope_fallbacks : ignored_fallbacks);
+    for (std::size_t lk = 0; lk < list[2].count; ++lk) {
+      for (std::size_t lj = 0; lj < list[1].count; ++lj) {
+        for (std::size_t li = 0; li < list[0].count; ++li) {
+          const MhdIndex3 local{list[0].local[li], list[1].local[lj], list[2].local[lk]};
+          primitives.store(local, mirror(state, {map[0].odd(local[0]), map[1].odd(local[1]),
+                                                 map[2].odd(local[2])}));
+          if (closure) {
+            primitives.inverse_mu_amu[primitives.index(local)] =
+                slot.cell_samples[m_cell_values * static_cast<std::size_t>(recipe.center) + 9U];
+          }
+        }
+      }
+    }
+  }
+  for (const ProlongFace& recipe : plan.prolong_faces) {
+    std::array<internal::TileLocalList, 3> list{};
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      const auto q = static_cast<std::int64_t>(recipe.dst[axis]);
+      list[axis] = faceLocals(axis, recipe.axis, q, q + 1);
+    }
+    const double first_sample = slot.face_samples[static_cast<std::size_t>(recipe.first)];
+    const double value = recipe.second < 0
+        ? first_sample
+        : 0.5 * (first_sample + slot.face_samples[static_cast<std::size_t>(recipe.second)]);
+    const std::size_t a = (static_cast<std::size_t>(recipe.axis) + 1U) % 3U;
+    const std::size_t b = (static_cast<std::size_t>(recipe.axis) + 2U) % 3U;
+    for (std::size_t lk = 0; lk < list[2].count; ++lk) {
+      for (std::size_t lj = 0; lj < list[1].count; ++lj) {
+        for (std::size_t li = 0; li < list[0].count; ++li) {
+          const MhdIndex3 local{list[0].local[li], list[1].local[lj], list[2].local[lk]};
+          const double sign = map[a].odd(local[a]) != map[b].odd(local[b]) ? -1.0 : 1.0;
+          staggered.at(static_cast<MhdAxis>(recipe.axis), local) = sign * value;
+        }
+      }
+    }
+  }
+}
+
+void MhdLevelStepper::evaluateIdealTile(const Tile& tile, BatchSlot& slot, std::size_t stage,
+                                        double weight, double scale_factor, double hubble,
+                                        bool expansion) {
+  prepareTile(tile, slot, scale_factor);
+  PatchRuntime& patch = m_local[tile.patch];
+  const MhdPatchGeometry& g = patch.binding.geometry;
+  const MhdPatchGeometry tg = tileGeometry(tile);
+  slot.tile_increment.resize(tg.cellCount());
+  for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+    std::span<double> values = slot.tile_increment.lane(lane);
+    std::fill(values.begin(), values.end(), 0.0);
+  }
+  slot.tile_emf.resize(tg);
+  slot.tile_records.resize(tg);
+  const double mass_factor = weight / scale_factor;
+  MhdFaceMassIntegralTarget mass_target{};
+  if (m_track_mass_integrals) {
+    const std::array<std::size_t, 3> counts{tg.faceCountX(), tg.faceCountY(), tg.faceCountZ()};
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      slot.tile_mass[axis].resize(counts[axis], 0.0);
+      slot.tile_mass[axis].fill(0.0);
+      mass_target.faces[axis] = slot.tile_mass[axis].span();
+    }
+    mass_target.factor = mass_factor;
+  }
+  {
+    const BorrowedEdgeOutputs borrowed(slot.workspace, slot.tile_emf, &slot.tile_records);
+    m_operator.evaluateIdealStage(tg, tileBoundary(tile), scale_factor, hubble, expansion, weight,
+                                  slot.workspace, slot.tile_increment, slot.counters,
+                                  m_track_mass_integrals ? &mass_target : nullptr);
+  }
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::size_t a = (axis + 1U) % 3U;
+    const std::size_t b = (axis + 2U) % 3U;
+    // Faces shared with the lower neighbour tile are solved there as well.
+    // Counted once in the denominator; a fallback on one is counted by both
+    // tiles, so the fallback fraction can only be over-reported.
+    if (tile.first[axis] != 0U) {
+      slot.counters.faces_solved -= tile.cells[a] * tile.cells[b];
+    }
+    for (std::size_t side = 0; side < 2U; ++side) {
+      const bool on_patch = side == 0U
+          ? tile.first[axis] == 0U
+          : tile.first[axis] + tile.cells[axis] == extentAlong(g, axis);
+      for (std::size_t cb = 0; cb < tile.cells[b]; ++cb) {
+        for (std::size_t ca = 0; ca < tile.cells[a]; ++ca) {
+          double* record = slot.tile_records.at(axis, side, ca, cb);
+          if (on_patch) {
+            double* target =
+                patch.records.at(axis, side, tile.first[a] + ca, tile.first[b] + cb);
+            std::copy(record, record + MhdBoundaryFaceFluxes::k_values_per_face, target);
+            std::fill(record, record + MhdBoundaryFaceFluxes::k_values_per_face, 0.0);
+          } else if (side == 1U && m_track_mass_integrals) {
+            std::array<std::size_t, 3> p{};
+            p[axis] = tile.first[axis] + tile.cells[axis];
+            p[a] = tile.first[a] + ca;
+            p[b] = tile.first[b] + cb;
+            patch.mass_integral[stage][axis][faceIndex(
+                g, axis, static_cast<std::int64_t>(p[0]), static_cast<std::int64_t>(p[1]),
+                static_cast<std::int64_t>(p[2]))] = mass_factor * record[0];
+          }
+        }
+      }
+    }
+    if (m_track_mass_integrals) {
+      for (std::size_t cb = 0; cb < tile.cells[b]; ++cb) {
+        for (std::size_t ca = 0; ca < tile.cells[a]; ++ca) {
+          for (std::size_t f = 1; f < tile.cells[axis]; ++f) {
+            std::array<std::size_t, 3> local{};
+            local[axis] = f;
+            local[a] = ca;
+            local[b] = cb;
+            patch.mass_integral[stage][axis][faceIndex(
+                g, axis, static_cast<std::int64_t>(tile.first[0] + local[0]),
+                static_cast<std::int64_t>(tile.first[1] + local[1]),
+                static_cast<std::int64_t>(tile.first[2] + local[2]))] =
+                slot.tile_mass[axis][faceIndex(tg, axis, static_cast<std::int64_t>(local[0]),
+                                               static_cast<std::int64_t>(local[1]),
+                                               static_cast<std::int64_t>(local[2]))];
+          }
+        }
+      }
+    }
+  }
+  // Records of sides inside the patch act on this tile's cells; patch sides
+  // were zeroed above and are applied after owner reconciliation.
+  MhdStepOperator::applyBoundaryFaceFluxes(tg, slot.tile_records, scale_factor, weight,
+                                           slot.tile_increment);
+  for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+    const std::span<const double> from = slot.tile_increment.lane(lane);
+    std::span<double> to = patch.increment.lane(lane);
+    for (std::size_t k = 0; k < tg.nz; ++k) {
+      for (std::size_t j = 0; j < tg.ny; ++j) {
+        std::copy_n(from.begin() + static_cast<std::ptrdiff_t>(tg.cellIndex(0U, j, k)), tg.nx,
+                    to.begin() + static_cast<std::ptrdiff_t>(g.cellIndex(
+                                     tile.first[0], tile.first[1] + j, tile.first[2] + k)));
+      }
+    }
+  }
+  copyOwnedEdges(patch.emf, slot.tile_emf, g, tg, tile.first);
+}
+
+void MhdLevelStepper::evaluateNonIdealEmfTile(const Tile& tile, BatchSlot& slot,
+                                              MhdNonIdealOperatorKind kind, double scale_factor) {
+  prepareTile(tile, slot, scale_factor);
+  PatchRuntime& patch = m_local[tile.patch];
+  const MhdPatchGeometry tg = tileGeometry(tile);
+  const NonIdealCoefficientLease lease(slot.workspace, slot.nonideal);
+  slot.nonideal.resize(tg, false);
+  m_nonideal->evaluateCoefficients(tg, slot.workspace.primitives, scale_factor, slot.nonideal,
+                                   slot.transport);
+  slot.stable_dt = std::min(slot.stable_dt,
+                            kind == MhdNonIdealOperatorKind::kDiffusion
+                                ? m_nonideal->diffusionStableTimeStep(tg, slot.nonideal)
+                                : m_nonideal->hallStableTimeStep(tg, slot.nonideal));
+  slot.tile_emf.resize(tg);
+  {
+    const BorrowedEdgeOutputs borrowed(slot.workspace, slot.tile_emf, nullptr);
+    m_nonideal->computeEmf(kind, tg, tileBoundary(tile), slot.workspace.staggered, scale_factor,
+                           slot.nonideal, slot.workspace.emf, slot.transport);
+  }
+  copyOwnedEdges(patch.emf, slot.tile_emf, patch.binding.geometry, tg, tile.first);
+}
+
+void MhdLevelStepper::applyNonIdealEnergyTile(const Tile& tile, BatchSlot& slot,
+                                              double scale_factor) {
+  prepareTile(tile, slot, scale_factor);
+  PatchRuntime& patch = m_local[tile.patch];
+  const MhdPatchGeometry& g = patch.binding.geometry;
+  const MhdPatchGeometry tg = tileGeometry(tile);
+  const NonIdealCoefficientLease lease(slot.workspace, slot.nonideal);
+  slot.nonideal.resize(tg, false);
+  // All edges of the tile, after owner reconciliation of the patch EMF.
+  slot.tile_emf.resize(tg);
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::span<const double> from = emfLane(std::as_const(patch.emf), axis);
+    std::span<double> to = emfLane(slot.tile_emf, axis);
+    const std::size_t nx = tg.nx + (axis != 0U ? 1U : 0U);
+    const std::size_t ny = tg.ny + (axis != 1U ? 1U : 0U);
+    const std::size_t nz = tg.nz + (axis != 2U ? 1U : 0U);
+    for (std::size_t k = 0; k < nz; ++k) {
+      for (std::size_t j = 0; j < ny; ++j) {
+        for (std::size_t i = 0; i < nx; ++i) {
+          to[edgeIndex(tg, axis, static_cast<std::int64_t>(i), static_cast<std::int64_t>(j),
+                       static_cast<std::int64_t>(k))] =
+              from[edgeIndex(g, axis, static_cast<std::int64_t>(tile.first[0] + i),
+                             static_cast<std::int64_t>(tile.first[1] + j),
+                             static_cast<std::int64_t>(tile.first[2] + k))];
+        }
+      }
+    }
+  }
+  slot.tile_energy_rate.resize(tg.cellCount(), 0.0);
+  slot.tile_energy_rate.fill(0.0);
+  m_nonideal->applyEnergyFlux(tg, slot.workspace.primitives, slot.tile_emf, scale_factor, 1.0,
+                              slot.nonideal, slot.tile_energy_rate.span());
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::size_t a = (axis + 1U) % 3U;
+    const std::size_t b = (axis + 2U) % 3U;
+    for (std::size_t side = 0; side < 2U; ++side) {
+      const bool on_patch = side == 0U
+          ? tile.first[axis] == 0U
+          : tile.first[axis] + tile.cells[axis] == extentAlong(g, axis);
+      if (!on_patch) continue;
+      for (std::size_t cb = 0; cb < tile.cells[b]; ++cb) {
+        for (std::size_t ca = 0; ca < tile.cells[a]; ++ca) {
+          double& value = slot.nonideal.boundary_energy.at(axis, side, ca, cb);
+          patch.energy_records.at(axis, side, tile.first[a] + ca, tile.first[b] + cb) = value;
+          value = 0.0;
+        }
+      }
+    }
+  }
+  applyBoundaryEnergyFluxes(tg, slot.nonideal.boundary_energy, 1.0, slot.tile_energy_rate.span());
+  for (std::size_t k = 0; k < tg.nz; ++k) {
+    for (std::size_t j = 0; j < tg.ny; ++j) {
+      std::copy_n(slot.tile_energy_rate.data() + tg.cellIndex(0U, j, k), tg.nx,
+                  patch.energy_rate.data() +
+                      g.cellIndex(tile.first[0], tile.first[1] + j, tile.first[2] + k));
+    }
+  }
+}
+
+// The boundary rules of the whole-patch builders (periodic duplicate plane,
+// conducting wall), applied to the assembled patch EMF.
+void MhdLevelStepper::applyPatchEdgeRules() {
+  for (PatchRuntime& patch : m_local) {
+    (void)MhdEmfBuilder::applyEdgeBoundaryRules(patch.binding.geometry, patch.boundary, patch.emf);
+  }
 }
 
 }  // namespace cosmosim::mhd
