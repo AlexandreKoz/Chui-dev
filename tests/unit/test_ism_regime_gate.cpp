@@ -15,6 +15,8 @@
 #include <numeric>
 #include <vector>
 
+#include "../support/amr_test_domain.hpp"
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
 #include "cosmosim/hydro/hydro_boundary_conditions.hpp"
@@ -200,9 +202,100 @@ void checkSolverHonoursGate() {
   assert(!sameRealCells(tagged, advance(geometry, state, nullptr, {})));
 }
 
+// BAR-B03 fixture: a 2^3 coarse patch on [0,1]^3 with a (2,4,4) fine patch on
+// [1,1.5]x[0,1]^2. The coarse ghost behind coarse cell (1,0,0) averages fine
+// donors i,j,k in {0,1} (fine row = i + 2*(j + 4*k)); donors with i = 1 do not
+// touch the interface.
+constexpr std::size_t k_coarse = 8U;
+constexpr std::size_t k_fine = 32U;
+
+[[nodiscard]] core::SimulationState mixedDonorState(const std::vector<std::uint32_t>& effective_fine) {
+  core::SimulationState state;
+  state.resizeCells(k_coarse + k_fine);
+  state.resizePatches(2);
+  std::vector<core::GasCellIdentityRecord> records;
+  std::uint32_t row = 0;
+  const auto patch = [&](std::size_t p_index, std::uint64_t id, std::uint8_t level, double x0, double extent_x,
+                         std::array<std::uint16_t, 3> dims) {
+    cosmosim::amr::writePatchDescriptorToStateRow(state, p_index, cosmosim::amr::PatchDescriptor{
+        .patch_id = id, .parent_patch_id = level != 0U ? 101U : 0U, .level = level, .morton_key = id,
+        .origin_comov = {x0, 0.0, 0.0}, .extent_comov = {extent_x, 1.0, 1.0}, .cell_dims = dims});
+    state.patches.first_cell[p_index] = row;
+    state.patches.cell_count[p_index] = static_cast<std::uint32_t>(dims[0]) * dims[1] * dims[2];
+    state.patches.owning_rank[p_index] = 0;
+    const double width = extent_x / dims[0];
+    for (int k = 0; k < dims[2]; ++k) {
+      for (int j = 0; j < dims[1]; ++j) {
+        for (int i = 0; i < dims[0]; ++i, ++row) {
+          state.cells.center_x_comoving[row] = x0 + (i + 0.5) * width;
+          state.cells.center_y_comoving[row] = (j + 0.5) / dims[1];
+          state.cells.center_z_comoving[row] = (k + 0.5) / dims[2];
+          state.cells.patch_index[row] = static_cast<std::uint32_t>(p_index);
+          state.cells.mass_code[row] = width / dims[1] / dims[2];
+          // Monotone in x so the coarse slope depends on the ghost pressure.
+          const double u = level != 0U ? 4.0 : (i == 0 ? 0.5 : 1.5);
+          state.gas_cells.gas_cell_id[row] = 9000U + row;
+          state.gas_cells.density_code[row] = 1.0;
+          state.gas_cells.internal_energy_code[row] = u;
+          state.gas_cells.pressure_code[row] = (k_gamma - 1.0) * u;
+          state.gas_cells.temperature_code[row] = u;
+          records.push_back({.gas_cell_id = 9000U + row, .parent_particle_id = std::nullopt,
+                             .owning_patch_id = id, .local_cell_row = row});
+        }
+      }
+    }
+  };
+  patch(0, 101, 0, 0.0, 1.0, {2, 2, 2});
+  patch(1, 201, 1, 1.0, 0.5, {2, 4, 4});
+  state.gas_cell_identity.assign(std::move(records));
+  p::enableGasComposition(state, p::CompositionLayout::make({.network = p::CompositionNetworkKind::kHybridLight}), {});
+  for (std::size_t r = 0; r < k_coarse + k_fine; ++r) {
+    state.gas_composition.ism_regime_tag[r] = core::k_gas_ism_regime_resolved;
+  }
+  for (const std::uint32_t fine : effective_fine) {
+    state.gas_composition.ism_regime_tag[k_coarse + fine] = core::k_gas_ism_regime_effective;
+  }
+  return state;
+}
+
+cosmosim::amr::ProductionAmrHydroDiagnostics advanceMixedDonors(core::SimulationState& state,
+                                                              const h::HydroThermodynamicClosure& closure) {
+  std::vector<std::uint32_t> active(k_coarse + k_fine);
+  std::iota(active.begin(), active.end(), 0U);
+  const h::HydroCoreSolver solver(k_gamma);
+  const h::HllcRiemannSolver riemann;
+  const h::HydroUpdateContext update{.dt_code = 1.0e-3, .time_begin_code = 0.0, .time_end_code = 1.0e-3};
+  h::HydroSourceContext context{.update = update};
+  context.thermodynamic_closure = &closure;
+  cosmosim::amr::ProductionAmrHydroOptions options;
+  options.adiabatic_index = k_gamma;
+  cosmosim::tests::declareAmrHierarchyDomain(state, options);
+  return cosmosim::amr::advanceProductionAmrHydro(state, active, update, context, solver, riemann, {}, options);
+}
+
+// One effective donor among those that do not touch the interface must give
+// the same coarse result wherever it sits.
+void checkMixedDonorGhostIgnoresChildPosition() {
+  const StubEffectiveClosure closure;
+  std::vector<core::SimulationState> states;
+  for (const std::uint32_t fine : {1U, 3U, 9U, 11U}) {
+    states.push_back(mixedDonorState({fine}));
+    (void)advanceMixedDonors(states.back(), closure);
+  }
+  for (const auto& other : states) {
+    for (const std::size_t row : {std::size_t{0U}, std::size_t{1U}}) {
+      assert(std::abs(other.gas_cells.internal_energy_code[row] -
+                      states.front().gas_cells.internal_energy_code[row]) <= 1.0e-13);
+      assert(std::abs(other.gas_cells.velocity_x_peculiar[row] -
+                      states.front().gas_cells.velocity_x_peculiar[row]) <= 1.0e-13);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
+  checkMixedDonorGhostIgnoresChildPosition();
   checkGateHelpers();
   checkRefreshAgreesWithGate();
   checkSolverHonoursGate();
