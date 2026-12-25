@@ -1177,6 +1177,18 @@ if(COSMOSIM_ENABLE_TESTS)
       tests/integration/test_distributed_element_diffusion_mpi.cpp)
     target_include_directories(test_integration_distributed_element_diffusion_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(test_integration_distributed_element_diffusion_mpi PRIVATE cosmosim_all)
+    # D1 (EXP-S03-a): observable products are independent of the leaf-ray partition.
+    add_executable(test_integration_distributed_rays_mpi tests/integration/test_distributed_rays_mpi.cpp)
+    target_include_directories(test_integration_distributed_rays_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_distributed_rays_mpi PRIVATE cosmosim_all)
+    foreach(chui_rays_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_distributed_rays_mpi_np${chui_rays_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_rays_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_distributed_rays_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_distributed_rays_mpi_np${chui_rays_np}
+        PROPERTIES LABELS "extended_physics;mpi;distributed;integration")
+    endforeach()
     # Continuation v02 (F01): distributed RT halo/reflux equivalence (NOT RUN).
     add_executable(test_integration_rt_distributed_halo_mpi tests/integration/test_rt_distributed_halo_mpi.cpp)
     target_include_directories(test_integration_rt_distributed_halo_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -1403,6 +1415,42 @@ if(COSMOSIM_ENABLE_TESTS)
     cosmosim_mark_runtime_truth_test(
       integration_reference_workflow_distributed_hydro_mpi_two_rank
       mpi distributed restart hydro gas workflow conservation integration)
+
+    # Rank-boundary ghosts for patches whose rows are not in lattice order. The
+    # 1-rank run writes the reference the 2- and 4-rank runs compare against.
+    add_executable(test_integration_amr_ghost_row_order_mpi
+      tests/integration/test_amr_ghost_row_order_mpi.cpp)
+    target_link_libraries(test_integration_amr_ghost_row_order_mpi PRIVATE cosmosim_all)
+    foreach(cosmosim_row_order_ranks IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_amr_ghost_row_order_mpi_np${cosmosim_row_order_ranks}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_row_order_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_ghost_row_order_mpi>
+                ${CMAKE_CURRENT_BINARY_DIR}/amr_ghost_row_order_reference.bin ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_amr_ghost_row_order_mpi_np${cosmosim_row_order_ranks}
+        PROPERTIES PROCESSORS ${cosmosim_row_order_ranks} TIMEOUT 300
+                   LABELS "mpi;distributed;amr;hydro;integration")
+    endforeach()
+    set_tests_properties(integration_amr_ghost_row_order_mpi_np1
+      PROPERTIES FIXTURES_SETUP amr_ghost_row_order_reference)
+    set_tests_properties(integration_amr_ghost_row_order_mpi_np2 integration_amr_ghost_row_order_mpi_np4
+      PROPERTIES FIXTURES_REQUIRED amr_ghost_row_order_reference)
+    foreach(cosmosim_row_order_ranks IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_amr_metal_diffusion_row_order_mpi_np${cosmosim_row_order_ranks}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_row_order_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_ghost_row_order_mpi>
+                ${CMAKE_CURRENT_BINARY_DIR}/amr_metal_diffusion_row_order_reference.bin metal-diffusion
+                ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_amr_metal_diffusion_row_order_mpi_np${cosmosim_row_order_ranks}
+        PROPERTIES PROCESSORS ${cosmosim_row_order_ranks} TIMEOUT 300
+                   LABELS "mpi;distributed;amr;hydro;integration")
+    endforeach()
+    set_tests_properties(integration_amr_metal_diffusion_row_order_mpi_np1
+      PROPERTIES FIXTURES_SETUP amr_metal_diffusion_row_order_reference)
+    set_tests_properties(
+      integration_amr_metal_diffusion_row_order_mpi_np2 integration_amr_metal_diffusion_row_order_mpi_np4
+      PROPERTIES FIXTURES_REQUIRED amr_metal_diffusion_row_order_reference)
   endif()
 
   add_executable(test_unit_simulation_state tests/unit/test_simulation_state.cpp)
@@ -1561,6 +1609,18 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_integration_mhd_composition_production_path PRIVATE cosmosim_all)
   add_test(NAME integration_mhd_composition_production_path COMMAND test_integration_mhd_composition_production_path)
   set_tests_properties(integration_mhd_composition_production_path PROPERTIES SKIP_RETURN_CODE 77 LABELS "mhd;integration")
+  # B1 (MHD-21A): 32^3 tiled execution, one case per run so each has its own budget.
+  foreach(chui_b1_case IN ITEMS match-ideal match-nonideal memory-ideal memory-nonideal)
+    string(REPLACE "-" "_" chui_b1_name ${chui_b1_case})
+    add_test(NAME integration_mhd_composition_tiled_${chui_b1_name}
+      COMMAND test_integration_mhd_composition_production_path ${chui_b1_case})
+    set_tests_properties(integration_mhd_composition_tiled_${chui_b1_name}
+      PROPERTIES SKIP_RETURN_CODE 77 LABELS "mhd;integration")
+  endforeach()
+  # Owner's decision: longer limits for the two 101-step cases only (measured
+  # 205 s and 775 s in a debug build on 4 CPUs).
+  set_tests_properties(integration_mhd_composition_tiled_memory_ideal PROPERTIES TIMEOUT 600)
+  set_tests_properties(integration_mhd_composition_tiled_memory_nonideal PROPERTIES TIMEOUT 1800)
 
   # Pass 20A (R20-01/02/03): agreed composition mode before the first forecast
   # (bridge and production HydroAmrRuntime, fresh and restarted), one-rank

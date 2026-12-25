@@ -353,9 +353,6 @@ void validateExtendedPhysicsSectionsAfterNeutrinos(const SimulationConfig& confi
   requireSection(o.lyman_alpha_forest || o.hi_cube || o.sz_maps || o.dispersion_map,
                  "observables.enabled=true requires at least one product (lyman_alpha_forest, hi_cube, sz_maps, "
                  "dispersion_map)");
-  requireSection(config.parallel.mpi_ranks_expected <= 1,
-                 "observables: the inline sightline pipeline traverses rank-local leaves only; ordered multi-rank "
-                 "segment exchange is not implemented (FAIL_CLOSED for mpi_ranks_expected > 1)");
   requireSection(config.physics.thermochemistry_backend != ThermochemistryBackendMode::kLegacyCooling,
                  "observables need species-resolved composition lanes (n_HI, n_e) from a Part 2 thermochemistry "
                  "backend; the legacy cooling path carries no species and no value is substituted");

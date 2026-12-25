@@ -37,9 +37,9 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
         m_services(services),
         m_diagnostics(config, services.memory_governor) {
     // CHUI-EXT-PHYS-REF-v1 I05: read-only inline observables (admission in
-    // validateExtendedPhysicsConfig: single rank, species lanes, products).
+    // validateExtendedPhysicsConfig: species lanes, products; collective over ranks).
     if (config.extended.observables.enabled) {
-      m_observables = std::make_unique<observables::ObservablePipeline>(config);
+      m_observables = std::make_unique<observables::ObservablePipeline>(config, &m_services.mpi_context);
     }
   }
 

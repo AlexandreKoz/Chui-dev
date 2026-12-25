@@ -20,19 +20,22 @@
 //   * Boundaries: kPeriodic wraps the position into the domain (replicated
 //     boxes along long rays); kOpen terminates the ray at the domain face.
 //   * A hole in the tiling (no leaf contains a probe point inside the domain)
-//     throws: the geometry contract (exact tiling, amr_geometry_coverage) is
+//     throws (traceStraightRay): the geometry contract (exact tiling, amr_geometry_coverage) is
 //     violated and no observable may silently skip volume.
 //   * Capacity: at most `max_segments` segments per ray; reaching the limit
 //     throws (bounded memory; never truncates silently).
-// MPI: each rank builds the geometry of its locally owned leaves; additive
-// line-of-sight integrals (optical depth, column density, DM, y) are reduced
-// across ranks per ray; ORDERED radiative transfer needs the merged segment
-// list (mergeRankSegments) on the ray owner (exchange edge documented in the
-// ledger, single-rank path implemented).
+// MPI: each rank builds the geometry of its locally owned leaves (owner_rank
+// filter) and traces with traceOwnedRay. It uses no probe step: every entry and
+// exit is an exact face distance, so even a piece far shorter than the nudge of
+// traceStraightRay (a ray passing next to an edge) has exactly one owner, and
+// parts of the ray that other ranks own produce no segment. The ray owner orders all ranks' segments with
+// mergeRankSegments and verifies with requireContiguousSegments that they tile
+// the whole ray (no overlap, no gap) before any ordered transfer.
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -75,11 +78,15 @@ class LeafGeometry {
   // Continuation (A04-04): exact peak bytes of fromPatches() for these
   // patches WITHOUT allocating: leaf descriptors (built list + moved copy),
   // the two bucket count/offset vectors and the bucket-leaf incidences.
+  // With `owner_rank`, only patches whose owning_rank matches are leaves.
   [[nodiscard]] static std::uint64_t constructionBytes(const core::PatchSoa& patches,
                                                        std::array<double, 3> domain_origin,
-                                                       std::array<double, 3> domain_extent);
+                                                       std::array<double, 3> domain_extent,
+                                                       std::optional<std::uint32_t> owner_rank = std::nullopt);
+  // Throws when no leaf is selected: a rank without leaves builds no geometry.
   [[nodiscard]] static LeafGeometry fromPatches(const core::PatchSoa& patches, std::array<double, 3> domain_origin,
-                                                std::array<double, 3> domain_extent, RayBoundary boundary);
+                                                std::array<double, 3> domain_extent, RayBoundary boundary,
+                                                std::optional<std::uint32_t> owner_rank = std::nullopt);
   // A single uniform n_x x n_y x n_z grid filling the domain (rows 0..N-1).
   [[nodiscard]] static LeafGeometry uniformGrid(std::array<std::uint32_t, 3> dims, std::array<double, 3> domain_origin,
                                                 std::array<double, 3> domain_extent, RayBoundary boundary);
@@ -88,6 +95,13 @@ class LeafGeometry {
   [[nodiscard]] std::vector<RaySegment> traceStraightRay(const std::array<double, 3>& start,
                                                          const std::array<double, 3>& unit_direction,
                                                          double max_length, std::size_t max_segments) const;
+  // Exact segments inside this geometry's leaves, which may cover only part of
+  // the domain; in increasing s. Pieces shorter than 1e-13 max_length are
+  // dropped. Unlike traceStraightRay, a piece shorter than the probe nudge is
+  // reported in its own cell, not folded into the next one.
+  [[nodiscard]] std::vector<RaySegment> traceOwnedRay(const std::array<double, 3>& start,
+                                                      const std::array<double, 3>& unit_direction, double max_length,
+                                                      std::size_t max_segments) const;
   [[nodiscard]] std::size_t leafCount() const noexcept { return m_leaves.size(); }
   [[nodiscard]] std::size_t cellCount() const noexcept { return m_cell_count; }
   [[nodiscard]] const LeafPatch& leaf(std::size_t i) const { return m_leaves.at(i); }
@@ -103,6 +117,15 @@ class LeafGeometry {
 
  private:
   [[nodiscard]] std::size_t bucketOf(const std::array<double, 3>& p) const noexcept;
+  // Leaves listed in any bucket the ray piece [s_begin, s_end] of one periodic image crosses.
+  [[nodiscard]] std::vector<std::uint32_t> leavesAlong(const std::array<double, 3>& origin,
+                                                       const std::array<double, 3>& d,
+                                                       const std::array<bool, 3>& parallel, double s_begin,
+                                                       double s_end) const;
+  // Appends the cell segments of that piece inside leaf `l`.
+  void traceLeaf(std::uint32_t l, const std::array<double, 3>& origin, const std::array<double, 3>& d,
+                 const std::array<bool, 3>& parallel, double s_begin, double s_end, double shortest,
+                 std::size_t max_segments, std::vector<RaySegment>& segments) const;
   std::vector<LeafPatch> m_leaves;
   std::array<double, 3> m_origin{};
   std::array<double, 3> m_extent{};
@@ -118,6 +141,10 @@ class LeafGeometry {
 // patch id so the order is rank-count independent); throws on overlap (two
 // owners of one path interval, relative tolerance 1e-12 of the ray length).
 [[nodiscard]] std::vector<RaySegment> mergeRankSegments(std::vector<std::vector<RaySegment>> per_rank);
+
+// Throws unless the merged segments of one ray cover [0, length] without a gap
+// (relative tolerance 1e-12 of the length): a missing owner is never skipped.
+void requireContiguousSegments(std::span<const RaySegment> merged, double length);
 
 // Unit vector from spherical angles (theta from +z, phi from +x toward +y).
 [[nodiscard]] std::array<double, 3> unitVectorFromAngles(double theta, double phi);

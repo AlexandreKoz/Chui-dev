@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <numeric>
@@ -23,6 +24,7 @@
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
 #include "cosmosim/physics/black_hole/bh_merger.hpp"
 #include "cosmosim/physics/black_hole/bh_spin.hpp"
+#include "cosmosim/workflows/reference_workflow.hpp"
 
 namespace p = cosmosim::physics;
 namespace c = cosmosim::core;
@@ -570,6 +572,99 @@ void testRemnantCapExcessIsRadiated() {
   CHUI_REQUIRE(p::mergeBlackHoleBinary(in).record.radiated_angular_momentum_code[2] > 0.0);
 }
 
+// RBA-F07, through the production workflow: the AGN request is the only
+// refinement trigger. Patch B (the hole, support radius 0.3 L) is wider than
+// the target 0.6 L and must split; patch A does not touch the support. The
+// split children have no cell centre inside the support, and the derefine pass
+// must still not merge them.
+void testAgnRegridRefinesAndKeepsSupport() {
+  constexpr double L = 0.001;
+  const std::string text =
+      "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
+      "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
+      "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
+      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.000000003\nmax_global_steps = 3\n"
+      "hierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
+      "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
+      "gravity_softening = 0.00001 kpc\namr_regrid_mode = automatic\namr_max_level = 1\n"
+      "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e30\n\n[physics]\nenable_cooling = false\nenable_black_hole_agn = true\n"
+      "bh_engine_model = reference_v1\nbh_supply_model = bondi\nbh_disk_viscous_time_years = 1.0e7\n"
+      "bh_kernel_radius_min_kpc_phys = 0.0003\nbh_kernel_radius_max_kpc_phys = 0.0003\n"
+      "bh_kernel_target_gas_mass_code = 1.0e8\nagn_feedback_model = channels_v1\n"
+      "agn_thermal_mode = reservoir\nagn_thermal_delta_t_k = 1.0e12\nagn_thermal_efficiency = 0.005\n"
+      "agn_refinement_enabled = true\nagn_refinement_injection_cells = 1\n\n[output]\n"
+      "run_name = agn_regrid\noutput_directory = out\noutput_stem = snapshot\nrestart_stem = restart\n"
+      "write_restarts = false\n\n[parallel]\nmpi_ranks_expected = 1\nomp_threads = 1\ngpu_devices = 0\n"
+      "deterministic_reduction = true\n";
+
+  c::SimulationState state;
+  state.resizeParticles(3);
+  state.resizeCells(2);
+  state.resizePatches(2);
+  std::vector<c::GasCellIdentityRecord> ids;
+  for (std::uint32_t k = 0; k < 2U; ++k) {
+    const double density = 1.0e15;
+    const double mass = density * L * L * L;
+    state.patches.patch_id[k] = 9101U + k;
+    state.patches.first_cell[k] = k;
+    state.patches.cell_count[k] = 1U;
+    state.patches.origin_x_comoving[k] = k * L;
+    state.patches.extent_x_comoving[k] = state.patches.extent_y_comoving[k] = state.patches.extent_z_comoving[k] = L;
+    state.patches.cell_dim_x[k] = state.patches.cell_dim_y[k] = state.patches.cell_dim_z[k] = 1U;
+    state.particles.position_x_comoving[k] = (k + 0.5) * L;
+    state.particles.position_y_comoving[k] = state.particles.position_z_comoving[k] = 0.5 * L;
+    state.particles.mass_code[k] = mass;
+    state.particle_sidecar.particle_id[k] = 9201U + k;
+    state.particle_sidecar.species_tag[k] = static_cast<std::uint32_t>(c::ParticleSpecies::kGas);
+    state.cells.center_x_comoving[k] = (k + 0.5) * L;
+    state.cells.center_y_comoving[k] = state.cells.center_z_comoving[k] = 0.5 * L;
+    state.cells.mass_code[k] = mass;
+    state.cells.patch_index[k] = k;
+    state.gas_cells.gas_cell_id[k] = 9301U + k;
+    state.gas_cells.parent_particle_id[k] = 9201U + k;
+    state.gas_cells.density_code[k] = density;
+    state.gas_cells.pressure_code[k] = 1.0e3;
+    state.gas_cells.internal_energy_code[k] = 1.0e-3;
+    state.gas_cells.temperature_code[k] = 100.0;
+    state.gas_cells.sound_speed_code[k] = 1.0e-3;
+    ids.push_back({.gas_cell_id = 9301U + k, .parent_particle_id = 9201U + k,
+                   .owning_patch_id = 9101U + k, .local_cell_row = k});
+  }
+  state.particles.position_x_comoving[2] = 1.5 * L;
+  state.particles.position_y_comoving[2] = state.particles.position_z_comoving[2] = 0.5 * L;
+  state.particles.mass_code[2] = 1.0e10;
+  state.particle_sidecar.particle_id[2] = 9203U;
+  state.particle_sidecar.species_tag[2] = static_cast<std::uint32_t>(c::ParticleSpecies::kBlackHole);
+  for (std::uint32_t i = 0; i < 3U; ++i) state.particle_sidecar.sfc_key[i] = state.particle_sidecar.particle_id[i];
+  state.species.count_by_species.fill(0);
+  state.species.count_by_species[static_cast<std::size_t>(c::ParticleSpecies::kGas)] = 2;
+  state.species.count_by_species[static_cast<std::size_t>(c::ParticleSpecies::kBlackHole)] = 1;
+  state.black_holes.resize(1);
+  state.black_holes.particle_index[0] = 2U;
+  state.black_holes.host_cell_index[0] = 1U;
+  state.black_holes.subgrid_mass_code[0] = 1.0e10;
+  state.rebuildSpeciesIndex();
+  state.replaceGasCellIdentityRecords(std::move(ids));
+  // A thermal reservoir that never reaches its heating threshold, so the hole
+  // has a pending mechanical budget at every step.
+  {
+    p::BlackHoleEngineStore store(state);
+    p::BlackHoleEngineRecord record{};
+    record.horizon_mass_code = 1.0e10;
+    record.pending_thermal_energy_code = 1.0;
+    store.put(9203U, record);
+    state.sidecars.upsert(store.buildBlock(state));
+  }
+
+  const auto frozen = c::loadFrozenConfigFromString(text, "agn_regrid");
+  cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
+  const auto report = runner.run("integration_outputs/agn_regrid",
+      cosmosim::workflows::ReferenceWorkflowOptions{.dt_time_code = 1.0e-9, .write_outputs = false,
+                                                    .initial_state_override = &state, .max_steps_override = 3U});
+  std::fprintf(stderr, "AGN regrid: %llu gas cells\n", static_cast<unsigned long long>(report.local_cell_count));
+  CHUI_REQUIRE(report.local_cell_count == 9U);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -580,6 +675,7 @@ int main(int argc, char** argv) {
   testOldRecordSchemasLoad();
   testMovingBinaryMergerBudgetCloses();
   testMergerAngularMomentumCases();
+  testAgnRegridRefinesAndKeepsSupport();
   const std::string only = argc > 1 ? argv[1] : "";
   if (only.empty() || only == "drain") testDrainedDiskStaysValid();
   if (only.empty() || only == "retro") testExactlyRetrogradeDiskAccretes();

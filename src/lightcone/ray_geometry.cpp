@@ -18,6 +18,12 @@ namespace {
   return true;
 }
 
+void requireRay(const std::array<double, 3>& d, double max_length, std::size_t max_segments) {
+  const double norm = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+  if (!(std::abs(norm - 1.0) < 1.0e-12)) throw std::invalid_argument("ray direction must be a unit vector");
+  if (!(max_length > 0.0) || max_segments == 0U) throw std::invalid_argument("ray needs positive length and capacity");
+}
+
 }  // namespace
 
 LeafGeometry::LeafGeometry(std::vector<LeafPatch> leaves, std::array<double, 3> domain_origin,
@@ -83,7 +89,10 @@ LeafGeometry::LeafGeometry(std::vector<LeafPatch> leaves, std::array<double, 3> 
 }
 
 std::uint64_t LeafGeometry::constructionBytes(const core::PatchSoa& patches, std::array<double, 3> origin,
-                                             std::array<double, 3> extent) {
+                                             std::array<double, 3> extent, std::optional<std::uint32_t> owner_rank) {
+  const auto selected = [&](std::size_t p) {
+    return patches.cell_count[p] != 0U && (!owner_rank || patches.owning_rank[p] == *owner_rank);
+  };
   const auto add = [](std::uint64_t a, std::uint64_t b) {
     if (b > std::numeric_limits<std::uint64_t>::max() - a) throw std::overflow_error("leaf geometry bytes overflow");
     return a + b;
@@ -96,7 +105,7 @@ std::uint64_t LeafGeometry::constructionBytes(const core::PatchSoa& patches, std
   };
   std::uint64_t leaves = 0U;
   for (std::size_t p = 0; p < patches.size(); ++p) {
-    if (patches.cell_count[p] != 0U) ++leaves;
+    if (selected(p)) ++leaves;
   }
   if (leaves == 0U) return 0U;
   // Same default bucket rule as the constructor.
@@ -104,7 +113,7 @@ std::uint64_t LeafGeometry::constructionBytes(const core::PatchSoa& patches, std
   const std::uint64_t buckets = static_cast<std::uint64_t>(std::clamp(target, 1.0, 256.0));
   std::uint64_t incidences = 0U;
   for (std::size_t p = 0; p < patches.size(); ++p) {
-    if (patches.cell_count[p] == 0U) continue;
+    if (!selected(p)) continue;
     const std::array<double, 3> o{patches.origin_x_comoving[p], patches.origin_y_comoving[p],
                                   patches.origin_z_comoving[p]};
     const std::array<double, 3> e{patches.extent_x_comoving[p], patches.extent_y_comoving[p],
@@ -127,10 +136,12 @@ std::uint64_t LeafGeometry::constructionBytes(const core::PatchSoa& patches, std
 }
 
 LeafGeometry LeafGeometry::fromPatches(const core::PatchSoa& patches, std::array<double, 3> domain_origin,
-                                       std::array<double, 3> domain_extent, RayBoundary boundary) {
+                                       std::array<double, 3> domain_extent, RayBoundary boundary,
+                                       std::optional<std::uint32_t> owner_rank) {
   std::vector<LeafPatch> leaves;
   for (std::size_t p = 0; p < patches.size(); ++p) {
     if (patches.cell_count[p] == 0U) continue;  // metadata-only parent: never a leaf
+    if (owner_rank && patches.owning_rank[p] != *owner_rank) continue;
     LeafPatch leaf;
     leaf.patch_id = patches.patch_id[p];
     leaf.level = patches.level[p];
@@ -217,12 +228,165 @@ std::uint64_t LeafGeometry::indexBytes() const noexcept {
   return (m_bucket_begin.size() + m_bucket_leaves.size()) * sizeof(std::uint32_t) + m_leaves.size() * sizeof(LeafPatch);
 }
 
+std::vector<std::uint32_t> LeafGeometry::leavesAlong(const std::array<double, 3>& origin,
+                                                     const std::array<double, 3>& d, const std::array<bool, 3>& parallel,
+                                                     double s_begin, double s_end) const {
+  const auto last = static_cast<std::int64_t>(m_buckets) - 1;
+  std::array<std::int64_t, 3> index{};
+  std::array<double, 3> next{};
+  for (std::size_t a = 0; a < 3U; ++a) {
+    const double width = m_extent[a] / static_cast<double>(m_buckets);
+    const double x = origin[a] + (parallel[a] ? 0.0 : s_begin * d[a]);
+    index[a] = std::clamp(static_cast<std::int64_t>(std::floor((x - m_origin[a]) / width)), std::int64_t{0}, last);
+    next[a] = std::numeric_limits<double>::infinity();
+    if (!parallel[a]) {
+      next[a] = (m_origin[a] + static_cast<double>(index[a] + (d[a] > 0.0 ? 1 : 0)) * width - origin[a]) / d[a];
+    }
+  }
+  std::vector<std::uint32_t> leaves;
+  for (;;) {
+    const auto b = static_cast<std::size_t>((index[0] * (last + 1) + index[1]) * (last + 1) + index[2]);
+    leaves.insert(leaves.end(), m_bucket_leaves.begin() + m_bucket_begin[b],
+                  m_bucket_leaves.begin() + m_bucket_begin[b + 1U]);
+    const std::size_t a = next[0] <= next[1] ? (next[0] <= next[2] ? 0U : 2U) : (next[1] <= next[2] ? 1U : 2U);
+    if (!(next[a] < s_end)) break;
+    index[a] += d[a] > 0.0 ? 1 : -1;
+    if (index[a] < 0 || index[a] > last) break;
+    next[a] += m_extent[a] / static_cast<double>(m_buckets) / std::abs(d[a]);
+  }
+  std::sort(leaves.begin(), leaves.end());
+  leaves.erase(std::unique(leaves.begin(), leaves.end()), leaves.end());
+  return leaves;
+}
+
+std::vector<RaySegment> LeafGeometry::traceOwnedRay(const std::array<double, 3>& start,
+                                                    const std::array<double, 3>& d, double max_length,
+                                                    std::size_t max_segments) const {
+  requireRay(d, max_length, max_segments);
+  const bool periodic = m_boundary == RayBoundary::kPeriodic;
+  // Face comparisons and dropped pieces stay below the 1e-12 coverage tolerance.
+  const double face_slack = 1.0e-13 * std::max({m_extent[0], m_extent[1], m_extent[2]});
+  const double shortest = 1.0e-13 * max_length;
+  const std::array<double, 3> first = periodic ? wrap(start) : start;
+  std::array<bool, 3> parallel{};
+  std::array<double, 3> offset{};  // periodic image of the box the ray is in
+  for (std::size_t a = 0; a < 3U; ++a) {
+    // A component that cannot move the ray across a face slack never crosses one.
+    parallel[a] = std::abs(d[a]) * max_length <= face_slack;
+    if (!periodic && (first[a] < m_origin[a] || first[a] >= m_origin[a] + m_extent[a])) return {};
+  }
+  std::vector<RaySegment> segments;
+  double s_begin = 0.0;
+  while (s_begin < max_length) {
+    // Position in the current image is origin + s d. A parallel axis is shifted
+    // by the slack, so a ray lying in a face belongs to exactly one side.
+    std::array<double, 3> origin{};
+    std::array<double, 3> domain_exit{};
+    double s_end = max_length;
+    for (std::size_t a = 0; a < 3U; ++a) {
+      origin[a] = first[a] - offset[a] * m_extent[a] + (parallel[a] ? face_slack : 0.0);
+      if (parallel[a] && periodic && origin[a] >= m_origin[a] + m_extent[a]) origin[a] -= m_extent[a];
+      domain_exit[a] = std::numeric_limits<double>::infinity();
+      if (!parallel[a]) {
+        domain_exit[a] = (m_origin[a] + (d[a] > 0.0 ? m_extent[a] : 0.0) - origin[a]) / d[a];
+        s_end = std::min(s_end, domain_exit[a]);
+      }
+    }
+    const std::size_t piece_first = segments.size();
+    if (s_end > s_begin) {
+      for (const std::uint32_t l : leavesAlong(origin, d, parallel, s_begin, s_end)) {
+        traceLeaf(l, origin, d, parallel, s_begin, s_end, shortest, max_segments, segments);
+      }
+      std::sort(segments.begin() + static_cast<std::ptrdiff_t>(piece_first), segments.end(),
+                [](const RaySegment& x, const RaySegment& y) {
+                  return x.s_begin != y.s_begin ? x.s_begin < y.s_begin : x.patch_id < y.patch_id;
+                });
+    }
+    if (!periodic || !(s_end < max_length)) break;
+    for (std::size_t a = 0; a < 3U; ++a) {
+      if (domain_exit[a] <= s_end) offset[a] += d[a] > 0.0 ? 1.0 : -1.0;
+    }
+    s_begin = std::max(s_begin, s_end);
+  }
+  return segments;
+}
+
+void LeafGeometry::traceLeaf(std::uint32_t l, const std::array<double, 3>& origin, const std::array<double, 3>& d,
+                             const std::array<bool, 3>& parallel, double s_begin, double s_end, double shortest,
+                             std::size_t max_segments, std::vector<RaySegment>& segments) const {
+  const LeafPatch& leaf = m_leaves[l];
+  const double slack = 1.0e-13 * std::max({m_extent[0], m_extent[1], m_extent[2]});
+  double s = s_begin;
+  double exit = s_end;
+  for (std::size_t a = 0; a < 3U; ++a) {
+    if (parallel[a]) {
+      // origin already carries the slack: half-open [lo, hi) on every face.
+      if (!(origin[a] >= leaf.origin[a] && origin[a] < leaf.origin[a] + leaf.extent[a])) return;
+      continue;
+    }
+    const double t0 = (leaf.origin[a] - origin[a]) / d[a];
+    const double t1 = (leaf.origin[a] + leaf.extent[a] - origin[a]) / d[a];
+    s = std::max(s, std::min(t0, t1));
+    exit = std::min(exit, std::max(t0, t1));
+  }
+  if (!(exit > s)) return;
+  // Exact cell walk from the entry: every face crossing is a face distance.
+  std::array<std::int64_t, 3> ijk{};
+  std::array<double, 3> next{};
+  std::array<double, 3> width{};
+  const auto faceDistance = [&](std::size_t a) {
+    const std::int64_t face = ijk[a] + (d[a] > 0.0 ? 1 : 0);
+    return (leaf.origin[a] + static_cast<double>(face) * width[a] - origin[a]) / d[a];
+  };
+  for (std::size_t a = 0; a < 3U; ++a) {
+    width[a] = leaf.extent[a] / static_cast<double>(leaf.dims[a]);
+    const double x = origin[a] + (parallel[a] ? 0.0 : s * d[a]);
+    const auto last = static_cast<std::int64_t>(leaf.dims[a]) - 1;
+    ijk[a] = std::clamp(static_cast<std::int64_t>(std::floor((x - leaf.origin[a]) / width[a])), std::int64_t{0}, last);
+    next[a] = std::numeric_limits<double>::infinity();
+    if (parallel[a]) continue;
+    next[a] = faceDistance(a);
+    while (next[a] <= s && ijk[a] != (d[a] > 0.0 ? last : 0)) {  // entry on a cell face
+      ijk[a] += d[a] > 0.0 ? 1 : -1;
+      next[a] = faceDistance(a);
+    }
+  }
+  while (s < exit) {
+    const double t = std::min({exit, next[0], next[1], next[2]});
+    if (t - s > shortest) {
+      if (segments.size() >= max_segments) {
+        throw std::runtime_error("ray exceeded max_segments = " + std::to_string(max_segments) +
+                                 " (bounded ray buffer; raise the capacity or shorten the ray)");
+      }
+      RaySegment segment;
+      segment.patch_id = leaf.patch_id;
+      segment.cell_row = static_cast<std::uint32_t>(
+          leaf.first_cell + ijk[0] + leaf.dims[0] * (ijk[1] + leaf.dims[1] * ijk[2]));
+      segment.leaf = l;
+      segment.s_begin = s;
+      segment.s_end = t;
+      std::array<double, 3> mid{};
+      for (std::size_t a = 0; a < 3U; ++a) {
+        mid[a] = origin[a] + (parallel[a] ? -slack : 0.5 * (s + t) * d[a]);
+      }
+      segment.midpoint = m_boundary == RayBoundary::kPeriodic ? wrap(mid) : mid;
+      segments.push_back(segment);
+    }
+    for (std::size_t a = 0; a < 3U; ++a) {
+      if (next[a] <= t) {
+        ijk[a] += d[a] > 0.0 ? 1 : -1;
+        if (ijk[a] < 0 || ijk[a] >= static_cast<std::int64_t>(leaf.dims[a])) return;
+        next[a] = faceDistance(a);
+      }
+    }
+    s = std::max(s, t);
+  }
+}
+
 std::vector<RaySegment> LeafGeometry::traceStraightRay(const std::array<double, 3>& start,
                                                        const std::array<double, 3>& d, double max_length,
                                                        std::size_t max_segments) const {
-  const double norm = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-  if (!(std::abs(norm - 1.0) < 1.0e-12)) throw std::invalid_argument("ray direction must be a unit vector");
-  if (!(max_length > 0.0) || max_segments == 0U) throw std::invalid_argument("ray needs positive length and capacity");
+  requireRay(d, max_length, max_segments);
   std::vector<RaySegment> segments;
   const double nudge = 1.0e-6 * m_finest_width;
   std::array<double, 3> pos = start;
@@ -292,6 +456,19 @@ std::vector<RaySegment> mergeRankSegments(std::vector<std::vector<RaySegment>> p
     }
   }
   return merged;
+}
+
+void requireContiguousSegments(std::span<const RaySegment> merged, double length) {
+  const double tolerance = 1.0e-12 * length;
+  double covered = 0.0;
+  for (const RaySegment& segment : merged) {
+    if (segment.s_begin > covered + tolerance) break;
+    covered = std::max(covered, segment.s_end);
+  }
+  if (covered < length - tolerance) {
+    throw std::runtime_error("ray segments leave a gap at s = " + std::to_string(covered) + " of " +
+                             std::to_string(length) + " (a leaf has no owner rank)");
+  }
 }
 
 std::array<double, 3> unitVectorFromAngles(double theta, double phi) {

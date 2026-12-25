@@ -28,6 +28,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "cosmosim/amr/amr_production_regrid.hpp"
@@ -328,6 +329,25 @@ void testRegridMovesSidecarHostLinks() {
   CHUI_REQUIRE(state.tracers.host_cell_index[1] == core::kInvalidGasCellRow);
 }
 
+// The host lookup must follow cell geometry, not row order: derefinement returns
+// hosts to a parent patch whose rows are stored z-fastest.
+void testRegridHostRemapFollowsGeometryNotRowOrder() {
+  core::SimulationState state = makeHostedState();
+  for (const auto& [a, b] : {std::pair<std::uint32_t, std::uint32_t>{1U, 4U}, {3U, 6U}}) {
+    std::swap(state.cells.center_x_comoving[a], state.cells.center_x_comoving[b]);
+    std::swap(state.cells.center_z_comoving[a], state.cells.center_z_comoving[b]);
+  }
+  state.black_holes.host_cell_index[2] = 4U;  // now the cell at (0.75, 0.25, 0.25)
+  const amr::PatchDescriptor a = amr::patchDescriptorFromStateRow(state, 0U);
+  core::MemoryGovernor governor;
+  (void)amr::refineProductionPatchInSimulationState(state, a, regridOptions(state, governor));
+  const auto& holes = state.black_holes.host_cell_index;
+  CHUI_REQUIRE(hostCentreIs(state, holes[2], 0.875, 0.125, 0.125));
+  core::MemoryGovernor second;
+  (void)amr::derefineProductionPatchInSimulationState(state, a, regridOptions(state, second));
+  CHUI_REQUIRE(hostCentreIs(state, holes[2], 0.75, 0.25, 0.25));
+}
+
 // Minimal two-cell geometry with one imported ghost (slot 0) beyond cell 1.
 hy::HydroPatchGeometry twoCellGeometry(hy::HydroFluxRegisterFaceRole role, std::uint64_t coarse_id) {
   hy::HydroPatchGeometry g;
@@ -510,6 +530,7 @@ int main() {
   testBalanceAndMaxLevel();
   testRankStripedWindowsAreDisjoint();
   testRegridMovesSidecarHostLinks();
+  testRegridHostRemapFollowsGeometryNotRowOrder();
   testDistributedCompositionAccumulator();
   return 0;
 }

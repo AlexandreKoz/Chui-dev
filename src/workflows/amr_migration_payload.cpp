@@ -1,10 +1,14 @@
 #include "workflows/internal/amr_migration_payload.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
 
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
+#include "cosmosim/amr/amr_patch_indexing.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,9 +22,8 @@ namespace {
     const core::SimulationState& state,
     std::size_t patch_index,
     std::uint32_t offset,
+    std::uint32_t cell_index,
     int world_rank) {
-  const std::uint32_t first_cell = state.patches.first_cell[patch_index];
-  const std::uint32_t cell_index = first_cell + offset;
   parallel::AmrPatchCellPayloadRecord record;
   record.patch_id = state.patches.patch_id[patch_index];
   record.owner_rank = world_rank;
@@ -203,12 +206,16 @@ void fillMigrationAmrPatchBoundaryCellPayloadChunk(
   }
 
   std::uint64_t logical_index = 0U;
+  // `offset` is the x-fastest lattice position inside the patch; dense rows may
+  // be stored in any order, so the receiver's cell is located by geometry.
+  std::vector<std::uint32_t> patch_rows;
+  std::vector<std::uint32_t> row_by_patch_cell;
   const auto emit = [&](std::size_t patch_index, std::uint32_t offset) -> bool {
     if (logical_index++ < first_record) {
       return false;
     }
     output.push_back(makePatchCellPayloadRecord(
-        state, patch_index, offset, world_rank));
+        state, patch_index, offset, row_by_patch_cell[offset], world_rank));
     return output.size() == max_records;
   };
 
@@ -246,6 +253,11 @@ void fillMigrationAmrPatchBoundaryCellPayloadChunk(
         z_lower > nz || z_upper > nz) {
       throw std::invalid_argument("AMR boundary-cell request depth exceeds patch dimension");
     }
+    patch_rows.resize(cell_count);
+    std::iota(patch_rows.begin(), patch_rows.end(), first_cell);
+    row_by_patch_cell = amr::buildPatchLocalRowMap(
+        state, amr::patchDescriptorFromStateRow(state, patch_index), patch_rows,
+        "AMR boundary-cell payload build");
 
     for (std::uint32_t k = 0; k < nz; ++k) {
       const bool selected_z =
