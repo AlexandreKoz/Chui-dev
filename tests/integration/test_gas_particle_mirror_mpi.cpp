@@ -3,6 +3,7 @@
 // particles live on another rank than their cell. After an accepted step every
 // particle must still match its cell. A second case splits one parent's cells
 // over several ranks, as refinement can.
+#include <cstdio>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "../support/multirank_snapshot_layout.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
@@ -162,9 +164,21 @@ core::SimulationState makeState(int world_size) {
     state.replaceGasCellIdentityRecords({{.gas_cell_id = state.gas_cells.gas_cell_id[0], .parent_particle_id = 5U,
                                           .owning_patch_id = state.patches.patch_id[0], .local_cell_row = 0U}});
   }
+  core::MemoryGovernor governor({.hard_limit_bytes = 1U << 20U});
   cosmosim::workflows::internal::reconcileParentParticleCompatibilityMirrors(
-      state, cosmosim::parallel::MpiContext{}, nullptr, "split lineage test");
+      state, cosmosim::parallel::MpiContext{}, &governor, "split lineage test");
   if (world_rank != 0 || world_size == 1) return true;
+  // Rank 0 has particles and no cells: its row map is still admitted first.
+  bool row_map_admitted = false;
+  for (const core::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+    if (owner.label == "parallel.parent_particle_mirror.local" && owner.peak_live_bytes != 0U) {
+      row_map_admitted = true;
+    }
+  }
+  if (!row_map_admitted) {
+    std::fprintf(stderr, "particle row map built without a memory reservation\n");
+    return false;
+  }
   double mass = 0.0;
   double momentum = 0.0;
   for (int rank = 1; rank < world_size; ++rank) {

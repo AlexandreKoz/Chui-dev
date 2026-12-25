@@ -310,7 +310,10 @@ void reconcileParentParticleCompatibilityMirrors(
   ParticleRowById particle_row_by_id;
   core::MemoryReservation local_reservation;
   try {
-    if (memory_governor != nullptr && state.cells.size() != 0U) {
+    // A rank with particles and no cells still builds the row map below when
+    // some other rank needs the exchange, so it admits that map here too.
+    if (memory_governor != nullptr &&
+        (state.cells.size() != 0U || (world_size > 1U && state.particles.size() != 0U))) {
       // Row map plus the local pass's per-parent row lists (node containers).
       local_reservation = memory_governor->reserve(
           core::MemoryClass::kCommunication,
