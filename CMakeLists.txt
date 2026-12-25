@@ -2026,6 +2026,18 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(${chui_empty_test} PROPERTIES
         LABELS "integration;runtime_truth;amr;mpi" RUN_SERIAL TRUE TIMEOUT 300)
     endforeach()
+    # Recursive AMR subcycling in a periodic box with both levels on every rank.
+    add_executable(test_integration_amr_subcycling_periodic_mpi tests/integration/test_amr_subcycling_periodic_mpi.cpp)
+    target_link_libraries(test_integration_amr_subcycling_periodic_mpi PRIVATE cosmosim_all)
+    foreach(chui_periodic_np IN ITEMS 2 4)
+      set(chui_periodic_test integration_amr_subcycling_periodic_mpi_np${chui_periodic_np})
+      add_test(
+        NAME ${chui_periodic_test}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_periodic_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_amr_subcycling_periodic_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(${chui_periodic_test} PROPERTIES
+        LABELS "integration;runtime_truth;amr;mpi" RUN_SERIAL TRUE TIMEOUT 300)
+    endforeach()
     add_executable(test_integration_star_formation_source_runtime_mpi tests/integration/test_star_formation_source_runtime_mpi.cpp)
     target_link_libraries(test_integration_star_formation_source_runtime_mpi PRIVATE cosmosim_all)
 

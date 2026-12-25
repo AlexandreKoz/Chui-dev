@@ -2659,11 +2659,17 @@ struct AmrSynchronizedSweepWorkspace {
         boundaryClassForSide(patch, all_descriptors, hydro::HydroFaceAxis::kZ, hydro::HydroFaceSide::kLower, periodic_frame),
         boundaryClassForSide(patch, all_descriptors, hydro::HydroFaceAxis::kZ, hydro::HydroFaceSide::kUpper, periodic_frame),
     };
-    if (periodic_box) {
+    geometries.push_back(buildAmrHydroPatchGeometry(state, patch, geometry_options));
+    // Only a patch this sweep advances reads ghosts or faces, and only its
+    // neighbours are guaranteed to be visible: a distributed level sweep does
+    // not exchange the neighbours of the other levels' patches.
+    const bool patch_advances = all_cells_active || std::any_of(
+        geometries.back().real_cells.begin(), geometries.back().real_cells.end(),
+        [&isActiveCell](const AmrHydroCellDescriptor& cell) { return isActiveCell(cell.local_cell_row); });
+    if (periodic_box && patch_advances) {
       validatePeriodicAmrPatchTopology(
           patch, all_descriptors, options.periodic_box_extent_comoving, geometry_options.boundary_classes);
     }
-    geometries.push_back(buildAmrHydroPatchGeometry(state, patch, geometry_options));
     populateAmrHydroFluxRegisterFaces(geometries.back(), all_descriptors,
         periodic_box ? options.periodic_box_extent_comoving : std::array<double, 3>{0.0, 0.0, 0.0});
     const std::uint64_t actual = geometries.back().ownedCapacityBytes();
