@@ -1,3 +1,10 @@
+## 2026-12-25 — empty-rank subcycling and composition communication cap (OPEN)
+
+- **OPEN (fix assigned, branch `swarm/empty-rank-subcycling`).** Subcycled AMR fails when a rank holds no gas
+  (`src/amr/amr_hydro_orchestrator.cpp:3798`).
+- **OPEN (being looked at in the composition memory proposal).** An MHD run with composition on 4 ranks stops at the
+  default 64 MiB communication limit. The limit is unchanged.
+
 ## 2026-12-25 — gas step retry, regrid kicks and mixed ISM ghosts, PRs #177, #187, #188 (MERGED; items OPEN)
 
 - **FIXED (#177).** A coarse-fine flux-register payload with no faces on one side was refused, so runs with coarse and
@@ -56,7 +63,12 @@
 - **OPEN.** Joint recombination refuses some valid-looking faint neutral gas ("invalid joint-recombination
   totals/temperature"), and some strong-field cases end with "substep failed after 8 retries". It is closed to
   production runs.
-- **OPEN (PR #184, not merged).** With recombination off, a faint source on unlit gas is refused by the photon check.
+- **FIXED (#184).** With recombination off, faint light was refused by the photon check. A per-cell species remainder
+  is now kept (`/state/radiation` version 2, AMR patch wire 9).
+- **OPEN (#184).** Very long runs into the exponential tail are still refused, up to two intervals earlier than
+  before. No workflow run shows split-run equality (photoionization is refused at startup). The HeIII update is not
+  read by the check when HeIII is the largest helium value. `docs/restart_checkpointing.md` says an all-zero remainder
+  dataset is empty; by reading, it is written at full size.
 - **LIMIT (#181).** Up to 8 ulp of rounding per solve is carried outside the interval energy check and reported as
   `photo_rounding_energy_erg`. Recombination light and the representation term are the solver's own totals.
 

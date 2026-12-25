@@ -1,8 +1,8 @@
 # Requirement register
 
 One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
-It was not re-derived from the code, except where noted. Rows touched by pull requests merged up to #190
-(`swarm/integration` at `da8c427`) are updated from those pull requests and their reviews; see
+It was not re-derived from the code, except where noted. Rows touched by pull requests merged up to #184
+(`swarm/integration` at `7e87b8b`) are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -252,7 +252,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to #190. "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `7e87b8b` (#184). "Accepted" is the verdict of a separate review thread on
 the merged change. Open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 A row not listed here was not changed. No row is source complete.
 
@@ -264,7 +264,7 @@ A row not listed here was not changed. No row is source complete.
 | #173, #183, #190 | D1 | accepted | `EXP-S03-a` | Distributed rays through AMR leaves, any patch row order. Not validated, not measured |
 | #174 | C2 | accepted | `RBA-K04`, `K07`, `K22` to `K25` | Disk, spin and merger ledgers close in tests. No `.param.txt` run with black holes on several ranks |
 | #175, #181 | C3 | accepted | `RBA-K02`, `K13`, `EXP-R02-a` | Photon, species and energy ledgers (`F05`, ledger part of `F09`, `EXP-A06-01`, `A06-05`). Photoionization is still refused at startup |
-| #176 | none | no report found | none | `python-debug` builds and passes at `fd82c21` |
+| #176 | none | not reviewed (script and notes only) | none | `python-debug` builds and passes at `fd82c21` |
 | #177 | A1 | accepted | `BAR-A01`, `MHD-C20-03` | Every cell gets its kick on 1, 2 and 4 ranks, with restart, MHD on and off |
 | #178 | B1 | accepted | `MHD-21A`, `MP02`, `MP05` | Tiled kernels meet 512 B as the code counts it. Composition buffers are not counted |
 | #180 | none | accepted | `EXP-I05` | Some refused example decks now start. The BH/AGN cluster run holds no black hole |
@@ -273,6 +273,7 @@ A row not listed here was not changed. No row is source complete.
 | #186 | none | accepted | `BAR-D01` | Ghost exchange, metal diffusion and velocity gradient no longer assume x-fastest rows |
 | #187 | A2 | accepted | `BAR-S01`, `T01` (`B02`); `MHD-F8`, `C20-03` | Rung-zero gas steps retry on 1, 2 and 4 ranks |
 | #188 | A5 | accepted | `BAR-H02`, `I01` | Mixed ISM ghosts average donor pressures (`B03`, owner's choice) |
+| #184 | none | accepted | `EXP-R02-a`, `RBA-K13` | Faint light is no longer refused: a per-cell species remainder is kept, restarted and migrated |
 
 ### Full suite evidence
 
@@ -285,4 +286,4 @@ A row not listed here was not changed. No row is source complete.
 | `a772b11` | #175, #176, #179 | 480 passed, 1 skipped, 0 failed |
 | `8d8fb5f` | #180, #174, #181 | 480 passed, 1 skipped, 0 failed |
 
-No completed full run covers #177, #182, #173, #178, #185, #183, #186, #187, #188 or #190.
+No completed full run covers #177, #182, #173, #178, #185, #183, #186, #187, #188, #190 or #184.
