@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -21,6 +22,7 @@
 #include "cosmosim/physics/black_hole/bh_engine.hpp"
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
 #include "cosmosim/physics/black_hole/bh_merger.hpp"
+#include "cosmosim/physics/black_hole/bh_spin.hpp"
 
 namespace p = cosmosim::physics;
 namespace c = cosmosim::core;
@@ -448,9 +450,129 @@ void testMergerAngularMomentumCases() {
   CHUI_REQUIRE(refused);
 }
 
+// Review finding 1: a disk that drains to empty must stay a valid record.
+void testDrainedDiskStaysValid() {
+  for (const double disk_mass : {3.0e3, 1.0e4, 7.0e4, 3.0e5}) {
+    for (const double viscous_years : {1.0e3, 1.0e4}) {
+      auto state = makeState();
+      const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
+      auto ctx = spinContext(units);
+      const double g = ctx.frame.newtonGCode();
+      const double cl = ctx.frame.speedOfLightCode();
+      p::BlackHoleEngineRecord rec{};
+      rec.horizon_mass_code = 1.0e7;
+      rec.disk_mass_code = disk_mass;
+      rec.flags = p::kBhFlagInitialized;
+      rec.spin_angular_momentum_code = {0.0, 0.0, 0.3 * g * 1.0e14 / cl};
+      rec.disk_angular_momentum_code = {0.0, 0.0, 100.0 * g * 1.0e7 / cl * disk_mass};
+      state.particles.mass_code[0] = rec.dynamicalMassCode();
+      p::BlackHoleEngineStore store(state);
+      store.put(99U, rec);
+      store.store(state);
+      auto physics = spinPhysics();
+      physics.bh_engine.disk_viscous_time_years = viscous_years;
+      const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
+      const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(physics, units, 0.1, box, 1.0e-20));
+      p::LocalBhSupportExchange exchange;
+      for (int i = 0; i < 20; ++i) {
+        ctx.interval_index = static_cast<std::uint64_t>(i + 1);
+        ctx.time_begin_code = i * 1.0e-3;
+        ctx.time_end_code = (i + 1) * 1.0e-3;
+        (void)engine.advanceInterval(state, ctx, exchange);
+        CHUI_REQUIRE(p::BlackHoleEngineStore(state).get(99U).disk_mass_code >= 0.0);
+      }
+    }
+  }
+}
+
+// Review finding 2: an exactly retrograde disk holding far more angular
+// momentum than the hole is accreted (on the retrograde ISCO).
+void testExactlyRetrogradeDiskAccretes() {
+  auto in = p::BhSpinIntervalInputs{};
+  in.mass_code = 1.0;
+  in.newton_g_code = 1.0;
+  in.speed_of_light_code = 1.0;
+  in.eddington_luminosity_per_mass_code = 1.0;
+  in.msun_per_mass_code = 1.0e6;
+  in.myr_per_time_code = 1.0;
+  in.dt_code = 1.0;
+  in.spin_angular_momentum_code = {0.0, 0.0, 0.3};
+  in.disk_angular_momentum_code = {0.0, 0.0, -10.0};  // |J_d| >> 2 |J|
+  in.inner_mass_code = 0.02;
+  const auto out = p::evolveBhSpinInterval(in);
+  CHUI_REQUIRE(std::abs(out.accreted_mass_code - 0.02) <= 1.0e-12);
+  CHUI_REQUIRE(out.counter_aligned);
+  CHUI_REQUIRE(out.spin_angular_momentum_code[2] < 0.3);
+  CHUI_REQUIRE(std::abs(out.spin_angular_momentum_code[2] + out.disk_angular_momentum_change_code[2] - 0.3) <= 1.0e-12);
+}
+
+// Review finding 3: invalid particle and record values are refused before any
+// state changes.
+void testInvalidParticleAndLedgerRefused() {
+  for (int bad = 0; bad < 7; ++bad) {
+    auto state = makeState();
+    const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
+    const auto ctx = spinContext(units);
+    p::BlackHoleEngineRecord rec{};
+    rec.horizon_mass_code = 1.0e7;
+    rec.disk_mass_code = 1.0e5;
+    if (bad == 4) rec.pending_thermal_energy_code = std::nan("");
+    if (bad == 5) rec.gw_energy_code = std::nan("");
+    if (bad == 6) rec.disk_metal_mass_code = std::nan("");
+    p::BlackHoleEngineStore store(state);
+    store.put(99U, rec);
+    store.store(state);
+    if (bad == 0) state.particles.velocity_x_peculiar[0] = std::nan("");
+    if (bad == 1) state.particles.mass_code[0] = -1.0;
+    if (bad == 2) state.particles.mass_code[0] = std::nan("");
+    if (bad == 3) state.particles.position_y_comoving[0] = std::nan("");
+    const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
+    const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(spinPhysics(), units, 0.1, box, 1.0e-20));
+    p::LocalBhSupportExchange exchange;
+    const double mass = state.particles.mass_code[0];
+    const double gas = gasMass(state);
+    bool refused = false;
+    try {
+      (void)engine.advanceInterval(state, ctx, exchange);
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    CHUI_REQUIRE(refused);
+    CHUI_REQUIRE(gasMass(state) == gas);
+    CHUI_REQUIRE(std::isnan(mass) || state.particles.mass_code[0] == mass);
+    CHUI_REQUIRE(p::BlackHoleEngineStore(state).get(99U).mass_defect_momentum_code[0] == 0.0);
+  }
+}
+
+// Decision point 3: the spin above 0.998 clipped inside the remnant fit is
+// booked as radiated, not as unresolved inspiral.
+void testRemnantCapExcessIsRadiated() {
+  p::BhBinaryMergerInputs in;
+  const double cl = 100.0;
+  in.survivor.horizon_mass_code = in.survivor_mass_code = 2.0;
+  in.absorbed.horizon_mass_code = in.absorbed_mass_code = 0.1;
+  in.survivor.spin_angular_momentum_code = {0.0, 0.0, 0.998 * 4.0 / cl};
+  in.absorbed.spin_angular_momentum_code = {0.0, 0.0, 0.998 * 0.01 / cl};
+  in.relative_position_proper = {1.0, 0.0, 0.0};
+  in.relative_velocity = {0.0, 0.5, 0.0};
+  in.newton_g_code = 1.0;
+  in.speed_of_light_code = cl;
+  in.apply_remnant_fit = true;
+  p::BhRemnantInputs fit;
+  fit.mass1_code = 2.0;
+  fit.mass2_code = 0.1;
+  fit.spin1_code = in.survivor.spin_angular_momentum_code;
+  fit.spin2_code = in.absorbed.spin_angular_momentum_code;
+  fit.orbital_axis = {0.0, 0.0, 1.0};
+  fit.newton_g_code = 1.0;
+  fit.speed_of_light_code = cl;
+  CHUI_REQUIRE(std::abs(p::barausseRezzollaRemnant(fit).final_spin - 0.998) <= 1.0e-12);  // the fit is clipped
+  CHUI_REQUIRE(p::mergeBlackHoleBinary(in).record.radiated_angular_momentum_code[2] > 0.0);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   testIntervalLedgersClose();
   testDiskAndHoleAngularMomentumCloses();
   testAngularMomentumBudgetCases();
@@ -458,5 +580,10 @@ int main() {
   testOldRecordSchemasLoad();
   testMovingBinaryMergerBudgetCloses();
   testMergerAngularMomentumCases();
+  const std::string only = argc > 1 ? argv[1] : "";
+  if (only.empty() || only == "drain") testDrainedDiskStaysValid();
+  if (only.empty() || only == "retro") testExactlyRetrogradeDiskAccretes();
+  if (only.empty() || only == "invalid") testInvalidParticleAndLedgerRefused();
+  if (only.empty() || only == "cap") testRemnantCapExcessIsRadiated();
   return 0;
 }
