@@ -35,7 +35,11 @@ namespace core = cosmosim::core;
 namespace ph = cosmosim::physics;
 namespace r = cosmosim::radiation;
 
-core::SimulationState makeState() {
+// Dense row of a lattice cell (x-fastest index i + 2j + 4k) when the rows are
+// stored z-fastest; the same swap maps a row back to its lattice cell.
+std::uint32_t zFastest(std::uint32_t lattice) { return ((lattice & 1U) << 2U) | (lattice & 2U) | (lattice >> 2U); }
+
+core::SimulationState makeState(bool z_fastest = false) {
   core::SimulationState state;
   state.resizeCells(8U);
   state.resizePatches(1U);
@@ -48,19 +52,20 @@ core::SimulationState makeState() {
   state.patches.owning_rank[0] = 0;
   std::vector<core::GasCellIdentityRecord> records;
   for (std::uint32_t row = 0; row < 8U; ++row) {
-    const double rho = 1.0 + 0.25 * static_cast<double>(row % 3U);
-    state.cells.center_x_comoving[row] = 0.25 + 0.5 * static_cast<double>(row % 2U);
-    state.cells.center_y_comoving[row] = 0.25 + 0.5 * static_cast<double>((row / 2U) % 2U);
-    state.cells.center_z_comoving[row] = 0.25 + 0.5 * static_cast<double>(row / 4U);
+    const std::uint32_t at = z_fastest ? zFastest(row) : row;
+    const double rho = 1.0 + 0.25 * static_cast<double>(at % 3U);
+    state.cells.center_x_comoving[row] = 0.25 + 0.5 * static_cast<double>(at % 2U);
+    state.cells.center_y_comoving[row] = 0.25 + 0.5 * static_cast<double>((at / 2U) % 2U);
+    state.cells.center_z_comoving[row] = 0.25 + 0.5 * static_cast<double>(at / 4U);
     state.cells.patch_index[row] = 0U;
     state.cells.mass_code[row] = rho * 0.125;
-    state.gas_cells.gas_cell_id[row] = 100U + row;
+    state.gas_cells.gas_cell_id[row] = 100U + at;
     state.gas_cells.density_code[row] = rho;
     state.gas_cells.internal_energy_code[row] = 1.0;
     state.gas_cells.temperature_code[row] = 1.0e4;
     state.gas_cells.pressure_code[row] = (2.0 / 3.0) * rho;
-    state.gas_cells.velocity_x_peculiar[row] = 0.01 * static_cast<double>(row);
-    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + row, .parent_particle_id = std::nullopt,
+    state.gas_cells.velocity_x_peculiar[row] = 0.01 * static_cast<double>(at);
+    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + at, .parent_particle_id = std::nullopt,
                                                   .owning_patch_id = 1U, .local_cell_row = row});
   }
   state.gas_cell_identity.assign(std::move(records));
@@ -460,6 +465,35 @@ void testStrongLightToFullIonization() {
   }
 }
 
+// The order in which a patch stores its gas rows is not physics: the same gas
+// stored z-fastest must end in the same state at every position.
+void testRowOrderIndependence() {
+  auto run = [](bool z_fastest) {
+    core::SimulationState state = makeState(z_fastest);
+    const r::RadiationRuntime rt(settings(1.0));
+    r::allocateRadiationState(state, rt.settings().spectrum, 1.0, 1.0, 0U);
+    r::RadiationIntervalInputs in;
+    in.dt_proper_code = 0.02;
+    for (std::uint32_t g = 0; g < rt.settings().spectrum.groupCount(); ++g) in.sources.push_back({0U, 1U, g, 50.0});
+    for (std::uint64_t n = 1U; n <= 3U; ++n) {
+      in.interval_index = n;
+      (void)rt.advanceInterval(state, in);
+    }
+    return state;
+  };
+  const core::SimulationState x = run(false);
+  const core::SimulationState z = run(true);
+  const auto layout = ph::CompositionLayout::fromDescriptor(x.gas_composition.descriptor());
+  const std::size_t hii = layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHII));
+  for (std::uint32_t row = 0; row < 8U; ++row) {
+    const std::uint32_t other = zFastest(row);
+    CHUI_REQUIRE(x.gas_composition.value(hii, row) == z.gas_composition.value(hii, other));
+    CHUI_REQUIRE(x.gas_cells.internal_energy_code[row] == z.gas_cells.internal_energy_code[other]);
+    CHUI_REQUIRE(x.gas_cells.velocity_x_peculiar[row] == z.gas_cells.velocity_x_peculiar[other]);
+  }
+  CHUI_REQUIRE(x.radiation.energy_density_comoving == z.radiation.energy_density_comoving);
+}
+
 // A memory limit with room for the step but not for the new remainder lane
 // refuses, and leaves the state without one.
 void testRemainderIsAdmitted() {
@@ -498,6 +532,7 @@ void testRemainderIsAdmitted() {
 }  // namespace
 
 int main() {
+  testRowOrderIndependence();
   testFaintLightAccumulates();
   testStrongLightToFullIonization();
   testRemainderIsAdmitted();
