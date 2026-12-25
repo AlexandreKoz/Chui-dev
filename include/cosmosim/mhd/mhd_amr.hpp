@@ -197,11 +197,12 @@ class MhdAmrSynchronizer {
   //        q0_d = -(p2_{d+1} + p1_{d+2}),
   //        q1_d + q2_{d+1} = -p12_{d+2},   q12_x + q12_y + q12_z = 0,
   //      plus p0_x + p0_y + p0_z = 0 (parent cell divergence). The five free
-  //      circulation modes are fixed by the symmetric minimum-norm choice
-  //      q1_d = q2_{d+1} = -p12_{d+2}/2, q12_d = 0 (Toth & Roe's choice). For
+  //      circulation modes are fixed by the Toth & Roe choice q12_d = 0 and,
+  //      with w_d(t) = h_t^2 / (h_d^2 + h_t^2) for cell widths h,
+  //        q1_d = -w_d(d+1) p12_{d+2},   q2_{d+1} = -w_{d+1}(d) p12_{d+2},
+  //      which is the even split -p12_{d+2}/2 only for equal widths. For
   //      face-linear boundary data p12 = 0 and the result reduces EXACTLY to
-  //      the Balsara (2001) solenoidal polynomial used before pass 09; in flux
-  //      form the aspect ratio never enters, so anisotropic cells are exact.
+  //      the Balsara (2001) solenoidal polynomial used before pass 09.
   //   3. Streaming normative divergence check of every fine cell (no
   //      cell-sized scratch). Children are written IN PLACE (resized only when
   //      their geometry differs): on failure their content is unspecified, so
