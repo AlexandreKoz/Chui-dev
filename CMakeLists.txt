@@ -1991,6 +1991,20 @@ if(COSMOSIM_ENABLE_TESTS)
           LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
       endforeach()
     endforeach()
+    # Comoving AMR reflux across ranks, and a retried global step at a != 1.
+    add_executable(test_integration_comoving_amr_reflux_mpi tests/integration/test_comoving_amr_reflux_mpi.cpp)
+    target_link_libraries(test_integration_comoving_amr_reflux_mpi PRIVATE cosmosim_all)
+    foreach(chui_reflux_case IN ITEMS conserve retry)
+      foreach(chui_reflux_np IN ITEMS 1 2 4)
+        set(chui_reflux_test integration_comoving_amr_reflux_${chui_reflux_case}_mpi_np${chui_reflux_np})
+        add_test(
+          NAME ${chui_reflux_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_reflux_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_comoving_amr_reflux_mpi> ${MPIEXEC_POSTFLAGS} ${chui_reflux_case})
+        set_tests_properties(${chui_reflux_test} PROPERTIES
+          LABELS "integration;runtime_truth;amr;reflux;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
+      endforeach()
+    endforeach()
     add_executable(test_integration_star_formation_source_runtime_mpi tests/integration/test_star_formation_source_runtime_mpi.cpp)
     target_link_libraries(test_integration_star_formation_source_runtime_mpi PRIVATE cosmosim_all)
 
