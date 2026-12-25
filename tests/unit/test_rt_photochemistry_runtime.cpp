@@ -298,6 +298,34 @@ void testJointRecombinationRetry() {
   checkEnergy(rep, s);
 }
 
+// Rounding in the radiation lanes must not add up over many substeps: in highly
+// ionized gas almost nothing is absorbed, and the interval must still be accepted.
+void testEnergyClosureOverManySubsteps() {
+  for (const double x_hi : {1.0e-4, 1.0e-10, 0.0}) {
+    core::SimulationState state = makeState();
+    const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+    auto lane = [&](ph::ChemicalSpecies sp) { return layout.speciesLane(static_cast<std::size_t>(sp)); };
+    for (std::uint32_t row = 0; row < 8U; ++row) {
+      const double h = state.gas_composition.value(lane(ph::ChemicalSpecies::kHI), row);
+      const double he = state.gas_composition.value(lane(ph::ChemicalSpecies::kHeI), row);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHI), row, x_hi * h);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHII), row, (1.0 - x_hi) * h);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeI), row, x_hi * he);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeIII), row, (1.0 - x_hi) * he);
+    }
+    const r::RadiationRuntime rt(settings(1.0));
+    r::allocateRadiationState(state, rt.settings().spectrum, 1.0, 1.0, 0U);
+    for (double& e : state.radiation.energy_density_comoving) e = 100.0;
+    r::RadiationIntervalInputs in;
+    in.dt_proper_code = 20.0;
+    for (std::uint32_t g = 0; g < rt.settings().spectrum.groupCount(); ++g) in.sources.push_back({0U, 3U, g, 500.0});
+    const r::RadiationIntervalReport rep = rt.advanceInterval(state, in);
+    CHUI_REQUIRE(rep.substeps >= 300U);
+    CHUI_REQUIRE(rep.photo_energy_residual <= 1.0e-9);
+    if (x_hi > 0.0) checkEnergy(rep, rt.settings());
+  }
+}
+
 void testJointRecombinationLedger() {
   const r::RadiationIntervalReport dim = runJoint(1.0, 0.02, 1.0, 5.0);
   CHUI_REQUIRE(dim.photons_absorbed_count > 0.0);
@@ -344,6 +372,7 @@ int main() {
   testJointRecombinationLedger();
   testPhotochemistryEnergyClosure();
   testJointRecombinationRetry();
+  testEnergyClosureOverManySubsteps();
   testCoupledIntervalsAndChronology(1.0);
   testCoupledIntervalsAndChronology(0.1);
   testGreyPathHasNoPhotoExchange();

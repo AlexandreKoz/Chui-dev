@@ -136,9 +136,10 @@ struct RadiationIntervalReport {
   static constexpr double k_species_ledger_gate = 1.0e-9;
   // Energy closure of the photochemistry exchange (EXP-A06-01). absorbed =
   // gas gain + ionization energy change + recombination light + representation.
-  double photo_absorbed_energy_erg = 0.0;         // measured on the radiation lanes
+  double photo_absorbed_energy_erg = 0.0;         // radiation lane loss, less the carried rounding
+  double photo_rounding_energy_erg = 0.0;         // carried lane rounding (each solve within 8 ulp)
   double photo_chemical_energy_change_erg = 0.0;  // from the committed species lanes
-  double photo_energy_residual = 0.0;             // GLOBAL |mismatch| / (|absorbed| + recombination light)
+  double photo_energy_residual = 0.0;             // GLOBAL |mismatch| / (|absorbed| + recombination light); the round-off floor can let an accepted interval exceed the gate
   static constexpr double k_photo_energy_gate = 1.0e-9;
   double photons_absorbed_count = 0.0;      // radiation side, same accepted weights
   double photon_event_residual = 0.0;       // |events - photons| / photons (gate 1e-9)
