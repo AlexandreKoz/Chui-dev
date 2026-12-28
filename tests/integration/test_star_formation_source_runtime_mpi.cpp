@@ -41,6 +41,11 @@ std::string configText(int world_size, std::string_view run_name) {
             "star_formation_model = effective_multiphase_tng_like\n"
             "sf_effective_t_star_at_threshold = 1.0e-9 code\n"
             "sf_effective_n_h_threshold = 0.13 cm^-3\n"
+            // The dense cell is about 4e8 times the threshold. The table must
+            // reach it: at the last node of the default range the cold gas
+            // forms only as fast as gas cools there, too slowly for one star
+            // in this step.
+            "sf_effective_eos_max_density_ratio = 1.0e10\n"
             "sf_star_particle_mass_policy = fixed\n"
             // The dense cell holds rho * V = 1e15 * 0.5 = 5e14 code mass, so the
             // sf_max_fractional_mass_conversion = 0.25 cap is 1.25e14. One

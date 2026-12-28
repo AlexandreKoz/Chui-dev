@@ -14,10 +14,10 @@
 
 namespace cosmosim::physics {
 
-inline constexpr std::uint32_t kEffectiveMultiphaseEosSchemaVersion = 1;
+inline constexpr std::uint32_t kEffectiveMultiphaseEosSchemaVersion = 2;
 
 struct EffectiveMultiphaseEosConfig {
-  std::string parameter_set = "chui_sh03_tng_like_v1";
+  std::string parameter_set = "chui_sh03_tng_like_v2";
   double hydrogen_mass_fraction = 0.76;
   double n_h_threshold_cgs = 0.13;
   double min_baryon_overdensity = 0.0;
@@ -25,7 +25,7 @@ struct EffectiveMultiphaseEosConfig {
   double evaporation_factor_at_threshold = 1000.0;
   double evaporation_density_exponent = -0.8;
   double cold_phase_temperature_k = 1000.0;
-  double supernova_specific_energy_code = 1.0e5;
+  double supernova_specific_energy_code = 1.81e6;
   double massive_star_fraction = 0.1;
   double q_eos = 0.3;
   double isothermal_temperature_k = 1.0e4;
@@ -66,6 +66,10 @@ struct EffectiveMultiphaseEosLookup {
   EffectiveMultiphaseEosEntry entry;
 };
 
+// Hot-phase cooling of the table (schema 2): primordial H and He in collisional
+// ionization equilibrium (CHUI's Katz et al. 1996 rates, z = 0, no UV
+// background, no metals), with the thermal energy of all particles. The
+// constructor's cooling provider is not used for it.
 class EffectiveMultiphaseEosTable {
  public:
   EffectiveMultiphaseEosTable(

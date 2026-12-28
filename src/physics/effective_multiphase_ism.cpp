@@ -1,5 +1,8 @@
 #include "cosmosim/physics/effective_multiphase_ism.hpp"
 
+#include "cosmosim/physics/chemical_network.hpp"
+#include "cosmosim/physics/thermochemistry.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -14,7 +17,6 @@ namespace {
 
 constexpr double k_proton_mass_kg = 1.67262192369e-27;
 constexpr double k_boltzmann_j_per_k = 1.380649e-23;
-constexpr double k_boltzmann_erg_per_k = 1.380649e-16;
 constexpr double k_small = 1.0e-30;
 
 [[nodiscard]] double stableColdFraction(double y) {
@@ -25,6 +27,39 @@ constexpr double k_small = 1.0e-30;
   // but avoids catastrophic cancellation for y << 1.
   const double root = std::sqrt(1.0 + 4.0 * y);
   return std::clamp((root - 1.0) / (root + 1.0), 0.0, 1.0);
+}
+
+// The equilibrium solve and the primordial rates belong to the thermochemistry
+// module, which refuses its equilibrium backend without an explicit opt-in
+// until its numerical validation is recorded. The table takes the rate set on
+// purpose (owner's decision, order A13), so it opts in here.
+[[nodiscard]] const ThermochemistrySolver& hotPhaseEquilibriumSolver() {
+  static const ThermochemistrySolver solver = [] {
+    ThermochemistryConfig config;
+    config.backend = ThermochemistryBackend::kEquilibriumPrimordial;
+    config.allow_unqualified_rates = true;
+    return ThermochemistrySolver(config);
+  }();
+  return solver;
+}
+
+struct HotPhaseCooling {
+  double particle_density_cm3 = 0.0;
+  double net_cooling_erg_cm3_s = 0.0;  // volumetric, positive when cooling
+};
+
+[[nodiscard]] HotPhaseCooling hotPhaseCooling(double temperature_k, double n_h, double hydrogen_mass_fraction) {
+  RateEnvironment env;
+  env.temperature_k = temperature_k;
+  env.hydrogen_nuclei_cm3 = n_h;
+  env.helium_nuclei_cm3 = n_h * (1.0 - hydrogen_mass_fraction) / (4.0 * hydrogen_mass_fraction);
+  const NetworkState state = hotPhaseEquilibriumSolver().equilibriumPrimordialState(
+      temperature_k, env.hydrogen_nuclei_cm3, env.helium_nuclei_cm3, env);
+  const auto density = [&state](ChemicalSpecies species) { return state[static_cast<std::size_t>(species)]; };
+  const double n_e = density(ChemicalSpecies::kHII) + density(ChemicalSpecies::kHeII) +
+      2.0 * density(ChemicalSpecies::kHeIII);
+  const CoolingHeatingTerms terms = cooling::primordial(env, state, k_hybrid_species_count, n_e);
+  return {env.hydrogen_nuclei_cm3 + env.helium_nuclei_cm3 + n_e, -terms.net()};
 }
 
 [[nodiscard]] std::uint64_t fnvMix(std::uint64_t hash, std::uint64_t value) {
@@ -119,19 +154,13 @@ EffectiveMultiphaseEosEntry EffectiveMultiphaseEosTable::evaluateDirect(
           m_config.mean_molecular_weight_ionized * k_proton_mass_kg /
           k_boltzmann_j_per_k);
   const double n_h = m_config.n_h_threshold_cgs * entry.density_ratio;
-  const CoolingRateResult rates = m_cooling_provider.lookupRates(CoolingRateQuery{
-      .temperature_k = hot_temperature_k,
-      .hydrogen_number_density_cgs = n_h,
-      .metallicity_mass_fraction = 0.0,
-      .redshift = 0.0,
-  });
-  const double net_cooling = rates.netCoolingRateErgCm3S();
-  if (!std::isfinite(net_cooling) || net_cooling <= 0.0) {
+  const HotPhaseCooling hot = hotPhaseCooling(hot_temperature_k, n_h, m_config.hydrogen_mass_fraction);
+  if (!std::isfinite(hot.net_cooling_erg_cm3_s) || hot.net_cooling_erg_cm3_s <= 0.0) {
     return entry;
   }
   const double thermal_energy_density_erg_cm3 =
-      1.5 * n_h * k_boltzmann_erg_per_k * hot_temperature_k;
-  const double cooling_time_s = thermal_energy_density_erg_cm3 / net_cooling;
+      1.5 * hot.particle_density_cm3 * k_boltzmann_erg_per_k * hot_temperature_k;
+  const double cooling_time_s = thermal_energy_density_erg_cm3 / hot.net_cooling_erg_cm3_s;
   entry.cooling_timescale_code = cooling_time_s / m_units.timeSiPerCode();
 
   const double beta = m_config.massive_star_fraction;
@@ -316,12 +345,7 @@ std::string EffectiveMultiphaseEosTable::tableHashHex() const {
 }
 
 std::string EffectiveMultiphaseEosTable::coolingReferenceDescription() const {
-  std::ostringstream stream;
-  stream << "primordial_reference_z0_metallicity0_uv="
-         << core::uvBackgroundModelToString(m_cooling_provider.config().uv_background_model)
-         << "_shielding="
-         << core::selfShieldingModelToString(m_cooling_provider.config().self_shielding_model);
-  return stream.str();
+  return "primordial_collisional_equilibrium_kwh96_z0_metallicity0_uv=none";
 }
 
 EffectiveIsmThermodynamicClosure::EffectiveIsmThermodynamicClosure(

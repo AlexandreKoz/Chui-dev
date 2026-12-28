@@ -1,4 +1,5 @@
 #include "cosmosim/io/restart_checkpoint.hpp"
+#include "cosmosim/physics/effective_multiphase_ism.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -3843,6 +3844,18 @@ std::string restartConfigurationCompatibilityRecord(
       restart.normalized_config_hash_hex, restart.provenance, "restart configuration admission");
   const std::string begin_marker = "restart_config_compatibility_begin=treepm_normalized_defaults_v2\n";
   const std::string end_marker = "restart_config_compatibility_end=treepm_normalized_defaults_v2\n";
+  // A13: the effective multiphase table changed (schema 2). A run that evolved
+  // gas with an earlier table cannot continue with this one, whatever its
+  // parameters say.
+  const bool uses_effective_ism = current.config.physics.star_formation_model ==
+      core::StarFormationModelKind::kEffectiveMultiphaseTngLike;
+  if (const core::ModuleSidecarBlock* table = restart.state.sidecars.find("effective_multiphase_ism");
+      uses_effective_ism && table != nullptr &&
+      table->schema_version < physics::kEffectiveMultiphaseEosSchemaVersion) {
+    fail("checkpoint evolved gas with effective multiphase table schema " + std::to_string(table->schema_version) +
+         "; this build uses schema " + std::to_string(physics::kEffectiveMultiphaseEosSchemaVersion) +
+         " and cannot continue it");
+  }
   if (restart.normalized_config_hash_hex == current.provenance.config_hash_hex) {
     if (restart.normalized_config_text != current.normalized_text) fail("hash agrees but normalized text differs");
     // Preserve a previous migration record across subsequent exact resumes.
@@ -3858,11 +3871,49 @@ std::string restartConfigurationCompatibilityRecord(
     }
     return {};
   }
+  // A13 changed three effective-multiphase defaults. Only that model reads
+  // them, so for any other run an old default is rewritten to what the older
+  // build wrote (through the normalizer, for its number formatting).
+  std::string defaults_before_a13 = current.normalized_text;
+  std::string a13_changes;
+  if (!uses_effective_ism) {
+    std::string candidate = current.normalized_text;
+    const auto lineOf = [](const std::string& text, const std::string& prefix) -> std::string {
+      const auto begin = text.find(prefix);
+      if (begin == std::string::npos) return {};
+      return text.substr(begin, text.find('\n', begin + 1U) - begin);
+    };
+    const auto withValue = [&](const std::string& key, const std::string& value) {
+      std::string text = current.normalized_text;
+      const std::string prefix = "\n" + key + " = ";
+      const std::string line = lineOf(text, prefix);
+      if (!line.empty()) text.replace(text.find(line), line.size(), prefix + value);
+      return lineOf(core::loadFrozenConfigFromString(text, "restart_a13_value").normalized_text, prefix);
+    };
+    struct ChangedDefault {
+      std::string key;
+      std::string before;
+      std::string after;
+    };
+    for (const ChangedDefault& changed : {
+             ChangedDefault{"sf_effective_parameter_set", "chui_sh03_tng_like_v1", "chui_sh03_tng_like_v2"},
+             ChangedDefault{"sf_effective_t_star_at_threshold", "2.2 Gyr", "2.1 Gyr"},
+             ChangedDefault{"sf_effective_supernova_specific_energy_code", "1.0e5 code", "1.81e6 code"}}) {
+      const std::string prefix = "\n" + changed.key + " = ";
+      const std::string now = lineOf(candidate, prefix);
+      if (now.empty() || now != withValue(changed.key, changed.after)) continue;
+      const std::string before = withValue(changed.key, changed.before);
+      if (lineOf(restart.normalized_config_text, prefix) != before) continue;
+      candidate.replace(candidate.find(now), now.size(), before);
+      a13_changes += "changed_default=physics." + changed.key + "\n";
+    }
+    defaults_before_a13 = std::move(candidate);
+  }
   // A new key or a changed default that cannot act on this run: project the
   // current text back to what the older build wrote and require equality.
   if (restart.payload_integrity_verified) {
-    std::string older = current.normalized_text;
-    std::string changes;
+    std::string older = defaults_before_a13;
+    std::string changes = a13_changes;
     std::string refusal;
     const std::string neighbor_key = "\nhydro_dual_energy_neighbor_eta = ";
     if (const auto position = older.find(neighbor_key);
@@ -3968,7 +4019,7 @@ std::string restartConfigurationCompatibilityRecord(
   if (current.normalized_text.size() > 1024U*1024U || restart.normalized_config_text.size() > 1024U*1024U) {
     fail("normalized configuration exceeds migration metadata budget");
   }
-  std::string projected = current.normalized_text;
+  std::string projected = defaults_before_a13;
   const auto removeDefaults = [&](std::initializer_list<std::string_view> lines) {
     for (const auto line : lines) {
       const auto position = projected.find(line);
@@ -4158,7 +4209,7 @@ std::string restartConfigurationCompatibilityRecord(
     removeDefaults({"treepm_gaussian_pair_lookup_enabled = false\n", "treepm_full_mac_diagnostics = true\n"});
   }
   if (projected != restart.normalized_config_text) fail("scientific/settings equivalence not established by exact legacy projection");
-  if (core::loadFrozenConfigFromString(projected, "restart_treepm_normalized_defaults_v2").normalized_text != current.normalized_text) {
+  if (core::loadFrozenConfigFromString(projected, "restart_treepm_normalized_defaults_v2").normalized_text != defaults_before_a13) {
     fail("legacy default normalization does not reproduce current configuration");
   }
   const auto hex = [](std::string_view text) {

@@ -452,6 +452,7 @@ Stellar evolution + AGN:
 - `stellar_evolution_table_path`, `stellar_evolution_hubble_time_years`
 - `enable_black_hole_agn`
 - `bh_seed_halo_mass_threshold_code`, `bh_seed_mass_code`, `bh_seed_max_per_cell`
+- `bh_seed_model` (`none`, `halo_fof_serial` for one rank, or `halo_fof` for any rank count; seeding requires `bh_enable_seeding = true` (default `false`), `bh_engine_model = reference_v1` and `bh_seed_cadence_steps >= 1`)
 - `bh_alpha_bondi`, `bh_use_eddington_cap`, `bh_epsilon_r`, `bh_epsilon_f`
 - `bh_feedback_coupling_efficiency`, `bh_duty_cycle_active_edd_ratio_threshold`
 - `bh_proton_mass_si`, `bh_thomson_cross_section_si`, `bh_newton_g_si`, `bh_speed_of_light_si`
@@ -668,6 +669,8 @@ physics.star_formation_model = effective_multiphase_tng_like
 ```
 
 The effective model provides typed keys for physical `sf_effective_n_h_threshold`, optional baryon overdensity, threshold timescale, evaporation law, cold/SN energies, massive-star fraction, `q_eos`, isothermal reference, hot-excess tolerance, relaxation policy, table resolution/range, SSP birth-mass convention, and feedback coupling. Number density accepts `cm^-3` or `m^-3`; temperatures accept `K`; times accept code, seconds, years, Myr, or Gyr; specific energy accepts code, J/kg, or erg/g. All resolved values enter normalized configuration and the config hash.
+
+The defaults follow Springel & Hernquist (2003): `sf_effective_supernova_specific_energy_code = 1.81e6`, `sf_effective_t_star_at_threshold = 2.1 Gyr`, `sf_effective_parameter_set = chui_sh03_tng_like_v2`. Before order A13 they were `1.0e5`, `2.2 Gyr` and `..._v1`. A checkpoint that evolved gas with the earlier table cannot be resumed with this model; see `docs/restart_checkpointing.md`.
 
 Known-inconsistent combinations, including `effective_eos_only` with explicit feedback enabled, fail validation. Shared particle-mass, stochastic, conversion, and remnant-gas keys are not duplicated for the effective model.
 
@@ -997,7 +1000,7 @@ reason. Required/refused combinations:
 | `parallel.decomposition_runtime_rebalance_enabled` | any (pass 06: AMR patch migration carries the authoritative face fluxes, wire v6; development status, unvalidated) |
 | `numerics.hydro_shadow_enabled` | `false` |
 | `mhd_performance.optional_gpu_backend` | `false` |
-| `mhd_nonideal.coefficient_provider` | `constant` or `table` (`chemistry` refused). Pass 19 (M07-09): `table` with an active Part-2 composition is admitted for `thermochemistry_backend = fixed_hybrid`/`fixed_detailed` (cell-local, stage-consistent μ = M_c/P from the composition lanes, carried through interior, ghost and coarse/fine coefficient samples) and `analytic_reference` (model constant μ = 0.59 amu); `equilibrium_primordial` + `table` stays refused (`MHD_UNSUPPORTED_PHYSICS`: species are equilibrium functions of the sampled T). `table` + active composition is admitted on a **single rank only**; multi-rank runs are refused (`MHD_UNSUPPORTED_PHYSICS`) until the distributed stage-consistent composition closure is fixture-verified. Whole-patch execution of composition MHD currently exceeds the MP02 per-cell budget (`mhd_performance.mhd_scratch_max_bytes_per_active_cell` ≤ 512), so admission refuses such runs with `MHD_MEMORY_BUDGET_EXCEEDED` until tiled execution (Pass 21). Constant coefficients and composition-free runs are unchanged. No new key. |
+| `mhd_nonideal.coefficient_provider` | `constant` or `table` (`chemistry` refused). Pass 19 (M07-09): `table` with an active Part-2 composition is admitted for `thermochemistry_backend = fixed_hybrid`/`fixed_detailed` (cell-local, stage-consistent μ = M_c/P from the composition lanes, carried through interior, ghost and coarse/fine coefficient samples) and `analytic_reference` (model constant μ = 0.59 amu). `table` with an active composition is also admitted for `equilibrium_primordial`, where μ comes from the ionization equilibrium solved at each stage. All of these run on one or several ranks. Whole-patch execution of composition MHD currently exceeds the MP02 per-cell budget (`mhd_performance.mhd_scratch_max_bytes_per_active_cell` ≤ 512), so admission refuses such runs with `MHD_MEMORY_BUDGET_EXCEEDED` until tiled execution (Pass 21). Constant coefficients and composition-free runs are unchanged. No new key. |
 | `physics.thermochemistry_backend` | any (pass 06: Part-2 admitted; stage-consistent SSPRK2 composition transport with stage donors; sources act on the thermal specific energy only; development status, unvalidated) |
 | `observables.enabled`, `instruments.enabled` | `false` (pass 04, M04-02/M04-03: species-dependent products and publication inside `AnalysisHooks` before the global-step transaction commits) |
 | `neutrinos.method` | not `linear_response` (pass 04, M04-01: combined retry of the spectral history unvalidated; `background_only` and `transfer_ratio` are admitted) |
@@ -1269,7 +1272,7 @@ its inputs as a folder product, listed as one `member` of the observables manife
 
 Requires a cosmological comoving run, `integrator_time_variable` `scale_factor` or `log_scale_factor`,
 `physics.thermochemistry_backend` `fixed_hybrid` or `fixed_detailed` (the backends that store species),
-`numerics.hierarchical_max_rung = 0`, `mhd.enabled = false`, and gas leaf patches that tile the whole box.
+`numerics.hierarchical_max_rung = 0`, and gas leaf patches that tile the whole box.
 A run never deletes the lightcone of an earlier one: rerunning into the same directory is refused (see the
 resume rules in `output_schema.md`). The maps are Compton-y, electron optical depth, kSZ and dispersion measure.
 There is no full-sky

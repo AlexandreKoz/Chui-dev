@@ -1398,7 +1398,7 @@ void testEffectiveMultiphaseConfigurationContract() {
   CHUI_REQUIRE(std::abs(frozen.config.physics.sf_effective_q_eos - 0.3) < 1.0e-14);
   CHUI_REQUIRE(frozen.normalized_text.find(
              "star_formation_model = effective_multiphase_tng_like") != std::string::npos);
-  CHUI_REQUIRE(frozen.normalized_text.find("sf_effective_parameter_set = chui_sh03_tng_like_v1") !=
+  CHUI_REQUIRE(frozen.normalized_text.find("sf_effective_parameter_set = chui_sh03_tng_like_v2") !=
          std::string::npos);
   const auto reparsed = cosmosim::core::loadFrozenConfigFromString(
       frozen.normalized_text, "effective_multiphase_config_roundtrip");

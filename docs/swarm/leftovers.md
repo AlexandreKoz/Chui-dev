@@ -110,6 +110,8 @@ source files reverted the mixed case stops again with the same message.
 | Cosmic ray force: 7.1% error with reflecting walls at 32 cells; 24 B per cell outside admission | #228 review | D3 |
 | Cosmic ray force: spurious sideways part next to a zero-field region when the weak-field coefficient is large. #234 (open) fixes it | #228 review | D3 |
 | No baryonic test deck shows an unresolved supernova receiving the final momentum and no heat from a `.param.txt` run | #229 | A11 |
+| The new effective multiphase table has no real `.param.txt` run, and AMR, retry and output are not exercised with it | #237 | A11 |
+| The effective multiphase table (256 rows) is outside memory admission | #237 | A14 |
 | New public fields of mechanical feedback have no documentation; one code comment states the wrong tested density range | #229 review | Lead |
 | CMB primary data and atomic constants. Data | #172 | D6 |
 | RMHD decks need 3D initial conditions with a seed; zoom RMHD initial conditions are missing | #180 | Lead |
