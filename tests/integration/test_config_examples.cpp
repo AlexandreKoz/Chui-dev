@@ -1,5 +1,7 @@
 #include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -81,6 +83,50 @@ void checkArepoComparisonDeck(const std::filesystem::path& path, double softenin
   assert(std::abs(config.numerics.gravity_softening_kpc_comoving - softening_kpc) < 1.0e-12);
 }
 
+// A16, physics audit finding 3: shipped decks with gas must not fall back to the
+// one-line legacy_cooling law.
+void checkGasDecksUsePartTwoCooling(const std::filesystem::path& config_root) {
+  const std::vector<std::string> decks = {
+      "cosmo_cube.param.txt",
+      "cosmo_cube/cube_effective_multiphase_tng_like_v01.param.txt",
+      "isolated_galaxy/disk_effective_multiphase_tng_like_v01.param.txt",
+      "zoom_in.param.txt",
+      "zoom_in/zoom_adaptive_bound_jeans_v01.param.txt",
+      "validation_phase3/phase3_zoom_validation.param.txt",
+      "isolated_galaxy.param.txt",
+      "isolated_cluster.param.txt",
+      "minimal_cosmosim.param.txt",
+      "adaptive_bound_jeans_isolated_galaxy.param.txt",
+      "isolated_galaxy/disk_adaptive_bound_jeans_v01.param.txt",
+      "isolated_galaxy/metals_scalar_diffusion_n064_v01.param.txt",
+      "isolated_galaxy/metals_scalar_no_diffusion_n064_v01.param.txt",
+      "rt_bh_agn/isolated_cluster_reference_bh_agn.param.txt"};
+  bool all_moved = true;
+  for (const std::string& deck : decks) {
+    const auto config = cosmosim::core::loadFrozenConfigFromFile(config_root / deck).config;
+    if (!config.physics.enable_cooling ||
+        config.physics.thermochemistry_backend !=
+            cosmosim::core::ThermochemistryBackendMode::kEquilibriumPrimordial) {
+      std::fprintf(stderr, "deck does not use equilibrium_primordial cooling: %s\n", deck.c_str());
+      all_moved = false;
+    }
+  }
+  if (!all_moved) std::abort();
+
+  // The default stays legacy_cooling and says so when a run would use it.
+  const auto warned = [&](const std::string& deck) {
+    for (const std::string& note :
+         cosmosim::core::loadFrozenConfigFromFile(config_root / deck).provenance.deprecation_warnings) {
+      if (note.find("legacy_cooling") != std::string::npos) return true;
+    }
+    return false;
+  };
+  if (!warned("legacy/star_formation_legacy_threshold_v01.param.txt") || warned("isolated_galaxy.param.txt")) {
+    std::fprintf(stderr, "legacy_cooling warning is missing or raised for a moved deck\n");
+    std::abort();
+  }
+}
+
 // The shipped RMHD and RT/BH/AGN decks must pass typed config load and runtime
 // capability admission. This does not run them: the RMHD decks still need 3D
 // initial conditions and a magnetic seed (see each deck header).
@@ -157,6 +203,7 @@ int main() {
   checkArepoComparisonDeck(
       source_dir / "configs/performance/dmo_128_pm256_performance_unqualified.param.txt", 3.0);
   checkEveryStarFormingProfileSelectsModel(source_dir / "configs");
+  checkGasDecksUsePartTwoCooling(source_dir / "configs");
   checkRmhdAndRtBhAgnDecks(source_dir / "configs");
   checkExample(source_dir / "configs/cosmo_cube.param.txt", cosmosim::core::SimulationMode::kCosmoCube);
 #ifdef _OPENMP
