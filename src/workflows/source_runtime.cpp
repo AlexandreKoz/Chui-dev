@@ -4463,6 +4463,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
                       {"kinetic_energy_injected_code", std::to_string(l.kinetic_energy_injected_code)},
                       {"thermal_energy_injected_code", std::to_string(l.thermal_energy_injected_code)},
                       {"sgs_energy_injected_code", std::to_string(l.sgs_energy_injected_code)},
+                      {"radiated_energy_code", std::to_string(l.radiated_energy_code)},
                       {"radial_momentum_requested_code", std::to_string(l.radial_momentum_requested_code)},
                       {"radial_momentum_delivered_code", std::to_string(l.radial_momentum_delivered_code)},
                       {"net_vector_momentum_residual_code", std::to_string(l.net_vector_momentum_residual_code)},
