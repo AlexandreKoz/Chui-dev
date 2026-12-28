@@ -3666,6 +3666,12 @@ void PmGridStorage::commitForceHaloCacheRefresh(
   const std::size_t expected_values = core::checkedSizeMultiply(
       halo_depth_x, plane_size,
       "PM force halo cache commit value count");
+  // A rank without mesh planes exchanges nothing and reports depth 0, although
+  // the lanes were sized for the requested depth: publish no cache.
+  if (halo_depth_x == 0U) {
+    clearForceHaloCache();
+    return;
+  }
   const auto require_extent = [&](const std::vector<double>& values) {
     if (values.size() != expected_values) {
       throw std::invalid_argument(
@@ -3678,7 +3684,7 @@ void PmGridStorage::commitForceHaloCacheRefresh(
   require_extent(m_force_halo_cache.right_force_x);
   require_extent(m_force_halo_cache.right_force_y);
   require_extent(m_force_halo_cache.right_force_z);
-  if (halo_depth_x == 0U || plane_size == 0U) {
+  if (plane_size == 0U) {
     clearForceHaloCache();
     return;
   }
