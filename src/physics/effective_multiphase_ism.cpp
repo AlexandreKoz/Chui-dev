@@ -348,6 +348,17 @@ std::string EffectiveMultiphaseEosTable::coolingReferenceDescription() const {
   return "primordial_collisional_equilibrium_kwh96_z0_metallicity0_uv=none";
 }
 
+std::uint64_t effectiveMultiphaseEosTableBytes(std::uint32_t) {
+  return 0U;
+}
+
+std::shared_ptr<const EffectiveMultiphaseEosTable> makeAdmittedEffectiveMultiphaseEosTable(
+    EffectiveMultiphaseEosConfig config, core::UnitSystem units, CoolingRateProvider cooling_provider,
+    core::MemoryGovernor*) {
+  return std::make_shared<const EffectiveMultiphaseEosTable>(std::move(config), std::move(units),
+                                                             std::move(cooling_provider));
+}
+
 EffectiveIsmThermodynamicClosure::EffectiveIsmThermodynamicClosure(
     EffectiveMultiphaseEosTable table)
     : m_table(std::make_shared<const EffectiveMultiphaseEosTable>(std::move(table))) {}
