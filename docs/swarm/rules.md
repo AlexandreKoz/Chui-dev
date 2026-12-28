@@ -21,7 +21,8 @@ Audits are evidence to check, not instructions. The frozen specifications in `do
    sets of lines.
 4. Never loosen a tolerance, test, assertion or memory limit. Never invent a table, rate or coefficient.
 5. Build with `tools/swarm/swarm.sh build` and test with `tools/swarm/swarm.sh test`, so the machine is not overloaded.
-   Run your new tests and the related ones. One full run on a trial merge may cover several finished orders.
+   Run your new tests and the related ones. Every finished order must be covered by a full `mpi-hdf5-fftw-debug` run.
+   One run on a trial merge of several finished orders may cover them all.
 6. Commit to your order's branch only. Never merge, or write to `main` or `swarm/integration`. On the owner's PC, never
    push. In a cloud thread, push your order's branch and open a draft pull request into `swarm/integration`.
 7. Finish with the response `AGENTS.md` section 12 requires, plus ledger text for the lead. Then message `lead`.

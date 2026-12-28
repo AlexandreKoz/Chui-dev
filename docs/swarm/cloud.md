@@ -25,7 +25,8 @@ Finishing an order:
 - Then start a separate review thread that follows .claude/agents/chui-reviewer.md, changes no code and posts
   ACCEPT or REJECT with evidence. The thread that wrote the code never reviews it.
 - I merge every pull request. Never merge, force-push, enable auto-merge or change CI configuration.
-- One full mpi-hdf5-fftw-debug run on a trial merge may cover several finished orders. Report regressions.
+- Every finished order must be covered by a full mpi-hdf5-fftw-debug run. One run on a trial merge of several finished
+  orders may cover them all. Report regressions.
 - A test registration line in CMakeLists.txt does not count as sharing a file.
 
 Machine: 4 CPUs and 16 GB. Build with -j4 and run one test suite at a time. Run long builds and tests in the

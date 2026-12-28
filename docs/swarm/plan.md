@@ -45,7 +45,7 @@ Every file has one writer. The main collision risk is `src/workflows/`: at 47,65
 
 | Owner | Files |
 | --- | --- |
-| Lead | `config*.cpp`, `runtime_capabilities.cpp`, `CMakeLists.txt`, `CURRENT_STATUS.md`, `docs/repair_*`, schema version numbers |
+| Lead | `config*.cpp`, `runtime_capabilities.cpp`, `CMakeLists.txt` (any order may add its own test registrations), `CURRENT_STATUS.md`, `docs/repair_*`, schema version numbers |
 | Lane A | `src/core`, `src/gravity`, `src/hydro`, `src/amr`, `src/parallel`, `src/neutrinos`, `src/io`, `src/workflows`, and the rest of `src/physics` |
 | Lane B | `src/mhd`, `workflows/internal/mhd_*`, `composition_donor_stream.*`, `composition_transport.*` |
 | Lane C | `src/radiation`, `physics/black_hole`, `physics/agn`, `rt_bh_agn_bridge.*`; for order C1 only, `restart_set*` and `transactional_file.*` |
@@ -168,9 +168,10 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 
 ## Scope to 3 January 2027
 
-Approved by the owner on 28 December 2026. The goal for that date is code and its tests. Comparison runs, scientific
-validation, performance measurements, large-memory and GPU runs, and real data tables are the owner's and are not
-counted. Meeting the date never makes partial work complete.
+The owner approved the groups of orders below on 28 December 2026. The goal for that date is code and its tests, not
+comparison runs or other work on the owner's side. The planner reads that other work as scientific validation,
+performance measurements, large-memory and GPU runs, and real data tables; the owner may correct this. Meeting the
+date never makes partial work complete.
 
 | Group | Orders |
 | --- | --- |
@@ -181,7 +182,9 @@ counted. Meeting the date never makes partial work complete.
 A12, B8 and C10 remain mandatory.
 
 The days are estimates. An order starts only when what it needs is merged, and never beside an order that shares a
-file. The owner merges every morning and evening, 1 January included.
+file. The owner merges every morning and evening, 1 January included. Two choices are still open: A6's evidence limit
+(per interval or per stage) and whether A16 moves nine more decks. B10 and A13 have no order files yet, so check their
+files against the other running orders before starting them, B10 against A18 in particular.
 
 | Day | Start or finish | Full run covering the batch |
 | --- | --- | --- |
@@ -228,8 +231,9 @@ that day. A19 and D10 are issued; the others are not yet. A16 also takes finding
 1. Each lane keeps one worktree and starts every order on a new branch from the tip of `swarm/integration`. Claude Code’s automatic worktrees start from the default branch, so the launch script creates these itself.
 2. The worker shows the test failing, fixes the code and runs the focused tests.
 3. The reviewer reruns that test on the old and new code, then attacks the change with other ranks, restart and bad input.
-4. Each order runs its own new and related tests on its branch. One full `mpi-hdf5-fftw-debug` run on a trial merge
-   may cover several finished orders (owner, 28 December 2026). The owner merges.
+4. Each order runs its own new and related tests on its branch. Every finished order must be covered by a full
+   `mpi-hdf5-fftw-debug` run. One run on a trial merge of several finished orders may cover them all (owner,
+   28 December 2026). Report any regression. The owner merges.
 5. At a checkpoint, the lead runs every CPU preset plus sanitizers. You decide when `swarm/integration` goes into `main`.
 
 ### A worker stops and reports when
