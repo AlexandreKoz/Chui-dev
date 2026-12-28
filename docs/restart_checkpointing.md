@@ -230,6 +230,13 @@ Compatibility and limits:
   refusal. Use a new run directory or remove the marker deliberately.
 - There is no automatic discovery of the newest accepted set; the caller still names the member files.
 
+## Repeated ParticleIDs (A15)
+
+Gas cell IDs and the IDs of every non-gas particle are written as one `ParticleIDs` set. A run refuses to resume a
+checkpoint in which one repeats on any rank (old refinement code could write such files), and refuses a multi-rank
+single-file snapshot before writing it. The check is collective and reserves its 64 MiB workspace from the memory
+governor. No schema changes, and accepted files are unchanged.
+
 ## Integrity and provenance
 
 - `restartPayloadIntegrityHash` hashes state+integrator+scheduler+config text/hash+provenance and first validates that derived particle `time_bin` mirrors match scheduler `bin_index` authority. For gas cells with a local parent particle, derived cell `time_bin` mirrors are validated through the parent scheduler entry; parentless gas-cell time-bin mirrors remain cell-local diagnostics until a future cell scheduler authority is introduced. Restart validation also requires hydro patch descriptors to cover every gas-cell row exactly once and requires each cell's `patch_index` to agree with the serialized patch range. H1 Cartesian CFL metadata remains derived from persistent cell centers/config and is not serialized as a scratch cache.
