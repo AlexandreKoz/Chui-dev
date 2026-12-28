@@ -1061,7 +1061,7 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     const double radius = 16.0 * P.bh_softening_stored_code;
     const std::uint32_t world = exchange.worldSize();
     const auto owned_species = [&](std::size_t p, std::uint32_t& which) {
-      if (state.particle_sidecar.owning_rank[p] != rank) return false;
+      if (state.particleOwningRank(p) != rank) return false;
       const auto species = static_cast<core::ParticleSpecies>(state.particleSpeciesTag(p));
       which = species == core::ParticleSpecies::kStar ? 1U : 0U;
       return species == core::ParticleSpecies::kDarkMatter || species == core::ParticleSpecies::kStar;

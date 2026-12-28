@@ -462,7 +462,7 @@ std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::distributedHaloCa
     }
     owned.reserve(state.particles.size());
     for (std::uint32_t p = 0; p < state.particles.size(); ++p) {
-      if (state.particle_sidecar.owning_rank[p] == rank && included(state.particleSpeciesTag(p))) owned.push_back(p);
+      if (state.particleOwningRank(p) == rank && included(state.particleSpeciesTag(p))) owned.push_back(p);
     }
   });
   std::uint64_t global_count = 0U;

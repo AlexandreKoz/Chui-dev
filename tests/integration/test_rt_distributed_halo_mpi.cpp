@@ -23,6 +23,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <span>
 #include <stdexcept>
@@ -45,6 +46,7 @@
 #include "cosmosim/radiation/radiation_transport.hpp"
 #include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/core/units.hpp"
+#include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/star_formation.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
@@ -645,6 +647,104 @@ void test(const par::MpiContext& mpi, int rank, int size) {
   }
 }
 
+// A .param.txt run with seeding, friction and mergers enabled through the
+// reference workflow: a run resumed from the step-4 checkpoint ends in the same
+// state as the uninterrupted run.
+void testWorkflowRestart(int rank, int size) {
+#if COSMOSIM_ENABLE_HDF5
+  const std::string deck =
+      std::string() +
+      "schema_version = 1\n"
+      "\n"
+      "[mode]\n"
+      "mode = isolated_galaxy\n"
+      "ic_file = generated\n"
+      "ic_convention = generated\n"
+      "\n"
+      "[numerics]\n"
+      "time_begin_code = 0.0\n"
+      "time_end_code = 6.0e-4\n"
+      "max_global_steps = 8\n"
+      "hierarchical_max_rung = 0\n"
+      "gravity_solver = treepm\n"
+      "hydro_solver = godunov_fv\n"
+      "treepm_pm_grid = 16\n"
+      "treepm_enable_window_deconvolution = false\n"
+      "\n"
+      "[physics]\n"
+      "enable_black_hole_agn = true\n"
+      "bh_engine_model = reference_v1\n"
+      "bh_supply_model = bondi\n"
+      "bh_kernel_radius_min_kpc_phys = 500.0\n"
+      "bh_kernel_radius_max_kpc_phys = 20000.0\n"
+      "bh_kernel_target_gas_mass_code = 1.0e-3\n"
+      "bh_disk_model = scalar_reservoir\n"
+      "bh_disk_viscous_time_years = 1.0e7\n"
+      "bh_dynamics_model = unresolved_chandrasekhar\n"
+      "bh_df_neighbor_count = 8\n"
+      "bh_merger_model = bound_pair\n"
+      "bh_enable_seeding = true\n"
+      "bh_seed_model = halo_fof\n"
+      "bh_seed_cadence_steps = 2\n"
+      "bh_seed_halo_mass_threshold_code = 1.0e-6\n"
+      "bh_seed_mass_code = 1.0e-3\n"
+      "agn_feedback_model = channels_v1\n"
+      "agn_thermal_efficiency = 0.005\n"
+      "\n"
+      "[analysis]\n"
+      "enable_halo_workflow = false\n"
+      "halo_fof_linking_length_factor = 1.0\n"
+      "halo_fof_min_group_size = 2\n"
+      "\n"
+      "[output]\n"
+      "run_name = c6_restart_np" + std::to_string(size) + "\n"
+      "output_directory = integration_outputs\n"
+      "output_stem = snapshot\n"
+      "restart_stem = restart\n"
+      "snapshot_interval_steps = 0\n"
+      "snapshot_interval_time_code = 1.0e-4\n"
+      "write_restarts = true\n"
+      "\n"
+      "[parallel]\n"
+      "mpi_ranks_expected = " + std::to_string(size) + "\n"
+      "omp_threads = 1\n"
+      "gpu_devices = 0\n"
+      "deterministic_reduction = true\n";
+  const auto frozen = core::loadFrozenConfigFromString(deck, "c6_restart_deck");
+  cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
+  const std::filesystem::path root = "integration_outputs/c6_restart_np" + std::to_string(size);
+  // Committed snapshots are never overwritten, so start from an empty tree.
+  if (rank == 0) std::filesystem::remove_all(root);
+#if COSMOSIM_ENABLE_MPI
+  MPI_Barrier(MPI_COMM_WORLD);
+#endif
+  cosmosim::workflows::ReferenceWorkflowOptions direct_options;
+  direct_options.max_steps_override = 8U;
+  const auto direct = runner.run(root / "direct", direct_options);
+  cosmosim::workflows::ReferenceWorkflowOptions first_options;
+  first_options.max_steps_override = 4U;
+  const auto first = runner.run(root / "first", first_options);
+  require(!first.restart_path.empty(), "c6 restart: a checkpoint was written", rank);
+  if (first.restart_path.empty()) return;
+  const cosmosim::io::RestartReadResult checkpoint = cosmosim::io::readRestartCheckpointHdf5(first.restart_path);
+  cosmosim::workflows::ReferenceWorkflowOptions resume_options;
+  resume_options.restart_state_override = &checkpoint;
+  resume_options.max_steps_override = 4U;
+  const auto resumed = runner.run(root / "resumed", resume_options);
+  require(direct.global_particle_count == resumed.global_particle_count && direct.global_particle_count > 0U,
+          "c6 restart: particle count", rank);
+  std::size_t bhs = 0U;
+  for (const std::uint32_t tag : checkpoint.state.particle_sidecar.species_tag) {
+    bhs += tag == static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole) ? 1U : 0U;
+  }
+  require(sumOverRanks(static_cast<std::uint64_t>(bhs)) > 0U, "c6 restart: seeded before the checkpoint", rank);
+  require(direct.final_state_digest == resumed.final_state_digest, "c6 restart: final state digest", rank);
+#else
+  (void)rank;
+  (void)size;
+#endif
+}
+
 }  // namespace c6
 
 }  // namespace
@@ -676,6 +776,7 @@ int main(int argc, char** argv) {
     const int size = std::max(1, mpi.worldSize());
     testAgnRegridWithEmptyRank(rank, size);
     c6::test(mpi, rank, size);
+    c6::testWorkflowRestart(rank, size);
     const std::vector<Leaf> all = tiling();
     std::vector<Leaf> mine;
     for (std::size_t i = 0; i < all.size(); ++i) {
