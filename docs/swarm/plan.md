@@ -186,7 +186,7 @@ that day; none is issued yet. A16 also takes finding 3. D10 comes first, because
 | Order | Work | Lane | Needs |
 | --- | --- | --- | --- |
 | D10 | Finding 7: cosmic ray force with the field at an angle to the grid | D | A9 |
-| A18 | Findings 2 and 6: initial electrons, CMB terms in fine-structure cooling | A | None |
+| A18 | Findings 2 and 6: initial electrons, CMB terms in fine-structure cooling | A | B3 |
 | A19 | Findings 4 and 5: supernova momentum and leftover heat | A | None |
 | A20 | First-step gravity limit and growth test | A | A9 |
 
