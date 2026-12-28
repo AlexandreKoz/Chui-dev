@@ -1,4 +1,4 @@
-# CHUI MHD dual-energy contract v01 (APPROVED with conditions, condition 1 open, no code yet)
+# CHUI MHD dual-energy contract v01 (APPROVED with conditions, condition 1 settled, no code yet)
 
 Required by `chui_mhd_architecture_specification_v01.md` section 6.3: an entropy or dual-energy tracer may be
 introduced only under a separate versioned contract. The owner approved choices C1 to C4 with the conditions in
@@ -69,8 +69,8 @@ A separate gate set for `entropy_v1`, containing these tests, is required before
 - Not tested: that this removes the failure. The diagnosis shows the cause, not this cure.
 - With `eta = 1e-2`, shocks whose heat stays below 1 percent of E are not captured. In this deck most cells would use
   the tracer until strongly shocked.
-- No solver code until condition 1 of section 7 is settled and orders B3 and A9 are merged, because they change files
-  this work needs. Order B2 is merged.
+- Order B2 is merged and condition 1 of section 7 is settled. Solver code waits until orders B3 and A9 are merged,
+  because they change files this work needs.
 
 ## 7. Owner conditions before solver code
 
@@ -129,5 +129,5 @@ Where the worst cell is (2026-12-28; gravity off, a = 0.040003, one root patch a
 - Limiter: turning it off changes the largest `abs(du/u)` from 0.32 to 0.27 percent at 16 and not at 32 or 64.
 
 So the error follows neither an edge nor, beyond a small effect at 16, extrema or the limiter. It is the smooth
-truncation error, and `/E` is largest where the flow is nearly at rest. The owner's two cases do not cover this;
-condition 1 stays open until they decide.
+truncation error, and `/E` is largest where the flow is nearly at rest. The owner's two cases did not cover this, and
+they settled condition 1 on that evidence (2026-12-28).
