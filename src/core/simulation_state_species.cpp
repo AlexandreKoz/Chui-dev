@@ -627,6 +627,7 @@ void SimulationState::commitCompactHomogeneousDmoCandidate(
       !candidate_sidecar.particle_flags.empty() || !candidate_sidecar.owning_rank.empty() ||
       !candidate_sidecar.last_drift_time_code.empty() || !candidate_sidecar.last_drift_scale_factor.empty() ||
       !candidate_sidecar.gravity_softening_comoving.empty() || !candidate_sidecar.has_gravity_softening_override.empty() ||
+      !candidate_sidecar.neutrino_density_contrast.empty() ||
       (!candidate_sidecar.sfc_key.empty() && candidate_sidecar.sfc_key.size() != count) ||
       !std::isfinite(common_last_drift_time_code) || !std::isfinite(common_last_drift_scale_factor) ||
       common_last_drift_scale_factor <= 0.0) {
@@ -878,6 +879,10 @@ template <typename SidecarRow, typename ModuleRow>
   if (particle_sidecar.hasGravitySofteningOverride(index)) {
     record.has_gravity_softening_value = true;
     record.has_gravity_softening_override = true;
+  }
+  if (!particle_sidecar.neutrino_density_contrast.empty()) {
+    record.has_neutrino_density_contrast = true;
+    record.neutrino_density_contrast = particle_sidecar.neutrino_density_contrast[index];
   }
 
   if (record.species_tag == static_cast<std::uint32_t>(ParticleSpecies::kGas)) {
@@ -1371,6 +1376,20 @@ void SimulationState::migrateParticles(const ParticleMigrationCommit& commit, Pr
   if (has_softening_override_mask) {
     new_sidecar.has_gravity_softening_override.resize(final_count, 0U);
   }
+  // Delta-f lane: present on a rank once it holds or receives any row of it. A
+  // destination that keeps the lane refuses records that lost it.
+  const bool has_contrast_lane = !particle_sidecar.neutrino_density_contrast.empty() ||
+      std::any_of(commit.inbound_records.begin(), commit.inbound_records.end(),
+                  [](const ParticleMigrationRecord& record) { return record.has_neutrino_density_contrast; });
+  if (has_contrast_lane) {
+    for (const auto& inbound : commit.inbound_records) {
+      if (!inbound.has_neutrino_density_contrast) {
+        throw std::invalid_argument(
+            "commitParticleMigration: inbound record is missing the delta-f density contrast");
+      }
+    }
+    new_sidecar.neutrino_density_contrast.resize(final_count, 0.0);
+  }
 
   std::size_t write_index = 0;
   for (std::size_t i = 0; i < particle_count; ++i) {
@@ -1399,6 +1418,9 @@ void SimulationState::migrateParticles(const ParticleMigrationCommit& commit, Pr
     if (has_softening_override_mask && particle_sidecar.hasGravitySofteningOverride(i)) {
       new_sidecar.has_gravity_softening_override[write_index] = 1U;
     }
+    if (has_contrast_lane && !particle_sidecar.neutrino_density_contrast.empty()) {
+      new_sidecar.neutrino_density_contrast[write_index] = particle_sidecar.neutrino_density_contrast[i];
+    }
     ++write_index;
   }
 
@@ -1423,6 +1445,9 @@ void SimulationState::migrateParticles(const ParticleMigrationCommit& commit, Pr
     }
     if (has_softening_override_mask && inbound.has_gravity_softening_override) {
       new_sidecar.has_gravity_softening_override[write_index] = 1U;
+    }
+    if (has_contrast_lane) {
+      new_sidecar.neutrino_density_contrast[write_index] = inbound.neutrino_density_contrast;
     }
     ++write_index;
   }

@@ -106,8 +106,8 @@ Explicit strictly increasing channel edges; per-channel Gauss–Legendre averagi
 ## N02–N06 — massive-neutrino perturbation methods (`cosmosim_neutrinos`)
 
 Models are distinct and separately admitted (`neutrinos.method`): `background_only` (S01 only),
-`transfer_ratio`, `linear_response` (both integrated, unqualified), `particles` / `delta_f` (reference
-kernels; admission FAIL_CLOSED). No model substitutes another.
+`transfer_ratio`, `linear_response` (both integrated, unqualified), `particles` / `delta_f` (order A9, see
+N04 below for what is not implemented yet). No model substitutes another.
 
 ### PM coupling contract (`gravity/pm_spectral_hook.hpp`, `pm_solver.cpp::applyDerivedPoissonOperator`)
 `Ψ_k = −4πG W⁻² [S_split + (M(|k|) − 1)] δρ_cb,k / k²`, `M = 1 + (ρ̄_ν/ρ̄_cb) R(k)`, k ≠ 0 (k = 0 stays 0, so ρ̄_ν
@@ -161,14 +161,57 @@ the derived asymptotic series `∫x f sin(xy)dx = 1/(2y³)+1/(2y⁵)+3/(2y⁷)+�
   (`testMagnetizedRetryWithLinearResponse` on one rank; restart and retry on two ranks in
   `test_reference_workflow_distributed_treepm_mpi`). AMR-refined MHD with `linear_response` is not tested.
 
-### Particles and δf (N04, reference kernels only)
+### Particles and δf (N04, order A9)
 Lagrangian `L = −mca√((1+2Ψ)c² − (1−2Φ)v²)`, Φ = Ψ, first order: `dx/dt = q/(aε)`,
-`dq/dt = −(ε/a)(1+v²/c²)∇Ψ`, `εc² = √(q²c²+m²c⁴a²)` (derived; dΦ/dt term neglected). δf weight
-`w = 1 − f_ref(q)/f_i` with `f_i = f_ref(q_initial)` (**recalled lead**: Elbers et al. 2021, MNRAS 507,
-2614); gravitational estimator mass `w × m_rest γ`; signed masses refused on the tree path; no clipping.
-Thermal sampling by inverse CDF of `x²/(eˣ+1)`, counter-based SplitMix64 keyed by (seed, id, draw).
-**Missing edges (FAIL_CLOSED):** neutrino particle species in `core::ParticleSpecies`, IC displacement and
-bulk velocity from transfer tables (N02 IC adapter), signed PM deposition path, migration/restart lanes.
+`dq/dt = −(ε/a)(1+v²/c²)∇Ψ`, `εc² = √(q²c²+m²c⁴a²)` (derived; dΦ/dt term neglected).
+
+* **Stored variable.** The particle velocity lanes hold `u = q/(ma)` (equal to γv). With `γ = √(1+u²/c²)` the
+  drift is the Newtonian drift times `1/γ` and the kick is the Newtonian kick times `2γ − 1/γ`.
+* **Species and identity.** `ParticleSpecies::kNeutrino`, HDF5 `PartType2`. The mass eigenstate is
+  `particle_id mod (number of ncdm_masses_ev)`. Thermal momentum is a pure function of
+  (`neutrinos.particle_seed`, particle ID): inverse CDF of `x²/(eˣ+1)` with counter-based SplitMix64.
+* **Initial conditions.** The IC file gives positions and bulk velocities; CHUI adds the thermal velocity once
+  (not on restart). Neutrino masses must give each eigenstate the deck's background rest-mass density to 1e-4.
+* **δf weight.** `w = 1 − f_ref(q)/((1+δ_i) f_ref(q_thermal))`, signed and never clipped. `δ_i` is the initial
+  neutrino density contrast at the particle, read from `PartType2/CHUI_NeutrinoDensityContrast` (required) and
+  carried through migration and snapshots. (**Recalled lead**: Elbers et al. 2021, MNRAS 507, 2614.)
+* **δf phase-space measure (IC requirement).** Every marker has the same rest mass per eigenstate and samples
+  the actual initial distribution `f_i = (1+δ_i) f_ref(q_thermal)`: the IC file must place neutrino markers
+  with number density proportional to `1 + δ_i`. Then `Σ m w / V = ρ̄ δ`. Uniformly placed markers with a
+  non-zero contrast column give `ρ̄ δ/(1+δ)` instead, which is wrong at second order in δ. CHUI cannot detect
+  this and does not move markers.
+* **Momentum epoch.** The weight uses `q = m a u` with the scale factor the momenta belong to: `a_begin` before
+  the first half kick, `a_mid` from there to the second half kick (although positions are then at `a_end`).
+  Each solve records it in the `gravity.neutrino_weights` operational event with the largest `|w|`.
+* **Step limit.** `neutrinos.particle_max_drift_cells` (required, no default): the rank-global rms neutrino
+  comoving move `|u/γ| Δt / a` per step is at most that many of the smallest PM cell width.
+* **Admission.** Refused (temporary guards) with hierarchical rungs, zoom correction, non-periodic boundaries,
+  MHD, GPU devices, generated ICs and a `PartType2` rejection policy.
+
+* **Gravity.** Neutrino particles feel the PM plus tree force of cold matter and gas. Their own force comes
+  from the mesh only: on each long-range refresh a separate periodic solve deposits the signed gravitating masses
+  (`m γ`, times `w` for δf) with no Gaussian split, and its force is added to the cold mesh force. Their tree
+  source mass is zero. The force is therefore limited to the PM resolution. `PmSolveOptions::allow_signed_mass`
+  (default false) admits negative deposits for that solve only.
+* **Momentum consequence.** The two directions of the cold–neutrino force use different operators: neutrinos
+  feel cold matter through PM plus tree, cold matter feels neutrinos through the unfiltered mesh only. Below a
+  few PM cells the pair force is therefore not equal and opposite, and total momentum is not conserved to
+  solver accuracy there.
+
+### Halo neutrino profiles (N05, order A9)
+When `analysis.enable_diagnostics = true` and `neutrinos.profile_bins > 0`, at the science light interval the
+run finds friends-of-friends halos on non-neutrino particles and writes
+`diagnostics/neutrino_halo_profile_step########.csv` (`chui_neutrino_halo_profile_v1`): logarithmic spherical
+shells from `profile_r_min_mpc_comoving` to `profile_r_max_mpc_comoving` plus the central ball, per shell the
+particle count, density contrast (`mass/(Vρ̄) − 1`, or `mass/(Vρ̄)` for δf), noise `√Σm²/(Vρ̄)` and
+`resolved = 0` inside one PM cell.
+
+### Particle and δf spectra (N05, order A9)
+When diagnostics are on and `neutrinos.spectrum_mesh > 0`, at the science light interval the run writes
+`diagnostics/neutrino_particle_spectrum_step########.csv` (`chui_neutrino_particle_spectrum_v1`): the estimator
+of the next section with CIC deconvolution on `spectrum_mesh/2` shells, cold matter against its own mean and
+neutrinos against the background energy-mass density, with both noise powers (reported, not subtracted) and the
+count, mean, rms, minimum and maximum of the weights. The cold field is the non-gas particles and leaf gas cells.
 
 ### Species statistics (N05)
 CIC deposit against the BACKGROUND mean; `P_XY = V⟨Re δ_X δ_Y*⟩/N⁶`, optional `W⁻²` CIC deconvolution;

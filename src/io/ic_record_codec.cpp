@@ -16,6 +16,7 @@ namespace {
   if (species == static_cast<std::uint32_t>(ParticleSpecies::kStar)) return IC_WIRE_STAR_BYTES;
   if (species == static_cast<std::uint32_t>(ParticleSpecies::kBlackHole)) return IC_WIRE_BH_BYTES;
   if (species == static_cast<std::uint32_t>(ParticleSpecies::kTracer)) return IC_WIRE_TRACER_BYTES;
+  if (species == static_cast<std::uint32_t>(ParticleSpecies::kNeutrino)) return IC_WIRE_NEUTRINO_BYTES;
   throw std::runtime_error("IC wire record has invalid species tag");
 }
 
@@ -87,6 +88,8 @@ void serializeIcRecord(
     appendDouble(output, record.tracer_fraction);
     appendDouble(output, record.tracer_last_host_mass);
     appendDouble(output, record.tracer_exchanged_mass);
+  } else if (record.species == static_cast<std::uint32_t>(ParticleSpecies::kNeutrino)) {
+    appendDouble(output, record.neutrino_density_contrast);
   }
   if (output.size() - begin != record_bytes) {
     throw std::logic_error("IC wire v2 record byte contract drifted");
@@ -136,6 +139,8 @@ IcParticleRecord deserializeIcRecord(
     record.tracer_fraction = readDouble(bytes, offset);
     record.tracer_last_host_mass = readDouble(bytes, offset);
     record.tracer_exchanged_mass = readDouble(bytes, offset);
+  } else if (species == static_cast<std::uint32_t>(ParticleSpecies::kNeutrino)) {
+    record.neutrino_density_contrast = readDouble(bytes, offset);
   }
   if (offset != record_end) {
     throw std::runtime_error("IC wire v2 decoder did not consume declared record bytes");

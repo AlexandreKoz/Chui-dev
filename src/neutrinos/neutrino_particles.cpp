@@ -1,14 +1,16 @@
-// CHUI-EXT-PHYS-REF-v1 N04 neutrino marker kernels (reference only; source
-// only, NOT compiled or executed in pass 01).
+// CHUI-EXT-PHYS-REF-v1 N04 neutrino marker kernels and the run-time particle
+// model (order A9).
 
 #include "cosmosim/neutrinos/neutrino_particles.hpp"
 
+#include <limits>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
 
 #include "cosmosim/core/constants.hpp"
+#include "cosmosim/core/units.hpp"
 #include "neutrinos/internal/gauss_legendre.hpp"
 
 namespace cosmosim::neutrinos {
@@ -170,6 +172,91 @@ double markerEnergyMass(const NeutrinoMarker& marker, const NeutrinoSpeciesScale
 
 double deltaFGravitationalMass(const NeutrinoMarker& marker, const NeutrinoSpeciesScales& scales, double a) {
   return deltaFWeight(marker, scales) * markerEnergyMass(marker, scales, a);
+}
+
+double relativisticGamma(double u_squared, double light_speed) {
+  return std::sqrt(1.0 + u_squared / (light_speed * light_speed));
+}
+
+double relativisticDriftFactor(double u_squared, double light_speed) {
+  return 1.0 / relativisticGamma(u_squared, light_speed);
+}
+
+double relativisticKickFactor(double u_squared, double light_speed) {
+  const double gamma = relativisticGamma(u_squared, light_speed);
+  return 2.0 * gamma - 1.0 / gamma;
+}
+
+double NeutrinoParticleModel::lightSpeedCode() const { return k::k_speed_of_light_si / velocity_si_per_code; }
+
+std::size_t NeutrinoParticleModel::eigenstate(std::uint64_t particle_id) const {
+  if (masses_ev.empty()) throw std::logic_error("neutrino particle model has no mass eigenstate");
+  return static_cast<std::size_t>(particle_id % masses_ev.size());
+}
+
+NeutrinoSpeciesScales NeutrinoParticleModel::scales(std::uint64_t particle_id) const {
+  return NeutrinoSpeciesScales{masses_ev[eigenstate(particle_id)], temperature_k};
+}
+
+double NeutrinoParticleModel::thermalX(std::uint64_t particle_id) const {
+  return sampleFermiDiracMomentumMagnitude(neutrinoCounterUniform(seed, particle_id, 0U));
+}
+
+std::array<double, 3> NeutrinoParticleModel::thermalVelocityCode(std::uint64_t particle_id, double scale_factor) const {
+  if (!(scale_factor > 0.0)) throw std::invalid_argument("neutrino thermal velocity needs a > 0");
+  const NeutrinoMarker marker =
+      sampleThermalMarker(scales(particle_id), seed, particle_id, {0.0, 0.0, 0.0}, 0.0);
+  const double to_code = 1.0 / (scales(particle_id).massKg() * scale_factor * velocity_si_per_code);
+  return {marker.momentum_si[0] * to_code, marker.momentum_si[1] * to_code, marker.momentum_si[2] * to_code};
+}
+
+double NeutrinoParticleModel::momentumX(std::uint64_t particle_id, double u_squared_code, double scale_factor) const {
+  const NeutrinoSpeciesScales species = scales(particle_id);
+  return species.massKg() * scale_factor * std::sqrt(u_squared_code) * velocity_si_per_code /
+         species.momentumScaleSi();
+}
+
+double NeutrinoParticleModel::weight(std::uint64_t particle_id, double u_squared_code, double scale_factor,
+                                     double initial_density_contrast) const {
+  if (!(initial_density_contrast > -1.0)) throw std::invalid_argument("neutrino density contrast must exceed -1");
+  const double x_initial = thermalX(particle_id);
+  const double x_now = momentumX(particle_id, u_squared_code, scale_factor);
+  return 1.0 - fd(x_now) / ((1.0 + initial_density_contrast) * fd(x_initial));
+}
+
+bool usesNeutrinoParticles(const core::SimulationConfig& config) noexcept {
+  const auto method = config.extended.neutrinos.method;
+  return method == core::NeutrinoMethodConfig::kParticles || method == core::NeutrinoMethodConfig::kDeltaF;
+}
+
+double neutrinoDriftStepLimit(double rms_u_over_gamma_code, double scale_factor,
+                              double cell_comoving_code, double max_drift_cells) {
+  if (!(rms_u_over_gamma_code >= 0.0) || !std::isfinite(rms_u_over_gamma_code) || !(scale_factor > 0.0) ||
+      !(cell_comoving_code > 0.0) || !(max_drift_cells > 0.0)) {
+    throw std::invalid_argument("neutrino drift step limit received invalid inputs");
+  }
+  if (rms_u_over_gamma_code == 0.0) return std::numeric_limits<double>::infinity();
+  return max_drift_cells * cell_comoving_code * scale_factor / rms_u_over_gamma_code;
+}
+
+NeutrinoParticleModel makeNeutrinoParticleModel(const core::SimulationConfig& config) {
+  const auto& species = config.cosmology.radiation_species;
+  NeutrinoParticleModel model;
+  model.masses_ev = species.ncdm_masses_ev;
+  model.temperature_k = species.ncdm_temperature_ratio * species.t_cmb0_k;
+  model.seed = config.extended.neutrinos.particle_seed;
+  model.velocity_si_per_code =
+      core::makeUnitSystem(config.units.length_unit, config.units.mass_unit, config.units.velocity_unit)
+          .velocity_si_per_code;
+  return model;
+}
+
+double neutrinoRestMassDensitySi(double mass_ev, double temperature_k) {
+  const NeutrinoSpeciesScales species{mass_ev, temperature_k};
+  const double wavenumber = species.momentumScaleSi() * k::k_speed_of_light_si /
+                            (k::k_reduced_planck_si * k::k_speed_of_light_si);
+  // n = (3 zeta(3) / (2 pi^2)) (k T / (hbar c))^3 for one mass eigenstate with its antiparticles.
+  return 1.5 * k::k_zeta_3 / (k::k_pi * k::k_pi) * wavenumber * wavenumber * wavenumber * species.massKg();
 }
 
 void requireNonNegativeTreeMasses(std::span<const double> masses) {

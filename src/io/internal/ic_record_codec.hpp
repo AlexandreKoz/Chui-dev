@@ -20,6 +20,7 @@ inline constexpr std::size_t IC_WIRE_GAS_BYTES = 104U;
 inline constexpr std::size_t IC_WIRE_STAR_BYTES = 104U;
 inline constexpr std::size_t IC_WIRE_BH_BYTES = 96U;
 inline constexpr std::size_t IC_WIRE_TRACER_BYTES = 124U;
+inline constexpr std::size_t IC_WIRE_NEUTRINO_BYTES = IC_WIRE_COMMON_BYTES + 8U;
 inline constexpr std::size_t IC_WIRE_MAX_RECORD_BYTES = IC_WIRE_TRACER_BYTES;
 
 struct IcParticleRecord {
@@ -46,6 +47,7 @@ struct IcParticleRecord {
   double tracer_fraction = 0.0;
   double tracer_last_host_mass = 0.0;
   double tracer_exchanged_mass = 0.0;
+  double neutrino_density_contrast = 0.0;
 };
 
 [[nodiscard]] std::size_t serializedIcRecordBytes(std::uint32_t species);

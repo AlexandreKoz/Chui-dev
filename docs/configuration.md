@@ -1184,13 +1184,34 @@ that differs from the run by more than 1e-6 relative is refused. Tables without 
 ### `[neutrinos]` (N02–N05)
 
 `method` = `none | background_only | transfer_ratio | linear_response | particles | delta_f`
-(`particles`/`delta_f` refused: no neutrino particle species). `table_format` = `chui_v1 | class_tk |
+(`particles`/`delta_f`: see below). `table_format` = `chui_v1 | class_tk |
 camb_transfer`, `table_gauge` = `synchronous | newtonian`, `table_paths`, `table_sha256`,
 `table_redshifts` (strictly decreasing, ≥ 2 epochs; transfer ratio: bracket [z_end, z_begin]; linear
 response: bracket z_begin), `response_k_bins` [8, 4096], `response_history_capacity` [16, 1048576],
 `response_max_mean_velocity_c` (linear response; required in (0,1)), `response_k_min_h_mpc`,
 `response_k_max_h_mpc` (must cover the PM mesh). Linear response: Newtonian gauge, no CAMB, degenerate
 masses. Both PM models: periodic host PM only (`parallel.gpu_devices = 0`).
+
+`particles` and `delta_f` (order A9) take neutrino particles from the IC file as `PartType2` (position, bulk
+velocity, rest mass, ID; `delta_f` also `CHUI_NeutrinoDensityContrast`). They use no `table_*` or `response_*`
+keys. Their own gravity acts through the PM mesh only (no Gaussian split, never the tree), so it is limited to
+the mesh resolution. Neutrinos still feel cold matter through PM plus tree, so the two forces are not equal and
+opposite below a few PM cells.
+
+For `delta_f` the IC file must place the neutrino markers with number density proportional to `1 + delta_i`,
+where `delta_i` is the `CHUI_NeutrinoDensityContrast` value, at equal rest mass per eigenstate. Uniformly placed
+markers with a non-zero contrast give `delta/(1+delta)` instead of `delta`. CHUI does not check or correct this.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `particle_max_drift_cells` | none, required > 0 | Largest rms neutrino comoving move per step, in PM cells. |
+| `particle_seed` | `1` | Seed of the thermal momenta, which depend only on (seed, particle ID). |
+| `profile_bins` | `0` | Logarithmic shells of the halo neutrino profile; `0` turns it off. |
+| `profile_r_min_mpc_comoving`, `profile_r_max_mpc_comoving` | `0` | Inner and outer shell radius. |
+| `spectrum_mesh` | `0` | Cubic mesh of the cold, cross and neutrino power spectra: a power of two in [8, 512], `0` off. Every rank holds two full meshes; cubic box only. |
+
+Refused for now: hierarchical rungs, zoom correction, non-periodic boundaries, MHD, GPU devices and generated ICs.
+`mode.ic_part_type2_policy` must stay at `reject`, because CHUI assigns `PartType2` itself.
 
 ### `[cosmic_rays]` (CR01–CR08)
 

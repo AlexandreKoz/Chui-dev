@@ -90,9 +90,37 @@ void testRefusals() {
   CHUI_REQUIRE(rejects(focused, "focused") || rejects(focused, "zoom"));
 }
 
+// A9 (EXP-N04): neutrino particle and delta-f methods are admitted from a deck,
+// round-trip, and state their step limit explicitly.
+void testNeutrinoParticleAdmission() {
+  // Neutrinos come from the IC file, so the deck names one (not opened here).
+  std::string deck = readFile(k_decks / "neutrino_background_dmo.param.txt");
+  const std::string mode = "mode = cosmo_cube";
+  deck.replace(deck.find(mode), mode.size(), mode + "\nic_file = neutrinos.hdf5\nic_convention = chui_canonical_v1");
+  // Anchored at a line start: the deck header comment also names the method.
+  const std::string background = "\nmethod = background_only";
+  for (const std::string method : {"particles", "delta_f"}) {
+    std::string text = deck;
+    text.replace(text.find(background), background.size(),
+                 "\nmethod = " + method + "\nparticle_max_drift_cells = 0.5");
+    const auto frozen = c::loadFrozenConfigFromString(text, "particle_" + method);
+    CHUI_REQUIRE(frozen.normalized_text.find("method = " + method) != std::string::npos);
+    CHUI_REQUIRE(c::loadFrozenConfigFromString(frozen.normalized_text, "round_trip").normalized_text ==
+                 frozen.normalized_text);
+    // No default step limit, and no hierarchical stepping yet.
+    std::string unlimited = deck;
+    unlimited.replace(unlimited.find(background), background.size(), "\nmethod = " + method);
+    CHUI_REQUIRE(rejects(unlimited, "particle_max_drift_cells"));
+    std::string hierarchical = text;
+    hierarchical.replace(hierarchical.find("a_end = 1.0"), 11U, "a_end = 1.0\nhierarchical_max_rung = 2");
+    CHUI_REQUIRE(rejects(hierarchical, "hierarchical"));
+  }
+}
+
 }  // namespace
 
 int main() {
+  testNeutrinoParticleAdmission();
   testDecks();
   testRefusals();
   return 0;

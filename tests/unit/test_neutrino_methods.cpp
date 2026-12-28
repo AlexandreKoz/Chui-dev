@@ -24,6 +24,7 @@
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/constants.hpp"
 #include "cosmosim/gravity/pm_solver.hpp"
+#include "cosmosim/gravity/tree_pm_coupling.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
 #include "cosmosim/core/cosmology.hpp"
@@ -651,6 +652,103 @@ void testLongRangeForceSplitWithMultiplier() {
   }
 }
 
+// A9 (EXP-N04): the stateless particle model, relativistic factors and step limit.
+void testRunParticleModel() {
+  nu::NeutrinoParticleModel model;
+  model.masses_ev = {0.02, 0.1};
+  model.temperature_k = 1.95;
+  model.seed = 77U;
+  model.velocity_si_per_code = 1.0e3;
+  const double c_code = model.lightSpeedCode();
+  CHUI_REQUIRE(model.eigenstate(4U) == 0U && model.eigenstate(5U) == 1U);
+  const double a = 0.25;
+  for (std::uint64_t id = 0; id < 8U; ++id) {
+    const auto u = model.thermalVelocityCode(id, a);
+    CHUI_REQUIRE(u == model.thermalVelocityCode(id, a));  // pure function of (seed, ID)
+    const double u_sq = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+    // q = m a u recovers the sampled Fermi-Dirac momentum.
+    CHUI_REQUIRE(std::abs(model.momentumX(id, u_sq, a) / model.thermalX(id) - 1.0) < 1.0e-12);
+    CHUI_REQUIRE(std::abs(model.weight(id, u_sq, a, 0.0)) < 1.0e-12);
+    // An initial overdensity gives a positive weight delta / (1 + delta) at unchanged momentum.
+    CHUI_REQUIRE(std::abs(model.weight(id, u_sq, a, 0.25) - 0.2) < 1.0e-12);
+    // Slowing down raises f_ref(q): signed, never clipped.
+    CHUI_REQUIRE(model.weight(id, 0.25 * u_sq, a, 0.0) < 0.0);
+  }
+  // u = gamma v, so u / gamma < c for any u.
+  const double u_sq = 9.0 * c_code * c_code;
+  const double gamma = std::sqrt(10.0);
+  CHUI_REQUIRE(std::abs(nu::relativisticDriftFactor(u_sq, c_code) - 1.0 / gamma) < 1.0e-15);
+  CHUI_REQUIRE(std::abs(nu::relativisticKickFactor(u_sq, c_code) - (2.0 * gamma - 1.0 / gamma)) < 1.0e-14);
+  CHUI_REQUIRE(nu::relativisticKickFactor(0.0, c_code) == 1.0);
+  // Step limit: 0.5 cells of size 2 at a = 0.25 with coordinate rate |u/gamma| / a.
+  CHUI_REQUIRE(nu::neutrinoDriftStepLimit(5.0, a, 2.0, 0.5) == 0.05);
+  CHUI_REQUIRE(std::isinf(nu::neutrinoDriftStepLimit(0.0, a, 2.0, 0.5)));
+}
+
+// A9 (EXP-N05-b): periodic shell accumulation around halo centres.
+void testHaloShells() {
+  const std::vector<double> edges = nu::logarithmicShellEdges(1.0, 4.0, 2U);
+  CHUI_REQUIRE(edges.size() == 3U);
+  CHUI_REQUIRE(std::abs(edges[0] - 1.0) < 1.0e-14 && std::abs(edges[1] - 2.0) < 1.0e-14 &&
+               std::abs(edges[2] - 4.0) < 1.0e-14);
+  const std::vector<std::array<double, 3>> centres{{0.5, 5.0, 5.0}};
+  // Distances 0.25, 1.0 (through the periodic face), 3.0 and 4.5 (outside).
+  const std::vector<std::array<double, 3>> positions{{0.75, 5.0, 5.0}, {9.5, 5.0, 5.0}, {0.5, 8.0, 5.0},
+                                                     {5.0, 5.0, 5.0}};
+  const std::vector<double> masses{2.0, -3.0, 5.0, 7.0};
+  std::vector<nu::NeutrinoShellSums> sums(edges.size());
+  nu::accumulateHaloShells(centres, positions, masses, {10.0, 10.0, 10.0}, edges, sums);
+  CHUI_REQUIRE(sums[0].count == 1.0 && sums[0].mass == 2.0);
+  CHUI_REQUIRE(sums[1].count == 1.0 && sums[1].mass == -3.0 && sums[1].mass_sq == 9.0);
+  CHUI_REQUIRE(sums[2].count == 1.0 && sums[2].mass == 5.0);
+}
+
+// A9 (EXP-N04): signed mesh-only masses act through the mesh without the
+// Gaussian split and never through the tree. One Fourier mode on mesh nodes has
+// the exact force a_x = -4 pi G (dm / dx^3) sin(k x) / k.
+void testMeshOnlySignedForce() {
+  namespace g = cosmosim::gravity;
+  constexpr std::size_t n = 8U;
+  const double dx = 1.0 / static_cast<double>(n);
+  const double amplitude = 0.01;
+  std::vector<double> x, y, z, tree_mass, signed_mass;
+  std::vector<std::uint32_t> active;
+  for (std::size_t ix = 0; ix < n; ++ix) {
+    for (std::size_t iy = 0; iy < n; ++iy) {
+      for (std::size_t iz = 0; iz < n; ++iz) {
+        active.push_back(static_cast<std::uint32_t>(x.size()));
+        x.push_back(dx * static_cast<double>(ix));
+        y.push_back(dx * static_cast<double>(iy));
+        z.push_back(dx * static_cast<double>(iz));
+        tree_mass.push_back(0.0);  // a neutrino row is no tree source
+        signed_mass.push_back(amplitude * std::cos(2.0 * k::k_pi * x.back()));
+      }
+    }
+  }
+  g::TreePmOptions options;
+  options.pm_options.box_size_mpc_comoving = 1.0;
+  options.pm_options.gravitational_constant_code = 1.0;
+  options.tree_options.gravitational_constant_code = 1.0;
+  options.tree_options.softening.epsilon_comoving = 0.01 * dx;
+  options.split_policy = g::makeTreePmSplitPolicyFromMeshSpacing(1.25, 3.0, dx);
+
+  for (const bool enabled : {false, true}) {
+    options.mesh_only_sources = {.enabled = enabled, .pos_x_comoving = x, .pos_y_comoving = y,
+                                 .pos_z_comoving = z, .mass_code = signed_mass};
+    std::vector<double> ax(x.size(), 0.0), ay(x.size(), 0.0), az(x.size(), 0.0);
+    g::TreePmForceAccumulatorView accumulator{active, ax, ay, az, {}};
+    g::TreePmCoordinator coordinator(g::PmGridShape{n, n, n});
+    coordinator.solveActiveSet(x, y, z, tree_mass, accumulator, options);
+    const double wavenumber = 2.0 * k::k_pi;
+    const double peak = 4.0 * k::k_pi * amplitude / (dx * dx * dx) / wavenumber;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const double expected = enabled ? -peak * std::sin(wavenumber * x[i]) : 0.0;
+      CHUI_REQUIRE(std::abs(ax[i] - expected) < 1.0e-10 * peak);
+      CHUI_REQUIRE(std::abs(ay[i]) < 1.0e-10 * peak && std::abs(az[i]) < 1.0e-10 * peak);
+    }
+  }
+}
+
 void testSpeciesSpectra() {
   const std::size_t n = 16;
   nu::SpeciesMesh mesh;
@@ -1029,13 +1127,17 @@ int main(int argc, char** argv) {
 #endif
   // Optional single-case selector for the fail-first runs.
   const std::string only = argc > 1 ? argv[1] : "";
-  if (only == "workflow_equal" || only.empty()) {
+  // The TreePM workflow cases need the production FFT backend. A build without
+  // FFTW skips these cases only.
+  const bool tree_pm = cosmosim::gravity::treePmSupportedByBuild();
+  if (!tree_pm) std::cout << "skipping TreePM workflow cases: no production FFT backend\n";
+  if (tree_pm && (only == "workflow_equal" || only.empty())) {
     testWorkflowRestartAndSpectra("0.1, 0.1, 0.1", {0.5, 0.5, 0.5}, "equal", 3U);
   }
-  if (only == "workflow_unequal" || only.empty()) {
+  if (tree_pm && (only == "workflow_unequal" || only.empty())) {
     testWorkflowRestartAndSpectra("0.06, 0.06, 0.12", {0.3, 0.3, 0.7}, "unequal", 4U);
   }
-  if (only == "mhd" || only.empty()) testMagnetizedRetryWithLinearResponse();
+  if (tree_pm && (only == "mhd" || only.empty())) testMagnetizedRetryWithLinearResponse();
   if (only == "pm" || only.empty()) {
     testCapturedSpectrumMatchesMeshEstimator();
     testLongRangeForceSplitWithMultiplier();
@@ -1060,6 +1162,9 @@ int main(int argc, char** argv) {
   testTransactionScopeAllMethodsAndSafeRestore();
   testRestoreSemanticValidation();
   testParticleKernels();
+  testRunParticleModel();
+  testHaloShells();
+  testMeshOnlySignedForce();
   testSpeciesSpectra();
 #if COSMOSIM_ENABLE_MPI
   MPI_Finalize();

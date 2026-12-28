@@ -2,6 +2,12 @@
 
 #include "cosmosim/neutrinos/species_power_spectrum.hpp"
 
+#include "cosmosim/core/constants.hpp"
+
+#include <iomanip>
+#include <algorithm>
+#include <string>
+#include <sstream>
 #include <cmath>
 #include <stdexcept>
 
@@ -156,6 +162,131 @@ double deltaFNoisePower(std::span<const double> signed_masses, double background
   double sum2 = 0.0;
   for (const double m : signed_masses) sum2 += m * m;
   return box_volume * sum2 / (background_mass * background_mass);
+}
+
+std::vector<double> logarithmicShellEdges(double r_min, double r_max, std::size_t bins) {
+  if (!(r_min > 0.0) || !(r_max > r_min) || bins == 0U) {
+    throw std::invalid_argument("halo shells need 0 < r_min < r_max and at least one bin");
+  }
+  std::vector<double> edges(bins + 1U, r_min);
+  for (std::size_t i = 1; i < bins; ++i) {
+    edges[i] = r_min * std::pow(r_max / r_min, static_cast<double>(i) / static_cast<double>(bins));
+  }
+  edges.back() = r_max;
+  return edges;
+}
+
+void accumulateHaloShells(std::span<const std::array<double, 3>> centres,
+                          std::span<const std::array<double, 3>> positions, std::span<const double> masses,
+                          const std::array<double, 3>& box, std::span<const double> edges,
+                          std::span<NeutrinoShellSums> out) {
+  if (edges.empty() || positions.size() != masses.size() || out.size() != centres.size() * edges.size()) {
+    throw std::invalid_argument("halo shell accumulation has mismatched extents");
+  }
+  const double r_max = edges.back();
+  if (!(r_max <= 0.5 * std::min({box[0], box[1], box[2]}))) {
+    throw std::invalid_argument("halo profile radius must not exceed half the box");
+  }
+  if (centres.empty() || positions.empty()) return;
+  // Cell list with cells no smaller than r_max (at most 64 per side), so only
+  // the neighbouring cells of a centre can hold its markers.
+  std::array<std::size_t, 3> n{};
+  for (std::size_t d = 0; d < 3U; ++d) {
+    n[d] = static_cast<std::size_t>(std::clamp(std::floor(box[d] / r_max), 1.0, 64.0));
+  }
+  const auto cellOf = [&](double x, std::size_t d) {
+    double wrapped = std::fmod(x, box[d]);
+    if (wrapped < 0.0) wrapped += box[d];
+    return std::min(static_cast<std::size_t>(wrapped / box[d] * static_cast<double>(n[d])), n[d] - 1U);
+  };
+  std::vector<std::size_t> head(n[0] * n[1] * n[2], positions.size());
+  std::vector<std::size_t> next(positions.size(), positions.size());
+  for (std::size_t p = 0; p < positions.size(); ++p) {
+    const std::size_t cell =
+        (cellOf(positions[p][0], 0) * n[1] + cellOf(positions[p][1], 1)) * n[2] + cellOf(positions[p][2], 2);
+    next[p] = head[cell];
+    head[cell] = p;
+  }
+  // Distinct neighbouring indices along one axis (all of them when n < 3).
+  const auto neighbours = [&](std::size_t index, std::size_t count) {
+    std::vector<std::size_t> list{index, (index + 1U) % count, (index + count - 1U) % count};
+    std::sort(list.begin(), list.end());
+    list.erase(std::unique(list.begin(), list.end()), list.end());
+    return list;
+  };
+  for (std::size_t h = 0; h < centres.size(); ++h) {
+    for (const std::size_t i : neighbours(cellOf(centres[h][0], 0), n[0])) {
+      for (const std::size_t j : neighbours(cellOf(centres[h][1], 1), n[1])) {
+        for (const std::size_t k : neighbours(cellOf(centres[h][2], 2), n[2])) {
+          for (std::size_t p = head[(i * n[1] + j) * n[2] + k]; p != positions.size(); p = next[p]) {
+            double r2 = 0.0;
+            for (std::size_t d = 0; d < 3U; ++d) {
+              double delta = positions[p][d] - centres[h][d];
+              delta -= box[d] * std::round(delta / box[d]);
+              r2 += delta * delta;
+            }
+            const double r = std::sqrt(r2);
+            if (!(r < r_max)) continue;
+            const auto shell =
+                static_cast<std::size_t>(std::upper_bound(edges.begin(), edges.end(), r) - edges.begin());
+            NeutrinoShellSums& sums = out[h * edges.size() + shell];
+            sums.count += 1.0;
+            sums.mass += masses[p];
+            sums.mass_sq += masses[p] * masses[p];
+          }
+        }
+      }
+    }
+  }
+}
+
+std::string formatHaloProfileCsv(std::span<const std::uint64_t> halo_ids, std::span<const double> edges,
+                                 std::span<const NeutrinoShellSums> sums, double mean_density, bool delta_f,
+                                 double pm_cell_size, double scale_factor) {
+  if (sums.size() != halo_ids.size() * edges.size() || !(mean_density > 0.0)) {
+    throw std::invalid_argument("halo profile table has mismatched extents");
+  }
+  std::ostringstream out;
+  out.precision(17);
+  out << "# chui_neutrino_halo_profile_v1\n# scale_factor = " << scale_factor
+      << "\n# estimator = " << (delta_f ? "delta_f" : "particles")
+      << "\n# mean_neutrino_density_code = " << mean_density
+      << "\n# lengths are comoving code units\n"
+      << "halo_id,r_inner,r_outer,markers,mass_code,density_contrast,noise,resolved\n";
+  for (std::size_t h = 0; h < halo_ids.size(); ++h) {
+    double inner = 0.0;
+    for (std::size_t s = 0; s < edges.size(); ++s) {
+      const NeutrinoShellSums& shell = sums[h * edges.size() + s];
+      const double outer = edges[s];
+      const double expected =
+          4.0 / 3.0 * core::constants::k_pi * (outer * outer * outer - inner * inner * inner) * mean_density;
+      out << halo_ids[h] << ',' << inner << ',' << outer << ',' << shell.count << ',' << shell.mass << ','
+          << (shell.mass / expected - (delta_f ? 0.0 : 1.0)) << ',' << std::sqrt(shell.mass_sq) / expected << ','
+          << (inner >= pm_cell_size ? 1 : 0) << '\n';
+      inner = outer;
+    }
+  }
+  return out.str();
+}
+
+std::string formatParticleSpectrumCsv(const SpeciesSpectra& spectra, bool delta_f, double scale_factor,
+                                      double f_nu, double cold_noise, double neutrino_noise,
+                                      const NeutrinoWeightStatistics& weights) {
+  const double count = std::max(weights.count, 1.0);
+  std::ostringstream out;
+  out << std::setprecision(17) << "# chui_neutrino_particle_spectrum_v1\n# estimator = "
+      << (delta_f ? "delta_f" : "particles") << "\n# scale_factor = " << scale_factor << "\n# f_nu = " << f_nu
+      << "\n# cold_noise_power = " << cold_noise << "\n# neutrino_noise_power = " << neutrino_noise
+      << "\n# neutrino_particles = " << weights.count << "\n# weight_mean = " << weights.sum / count
+      << "\n# weight_rms = " << std::sqrt(weights.sum_sq / count) << "\n# weight_min = " << weights.minimum
+      << "\n# weight_max = " << weights.maximum << "\n# lengths are comoving code units\n"
+      << "k,modes,p_cold_cold,p_cold_nu,p_nu_nu,p_total\n";
+  for (std::size_t i = 0; i < spectra.cold_cold.size(); ++i) {
+    if (spectra.cold_cold[i].modes == 0U) continue;
+    out << spectra.cold_cold[i].k_center << ',' << spectra.cold_cold[i].modes << ',' << spectra.cold_cold[i].power
+        << ',' << spectra.cold_nu[i].power << ',' << spectra.nu_nu[i].power << ',' << spectra.total[i].power << '\n';
+  }
+  return out.str();
 }
 
 }  // namespace cosmosim::neutrinos

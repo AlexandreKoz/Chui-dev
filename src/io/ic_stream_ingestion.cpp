@@ -227,6 +227,10 @@ void validateRecordScientificState(
         !std::isfinite(record.bh_mdot) || record.bh_mdot < 0.0) {
       throw std::runtime_error("black-hole sidecar values must be physical");
     }
+  } else if (policy == IcSpeciesPolicy::kNeutrino) {
+    if (!std::isfinite(record.neutrino_density_contrast) || !(record.neutrino_density_contrast > -1.0)) {
+      throw std::runtime_error("neutrino density contrast must be finite and > -1");
+    }
   } else if (policy == IcSpeciesPolicy::kTracer) {
     if (record.tracer_parent == 0U ||
         !std::isfinite(record.tracer_fraction) ||
@@ -284,6 +288,7 @@ void validateRecordScientificState(
   std::vector<double> tracer_fraction;
   std::vector<double> tracer_last;
   std::vector<double> tracer_exchange;
+  std::vector<double> neutrino_contrast;
   std::vector<std::uint64_t> ids;
   std::vector<std::uint64_t> tracer_parent;
   std::vector<std::uint64_t> tracer_injection;
@@ -470,6 +475,18 @@ void validateRecordScientificState(
     convertValues(tracer_exchange, exchange_field, manifest, target);
   }
 
+  if (policy == IcSpeciesPolicy::kNeutrino) {
+    neutrino_contrast.assign(count, 0.0);
+    if (config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF) {
+      const auto* field = findField(manifest, file_index, prefix + "CHUI_NeutrinoDensityContrast");
+      if (field == nullptr) {
+        throw std::runtime_error("neutrinos.method=delta_f needs " + prefix + "CHUI_NeutrinoDensityContrast");
+      }
+      neutrino_contrast.clear();
+      readChunkDouble(session, *field, start, count, 1U, neutrino_contrast, counters);
+    }
+  }
+
   std::vector<ParticleRecord> records(count);
   for (std::size_t i = 0; i < count; ++i) {
     ParticleRecord& record = records[i];
@@ -504,6 +521,8 @@ void validateRecordScientificState(
       record.tracer_fraction = tracer_fraction[i];
       record.tracer_last_host_mass = tracer_last[i];
       record.tracer_exchanged_mass = tracer_exchange[i];
+    } else if (policy == IcSpeciesPolicy::kNeutrino) {
+      record.neutrino_density_contrast = neutrino_contrast[i];
     }
     const std::array<double, 3> source_position{record.x, record.y, record.z};
     validateRecordScientificState(record, policy, box_size, periodic_geometry);
@@ -775,6 +794,11 @@ void appendRecords(
     const ParticleRecord& record = records[i];
     const std::size_t particle_index = old_particles + i;
     appendParticleRecord(state, particle_index, record, owner_rank);
+    if (record.neutrino_density_contrast != 0.0) {
+      auto& lane = state.particle_sidecar.neutrino_density_contrast;
+      if (lane.size() != state.particles.size()) lane.resize(state.particles.size(), 0.0);
+      lane[particle_index] = record.neutrino_density_contrast;
+    }
 
     switch (recordSpecies(record)) {
       case core::ParticleSpecies::kGas:
@@ -821,6 +845,9 @@ void finalizeImportedState(
     const core::SimulationConfig& config) {
   state.metadata.run_name = config.output.run_name;
   state.metadata.scale_factor = manifest.scale_factor;
+  if (config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF) {
+    state.particle_sidecar.neutrino_density_contrast.resize(state.particles.size(), 0.0);
+  }
   state.species.count_by_species = {};
   for (const std::uint32_t species_tag :
        state.particle_sidecar.species_tag) {

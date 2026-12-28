@@ -58,6 +58,7 @@ constexpr std::uint32_t k_species_star = static_cast<std::uint32_t>(core::Partic
 constexpr std::uint32_t k_species_black_hole =
     static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole);
 constexpr std::uint32_t k_species_tracer = static_cast<std::uint32_t>(core::ParticleSpecies::kTracer);
+constexpr std::uint32_t k_species_neutrino = static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino);
 
 [[nodiscard]] std::size_t mapSpeciesTagToPartType(std::uint32_t species_tag) {
   if (species_tag == k_species_gas) {
@@ -71,6 +72,9 @@ constexpr std::uint32_t k_species_tracer = static_cast<std::uint32_t>(core::Part
   }
   if (species_tag == k_species_star) {
     return 4;
+  }
+  if (species_tag == k_species_neutrino) {
+    return 2U;
   }
   if (species_tag == k_species_black_hole) {
     return 5;
@@ -97,6 +101,7 @@ constexpr std::uint32_t k_species_tracer = static_cast<std::uint32_t>(core::Part
   if (part_type == 4U) return k_species_star;
   if (part_type == 5U) return k_species_black_hole;
   if (chui_authored && part_type == 3U) return k_species_tracer;
+  if (chui_authored && part_type == 2U) return k_species_neutrino;
   throw std::runtime_error(
       "snapshot import: populated PartType" + std::to_string(part_type) +
       " is scientifically ambiguous for the selected dialect; provide an explicit part_type_species_map");
@@ -1897,6 +1902,11 @@ void writeScienceSnapshotHdf5(
       }
     }
 
+    // Delta-f rows carry their initial density contrast (decided by the deck,
+    // so every rank declares the same datasets).
+    const bool writes_neutrino_contrast = type_index == 2U && payload.config != nullptr &&
+        payload.config->extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF;
+
     const auto add_extra = [&](std::string_view name, hid_t file_type) {
       meta.datasetInto([&]() -> StreamingDataset& { return extra[std::string(name)]; }, type_group.get(), name,
                        file_type, file_row_count, 1, policy, close_order);
@@ -1905,6 +1915,8 @@ void writeScienceSnapshotHdf5(
     auto add_u64 = [&](std::string_view name) { add_extra(name, H5T_STD_U64LE); };
     auto add_u32 = [&](std::string_view name) { add_extra(name, H5T_STD_U32LE); };
     auto add_u8 = [&](std::string_view name) { add_extra(name, H5T_STD_U8LE); };
+
+    if (writes_neutrino_contrast) add_double("CHUI_NeutrinoDensityContrast");
 
     if (type_index == 0U) {
       meta.uint32(type_group.get(), "GasIdentitySchemaVersion", 1U);
@@ -2387,6 +2399,12 @@ void writeScienceSnapshotHdf5(
           }
         }
         write_base(output_offset, count);
+        if (writes_neutrino_contrast) {
+          for (std::size_t j = 0; j < count; ++j) {
+            d0[j] = state.particle_sidecar.neutrino_density_contrast.at(particle_indices[j]);
+          }
+          write_double_extra("CHUI_NeutrinoDensityContrast", d0.data(), output_offset, count);
+        }
         if (type_index == 4U) {
           write_double_extra("Metallicity", d0.data(), output_offset, count);
           write_double_extra("StellarFormationTime", d1.data(), output_offset, count);
@@ -3212,6 +3230,7 @@ SnapshotReadResult readGadgetArepoSnapshotHdf5(
     std::vector<double> tracer_last_host_mass_chunk;
     std::vector<double> tracer_exchange_chunk;
     std::vector<double> softening_chunk;
+    std::vector<double> neutrino_contrast_chunk;
     std::vector<std::uint8_t> softening_override_mask_chunk;
     std::vector<double> gas_internal_energy_chunk;
     std::vector<double> gas_density_chunk;
@@ -3295,6 +3314,11 @@ SnapshotReadResult readGadgetArepoSnapshotHdf5(
       readDatasetChunk1d(group.get(), "GravitySofteningComoving", 0, local_count, softening_chunk);
     } else {
       softening_chunk.clear();
+    }
+    if (type_index == 2U && hdf5PathExists(group.get(), "CHUI_NeutrinoDensityContrast")) {
+      readDatasetChunk1d(group.get(), "CHUI_NeutrinoDensityContrast", 0, local_count, neutrino_contrast_chunk);
+    } else {
+      neutrino_contrast_chunk.clear();
     }
     if (hdf5PathExists(group.get(), "GravitySofteningOverrideMask")) {
       readDatasetChunk1dU8(group.get(), "GravitySofteningOverrideMask", 0, local_count, softening_override_mask_chunk);
@@ -3583,6 +3607,12 @@ SnapshotReadResult readGadgetArepoSnapshotHdf5(
       result.state.particle_sidecar.particle_id[global_i] = internal_particle_id;
       result.state.particle_sidecar.species_tag[global_i] = mapPartTypeToSpeciesTag(type_index, options, chui_authored);
       result.state.particle_sidecar.owning_rank[global_i] = 0;
+      if (!neutrino_contrast_chunk.empty()) {
+        if (result.state.particle_sidecar.neutrino_density_contrast.empty()) {
+          result.state.particle_sidecar.neutrino_density_contrast.resize(result.state.particles.size(), 0.0);
+        }
+        result.state.particle_sidecar.neutrino_density_contrast[global_i] = neutrino_contrast_chunk[i];
+      }
       if (!softening_chunk.empty()) {
         if (result.state.particle_sidecar.gravity_softening_comoving.empty()) {
           result.state.particle_sidecar.gravity_softening_comoving.resize(result.state.particles.size(), 0.0);

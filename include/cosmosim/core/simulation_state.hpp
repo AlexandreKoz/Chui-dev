@@ -74,6 +74,10 @@ struct ParticleSidecar {
   // not independent per-particle override truth.
   AlignedVector<double> gravity_softening_comoving;
   AlignedVector<std::uint8_t> has_gravity_softening_override;
+  // Optional delta-f lane (A9): initial neutrino density contrast delta_i, so that
+  // f_i = (1 + delta_i) f_ref(q_thermal). Empty unless neutrinos.method=delta_f;
+  // zero on rows of other species.
+  AlignedVector<double> neutrino_density_contrast;
 
   void resize(std::size_t count);
   [[nodiscard]] std::size_t size() const noexcept;
@@ -1248,6 +1252,8 @@ struct ParticleMigrationRecord {
   bool has_gravity_softening_value = false;
   bool has_gravity_softening_override = false;
   double gravity_softening_comoving = 0.0;
+  bool has_neutrino_density_contrast = false;
+  double neutrino_density_contrast = 0.0;
   bool has_gas_cell_fields = false;
   GasCellMigrationFields gas_cell_fields{};
   bool has_star_fields = false;

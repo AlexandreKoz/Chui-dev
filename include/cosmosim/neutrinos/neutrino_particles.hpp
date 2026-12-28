@@ -1,11 +1,8 @@
 #pragma once
 
 // CHUI-EXT-PHYS-REF-v1 N04: collisionless massive-neutrino particle kernels
-// (ordinary sampled particles and weighted delta-f markers). REFERENCE
-// KERNELS ONLY in pass 01: `neutrinos.method = particles | delta_f` is
-// refused at admission because the canonical particle model has no neutrino
-// species (see config_extended_physics.cpp). Nothing here is reachable from
-// the production runtime.
+// (ordinary sampled particles and weighted delta-f markers), used by the run
+// for neutrinos.method = particles | delta_f (order A9).
 //
 // Phase-space variables: comoving position x [m], canonical comoving momentum
 // q = a p_phys [kg m/s] (conserved in the unperturbed background).
@@ -34,7 +31,9 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <vector>
 
+#include "cosmosim/core/config.hpp"
 #include "cosmosim/core/cosmology.hpp"
 
 namespace cosmosim::neutrinos {
@@ -90,6 +89,50 @@ void kickMarker(NeutrinoMarker& marker, const NeutrinoSpeciesScales& scales, con
 [[nodiscard]] double markerEnergyMass(const NeutrinoMarker& marker, const NeutrinoSpeciesScales& scales, double a);
 // Gravitational (signed) estimator mass of a delta-f marker: w x energy mass.
 [[nodiscard]] double deltaFGravitationalMass(const NeutrinoMarker& marker, const NeutrinoSpeciesScales& scales, double a);
+
+// ------------------------------------------------------- run-time particle model
+// The particle velocity lanes store u = q / (m a), momentum per rest mass over a
+// (u = gamma v; the peculiar velocity when slow), in code units.
+
+[[nodiscard]] double relativisticGamma(double u_squared, double light_speed);
+// dx/dt = q / (a eps) = (u / gamma) / a: factor on the Newtonian drift.
+[[nodiscard]] double relativisticDriftFactor(double u_squared, double light_speed);
+// du/dt + H u = gamma (1 + v^2/c^2) A / a^2: factor on the Newtonian kick (= 2 gamma - 1/gamma).
+[[nodiscard]] double relativisticKickFactor(double u_squared, double light_speed);
+
+// Everything about one neutrino particle that is not stored per particle is a
+// pure function of (seed, particle ID), so it survives migration and restart.
+struct NeutrinoParticleModel {
+  std::vector<double> masses_ev;       // cosmology.ncdm_masses_ev
+  double temperature_k = 0.0;          // T_nu,0
+  std::uint64_t seed = 1U;
+  double velocity_si_per_code = 1.0;
+
+  [[nodiscard]] double lightSpeedCode() const;
+  [[nodiscard]] std::size_t eigenstate(std::uint64_t particle_id) const;  // id mod count
+  [[nodiscard]] NeutrinoSpeciesScales scales(std::uint64_t particle_id) const;
+  // Thermal momentum magnitude x = |q| c / (k T_nu,0) of this particle.
+  [[nodiscard]] double thermalX(std::uint64_t particle_id) const;
+  // Thermal part of u at scale factor a, code units (added to the IC bulk velocity).
+  [[nodiscard]] std::array<double, 3> thermalVelocityCode(std::uint64_t particle_id, double scale_factor) const;
+  // x of the current momentum q = m a u.
+  [[nodiscard]] double momentumX(std::uint64_t particle_id, double u_squared_code, double scale_factor) const;
+  // Delta-f weight w = 1 - f_ref(q) / ((1 + delta_i) f_ref(q_thermal)); signed, never clipped.
+  [[nodiscard]] double weight(std::uint64_t particle_id, double u_squared_code, double scale_factor,
+                              double initial_density_contrast) const;
+};
+
+// Largest step for which the rms neutrino comoving move, dx/dt = |u| / (gamma a),
+// stays within max_drift_cells mesh cells. +infinity when nothing moves.
+[[nodiscard]] double neutrinoDriftStepLimit(double rms_u_over_gamma_code, double scale_factor,
+                                            double cell_comoving_code, double max_drift_cells);
+
+// Built from the validated deck (particles / delta_f methods).
+[[nodiscard]] NeutrinoParticleModel makeNeutrinoParticleModel(const core::SimulationConfig& config);
+[[nodiscard]] bool usesNeutrinoParticles(const core::SimulationConfig& config) noexcept;
+
+// Present-day rest-mass density n m of one eigenstate (particles + antiparticles).
+[[nodiscard]] double neutrinoRestMassDensitySi(double mass_ev, double temperature_k);
 
 // Throws std::invalid_argument when any mass is negative: signed delta-f
 // estimator masses must never enter the positive-mass tree multipoles.

@@ -113,7 +113,7 @@ void test_species_migration_identity_invariants() {
 
   const auto migrated_index = findParticleIndexById(state, migrated_id);
   assert(state.particle_sidecar.species_tag[migrated_index] == speciesTag(ParticleSpecies::kGas));
-  assert((state.species.count_by_species == std::array<std::uint64_t, 5>{1, 3, 0, 1, 1}));
+  assert((state.species.count_by_species == std::array<std::uint64_t, 6>{1, 3, 0, 1, 1, 0}));
   assert(state.particles.time_bin[migrated_index] == records[0].time_bin);
   assert(state.particle_sidecar.gravity_softening_comoving[migrated_index] == 0.0725);
   assert(state.particle_sidecar.hasGravitySofteningOverride(migrated_index));
@@ -183,7 +183,7 @@ void test_species_migration_sidecar_invariants() {
   state.commitParticleMigration(commit);
 
   assert(state.validateOwnershipInvariants());
-  assert((state.species.count_by_species == std::array<std::uint64_t, 5>{1, 3, 1, 0, 2}));
+  assert((state.species.count_by_species == std::array<std::uint64_t, 6>{1, 3, 1, 0, 2, 0}));
 
   const auto tracer_idx = findParticleIndexById(state, 1103);
   assert(state.particle_sidecar.species_tag[tracer_idx] == speciesTag(ParticleSpecies::kTracer));
@@ -401,7 +401,7 @@ void test_species_migration_removes_stale_ghost_sidecar_rows_once() {
 
   assert(state.particleIndexGeneration() == generation_before + 1);
   assert(state.star_particles.size() == 0);
-  assert((state.species.count_by_species == std::array<std::uint64_t, 5>{1, 2, 0, 1, 1}));
+  assert((state.species.count_by_species == std::array<std::uint64_t, 6>{1, 2, 0, 1, 1, 0}));
   assert(state.validateOwnershipInvariants());
 }
 

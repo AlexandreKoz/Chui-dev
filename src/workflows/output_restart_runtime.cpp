@@ -178,6 +178,7 @@ namespace {
         break;  // PartType0 authority is CellSoa, not a duplicate gas-particle row.
       case core::ParticleSpecies::kDarkMatter: ++counts[1]; break;
       case core::ParticleSpecies::kTracer: ++counts[3]; break;
+      case core::ParticleSpecies::kNeutrino: ++counts[2]; break;
       case core::ParticleSpecies::kStar: ++counts[4]; break;
       case core::ParticleSpecies::kBlackHole: ++counts[5]; break;
       default: throw std::runtime_error("snapshot output encountered unsupported particle species");

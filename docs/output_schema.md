@@ -817,3 +817,14 @@ row. See `docs/restart_checkpointing.md`.
 
 `schema_version = 2` adds `species_remainder_mass_code`; see `docs/restart_checkpointing.md`. Science-output
 radiation groups remain version 1.
+
+## Neutrino particles (order A9)
+
+* IC and snapshot group `PartType2` holds neutrino particles (`neutrinos.method = particles | delta_f`).
+  Snapshot `Velocities` are the particle lanes, which hold momentum per rest mass over a (equal to the peculiar
+  velocity when slow). IC velocities are the bulk part only; CHUI adds the thermal part.
+* `delta_f` adds `/PartType2/CHUI_NeutrinoDensityContrast` (`float64`), required in the IC file and written to
+  snapshots.
+* `diagnostics/neutrino_particle_spectrum_step########.csv` (`chui_neutrino_particle_spectrum_v1`).
+* `diagnostics/neutrino_halo_profile_step########.csv` (`chui_neutrino_halo_profile_v1`): see the extended
+  physics numerical contracts.

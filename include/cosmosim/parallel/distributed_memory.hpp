@@ -21,6 +21,7 @@
 #include "cosmosim/core/byte_fragment_consumer.hpp"
 #include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/core/particle_species.hpp"
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/parallel/distributed_mesh.hpp"
@@ -203,7 +204,7 @@ struct RuntimeDecompositionSourceView {
   std::span<const std::uint32_t> cell_patch_indices{};
   std::span<const std::uint32_t> gas_patch_list_offsets{};
   std::span<const std::uint32_t> gas_patch_indices{};
-  std::array<std::uint64_t, 5U> particle_memory_bytes_by_species{};
+  std::array<std::uint64_t, core::k_particle_species_count> particle_memory_bytes_by_species{};
   std::uint32_t gas_species_tag = 1U;
   std::uint32_t star_species_tag = 2U;
   std::uint32_t black_hole_species_tag = 3U;

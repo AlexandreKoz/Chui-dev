@@ -27,8 +27,8 @@ enum class NeutrinoMethodConfig : std::uint8_t {
   kBackgroundOnly = 1,   // N01: homogeneous FD background only (requires cosmology.radiation_background)
   kTransferRatio = 2,    // N03a: instantaneous T_nu/T_cb ratio from versioned Boltzmann tables
   kLinearResponse = 3,   // N03b: time-dependent Newtonian linear response to the evolving potential
-  kParticles = 4,        // N04: ordinary collisionless particles (kernels only; admission refused)
-  kDeltaF = 5,           // N04: weighted delta-f particles (kernels only; admission refused)
+  kParticles = 4,        // N04: ordinary collisionless particles
+  kDeltaF = 5,           // N04: weighted delta-f particles
 };
 enum class BoltzmannTableFormatConfig : std::uint8_t {
   kChuiV1 = 0,        // chui_boltzmann_transfer_v1 (self-describing metadata header)
@@ -49,6 +49,15 @@ struct NeutrinoPerturbationConfig {
   double response_max_mean_velocity_c = 0.0;  // validity: <|p|>/(m c) at the start must be below (required)
   double response_k_min_h_mpc = 0.0;        // response table domain (required, > 0)
   double response_k_max_h_mpc = 0.0;        // must cover the PM Nyquist wavenumber
+  // N04 particles / delta_f only.
+  double particle_max_drift_cells = 0.0;    // required: rms neutrino move per step in PM cells
+  std::uint64_t particle_seed = 1U;         // thermal momentum sampling, keyed by particle ID
+  // N05 halo neutrino profiles (profile_bins = 0 disables them).
+  // N05 particle / delta-f spectra on a cubic reference mesh (0 disables them).
+  std::uint32_t spectrum_mesh = 0U;
+  std::uint32_t profile_bins = 0U;          // logarithmic shells between r_min and r_max
+  double profile_r_min_mpc_comoving = 0.0;
+  double profile_r_max_mpc_comoving = 0.0;
   bool operator==(const NeutrinoPerturbationConfig&) const = default;
 };
 
