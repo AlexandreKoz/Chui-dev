@@ -871,14 +871,14 @@ struct PhysicsConfig {
 
   // SH03/TNG-inspired unresolved multiphase-ISM closure. Values are a
   // versioned CHUI reference parameter set, not an exact IllustrisTNG match.
-  std::string sf_effective_parameter_set = "chui_sh03_tng_like_v1";
+  std::string sf_effective_parameter_set = "chui_sh03_tng_like_v2";
   double sf_effective_n_h_threshold_cgs = 0.13;
   double sf_effective_min_baryon_overdensity = 0.0;
   double sf_effective_t_star_at_threshold_code = 1.0;
   double sf_effective_evaporation_factor_at_threshold = 1000.0;
   double sf_effective_evaporation_density_exponent = -0.8;
   double sf_effective_cold_phase_temperature_k = 1000.0;
-  double sf_effective_supernova_specific_energy_code = 1.0e5;
+  double sf_effective_supernova_specific_energy_code = 1.81e6;
   double sf_effective_massive_star_fraction = 0.1;
   double sf_effective_q_eos = 0.3;
   double sf_effective_isothermal_temperature_k = 1.0e4;

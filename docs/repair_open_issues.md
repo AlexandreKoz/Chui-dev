@@ -1,3 +1,10 @@
+## 2026-12-28 — A13: star-forming equation of state (IN REVIEW; items OPEN)
+
+Physics audit finding 1: the effective temperature now follows Springel & Hernquist (2003) Figure 1 within 0.1 dex at
+`q_EOS = 1` (`unit_effective_multiphase_ism`). Open: the primordial rate set is still gated as unqualified in the
+thermochemistry module, while the table uses it for every effective multiphase run; TNG parameters are not offered;
+no production run has been made with the new table.
+
 ## 2026-12-25 — B3 (MHD-21B): chemistry with MHD on several ranks (IN REVIEW; items OPEN)
 
 Admitted: a coefficient table with gas composition on several ranks (`fixed_hybrid`, `fixed_detailed`, adaptive

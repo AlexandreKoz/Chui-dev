@@ -130,9 +130,55 @@ void testRestartWithPreviousChemistryTolerance() {
                    .find("thermochemistry_abundance_absolute_tolerance = 1e-12") != std::string::npos);
 }
 
+// A13 changed three effective-multiphase defaults and the table itself. A run
+// without that model resumes across the changed defaults; a run that evolved
+// gas with the old table does not, even with identical parameters.
+void testRestartAcrossEffectiveMultiphaseChange() {
+  const auto outcome = [](const std::string& physics, bool old_defaults, std::uint32_t sidecar_schema) -> std::string {
+    const auto current = co::loadFrozenConfigFromString("[mode]\nmode = cosmo_cube\n[physics]\n" + physics, "restart");
+    cosmosim::io::RestartReadResult old;
+    old.normalized_config_text = current.normalized_text;
+    if (old_defaults) {
+      const auto before = co::loadFrozenConfigFromString(
+          "[mode]\nmode = cosmo_cube\n[physics]\n" + physics +
+              "sf_effective_parameter_set = chui_sh03_tng_like_v1\n"
+              "sf_effective_t_star_at_threshold = 2.2 Gyr\n"
+              "sf_effective_supernova_specific_energy_code = 1.0e5\n",
+          "restart_before");
+      old.normalized_config_text = before.normalized_text;
+      CHUI_REQUIRE(old.normalized_config_text != current.normalized_text);
+    }
+    old.normalized_config_hash_hex = co::stableConfigHashHex(old.normalized_config_text);
+    old.provenance = co::makeProvenanceRecord(
+        old.normalized_config_hash_hex, "test", 0, old.normalized_config_text);
+    old.payload_integrity_verified = true;
+    if (sidecar_schema != 0U) {
+      co::ModuleSidecarBlock block;
+      block.module_name = "effective_multiphase_ism";
+      block.schema_version = sidecar_schema;
+      old.state.sidecars.upsert(std::move(block));
+    }
+    try {
+      return "resumed:" + cosmosim::io::restartConfigurationCompatibilityRecord(old, current);
+    } catch (const std::exception& error) {
+      return error.what();
+    }
+  };
+  const std::string effective = "enable_star_formation = true\nstar_formation_model = effective_multiphase_tng_like\n";
+  const std::string plain = outcome("", true, 0U);
+  CHUI_REQUIRE(plain.starts_with("resumed:"));
+  CHUI_REQUIRE(plain.find("changed_default=physics.sf_effective_supernova_specific_energy_code") != std::string::npos);
+  CHUI_REQUIRE(plain.find("changed_default=physics.sf_effective_t_star_at_threshold") != std::string::npos);
+  CHUI_REQUIRE(plain.find("changed_default=physics.sf_effective_parameter_set") != std::string::npos);
+  CHUI_REQUIRE(outcome(effective, false, 1U).find("table schema 1") != std::string::npos);
+  CHUI_REQUIRE(outcome(effective, false, 2U) == "resumed:");
+  CHUI_REQUIRE(!outcome(effective, true, 0U).starts_with("resumed:"));
+}
+
 }  // namespace
 
 int main() {
+  testRestartAcrossEffectiveMultiphaseChange();
   testDefaultsPreserveHistoricalPath();
   testRoundTrip();
   testRestartWithoutNeighbourThresholdKey();

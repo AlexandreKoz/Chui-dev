@@ -128,7 +128,7 @@ All production models share one plan/precommit/apply backend. Local physics dete
 
 ## Effective multiphase model
 
-The equations, pressure closure, cooling interaction, parameter provenance, feedback policy, and limitations are documented in `docs/effective_multiphase_ism.md` and RFC 0002. The effective pressure and derivative signal speed enter the hydro reconstruction/Riemann/CFL path; they are not merely eligibility diagnostics.
+The equations, pressure closure, cooling interaction, parameter provenance, feedback policy, and limitations are documented in `docs/effective_multiphase_ism.md` and RFC 0002. The default parameters and the hot-phase cooling follow Springel & Hernquist (2003) since order A13 (table schema 2); checkpoints of runs with the earlier table cannot be resumed with this model. The effective pressure and derivative signal speed enter the hydro reconstruction/Riemann/CFL path; they are not merely eligibility diagnostics.
 
 ## Profile policy
 
