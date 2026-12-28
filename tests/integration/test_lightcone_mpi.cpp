@@ -17,6 +17,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -185,6 +186,19 @@ std::vector<double> fitsValues(const fs::path& path) {
   return values;
 }
 
+// Every lightcone product under a run directory, by relative path.
+std::map<std::string, std::string> lightconeFiles(const fs::path& directory) {
+  std::map<std::string, std::string> files;
+  if (!fs::exists(directory)) return files;
+  for (const auto& entry : fs::recursive_directory_iterator(directory)) {
+    const std::string name = fs::relative(entry.path(), directory).generic_string();
+    if (!entry.is_regular_file() || name.rfind("lightcone_lightcone_", 0) != 0) continue;
+    std::ifstream in(entry.path(), std::ios::binary);
+    files[name] = std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  }
+  return files;
+}
+
 const std::array<const char*, 4> k_maps{"compton_y", "tau_e", "ksz_dt_over_t", "dispersion_measure"};
 
 std::array<std::vector<double>, 4> readMaps(const fs::path& directory) {
@@ -347,6 +361,10 @@ void recorderCases(const par::MpiContext& mpi, const fs::path& base) {
         const double expected = -v_r / k::k_speed_of_light_si * (-std::expm1(-tau));
         require(std::abs(maps[2][q] - expected) <= 1.0e-7 * std::abs(expected), "screened kSZ of pixel " +
                                                                                     std::to_string(q));
+        // Observer frame 1 + z_obs = (1 + z)(1 + v_los / c): a receding column has a smaller DM.
+        const double expected_dm = dm / (1.0 + v_r / k::k_speed_of_light_si);
+        require(std::abs(maps[3][q] - expected_dm) <= 1.0e-7 * expected_dm,
+                "DM of pixel " + std::to_string(q) + " carries the line-of-sight velocity");
       }
     }
   }
@@ -383,6 +401,7 @@ void recorderCases(const par::MpiContext& mpi, const fs::path& base) {
       record(recorder, dir, steps, evolving, layout, rank, 0U, 3U);
       if (rank == 0) require(recorder.shells().size() == 3U, "three shells before the interruption");
     }
+    const std::string stale = lightconeFiles(dir)["lightcone_lightcone_shells/shell_step3.fits"];
     const fs::path unbroken = base / "unbroken";
     obs::LightconeRecorder whole(config, &mpi);
     record(whole, unbroken, steps, evolving, layout, rank, 0U, steps.size() - 1U);
@@ -391,6 +410,9 @@ void recorderCases(const par::MpiContext& mpi, const fs::path& base) {
     if (rank == 0) {
       require(resumed.shells().size() == steps.size() - 1U, "one shell per step after the restart");
       compareMaps(unbroken, dir, 1.0e-13, "restarted against unbroken");
+      require(lightconeFiles(dir)["lightcone_lightcone_superseded/step2_1/lightcone_lightcone_shells/shell_step3.fits"] ==
+                  stale,
+              "the shell replaced by the restart is kept aside");
     }
     const auto refused = [&](const core::SimulationConfig& c, const fs::path& where, std::size_t step,
                              const std::string& text) {
@@ -402,6 +424,16 @@ void recorderCases(const par::MpiContext& mpi, const fs::path& base) {
       }
       return false;
     };
+    // A finished lightcone is never replaced by another run in its directory.
+    const auto finished = lightconeFiles(dir);
+    for (const std::size_t step : {std::size_t{0}, std::size_t{2}}) {
+      require(refused(config, dir, step, "finished lightcone"),
+              "a run restarting at step " + std::to_string(step) + " leaves a finished lightcone alone");
+    }
+    obs::LightconeRecorder at_end(config, &mpi);
+    record(at_end, dir, steps, evolving, layout, rank, steps.size() - 1U, steps.size() - 1U);
+    (void)mpi.allreduceSumUint64(0U);
+    require(rank != 0 || lightconeFiles(dir) == finished, "a finished lightcone is byte for byte unchanged");
     require(refused(config, base / "nothing_here", 3U, "do not cover"), "a resume without shells is refused");
     core::SimulationState other = stateAt(3U, evolving(steps[3]), layout, rank);
     other.metadata.normalized_config_hash_hex = "another_run";
@@ -428,6 +460,27 @@ void recorderCases(const par::MpiContext& mpi, const fs::path& base) {
       stopped = true;
     }
     require(stopped, "a 4 KiB governor refuses the lightcone state on every rank");
+  }
+
+  // 6. Writing the maps is admitted by the governor too.
+  {
+    const Layout layout{size, false, false};
+    const fs::path dir = base / "small_maps";
+    static core::MemoryGovernor governor;  // outlives the recorder, which holds leases
+    core::MemoryGovernor small(core::MemoryGovernorPolicy{.hard_limit_bytes = 4096U});
+    obs::LightconeRecorder recorder(config, &mpi);
+    recorder.begin(dir, stateAt(0U, Gas{}, layout, rank), 0U, a0, &governor);
+    for (std::size_t s = 1U; s < steps.size(); ++s) {
+      recorder.record(stateAt(s, Gas{}, layout, rank), s, steps[s - 1U], steps[s], &governor);
+    }
+    bool stopped = false;
+    try {
+      (void)recorder.finalize(steps.size() - 1U, &small);
+    } catch (const std::exception&) {
+      stopped = true;
+    }
+    require(stopped, "a 4 KiB governor refuses the final maps on every rank");
+    require(rank != 0 || !fs::exists(dir / "lightcone_lightcone_compton_y.fits"), "no map is written when refused");
   }
 }
 
@@ -590,6 +643,23 @@ void workflowCases(const par::MpiContext& mpi, const fs::path& base) {
     compareMaps(whole_dir, base / "retried" / "run", 1.0e-3, "retried against unbroken");
   }
 
+  // A second run into a finished directory is refused and changes nothing.
+  const auto rerunRefused = [&](const fs::path& where, const std::string& text, const std::string& what) {
+    const auto before = lightconeFiles(where / "run");
+    (void)mpi.allreduceSumUint64(0U);
+    bool refused = false;
+    try {
+      (void)runner.run(where, {.dt_time_code = dt, .write_outputs = true, .initial_state_override = &initial});
+    } catch (const std::exception& error) {
+      refused = std::string(error.what()).find(text) != std::string::npos;
+      if (!refused) std::cerr << "rank " << g_rank << " " << what << ": " << error.what() << '\n';
+    }
+    (void)mpi.allreduceSumUint64(0U);
+    require(refused, what + ": refused by the lightcone");
+    require(g_rank != 0 || lightconeFiles(where / "run") == before, what + ": lightcone files unchanged");
+  };
+  rerunRefused(base / "whole", "finished lightcone", "rerun of a finished run");
+
   // Stop after two steps, resume from the checkpoint into the same directory.
   const auto first = runner.run(base / "resumed", {.dt_time_code = dt, .write_outputs = true,
                                                    .initial_state_override = &initial, .max_steps_override = 2U});
@@ -598,6 +668,7 @@ void workflowCases(const par::MpiContext& mpi, const fs::path& base) {
     require(!fs::exists(base / "resumed" / "run" / "lightcone_lightcone_compton_y.fits"),
             "no final maps before the run reaches the observer");
   }
+  rerunRefused(base / "resumed", "earlier run", "rerun over an interrupted run");
   const auto checkpoint = cosmosim::io::readRestartCheckpointHdf5(first.restart_path);
   const auto second = runner.run(base / "resumed", {.dt_time_code = dt, .write_outputs = true,
                                                     .restart_state_override = &checkpoint});

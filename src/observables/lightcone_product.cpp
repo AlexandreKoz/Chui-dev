@@ -3,6 +3,7 @@
 #include "cosmosim/observables/lightcone_product.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -98,13 +99,23 @@ void writeText(const fs::path& path, const std::string& text) {
 [[nodiscard]] std::string fileSha256(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("lightcone: cannot read '" + path.string() + "'");
-  const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::string bytes(static_cast<std::size_t>(fs::file_size(path)), '\0');  // sized once: the reserved amount
+  if (!in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) {
+    throw std::runtime_error("lightcone: cannot read '" + path.string() + "'");
+  }
   return core::internal::sha256Hex(bytes);
 }
 
 [[nodiscard]] std::uint64_t paddedDataBytes(std::uint64_t values) {
   return (values * sizeof(double) + 2879U) / 2880U * 2880U;
 }
+
+// One shell FITS file (header blocks and data), as written and as read back.
+[[nodiscard]] std::uint64_t shellFileBytes(std::uint64_t rays) {
+  return 2880U * 4U + paddedDataBytes(k_planes * rays);
+}
+
+constexpr std::array<const char*, k_planes> k_map_names{"compton_y", "tau_e", "ksz_dt_over_t", "dispersion_measure"};
 
 // Square tangent-plane axes shared by shell files and final maps.
 [[nodiscard]] FitsImage tangentImage(const core::LightconeConfig& lc) {
@@ -248,11 +259,21 @@ void LightconeRecorder::writeManifest() const {
   writeText(manifestPath(), text.str());
 }
 
-void LightconeRecorder::reconcile(std::uint64_t step, double a) {
+void LightconeRecorder::reconcile(std::uint64_t step, double a, core::MemoryGovernor* governor) {
   const fs::path& out = m_directory;
   fs::create_directories(out);
   m_shells.clear();
+  m_superseded.clear();
+  m_complete = false;
+  m_restored_step = step;
   std::vector<LightconeShellRecord> later;
+  core::MemoryReservation read_buffer;  // one shell file at a time, for its checksum
+  if (governor != nullptr) {
+    const std::uint64_t pixels = m_config.extended.lightcone.pixels_per_side;
+    read_buffer = governor->reserve(core::MemoryClass::kDiagnostic, shellFileBytes(pixels * pixels),
+                                    "observables.lightcone_reconcile");
+    read_buffer.commit();
+  }
   std::ifstream in(manifestPath());
   if (in) {
     std::string line;
@@ -287,15 +308,48 @@ void LightconeRecorder::reconcile(std::uint64_t step, double a) {
     throw std::runtime_error("lightcone: the recorded shells do not cover the run up to the restored state (a=" +
                              std::to_string(a) + "); resume in the output directory of the original run");
   }
-  writeManifest();
-  std::error_code ignored;
-  for (const LightconeShellRecord& shell : later) fs::remove(out / shell.file, ignored);
-  // Final maps of a previous completion are stale until finalize() runs again.
+  // Nothing on disk changes here: the run may still be refused after this.
   const std::string& stem = m_config.extended.lightcone.output_stem;
-  for (const char* name : {"compton_y", "tau_e", "ksz_dt_over_t", "dispersion_measure"}) {
-    fs::remove(out / (stem + "_lightcone_" + name + ".fits"), ignored);
+  const bool at_end = later.empty() && !m_shells.empty() && sameScaleFactor(reached, m_a_observer);
+  if (fs::exists(out / (stem + "_lightcone_summary.txt"))) {  // written last: the lightcone is finished
+    if (!at_end) {
+      throw std::runtime_error("lightcone: '" + out.string() +
+                               "' holds a finished lightcone that this run would replace; move it or use another "
+                               "output directory or lightcone.output_stem");
+    }
+    m_complete = true;
+    return;
   }
-  fs::remove(out / (stem + "_lightcone_summary.txt"), ignored);
+  if (step == 0U && !later.empty()) {
+    throw std::runtime_error("lightcone: '" + out.string() +
+                             "' holds shells of an earlier run; resume that run from its checkpoint, or use another "
+                             "output directory or lightcone.output_stem");
+  }
+  for (const LightconeShellRecord& shell : later) m_superseded.push_back(shell.file);
+  if (!at_end) {  // maps without a summary are the remains of an interrupted finalize
+    for (const char* name : k_map_names) m_superseded.push_back(stem + "_lightcone_" + name + ".fits");
+  }
+}
+
+// Moves what a resumed run replaces into its own folder; nothing is deleted.
+void LightconeRecorder::setAsideSuperseded() {
+  std::vector<std::string> present;
+  for (const std::string& file : m_superseded) {
+    if (fs::exists(m_directory / file)) present.push_back(file);
+  }
+  m_superseded.clear();
+  if (present.empty()) return;
+  const fs::path root = m_directory / (m_config.extended.lightcone.output_stem + "_lightcone_superseded");
+  fs::path aside;
+  for (std::uint64_t k = 1U; aside.empty() || fs::exists(aside); ++k) {
+    aside = root / ("step" + std::to_string(m_restored_step) + "_" + std::to_string(k));
+  }
+  fs::create_directories(aside);
+  if (fs::exists(manifestPath())) fs::copy_file(manifestPath(), aside / manifestPath().filename());
+  for (const std::string& file : present) {
+    fs::create_directories((aside / file).parent_path());
+    fs::rename(m_directory / file, aside / file);
+  }
 }
 
 void LightconeRecorder::begin(const fs::path& directory, const core::SimulationState& state, std::uint64_t step,
@@ -304,7 +358,7 @@ void LightconeRecorder::begin(const fs::path& directory, const core::SimulationS
   m_config_hash = state.metadata.normalized_config_hash_hex;
   m_previous.reset();
   collectively(m_mpi, "lightcone.reconcile", [&] {
-    if (isRoot()) reconcile(step, a);
+    if (isRoot()) reconcile(step, a, governor);
   });
   m_previous = capture(state, a, governor);
 }
@@ -350,7 +404,10 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
     const std::uint64_t per_segment = sizeof(lightcone::RaySegment) +
                                       2U * (distributed() ? 5U : 2U) * sizeof(Sample);
     const std::uint64_t pieces = max_segments * (4U * (sizeof(SzSegment) + sizeof(DispersionSegment)));
-    const std::uint64_t maps = core::checkedMemoryBytesMultiply(rays, k_planes * sizeof(double), "lightcone maps");
+    // The shell's planes and, while its checksum is taken, the file just written.
+    const std::uint64_t maps = core::checkedMemoryBytesAdd(
+        core::checkedMemoryBytesMultiply(rays, k_planes * sizeof(double), "lightcone maps"), shellFileBytes(rays),
+        "lightcone maps");
     const auto bytes = [&](std::size_t b) {
       return core::checkedMemoryBytesAdd(
           core::checkedMemoryBytesMultiply(b, max_segments * per_segment, "lightcone ray batch"),
@@ -462,7 +519,8 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
           DispersionSegment d;
           d.path_proper_m = piece.path_proper_m;
           d.electron_density_m3 = piece.electron_density_m3;
-          d.redshift = m_a_observer / a - 1.0;
+          // observer frame 1 + z_obs = (1 + z)(1 + v_los / c), v_los positive receding
+          d.redshift = lightcone::observedRedshift(m_a_observer / a - 1.0, piece.radial_velocity_m_s);
           dm.push_back(d);
         }
         s = end;
@@ -506,12 +564,13 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
 
   collectively(m_mpi, "lightcone.shell_write", [&] {
     if (!isRoot()) return;
-    const std::uint64_t shell_bytes = 2880U * 4U + paddedDataBytes(k_planes * rays);
+    const std::uint64_t shell_bytes = shellFileBytes(rays);
     const std::uint64_t total = (m_shells.size() + 2U) * shell_bytes + (std::uint64_t{1} << 20U);
     if (total > static_cast<std::uint64_t>(lc.max_product_mib) << 20U) {
       throw std::runtime_error("lightcone: the shells would exceed lightcone.max_product_mib = " +
                                std::to_string(lc.max_product_mib) + " MiB");
     }
+    setAsideSuperseded();
     const std::string directory = lc.output_stem + "_lightcone_shells";
     fs::create_directories(m_directory / directory);
     LightconeShellRecord shell;
@@ -527,7 +586,7 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
     image.history.push_back("planes: 1 compton_y, 2 tau_e, 3 ksz screened inside the shell, 4 dm [m^-2]");
     image.real_keys.emplace_back("AEMITMIN", a_far);
     image.real_keys.emplace_back("AEMITMAX", a_near);
-    image.data = planes;
+    image.data = std::move(planes);
     const fs::path path = m_directory / shell.file;
     writeFitsImage(path.string(), image);
     syncPath(path);
@@ -539,18 +598,32 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
   m_previous = std::move(now);
 }
 
-bool LightconeRecorder::finalize(std::uint64_t step) {
+bool LightconeRecorder::finalize(std::uint64_t step, core::MemoryGovernor* governor) {
   m_previous.reset();  // the run is over: give the held state and its lease back
   std::uint64_t complete = 0U;
   collectively(m_mpi, "lightcone.finalize", [&] {
     if (!isRoot() || m_shells.empty() || !sameScaleFactor(m_shells.back().a_end, m_a_observer)) return;
+    if (m_complete) {  // finished by an earlier run and unchanged since
+      complete = 1U;
+      return;
+    }
     const core::LightconeConfig& lc = m_config.extended.lightcone;
     const fs::path& out = m_directory;
     const std::size_t rays = static_cast<std::size_t>(lc.pixels_per_side) * lc.pixels_per_side;
+    // The four maps, one shell's planes and the shell file read for its checksum.
+    core::MemoryReservation reservation;
+    if (governor != nullptr) {
+      reservation = governor->reserve(
+          core::MemoryClass::kDiagnostic,
+          core::checkedMemoryBytesAdd(
+              core::checkedMemoryBytesMultiply(rays, 2U * k_planes * sizeof(double), "lightcone final maps"),
+              shellFileBytes(rays), "lightcone final maps"),
+          "observables.lightcone_maps");
+      reservation.commit();
+    }
     std::array<std::vector<double>, k_planes> maps;
     for (auto& map : maps) map.assign(rays, 0.0);
     std::vector<double> planes(k_planes * rays);
-    std::vector<double> tau(rays);
     // Nearest shell first: its electrons screen everything behind it.
     for (auto shell = m_shells.rbegin(); shell != m_shells.rend(); ++shell) {
       const fs::path path = out / shell->file;
@@ -565,15 +638,14 @@ bool LightconeRecorder::finalize(std::uint64_t step) {
         maps[3][q] += planes[3U * rays + q];
       }
     }
-    const std::array<const char*, k_planes> names{"compton_y", "tau_e", "ksz_dt_over_t", "dispersion_measure"};
     const std::array<const char*, k_planes> units{"dimensionless", "dimensionless", "dimensionless", "m-2"};
     for (std::size_t m = 0; m < k_planes; ++m) {
       FitsImage image = tangentImage(lc);
       image.bunit = units[m];
       image.real_keys.emplace_back("OBSSCALE", m_a_observer);
       image.real_keys.emplace_back("AEMITMIN", m_shells.front().a_begin);
-      image.data = maps[m];
-      writeFitsImage((out / (lc.output_stem + "_lightcone_" + names[m] + ".fits")).string(), image);
+      image.data = std::move(maps[m]);
+      writeFitsImage((out / (lc.output_stem + "_lightcone_" + k_map_names[m] + ".fits")).string(), image);
     }
     const std::array<double, 3> box = core::boxSizeCode(m_config);
     const double chi_max = m_distance->comovingDistanceM(m_shells.front().a_begin) -

@@ -23,15 +23,20 @@
 // Maps (axis 1 = i, axis 2 = j)
 //   compton_y, tau_e, ksz_dt_over_t (screened by the electrons between the
 //   scatterer and the observer, across shells) and dispersion_measure [m^-2]
-//   (observer frame: n_e dl a(s) / a_obs).
+//   (observer frame: n_e dl / (1 + z_obs), 1 + z_obs = (a_obs / a(s))
+//   (1 + v_los / c), v_los the interpolated radial peculiar velocity).
 //
 // Persistence
 //   Every shell is one FITS file with four planes (y, tau, kSZ screened inside
 //   the shell, DM), listed with its SHA-256 in <stem>_lightcone_manifest.txt.
-//   record() is called only for accepted steps. On restart, begin() drops
-//   shells later than the restored step and refuses if the remaining shells do
-//   not reach the restored state. The final maps are written by finalize() once
-//   the run has reached a_obs.
+//   record() is called only for accepted steps. begin() changes nothing on
+//   disk. It refuses if the remaining shells do not reach the restored state,
+//   if a finished lightcone (one with its summary) would be replaced, or if a
+//   run starting at step 0 finds shells of an earlier run. On restart, the
+//   shells later than the restored step are moved to
+//   <stem>_lightcone_superseded/ before the first new shell is written; nothing
+//   is deleted. The final maps are written by finalize() once the run has
+//   reached a_obs.
 //
 // begin(), record() and finalize() are COLLECTIVE under MPI. Only the root
 // reads and writes files.
@@ -79,8 +84,9 @@ class LightconeRecorder {
   // One accepted step ending in `state`.
   void record(const core::SimulationState& state, std::uint64_t step, double a_begin, double a_end,
               core::MemoryGovernor* governor = nullptr);
-  // Writes the final maps if the recorded shells reach a_obs; returns whether it did.
-  bool finalize(std::uint64_t step);
+  // Writes the final maps if the recorded shells reach a_obs; returns whether
+  // the finished maps exist.
+  bool finalize(std::uint64_t step, core::MemoryGovernor* governor = nullptr);
 
   [[nodiscard]] const std::vector<LightconeShellRecord>& shells() const noexcept { return m_shells; }
 
@@ -107,7 +113,8 @@ class LightconeRecorder {
   [[nodiscard]] bool distributed() const noexcept;
   [[nodiscard]] bool isRoot() const noexcept;
   void writeManifest() const;
-  void reconcile(std::uint64_t step, double a);
+  void reconcile(std::uint64_t step, double a, core::MemoryGovernor* governor);
+  void setAsideSuperseded();
 
   const parallel::MpiContext* m_mpi = nullptr;
   core::SimulationConfig m_config;
@@ -120,7 +127,9 @@ class LightconeRecorder {
   std::string m_config_hash;
   std::optional<Snapshot> m_previous;
   std::vector<LightconeShellRecord> m_shells;  // root only
-  double m_recorded_to = 0.0;                  // all ranks
+  std::vector<std::string> m_superseded;       // root only: replaced by this run, not yet moved
+  std::uint64_t m_restored_step = 0;           // root only
+  bool m_complete = false;                     // root only: already finished on disk
 };
 
 }  // namespace cosmosim::observables

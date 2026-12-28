@@ -479,7 +479,7 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
       pending.clear();
     };
     if (m_lightcone != nullptr) {
-      static_cast<void>(m_lightcone->finalize(completed_step));
+      static_cast<void>(m_lightcone->finalize(completed_step, m_services.memory_governor));
     }
     drop(m_science_light_pending, "science_light");
     drop(m_science_heavy_pending, "science_heavy");
