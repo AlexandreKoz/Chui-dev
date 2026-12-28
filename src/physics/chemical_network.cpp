@@ -492,7 +492,10 @@ double recombinationCoolingHeIICaseB(double t) {
 double recombinationCoolingHeIIICaseB(double t) {
   t = tClamp(t);
   const double lambda = 2.0 * 631515.0 / t;
-  return 8.0 * 3.435e-30 * t * std::pow(lambda, 1.970) * std::pow(1.0 + std::pow(lambda / 2.250, 0.376), -3.720);
+  // Factor 2, not the 8 printed by Hui & Gnedin 1997: hydrogenic scaling
+  // beta_Z(T) = Z^3 beta_H(T / Z^2) gives 2 (owner decision, 2026-12-28; see
+  // docs/chemistry_rate_provenance.md).
+  return 2.0 * 3.435e-30 * t * std::pow(lambda, 1.970) * std::pow(1.0 + std::pow(lambda / 2.250, 0.376), -3.720);
 }
 double formationH2plus(double t) {
   // GP98 Table 1 H8 is published as valid for 1 <= T <= 32000 K (verified,

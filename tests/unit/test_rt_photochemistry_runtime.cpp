@@ -355,6 +355,17 @@ void testJointStiffIntervals() {
   }
 }
 
+// He++ is hydrogenic, so its case B recombination cooling follows from
+// hydrogen's: beta_Z(T) = Z^3 beta_H(T / Z^2). Hui & Gnedin 1997 print a factor
+// 8 at unscaled T, four times this; the owner chose the scaling (2026-12-28).
+// Their threshold temperatures differ from 4 x hydrogen's by 0.05%.
+void testHeIIIRecombinationCoolingIsHydrogenic() {
+  for (const double t : {5.0e3, 1.0e4, 2.0e4, 1.0e5}) {
+    const double expected = 8.0 * ph::rates::recombinationCoolingHIICaseB(t / 4.0);
+    CHUI_REQUIRE(std::abs(ph::rates::recombinationCoolingHeIIICaseB(t) / expected - 1.0) <= 2.0e-3);
+  }
+}
+
 // Single cells over wide ranges of density, ionization, temperature, photon
 // number and stage length: every one converges at the full stage length, with
 // species inside the H and He totals.
@@ -757,6 +768,7 @@ int main() {
   testJointRecombinationRetry();
   testJointStiffIntervals();
   testJointSolveManyCells();
+  testHeIIIRecombinationCoolingIsHydrogenic();
   testEnergyClosureOverManySubsteps();
   testCoupledIntervalsAndChronology(1.0);
   testCoupledIntervalsAndChronology(0.1);
