@@ -78,4 +78,17 @@ A separate gate set for `entropy_v1`, containing these tests, is required before
 
 Result (2026-12-25): gravity off and expansion off do not change the error. The worst deficit grows from 16 to 32
 to 64 cells per side (1.4e-6, 4.5e-6, 3.6e-5 of E at equal time), so the condition's stop rule applies and solver work
-waits for the owner. The finer initial conditions also add small-scale structure; a fixed-field test was not run.
+waits for the owner. The finer initial conditions also add small-scale structure.
+
+Follow-up chosen by the owner, one fixed smooth flow sampled at all three resolutions (a = 0.040003; error is
+`(u - u_exact) / E` per cell):
+
+| cells per side | 16 | 32 | 64 |
+|---|---|---|---|
+| rms error | 5.9e-9 | 4.5e-9 | 1.9e-9 |
+| worst deficit in one cell | 2.2e-7 | 2.6e-7 | 6.0e-7 |
+| `u` range (exact about 0.1218) | 0.1215 to 0.1222 | 0.1217 to 0.1218 | 0.1217 to 0.1218 |
+
+The typical error and the spread of `u` fall with resolution. The worst single cell does not: it stays below 1e-6
+and rises. It is about 60 times smaller than with the cosmological initial conditions at 64. No cell was rejected.
+The owner has not yet said whether this settles condition 1.
