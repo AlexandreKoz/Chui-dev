@@ -9,6 +9,10 @@
 //   e2 = n x e1 and t = tan(field_of_view / 2), pixel (i, j) looks along
 //   n + t (2 (i + 1/2) / N - 1) e1 + t (2 (j + 1/2) / N - 1) e2, normalized.
 //   The periodic box is tiled with a fixed orientation: structures repeat.
+//   With lightcone.pixelization=healpix_ring the rays go to the centres of all
+//   12 nside^2 HEALPix pixels (RING ordering, box axes: theta from +z, phi from
+//   +x), and the final maps are HEALPix binary tables. A pixel holds the value
+//   along its centre ray, not an average over its area.
 //
 // Shells and time interpolation
 //   A step accepted from a0 to a1 owns the comoving radii between
@@ -20,7 +24,7 @@
 //   Gauss quadrature, so a regrid or migration between the states is exact in
 //   geometry.
 //
-// Maps (axis 1 = i, axis 2 = j)
+// Maps (axis 1 = i, axis 2 = j; one axis of HEALPix pixels for healpix_ring)
 //   compton_y, tau_e, ksz_dt_over_t (screened by the electrons between the
 //   scatterer and the observer, across shells) and dispersion_measure [m^-2]
 //   (observer frame: n_e dl / (1 + z_obs), 1 + z_obs = (a_obs / a(s))

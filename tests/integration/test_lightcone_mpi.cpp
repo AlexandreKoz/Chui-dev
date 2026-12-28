@@ -8,7 +8,8 @@
 // accepted step records one shell, a rejected and retried step records once,
 // and a restarted run reproduces the maps of an unbroken one. The same holds
 // with MHD. Resume cases: shells set aside by an interrupted older resume come
-// back, and a finished summary is checked against its maps.
+// back, and a finished summary is checked against its maps. HEALPix cases cover
+// the full-sky pixelization.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -172,18 +173,23 @@ core::SimulationConfig makeConfig(double a_begin) {
   return config;
 }
 
-std::vector<double> fitsValues(const fs::path& path) {
+std::vector<double> fitsValues(const fs::path& path, std::size_t count = k_pixels * k_pixels) {
   std::ifstream in(path, std::ios::binary);
   const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   std::size_t data = 0;
+  bool empty_array = false;
   for (std::size_t card = 0; card + 80U <= bytes.size(); card += 80U) {
+    empty_array = empty_array || bytes.compare(card, 30, "NAXIS   =                    0") == 0;
     if (bytes.compare(card, 8, "END     ") == 0) {
       data = (card / 2880U + 1U) * 2880U;
-      break;
+      if (!empty_array) break;
+      empty_array = false;  // the data belong to the table header that follows
+      card = data - 80U;
+      data = 0;
     }
   }
   if (data == 0U) return {};
-  std::vector<double> values(k_pixels * k_pixels);
+  std::vector<double> values(count);
   obs::readFitsDoubles(path.string(), data, 0U, values);
   return values;
 }
@@ -203,16 +209,18 @@ std::map<std::string, std::string> lightconeFiles(const fs::path& directory) {
 
 const std::array<const char*, 4> k_maps{"compton_y", "tau_e", "ksz_dt_over_t", "dispersion_measure"};
 
-std::array<std::vector<double>, 4> readMaps(const fs::path& directory) {
+std::array<std::vector<double>, 4> readMaps(const fs::path& directory, std::size_t count = k_pixels * k_pixels) {
   std::array<std::vector<double>, 4> maps;
-  for (std::size_t m = 0; m < 4U; ++m) maps[m] = fitsValues(directory / (std::string("lightcone_lightcone_") + k_maps[m] + ".fits"));
+  for (std::size_t m = 0; m < 4U; ++m) maps[m] = fitsValues(directory / (std::string("lightcone_lightcone_") + k_maps[m] + ".fits"), count);
   return maps;
 }
 
-void compareMaps(const fs::path& a, const fs::path& b, double tolerance, const std::string& what) {
-  const auto x = readMaps(a);
-  const auto y = readMaps(b);
+void compareMaps(const fs::path& a, const fs::path& b, double tolerance, const std::string& what,
+                 std::size_t count = k_pixels * k_pixels, bool compare_ksz = true) {
+  const auto x = readMaps(a, count);
+  const auto y = readMaps(b, count);
   for (std::size_t m = 0; m < 4U; ++m) {
+    if (m == 2U && !compare_ksz) continue;
     require(!x[m].empty() && x[m].size() == y[m].size(), what + ": both wrote " + k_maps[m]);
     if (x[m].size() != y[m].size()) continue;
     double scale = 0.0;
@@ -275,8 +283,9 @@ Analytic analytic(const core::SimulationConfig& config) {
   return out;
 }
 
-void requireUniform(const std::vector<double>& map, double expected, double tolerance, const std::string& what) {
-  require(map.size() == k_pixels * k_pixels, what + ": written");
+void requireUniform(const std::vector<double>& map, double expected, double tolerance, const std::string& what,
+                    std::size_t count = k_pixels * k_pixels) {
+  require(map.size() == count, what + ": written");
   for (const double v : map) {
     if (!(std::abs(v - expected) <= tolerance * std::abs(expected))) {
       std::ostringstream text;
@@ -601,6 +610,65 @@ void recorderCases(const par::MpiContext& mpi, const fs::path& base) {
   }
 }
 
+// HEALPix full sky: every pixel of a uniform gas has the analytic column, the
+// kSZ follows each pixel centre, and ranks, regrid and restart do not matter.
+void healpixCases(const par::MpiContext& mpi, const fs::path& base) {
+  const int rank = g_rank;
+  const int size = std::max(1, mpi.worldSize());
+  const double a0 = 0.8;
+  const std::vector<double> steps{a0, 0.83, 0.88, 0.9, 0.96, 1.0};
+  constexpr std::uint32_t nside = 3U;
+  constexpr std::size_t pixels = 12U * nside * nside;
+  auto config = makeConfig(a0);
+  const Analytic exact = analytic(config);
+  auto& lc = config.extended.lightcone;
+  lc.pixelization = core::LightconePixelizationConfig::kHealpixRing;
+  lc.healpix_nside = nside;
+  lc.pixels_per_side = 0U;
+  lc.field_of_view_deg = lc.axis_theta_deg = lc.axis_phi_deg = 0.0;
+
+  const double me_c2 = k::k_electron_mass_si * k::k_speed_of_light_si * k::k_speed_of_light_si;
+  const double tau = k::k_thomson_cross_section_si * exact.column(a0);
+  const GasAt moving = [](double) {
+    Gas gas;
+    gas.velocity = [](const auto&) { return std::array<double, 3>{300.0, -100.0, 200.0}; };
+    return gas;
+  };
+  const fs::path uniform = base / "uniform";
+  obs::LightconeRecorder recorder(config, &mpi);
+  record(recorder, uniform, steps, moving, {size, true, true}, rank, 0U, steps.size() - 1U);
+  if (rank == 0) {
+    const auto maps = readMaps(uniform, pixels);
+    requireUniform(maps[0], tau * k::k_boltzmann_si * 1.0e6 / me_c2, 1.0e-7, "healpix y", pixels);
+    requireUniform(maps[1], tau, 1.0e-7, "healpix tau", pixels);
+    const auto units =
+        core::makeUnitSystem(config.units.length_unit, config.units.mass_unit, config.units.velocity_unit);
+    for (std::size_t p = 0; p < maps[2].size(); ++p) {
+      const auto d = cosmosim::lightcone::healpixRingPixelDirection(nside, p);
+      const double v_r = (300.0 * d[0] - 100.0 * d[1] + 200.0 * d[2]) * units.velocity_si_per_code;
+      const double expected = -v_r / k::k_speed_of_light_si * (-std::expm1(-tau));
+      require(std::abs(maps[2][p] - expected) <= 1.0e-7 * std::abs(expected),
+              "healpix kSZ of pixel " + std::to_string(p));
+    }
+  }
+
+  const GasAt evolving = [](double a) {
+    Gas gas;
+    gas.density_factor = [a](const auto& x) { return 1.0 + 0.5 * a * std::sin(6.0 * x[0]) * std::cos(5.0 * x[1]); };
+    gas.temperature_k = [a](const auto& x) { return 1.0e6 * a * (1.5 + std::sin(7.0 * x[2])); };
+    return gas;
+  };
+  const fs::path reference = base / "reference";
+  if (rank == 0) {
+    obs::LightconeRecorder single(config);
+    record(single, reference, steps, evolving, {1, false, true}, 0, 0U, steps.size() - 1U);
+  }
+  const fs::path distributed = base / "distributed";
+  obs::LightconeRecorder many(config, &mpi);
+  record(many, distributed, steps, evolving, {size, true, true}, rank, 0U, steps.size() - 1U);
+  if (rank == 0) compareMaps(reference, distributed, 1.0e-10, "healpix across ranks", pixels);
+}
+
 // ------------------------------------------------------- production workflow
 
 constexpr double k_a_begin = 0.5;
@@ -843,6 +911,77 @@ void workflowCases(const par::MpiContext& mpi, const fs::path& base) {
   }
 }
 
+// The full-sky lightcone reached from a parameter file: restart and the
+// finished-summary check, and the keys that would have no effect are refused.
+void healpixWorkflowCases(const par::MpiContext& mpi, const fs::path& base) {
+  const int size = std::max(1, mpi.worldSize());
+  const core::SimulationState initial = workflowState(size);
+  constexpr std::size_t pixels = 48U;
+  const std::string tangent =
+      "pixels_per_side = 5\nfield_of_view_deg = 30\naxis_theta_deg = 40\naxis_phi_deg = 15\n";
+  const auto healpixDeck = [&](const std::string& keys) {
+    std::string text = deck("run", size, 1);
+    const std::size_t at = text.find(tangent);
+    require(at != std::string::npos, "the tangent-plane keys are in the deck");
+    if (at != std::string::npos) text.replace(at, tangent.size(), keys);
+    return text;
+  };
+  const std::string keys = "pixelization = healpix_ring\nhealpix_nside = 2\n";
+  for (const auto& [bad, message] : std::vector<std::pair<std::string, std::string>>{
+           {"pixelization = healpix_ring\n", "healpix_nside in [1, 1024]"},
+           {"pixelization = healpix_ring\nhealpix_nside = 2048\n", "healpix_nside in [1, 1024]"},
+           {keys + "pixels_per_side = 5\n", "would have no effect"},
+           {tangent + "healpix_nside = 2\n", "has no effect without"}}) {
+    std::string what = "accepted";
+    try {
+      (void)core::loadFrozenConfigFromString(healpixDeck(bad), "healpix_refused");
+    } catch (const std::exception& error) {
+      what = error.what();
+    }
+    require(what.find(message) != std::string::npos, "refusal '" + message + "', got: " + what);
+  }
+
+  const auto frozen = core::loadFrozenConfigFromString(healpixDeck(keys), "lightcone_healpix");
+  require(frozen.normalized_text.find("pixelization = healpix_ring") != std::string::npos,
+          "the normalized dump records the pixelization");
+  require(core::loadFrozenConfigFromString(deck("run", size, 1), "tangent").normalized_text.find("healpix") ==
+              std::string::npos,
+          "a tangent-plane dump, and so its hash, is unchanged");
+  const double dt = 0.25 * (frozen.config.numerics.t_code_end - frozen.config.numerics.t_code_begin);
+  const wf::ReferenceWorkflowRunner runner(frozen);
+  const auto whole = runner.run(base / "whole", {.dt_time_code = dt, .write_outputs = true,
+                                                 .initial_state_override = &initial});
+  const auto first = runner.run(base / "resumed", {.dt_time_code = dt, .write_outputs = true,
+                                                   .initial_state_override = &initial, .max_steps_override = 2U});
+  const auto checkpoint = cosmosim::io::readRestartCheckpointHdf5(first.restart_path);
+  const auto second = runner.run(base / "resumed", {.dt_time_code = dt, .write_outputs = true,
+                                                    .restart_state_override = &checkpoint});
+  if (g_rank == 0) {
+    requireOneShellPerStep(readManifest(base / "whole" / "run"), whole.completed_steps, "healpix");
+    require(first.completed_steps + second.completed_steps == whole.completed_steps, "healpix resumed to the end");
+    const auto maps = readMaps(base / "whole" / "run", pixels);
+    require(maps[0].size() == pixels, "healpix maps written");
+    for (std::size_t i = 0; i < maps[0].size(); ++i) {
+      require(maps[0][i] > 0.0 && maps[1][i] > 0.0 && maps[3][i] > 0.0, "healpix maps are positive");
+    }
+    compareMaps(base / "whole" / "run", base / "resumed" / "run", 1.0e-12, "healpix resumed against unbroken",
+                pixels);
+  }
+
+  // The summary check covers the HEALPix tables too.
+  const fs::path dir = base / "whole" / "run";
+  const auto before = lightconeFiles(dir);
+  if (g_rank == 0) fs::remove(dir / "lightcone_lightcone_tau_e.fits");
+  (void)mpi.allreduceSumUint64(0U);
+  const auto end = cosmosim::io::readRestartCheckpointHdf5(whole.restart_path);
+  (void)runner.run(base / "whole", {.dt_time_code = dt, .write_outputs = false, .restart_state_override = &end});
+  if (g_rank == 0) {
+    auto after = lightconeFiles(dir);
+    require(after["lightcone_lightcone_tau_e.fits"] == before.at("lightcone_lightcone_tau_e.fits"),
+            "a missing HEALPix map is rebuilt");
+  }
+}
+
 // A uniform seed field along x, comoving.
 std::string mhdSections(double b_x) {
   std::ostringstream s;
@@ -904,6 +1043,13 @@ void mhdWorkflowCases(const par::MpiContext& mpi, const fs::path& base) {
 
   // Uniform gas at rest: a uniform field exerts no force, so the maps cannot
   // depend on its strength unless magnetic energy leaked into the temperature.
+  // The strong field's energy, B^2/(2a), is about a tenth of the thermal
+  // energy rho u = 9e11 (code units): a leak of one part in 1e7 of it would
+  // show. It is not larger because the MHD step evolves total energy with a
+  // second-order scheme, so the temperature carries a truncation error of about
+  // (da/a)^3 / 2 = 5e-10 per step times the ratio of the two energies.
+  constexpr double k_strong_b = 3.0e5;
+  static_assert(0.5 * k_strong_b * k_strong_b / k_a_begin > 0.05 * 6.0e9 * 150.0);
   core::SimulationState rest = initial;
   for (std::size_t row = 0; row < rest.cells.size(); ++row) {
     const double mass = 6.0e9 * 0.125;  // 0.5 Mpc cells
@@ -913,14 +1059,25 @@ void mhdWorkflowCases(const par::MpiContext& mpi, const fs::path& base) {
     rest.gas_cells.velocity_y_peculiar[row] = 0.0;
     rest.gas_cells.pressure_code[row] = (2.0 / 3.0) * 6.0e9 * 150.0;
   }
-  for (const auto& [name, b_x] : {std::pair<const char*, double>{"rest_weak", 1.0e-8}, {"rest_strong", 1.0}}) {
+  for (const auto& [name, b_x] : {std::pair<const char*, double>{"rest_weak", 1.0e-8}, {"rest_unit", 1.0}, {"rest_strong", k_strong_b}}) {
     (void)wf::ReferenceWorkflowRunner(
         core::loadFrozenConfigFromString(deck("run", size, 1, mhdSections(b_x)), name))
         .run(base / name, options(rest));
   }
   if (g_rank == 0) {
+    // All four maps, between two fields far below the thermal energy.
+    compareMaps(base / "rest_weak" / "run", base / "rest_unit" / "run", 1.0e-9,
+                "MHD: maps independent of a weak force-free field");
     compareMaps(base / "rest_weak" / "run", base / "rest_strong" / "run", 1.0e-9,
-                "MHD: maps independent of a force-free field");
+                "MHD: maps independent of a force-free field", k_pixels * k_pixels, false);
+    // kSZ is zero for gas at rest; what is left is round-off, so it is bounded
+    // against the optical depth (v/c < 1e-15) and not compared with itself.
+    for (const char* name : {"rest_weak", "rest_strong"}) {
+      const auto maps = readMaps(base / name / "run");
+      for (std::size_t i = 0; i < maps[2].size() && i < maps[1].size(); ++i) {
+        require(std::abs(maps[2][i]) <= 1.0e-15 * maps[1][i], std::string(name) + ": gas at rest has no kSZ");
+      }
+    }
   }
 }
 
@@ -944,6 +1101,8 @@ int main(int argc, char** argv) {
       recorderCases(mpi, base / "recorder");
       workflowCases(mpi, base / "workflow");
       mhdWorkflowCases(mpi, base / "mhd");
+      healpixCases(mpi, base / "healpix");
+      healpixWorkflowCases(mpi, base / "healpix_workflow");
     } catch (const std::exception& error) {
       std::cerr << "rank " << g_rank << " FAILED: " << error.what() << std::endl;
 #if COSMOSIM_ENABLE_MPI

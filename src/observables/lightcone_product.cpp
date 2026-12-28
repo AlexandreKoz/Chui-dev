@@ -194,9 +194,32 @@ constexpr std::array<const char*, k_planes> k_map_names{"compton_y", "tau_e", "k
   return true;
 }
 
-// Square tangent-plane axes shared by shell files and final maps.
-[[nodiscard]] FitsImage tangentImage(const core::LightconeConfig& lc) {
+[[nodiscard]] bool isHealpix(const core::LightconeConfig& lc) {
+  return lc.pixelization == core::LightconePixelizationConfig::kHealpixRing;
+}
+
+[[nodiscard]] std::uint64_t rayCount(const core::LightconeConfig& lc) {
+  const std::uint64_t side = isHealpix(lc) ? lc.healpix_nside : lc.pixels_per_side;
+  return (isHealpix(lc) ? 12U : 1U) * side * side;
+}
+
+// Pixel axes shared by shell files and final maps.
+[[nodiscard]] FitsImage pixelImage(const core::LightconeConfig& lc) {
   FitsImage image;
+  if (isHealpix(lc)) {
+    FitsAxis axis;
+    axis.length = rayCount(lc);
+    axis.ctype = "HPXPIX";
+    image.axes.push_back(axis);
+    image.string_keys.emplace_back("PIXTYPE", "HEALPIX");
+    image.string_keys.emplace_back("ORDERING", "RING");
+    image.history.push_back("EXP-S03-b lightcone (NOT_QUALIFIED): radial rays to HEALPix pixel centres of the box "
+                            "frame, periodic box tiled with fixed orientation, fields linear in a between "
+                            "accepted states");
+    image.history.push_back("nside=" + std::to_string(lc.healpix_nside) +
+                            ";max_redshift=" + std::to_string(lc.max_redshift));
+    return image;
+  }
   const double t = std::tan(0.5 * lc.field_of_view_deg * k::k_pi / 180.0);
   const std::size_t n = lc.pixels_per_side;
   for (const char* name : {"TAN_E1", "TAN_E2"}) {
@@ -214,6 +237,70 @@ constexpr std::array<const char*, k_planes> k_map_names{"compton_y", "tau_e", "k
                           std::to_string(lc.axis_phi_deg) + ";field_of_view_deg=" +
                           std::to_string(lc.field_of_view_deg) + ";max_redshift=" + std::to_string(lc.max_redshift));
   return image;
+}
+
+[[nodiscard]] std::string fitsCard(const std::string& key, const std::string& value) {
+  std::string card = key;
+  card.resize(8U, ' ');
+  if (key != "END") card += "= " + value;
+  card.resize(80U, ' ');
+  return card;
+}
+
+// A full-sky map in the HEALPix FITS convention (empty primary array, then a
+// binary table with one double column), as HEALPix readers expect it.
+void writeHealpixMap(const fs::path& path, const std::string& name, const FitsImage& image, std::uint32_t nside) {
+  const auto number = [](std::uint64_t v) {
+    const std::string text = std::to_string(v);
+    return std::string(20U - std::min<std::size_t>(20U, text.size()), ' ') + text;
+  };
+  const auto text = [](const std::string& v) {
+    std::string quoted = v;
+    if (quoted.size() < 8U) quoted.resize(8U, ' ');
+    return "'" + quoted + "'";
+  };
+  const auto real = [](double v) {
+    std::ostringstream out;
+    out.precision(13);
+    out << std::scientific << std::uppercase << v;
+    return std::string(20U - std::min<std::size_t>(20U, out.str().size()), ' ') + out.str();
+  };
+  const auto block = [](std::string header) {
+    header += fitsCard("END", "");
+    header.resize((header.size() + 2879U) / 2880U * 2880U, ' ');
+    return header;
+  };
+  const std::uint64_t pixels = image.data.size();
+  const std::string primary = block(fitsCard("SIMPLE", std::string(19U, ' ') + "T") + fitsCard("BITPIX", number(8U)) +
+                                    fitsCard("NAXIS", number(0U)) + fitsCard("EXTEND", std::string(19U, ' ') + "T"));
+  std::string table = fitsCard("XTENSION", text("BINTABLE")) + fitsCard("BITPIX", number(8U)) +
+                      fitsCard("NAXIS", number(2U)) + fitsCard("NAXIS1", number(sizeof(double))) +
+                      fitsCard("NAXIS2", number(pixels)) + fitsCard("PCOUNT", number(0U)) +
+                      fitsCard("GCOUNT", number(1U)) + fitsCard("TFIELDS", number(1U)) +
+                      fitsCard("TTYPE1", text(name)) + fitsCard("TFORM1", text("1D")) +
+                      fitsCard("TUNIT1", text(image.bunit)) + fitsCard("PIXTYPE", text("HEALPIX")) +
+                      fitsCard("ORDERING", text("RING")) + fitsCard("NSIDE", number(nside)) +
+                      fitsCard("INDXSCHM", text("IMPLICIT")) + fitsCard("FIRSTPIX", number(0U)) +
+                      fitsCard("LASTPIX", number(pixels - 1U)) + fitsCard("OBJECT", text("FULLSKY"));
+  for (const auto& [key, value] : image.real_keys) table += fitsCard(key, real(value));
+  const fs::path partial = path.string() + ".partial";
+  {
+    std::ofstream out(partial, std::ios::binary | std::ios::trunc);
+    const std::string header = primary + block(std::move(table));
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    for (const double value : image.data) {
+      std::uint64_t bits = 0;
+      std::memcpy(&bits, &value, sizeof(bits));
+      char bytes[8];
+      for (std::size_t b = 0; b < 8U; ++b) bytes[b] = static_cast<char>((bits >> (56U - 8U * b)) & 0xFFU);
+      out.write(bytes, 8);
+    }
+    const std::string padding(static_cast<std::size_t>(paddedDataBytes(pixels) - pixels * sizeof(double)), '\0');
+    out.write(padding.data(), static_cast<std::streamsize>(padding.size()));
+    out.flush();
+    if (!out) throw std::runtime_error("lightcone: cannot write '" + path.string() + "'");
+  }
+  fs::rename(partial, path);
 }
 
 }  // namespace
@@ -344,10 +431,10 @@ void LightconeRecorder::reconcile(std::uint64_t step, double a, core::MemoryGove
   m_restore.clear();
   m_complete = false;
   m_restored_step = step;
-  const std::uint64_t pixels = m_config.extended.lightcone.pixels_per_side;
+  const std::uint64_t rays = rayCount(m_config.extended.lightcone);
   core::MemoryReservation read_buffer;  // one shell or map file at a time, for its checksum
   if (governor != nullptr) {
-    read_buffer = governor->reserve(core::MemoryClass::kDiagnostic, shellFileBytes(pixels * pixels),
+    read_buffer = governor->reserve(core::MemoryClass::kDiagnostic, shellFileBytes(rays),
                                     "observables.lightcone_reconcile");
     read_buffer.commit();
   }
@@ -385,7 +472,7 @@ void LightconeRecorder::reconcile(std::uint64_t step, double a, core::MemoryGove
                                "' holds a finished lightcone that this run would replace; move it or use another "
                                "output directory or lightcone.output_stem");
     }
-    m_complete = summaryMatchesMaps(out, stem, m_config_hash, m_shells.size(), pixels * pixels);
+    m_complete = summaryMatchesMaps(out, stem, m_config_hash, m_shells.size(), rays);
     if (m_complete) return;
     m_superseded.push_back(stem + "_lightcone_summary.txt");  // rebuilt from the shells
   }
@@ -527,8 +614,8 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
   const double s_near = std::max(0.0, (m_distance->comovingDistanceM(a_near) - chi_observer) / length_m);
   const double s_far = (m_distance->comovingDistanceM(a_far) - chi_observer) / length_m;
   const double length = s_far - s_near;
-  const std::size_t n = lc.pixels_per_side;
-  const std::size_t rays = n * n;
+  const std::size_t n = lc.pixels_per_side;  // tangent-plane field only
+  const auto rays = static_cast<std::size_t>(rayCount(lc));
 
   const double finest = std::min(before.finest_width, now.finest_width);
   const double crossings = std::ceil(2.0 * length / finest) + 16.0;
@@ -572,6 +659,7 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
                                  centre[0] * e1[1] - centre[1] * e1[0]};
   const double half = std::tan(0.5 * lc.field_of_view_deg * k::k_pi / 180.0);
   const auto direction = [&](std::size_t ray) {
+    if (isHealpix(lc)) return lightcone::healpixRingPixelDirection(lc.healpix_nside, ray);
     const double u = half * (2.0 * (static_cast<double>(ray % n) + 0.5) / static_cast<double>(n) - 1.0);
     const double v = half * (2.0 * (static_cast<double>(ray / n) + 0.5) / static_cast<double>(n) - 1.0);
     std::array<double, 3> d{};
@@ -722,7 +810,7 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
     shell.a_begin = a_far;
     shell.a_end = a_end;
     shell.file = directory + "/shell_step" + std::to_string(step) + ".fits";
-    FitsImage image = tangentImage(lc);
+    FitsImage image = pixelImage(lc);
     FitsAxis plane;
     plane.length = k_planes;
     plane.ctype = "PLANE";
@@ -754,7 +842,7 @@ bool LightconeRecorder::finalize(std::uint64_t step, core::MemoryGovernor* gover
     applyPending();
     const core::LightconeConfig& lc = m_config.extended.lightcone;
     const fs::path& out = m_directory;
-    const std::size_t rays = static_cast<std::size_t>(lc.pixels_per_side) * lc.pixels_per_side;
+    const auto rays = static_cast<std::size_t>(rayCount(lc));
     // The four maps, one shell's planes and the shell file read for its checksum.
     core::MemoryReservation reservation;
     if (governor != nullptr) {
@@ -786,13 +874,17 @@ bool LightconeRecorder::finalize(std::uint64_t step, core::MemoryGovernor* gover
     const std::array<const char*, k_planes> units{"dimensionless", "dimensionless", "dimensionless", "m-2"};
     std::string map_rows;
     for (std::size_t m = 0; m < k_planes; ++m) {
-      FitsImage image = tangentImage(lc);
+      FitsImage image = pixelImage(lc);
       image.bunit = units[m];
       image.real_keys.emplace_back("OBSSCALE", m_a_observer);
       image.real_keys.emplace_back("AEMITMIN", m_shells.front().a_begin);
       image.data = std::move(maps[m]);
       const std::string file = lc.output_stem + "_lightcone_" + k_map_names[m] + ".fits";
-      writeFitsImage((out / file).string(), image);
+      if (isHealpix(lc)) {
+        writeHealpixMap(out / file, k_map_names[m], image, lc.healpix_nside);
+      } else {
+        writeFitsImage((out / file).string(), image);
+      }
       syncPath(out / file);
       map_rows += "map = " + fileSha256(out / file) + ' ' + file + '\n';
     }
@@ -810,7 +902,9 @@ bool LightconeRecorder::finalize(std::uint64_t step, core::MemoryGovernor* gover
             << "\nreplicas_along_ray = " << replication.replicas_along_ray
             << "\nrepeated_structures = " << (replication.repeated_structures ? "true" : "false")
             << "\nmissing_mode_k_max_per_m = " << replication.missing_mode_k_max_per_m
-            << "\nreplication_strategy = " << replication.strategy << '\n'
+            << "\nreplication_strategy = " << replication.strategy << '\n';
+    if (isHealpix(lc)) summary << "pixelization = healpix_ring\nnside = " << lc.healpix_nside << '\n';
+    summary
             << map_rows;
     writeText(out / (lc.output_stem + "_lightcone_summary.txt"), summary.str());
     complete = 1U;

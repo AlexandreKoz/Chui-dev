@@ -97,6 +97,15 @@ H⁺/e⁻ pair (1e-10 per H, binding energy debited from the thermal energy): ev
 collisional channel is ∝ n_e, so neutral gas could otherwise never ionize. Metal electrons enter the
 detailed network only through C⁺; other donors are omitted and named.
 
+**Initial electrons (order A18, owner decision of 2026-12-28).** A fresh
+composition in `cosmo_cube` and `zoom_in` runs starts with
+x_e = 1.2e-5 √Ω_m / (h Ω_b) free electrons per H nucleus, all as H⁺ with
+helium neutral (about 2.0e-4 for Ω_m = 0.315, h = 0.674, Ω_b = 0.049). The
+formula is Peebles (1993) as quoted in Abel, Stebbins, Anninos & Norman (1997,
+arXiv:astro-ph/9706262, page 4, above their eq. 5); Peebles was not read.
+It does not depend on the starting redshift. Other modes start neutral. A
+composition restored from a checkpoint is never re-seeded.
+
 ### Case B set for transported radiation (order C5, owner decision of 2026-12-28)
 
 Read from Hui & Gnedin 1997 (MNRAS 292, 27; arXiv:astro-ph/9612232), appendix A.
@@ -181,7 +190,7 @@ carbon as C⁺. CO line self-shielding is omitted.
 | C04 | H₂ rovibrational. Λ = Λ_LTE/(1 + n_cr/n_H) with n_cr/n_H = Λ_LTE/Λ(n→0). Λ_LTE (HM79): rot 9.5e-22 T₃^3.76/(1 + 0.12 T₃^2.1) e^{−(0.13/T₃)³} + 3e-24 e^{−0.51/T₃}; vib 6.7e-19 e^{−5.86/T₃} + 1.6e-18 e^{−11.7/T₃}. lg Λ(n→0) = −103.0 + 97.59 lg T − 48.05 lg²T + 10.80 lg³T − 0.9032 lg⁴T, valid 10–1e4 K (clamped). | GP98 eqs. A5–A7 primary. HM79 term secondary (KROME eq. 10; the PDF prints "1.6×10^18", an evident sign typo for 1.6e-18). |
 | C05 | H₂ formation heating 4.48 eV × n/(n + n_cr), plus dissociation debits (R15, R16) | constants + C04, secondary |
 | C06 | 0.4 eV per H₂ photodissociation | Black & Dalgarno 1977, **unverified** |
-| C10 | C⁺ 158 µm: A = 2.4e-6 s⁻¹, ΔE = 91.2 K, g_u/g_l = 2, γ_H = 8e-10 T₂^0.07, γ_e = 2.8e-7 T₂^−½. O I 63 µm: A = 8.9e-5, ΔE = 227.7 K, g_u/g_l = 3/5, γ_H = 9.2e-11 T₂^0.67. Two-level, collisions with H (+e for C⁺). | HM89 via KROME Table B, secondary. O I 145 µm and the electron/H₂ colliders are omitted. |
+| C10 | C⁺ 158 µm: A = 2.4e-6 s⁻¹, ΔE = 91.2 K, g_u/g_l = 2, γ_H = 8e-10 T₂^0.07, γ_e = 2.8e-7 T₂^−½. O I 63 µm: A = 8.9e-5, ΔE = 227.7 K, g_u/g_l = 3/5, γ_H = 9.2e-11 T₂^0.67. Two-level, collisions with H (+e for C⁺). | HM89 via KROME Table B, secondary. O I 145 µm and the electron/H₂ colliders are omitted. In cosmological modes the CMB adds absorption g_u/g_l A n_γ and stimulated emission A n_γ, n_γ = 1/(e^{ΔE/kT_CMB} − 1), so the net cooling is zero at T_CMB and negative below it (order A18). The C II and O I losses of the metal-ion ladder datasets and of element tables do not get this term. |
 | C11 | Photoelectric heating: 1.3e-24 ε G₀ n_H (D/D_MW), with ε = 4.9e-2/[1 + 4e-3 ψ^0.73] + 3.7e-2 (T/1e4)^0.7/[1 + 2e-4 ψ] and ψ = G₀T^½/(n_e φ_PAH) | Wolfire et al. 2003 eqs. 23–24, primary. Grain recombination cooling (eq. 25) is omitted. |
 
 ## 3. Independent reference values

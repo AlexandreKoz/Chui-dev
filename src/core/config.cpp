@@ -1810,14 +1810,14 @@ struct ConfigKeySpec {
       {"physics.sf_temperature_safety_ceiling_k", "0.0"},
       {"physics.sf_stochastic_spawning", "true"},
       {"physics.sf_random_seed", "123456789"},
-      {"physics.sf_effective_parameter_set", "chui_sh03_tng_like_v1"},
+      {"physics.sf_effective_parameter_set", "chui_sh03_tng_like_v2"},
       {"physics.sf_effective_n_h_threshold", "0.13"},
       {"physics.sf_effective_min_baryon_overdensity", "0.0"},
-      {"physics.sf_effective_t_star_at_threshold", "2.2 Gyr"},
+      {"physics.sf_effective_t_star_at_threshold", "2.1 Gyr"},
       {"physics.sf_effective_evaporation_factor_at_threshold", "1000.0"},
       {"physics.sf_effective_evaporation_density_exponent", "-0.8"},
       {"physics.sf_effective_cold_phase_temperature", "1000.0"},
-      {"physics.sf_effective_supernova_specific_energy_code", "1.0e5"},
+      {"physics.sf_effective_supernova_specific_energy_code", "1.81e6"},
       {"physics.sf_effective_massive_star_fraction", "0.1"},
       {"physics.sf_effective_q_eos", "0.3"},
       {"physics.sf_effective_isothermal_temperature", "1.0e4"},
@@ -5635,7 +5635,7 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "physics.sf_random_seed", "123456789"),
       "physics.sf_random_seed");
   frozen.config.physics.sf_effective_parameter_set = requireString(
-      entries, consumed, "physics.sf_effective_parameter_set", "chui_sh03_tng_like_v1");
+      entries, consumed, "physics.sf_effective_parameter_set", "chui_sh03_tng_like_v2");
   frozen.config.physics.sf_effective_n_h_threshold_cgs = parseNumberDensityCgs(
       requireString(entries, consumed, "physics.sf_effective_n_h_threshold", "0.13 cm^-3"),
       "physics.sf_effective_n_h_threshold");
@@ -5643,7 +5643,7 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "physics.sf_effective_min_baryon_overdensity", "0.0"),
       "physics.sf_effective_min_baryon_overdensity");
   frozen.config.physics.sf_effective_t_star_at_threshold_code = parseTimeCode(
-      requireString(entries, consumed, "physics.sf_effective_t_star_at_threshold", "2.2 Gyr"),
+      requireString(entries, consumed, "physics.sf_effective_t_star_at_threshold", "2.1 Gyr"),
       frozen.config.units, "physics.sf_effective_t_star_at_threshold");
   frozen.config.physics.sf_effective_evaporation_factor_at_threshold = parseFloating(
       requireString(entries, consumed, "physics.sf_effective_evaporation_factor_at_threshold", "1000.0"),
@@ -5655,7 +5655,7 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "physics.sf_effective_cold_phase_temperature", "1000 K"),
       "physics.sf_effective_cold_phase_temperature");
   frozen.config.physics.sf_effective_supernova_specific_energy_code = parseSpecificEnergyCode(
-      requireString(entries, consumed, "physics.sf_effective_supernova_specific_energy_code", "1.0e5 code"),
+      requireString(entries, consumed, "physics.sf_effective_supernova_specific_energy_code", "1.81e6 code"),
       frozen.config.units, "physics.sf_effective_supernova_specific_energy_code");
   frozen.config.physics.sf_effective_massive_star_fraction = parseFloating(
       requireString(entries, consumed, "physics.sf_effective_massive_star_fraction", "0.1"),

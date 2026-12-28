@@ -1678,3 +1678,16 @@ Interface change (additive): `mhd::MhdLevelAdvanceOptions::particle_closure_inve
 `thermochemistry.cpp` into `physics/equilibrium_particle_closure.hpp` with identical arithmetic. No config, restart or
 snapshot schema changes.
 
+## 2026-12-28 — Effective multiphase ISM parameters and hot-phase cooling (A13)
+
+Decision (owner): use the Springel & Hernquist (2003) supernova energy (1.81e6 (km/s)^2) and star formation time
+(2.1 Gyr), keep `q_EOS = 0.3` and the fixed 0.13 cm^-3 threshold, and cool the hot phase with CHUI's primordial H and
+He rates in collisional ionization equilibrium with no UV background. Rejected for now: TNG parameters (values not
+verified) and the eq. 23 threshold (0.069 or 0.35 cm^-3 with these rates, depending on the ionization convention).
+
+The table calls the equilibrium solve and the primordial rates directly, without the
+`thermochemistry_allow_unqualified_rates` opt-in that guards the equilibrium thermochemistry backend.
+
+Consequences: results of every effective multiphase run change. Table schema 2; a checkpoint that evolved gas with
+schema 1 is refused. Runs without the model resume across the three changed defaults.
+

@@ -147,6 +147,11 @@ struct InstrumentsConfig {
 // ---------------------------------------------------------------- lightcone
 // Evolving lightcone accumulated during the run (observables/lightcone_product.hpp):
 // radial rays over a square field of view from one observer at numerics.a_end.
+// Lightcone ray set: a square gnomonic field, or every HEALPix pixel (full sky).
+enum class LightconePixelizationConfig : std::uint8_t { kTangentPlane = 0, kHealpixRing = 1 };
+
+[[nodiscard]] std::string lightconePixelizationConfigToString(LightconePixelizationConfig value);
+
 struct LightconeConfig {
   bool enabled = false;
   double observer_x_mpc_comoving = 0.0;
@@ -156,6 +161,8 @@ struct LightconeConfig {
   double axis_phi_deg = 0.0;    // angle from +x toward +y
   double field_of_view_deg = 0.0;  // full side of the square field, (0, 120]
   std::uint32_t pixels_per_side = 0U;
+  LightconePixelizationConfig pixelization = LightconePixelizationConfig::kTangentPlane;
+  std::uint32_t healpix_nside = 0U;  // healpix_ring only
   double max_redshift = 0.0;  // emission redshift limit, seen from z = 0
   std::string output_stem = "lightcone";
   std::uint32_t max_product_mib = 65536U;

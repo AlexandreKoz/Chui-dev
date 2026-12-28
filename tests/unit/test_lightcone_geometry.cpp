@@ -5,7 +5,9 @@
 // interpolation. Expected values are analytic. NOT RUN in pass 01.
 #include "../support/test_require.hpp"
 
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 
@@ -312,7 +314,76 @@ void testLightconePlan() {
 
 }  // namespace
 
+// HEALPix RING pixel holding a direction (the inverse of the function under
+// test, after Gorski et al. 2005).
+std::uint64_t healpixRingPixelOf(std::uint32_t nside, const std::array<double, 3>& d) {
+  const double pi = std::acos(-1.0);
+  const std::int64_t n = nside;
+  const double z = d[2];
+  double phi = std::atan2(d[1], d[0]);
+  if (phi < 0.0) phi += 2.0 * pi;
+  const double tt = phi / (0.5 * pi);
+  if (std::abs(z) <= 2.0 / 3.0) {
+    const double t1 = n * (0.5 + tt);
+    const double t2 = n * z * 0.75;
+    const auto jp = static_cast<std::int64_t>(std::floor(t1 - t2));
+    const auto jm = static_cast<std::int64_t>(std::floor(t1 + t2));
+    const std::int64_t ring = n + 1 + jp - jm;
+    const std::int64_t shift = 1 - (ring & 1);
+    const std::int64_t in_ring = ((jp + jm - n + shift + 1) / 2) % (4 * n);
+    return static_cast<std::uint64_t>(2 * n * (n - 1) + (ring - 1) * 4 * n + in_ring);
+  }
+  const double tp = tt - std::floor(tt);
+  const double scale = n * std::sqrt(3.0 * (1.0 - std::abs(z)));
+  const std::int64_t ring = static_cast<std::int64_t>(tp * scale) + static_cast<std::int64_t>((1.0 - tp) * scale) + 1;
+  const std::int64_t in_ring = static_cast<std::int64_t>(tt * ring) % (4 * ring);
+  return static_cast<std::uint64_t>(z > 0.0 ? 2 * ring * (ring - 1) + in_ring : 12 * n * n - 2 * ring * (ring + 1) + in_ring);
+}
+
+void testHealpixRing() {
+  struct Reference {
+    std::uint32_t nside;
+    std::uint64_t pixel;
+    double x, y, z;
+  };
+  // Pixel centres from healpy pix2vec (RING).
+  const Reference references[] = {
+      {1U, 0U, 0.52704627669472992, 0.52704627669472981, 0.66666666666666663},
+      {1U, 4U, 1, 0, 0},
+      {1U, 11U, 0.52704627669472981, -0.52704627669473003, -0.66666666666666663},
+      {2U, 3U, 0.28259708263021954, -0.28259708263021965, 0.91666666666666663},
+      {2U, 4U, 0.68861914590532136, 0.28523538954376126, 0.66666666666666663},
+      {2U, 27U, 0.92387953251128618, -0.38268343236509123, 0},
+      {3U, 17U, -0.71995860293500324, 0.19291232624027402, 0.66666666666666663},
+      {3U, 53U, -0.86602540378443849, 0.50000000000000033, 0},
+      {4U, 100U, 0.19509032201612742, -0.98078528040323065, 0},
+      {4U, 191U, 0.14358384116760656, -0.14358384116760661, -0.97916666666666663},
+      {64U, 12345U, -0.13757518772515365, -0.85502810931710815, 0.5},
+      {64U, 49151U, 0.0090209144195130854, -0.0090209144195130889, -0.99991861979166663},
+  };
+  for (const Reference& r : references) {
+    const auto d = lc::healpixRingPixelDirection(r.nside, r.pixel);
+    CHUI_REQUIRE(std::abs(d[0] - r.x) < 1.0e-14 && std::abs(d[1] - r.y) < 1.0e-14 && std::abs(d[2] - r.z) < 1.0e-14);
+  }
+  for (const std::uint32_t nside : {1U, 2U, 3U, 4U, 5U, 8U, 16U, 63U}) {
+    const std::uint64_t count = 12ULL * nside * nside;
+    bool inverts = true;
+    for (std::uint64_t p = 0; p < count; ++p) {
+      inverts = inverts && healpixRingPixelOf(nside, lc::healpixRingPixelDirection(nside, p)) == p;
+    }
+    CHUI_REQUIRE(inverts);
+  }
+  bool refused = false;
+  try {
+    (void)lc::healpixRingPixelDirection(2U, 48U);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);
+}
+
 int main() {
+  testHealpixRing();
   testUniformAxisRay();
   testObliqueRay();
   testAmrLeavesAndRefusals();

@@ -258,7 +258,8 @@ namespace {
 // Channels shared by every backend that evaluates cooling::primordial plus
 // the optional metal / photoelectric terms of ThermochemistrySolver.
 void appendOptionalCoolingRecords(std::vector<CoolingChannelRecord>& records) {
-  records.push_back({"C10", "C+ 158 um and O I 63 um fine structure (two-level), metal_cooling_mode with fine structure",
+  records.push_back({"C10", "C+ 158 um and O I 63 um fine structure (two-level; CMB absorption and stimulated "
+                            "emission in cosmological modes), metal_cooling_mode with fine structure",
                      "Hollenbach & McKee 1989 ApJ 342 306 Table 8, verified against Grassi et al. 2014 (KROME) Table B",
                      k_secondary});
   records.push_back({"C11", "photoelectric heating (needs isrf_g0_habing > 0 and dust)",
@@ -587,26 +588,44 @@ double comptonCoolingCoefficient(double redshift, double t_cmb0_k) {
   return 4.0 * sigma_t * a_rad * k_b * std::pow(t_gamma, 4.0) / (m_e * c);
 }
 
-double fineStructureCII(double t, double n_cii, double n_h, double n_e) {
+namespace {
+// Two-level line in a blackbody field of temperature t_cmb_k. The upper level
+// is filled by collisions and CMB absorption and emptied by collisions,
+// spontaneous and stimulated emission; the gas loses the net collisional
+// excitation energy Delta E (n_l C_lu - n_u C_ul).
+double twoLevelLineCooling(double t, double n_total, double c_ul, double a_ul, double delta_e_k,
+                           double g_ratio, double t_cmb_k) {
+  const double c_lu = c_ul * g_ratio * std::exp(-delta_e_k / t);
+  // No radiation: keep this order of operations. It differs from the general
+  // form only by round-off, which the adaptive solver amplifies.
+  if (!(t_cmb_k > 0.0)) {
+    const double upper_fraction = c_lu / (c_lu + c_ul + a_ul);
+    return n_total * upper_fraction * a_ul * k_boltzmann_erg_per_k * delta_e_k;
+  }
+  const double occupation = 1.0 / std::expm1(delta_e_k / t_cmb_k);
+  const double up = c_lu + g_ratio * a_ul * occupation;
+  const double down = c_ul + a_ul * (1.0 + occupation);
+  const double net_excitation = c_lu * (1.0 + occupation) - c_ul * g_ratio * occupation;
+  return n_total * net_excitation / (up + down) * a_ul * k_boltzmann_erg_per_k * delta_e_k;
+}
+}  // namespace
+
+double fineStructureCII(double t, double n_cii, double n_h, double n_e, double t_cmb_k) {
   t = tClamp(t);
   constexpr double a_ul = 2.4e-6;
   constexpr double delta_e_k = 91.2;
   constexpr double g_ratio = 2.0;  // g_u / g_l = 4 / 2
   const double c_ul = 8.0e-10 * std::pow(t / 100.0, 0.07) * n_h + 2.8e-7 * std::pow(t / 100.0, -0.5) * n_e;
-  const double c_lu = c_ul * g_ratio * std::exp(-delta_e_k / t);
-  const double upper_fraction = c_lu / (c_lu + c_ul + a_ul);
-  return n_cii * upper_fraction * a_ul * k_boltzmann_erg_per_k * delta_e_k;
+  return twoLevelLineCooling(t, n_cii, c_ul, a_ul, delta_e_k, g_ratio, t_cmb_k);
 }
 
-double fineStructureOI(double t, double n_oi, double n_h) {
+double fineStructureOI(double t, double n_oi, double n_h, double t_cmb_k) {
   t = tClamp(t);
   constexpr double a_ul = 8.9e-5;
   constexpr double delta_e_k = 227.7;  // hc / (k 63.18 um)
   constexpr double g_ratio = 3.0 / 5.0;
   const double c_ul = 9.2e-11 * std::pow(t / 100.0, 0.67) * n_h;
-  const double c_lu = c_ul * g_ratio * std::exp(-delta_e_k / t);
-  const double upper_fraction = c_lu / (c_lu + c_ul + a_ul);
-  return n_oi * upper_fraction * a_ul * k_boltzmann_erg_per_k * delta_e_k;
+  return twoLevelLineCooling(t, n_oi, c_ul, a_ul, delta_e_k, g_ratio, t_cmb_k);
 }
 
 double photoelectricHeating(double t, double n_h, double n_e, double g0, double d_rel) {
