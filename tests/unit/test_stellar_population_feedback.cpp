@@ -26,7 +26,7 @@
 //  * mechanical feedback: mass, every element, and vector momentum (lab
 //    frame: m_ej v_star) conserved exactly; injected kinetic + thermal energy
 //    equals the budget; asymmetric stencil still has zero net star-frame
-//    momentum; unresolved cells use the KO15 terminal momentum.
+//    momentum; unresolved cells use the KO15 final momentum and get no heat.
 #include <algorithm>
 #include <cassert>
 #include <cstring>
@@ -234,8 +234,157 @@ void testYieldTableIsNeverRebalanced() {
 
 void testTerminalMomentumScaling() {
   const double p1 = physics::kimOstriker2015TerminalMomentumMsunKms(1.0e51, 1.0);
-  assert(std::abs(p1 - 2.17e5) < 1.0);
-  assert(physics::kimOstriker2015TerminalMomentumMsunKms(1.0e51, 100.0) < p1);
+  assert(std::abs(p1 - 2.8e5) < 1.0);
+  const double dense = physics::kimOstriker2015TerminalMomentumMsunKms(1.0e51, 100.0);
+  assert(std::abs(dense - p1 * std::pow(100.0, -0.17)) < 1.0e-9 * p1);
+  const double strong = physics::kimOstriker2015TerminalMomentumMsunKms(2.0e51, 1.0);
+  assert(std::abs(strong - p1 * std::pow(2.0, 0.93)) < 1.0e-9 * p1);
+}
+
+// BAR-F01: an unresolved cell receives the final (cloudy-medium) momentum of
+// Kim & Ostriker (2015) and no heat; the leftover energy is radiated.
+void testUnresolvedCellGetsFinalMomentumAndNoHeat() {
+  auto state = makeGas();
+  for (std::size_t r = 0; r < 27; ++r) {
+    state.cells.mass_code[r] = 1.0e5;  // far more gas than the Sedov phase sweeps
+    state.gas_cells.velocity_x_peculiar[r] = 0.0;
+  }
+  physics::FeedbackUnits units;
+  units.mass_code_to_g = physics::k_solar_mass_g;
+  units.velocity_code_to_cm_s = 1.0e5;
+  units.length_code_to_cm = 3.0857e18;
+  units.density_code_to_cgs = 1.0e-24;
+  physics::MechanicalFeedbackDeposition dep({.neighbor_count = 8}, units);
+  std::vector<std::uint32_t> rows(27);
+  for (std::uint32_t r = 0; r < 27; ++r) rows[r] = r;
+  dep.setCandidates(state, rows);
+  physics::FeedbackSourceBudget src;
+  src.source_id = 7;
+  src.position_comoving = {1.3, 1.6, 1.4};
+  src.ejecta_mass_code = 10.0;
+  src.ejecta_elements_code[0] = 10.0;
+  src.supernova_count = 2.0;
+  src.supernova_energy_erg = 2.0e51;
+  dep.stage(state, src);
+  (void)dep.commit(state);
+  const double n_h = 0.76 * 1.0e-24 /
+      (physics::chemicalElementInfo(physics::ChemicalElement::kH).atomic_mass_amu * physics::k_amu_g);
+  const double expected_radial = 2.0 * 2.8e5 * std::pow(n_h, -0.17);  // code momentum == Msun km/s
+  const auto& l = dep.ledger();
+  assert(l.unresolved_cells == 8U && l.resolved_cells == 0U);
+  assert(std::abs(l.radial_momentum_requested_code - expected_radial) < 1.0e-9 * expected_radial);
+  double mass = 0.0, heat = 0.0, kinetic = 0.0;
+  for (std::size_t r = 0; r < 27; ++r) {
+    const double m = state.cells.mass_code[r];
+    const double vx = state.gas_cells.velocity_x_peculiar[r], vy = state.gas_cells.velocity_y_peculiar[r],
+                 vz = state.gas_cells.velocity_z_peculiar[r];
+    mass += m;
+    heat += m * state.gas_cells.internal_energy_code[r];
+    kinetic += 0.5 * m * (vx * vx + vy * vy + vz * vz);
+  }
+  assert(std::abs(mass - 27.0e5 - 10.0) < 1.0e-7);
+  assert(std::abs(heat - 27.0e5) < 1.0e-6);  // no heat added
+  const double budget = 2.0e51 / (units.mass_code_to_g * 1.0e10);
+  assert(kinetic > 0.0 && kinetic < budget);
+  assert(l.thermal_energy_injected_code == 0.0 && l.radiated_energy_code > 0.0);
+  assert(std::abs(l.kinetic_energy_injected_code + l.radiated_energy_code - budget) < 1.0e-8 * budget);
+}
+
+// The turbulence (SGS) share of the leftover is kept, not radiated; and two
+// sources sharing unresolved cells (step-start reference, the MPI mode) close
+// their kinetic cross terms against the radiated energy, not the gas.
+void testUnresolvedSharedCellsAndRemoteDeltaStayCold() {
+  auto state = makeGas();
+  std::vector<core::GasCellIdentityRecord> records;
+  for (std::uint32_t r = 0; r < 27; ++r) {
+    state.cells.mass_code[r] = 1.0e5;
+    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 1000U + r, .parent_particle_id = std::nullopt,
+                                                  .owning_patch_id = 1U, .local_cell_row = r});
+  }
+  state.gas_cell_identity.assign(std::move(records));
+  physics::FeedbackUnits units;
+  units.mass_code_to_g = physics::k_solar_mass_g;
+  units.velocity_code_to_cm_s = 1.0e5;
+  units.length_code_to_cm = 3.0857e18;
+  units.density_code_to_cgs = 1.0e-24;
+  const physics::MechanicalFeedbackConfig config{
+      .neighbor_count = 8, .sgs_energy_fraction = 0.25, .step_start_reference = true};
+  std::vector<std::uint32_t> rows(27);
+  for (std::uint32_t r = 0; r < 27; ++r) rows[r] = r;
+  physics::FeedbackSourceBudget a;
+  a.source_id = 7;
+  a.position_comoving = {1.3, 1.6, 1.4};
+  a.supernova_count = 1.0;
+  a.supernova_energy_erg = 1.0e51;
+  auto b = a;
+  b.source_id = 8;
+  b.position_comoving = {1.5, 1.5, 1.6};
+  const auto total_energy = [](const core::SimulationState& s) {
+    double e = 0.0;
+    for (std::size_t r = 0; r < 27; ++r) {
+      const double vx = s.gas_cells.velocity_x_peculiar[r], vy = s.gas_cells.velocity_y_peculiar[r],
+                   vz = s.gas_cells.velocity_z_peculiar[r];
+      e += s.cells.mass_code[r] * (s.gas_cells.internal_energy_code[r] + 0.5 * (vx * vx + vy * vy + vz * vz));
+    }
+    return e;
+  };
+
+  physics::MechanicalFeedbackDeposition all(config, units);
+  all.setCandidates(state, rows);
+  all.stage(state, a);
+  const double sgs_one = all.ledger().sgs_energy_injected_code;
+  assert(sgs_one > 0.0);
+  assert(std::abs(all.ledger().radiated_energy_code - 3.0 * sgs_one) < 1.0e-9 * sgs_one);
+  all.stage(state, b);
+  core::SimulationState reference = state;
+  (void)all.commit(reference);
+  const auto& l = all.ledger();
+  assert(l.unresolved_cells == 16U && l.thermal_energy_injected_code == 0.0);
+  assert(l.kinetic_cross_term_to_thermal_code == 0.0 && l.kinetic_cross_term_unclosed_code == 0.0);
+  // Without an SGS lane the kept share sits in the internal energy; nothing else does.
+  double heat = 0.0;
+  for (std::size_t r = 0; r < 27; ++r) {
+    heat += reference.cells.mass_code[r] * reference.gas_cells.internal_energy_code[r] - 1.0e5;
+  }
+  assert(std::abs(heat - l.sgs_energy_injected_code) < 1.0e-6);
+  assert(std::abs(total_energy(reference) - total_energy(state) - (l.energy_budget_code - l.radiated_energy_code)) <
+         1.0e-9 * l.energy_budget_code);
+
+  // Owner-rank path: the x >= 1.5 cells are remote to the staging rank, and
+  // their deltas (including the radiated energy) are applied by the owner.
+  std::vector<std::uint32_t> local_rows;
+  std::vector<physics::FeedbackRemoteCandidate> remote;
+  for (std::uint32_t r = 0; r < 27; ++r) {
+    if (state.cells.center_x_comoving[r] < 1.5) { local_rows.push_back(r); continue; }
+    remote.push_back(physics::FeedbackRemoteCandidate{
+        .gas_cell_id = 1000000U + state.gas_cells.gas_cell_id[r], .owner_rank = 1,
+        .center_comoving = {state.cells.center_x_comoving[r], state.cells.center_y_comoving[r],
+                            state.cells.center_z_comoving[r]},
+        .mass_code = state.cells.mass_code[r],
+        .momentum_code = {state.cells.mass_code[r] * state.gas_cells.velocity_x_peculiar[r], 0.0, 0.0},
+        .density_code = state.gas_cells.density_code[r], .hydrogen_mass_fraction = 0.76});
+  }
+  physics::MechanicalFeedbackDeposition split(config, units);
+  split.setCandidates(state, local_rows);
+  split.setRemoteCandidates(state, remote);
+  split.stage(state, a);
+  split.stage(state, b);
+  auto exported = split.remoteDeltas(0);
+  assert(!exported.empty());
+  physics::MechanicalFeedbackDeposition owner(config, units);
+  owner.setCandidates(state, rows);
+  for (auto delta : exported) {
+    delta.gas_cell_id -= 1000000U;
+    owner.addImportedDelta(state, delta);
+  }
+  core::SimulationState merged = state;
+  (void)split.commit(merged);
+  (void)owner.commit(merged);
+  for (std::size_t r = 0; r < 27; ++r) {
+    assert(std::abs(merged.gas_cells.internal_energy_code[r] - reference.gas_cells.internal_energy_code[r]) < 1.0e-12);
+  }
+  const double radiated = split.ledger().radiated_energy_code + owner.ledger().radiated_energy_code;
+  assert(std::abs(radiated - l.radiated_energy_code) < 1.0e-9 * l.radiated_energy_code);
 }
 
 // G3.2: fixed-node cumulative return. A 200-way subdivision of [1 Myr, 13.7
@@ -358,6 +507,8 @@ int main() {
   testEventReplayIsSubdivisionAndRestartInvariant();
   testMechanicalFeedbackConservation();
   testTerminalMomentumScaling();
+  testUnresolvedCellGetsFinalMomentumAndNoHeat();
+  testUnresolvedSharedCellsAndRemoteDeltaStayCold();
   testYieldTableIsNeverRebalanced();
   return 0;
 }

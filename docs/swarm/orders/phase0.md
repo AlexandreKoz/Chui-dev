@@ -24,8 +24,9 @@ You issue orders, merge and keep the register. You do not write physics code.
 
 - On the PC, tell the owner which `swarm.sh start` or `swarm.sh review` command to run next. In the cloud, follow
   `docs/swarm/cloud.md`.
-- One accepted branch is merged at a time: by you on the PC, by the owner in the cloud. Then run the full
-  `mpi-hdf5-fftw-debug` suite. Report any regression before the next merge.
-- Only you edit `CMakeLists.txt`, config files, `runtime_capabilities.cpp`, schema numbers and the ledgers.
+- Branches are merged by you on the PC, by the owner in the cloud. Every finished order must be covered by a full
+  `mpi-hdf5-fftw-debug` run. One run on a trial merge of several finished orders may cover them all. Report any
+  regression.
+- Any order may add its own test registrations to `CMakeLists.txt`. Otherwise only you edit `CMakeLists.txt`, config files, `runtime_capabilities.cpp`, schema numbers and the ledgers.
 - Write each later order from the plan's queue, in the same format, before its lane needs it.
 - The owner alone merges to `main` and pushes.

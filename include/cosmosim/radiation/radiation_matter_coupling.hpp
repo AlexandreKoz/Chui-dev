@@ -122,23 +122,34 @@ struct PhotochemistryCell {
   std::array<double, k_radiation_absorber_count> absorber_cm3{};  // in: rhs, out: stage end (proper)
   double density_code = 0.0;                                      // proper code mass density
   std::array<double, 3> momentum_code{};                          // proper code momentum density (in/out)
-  // Pass 03 (RT-P0 joint recombination; OPTIONAL, default off). When
-  // joint_recombination is true the backward-Euler stage also contains the
-  // radiative recombinations (case A, KWH96 Table 2 rates of the chemistry
-  // authority, frozen at the stage temperature):
-  //   x_HI   (1 + G_HI)   = n_HI^rhs   + h aHII   n_e (n_H - x_HI)
-  //   x_HeI  (1 + G_HeI)  = n_HeI^rhs  + h aHeII  n_e x_HeII
-  //   x_HeII (1 + G_HeII) = n_HeII^rhs + G_HeI x_HeI + h aHeIII n_e x_HeIII
-  //                         - h aHeII n_e x_HeII
-  //   n_e = (n_H - x_HI) + x_HeII + 2 x_HeIII,  x_HeIII = n_He - x_HeI - x_HeII
-  // (h: stage weight in seconds; aHeII includes dielectronic recombination).
-  // The recombined ionization energy leaves as (optically thin, case A)
-  // recombination radiation: recombination_emission_erg_cm3. The thermal
-  // recombination COOLING stays with the thermochemistry owner.
+  // Order C5 joint H/He chemistry (OPTIONAL, default off). When
+  // joint_recombination is true the backward-Euler stage is one solve for the
+  // species, the thermal energy and the photons: photo-ionization, collisional
+  // ionization (chemistry authority rates) and case B recombination
+  // (Hui & Gnedin 1997, plus dielectronic He+), all at the END temperature:
+  //   x_HI   + G_HI x_HI   + C_HI n_e x_HI   = n_HI^rhs   + h aHII  n_e HII
+  //   x_HeI  + G_HeI x_HeI + C_HeI n_e x_HeI = n_HeI^rhs  + h aHeII n_e x_HeII
+  //   x_HeII + ...                           = n_HeII^rhs + (HeI ionizations)
+  //                                            + h aHeIII n_e HeIII - h aHeII n_e x_HeII
+  //   e = e^rhs + photoheating - impulse kinetic energy
+  //       - sum I_a (collisions) - h Lambda(x, T)
+  //   T = (2/3) e / (k (n_H + n_He + n_e + n_other))
+  // (h: stage weight in seconds). Lambda is cooling::primordial with case B
+  // recombination cooling: excitation, recombination, free-free and, when
+  // compton_t_cmb0_k > 0, Compton exchange with the CMB. The recombined
+  // ionization energy leaves as recombination_emission_erg_cm3.
+  // Converged: each species equation's defect <= relative_tolerance x (sum of
+  // the absorbers), and never below 64 machine epsilons of that equation's own
+  // terms (stiff cells).
   bool joint_recombination = false;
-  double hydrogen_total_cm3 = 0.0;
-  double helium_total_cm3 = 0.0;
-  double temperature_k = 0.0;
+  double hydrogen_total_cm3 = 0.0;           // HI + HII
+  double helium_total_cm3 = 0.0;             // HeI + HeII + HeIII
+  double thermal_energy_erg_cm3 = 0.0;       // in: rhs, out: stage end (proper)
+  double other_particles_cm3 = 0.0;          // particles outside H/He ions and electrons
+  double extra_electron_cm3 = 0.0;           // electrons donated by other species
+  double compton_t_cmb0_k = 0.0;             // 0: no Compton term
+  double redshift = 0.0;
+  double temperature_k = 0.0;                // out
 };
 
 struct PhotochemistryResult {
@@ -156,6 +167,10 @@ struct PhotochemistryResult {
   // Pass 03 (joint recombination; zero unless enabled).
   std::array<double, k_radiation_absorber_count> recombinations_cm3{};  // into HI, HeI, HeII
   double recombination_emission_erg_cm3 = 0.0;
+  double transported_ionization_energy_erg_cm3 = 0.0;  // events x I_a: what the photons paid into ionization
+  std::array<double, k_radiation_absorber_count> collisions_cm3{};  // collisional ionizations of HI, HeI, HeII
+  double collisional_energy_erg_cm3 = 0.0;                          // thermal -> chemical reservoir
+  double cooling_energy_erg_cm3 = 0.0;  // radiated thermal energy (signed: Compton may heat)
 };
 
 // e_rad / g_rad: proper code energy density and reduced flux per group,

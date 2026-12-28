@@ -2061,6 +2061,29 @@ if(COSMOSIM_ENABLE_TESTS)
           LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
       endforeach()
     endforeach()
+    # B3 (MHD-21B): table coefficients with gas composition on several ranks.
+    # The one-rank run writes the reference that the 2- and 4-rank runs compare.
+    add_executable(test_integration_mhd_composition_chemistry_mpi
+      tests/integration/test_mhd_composition_chemistry_mpi.cpp)
+    target_include_directories(test_integration_mhd_composition_chemistry_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_mhd_composition_chemistry_mpi PRIVATE cosmosim_all)
+    foreach(chui_b3_case IN ITEMS hybrid detailed adaptive equilibrium lifecycle)
+      foreach(chui_b3_np IN ITEMS 1 2 4)
+        set(chui_b3_test integration_mhd_composition_chemistry_${chui_b3_case}_mpi_np${chui_b3_np})
+        add_test(
+          NAME ${chui_b3_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_b3_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_mhd_composition_chemistry_mpi> ${MPIEXEC_POSTFLAGS}
+                  ${chui_b3_case} ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(${chui_b3_test} PROPERTIES
+          LABELS "integration;mhd;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
+        if(chui_b3_np EQUAL 1)
+          set_tests_properties(${chui_b3_test} PROPERTIES FIXTURES_SETUP mhd_composition_${chui_b3_case})
+        else()
+          set_tests_properties(${chui_b3_test} PROPERTIES FIXTURES_REQUIRED mhd_composition_${chui_b3_case})
+        endif()
+      endforeach()
+    endforeach()
     # Recursive AMR subcycling with a rank that holds no gas.
     add_executable(test_integration_amr_subcycling_empty_rank_mpi tests/integration/test_amr_subcycling_empty_rank_mpi.cpp)
     target_link_libraries(test_integration_amr_subcycling_empty_rank_mpi PRIVATE cosmosim_all)
@@ -2245,6 +2268,10 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_unit_composition_particle_closure tests/unit/test_composition_particle_closure.cpp)
   target_link_libraries(test_unit_composition_particle_closure PRIVATE cosmosim_all)
   add_test(NAME unit_composition_particle_closure COMMAND test_unit_composition_particle_closure)
+  # B3 (MHD-21B): mu of equilibrium gas at a given internal energy.
+  add_executable(test_unit_equilibrium_particle_closure tests/unit/test_equilibrium_particle_closure.cpp)
+  target_link_libraries(test_unit_equilibrium_particle_closure PRIVATE cosmosim_all)
+  add_test(NAME unit_equilibrium_particle_closure COMMAND test_unit_equilibrium_particle_closure)
   # Pass 20A (R20-03): derived mu cache / temperature mirror ownership.
   add_executable(test_unit_gas_composition_cache tests/unit/test_gas_composition_cache.cpp)
   target_include_directories(test_unit_gas_composition_cache PRIVATE ${PROJECT_SOURCE_DIR}/src)

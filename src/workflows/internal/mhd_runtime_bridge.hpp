@@ -39,6 +39,8 @@
 #include "cosmosim/mhd/mhd_runtime_adapter.hpp"
 #include "cosmosim/mhd/mhd_transport.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/physics/composition_particle_closure.hpp"
 #include "cosmosim/physics/composition_transport.hpp"
 
@@ -529,6 +531,20 @@ class MhdRuntimeBridge {
   core::MemoryReservation m_closure_reservation{};
   physics::CompositionParticleClosure m_closure{};
   bool m_closure_lane = false;
+  // MHD-21B: equilibrium_primordial stores no species, so mu follows the stage
+  // thermal state through the chemistry solver. Built with the mode; the delta
+  // is the post-ideal composition of the current attempt (empty before it).
+  struct EquilibriumClosure {
+    physics::BaryonicDataProducts data;
+    physics::ThermochemistryOperatorConfig config;
+    std::unique_ptr<physics::ThermochemistrySolver> solver;
+    physics::CompositionLayout layout;
+  };
+  [[nodiscard]] double equilibriumInverseMu(const core::SimulationState& state, std::size_t index,
+                                            std::size_t cell, double rho_comoving, double pressure_comoving,
+                                            double scale_factor) const;
+  std::unique_ptr<EquilibriumClosure> m_equilibrium;
+  std::span<const double> m_equilibrium_delta{};
   const CompositionAttemptHooks* m_attempt_hooks = nullptr;
   bool m_attempt_open = false;      // buildCompositionTransfers allowed (inside the hook)
   bool m_attempt_prepared = false;  // a prepared composition awaits commit

@@ -35,8 +35,12 @@
 //   run starting at step 0 finds shells of an earlier run. On restart, the
 //   shells later than the restored step are moved to
 //   <stem>_lightcone_superseded/ before the first new shell is written; nothing
-//   is deleted. The final maps are written by finalize() once the run has
-//   reached a_obs.
+//   is deleted. If the live shells do not reach the restored state (a resume
+//   from an older checkpoint moved them aside and was then stopped), they are
+//   copied back from <stem>_lightcone_superseded/ after their SHA-256 is
+//   checked. The final maps are written by finalize() once the run has reached
+//   a_obs, and the summary lists their SHA-256. A finished lightcone whose maps
+//   no longer match its summary is rebuilt from the shells.
 //
 // begin(), record() and finalize() are COLLECTIVE under MPI. Only the root
 // reads and writes files.
@@ -48,6 +52,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cosmosim/core/config.hpp"
@@ -115,6 +120,8 @@ class LightconeRecorder {
   void writeManifest() const;
   void reconcile(std::uint64_t step, double a, core::MemoryGovernor* governor);
   void setAsideSuperseded();
+  [[nodiscard]] bool recoverSetAside(std::uint64_t step, double scale_factor);
+  void applyPending();
 
   const parallel::MpiContext* m_mpi = nullptr;
   core::SimulationConfig m_config;
@@ -128,6 +135,8 @@ class LightconeRecorder {
   std::optional<Snapshot> m_previous;
   std::vector<LightconeShellRecord> m_shells;  // root only
   std::vector<std::string> m_superseded;       // root only: replaced by this run, not yet moved
+  // root only: set-aside shells to copy back (source, file), not yet done
+  std::vector<std::pair<std::filesystem::path, std::string>> m_restore;
   std::uint64_t m_restored_step = 0;           // root only
   bool m_complete = false;                     // root only: already finished on disk
 };

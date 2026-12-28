@@ -1370,7 +1370,41 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
   }
 }
 
+void MhdLevelStepper::refreshStateDependentClosure(double scale_factor) {
+  if (!m_closure_inverse_mu) {
+    return;
+  }
+  collective("particle_closure_refresh", [&]() {
+    for (std::size_t index = 0; index < m_local.size(); ++index) {
+      PatchRuntime& patch = m_local[index];
+      const MhdPatchGeometry& g = patch.binding.geometry;
+      const std::span<const double> phi_x = faceLane(patch, 0U);
+      const std::span<const double> phi_y = faceLane(patch, 1U);
+      const std::span<const double> phi_z = faceLane(patch, 2U);
+      for (std::size_t k = 0; k < g.nz; ++k) {
+        for (std::size_t j = 0; j < g.ny; ++j) {
+          for (std::size_t i = 0; i < g.nx; ++i) {
+            const std::size_t cell = g.cellIndex(i, j, k);
+            MhdPrimitiveState state{};
+            if (!m_operator.recoverCellPrimitive(
+                    patch.binding.gas->loadGas(cell),
+                    MhdStepOperator::cellFieldFromFaces(g, phi_x, phi_y, phi_z, i, j, k), scale_factor,
+                    state)) {
+              throw MhdError(MhdErrorCode::kNonPositiveState,
+                             makeContext("mhd_level_stepper",
+                                         "inadmissible cell in the particle closure (no floor applied)"));
+            }
+            patch.closure_particle[cell] = patch.closure_mass[cell] *
+                m_closure_inverse_mu(index, cell, state.rho_comoving, state.pressure_comoving, scale_factor);
+          }
+        }
+      }
+    }
+  });
+}
+
 void MhdLevelStepper::exchangeHalo(double scale_factor) {
+  refreshStateDependentClosure(scale_factor);
   if (m_transport->size() <= 1) {
     return;  // every halo source is local and is read directly at batch time
   }
@@ -1614,6 +1648,7 @@ std::pair<std::span<double>, std::span<double>> MhdLevelStepper::particleClosure
 }
 
 void MhdLevelStepper::fillParticleClosureStart(const MhdLevelAdvanceOptions& options) {
+  m_closure_inverse_mu = m_cell_values == 10U ? options.particle_closure_inverse_mu : nullptr;
   if (m_cell_values != 10U) {
     return;
   }

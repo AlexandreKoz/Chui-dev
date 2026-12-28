@@ -38,7 +38,7 @@
 //   d e/dt + div F = -(u + v_st) . f_gas,
 //   d F/dt + (c_r^2 / 3) grad e = -(c_r^2 / 3) K^-1 (F - F_eq),
 //   F_eq = (e + P)(u + v_st),  K = kappa_par b b + kappa_perp (I - b b),
-//   f_gas = (1/3) K^-1 (F - F_eq)  (force density on the gas),
+//   f_gas = (1/3) K^-1 (F - F_eq)  (force density on the gas, continuum),
 // i.e. dF/dt = -(F - F_target) / tau with F_target = F_eq - K grad e and
 // tau = 3 K / c_r^2. Its relaxed limit is F = F_eq - K grad e and the energy
 // equation reduces to the one-moment CR01 form. Discretization: STAGGERED
@@ -54,8 +54,17 @@
 // sufficient in both limits because c_r dx / kappa >> 1 (stiff) implies the
 // explicit diffusion bound exceeds the wave bound. c_r is an explicit
 // reduced signal speed (validity: c_r >> |u| + v_s, c_r >> kappa / L). The
-// gas impulse per face is the time integral of f_gas over the substep with
-// the exact exponential average of F; the transferred energy
+// force on the gas (D10) is NOT (F - F_eq)_a / (3 kappa_n): a face holds
+// only the normal flux, so that drops the coupling between axes at oblique
+// fields. Instead each face takes
+//   f_a = b_a [b . H] / (3 kappa_par) - [d_a P - b_a (b . grad P)],
+// H = F - F_eq: along the field the flux-based force, across it the full
+// pressure gradient (central differences). H_a is the face's own flux, the
+// other components are the mean of the four neighbouring faces of that axis
+// (on an axis with one cell, the relaxed diffusive flux). kappa_par = 0:
+// f = -grad P. Weak field: H_a / (3 kappa_iso). The gas impulse per face is
+// the time integral of f_a over the substep with the exact exponential
+// average of F; the transferred energy
 // (u + v_st)_face . impulse is split equally between the two cells (CR loses,
 // gas gains). Boundaries: periodic or reflecting (zero normal flux);
 // outflow is refused. Positivity: a step producing e < 0 is refused
@@ -113,6 +122,14 @@ struct CrStepLedger {
 };
 
 [[nodiscard]] double mcLimiter(double a, double b, double c, double d) noexcept;
+
+// Gas force density on a + face of axis `a` with unit field b (CR03, D10):
+// b_a (b . H) / (3 kappa_par) scaled by flux_scale, minus the part of the
+// pressure gradient across the field. `h` is F - F_eq and `grad_p` the
+// pressure gradient at the face. kappa_par = 0 gives -grad_p[a].
+[[nodiscard]] double obliqueFaceForce(const std::array<double, 3>& b, std::size_t a, const std::array<double, 3>& h,
+                                      const std::array<double, 3>& grad_p, double kappa_parallel,
+                                      double flux_scale) noexcept;
 
 // CR01: advection + adiabatic work + gas exchange (explicit, first order).
 void advectGrey(const CrGrid& grid, std::vector<double>& e, const CrMediumView& medium, double gamma_cr, double dt,

@@ -19,6 +19,8 @@
 
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <random>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -30,6 +32,7 @@
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/chemical_network.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 
 namespace {
@@ -249,7 +252,8 @@ void checkStoichiometry(const r::RadiationIntervalReport& rep) {
   const double scale = rep.photo_events_count + rep.photo_recombinations_count;
   CHUI_REQUIRE(scale > 0.0);
   CHUI_REQUIRE(std::abs(rep.photo_net_ionizations_count -
-                        (rep.photo_events_count - rep.photo_recombinations_count)) <= 1.0e-9 * scale);
+                        (rep.photo_events_count + rep.photo_collisional_ionizations_count -
+                         rep.photo_recombinations_count)) <= 1.0e-9 * scale);
   CHUI_REQUIRE(rep.photo_species_residual <= 1.0e-9);
 }
 
@@ -262,7 +266,7 @@ void checkEnergy(const r::RadiationIntervalReport& rep, const r::RadiationRuntim
   CHUI_REQUIRE(scale > 0.0);
   CHUI_REQUIRE(std::abs(rep.photo_absorbed_energy_erg -
                         (gas + rep.photo_chemical_energy_change_erg + rep.photo_recombination_emission_erg +
-                         rep.photo_representation_energy_erg)) <= 1.0e-9 * scale);
+                         rep.photo_cooling_energy_erg + rep.photo_representation_energy_erg)) <= 1.0e-9 * scale);
   CHUI_REQUIRE(rep.photo_energy_residual <= 1.0e-9);
 }
 
@@ -297,16 +301,136 @@ void testJointRecombinationRetry() {
   r::RadiationRuntimeSettings s = settings(1.0);
   s.joint_recombination = true;
   s.config.max_retries = 16U;
+  // Reject two attempts after their solves have written the stage copies and
+  // the tallies: anything left behind would break the ledgers below.
+  s.test_rejected_substeps = 2U;
   const r::RadiationRuntime rt(s);
   r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
   r::RadiationIntervalInputs in;
   in.dt_proper_code = 0.5;
   for (std::uint32_t g = 0; g < s.spectrum.groupCount(); ++g) in.sources.push_back({0U, 3U, g, 5.0e4});
   const r::RadiationIntervalReport rep = rt.advanceInterval(state, in);
-  CHUI_REQUIRE(rep.retries > 0U);
+  CHUI_REQUIRE(rep.retries == 2U);
   CHUI_REQUIRE(rep.photon_event_residual <= 1.0e-9);
   checkStoichiometry(rep);
   checkEnergy(rep, s);
+}
+
+// Runtime intervals the joint solve used to abort: retries exhausted, species
+// outside their totals, a negative transfer, and ignition by collisions.
+void testJointStiffIntervals() {
+  struct Case {
+    double temperature_k, x_hii, source, dt;
+  };
+  for (const Case c : {Case{3.1446e4, 3.4910e-5, 6.0079e-1, 3.6611e-2}, Case{3.5534e2, 2.9043e-2, 1.5615e-3, 1.3247},
+                       Case{1.9628e2, 9.9746e-1, 2.7269e-4, 4.6989e-3}, Case{7.8841e4, 0.0, 6.4494e-2, 7.0722e-2}}) {
+    core::SimulationState state = makeState();
+    const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+    auto lane = [&](ph::ChemicalSpecies sp) { return layout.speciesLane(static_cast<std::size_t>(sp)); };
+    for (std::uint32_t row = 0; row < 8U; ++row) {
+      const double h = state.gas_composition.value(lane(ph::ChemicalSpecies::kHI), row);
+      const double he = state.gas_composition.value(lane(ph::ChemicalSpecies::kHeI), row);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHI), row, (1.0 - c.x_hii) * h);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHII), row, c.x_hii * h);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeI), row, (1.0 - c.x_hii) * he);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeII), row, c.x_hii * he);
+      state.gas_cells.internal_energy_code[row] = c.temperature_k / 1.0e4;
+    }
+    r::RadiationRuntimeSettings s = settings(1.0);
+    s.joint_recombination = true;
+    s.config.max_retries = 16U;
+    s.config.max_subcycles = 100000U;
+    s.coupling.relative_tolerance = 1.0e-10;
+    const r::RadiationRuntime rt(s);
+    r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
+    r::RadiationIntervalInputs in;
+    in.dt_proper_code = c.dt;
+    for (std::uint32_t g = 0; g < s.spectrum.groupCount(); ++g) in.sources.push_back({0U, 3U, g, c.source});
+    for (int n = 1; n <= 5; ++n) {
+      in.interval_index = n;
+      const r::RadiationIntervalReport rep = rt.advanceInterval(state, in);
+      CHUI_REQUIRE(rep.photon_event_residual <= 1.0e-9);
+      CHUI_REQUIRE(rep.photo_species_residual <= 1.0e-9);
+    }
+  }
+}
+
+// He++ is hydrogenic, so its case B recombination cooling follows from
+// hydrogen's: beta_Z(T) = Z^3 beta_H(T / Z^2). Hui & Gnedin 1997 print a factor
+// 8 at unscaled T, four times this; the owner chose the scaling (2026-12-28).
+// Their threshold temperatures differ from 4 x hydrogen's by 0.05%.
+void testHeIIIRecombinationCoolingIsHydrogenic() {
+  for (const double t : {5.0e3, 1.0e4, 2.0e4, 1.0e5}) {
+    const double expected = 8.0 * ph::rates::recombinationCoolingHIICaseB(t / 4.0);
+    CHUI_REQUIRE(std::abs(ph::rates::recombinationCoolingHeIIICaseB(t) / expected - 1.0) <= 2.0e-3);
+  }
+  // Thermal energy removed per recombination stays below 1.5 kT, the mean
+  // thermal energy of an electron; the printed 8 gives about 3 kT.
+  for (double t = 10.0; t <= 1.0e8; t *= 1.2) {
+    const double per_recombination =
+        ph::rates::recombinationCoolingHeIIICaseB(t) / ph::rates::recombinationHeIIICaseB(t);
+    CHUI_REQUIRE(per_recombination < 1.5 * cosmosim::physics::k_boltzmann_erg_per_k * t);
+  }
+}
+
+// Single cells over wide ranges of density, ionization, temperature, photon
+// number and stage length: every one converges at the full stage length, with
+// species inside the H and He totals.
+void testJointSolveManyCells() {
+  const r::RadiationRuntimeSettings s = settings(1.0);
+  r::SpectralShape shape;
+  shape.kind = r::SpectralShapeKind::kBlackbody;
+  shape.blackbody_temperature_k = 1.0e5;
+  const auto sp = r::buildRadiationSpectralDefinition("ionizing3", 100.0, shape);
+  r::RadiationCouplingConstants k = s.coupling;
+  k.c_code = k.c_hat_code = 2.99792458e10;
+  k.length_cm_per_code = 1.0;
+  k.time_s_per_code = 1.0;
+  k.energy_density_cgs_per_code = 1.0e-12;
+  k.density_cgs_per_code = 1.0;
+  k.relative_tolerance = 1.0e-10;
+  k.max_iterations = 64U;
+  std::mt19937_64 rng(12345);
+  auto uniform = [&]() { return static_cast<double>(rng() >> 11U) * 0x1.0p-53; };
+  auto decade = [&](double lo, double hi) { return std::pow(10.0, lo + (hi - lo) * uniform()); };
+  auto fraction = [&]() {
+    const double v = uniform();
+    if (v < 0.1) return 0.0;
+    if (v < 0.2) return 1.0;
+    return v < 0.6 ? decade(-8.0, 0.0) : 1.0 - decade(-8.0, 0.0);
+  };
+  for (int it = 0; it < 4000; ++it) {
+    const double n_h = decade(-6.0, 2.0);
+    const double n_he = 0.08 * n_h;
+    const double x_hii = fraction();
+    const double y_heii = fraction();
+    const double y_heiii = uniform() * (1.0 - y_heii);
+    const double temperature = decade(2.0, 5.0);
+    const double photons = uniform() < 0.2 ? 0.0 : decade(-10.0, -2.0);
+    const double dt = decade(9.0, 14.0);
+    r::PhotochemistryCell cell;
+    cell.joint_recombination = true;
+    cell.density_code = n_h * 1.67e-24 / 0.76;
+    cell.hydrogen_total_cm3 = n_h;
+    cell.helium_total_cm3 = n_he;
+    cell.absorber_cm3 = {n_h * (1.0 - x_hii), n_he * (1.0 - y_heii - y_heiii), n_he * y_heii};
+    const double n_e = n_h - cell.absorber_cm3[0] + cell.absorber_cm3[2] + 2.0 * n_he * y_heiii;
+    cell.thermal_energy_erg_cm3 = 1.5 * 1.380649e-16 * temperature * (n_h + n_he + n_e);
+    std::vector<double> e(sp.groupCount());
+    std::vector<std::array<double, 3>> g(sp.groupCount(), {0.0, 0.0, 0.0});
+    std::vector<double> scratch(2U * sp.groupCount());
+    for (std::size_t q = 0; q < e.size(); ++q) {
+      e[q] = photons * sp.groups[q].mean_photon_energy_ev * 1.602176634e-12 / k.energy_density_cgs_per_code;
+    }
+    const r::PhotochemistryResult res = r::solvePhotochemistryImplicit(cell, sp, e, g, dt, k, scratch);
+    CHUI_REQUIRE(res.converged);
+    CHUI_REQUIRE(cell.absorber_cm3[0] >= 0.0 && cell.absorber_cm3[1] >= 0.0 && cell.absorber_cm3[2] >= 0.0);
+    CHUI_REQUIRE(cell.absorber_cm3[0] <= n_h * (1.0 + 1.0e-12));
+    CHUI_REQUIRE(cell.absorber_cm3[1] + cell.absorber_cm3[2] <= n_he * (1.0 + 1.0e-12));
+    for (std::size_t a = 0; a < 3; ++a) {
+      CHUI_REQUIRE(res.recombinations_cm3[a] >= 0.0 && res.collisions_cm3[a] >= 0.0);
+    }
+  }
 }
 
 // Rounding in the radiation lanes must not add up over many substeps: in highly
@@ -583,9 +707,64 @@ void testStaleCandidateIsNeverPublished() {
   }
 }
 
+// Order C5: a cell fed steadily for many recombination times must end in the
+// case B equilibrium of the joint solve: the photons absorbed per interval pay
+// for recombinations minus collisional ionizations (Hui & Gnedin 1997 case B
+// fit, printed in their appendix A; collisional rates of the chemistry
+// authority).
+void testSteadySourceReachesCaseBEquilibrium() {
+  core::SimulationState state = makeState();
+  r::RadiationRuntimeSettings s = settings(1.0);
+  s.joint_recombination = true;
+  s.config.max_subcycles = 1000000U;
+  s.config.max_retries = 16U;
+  const r::RadiationRuntime rt(s);
+  r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = 0.5;  // several recombination times per interval
+  for (std::uint32_t c = 0; c < 8U; ++c) in.sources.push_back({0U, c, 0U, 2.0});
+  r::RadiationIntervalReport rep;
+  for (std::uint64_t n = 1U; n <= 60U; ++n) {
+    in.interval_index = n;
+    rep = rt.advanceInterval(state, in);
+  }
+  const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+  const double l = s.coupling.length_cm_per_code;
+  double balance = 0.0;  // net recombinations per second in the box
+  double t_first = 0.0;
+  for (std::uint32_t row = 0; row < 8U; ++row) {
+    auto n = [&](ph::ChemicalSpecies sp) {
+      return state.gas_composition.value(layout.speciesLane(static_cast<std::size_t>(sp)), row) /
+             ph::compositionGasMass(state.gas_composition, row) * state.gas_cells.density_code[row] *
+             s.coupling.density_cgs_per_code / (ph::chemicalSpeciesInfo(sp).mass_amu * ph::k_amu_g);
+    };
+    using Sp = ph::ChemicalSpecies;
+    using Sp = ph::ChemicalSpecies;
+    // The temperature the solve used: thermal energy over all particles.
+    const double n_e = n(Sp::kHII) + n(Sp::kHeII) + 2.0 * n(Sp::kHeIII);
+    const double particles = n(Sp::kHI) + n(Sp::kHII) + n(Sp::kHeI) + n(Sp::kHeII) + n(Sp::kHeIII) + n_e;
+    const double t = (2.0 / 3.0) * state.gas_cells.density_code[row] * state.gas_cells.internal_energy_code[row] *
+                     s.coupling.energy_density_cgs_per_code / (ph::k_boltzmann_erg_per_k * particles);
+    t_first = row == 0U ? t : t_first;
+    const double lambda = 2.0 * 157807.0 / t;
+    const double alpha_b = 2.753e-14 * std::pow(lambda, 1.5) * std::pow(1.0 + std::pow(lambda / 2.740, 0.407), -2.242);
+    const double ne = n(Sp::kHII) + n(Sp::kHeII) + 2.0 * n(Sp::kHeIII);
+    balance += (alpha_b * ne * n(Sp::kHII) - ph::rates::collisionalIonizationHI(t) * ne * n(Sp::kHI)) * 0.125 * l * l * l;
+    // Helium takes part of the photons too; count its net recombinations.
+    const double lambda_he = 2.0 * 285335.0 / t;
+    const double alpha_he = 1.26e-14 * std::pow(lambda_he, 0.750) + ph::rates::dielectronicHeII(t);
+    balance += (alpha_he * ne * n(Sp::kHeII) - ph::rates::collisionalIonizationHeI(t) * ne * n(Sp::kHeI)) * 0.125 * l * l * l;
+  }
+  const double rate = rep.photons_absorbed_count / (in.dt_proper_code * s.coupling.time_s_per_code);
+  CHUI_REQUIRE(rate > 0.0);
+  std::fprintf(stderr, "steady source: net recombinations %.6e /s, photons absorbed %.6e /s, T %.1f K\n", balance, rate, t_first);
+  CHUI_REQUIRE(std::abs(balance - rate) <= 0.02 * rate);
+}
+
 }  // namespace
 
 int main() {
+  testSteadySourceReachesCaseBEquilibrium();
   testStaleCandidateIsNeverPublished();
   testRowOrderIndependence();
   testFaintLightAccumulates();
@@ -594,6 +773,9 @@ int main() {
   testJointRecombinationLedger();
   testPhotochemistryEnergyClosure();
   testJointRecombinationRetry();
+  testJointStiffIntervals();
+  testJointSolveManyCells();
+  testHeIIIRecombinationCoolingIsHydrogenic();
   testEnergyClosureOverManySubsteps();
   testCoupledIntervalsAndChronology(1.0);
   testCoupledIntervalsAndChronology(0.1);
