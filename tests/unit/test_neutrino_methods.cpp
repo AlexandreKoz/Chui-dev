@@ -651,6 +651,57 @@ void testLongRangeForceSplitWithMultiplier() {
   }
 }
 
+// A9 (EXP-N04): the stateless particle model, relativistic factors and step limit.
+void testRunParticleModel() {
+  nu::NeutrinoParticleModel model;
+  model.masses_ev = {0.02, 0.1};
+  model.temperature_k = 1.95;
+  model.seed = 77U;
+  model.velocity_si_per_code = 1.0e3;
+  const double c_code = model.lightSpeedCode();
+  CHUI_REQUIRE(model.eigenstate(4U) == 0U && model.eigenstate(5U) == 1U);
+  const double a = 0.25;
+  for (std::uint64_t id = 0; id < 8U; ++id) {
+    const auto u = model.thermalVelocityCode(id, a);
+    CHUI_REQUIRE(u == model.thermalVelocityCode(id, a));  // pure function of (seed, ID)
+    const double u_sq = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+    // q = m a u recovers the sampled Fermi-Dirac momentum.
+    CHUI_REQUIRE(std::abs(model.momentumX(id, u_sq, a) / model.thermalX(id) - 1.0) < 1.0e-12);
+    CHUI_REQUIRE(std::abs(model.weight(id, u_sq, a, 0.0)) < 1.0e-12);
+    // An initial overdensity gives a positive weight delta / (1 + delta) at unchanged momentum.
+    CHUI_REQUIRE(std::abs(model.weight(id, u_sq, a, 0.25) - 0.2) < 1.0e-12);
+    // Slowing down raises f_ref(q): signed, never clipped.
+    CHUI_REQUIRE(model.weight(id, 0.25 * u_sq, a, 0.0) < 0.0);
+  }
+  // u = gamma v, so u / gamma < c for any u.
+  const double u_sq = 9.0 * c_code * c_code;
+  const double gamma = std::sqrt(10.0);
+  CHUI_REQUIRE(std::abs(nu::relativisticDriftFactor(u_sq, c_code) - 1.0 / gamma) < 1.0e-15);
+  CHUI_REQUIRE(std::abs(nu::relativisticKickFactor(u_sq, c_code) - (2.0 * gamma - 1.0 / gamma)) < 1.0e-14);
+  CHUI_REQUIRE(nu::relativisticKickFactor(0.0, c_code) == 1.0);
+  // Step limit: 0.5 cells of size 2 at a = 0.25 with coordinate rate |u/gamma| / a.
+  CHUI_REQUIRE(nu::neutrinoDriftStepLimit(5.0, a, 2.0, 0.5) == 0.05);
+  CHUI_REQUIRE(std::isinf(nu::neutrinoDriftStepLimit(0.0, a, 2.0, 0.5)));
+}
+
+// A9 (EXP-N05-b): periodic shell accumulation around halo centres.
+void testHaloShells() {
+  const std::vector<double> edges = nu::logarithmicShellEdges(1.0, 4.0, 2U);
+  CHUI_REQUIRE(edges.size() == 3U);
+  CHUI_REQUIRE(std::abs(edges[0] - 1.0) < 1.0e-14 && std::abs(edges[1] - 2.0) < 1.0e-14 &&
+               std::abs(edges[2] - 4.0) < 1.0e-14);
+  const std::vector<std::array<double, 3>> centres{{0.5, 5.0, 5.0}};
+  // Distances 0.25, 1.0 (through the periodic face), 3.0 and 4.5 (outside).
+  const std::vector<std::array<double, 3>> positions{{0.75, 5.0, 5.0}, {9.5, 5.0, 5.0}, {0.5, 8.0, 5.0},
+                                                     {5.0, 5.0, 5.0}};
+  const std::vector<double> masses{2.0, -3.0, 5.0, 7.0};
+  std::vector<nu::NeutrinoShellSums> sums(edges.size());
+  nu::accumulateHaloShells(centres, positions, masses, {10.0, 10.0, 10.0}, edges, sums);
+  CHUI_REQUIRE(sums[0].count == 1.0 && sums[0].mass == 2.0);
+  CHUI_REQUIRE(sums[1].count == 1.0 && sums[1].mass == -3.0 && sums[1].mass_sq == 9.0);
+  CHUI_REQUIRE(sums[2].count == 1.0 && sums[2].mass == 5.0);
+}
+
 void testSpeciesSpectra() {
   const std::size_t n = 16;
   nu::SpeciesMesh mesh;
@@ -1060,6 +1111,8 @@ int main(int argc, char** argv) {
   testTransactionScopeAllMethodsAndSafeRestore();
   testRestoreSemanticValidation();
   testParticleKernels();
+  testRunParticleModel();
+  testHaloShells();
   testSpeciesSpectra();
 #if COSMOSIM_ENABLE_MPI
   MPI_Finalize();

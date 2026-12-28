@@ -122,12 +122,12 @@ struct NeutrinoParticleModel {
                               double initial_density_contrast) const;
 };
 
-// Built from the validated deck (particles / delta_f methods).
 // Largest step for which the rms neutrino comoving move, dx/dt = |u| / (gamma a),
 // stays within max_drift_cells mesh cells. +infinity when nothing moves.
 [[nodiscard]] double neutrinoDriftStepLimit(double rms_u_over_gamma_code, double scale_factor,
                                             double cell_comoving_code, double max_drift_cells);
 
+// Built from the validated deck (particles / delta_f methods).
 [[nodiscard]] NeutrinoParticleModel makeNeutrinoParticleModel(const core::SimulationConfig& config);
 [[nodiscard]] bool usesNeutrinoParticles(const core::SimulationConfig& config) noexcept;
 
