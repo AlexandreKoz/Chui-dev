@@ -11,11 +11,9 @@ the configured provider is ''", because the migration validator returned before 
 
 Open:
 
-- **Regrid conservation check, composition lanes (not fixed on this branch).** The uncompensated sum in the
-  composition regrid check of `src/amr/amr_hydro_orchestrator.cpp` can report a false conservation error: seen on lane
-  12 at 41,472 to 138,240 rows, relative difference -1.7e-12 by the check against -2.5e-17 in `long double`,
-  tolerance 1e-12. The fix is a compensated sum and goes in its own pull request. Until it is merged,
-  `integration_mhd_composition_chemistry_lifecycle_mpi_np{1,2,4}` fails.
+- **Regrid conservation check, composition lanes (fixed by PR #219, merged into this branch).** The uncompensated
+  sum in `src/amr/amr_hydro_orchestrator.cpp` reported a false conservation error on the `lifecycle` case. PR #219
+  must merge before this order.
 - **No real MHD coefficient table** has been supplied. The tests use a synthetic one, so real-table validation is
   blocked.
 - **Equilibrium closure cost.** One single-threaded root solve per cell at every halo exchange. A one-rank 3 x 24^3
@@ -24,9 +22,8 @@ Open:
   is round-off noise (about 1e-16 against a maximum of 2.2e-4) differ by up to 3e-30. The test compares faces on the
   field scale at 1e-10. The cause of the difference was not established.
 - **Not covered:** derefinement (coarsening) with composition on several ranks.
-- Evidence (2026-12-28, after merging `swarm/integration` with PR #214; `mpi-hdf5-fftw-release` only): the 29
-  composition tests without `lifecycle` pass on committed code. `lifecycle` passes on 1, 2 and 4 ranks only with the
-  regrid compensated sum applied. The full `mpi-hdf5-fftw-debug` suite has not been run on this order.
+- Evidence (2026-12-28, commit `af53e7a0`): the full `mpi-hdf5-fftw-debug` suite, run in four blocks, passed
+  552 of 552 (`lifecycle` 3, tests 1-215, tests 216-227, tests 231-552). No GPU run.
 - Seen, not changed: several 16^3 leaves with one memory slot are refused by the MP02 per-cell limit; the tests use
   24^3 leaves.
 - `docs/configuration.md` (`mhd_nonideal.coefficient_provider` row) still says that `table` with composition is
