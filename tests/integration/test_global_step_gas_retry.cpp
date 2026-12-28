@@ -269,9 +269,14 @@ wf::ReferenceWorkflowReport runOnce(const std::filesystem::path& root, const std
 
 // Exact comparison of everything a step publishes on this rank.
 void requireSame(const cosmosim::io::RestartReadResult& a, const cosmosim::io::RestartReadResult& b) {
-  const auto same = [](const auto& x, const auto& y) {
+  int lane = 0;
+  const auto same = [&lane](const auto& x, const auto& y) {
+    ++lane;
     CHUI_REQUIRE(x.size() == y.size());
-    for (std::size_t i = 0; i < x.size(); ++i) CHUI_REQUIRE(x[i] == y[i]);
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      if (!(x[i] == y[i])) std::printf("DIFF lane=%d i=%zu %.17g %.17g\n", lane, i, double(x[i]), double(y[i]));
+      CHUI_REQUIRE(x[i] == y[i]);
+    }
   };
   const co::SimulationState& s = a.state;
   const co::SimulationState& t = b.state;
@@ -366,10 +371,17 @@ void requireSameById(const co::SimulationState& a, const co::SimulationState& b,
 void runPatchCase(const std::filesystem::path& root, const std::string& name, int rank, int world_size, bool mhd,
                   std::uint64_t steps,
                   wf::GlobalStepTestRejectPoint point = wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf,
-                  bool composition = false) {
-  constexpr double k_patch_dt = 1.0e-10;
+                  bool composition = false, bool gravity_limited = false) {
+  // Order A15 (review of A20): with a gravity timestep eta this small the
+  // gravity limit, not the requested interval, sets every step of the refined gas.
+  const double k_patch_dt = gravity_limited ? 1.0e-8 : 1.0e-10;
   const std::uint32_t n = composition ? 24U : (mhd ? 36U : 4U);
-  const auto frozen = co::loadFrozenConfigFromString(patchConfig(name, world_size, mhd, n, composition), name);
+  std::string config = patchConfig(name, world_size, mhd, n, composition);
+  if (gravity_limited) {
+    const std::string anchor = "hierarchical_max_rung = 0\n";
+    config.insert(config.find(anchor) + anchor.size(), "gravity_timestep_eta = 0.0002\n");
+  }
+  const auto frozen = co::loadFrozenConfigFromString(config, name);
   const wf::ReferenceWorkflowRunner runner(frozen);
   const co::SimulationState initial = patchState(world_size, mhd ? 1U : 4U, n);
   if (rank == 0) std::printf("case %s np=%d\n", name.c_str(), world_size);
@@ -378,8 +390,19 @@ void runPatchCase(const std::filesystem::path& root, const std::string& name, in
                                   {.dt_time_code = k_patch_dt, .write_outputs = true,
                                    .initial_state_override = &initial, .max_steps_override = steps - 1U});
   const auto opening_read = cosmosim::io::readRestartCheckpointHdf5(opening.restart_path);
+  double clean_dt = 0.5 * k_patch_dt;
+  if (gravity_limited) {
+    const auto probe = runner.run(root / (name + "_probe"),
+                                  {.dt_time_code = k_patch_dt, .write_outputs = true,
+                                   .restart_state_override = &opening_read, .max_steps_override = 1});
+    // The step size itself: a difference of two times is off by rounding.
+    const double limited_dt = cosmosim::io::readRestartCheckpointHdf5(probe.restart_path).integrator_state.dt_time_code;
+    if (rank == 0) std::printf("gravity-limited dt=%g requested=%g\n", limited_dt, k_patch_dt);
+    CHUI_REQUIRE(limited_dt > 0.0 && limited_dt < 0.5 * k_patch_dt);
+    clean_dt = 0.5 * limited_dt;
+  }
   const auto clean = runner.run(root / (name + "_clean"),
-                                {.dt_time_code = 0.5 * k_patch_dt, .write_outputs = true,
+                                {.dt_time_code = clean_dt, .write_outputs = true,
                                  .restart_state_override = &opening_read, .max_steps_override = 1});
   const auto retried = runner.run(
       root / name, {.dt_time_code = k_patch_dt, .write_outputs = true, .initial_state_override = &initial,
@@ -419,6 +442,13 @@ int main(int argc, char** argv) {
       if (mode == "regrid") {
         // Step 3 splits the dense patch; its rejection must undo the regrid.
         runPatchCase(workspace.root(), "regrid", rank, world_size, false, 3U);
+      } else if (mode == "gravity") {
+        // Refined gas with the gravity limit binding, rejected at the regrid
+        // step, after a restart-resumed clean reference.
+        runPatchCase(workspace.root(), "gravity_regrid", rank, world_size, false, 3U,
+                     wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf, false, /*gravity_limited=*/true);
+        runPatchCase(workspace.root(), "gravity_hydro", rank, world_size, false, 2U,
+                     wf::GlobalStepTestRejectPoint::kAfterHydro, false, /*gravity_limited=*/true);
       } else if (mode == "hydro") {
         // Hydro and gravity only, rejected on a later step without a regrid.
         runPatchCase(workspace.root(), "hydro_after_hydro", rank, world_size, false, 2U,
