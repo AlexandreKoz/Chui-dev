@@ -76,7 +76,7 @@ source files reverted the mixed case stops again with the same message.
 | Open-boundary 16^3 non-ideal admission, and wall and multi-patch tiling, have no committed test | #178 | B9 |
 | MHD composition path not run with z-fastest rows or open boundaries | #200, #203 | B9 |
 | Mixed refine and coarsen of magnetic fields is untested | #191 | B11 |
-| A linear field picks up a false current at patch edges when the parent patch is alone | #191 | B11 |
+| A linear field picks up a false current at patch edges when the parent patch is alone | #191 | B10 |
 | Gravity and cooling work terms of the MHD energy budget; expansion work is not exported | #189, #192 | B11 |
 | Coarse-fine EMF authority | #189 | B11 |
 | `cube_mhd_ref_v01` stops with `MHD_NONPOSITIVE_STATE`. Choice: the dual-energy contract in draft #212 | #198, #204 | B10 |

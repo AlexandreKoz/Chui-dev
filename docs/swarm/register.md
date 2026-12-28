@@ -58,7 +58,7 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | A8 | PARTIAL | Zoom with neutrinos refused; CLASS gate not run; refined MHD with response untested (#221) | A17 |
 | B1 | DELIVERED | Tiled execution within 512 B as counted; composition buffers counted by B2 (#178, #208) | B9 (leftovers) |
 | B2 | DELIVERED | Donor cap before allocation and readback verification (#208, #213) | A14 (leftovers) |
-| B4 | PARTIAL | Mixed refine and coarsen untested; false current at patch edges (#191) | B11 (B10 takes the false current if its parent patch check finds a production path) |
+| B4 | PARTIAL | Mixed refine and coarsen untested; false current at patch edges (#191) | B11; B10 for the false current |
 | B5 | PARTIAL | Gravity and cooling work terms open; `MHD-N06` moved to B7 (#189, #192) | B11, B7 |
 | C1 | DELIVERED | Faults around every rename and sync on 1, 2 and 4 ranks (#171). No multi-node filesystem | A15 (leftovers) |
 | C2 | DELIVERED | Budgets close as vectors; old checkpoints load (#174) | C8 (leftovers) |
