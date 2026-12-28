@@ -97,6 +97,25 @@ H⁺/e⁻ pair (1e-10 per H, binding energy debited from the thermal energy): ev
 collisional channel is ∝ n_e, so neutral gas could otherwise never ionize. Metal electrons enter the
 detailed network only through C⁺; other donors are omitted and named.
 
+### Case B set for transported radiation (order C5, owner decision of 2026-12-28)
+
+Read from Hui & Gnedin 1997 (MNRAS 292, 27; arXiv:astro-ph/9612232), appendix A.
+T_H = 157807 K, T_HeI = 285335 K, T_HeII = 631515 K, lambda = 2 T_i / T.
+Used only by the joint radiation solve; other runs keep the KWH96 rates above.
+
+| Quantity | Fit | Stated accuracy |
+|---|---|---|
+| alpha_B H+ | 2.753e-14 lambda_H^1.500 / (1 + (lambda_H/2.740)^0.407)^2.242 | 0.7%, 1 to 1e9 K |
+| alpha_B He+ | 1.26e-14 lambda_HeI^0.750 (Burgess & Seaton 1960), plus the KWH96 dielectronic term | 10%, 5e3 to 5e5 K |
+| alpha_B He++ | 2 x 2.753e-14 lambda_HeII^1.500 / (1 + (lambda_HeII/2.740)^0.407)^2.242 | 2% |
+| Cooling H+ | 3.435e-30 T lambda_H^1.970 / (1 + (lambda_H/2.250)^0.376)^3.720 | 2% |
+| Cooling He+ | k_B T alpha_B He+ | 10% |
+| Cooling He++ | 8 x 3.435e-30 T lambda_HeII^1.970 / (1 + (lambda_HeII/2.250)^0.376)^3.720 | 2% |
+
+Regime limits: recombination photons are absorbed where they are made (He
+recombination photons that would ionize H are not followed). The He+ fit is
+evaluated outside its stated range without clamping.
+
 ### Photo-rates R07–R09 (data + Rahmati 2013, primary)
 
 Γ and the photoheating per ion come from the user TREECOOL table. The

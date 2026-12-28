@@ -251,7 +251,8 @@ void checkStoichiometry(const r::RadiationIntervalReport& rep) {
   const double scale = rep.photo_events_count + rep.photo_recombinations_count;
   CHUI_REQUIRE(scale > 0.0);
   CHUI_REQUIRE(std::abs(rep.photo_net_ionizations_count -
-                        (rep.photo_events_count - rep.photo_recombinations_count)) <= 1.0e-9 * scale);
+                        (rep.photo_events_count + rep.photo_collisional_ionizations_count -
+                         rep.photo_recombinations_count)) <= 1.0e-9 * scale);
   CHUI_REQUIRE(rep.photo_species_residual <= 1.0e-9);
 }
 
@@ -264,7 +265,7 @@ void checkEnergy(const r::RadiationIntervalReport& rep, const r::RadiationRuntim
   CHUI_REQUIRE(scale > 0.0);
   CHUI_REQUIRE(std::abs(rep.photo_absorbed_energy_erg -
                         (gas + rep.photo_chemical_energy_change_erg + rep.photo_recombination_emission_erg +
-                         rep.photo_representation_energy_erg)) <= 1.0e-9 * scale);
+                         rep.photo_cooling_energy_erg + rep.photo_representation_energy_erg)) <= 1.0e-9 * scale);
   CHUI_REQUIRE(rep.photo_energy_residual <= 1.0e-9);
 }
 
@@ -299,6 +300,10 @@ void testJointRecombinationRetry() {
   r::RadiationRuntimeSettings s = settings(1.0);
   s.joint_recombination = true;
   s.config.max_retries = 16U;
+  // The joint solve no longer struggles with this source at the usual
+  // tolerance, so ask for round-off accuracy: the stiffest substeps then miss
+  // it and are retried with half the step.
+  s.coupling.relative_tolerance = 1.0e-16;
   const r::RadiationRuntime rt(s);
   r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
   r::RadiationIntervalInputs in;
@@ -609,6 +614,7 @@ void testSteadySourceReachesCaseBEquilibrium() {
   const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
   const double l = s.coupling.length_cm_per_code;
   double balance = 0.0;  // net recombinations per second in the box
+  double t_first = 0.0;
   for (std::uint32_t row = 0; row < 8U; ++row) {
     auto n = [&](ph::ChemicalSpecies sp) {
       return state.gas_composition.value(layout.speciesLane(static_cast<std::size_t>(sp)), row) /
@@ -616,7 +622,13 @@ void testSteadySourceReachesCaseBEquilibrium() {
              s.coupling.density_cgs_per_code / (ph::chemicalSpeciesInfo(sp).mass_amu * ph::k_amu_g);
     };
     using Sp = ph::ChemicalSpecies;
-    const double t = state.gas_cells.temperature_code[row];
+    using Sp = ph::ChemicalSpecies;
+    // The temperature the solve used: thermal energy over all particles.
+    const double n_e = n(Sp::kHII) + n(Sp::kHeII) + 2.0 * n(Sp::kHeIII);
+    const double particles = n(Sp::kHI) + n(Sp::kHII) + n(Sp::kHeI) + n(Sp::kHeII) + n(Sp::kHeIII) + n_e;
+    const double t = (2.0 / 3.0) * state.gas_cells.density_code[row] * state.gas_cells.internal_energy_code[row] *
+                     s.coupling.energy_density_cgs_per_code / (ph::k_boltzmann_erg_per_k * particles);
+    t_first = row == 0U ? t : t_first;
     const double lambda = 2.0 * 157807.0 / t;
     const double alpha_b = 2.753e-14 * std::pow(lambda, 1.5) * std::pow(1.0 + std::pow(lambda / 2.740, 0.407), -2.242);
     const double ne = n(Sp::kHII) + n(Sp::kHeII) + 2.0 * n(Sp::kHeIII);
@@ -628,8 +640,7 @@ void testSteadySourceReachesCaseBEquilibrium() {
   }
   const double rate = rep.photons_absorbed_count / (in.dt_proper_code * s.coupling.time_s_per_code);
   CHUI_REQUIRE(rate > 0.0);
-  std::fprintf(stderr, "steady source: net recombinations %.6e /s, photons absorbed %.6e /s, T %.1f K\n", balance, rate,
-               state.gas_cells.temperature_code[0]);
+  std::fprintf(stderr, "steady source: net recombinations %.6e /s, photons absorbed %.6e /s, T %.1f K\n", balance, rate, t_first);
   CHUI_REQUIRE(std::abs(balance - rate) <= 0.02 * rate);
 }
 

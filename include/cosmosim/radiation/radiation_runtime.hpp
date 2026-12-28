@@ -60,6 +60,8 @@ struct RadiationRuntimeSettings {
   // second time until it excludes them for RT-coupled cells (not
   // implemented). Available to the reference API and tests.
   bool joint_recombination = false;
+  // Joint mode: T_CMB(z=0) for Compton exchange in cosmological runs, 0 off.
+  double compton_t_cmb0_k = 0.0;
 };
 
 // Pass 04 v03 (M01/M02) live allocation formula of
@@ -132,10 +134,13 @@ struct RadiationIntervalReport {
   double photo_recombinations_count = 0.0;  // gross recombinations (joint mode only)
   double photo_net_ionizations_count = 0.0; // from the committed composition deltas
   double photo_species_residual = 0.0;      // |net - (events - recombinations)| / (events + recombinations); 0 with no events
-  double photo_recombination_emission_erg = 0.0;  // leaves the gas (optically thin, case A)
+  double photo_recombination_emission_erg = 0.0;  // leaves the gas (case B in joint mode)
+  double photo_collisional_ionizations_count = 0.0;  // joint mode only
+  double photo_cooling_energy_erg = 0.0;             // joint mode: radiated thermal energy (signed)
   static constexpr double k_species_ledger_gate = 1.0e-9;
   // Energy closure of the photochemistry exchange (EXP-A06-01). absorbed =
-  // gas gain + ionization energy change + recombination light + representation.
+  // gas gain + ionization energy change + recombination light + radiated
+  // cooling + representation.
   double photo_absorbed_energy_erg = 0.0;         // radiation lane loss, less the carried rounding
   double photo_rounding_energy_erg = 0.0;         // carried lane rounding (each solve within 8 ulp)
   double photo_chemical_energy_change_erg = 0.0;  // from the committed species lanes
@@ -178,6 +183,7 @@ struct RadiationIntervalReport {
   double global_photons_absorbed_count = 0.0;
   double global_photo_recombinations_count = 0.0;
   double global_photo_net_ionizations_count = 0.0;
+  double global_photo_collisional_ionizations_count = 0.0;
   static constexpr double k_momentum_invariant_gate = 1.0e-9;
 };
 
