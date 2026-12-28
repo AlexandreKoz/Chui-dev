@@ -6433,6 +6433,24 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
 };
 }  // namespace
 
+std::unique_ptr<HydroAmrRuntime> makeHydroAmrRuntime(
+    const core::SimulationConfig& config,
+    const core::ModePolicy& mode_policy,
+    const RuntimeServices& services,
+    std::shared_ptr<const physics::EffectiveMultiphaseEosTable> effective_eos_table) {
+  // Defense in depth for callers that bypass ReferenceWorkflow capability
+  // admission: the magnetized dispatch is constructed only for a
+  // configuration whose every MHD predicate is source-supported.
+  if (config.mhd.enabled) {
+    const std::string refusal = mhdProductionDispatchRefusal(config, mode_policy);
+    if (!refusal.empty()) {
+      throw std::invalid_argument("MHD_UNSUPPORTED_PHYSICS: " + refusal);
+    }
+  }
+  return std::make_unique<HydroAmrRuntimeImpl>(
+      config, mode_policy, services, std::move(effective_eos_table));
+}
+
 std::uint64_t agnRefinementAdmissionBytes(std::uint64_t request_bytes, std::uint64_t patch_count,
                                           std::uint64_t cell_count, std::uint64_t round_limit_bytes) {
   constexpr const char* k_what = "AGN refinement admission";
