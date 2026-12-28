@@ -1,8 +1,8 @@
 # Requirement register
 
 One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
-It was not re-derived from the code, except where noted. Rows touched by pull requests merged up to #205
-(`swarm/integration` at `0724811`) are updated from those pull requests and their reviews; see
+It was not re-derived from the code, except where noted. Rows touched by pull requests merged into
+`swarm/integration` up to `6f2d9b07` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -15,6 +15,31 @@ It was not re-derived from the code, except where noted. Rows touched by pull re
 
 A row is source complete only when the five conditions in `plan.md` hold. No row is marked complete here.
 The `baseline.md` suite results cover the tests that exist; they do not show that a row is covered.
+
+## Counts
+
+Tallies of the rows below. Source written, by table:
+
+| Table | Rows | yes | partial | no |
+| --- | --- | --- | --- | --- |
+| Baryonic families | 24 | 17 | 7 | 0 |
+| MHD work items | 10 | 3 | 7 | 0 |
+| MHD general, ideal and non-ideal gates | 27 | 0 | 27 | 0 |
+| MHD performance gates | 12 | 0 | 12 | 0 |
+| MHD workload gates | 10 | 0 | 4 | 6 |
+| Radiation, black hole, AGN and RMHD capabilities | 39 | 4 | 27 | 8 |
+| Expanded physics | 56 | 2 | 47 | 7 |
+| **All** | 178 | 26 | 131 | 21 |
+
+All 178 rows, by column:
+
+| Column | yes | partial | no | refused | not mapped |
+| --- | --- | --- | --- | --- | --- |
+| Source written | 26 | 131 | 21 | - | - |
+| Reachable | 81 | 41 | 33 | 23 | - |
+| Tested | - | 81 | 44 | - | 53 |
+
+No row is source complete, validated or performance measured.
 
 ## Closed by PR #169 (`2d3f359`)
 
@@ -48,7 +73,7 @@ From `bar_baryonic_audit_20261223.md` section 3. The plan places orders by findi
 | `BAR-G01` | TreePM and KDK | A1, A2, A11 | yes | yes | partial | no | no |
 | `BAR-T01` | Time authority (`B02`) | A2 | yes | partial | partial | no | no |
 | `BAR-T02` | Multirate stepping | A1, A2 | yes | partial | not mapped | no | no |
-| `BAR-M01` | Memory governance (`B04`, `B05`) | A3 | partial | partial | not mapped | no | no |
+| `BAR-M01` | Memory governance (`B04`, `B05`) | A3 | partial | partial | partial | no | no |
 | `BAR-M02` | CPU execution | A7 | yes | yes | not mapped | no | no |
 | `BAR-V01` | Science and QA, four modes | A11 | partial | partial | not mapped | no | no |
 | `BAR-V02` | Resource and error controller | A6, A11 | yes | yes | not mapped | no | no |
@@ -60,9 +85,9 @@ Residual defects and passes from `mhd_completion_audit_20261223.md`.
 | ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `MHD-C20-01` | Restart set visible only after collective acceptance | C1 | yes | yes | partial | no | no |
-| `MHD-C20-02` | Donor cap before donor allocation | B2 | partial | yes | partial | no | no |
+| `MHD-C20-02` | Donor cap before donor allocation | B2 | yes | yes | partial | no | no |
 | `MHD-C20-03` | Derefinement (PR #169) and gas-step rollback | A1, A2 | partial | partial | partial | no | no |
-| `MHD-C20-04` | Verify magnetic output on readback | B2 | partial | yes | partial | no | no |
+| `MHD-C20-04` | Verify magnetic output on readback | B2 | yes | yes | partial | no | no |
 | `MHD-21A` | Tiled execution within 512 B per cell | B1 | partial | partial | partial | no | no |
 | `MHD-21B` | Composition chemistry on the real pipeline | B3 | partial | refused | no | no | no |
 | `MHD-F1` | Anisotropic constrained transfer | B4 | partial | partial | partial | no | no |
@@ -157,10 +182,10 @@ Audit section 3, in its order. `RBA-K` numbers are new; findings `RBA-F01` to `F
 | `RBA-K02` | P0 shared source transaction (`F05`, `F06`) | A4 | partial | yes | partial | no | no |
 | `RBA-K03` | P0 Bondi, cold torque and suppressed supply | C6 | yes | yes | not mapped | no | no |
 | `RBA-K04` | P0 instantaneous comparator and disk reservoir | C2 | partial | yes | partial | no | no |
-| `RBA-K05` | P0 halo seeding | C6 | partial | partial | not mapped | no | no |
-| `RBA-K06` | P0 orbit and unresolved friction | C6 | partial | partial | not mapped | no | no |
-| `RBA-K07` | P0 bound-pair merger | C6 | partial | partial | partial | no | no |
-| `RBA-K08` | P0 AGN thermal, kinetic, wind and jet | A4 | partial | yes | not mapped | no | no |
+| `RBA-K05` | P0 halo seeding | C6 | yes | yes | partial | no | no |
+| `RBA-K06` | P0 orbit and unresolved friction | C6 | partial | yes | partial | no | no |
+| `RBA-K07` | P0 bound-pair merger | C6 | partial | yes | partial | no | no |
+| `RBA-K08` | P0 AGN thermal, kinetic, wind and jet | A4 | partial | yes | partial | no | no |
 | `RBA-K09` | P0 AGN radiative channel | C3 | yes | yes | not mapped | no | no |
 | `RBA-K10` | P0 AGN injection resolution (`F07`) | C4 | partial | yes | partial | no | no |
 | `RBA-K11` | P0 M1 radiation | C7 | yes | yes | partial | no | no |
@@ -172,7 +197,7 @@ Audit section 3, in its order. `RBA-K` numbers are new; findings `RBA-F01` to `F
 | `RBA-K17` | P0 symmetric chronology | C7 | partial | partial | not mapped | no | no |
 | `RBA-K18` | P0 AMR and migration | C7 | partial | yes | partial | no | no |
 | `RBA-K19` | P0 restart and output (`F10`) | A10 | partial | partial | partial | no | no |
-| `RBA-K20` | P0 OpenMP and memory governance | A3, C9 | partial | partial | not mapped | no | no |
+| `RBA-K20` | P0 OpenMP and memory governance | A3, C9 | partial | partial | partial | no | no |
 | `RBA-K21` | P1 resolved inward supply | C8 | partial | refused | not mapped | no | no |
 | `RBA-K22` | P1 vector disk and Kerr spin (`F01` to `F03`) | C2 | partial | yes | partial | no | no |
 | `RBA-K23` | P1 thick, thin, slim disks (`F08`) | C2, C8 | partial | partial | partial | no | no |
@@ -206,12 +231,12 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 | `EXP-S01` | P0 One cosmological background | D2 | partial | yes | partial | no | no |
 | `EXP-S02` | P0 Tables and data providers | D2 | partial | partial | partial | no | no |
 | `EXP-S03-a` | P0 Distributed ray geometry | D1 | yes | yes | partial | no | no |
-| `EXP-S03-b` | P1 Evolving lightcone | D5 | partial | no | not mapped | no | no |
+| `EXP-S03-b` | P1 Evolving lightcone | D5 | partial | partial | partial | no | no |
 | `EXP-N01` | P0 Per-eigenstate neutrino background | D2 | yes | yes | partial | no | no |
 | `EXP-N02` | P0 Species initial conditions | D2 | partial | partial | partial | no | no |
 | `EXP-N03` | P0 Neutrino PM response | A8 | partial | yes | partial | no | no |
 | `EXP-N04` | P1 Neutrino particles | A9 | partial | refused | no | no | no |
-| `EXP-N05-a` | P0 Species power spectra | A8 | partial | partial | not mapped | no | no |
+| `EXP-N05-a` | P0 Species power spectra | A8 | partial | partial | partial | no | no |
 | `EXP-N05-b` | P1 Particle diagnostics | A9 | partial | no | not mapped | no | no |
 | `EXP-R01` | P0 M1 with H and He coupling | C5 | partial | partial | not mapped | no | no |
 | `EXP-R02-a` | P0 Ionizing photon accounting | C5 | partial | refused | partial | no | no |
@@ -258,8 +283,9 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `0724811` (#205). #196 is this register's own update. "Accepted" is the verdict of a separate review thread on
-the merged change. Open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
+Every pull request merged into `swarm/integration` up to `6f2d9b07`. #196 and #206 are this register's own updates. "Accepted" is the verdict of a separate review thread on
+the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
+For the later pull requests, most are recorded only in their descriptions and in this table.
 A row not listed here was not changed. No row is source complete.
 
 | PR | Order | Review | Rows | What the evidence shows |
@@ -292,6 +318,19 @@ A row not listed here was not changed. No row is source complete.
 | #203 | none | accepted | `BAR-D01` | Open boundaries take inflow composition from the edge cell |
 | #204 | none | accepted | `BAR-C01`, `EXP-I05` | H2 dissociation stays finite in hot gas; settings let more cosmological decks run |
 | #205 | none | accepted | `BAR-A01` | Regrid no longer gives new gas cells the IDs of other particles |
+| #207 | none | accepted | none | Ledger note on possible speed-ups; no code |
+| #209 | none | accepted | none | Proposes order A12 (hierarchical time steps for gas runs). Not started |
+| #210 | A3 | accepted | `BAR-M01`, `C01` (`B04`, `B05`); `RBA-K20` | Gas composition is admitted before allocation and refused on all ranks; node memory band is atomic. `EXP-I04` unchanged |
+| #208 | B2 | accepted | `MHD-C20-02`, `C20-04` | Donor cap checked before allocation; magnetic output verified on readback; composition buffers under their own limit (owner's choice). Open: the non-MHD AMR donor list is uncapped; checkpoint manifest metadata is not reserved |
+| #213 | B2 follow-up | accepted | `MHD-MP03` | Only MHD and composition traffic counts against the MHD communication budget. A new MHD communication label must be added to the list |
+| #214 | A4 | accepted | `RBA-K02`, `K08` (`F06`, `EXP-A06-06`) | Source transactions publish as a group with no allocation after the vote. `K02` stays partial |
+| #216 | D5 | accepted | `EXP-S03-b` | Evolving lightcone maps of y, optical depth, kSZ and dispersion measure. MHD and hierarchical steps are refused; no HEALPix. Full suite not run by the author |
+| #221 | A8 | accepted | `EXP-N03`, `N05-a` (`EXP-A06-03`) | Unequal neutrino masses, species spectra, restart epoch check. Open: the CLASS 1% comparison was not run; zoom runs with neutrinos are refused; neutrino phase sampling |
+| #220 | C6 | accepted | `RBA-K05` to `K07` | Seeding, friction and mergers on several ranks. Open: gas drag, friction timestep limit, recoil; the merger tidal context has no formula in the specification. `K03` has no torque rank test |
+| #219 | none | accepted | `BAR-A01` | Composition check at regrid uses compensated sums, so large uniform regrids are no longer refused. Tolerance unchanged |
+| #217 | A3 follow-up | accepted | `BAR-M01`, `C01` (`B04`) | The restart composition image is admitted before allocation |
+| #215 | none | accepted | `BAR-H02` | Neighbour threshold for dual energy, default 0.003 (owner's choice), removes spurious heating. Results change |
+| #211 | none | accepted | `BAR-C01` | Tighter ionized-hydrogen tolerance (owner's choice) ends the large divergence with stellar evolution. Some hot long-step cells still run out of substeps |
 
 ### Full suite evidence
 
@@ -304,6 +343,10 @@ A row not listed here was not changed. No row is source complete.
 | `a772b11` | #175, #176, #179 | 480 passed, 1 skipped, 0 failed |
 | `8d8fb5f` | #180, #174, #181 | 480 passed, 1 skipped, 0 failed |
 | `6cf6ba6` | #177, #182, #173, #178, #185, #183, #186 | 500 passed, 0 skipped, 0 failed |
-| `7eaae06` | #187, #188, #190, #184, #194, #189, #192, #193, #197, #201, #199, #200, #191, #195, #198, #202, #203, #204 | 527 passed, 0 failed, with the 6 slowest tests left out (result reported by the owner; no log in `reviews/`) |
+| `7eaae06` | #187, #188, #190, #184, #194, #189, #192, #193, #197, #201, #199, #200, #191, #195, #198, #202, #203, #204 | 533 passed, 0 failed, in two runs: 527 without the 6 slowest (reported by the owner, no log) and the 6 slowest (logged, with 3 other tests) |
+| `75e5eb7c` | #205, #207, #209, #210, #208 (and #196, #206) | 536 passed, 0 failed |
+| `067e20ec` | #213, #214 | 536 passed, 0 failed |
+| `a8240915` (local trial merge, not on the branch) | #219, #217, #216, #215, #211 on `067e20ec`; without #220 and #221 | 539 passed, 0 failed |
+| `6f2d9b07` | #216, #221, #220, #219, #217, #215, #211 | 539 tests; run pending on 28 December 2026 |
 
-The 6 slowest tests have not completed at `7eaae06`, and no full run covers #205.
+No completed full run on `swarm/integration` covers the pull requests merged after #214 yet.
