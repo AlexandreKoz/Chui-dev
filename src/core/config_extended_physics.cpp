@@ -223,6 +223,7 @@ const std::vector<ExtendedKeyDefault>& extendedPhysicsKeyDefaults() {
       {"neutrinos.particle_max_drift_cells", "0"},
       {"neutrinos.particle_seed", "1"},
       {"neutrinos.profile_bins", "0"},
+      {"neutrinos.spectrum_mesh", "0"},
       {"neutrinos.profile_r_min_mpc_comoving", "0"},
       {"neutrinos.profile_r_max_mpc_comoving", "0"},
   };
@@ -281,6 +282,7 @@ void parseExtendedPhysicsConfig(const ExtendedKeyLookup& lookup, SimulationConfi
         parseFinite(lookup("neutrinos.particle_max_drift_cells"), "neutrinos.particle_max_drift_cells");
     nu.particle_seed = parseUint64(lookup("neutrinos.particle_seed"), "neutrinos.particle_seed");
     nu.profile_bins = parseUint32(lookup("neutrinos.profile_bins"), "neutrinos.profile_bins");
+    nu.spectrum_mesh = parseUint32(lookup("neutrinos.spectrum_mesh"), "neutrinos.spectrum_mesh");
     nu.profile_r_min_mpc_comoving =
         parseFinite(lookup("neutrinos.profile_r_min_mpc_comoving"), "neutrinos.profile_r_min_mpc_comoving");
     nu.profile_r_max_mpc_comoving =
@@ -329,6 +331,7 @@ void appendExtendedPhysicsNormalizedText(NormalizedConfigStream& stream, const E
       stream << "particle_max_drift_cells = " << nu.particle_max_drift_cells << '\n';
       stream << "particle_seed = " << nu.particle_seed << '\n';
       stream << "profile_bins = " << nu.profile_bins << '\n';
+      stream << "spectrum_mesh = " << nu.spectrum_mesh << '\n';
       stream << "profile_r_min_mpc_comoving = " << nu.profile_r_min_mpc_comoving << '\n';
       stream << "profile_r_max_mpc_comoving = " << nu.profile_r_max_mpc_comoving << '\n';
     }
@@ -409,12 +412,17 @@ void validateNeutrinos(const SimulationConfig& config) {
     allowed.particle_max_drift_cells = nu.particle_max_drift_cells;
     allowed.particle_seed = nu.particle_seed;
     allowed.profile_bins = nu.profile_bins;
+    allowed.spectrum_mesh = nu.spectrum_mesh;
     allowed.profile_r_min_mpc_comoving = nu.profile_r_min_mpc_comoving;
     allowed.profile_r_max_mpc_comoving = nu.profile_r_max_mpc_comoving;
     require(nu == allowed, name + " takes no Boltzmann tables: table_* / response_* keys would have no effect");
     require(nu.particle_max_drift_cells > 0.0,
             name + " needs neutrinos.particle_max_drift_cells > 0: the largest rms neutrino move per step in PM "
                    "cells (no default)");
+    // The reference FFT is serial and radix-2; every rank holds two full meshes.
+    require(nu.spectrum_mesh == 0U || (nu.spectrum_mesh >= 8U && nu.spectrum_mesh <= 512U &&
+                                       (nu.spectrum_mesh & (nu.spectrum_mesh - 1U)) == 0U),
+            "neutrinos.spectrum_mesh must be 0 or a power of two in [8, 512]");
     if (nu.profile_bins == 0U) {
       require(nu.profile_r_min_mpc_comoving == 0.0 && nu.profile_r_max_mpc_comoving == 0.0,
               "neutrinos.profile_r_* would have no effect with neutrinos.profile_bins = 0");
@@ -439,6 +447,7 @@ void validateNeutrinos(const SimulationConfig& config) {
     return;
   }
   require(nu.particle_max_drift_cells == 0.0 && nu.particle_seed == 1U && nu.profile_bins == 0U &&
+              nu.spectrum_mesh == 0U &&
               nu.profile_r_min_mpc_comoving == 0.0 && nu.profile_r_max_mpc_comoving == 0.0,
           "neutrinos.particle_* / profile_* keys apply only to neutrinos.method=particles or delta_f");
   if (nu.method == NeutrinoMethodConfig::kBackgroundOnly) {

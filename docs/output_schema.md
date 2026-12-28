@@ -825,5 +825,6 @@ radiation groups remain version 1.
   velocity when slow). IC velocities are the bulk part only; CHUI adds the thermal part.
 * `delta_f` adds `/PartType2/CHUI_NeutrinoDensityContrast` (`float64`), required in the IC file and written to
   snapshots.
+* `diagnostics/neutrino_particle_spectrum_step########.csv` (`chui_neutrino_particle_spectrum_v1`).
 * `diagnostics/neutrino_halo_profile_step########.csv` (`chui_neutrino_halo_profile_v1`): see the extended
   physics numerical contracts.

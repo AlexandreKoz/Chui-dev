@@ -1,3 +1,4 @@
+#include "cosmosim/workflows/gravity_source_ownership.hpp"
 #include "cosmosim/workflows/analysis_runtime.hpp"
 
 #include <algorithm>
@@ -105,7 +106,7 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
 
   // A9 (EXP-N05-b): neutrino density profiles around the friends-of-friends
   // haloes of the clustered matter. Collective; rank zero writes one CSV.
-  void reportNeutrinoHaloProfiles(const core::StepContext& context, std::uint64_t step, double scale_factor) {
+  void reportNeutrinoParticles(const core::StepContext& context, std::uint64_t step, double scale_factor) {
     const core::SimulationState& state = context.state;
     const parallel::MpiContext& mpi = m_services.mpi_context;
     const auto rank = static_cast<std::uint32_t>(mpi.worldRank());
@@ -118,6 +119,9 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
     std::vector<std::uint64_t> ids;
     std::vector<std::array<double, 3>> nu_positions;
     std::vector<double> nu_masses;
+    neutrinos::NeutrinoWeightStatistics weights;
+    weights.minimum = std::numeric_limits<double>::infinity();
+    weights.maximum = -std::numeric_limits<double>::infinity();
     std::exception_ptr preparation_failure;
     try {
       for (std::size_t i = 0; i < state.particles.size(); ++i) {
@@ -129,10 +133,17 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
           const std::uint64_t id = state.particle_sidecar.particle_id[i];
           const double u_squared = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
           double gravitating = state.particles.mass_code[i] * neutrinos::relativisticGamma(u_squared, light_speed);
+          double weight = 1.0;
           if (delta_f) {
-            gravitating *= model.weight(id, u_squared, scale_factor,
-                                        state.particle_sidecar.neutrino_density_contrast.at(i));
+            weight = model.weight(id, u_squared, scale_factor,
+                                  state.particle_sidecar.neutrino_density_contrast.at(i));
+            gravitating *= weight;
           }
+          weights.count += 1.0;
+          weights.sum += weight;
+          weights.sum_sq += weight * weight;
+          weights.minimum = std::min(weights.minimum, weight);
+          weights.maximum = std::max(weights.maximum, weight);
           nu_positions.push_back({state.particles.position_x_comoving[i], state.particles.position_y_comoving[i],
                                   state.particles.position_z_comoving[i]});
           nu_masses.push_back(gravitating);
@@ -149,7 +160,11 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
         ids.push_back(state.particle_sidecar.particle_id[i]);
       }
     } catch (...) { preparation_failure = std::current_exception(); }
-    FailureCoordinator(m_services).rethrowCollectiveFailure(preparation_failure, "neutrino halo profile inputs");
+    FailureCoordinator(m_services).rethrowCollectiveFailure(preparation_failure, "neutrino particle report inputs");
+    if (m_config.extended.neutrinos.spectrum_mesh != 0U) {
+      writeNeutrinoSpectrum(state, step, scale_factor, delta_f, nu_positions, nu_masses, weights);
+    }
+    if (m_config.extended.neutrinos.profile_bins == 0U) return;
 
     analysis::HaloParticleView view;
     view.position_x_comoving = x;
@@ -213,13 +228,7 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
     if (mpi.isRoot()) {
       try {
         for (std::size_t i = 0; i < sums.size(); ++i) sums[i] = {flat[3U * i], flat[3U * i + 1U], flat[3U * i + 2U]};
-        const core::LambdaCdmBackground background(core::cosmologyBackgroundConfigFromSimulation(m_config));
-        const core::UnitSystem units = core::makeUnitSystem(
-            m_config.units.length_unit, m_config.units.mass_unit, m_config.units.velocity_unit);
-        // Comoving energy-mass density, matching the gamma m carried by each marker.
-        const double mean_density = background.totalMassiveNeutrinoDensityParameter(scale_factor) *
-            scale_factor * scale_factor * scale_factor * background.criticalDensity0Si() *
-            units.length_si_per_code * units.length_si_per_code * units.length_si_per_code / units.mass_si_per_code;
+        const double mean_density = neutrinoMeanDensityCode(scale_factor);
         const std::filesystem::path directory =
             std::filesystem::path(m_config.output.output_directory) / m_config.output.run_name / "diagnostics";
         std::filesystem::create_directories(directory);
@@ -233,6 +242,118 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
       } catch (...) { publication_failure = std::current_exception(); }
     }
     FailureCoordinator(m_services).rethrowCollectiveFailure(publication_failure, "neutrino halo profile publication");
+  }
+
+  // Comoving energy-mass density of the neutrino background, code units.
+  [[nodiscard]] double neutrinoMeanDensityCode(double scale_factor) const {
+    const core::LambdaCdmBackground background(core::cosmologyBackgroundConfigFromSimulation(m_config));
+    const core::UnitSystem units = core::makeUnitSystem(
+        m_config.units.length_unit, m_config.units.mass_unit, m_config.units.velocity_unit);
+    return background.totalMassiveNeutrinoDensityParameter(scale_factor) *
+        scale_factor * scale_factor * scale_factor * background.criticalDensity0Si() *
+        units.length_si_per_code * units.length_si_per_code * units.length_si_per_code / units.mass_si_per_code;
+  }
+
+  // A9 (EXP-N05-b): matter, cross and neutrino spectra of the particle methods.
+  // Every rank deposits on the full spectrum_mesh^3 grid, the grids are summed,
+  // and rank zero runs the serial reference FFT. Collective.
+  void writeNeutrinoSpectrum(const core::SimulationState& state, std::uint64_t step, double scale_factor,
+                             bool delta_f, std::span<const std::array<double, 3>> nu_positions, std::span<const double> nu_masses,
+                             neutrinos::NeutrinoWeightStatistics weights) {
+    const parallel::MpiContext& mpi = m_services.mpi_context;
+    const std::size_t n = m_config.extended.neutrinos.spectrum_mesh;
+    const std::array<double, 3> box = core::boxSizeCode(m_config);
+    if (box[0] != box[1] || box[0] != box[2]) {
+      throw std::runtime_error("neutrinos.spectrum_mesh needs a cubic box");
+    }
+    const double volume = box[0] * box[0] * box[0];
+    core::MemoryReservation reservation;
+    neutrinos::SpeciesMesh cold_mesh;
+    neutrinos::SpeciesMesh nu_mesh;
+    // Sums over ranks: cold mass, cold mass^2, nu mass^2, nu count, weight, weight^2.
+    std::vector<double> sums{0.0, 0.0, 0.0, weights.count, weights.sum, weights.sum_sq};
+    const double nu_mean = neutrinoMeanDensityCode(scale_factor);
+    std::exception_ptr deposit_failure;
+    try {
+      if (m_services.memory_governor != nullptr) {
+        // Two real meshes on every rank and two complex FFT copies on the root.
+        reservation = m_services.memory_governor->reserve(
+            core::MemoryClass::kPhaseResident,
+            static_cast<std::uint64_t>(n) * n * n * (2U * sizeof(double) + 4U * sizeof(double)),
+            "analysis.neutrino_particle_spectrum");
+        reservation.commit();
+      }
+      // The cold field has the gravity sources' ownership: non-gas particles and
+      // leaf gas cells.
+      const auto rows = internal::selectAuthoritativeGravitySourceRows(
+          state, static_cast<std::uint32_t>(mpi.worldRank()), static_cast<std::uint32_t>(std::max(mpi.worldSize(), 1)),
+          "neutrino spectrum cold field");
+      std::vector<std::array<double, 3>> cold_positions;
+      std::vector<double> cold_masses;
+      const auto add_cold = [&](double x, double y, double z, double mass) {
+        cold_positions.push_back({x, y, z});
+        cold_masses.push_back(mass);
+        sums[0] += mass;
+        sums[1] += mass * mass;
+      };
+      for (const std::uint32_t row : rows.particle_rows) {
+        if (state.particleSpeciesTag(row) == static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino)) continue;
+        add_cold(state.particles.position_x_comoving[row], state.particles.position_y_comoving[row],
+                 state.particles.position_z_comoving[row], state.particles.mass_code[row]);
+      }
+      for (const std::uint32_t cell : rows.gas_cell_rows) {
+        const auto gas = internal::authoritativeGasGravitySource(state, cell, "neutrino spectrum cold field");
+        add_cold(gas.x_comoving, gas.y_comoving, gas.z_comoving, gas.mass_code);
+      }
+      for (const double m : nu_masses) sums[2] += m * m;
+      // Deposit at unit mean density; the contrast is formed after the sum.
+      cold_mesh = neutrinos::depositCloudInCell(cold_positions, cold_masses, n, box[0], 1.0);
+      nu_mesh = neutrinos::depositCloudInCell(nu_positions, nu_masses, n, box[0], 1.0);
+      for (double& value : cold_mesh.delta) value += 1.0;
+      for (double& value : nu_mesh.delta) value += 1.0;
+    } catch (...) { deposit_failure = std::current_exception(); }
+    FailureCoordinator(m_services).rethrowCollectiveFailure(deposit_failure, "neutrino spectrum deposit");
+    if (mpi.isEnabled() && mpi.worldSize() > 1) {
+      mpi.allreduceSumDoublesInPlace(sums);
+      mpi.allreduceSumDoublesInPlace(cold_mesh.delta);
+      mpi.allreduceSumDoublesInPlace(nu_mesh.delta);
+      weights.minimum = mpi.allreduceMinDouble(weights.minimum);
+      weights.maximum = -mpi.allreduceMinDouble(-weights.maximum);
+    }
+    weights.count = sums[3];
+    weights.sum = sums[4];
+    weights.sum_sq = sums[5];
+    std::exception_ptr publication_failure;
+    if (mpi.isRoot()) {
+      try {
+        const double cold_mean = sums[0] / volume;
+        if (!(cold_mean > 0.0) || !(nu_mean > 0.0)) {
+          throw std::runtime_error("neutrino spectrum needs positive cold and neutrino mean densities");
+        }
+        for (double& value : cold_mesh.delta) value = value / cold_mean - 1.0;
+        for (double& value : nu_mesh.delta) value = value / nu_mean - 1.0;
+        const std::size_t bins = n / 2U;
+        const double f_nu = nu_mean / (nu_mean + cold_mean);
+        const neutrinos::SpeciesSpectra spectra = neutrinos::combineSpeciesSpectra(
+            neutrinos::crossPowerSpectrum(cold_mesh, cold_mesh, bins, true),
+            neutrinos::crossPowerSpectrum(cold_mesh, nu_mesh, bins, true),
+            neutrinos::crossPowerSpectrum(nu_mesh, nu_mesh, bins, true), f_nu);
+        const double background_mass = nu_mean * volume;
+        // Particles: V sum m^2 / (sum m)^2; delta-f: V sum (w m)^2 / M_bg^2.
+        const double nu_noise = volume * sums[2] / (background_mass * background_mass);
+        const std::filesystem::path directory =
+            std::filesystem::path(m_config.output.output_directory) / m_config.output.run_name / "diagnostics";
+        std::filesystem::create_directories(directory);
+        std::ostringstream name;
+        name << "neutrino_particle_spectrum_step" << std::setw(8) << std::setfill('0') << step << ".csv";
+        std::ofstream out(directory / name.str(), std::ios::trunc);
+        out << neutrinos::formatParticleSpectrumCsv(spectra, delta_f, scale_factor, f_nu,
+                                                    volume * sums[1] / (sums[0] * sums[0]), nu_noise, weights);
+        out.close();
+        if (!out) throw std::runtime_error("cannot write " + (directory / name.str()).string());
+      } catch (...) { publication_failure = std::current_exception(); }
+    }
+    FailureCoordinator(m_services).rethrowCollectiveFailure(publication_failure, "neutrino spectrum publication");
   }
 
   // G3.4: operational zoom-contamination report at the run-health cadence
@@ -371,9 +492,10 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
       throw std::runtime_error(
           "analysis completed-state scale factor must be finite and positive");
     }
-    if (neutrinos::usesNeutrinoParticles(m_config) && m_config.extended.neutrinos.profile_bins != 0U &&
+    if (neutrinos::usesNeutrinoParticles(m_config) &&
+        (m_config.extended.neutrinos.profile_bins != 0U || m_config.extended.neutrinos.spectrum_mesh != 0U) &&
         step % static_cast<std::uint64_t>(m_config.analysis.science_light_interval_steps) == 0) {
-      reportNeutrinoHaloProfiles(context, step, scale_factor);
+      reportNeutrinoParticles(context, step, scale_factor);
     }
     const auto run = [&](analysis::DiagnosticClass diagnostic_class,
                          core::MemoryReservation* reservation = nullptr) {

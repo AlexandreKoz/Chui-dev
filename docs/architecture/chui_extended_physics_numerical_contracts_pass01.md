@@ -194,6 +194,13 @@ shells from `profile_r_min_mpc_comoving` to `profile_r_max_mpc_comoving` plus th
 particle count, density contrast (`mass/(Vρ̄) − 1`, or `mass/(Vρ̄)` for δf), noise `√Σm²/(Vρ̄)` and
 `resolved = 0` inside one PM cell.
 
+### Particle and δf spectra (N05, order A9)
+When diagnostics are on and `neutrinos.spectrum_mesh > 0`, at the science light interval the run writes
+`diagnostics/neutrino_particle_spectrum_step########.csv` (`chui_neutrino_particle_spectrum_v1`): the estimator
+of the next section with CIC deconvolution on `spectrum_mesh/2` shells, cold matter against its own mean and
+neutrinos against the background energy-mass density, with both noise powers (reported, not subtracted) and the
+count, mean, rms, minimum and maximum of the weights. The cold field is the non-gas particles and leaf gas cells.
+
 ### Species statistics (N05)
 CIC deposit against the BACKGROUND mean; `P_XY = V⟨Re δ_X δ_Y*⟩/N⁶`, optional `W⁻²` CIC deconvolution;
 `P_m = f_cb²P_cc + 2f_cb f_ν P_cν + f_ν² P_νν`; shot noise `VΣm²/(Σm)²`; δf noise `VΣ(wm)²/M_bg²`;

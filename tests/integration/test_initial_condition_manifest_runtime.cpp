@@ -200,7 +200,7 @@ std::string neutrinoConfigText(const std::filesystem::path& source, const std::f
       "[physics]\nenable_cooling = false\nenable_star_formation = false\nenable_feedback = false\n"
       "enable_stellar_evolution = false\n"
       "[analysis]\nscience_light_interval_steps = 1\n"
-      "[neutrinos]\nmethod = " + method + "\nparticle_max_drift_cells = 0.5\nprofile_bins = 4\n"
+      "[neutrinos]\nmethod = " + method + "\nparticle_max_drift_cells = 0.5\nprofile_bins = 4\nspectrum_mesh = 8\n"
       "profile_r_min_mpc_comoving = 1.0\nprofile_r_max_mpc_comoving = 10.0\n"
       "[output]\nrun_name = nu_" + method + "\noutput_directory = " + root.string() +
       "\nsnapshot_interval_steps = 1\nwrite_restarts = true\n";
@@ -334,6 +334,18 @@ void checkNeutrinoParticles(const std::filesystem::path& root,
       rows += !line.empty() && line[0] >= '0' && line[0] <= '9' ? 1U : 0U;
     }
     assert(rows >= 5U);  // the central ball and four shells of at least one halo
+
+    // Spectra: four bins, and the delta-f weight 0.2 of the initial state
+    // barely moves in two tiny steps.
+    std::ifstream spectrum(diagnostics / "neutrino_particle_spectrum_step00000002.csv");
+    std::size_t bins = 0U;
+    double weight_mean = 0.0;
+    for (std::string line; std::getline(spectrum, line);) {
+      if (line.rfind("# weight_mean = ", 0) == 0U) weight_mean = std::stod(line.substr(16U));
+      bins += !line.empty() && line[0] >= '0' && line[0] <= '9' ? 1U : 0U;
+    }
+    assert(bins == 4U);
+    assert(method == "particles" ? weight_mean == 1.0 : std::abs(weight_mean - 0.2) < 0.05);
 
     // Stop after one step and resume: same final state as the uninterrupted
     // two-step run, with the delta-f lane carried by the checkpoint.

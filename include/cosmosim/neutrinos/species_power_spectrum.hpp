@@ -93,4 +93,20 @@ void accumulateHaloShells(std::span<const std::array<double, 3>> centres,
                                                std::span<const NeutrinoShellSums> sums, double mean_density,
                                                bool delta_f, double pm_cell_size, double scale_factor);
 
+// ----------------------------------------- particle / delta-f run spectra
+struct NeutrinoWeightStatistics {
+  double count = 0.0;
+  double sum = 0.0;
+  double sum_sq = 0.0;
+  double minimum = 0.0;
+  double maximum = 0.0;
+};
+
+// CSV "chui_neutrino_particle_spectrum_v1". Noise powers are reported, not
+// subtracted; weights are 1 for ordinary particles.
+[[nodiscard]] std::string formatParticleSpectrumCsv(const SpeciesSpectra& spectra, bool delta_f,
+                                                    double scale_factor, double f_nu, double cold_noise,
+                                                    double neutrino_noise,
+                                                    const NeutrinoWeightStatistics& weights);
+
 }  // namespace cosmosim::neutrinos

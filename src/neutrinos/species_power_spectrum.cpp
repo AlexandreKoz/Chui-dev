@@ -4,6 +4,7 @@
 
 #include "cosmosim/core/constants.hpp"
 
+#include <iomanip>
 #include <algorithm>
 #include <string>
 #include <sstream>
@@ -264,6 +265,26 @@ std::string formatHaloProfileCsv(std::span<const std::uint64_t> halo_ids, std::s
           << (inner >= pm_cell_size ? 1 : 0) << '\n';
       inner = outer;
     }
+  }
+  return out.str();
+}
+
+std::string formatParticleSpectrumCsv(const SpeciesSpectra& spectra, bool delta_f, double scale_factor,
+                                      double f_nu, double cold_noise, double neutrino_noise,
+                                      const NeutrinoWeightStatistics& weights) {
+  const double count = std::max(weights.count, 1.0);
+  std::ostringstream out;
+  out << std::setprecision(17) << "# chui_neutrino_particle_spectrum_v1\n# estimator = "
+      << (delta_f ? "delta_f" : "particles") << "\n# scale_factor = " << scale_factor << "\n# f_nu = " << f_nu
+      << "\n# cold_noise_power = " << cold_noise << "\n# neutrino_noise_power = " << neutrino_noise
+      << "\n# neutrino_particles = " << weights.count << "\n# weight_mean = " << weights.sum / count
+      << "\n# weight_rms = " << std::sqrt(weights.sum_sq / count) << "\n# weight_min = " << weights.minimum
+      << "\n# weight_max = " << weights.maximum << "\n# lengths are comoving code units\n"
+      << "k,modes,p_cold_cold,p_cold_nu,p_nu_nu,p_total\n";
+  for (std::size_t i = 0; i < spectra.cold_cold.size(); ++i) {
+    if (spectra.cold_cold[i].modes == 0U) continue;
+    out << spectra.cold_cold[i].k_center << ',' << spectra.cold_cold[i].modes << ',' << spectra.cold_cold[i].power
+        << ',' << spectra.cold_nu[i].power << ',' << spectra.nu_nu[i].power << ',' << spectra.total[i].power << '\n';
   }
   return out.str();
 }

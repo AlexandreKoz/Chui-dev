@@ -1203,6 +1203,7 @@ the mesh resolution.
 | `particle_seed` | `1` | Seed of the thermal momenta, which depend only on (seed, particle ID). |
 | `profile_bins` | `0` | Logarithmic shells of the halo neutrino profile; `0` turns it off. |
 | `profile_r_min_mpc_comoving`, `profile_r_max_mpc_comoving` | `0` | Inner and outer shell radius. |
+| `spectrum_mesh` | `0` | Cubic mesh of the cold, cross and neutrino power spectra: a power of two in [8, 512], `0` off. Every rank holds two full meshes; cubic box only. |
 
 Refused for now: hierarchical rungs, zoom correction, non-periodic boundaries, MHD, GPU devices and generated ICs.
 `mode.ic_part_type2_policy` must stay at `reject`, because CHUI assigns `PartType2` itself.

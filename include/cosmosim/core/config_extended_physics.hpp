@@ -53,6 +53,8 @@ struct NeutrinoPerturbationConfig {
   double particle_max_drift_cells = 0.0;    // required: rms neutrino move per step in PM cells
   std::uint64_t particle_seed = 1U;         // thermal momentum sampling, keyed by particle ID
   // N05 halo neutrino profiles (profile_bins = 0 disables them).
+  // N05 particle / delta-f spectra on a cubic reference mesh (0 disables them).
+  std::uint32_t spectrum_mesh = 0U;
   std::uint32_t profile_bins = 0U;          // logarithmic shells between r_min and r_max
   double profile_r_min_mpc_comoving = 0.0;
   double profile_r_max_mpc_comoving = 0.0;
