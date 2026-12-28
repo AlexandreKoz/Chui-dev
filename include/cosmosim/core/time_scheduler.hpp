@@ -288,6 +288,9 @@ class HierarchicalTimeBinScheduler {
 
   void reset(std::uint32_t element_count, std::uint8_t initial_bin, std::uint64_t start_tick = 0);
   void appendElements(std::uint32_t new_element_count, std::uint8_t initial_bin, std::uint64_t first_activation_tick);
+  // Order C6: a remap by particle ID closes the substep and drops the active
+  // set. When `before` had a substep open, reopen it here at the same tick.
+  void resumeOpenSubstep(const HierarchicalTimeBinScheduler& before);
   // Order C6: replace this scheduler with a staged copy of it. Cannot fail.
   // When the active set is unchanged its storage is kept, because an open
   // step context holds a span into it.

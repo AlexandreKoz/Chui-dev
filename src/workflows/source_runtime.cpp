@@ -2768,6 +2768,14 @@ class SourceRuntimeImpl final : public SourceRuntime {
         context.retired_particle_ids->insert(context.retired_particle_ids->end(),
                                              bridge_report.removed_particle_ids.begin(),
                                              bridge_report.removed_particle_ids.end());
+        // The removal renumbered the particle rows, so the step's active set,
+        // taken from the old rows, is replaced by the scheduler's new one.
+        if (context.particle_scheduler != nullptr && context.active_set.particles_from_scheduler) {
+          context.active_set.particle_indices = context.particle_scheduler->activeElements();
+          context.active_set.particles_are_subset =
+              context.active_set.particle_indices.size() != context.state.particles.size();
+          context.active_set.source_particle_index_generation = context.state.particleIndexGeneration();
+        }
       }
     }
     if (black_hole_report.counters.gas_mass_removed_code > 0.0 || rt_bh_agn_gas_mutated) {

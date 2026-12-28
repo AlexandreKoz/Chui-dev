@@ -2024,6 +2024,19 @@ std::uint64_t HierarchicalTimeBinScheduler::binPeriodTicks(std::uint8_t bin_inde
   return powerOfTwo(clampBin(bin_index));
 }
 
+void HierarchicalTimeBinScheduler::resumeOpenSubstep(const HierarchicalTimeBinScheduler& before) {
+  if (!before.m_substep_open) return;
+  // A rung-zero scheduler exports its open substep as raised active flags,
+  // which import as a generic representation. Lower them first so that it
+  // returns to the uniform form it had.
+  if (before.m_representation == SchedulerRepresentation::kUniformRungZero) {
+    TimeBinPersistentState persistent_state = exportPersistentState();
+    std::fill(persistent_state.active_flag.begin(), persistent_state.active_flag.end(), std::uint8_t{0U});
+    importPersistentState(persistent_state);
+  }
+  (void)beginSubstep();
+}
+
 std::span<const std::uint32_t> HierarchicalTimeBinScheduler::beginSubstep() {
   if (m_substep_open) {
     throw std::runtime_error(schedulerContextMessage(

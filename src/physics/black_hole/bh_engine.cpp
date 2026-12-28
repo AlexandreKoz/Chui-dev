@@ -1465,6 +1465,7 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
         out.scheduler.emplace(*ctx.particle_scheduler);
         core::remapSchedulerByParticleId(*out.scheduler, state.particle_sidecar.particle_id,
                                          next_state.particle_sidecar.particle_id);
+        out.scheduler->resumeOpenSubstep(*ctx.particle_scheduler);
       }
       report.removed_particle_ids.reserve(out.removed.size());
       return out;

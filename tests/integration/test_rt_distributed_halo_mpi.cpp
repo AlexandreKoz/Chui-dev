@@ -41,6 +41,7 @@
 #include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
+#include "cosmosim/physics/black_hole/bh_lifecycle.hpp"
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_transport.hpp"
@@ -669,6 +670,9 @@ void testWorkflowRestart(int rank, int size) {
       "gravity_solver = treepm\n"
       "hydro_solver = godunov_fv\n"
       "treepm_pm_grid = 16\n"
+      "treepm_asmth_cells = 4.0\n"
+      "treepm_rcut_cells = 7.0\n"
+      "gravity_softening = 1500.0 kpc\n"
       "treepm_enable_window_deconvolution = false\n"
       "\n"
       "[physics]\n"
@@ -683,11 +687,13 @@ void testWorkflowRestart(int rank, int size) {
       "bh_dynamics_model = unresolved_chandrasekhar\n"
       "bh_df_neighbor_count = 8\n"
       "bh_merger_model = bound_pair\n"
+      // Wide enough for the first two seeds, which are at rest relative to each other.
+      "bh_merger_radius_softening_factor = 20.0\n"
       "bh_enable_seeding = true\n"
       "bh_seed_model = halo_fof\n"
       "bh_seed_cadence_steps = 2\n"
       "bh_seed_halo_mass_threshold_code = 1.0e-6\n"
-      "bh_seed_mass_code = 1.0e-3\n"
+      "bh_seed_mass_code = 1.0e3\n"
       "agn_feedback_model = channels_v1\n"
       "agn_thermal_efficiency = 0.005\n"
       "\n"
@@ -738,6 +744,8 @@ void testWorkflowRestart(int rank, int size) {
     bhs += tag == static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole) ? 1U : 0U;
   }
   require(sumOverRanks(static_cast<std::uint64_t>(bhs)) > 0U, "c6 restart: seeded before the checkpoint", rank);
+  require(sumOverRanks(static_cast<std::uint64_t>(cosmosim::physics::retiredParticleIds(checkpoint.state).size())) > 0U,
+          "c6 restart: a merger happened before the checkpoint", rank);
   require(direct.final_state_digest == resumed.final_state_digest, "c6 restart: final state digest", rank);
 #else
   (void)rank;
