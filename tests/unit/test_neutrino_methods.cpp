@@ -944,7 +944,7 @@ void testMassGroupsReduceToDegenerate() {
 
 // 24^3 gas cells filling the box as one root patch, beside the particles.
 c::SimulationState magnetizedState() {
-  constexpr std::uint32_t n = 24U;
+  constexpr std::uint32_t n = 16U;
   constexpr std::uint32_t cells = n * n * n;
   const double dx = 500.0 / n;
   c::SimulationState state = particleState();

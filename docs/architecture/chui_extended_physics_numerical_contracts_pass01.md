@@ -141,7 +141,8 @@ the derived asymptotic series `∫x f sin(xy)dx = 1/(2y³)+1/(2y⁵)+3/(2y⁷)+�
 * **Unequal masses (A8).** Eigenstates with equal mass form one group g with its own `u₀,g`, initial
   `δ_g`, `θ_g` and history; all groups share the source `ρ̄_cb δ_cb + Σ_h ρ̄_h δ_h`, and
   `R = Σ_g ρ̄_g R_g / Σ_g ρ̄_g`. The per-eigenstate initial values come from the CLASS `d_ncdm[i]` /
-  `t_ncdm[i]` columns, so unequal masses require `table_format = class_tk`. One group is the previous
+  `t_ncdm[i]` columns, so unequal masses require `table_format = class_tk`. Column `i` is taken as the
+  `i`-th entry of `ncdm_masses_ev`; the file cannot verify this order. One group is the previous
   equation unchanged.
 * **Validity (admission).** Newtonian-gauge tables with θ columns (CLASS
   Newtonian or chui_v1; CAMB refused); `<|p|>/(mc)` at a_begin below the user-declared
@@ -157,7 +158,8 @@ the derived asymptotic series `∫x f sin(xy)dx = 1/(2y³)+1/(2y⁵)+3/(2y⁷)+�
 * **Rebuild (A8).** Rebuilding the mesh of an already accepted field after a rejected step is not a new
   history epoch; the history is left unchanged.
 * **MHD (A8).** `linear_response` with MHD is admitted: a rejected step rolls the history back
-  (`testMagnetizedRetryWithLinearResponse`).
+  (`testMagnetizedRetryWithLinearResponse` on one rank; restart and retry on two ranks in
+  `test_reference_workflow_distributed_treepm_mpi`). AMR-refined MHD with `linear_response` is not tested.
 
 ### Particles and δf (N04, reference kernels only)
 Lagrangian `L = −mca√((1+2Ψ)c² − (1−2Φ)v²)`, Φ = Ψ, first order: `dx/dt = q/(aε)`,
@@ -173,12 +175,13 @@ CIC deposit against the BACKGROUND mean; `P_XY = V⟨Re δ_X δ_Y*⟩/N⁶`, opt
 `P_m = f_cb²P_cc + 2f_cb f_ν P_cν + f_ν² P_νν`; shot noise `VΣm²/(Σm)²`; δf noise `VΣ(wm)²/M_bg²`;
 response family `P_cν = R P_cc`, `P_νν = R² P_cc`. Reference serial radix-2 FFT (`spectral/reference_fft`).
 
-**Run output (A8, linear response).** When `analysis.enable_diagnostics = true`, each accepted PM refresh
+**Run output (A8, `linear_response` and `transfer_ratio`).** When `analysis.enable_diagnostics = true` (the default), each accepted PM refresh
 writes `<output_directory>/<run_name>/diagnostics/species_power_spectrum_pm<field version>.csv`
 (`chui_species_power_spectrum_v1`: scale factor, neutrino fraction, cold shot noise, then per non-empty
 response bin `k_h_mpc, modes, p_cold_cold, p_cold_nu, p_nu_nu, p_total, ratio_nu_cold`). The cold power is
 taken from the PM mesh with the assignment window removed, so it stops at the mesh resolution; shot noise is
-reported, not subtracted. The neutrino columns are the response family above (in phase with cold matter).
+reported, not subtracted and counts every PM source mass, gas cells included. Bins are the response k bins and
+`k_h_mpc` is the bin centre. The neutrino columns are the response family above (in phase with cold matter).
 A rejected step publishes nothing; a write failure is reported as a warning event.
 
 ### Tests (`unit_neutrino_methods`)
