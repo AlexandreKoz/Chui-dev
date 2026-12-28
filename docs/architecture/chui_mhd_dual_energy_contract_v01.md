@@ -1,4 +1,4 @@
-# CHUI MHD dual-energy contract v01 (APPROVED with conditions, no code yet)
+# CHUI MHD dual-energy contract v01 (APPROVED, condition 1 settled, no code yet)
 
 Required by `chui_mhd_architecture_specification_v01.md` section 6.3: an entropy or dual-energy tracer may be
 introduced only under a separate versioned contract. The owner approved choices C1 to C4 with the conditions in
@@ -69,7 +69,8 @@ A separate gate set for `entropy_v1`, containing these tests, is required before
 - Not tested: that this removes the failure. The diagnosis shows the cause, not this cure.
 - With `eta = 1e-2`, shocks whose heat stays below 1 percent of E are not captured. In this deck most cells would use
   the tracer until strongly shocked.
-- No solver code until order B2 is merged (shared MHD files) and condition 1 of section 7 is answered.
+- Order B2 is merged and condition 1 of section 7 is settled. Solver code waits until orders B3 and A9 are merged,
+  because they change files this work needs.
 
 ## 7. Owner conditions before solver code
 
@@ -103,4 +104,6 @@ about second order.
 
 This does not bear on the thresholds: here `u / E` is far below `eta`, so those cells use the entropy value either way.
 It does not show that the deficit with cosmological initial conditions converges, because each finer set of those adds
-new structure at the grid scale. No cell was rejected. The owner has not yet said whether this settles condition 1.
+new structure at the grid scale. No cell was rejected.
+
+The owner accepted this as settling condition 1 (2026-12-28).
