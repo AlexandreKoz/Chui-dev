@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -594,11 +595,18 @@ ReferenceRuntimeComposition buildReferenceRuntimeComposition(
   if (inputs.config.physics.enable_star_formation &&
       inputs.config.physics.star_formation_model ==
           core::StarFormationModelKind::kEffectiveMultiphaseTngLike) {
-    assembly->effective_eos_table =
-        std::make_shared<const physics::EffectiveMultiphaseEosTable>(
-            physics::makeEffectiveMultiphaseEosConfig(inputs.config.physics),
-            inputs.units,
-            physics::makeEffectiveIsmReferenceCoolingProvider(inputs.config.physics));
+    // Admitted before it is built; a refusal on one rank fails every rank.
+    std::exception_ptr failure;
+    try {
+      assembly->effective_eos_table = physics::makeAdmittedEffectiveMultiphaseEosTable(
+          physics::makeEffectiveMultiphaseEosConfig(inputs.config.physics),
+          inputs.units,
+          physics::makeEffectiveIsmReferenceCoolingProvider(inputs.config.physics),
+          inputs.services.memory_governor);
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    inputs.services.mpi_context.rethrowCollectivePreparationFailure(failure, "effective ISM table admission");
   }
   RuntimeModuleRegistry registry;
   registry.registerModule(makeAnalysisDescriptor(inputs, assembly));

@@ -1255,7 +1255,7 @@ void writeScienceSnapshotHdf5(
   const core::SimulationState* state_ptr = payload.state;
   const core::SimulationConfig* config_ptr = payload.config;
   std::optional<MhdSnapshotFieldSampler> mhd_sampler;
-  std::optional<physics::EffectiveMultiphaseEosTable> effective_eos_table;
+  std::shared_ptr<const physics::EffectiveMultiphaseEosTable> effective_eos_table;
   std::optional<core::GovernedScratchArena> sidecar_lookup_arena;
   std::optional<internal::SidecarRowLookup> star_row_by_particle;
   std::optional<internal::SidecarRowLookup> tracer_row_by_particle;
@@ -1347,10 +1347,11 @@ void writeScienceSnapshotHdf5(
           core::StarFormationModelKind::kEffectiveMultiphaseTngLike) {
     const core::UnitSystem units = core::makeUnitSystem(
         config.units.length_unit, config.units.mass_unit, config.units.velocity_unit);
-    effective_eos_table.emplace(
+    effective_eos_table = physics::makeAdmittedEffectiveMultiphaseEosTable(
         physics::makeEffectiveMultiphaseEosConfig(config.physics),
         units,
-        physics::makeEffectiveIsmReferenceCoolingProvider(config.physics));
+        physics::makeEffectiveIsmReferenceCoolingProvider(config.physics),
+        payload.memory_governor);
   }
   state.requireGasCellIdentityMapCoversDenseRows("snapshot writer");
   if (state.cells.size() != state.gas_cells.size()) {
@@ -2199,7 +2200,7 @@ void writeScienceSnapshotHdf5(
           const double density_phys = config.units.coordinate_frame == core::CoordinateFrame::kComoving
               ? state.gas_cells.density_code[gas_row] / (a * a * a)
               : state.gas_cells.density_code[gas_row];
-          if (effective_eos_table.has_value()) {
+          if (effective_eos_table != nullptr) {
             const auto equilibrium = effective_eos_table->lookup(density_phys);
             if (equilibrium.above_threshold && equilibrium.valid &&
                 state.gas_cells.internal_energy_code[gas_row] <=
