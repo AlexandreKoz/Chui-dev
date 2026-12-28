@@ -265,7 +265,7 @@ void testCoupledPhotochemistrySaturation() {
 }
 
 // H/He multigroup competition, reduced light speed, flux and energy ledger:
-// photons == events per stage, atoms and charge conserved, the radiation
+// c/c_hat x photons == events per stage, atoms and charge conserved, the radiation
 // energy removed == photoheating + ionization + representation exactly, the
 // impulse equals dG / c_hat^2 and its kinetic energy is part of the heating.
 void testCoupledPhotochemistryMultigroupLedger() {
@@ -290,6 +290,10 @@ void testCoupledPhotochemistryMultigroupLedger() {
     removed += n_before[i] - n_ph[i];
     removed_erg += (n_before[i] - n_ph[i]) * f.eps(i);
   }
+  // Reduced light speed: matter absorbs c/c_hat photons per photon the
+  // moments lose (RT specification, E_gas + (c/c_hat) E_rad).
+  removed *= k.c_code / k.c_hat_code;
+  removed_erg *= k.c_code / k.c_hat_code;
   const double events = res.events_cm3[0] + res.events_cm3[1] + res.events_cm3[2];
   CHUI_REQUIRE(events > 0.0 && std::abs(removed - events) <= 1.0e-12 * events);
   // The differences below cancel most digits of the stored totals; each bound

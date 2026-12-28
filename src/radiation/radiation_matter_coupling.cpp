@@ -477,12 +477,18 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
   }
   std::span<double> n_rhs = scratch.subspan(0, ng);
   std::span<double> removed = scratch.subspan(ng, ng);
+  const double matter_per_moment = k.c_code / k.c_hat_code;
   for (std::size_t g = 0; g < ng; ++g) {
     const double eps_erg = sp.groups[g].mean_photon_energy_ev * k_ev_erg;
     if (!(eps_erg > 0.0) || !(e_rad[g] >= 0.0) || !std::isfinite(e_rad[g])) {
       throw std::invalid_argument("solvePhotochemistryImplicit: invalid group energy or mean photon energy");
     }
-    n_rhs[g] = e_rad[g] * k.energy_density_cgs_per_code / eps_erg;
+    // Reduced light speed (spec: matter receives c G^0 while the radiation
+    // moments evolve with c_hat, invariant E_gas + (c/c_hat) E_rad). Sources
+    // credit (c_hat/c) of the emission, so each photon removed from a moment
+    // stands for c/c_hat photons absorbed by matter. The solve works in
+    // matter photons; the moments are converted back on exit.
+    n_rhs[g] = matter_per_moment * e_rad[g] * k.energy_density_cgs_per_code / eps_erg;
     removed[g] = 0.0;
   }
   const std::array<double, 3> b = cell.absorber_cm3;
@@ -755,7 +761,7 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
 
   out.events_cm3 = ex.events;
   out.collisions_cm3 = ex.collisions;
-  out.photons_absorbed_cm3 = ex.photons;
+  out.photons_absorbed_cm3 = ex.photons / matter_per_moment;  // moment photons
   out.photoheating_erg_cm3 = ex.photoheating;
   out.ionization_energy_erg_cm3 = ex.ionization + ex.collisional_energy + ex.background_energy;
   out.background_cm3 = ex.background;
@@ -770,7 +776,7 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
   for (std::size_t g = 0; g < ng; ++g) {
     const double eps_ev = sp.groups[g].mean_photon_energy_ev;
     const double keep = n_rhs[g] > 0.0 ? (n_rhs[g] - removed[g]) / n_rhs[g] : 1.0;
-    e_rad[g] = (n_rhs[g] - removed[g]) * eps_ev * k_ev_erg / k.energy_density_cgs_per_code;
+    e_rad[g] = (n_rhs[g] - removed[g]) / matter_per_moment * eps_ev * k_ev_erg / k.energy_density_cgs_per_code;
     for (int i = 0; i < 3; ++i) g_rad[g][i] -= g_rad[g][i] * (1.0 - keep);
   }
   out.gas_momentum_change = ex.momentum;

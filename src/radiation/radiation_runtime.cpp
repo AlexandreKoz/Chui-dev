@@ -960,6 +960,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   };
   // Implicit local solve U - alpha S(U) = U_rhs at scale factor a (pure
   // local: no collective inside).
+  bool stage_inadmissible = false;  // this rank, current substep attempt
   auto solveLocal = [&](RadiationWorkState& w, GasVar& gw, double alpha, double a) -> bool {
     if (!coupled) return true;
     const double a3 = a * a * a;
@@ -992,10 +993,19 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           gw.pz[k] += res.gas_momentum_change[2];
           continue;
         }
+        bool negative_energy = false;
         for (std::uint32_t g = 0; g < ng; ++g) {
           const std::size_t vi = value_index(r, g, c0);
           sc_e[g] = w.e[vi] / a4;
           sc_g[g] = {w.gx[vi] / a4, w.gy[vi] / a4, w.gz[vi] / a4};
+          negative_energy = negative_energy || sc_e[g] < 0.0;
+        }
+        // An unsplit transport stage can leave a round-off negative energy
+        // ahead of a front. The local solve cannot take it: mark the stage
+        // inadmissible so the first-order fallback replaces it.
+        if (negative_energy) {
+          stage_inadmissible = true;
+          continue;
         }
         PhotochemistryCell cell;
         cell.density_code = rho;
@@ -1077,6 +1087,9 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         double lost = 0.0;
         for (std::uint32_t g = 0; g < ng; ++g) lost += energy_change[g] - sc_e[g];
         lost *= m_settings.coupling.energy_density_cgs_per_code;
+        // Matter absorbs c/c_hat times what the reduced-light-speed moments lose.
+        const double matter_per_moment = m_settings.coupling.c_code / m_settings.coupling.c_hat_code;
+        lost *= matter_per_moment;
         // The solver rewrites each group through photon numbers, which rounds
         // even when almost nothing is absorbed. That rounding is bounded by a
         // few ulp of the energy this solve touched: verify it here, solve by
@@ -1086,7 +1099,8 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         const double exchanged = res.transported_ionization_energy_erg_cm3 + res.photoheating_erg_cm3 +
                                  res.representation_energy_erg_cm3;
         // The last term covers subnormal energies.
-        const double touched = energy_before * m_settings.coupling.energy_density_cgs_per_code + std::abs(exchanged);
+        const double touched =
+            matter_per_moment * energy_before * m_settings.coupling.energy_density_cgs_per_code + std::abs(exchanged);
         if (!(std::abs(lost - exchanged) <=
               8.0 * std::numeric_limits<double>::epsilon() * touched + std::numeric_limits<double>::min())) {
           throw std::runtime_error("RadiationRuntime: the radiation lost in a photochemistry solve does not match "
@@ -1173,6 +1187,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     RadiationStageDiagnostics diag1;  // T(U*) (PD-ARS second stage)
     RadiationStageDiagnostics fdiag;  // first-order fallback T_f(U^n)
     enum class AcceptedPath { kPdArs, kExplicit, kFallback } path = AcceptedPath::kPdArs;
+    stage_inadmissible = false;
     bool ok = guarded("radiation.transport", [&] { return rateWithSources(u, 1.0 / a0, false, rate, diag); });
     for (std::size_t i = 0; i < nvalues; ++i) {
       ustar.e[i] = u.e[i] + h * rate.e[i];
@@ -1203,12 +1218,13 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       }
     }
     std::uint64_t bad = 0U;
-    if (ok && !agree(solver.admissible(ustar, bad))) {
+    if (ok && !agree(solver.admissible(ustar, bad) && !stage_inadmissible)) {
       // Whole-stage first-order GLF fallback (explicit part), then re-solve
       // (taken by every rank when any rank is inadmissible).
       ++report.first_order_fallbacks;
       if (coupled) gas_stage.assignFrom(gas);
       tally = PhotoTally{};
+      stage_inadmissible = false;
       path = AcceptedPath::kFallback;
       ok = guarded("radiation.transport", [&] { return rateWithSources(u, 1.0 / a0, true, rate, fdiag); });
       if (ok) {
@@ -1219,7 +1235,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           ustar.gz[i] = u.gz[i] + h * rate.gz[i];
         }
         ok = guarded("radiation.local_solve",
-                     [&] { return solveLocal(ustar, gas_stage, h, a1) && solver.admissible(ustar, bad); });
+                     [&] { return solveLocal(ustar, gas_stage, h, a1) && !stage_inadmissible && solver.admissible(ustar, bad); });
       }
     }
     if (static_cast<std::uint32_t>(report.retries) < m_settings.test_rejected_substeps) ok = false;
@@ -1625,8 +1641,10 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       }
     }
     if (photo) {
+      // Matter absorbs c/c_hat photons for each photon the moments lose.
+      const double absorbed_by_matter = (c / ch) * global[kPhotons];
       report.photon_event_residual =
-          std::abs(global[kEvents] - global[kPhotons]) / std::max(global[kPhotons], 1.0e-300);
+          std::abs(global[kEvents] - absorbed_by_matter) / std::max(absorbed_by_matter, 1.0e-300);
       if (global[kPhotons] > 0.0 && !(report.photon_event_residual <= 1.0e-9)) {
         throw std::runtime_error("RadiationRuntime: GLOBAL photon/ionization exchange does not close (residual " +
                                  std::to_string(report.photon_event_residual) + "); nothing committed");
@@ -1635,7 +1653,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       // plus remainder) keep meeting the same 1e-9 gate against absorbed
       // photons as before C3.
       if (!joint && global[kPhotons] > 0.0 &&
-          !(std::abs(global[kNet] - global[kPhotons]) <= 1.0e-9 * global[kPhotons])) {
+          !(std::abs(global[kNet] - absorbed_by_matter) <= 1.0e-9 * absorbed_by_matter)) {
         throw std::runtime_error("RadiationRuntime: GLOBAL committed ionization does not match absorbed photons; "
                                  "nothing committed");
       }

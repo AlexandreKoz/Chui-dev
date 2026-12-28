@@ -26,10 +26,11 @@
 //    absorption + interval-rate cache. Reference method: the RAMSES-RT
 //    thermochemistry coupling (Rosdahl et al. 2013, MNRAS 436, 2188, §2-3:
 //    photon number N_g per group, number cross sections sigma^N for photon
-//    depletion and ionization, sigma^E/sigma^N for photoheating, reduced
-//    light speed c_hat in BOTH the photon sink and the ionization rate, so
-//    one absorbed photon is exactly one ionization). See
-//    solvePhotochemistryImplicit for the discrete stage equations.
+//    depletion and ionization, sigma^E/sigma^N for photoheating). Reduced
+//    light speed follows the energy convention of the RT specification, not
+//    RAMSES-RT's photon-number one: the moments attenuate with c_hat, matter
+//    absorbs at c, so one photon lost by the moments is c/c_hat ionizations
+//    (invariant E_gas + (c/c_hat) E_rad). See solvePhotochemistryImplicit.
 //    The ionization events are applied to the canonical composition lanes by
 //    the RT commit (no rate cache, no second application by the smooth
 //    chemistry, which no longer receives transported photo-rates).
