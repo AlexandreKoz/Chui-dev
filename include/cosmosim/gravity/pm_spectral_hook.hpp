@@ -52,6 +52,16 @@ class PmSpectralSourceHook {
   // inside the tabulated multiplier domain. Called before any mode loop, so
   // the noexcept multiplier below never meets an untabulated wavenumber.
   virtual void requireWavenumberDomain(double k_min, double k_max) const = 0;
+  // Optional power-spectrum capture. When true, the solver also sums, over the
+  // same serial mode pass and bins, multiplicity * P(k) of the deposited
+  // density contrast, P = V |delta_k|^2 / W(k)^2 (V in PM length units cubed,
+  // W the particle assignment window), and calls recordSpectrum (COLLECTIVE)
+  // once after finalizeObservation. It never changes the solved field.
+  [[nodiscard]] virtual bool needsSpectrum() const noexcept { return false; }
+  virtual void recordSpectrum(std::span<const double> local_bin_power, std::span<const double> local_bin_modes) {
+    static_cast<void>(local_bin_power);
+    static_cast<void>(local_bin_modes);
+  }
   // Isotropic multiplier for |k| > 0 (domain pre-verified).
   [[nodiscard]] virtual double multiplier(double k_magnitude) const noexcept = 0;
   // Rank-uniform identity of the hook state (collective fingerprint lane).

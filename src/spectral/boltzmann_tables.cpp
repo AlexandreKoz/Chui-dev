@@ -312,7 +312,13 @@ void parseClassTk(const RawTable& table, const BoltzmannLoadRequest& request,
     rho_sum += rho[i];
     rho_plus_p_sum += rho_plus_p[i];
   }
+  epoch.delta_ncdm_species.resize(n_ncdm);
+  if (velocities) epoch.theta_ncdm_species.resize(n_ncdm);
   for (const auto& row : table.rows) {
+    for (std::size_t i = 0; i < n_ncdm; ++i) {
+      epoch.delta_ncdm_species[i].push_back(row[inu[i]]);
+      if (velocities) epoch.theta_ncdm_species[i].push_back(row[static_cast<std::size_t>(itnu[i])]);
+    }
     epoch.k_h_mpc.push_back(row[0]);
     epoch.delta_cb.push_back((omega_cdm * row[icdm] + omega_b * row[ib]) / (omega_cdm + omega_b));
     double nu = 0.0;
@@ -424,8 +430,14 @@ BoltzmannTransferSet::BoltzmannTransferSet(std::vector<BoltzmannTransferEpoch> e
 double BoltzmannTransferSet::scaleFactorMin() const { return 1.0 / (1.0 + m_epochs.front().redshift); }
 double BoltzmannTransferSet::scaleFactorMax() const { return 1.0 / (1.0 + m_epochs.back().redshift); }
 
-double BoltzmannTransferSet::epochValue(const BoltzmannTransferEpoch& epoch, Quantity quantity, double k) const {
-  if ((quantity != Quantity::kNcdmRatio) && !epoch.hasVelocities()) {
+double BoltzmannTransferSet::epochValue(const BoltzmannTransferEpoch& epoch, Quantity quantity, double k,
+                                        std::size_t species) const {
+  if ((quantity == Quantity::kSpeciesRatio && species >= epoch.delta_ncdm_species.size()) ||
+      (quantity == Quantity::kThetaSpecies && species >= epoch.theta_ncdm_species.size())) {
+    throw std::runtime_error("Boltzmann epoch '" + epoch.path + "' carries no per-eigenstate neutrino column (class_tk "
+                             "with d_ncdm[i] / t_ncdm[i] is required for unequal masses)");
+  }
+  if ((quantity == Quantity::kThetaNcdm || quantity == Quantity::kThetaCold) && !epoch.hasVelocities()) {
     throw std::runtime_error("Boltzmann epoch '" + epoch.path + "' carries no velocity divergence columns");
   }
   const auto value_at = [&](std::size_t i) {
@@ -436,6 +448,10 @@ double BoltzmannTransferSet::epochValue(const BoltzmannTransferEpoch& epoch, Qua
         return epoch.theta_ncdm[i] / epoch.delta_cb[i];
       case Quantity::kThetaCold:
         return epoch.theta_cb[i] / epoch.delta_cb[i];
+      case Quantity::kSpeciesRatio:
+        return epoch.delta_ncdm_species[species][i] / epoch.delta_cb[i];
+      case Quantity::kThetaSpecies:
+        return epoch.theta_ncdm_species[species][i] / epoch.delta_cb[i];
     }
     return 0.0;
   };
@@ -444,7 +460,8 @@ double BoltzmannTransferSet::epochValue(const BoltzmannTransferEpoch& epoch, Qua
   return (1.0 - t) * value_at(lo) + t * value_at(lo + 1U);
 }
 
-double BoltzmannTransferSet::interpolate(Quantity quantity, double k, double scale_factor) const {
+double BoltzmannTransferSet::interpolate(Quantity quantity, double k, double scale_factor,
+                                         std::size_t species) const {
   if (m_epochs.empty()) throw std::logic_error("empty BoltzmannTransferSet");
   if (!(k >= m_k_min) || !(k <= m_k_max)) {
     throw std::out_of_range("k = " + std::to_string(k) + " h/Mpc outside the common table range (no extrapolation)");
@@ -458,7 +475,8 @@ double BoltzmannTransferSet::interpolate(Quantity quantity, double k, double sca
   const double x = std::log(scale_factor);
   const std::size_t lo = intervalIndex(ln_a, x, "ln a");
   const double t = (x - ln_a[lo]) / (ln_a[lo + 1U] - ln_a[lo]);
-  return (1.0 - t) * epochValue(m_epochs[lo], quantity, k) + t * epochValue(m_epochs[lo + 1U], quantity, k);
+  return (1.0 - t) * epochValue(m_epochs[lo], quantity, k, species) +
+         t * epochValue(m_epochs[lo + 1U], quantity, k, species);
 }
 
 double BoltzmannTransferSet::ncdmToColdRatio(double k, double a) const { return interpolate(Quantity::kNcdmRatio, k, a); }
@@ -467,6 +485,12 @@ double BoltzmannTransferSet::thetaNcdmOverDeltaCold(double k, double a) const {
 }
 double BoltzmannTransferSet::thetaColdOverDeltaCold(double k, double a) const {
   return interpolate(Quantity::kThetaCold, k, a);
+}
+double BoltzmannTransferSet::speciesToColdRatio(std::size_t species, double k, double a) const {
+  return interpolate(Quantity::kSpeciesRatio, k, a, species);
+}
+double BoltzmannTransferSet::thetaSpeciesOverDeltaCold(std::size_t species, double k, double a) const {
+  return interpolate(Quantity::kThetaSpecies, k, a, species);
 }
 
 std::string BoltzmannTransferSet::provenanceDigest() const {

@@ -27,9 +27,15 @@
 //     amplitude approximation delta_cb(k, s') = delta_cb(k, s) A(k, s')/A(k, s)
 //     with A the measured rms amplitude of the deposited cold density in |k|
 //     bins (Ali-Haimoud & Bird 2013 style; recalled lead). The (s - s')
-//     weight vanishes at s' = s, so the update is explicit. Domain: all
-//     eigenstates degenerate (one FD velocity scale), <|p|>/(m c) below the
-//     admitted bound at a_begin, sub-horizon PM wavenumbers, periodic box.
+//     weight vanishes at s' = s, so the update is explicit. Domain:
+//     <|p|>/(m c) below the admitted bound at a_begin for every eigenstate,
+//     sub-horizon PM wavenumbers, periodic box.
+//
+//     Unequal masses: eigenstates of equal mass form one group g with its own
+//     velocity scale u_g and its own delta_g, obeying the equation above with
+//     F(k u_g tau) and the source 4 pi G a^4 [rho_cb delta_cb +
+//     sum_h rho_h delta_h]. R = sum_g rho_g R_g / sum_g rho_g. Initial values
+//     per group come from the per-eigenstate table columns (class_tk).
 //
 // State: per |k| bin a bounded history (s, a, A, R). It is authoritative run
 // state: persisted as the whole-block module sidecar `chui_neutrino_response_v1`
@@ -62,6 +68,9 @@ inline constexpr const char* k_neutrino_response_module = "chui_neutrino_respons
 // (Lambda, curvature, radiation lanes, N_ur). Schemas 1/2 are restored only
 // through restoreFrom(registry, outer_config_hash_verified = true).
 inline constexpr std::uint32_t k_neutrino_response_schema = 3U;
+// Unequal masses (A8): the initial rows and every history ratio row carry one
+// block of bins per mass group. Equal masses keep schema 3 unchanged.
+inline constexpr std::uint32_t k_neutrino_response_schema_unequal_masses = 4U;
 
 // Characteristic function of the nonrelativistic FD velocity distribution,
 // F(y) = int x^2 f(x) sinc(x y) dx / int x^2 f(x) dx, f = 1/(e^x + 1).
@@ -85,6 +94,22 @@ struct NeutrinoSourceSettings {
   double omega_baryon = 0.0;
 };
 
+// Species spectrum of one PM solve: the deposited cold field measured on the
+// PM mesh, and the neutrino ratio applied at the same epoch.
+struct SpeciesSpectrumSnapshot {
+  double scale_factor = 0.0;
+  double neutrino_fraction = 0.0;    // f_nu = rho_nu / (rho_cb + rho_nu)
+  std::vector<double> k_h_mpc;       // bin centers [h/Mpc]
+  std::vector<double> modes;         // mesh modes per bin (all ranks)
+  std::vector<double> cold_power;    // P_cc per bin [(Mpc/h)^3], 0 where modes = 0
+  std::vector<double> ratio;         // delta_nu / delta_cb per bin
+};
+
+// CSV of one snapshot: cold, cross, neutrino and total matter P(k) with
+// P_cn = R P_cc and P_nn = R^2 P_cc. Empty bins are omitted. The cold shot
+// noise is reported, never subtracted.
+[[nodiscard]] std::string formatSpeciesSpectrumCsv(const SpeciesSpectrumSnapshot& snapshot, double cold_shot_noise);
+
 class NeutrinoSpectralSource final : public gravity::PmSpectralSourceHook {
  public:
   NeutrinoSpectralSource(const core::LambdaCdmBackground& background, spectral::BoltzmannTransferSet tables,
@@ -106,8 +131,21 @@ class NeutrinoSpectralSource final : public gravity::PmSpectralSourceHook {
   void requireWavenumberDomain(double k_min_pm, double k_max_pm) const override;
   [[nodiscard]] double multiplier(double k_pm) const noexcept override;
   [[nodiscard]] std::uint64_t fingerprint() const noexcept override;
+  [[nodiscard]] bool needsSpectrum() const noexcept override { return m_capture_spectrum && !m_solve_is_rebuild; }
+  void recordSpectrum(std::span<const double> local_bin_power, std::span<const double> local_bin_modes) override;
 
-  // Current R(k) = delta_nu / delta_cb per bin (after the last solve).
+  // The next solve rebuilds the mesh of an already accepted PM field (after a
+  // rejected step) and is not a new epoch: when its scale factor is the newest
+  // history entry, the history and multipliers are left as they are.
+  void markNextSolveAsRebuild() noexcept { m_next_solve_is_rebuild = true; }
+  void enableSpectrumCapture() noexcept { m_capture_spectrum = true; }
+  // Snapshot of the latest solve; empty spans until a captured solve ran.
+  [[nodiscard]] const SpeciesSpectrumSnapshot& latestSpectrum() const noexcept { return m_spectrum; }
+  // Number of distinct eigenstate masses (1 for degenerate masses).
+  [[nodiscard]] std::size_t massGroupCount() const noexcept { return m_groups.size(); }
+
+  // Current R(k) = delta_nu / delta_cb per bin (after the last solve), all
+  // eigenstates weighted by their densities.
   [[nodiscard]] std::span<const double> responseRatio() const noexcept { return m_current_ratio; }
   [[nodiscard]] std::span<const double> binCentersHMpc() const noexcept { return m_bin_k_h_mpc; }
   [[nodiscard]] std::size_t historySize() const noexcept { return m_history_s.size(); }
@@ -151,13 +189,19 @@ class NeutrinoSpectralSource final : public gravity::PmSpectralSourceHook {
 
   // Pure evaluation of the linear-response ratio for one bin given an
   // explicit history (exposed for analytic tests): s nodes ascending,
-  // amplitude ratios A(s_j)/A(s_now), ratios R(s_j), scale factors a_j.
+  // amplitude ratios A(s_j)/A(s_now), ratios R_h(s_j) flattened
+  // [j * massGroupCount() + h], scale factors a_j; returns R of `group`.
   [[nodiscard]] double evaluateLinearResponse(std::size_t bin, double s_now, double a_now,
                                               std::span<const double> s_nodes, std::span<const double> a_nodes,
                                               std::span<const double> amplitude_over_now,
-                                              std::span<const double> ratio_nodes) const;
+                                              std::span<const double> ratio_nodes, std::size_t group = 0U) const;
 
  private:
+  struct MassGroup {
+    std::vector<std::size_t> species;  // eigenstate indices sharing one mass
+    double velocity_scale_m_s = 0.0;   // u_0 = k T_nu,0 / (m c)
+  };
+  [[nodiscard]] double groupDensityParameter(std::size_t group, double scale_factor) const;
   void computeTransferRatio(double scale_factor);
   void computeLinearResponse(double scale_factor, std::span<const double> amplitude);
   [[nodiscard]] double superconformalTimeSi(double scale_factor) const;
@@ -169,14 +213,15 @@ class NeutrinoSpectralSource final : public gravity::PmSpectralSourceHook {
   core::MemoryReservation m_reservation;
   std::uint64_t m_identity_hash = 0U;    // A02-02 restart provenance identity
   bool m_allow_legacy_identity = false;  // A04-10 (set only inside restoreFrom(.., true))
-  double m_velocity_scale_m_s = 0.0;     // u_0 = k T_nu,0 / (m c)
+  std::vector<MassGroup> m_groups;       // ordered by first eigenstate index
   double m_pm_k_to_si = 0.0;             // 1/Mpc -> 1/m
   double m_initial_scale_factor = 0.0;
-  std::vector<double> m_initial_delta_ratio;   // delta_nu,i / delta_cb,i per bin
+  std::vector<double> m_initial_delta_ratio;   // delta_nu,i / delta_cb,i [group * bins + bin]
   std::vector<double> m_initial_theta_ratio_s; // theta_nu,i (s-time, 1/s) / delta_cb,i per bin
   std::vector<double> m_bin_k_h_mpc;
   std::vector<double> m_bin_ln_edges;          // ln(k [h/Mpc]) edges, size bins + 1
-  // History (bounded): flattened [entry * bins + bin].
+  // History (bounded): amplitude [entry * bins + bin], ratio
+  // [(entry * groups + group) * bins + bin].
   std::vector<double> m_history_s;
   std::vector<double> m_history_a;
   std::vector<double> m_history_amplitude;
@@ -204,6 +249,11 @@ class NeutrinoSpectralSource final : public gravity::PmSpectralSourceHook {
   // A02-04 per-solve workspaces (reserved at construction).
   std::vector<double> m_work_history_amplitude_ratio;
   std::vector<double> m_work_history_ratio;
+  std::vector<double> m_work_new_row;
+  bool m_capture_spectrum = false;
+  bool m_next_solve_is_rebuild = false;
+  bool m_solve_is_rebuild = false;
+  SpeciesSpectrumSnapshot m_spectrum;
   std::vector<double> m_work_power;
   std::vector<double> m_work_modes;
   std::vector<double> m_work_amplitude;

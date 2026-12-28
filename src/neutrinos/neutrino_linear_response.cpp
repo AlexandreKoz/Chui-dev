@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 
 #include "cosmosim/core/constants.hpp"
+#include "cosmosim/neutrinos/species_power_spectrum.hpp"
 
 namespace cosmosim::neutrinos {
 namespace {
@@ -161,6 +163,31 @@ struct Reader {
 
 }  // namespace
 
+std::string formatSpeciesSpectrumCsv(const SpeciesSpectrumSnapshot& snapshot, double cold_shot_noise) {
+  std::vector<SpectrumBin> cold;
+  std::vector<double> ratio;
+  for (std::size_t b = 0; b < snapshot.k_h_mpc.size(); ++b) {
+    if (!(snapshot.modes[b] > 0.0)) continue;
+    cold.push_back(SpectrumBin{.k_center = snapshot.k_h_mpc[b],
+                               .power = snapshot.cold_power[b],
+                               .modes = static_cast<std::uint64_t>(std::llround(snapshot.modes[b]))});
+    ratio.push_back(snapshot.ratio[b]);
+  }
+  const SpeciesSpectra spectra = crossSpectraFromRatio(cold, ratio, snapshot.neutrino_fraction);
+  std::ostringstream out;
+  out.precision(17);
+  out << "# chui_species_power_spectrum_v1\n# scale_factor = " << snapshot.scale_factor
+      << "\n# neutrino_fraction = " << snapshot.neutrino_fraction << "\n# cold_shot_noise = " << cold_shot_noise
+      << "\n# k_unit = h/Mpc, power_unit = (Mpc/h)^3, comoving; source = PM mesh, assignment window removed\n"
+      << "k_h_mpc,modes,p_cold_cold,p_cold_nu,p_nu_nu,p_total,ratio_nu_cold\n";
+  for (std::size_t i = 0; i < cold.size(); ++i) {
+    out << spectra.cold_cold[i].k_center << ',' << spectra.cold_cold[i].modes << ',' << spectra.cold_cold[i].power << ','
+        << spectra.cold_nu[i].power << ',' << spectra.nu_nu[i].power << ',' << spectra.total[i].power << ',' << ratio[i]
+        << '\n';
+  }
+  return out.str();
+}
+
 double fermiDiracCharacteristicFunctionQuadrature(double y) {
   if (!std::isfinite(y) || y < 0.0) throw std::invalid_argument("characteristic function needs y >= 0");
   return characteristicQuadrature(y);
@@ -232,17 +259,35 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
   }
   const auto& masses = m_background.config().radiation_species.ncdm_masses_ev;
   if (m_settings.method == Method::kLinearResponse) {
-    for (const double m : masses) {
-      if (std::abs(m - masses.front()) > 1.0e-12 * masses.front()) {
-        throw std::invalid_argument(
-            "linear_response requires degenerate eigenstate masses (one Fermi-Dirac velocity scale); "
-            "non-degenerate response kernels are not implemented");
-      }
-    }
     if (m_settings.history_capacity < 16U) throw std::invalid_argument("history capacity must be >= 16");
     const double ratio = m_background.config().radiation_species.ncdm_temperature_ratio;
     const double t_nu0 = ratio * m_background.config().radiation_species.t_cmb0_k;
-    m_velocity_scale_m_s = k::k_boltzmann_si * t_nu0 * k::k_speed_of_light_si / (masses.front() * k::k_electron_volt_si);
+    for (std::size_t i = 0; i < masses.size(); ++i) {
+      const auto same = std::find_if(m_groups.begin(), m_groups.end(), [&](const MassGroup& group) {
+        const double m = masses[group.species.front()];
+        return std::abs(masses[i] - m) <= 1.0e-12 * m;
+      });
+      if (same != m_groups.end()) {
+        same->species.push_back(i);
+        continue;
+      }
+      m_groups.push_back(MassGroup{
+          .species = {i},
+          .velocity_scale_m_s =
+              k::k_boltzmann_si * t_nu0 * k::k_speed_of_light_si / (masses[i] * k::k_electron_volt_si)});
+    }
+    if (m_groups.size() > 1U) {
+      for (std::size_t e = 0; e < m_tables.epochCount(); ++e) {
+        const spectral::BoltzmannTransferEpoch& epoch = m_tables.epoch(e);
+        if (epoch.delta_ncdm_species.size() != masses.size() || epoch.theta_ncdm_species.size() != masses.size()) {
+          throw std::invalid_argument(
+              "linear_response with unequal masses needs per-eigenstate d_ncdm[i] and t_ncdm[i] columns "
+              "(class_tk); table '" + epoch.path + "' has none");
+        }
+      }
+    }
+  } else {
+    m_groups.push_back(MassGroup{});  // transfer ratio uses the table total
   }
   m_pm_k_to_si = 1.0 / k::k_megaparsec_si;
   // Corrective pass 04 (A02-02): physics/table identity of the persisted
@@ -293,7 +338,10 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
     using core::checkedMemoryBytesAdd;
     using core::checkedMemoryBytesMultiply;
     const std::uint64_t b = bins;
-    std::uint64_t bytes = checkedMemoryBytesMultiply(10U * b + 1U, sizeof(double), "neutrino grids");
+    const std::uint64_t g = m_groups.size();
+    // Extra lanes: per-group initial rows and their journal, and the spectrum
+    // snapshot (4 rows).
+    std::uint64_t bytes = checkedMemoryBytesMultiply(14U * b + 4U * b * (g - 1U) + 1U, sizeof(double), "neutrino grids");
     // A04-10: the transfer tables are OWNED by this source (moved in by the
     // constructor); their retained lanes are charged to the same owner so the
     // governor sees the provider memory (loaded before construction, admitted
@@ -303,23 +351,29 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
       const std::uint64_t lanes = static_cast<std::uint64_t>(epoch.k_h_mpc.capacity()) + epoch.delta_cb.capacity() +
                                   epoch.delta_ncdm.capacity() + epoch.theta_cb.capacity() +
                                   epoch.theta_ncdm.capacity();
+      std::uint64_t species_lanes = 0U;
+      for (const auto& column : epoch.delta_ncdm_species) species_lanes += column.capacity();
+      for (const auto& column : epoch.theta_ncdm_species) species_lanes += column.capacity();
+      bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(species_lanes, sizeof(double), "neutrino tables"),
+                                    "neutrino");
       bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(lanes, sizeof(double), "neutrino tables"),
                                     "neutrino");
     }
     if (m_settings.method == Method::kLinearResponse) {
       const std::uint64_t cap = m_settings.history_capacity;
-      const std::uint64_t entry = checkedMemoryBytesMultiply(2U + 2U * b, sizeof(double), "neutrino entry");
+      const std::uint64_t entry = checkedMemoryBytesMultiply(2U + b * (1U + g), sizeof(double), "neutrino entry");
       bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(entry, cap, "neutrino history"), "neutrino");
       bytes = checkedMemoryBytesAdd(
           bytes, checkedMemoryBytesMultiply(k_journal_max_saved_entries, entry + sizeof(std::size_t), "journal"),
           "neutrino");
       bytes = checkedMemoryBytesAdd(
-          bytes, checkedMemoryBytesAdd(checkedMemoryBytesMultiply(2U, cap * sizeof(double), "workspace"),
-                                       checkedMemoryBytesMultiply(4U, b * sizeof(double), "workspace"), "workspace"),
+          bytes, checkedMemoryBytesAdd(checkedMemoryBytesMultiply(1U + g, cap * sizeof(double), "workspace"),
+                                       checkedMemoryBytesMultiply(4U + g, b * sizeof(double), "workspace"),
+                                       "workspace"),
           "neutrino");
       const std::uint64_t payload = checkedMemoryBytesMultiply(
-          16U + 4U * b + 2U * cap + checkedMemoryBytesMultiply(2U * cap, b, "payload rows"), sizeof(double),
-          "neutrino payload");
+          16U + 2U * b + 2U * b * g + 2U * cap + checkedMemoryBytesMultiply(cap * (1U + g), b, "payload rows"),
+          sizeof(double), "neutrino payload");
       bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(2U, payload, "payload copies"), "neutrino");
     }
     if (governor != nullptr) {
@@ -339,26 +393,32 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
   // Pass 05 (M05-06): the opening-row journal and the rows it restores are
   // reserved for EVERY method (transfer_ratio included), so begin/rollback
   // never allocate; rollback is noexcept and must not reach the allocator.
-  m_initial_delta_ratio.reserve(bins);
-  m_initial_theta_ratio_s.reserve(bins);
-  m_journal_initial_delta_ratio.reserve(bins);
-  m_journal_initial_theta_ratio_s.reserve(bins);
+  const std::size_t groups = m_groups.size();
+  m_initial_delta_ratio.reserve(bins * groups);
+  m_initial_theta_ratio_s.reserve(bins * groups);
+  m_journal_initial_delta_ratio.reserve(bins * groups);
+  m_journal_initial_theta_ratio_s.reserve(bins * groups);
+  m_spectrum.k_h_mpc.reserve(bins);
+  m_spectrum.modes.reserve(bins);
+  m_spectrum.cold_power.reserve(bins);
+  m_spectrum.ratio.reserve(bins);
   m_journal_current_ratio.reserve(bins);
   m_journal_current_multiplier.reserve(bins);
   if (m_settings.method == Method::kLinearResponse) {
     m_history_s.reserve(m_settings.history_capacity);
     m_history_a.reserve(m_settings.history_capacity);
     m_history_amplitude.reserve(m_settings.history_capacity * bins);
-    m_history_ratio.reserve(m_settings.history_capacity * bins);
+    m_history_ratio.reserve(m_settings.history_capacity * bins * groups);
     m_journal_saved_index.reserve(k_journal_max_saved_entries);
     m_journal_saved_s.reserve(k_journal_max_saved_entries);
     m_journal_saved_a.reserve(k_journal_max_saved_entries);
     m_journal_saved_amplitude.reserve(k_journal_max_saved_entries * bins);
-    m_journal_saved_ratio.reserve(k_journal_max_saved_entries * bins);
+    m_journal_saved_ratio.reserve(k_journal_max_saved_entries * bins * groups);
     // A02-04: per-solve workspaces are members reserved once (no per-solve
     // allocation inside the PM transaction).
     m_work_history_amplitude_ratio.reserve(m_settings.history_capacity);
-    m_work_history_ratio.reserve(m_settings.history_capacity);
+    m_work_history_ratio.reserve(m_settings.history_capacity * groups);
+    m_work_new_row.reserve(bins * groups);
     m_work_power.reserve(bins);
     m_work_modes.reserve(bins);
     m_work_amplitude.reserve(bins);
@@ -409,22 +469,21 @@ void NeutrinoSpectralSource::commitTransaction() noexcept {
 void NeutrinoSpectralSource::rollbackTransaction() noexcept {
   if (!m_journal_open) return;
   const std::size_t bins = m_bin_k_h_mpc.size();
+  const std::size_t row = bins * m_groups.size();
   // 1. Drop every node appended by the rejected attempt.
   const std::size_t keep = m_journal_min_size;
   m_history_s.resize(keep);
   m_history_a.resize(keep);
   m_history_amplitude.resize(keep * bins);
-  m_history_ratio.resize(keep * bins);
+  m_history_ratio.resize(keep * row);
   // 2. Re-append the accepted nodes a replay truncation popped, in index order
   //    (saved in decreasing index order while popping). Capacity is reserved,
   //    so no allocation occurs.
   for (std::size_t n = m_journal_saved_index.size(); n-- > 0U;) {
     m_history_s.push_back(m_journal_saved_s[n]);
     m_history_a.push_back(m_journal_saved_a[n]);
-    for (std::size_t b = 0; b < bins; ++b) {
-      m_history_amplitude.push_back(m_journal_saved_amplitude[n * bins + b]);
-      m_history_ratio.push_back(m_journal_saved_ratio[n * bins + b]);
-    }
+    for (std::size_t b = 0; b < bins; ++b) m_history_amplitude.push_back(m_journal_saved_amplitude[n * bins + b]);
+    for (std::size_t b = 0; b < row; ++b) m_history_ratio.push_back(m_journal_saved_ratio[n * row + b]);
   }
   // 3. Opening scalars and rows (initial epoch included: an attempt that was
   //    the first use restores the empty-history status exactly).
@@ -509,15 +568,20 @@ void NeutrinoSpectralSource::requireWavenumberDomain(double k_min_pm, double k_m
 }
 
 bool NeutrinoSpectralSource::needsObservation() const noexcept {
-  return m_settings.method == core::NeutrinoMethodConfig::kLinearResponse;
+  return m_settings.method == core::NeutrinoMethodConfig::kLinearResponse && !m_solve_is_rebuild;
 }
 
 void NeutrinoSpectralSource::beginSolve(double scale_factor) {
   if (!std::isfinite(scale_factor) || !(scale_factor > 0.0)) throw std::invalid_argument("invalid PM scale factor");
   m_solve_scale_factor = scale_factor;
   m_solve_open = true;
-  if (m_settings.method != core::NeutrinoMethodConfig::kLinearResponse) return;
+  m_solve_is_rebuild = m_next_solve_is_rebuild &&
+      m_settings.method == core::NeutrinoMethodConfig::kLinearResponse && !m_history_a.empty() &&
+      m_history_a.back() == scale_factor;
+  m_next_solve_is_rebuild = false;
+  if (m_settings.method != core::NeutrinoMethodConfig::kLinearResponse || m_solve_is_rebuild) return;
   const std::size_t bins = m_bin_k_h_mpc.size();
+  const std::size_t row = bins * m_groups.size();
   // Deterministic replay after a rejected step: entries at a >= current are discarded.
   while (!m_history_a.empty() && m_history_a.back() >= scale_factor) {
     if (m_journal_open && m_history_a.size() <= m_journal_size &&
@@ -537,24 +601,41 @@ void NeutrinoSpectralSource::beginSolve(double scale_factor) {
                                        m_history_amplitude.end() - static_cast<std::ptrdiff_t>(bins),
                                        m_history_amplitude.end());
       m_journal_saved_ratio.insert(m_journal_saved_ratio.end(),
-                                   m_history_ratio.end() - static_cast<std::ptrdiff_t>(bins),
+                                   m_history_ratio.end() - static_cast<std::ptrdiff_t>(row),
                                    m_history_ratio.end());
       m_journal_min_size = index;
     }
     m_history_a.pop_back();
     m_history_s.pop_back();
     m_history_amplitude.resize(m_history_amplitude.size() - bins);
-    m_history_ratio.resize(m_history_ratio.size() - bins);
+    m_history_ratio.resize(m_history_ratio.size() - row);
   }
   if (m_history_a.empty()) {
     m_initial_scale_factor = scale_factor;
-    m_initial_delta_ratio.assign(bins, 0.0);
-    m_initial_theta_ratio_s.assign(bins, 0.0);
+    m_initial_delta_ratio.assign(row, 0.0);
+    m_initial_theta_ratio_s.assign(row, 0.0);
     // theta_s = a theta_conformal; CLASS theta in 1/Mpc with c = 1 -> c / Mpc in SI.
     const double theta_unit = scale_factor * k::k_speed_of_light_si / k::k_megaparsec_si;
-    for (std::size_t b = 0; b < bins; ++b) {
-      m_initial_delta_ratio[b] = m_tables.ncdmToColdRatio(m_bin_k_h_mpc[b], scale_factor);
-      m_initial_theta_ratio_s[b] = theta_unit * m_tables.thetaNcdmOverDeltaCold(m_bin_k_h_mpc[b], scale_factor);
+    for (std::size_t g = 0; g < m_groups.size(); ++g) {
+      for (std::size_t b = 0; b < bins; ++b) {
+        const double k_h = m_bin_k_h_mpc[b];
+        double delta = 0.0;
+        double theta = 0.0;
+        if (m_groups.size() == 1U) {
+          delta = m_tables.ncdmToColdRatio(k_h, scale_factor);
+          theta = m_tables.thetaNcdmOverDeltaCold(k_h, scale_factor);
+        } else {
+          // Equal-mass members share density and pressure: a plain mean.
+          for (const std::size_t i : m_groups[g].species) {
+            delta += m_tables.speciesToColdRatio(i, k_h, scale_factor);
+            theta += m_tables.thetaSpeciesOverDeltaCold(i, k_h, scale_factor);
+          }
+          delta /= static_cast<double>(m_groups[g].species.size());
+          theta /= static_cast<double>(m_groups[g].species.size());
+        }
+        m_initial_delta_ratio[g * bins + b] = delta;
+        m_initial_theta_ratio_s[g * bins + b] = theta_unit * theta;
+      }
     }
   }
 }
@@ -563,6 +644,7 @@ void NeutrinoSpectralSource::finalizeObservation(std::span<const double> local_b
                                                  std::span<const double> local_bin_modes) {
   if (!m_solve_open) throw std::logic_error("finalizeObservation without beginSolve");
   m_solve_open = false;
+  if (m_solve_is_rebuild) return;
   const double a = m_solve_scale_factor;
   if (m_settings.method == core::NeutrinoMethodConfig::kTransferRatio) {
     computeTransferRatio(a);
@@ -629,20 +711,23 @@ double NeutrinoSpectralSource::evaluateLinearResponse(std::size_t bin, double s_
                                                       std::span<const double> s_nodes,
                                                       std::span<const double> a_nodes,
                                                       std::span<const double> amplitude_over_now,
-                                                      std::span<const double> ratio_nodes) const {
+                                                      std::span<const double> ratio_nodes,
+                                                      std::size_t group) const {
+  const std::size_t groups = m_groups.size();
   if (s_nodes.empty() || s_nodes.size() != a_nodes.size() || s_nodes.size() != amplitude_over_now.size() ||
-      s_nodes.size() != ratio_nodes.size()) {
+      s_nodes.size() * groups != ratio_nodes.size() || group >= groups) {
     throw std::invalid_argument("linear response history arrays are inconsistent");
   }
   static_cast<void>(a_now);
   const double k_si = m_bin_k_h_mpc.at(bin) * m_settings.hubble_param * m_pm_k_to_si;
-  const double ku0 = k_si * m_velocity_scale_m_s;
+  const double ku0 = k_si * m_groups[group].velocity_scale_m_s;
+  const std::size_t initial = group * m_bin_k_h_mpc.size() + bin;
   const double rho_crit0 = m_background.criticalDensity0Si();
   const double omega_cb0 = m_background.coldMatterDensityParameter0();
   const double four_pi_g = 4.0 * k::k_pi * k::k_newton_g_si;
   // Initial free-streaming term (node 0 is the initial epoch s_i).
   const double tau0 = s_now - s_nodes.front();
-  double ratio = (m_initial_delta_ratio.at(bin) - m_initial_theta_ratio_s.at(bin) * tau0) *
+  double ratio = (m_initial_delta_ratio.at(initial) - m_initial_theta_ratio_s.at(initial) * tau0) *
                  fermiDiracCharacteristicFunction(ku0 * tau0) * amplitude_over_now.front();
   // Gravitational response: trapezoid over the history nodes plus the current
   // endpoint, where the (s - s') weight vanishes.
@@ -650,9 +735,16 @@ double NeutrinoSpectralSource::evaluateLinearResponse(std::size_t bin, double s_
     const double a = a_nodes[j];
     const double lag = s_now - s_nodes[j];
     const double rho_cb = omega_cb0 * rho_crit0 / (a * a * a);
-    const double rho_nu = m_background.totalMassiveNeutrinoDensityParameter(a) * rho_crit0;
+    double nu_source = 0.0;  // sum_h rho_h R_h
+    if (groups == 1U) {
+      nu_source = m_background.totalMassiveNeutrinoDensityParameter(a) * rho_crit0 * ratio_nodes[j];
+    } else {
+      for (std::size_t h = 0; h < groups; ++h) {
+        nu_source += groupDensityParameter(h, a) * rho_crit0 * ratio_nodes[j * groups + h];
+      }
+    }
     const double a4 = a * a * a * a;
-    return lag * fermiDiracCharacteristicFunction(ku0 * lag) * four_pi_g * a4 * (rho_cb + rho_nu * ratio_nodes[j]) *
+    return lag * fermiDiracCharacteristicFunction(ku0 * lag) * four_pi_g * a4 * (rho_cb + nu_source) *
            amplitude_over_now[j];
   };
   double integral = 0.0;
@@ -673,27 +765,75 @@ void NeutrinoSpectralSource::computeLinearResponse(double a, std::span<const dou
   }
   const double s_now = superconformalTimeSi(a);
   const std::size_t n = m_history_s.size();
+  const std::size_t groups = m_groups.size();
   std::vector<double>& amp_ratio = m_work_history_amplitude_ratio;
   std::vector<double>& ratios = m_work_history_ratio;
+  std::vector<double>& row = m_work_new_row;
   amp_ratio.resize(n);  // capacity reserved at construction (n < capacity)
-  ratios.resize(n);
+  ratios.resize(n * groups);
+  row.resize(bins * groups);
   for (std::size_t b = 0; b < bins; ++b) {
-    double r = m_initial_delta_ratio[b];
-    if (n > 0U) {
-      for (std::size_t j = 0; j < n; ++j) {
-        amp_ratio[j] = m_history_amplitude[j * bins + b] / amplitude[b];
-        ratios[j] = m_history_ratio[j * bins + b];
-      }
-      r = evaluateLinearResponse(b, s_now, a, m_history_s, m_history_a, amp_ratio, ratios);
+    for (std::size_t j = 0; j < n; ++j) {
+      amp_ratio[j] = m_history_amplitude[j * bins + b] / amplitude[b];
+      for (std::size_t g = 0; g < groups; ++g) ratios[j * groups + g] = m_history_ratio[(j * groups + g) * bins + b];
     }
-    m_current_ratio[b] = r;
+    for (std::size_t g = 0; g < groups; ++g) {
+      row[g * bins + b] = n > 0U ? evaluateLinearResponse(b, s_now, a, m_history_s, m_history_a, amp_ratio, ratios, g)
+                                 : m_initial_delta_ratio[g * bins + b];
+    }
+    if (groups == 1U) {
+      m_current_ratio[b] = row[b];
+    } else {
+      double weighted = 0.0;
+      double total = 0.0;
+      for (std::size_t g = 0; g < groups; ++g) {
+        const double omega = groupDensityParameter(g, a);
+        weighted += omega * row[g * bins + b];
+        total += omega;
+      }
+      m_current_ratio[b] = weighted / total;
+    }
   }
   m_history_s.push_back(s_now);
   m_history_a.push_back(a);
   m_history_amplitude.insert(m_history_amplitude.end(), amplitude.begin(), amplitude.end());
-  m_history_ratio.insert(m_history_ratio.end(), m_current_ratio.begin(), m_current_ratio.end());
+  m_history_ratio.insert(m_history_ratio.end(), row.begin(), row.end());
   const double f = densityFraction(a);
   for (std::size_t b = 0; b < bins; ++b) m_current_multiplier[b] = 1.0 + f * m_current_ratio[b];
+}
+
+double NeutrinoSpectralSource::groupDensityParameter(std::size_t group, double scale_factor) const {
+  double omega = 0.0;
+  for (const std::size_t i : m_groups[group].species) {
+    omega += m_background.massiveNeutrinoDensityParameter(i, scale_factor);
+  }
+  return omega;
+}
+
+void NeutrinoSpectralSource::recordSpectrum(std::span<const double> local_bin_power,
+                                            std::span<const double> local_bin_modes) {
+  const std::size_t bins = m_bin_k_h_mpc.size();
+  if (local_bin_power.size() != bins || local_bin_modes.size() != bins) {
+    throw std::logic_error("neutrino species spectrum has the wrong bin count");
+  }
+  m_spectrum.cold_power.assign(local_bin_power.begin(), local_bin_power.end());
+  m_spectrum.modes.assign(local_bin_modes.begin(), local_bin_modes.end());
+  if (m_mpi != nullptr && m_mpi->isEnabled() && m_mpi->worldSize() > 1) {
+    m_mpi->allreduceSumDoublesInPlace(m_spectrum.cold_power);
+    m_mpi->allreduceSumDoublesInPlace(m_spectrum.modes);
+  }
+  // PM length unit cubed -> (Mpc/h)^3.
+  const double length = m_settings.code_length_mpc * m_settings.hubble_param;
+  for (std::size_t b = 0; b < bins; ++b) {
+    m_spectrum.cold_power[b] =
+        m_spectrum.modes[b] > 0.0 ? m_spectrum.cold_power[b] / m_spectrum.modes[b] * length * length * length : 0.0;
+  }
+  const double a = m_solve_scale_factor;
+  const double f = densityFraction(a);
+  m_spectrum.scale_factor = a;
+  m_spectrum.neutrino_fraction = f / (1.0 + f);
+  m_spectrum.k_h_mpc.assign(m_bin_k_h_mpc.begin(), m_bin_k_h_mpc.end());
+  m_spectrum.ratio.assign(m_current_ratio.begin(), m_current_ratio.end());
 }
 
 double NeutrinoSpectralSource::multiplier(double k_pm) const noexcept {
@@ -730,7 +870,8 @@ std::size_t NeutrinoSpectralSource::serializedBytes() const noexcept {
 core::ModuleSidecarBlock NeutrinoSpectralSource::serialize() const {
   core::ModuleSidecarBlock block;
   block.module_name = k_neutrino_response_module;
-  block.schema_version = k_neutrino_response_schema;
+  block.schema_version =
+      m_groups.size() > 1U ? k_neutrino_response_schema_unequal_masses : k_neutrino_response_schema;
   std::vector<std::byte>& out = block.payload;
   // A04-10: one exact allocation (no incremental growth next to the
   // retained sidecar): 3 u64 + 3 f64 header, 8 length-prefixed arrays.
@@ -756,15 +897,19 @@ void NeutrinoSpectralSource::restore(const core::ModuleSidecarBlock& block) {
   // Schema 2 adds the physics/table identity hash; schema 1 (pass 01-05) is
   // read for compatibility with semantic validation only (its provenance is
   // constrained by the outer checkpoint configuration hash).
-  if (block.module_name != k_neutrino_response_module || block.schema_version == 0U ||
-      block.schema_version > k_neutrino_response_schema || block.particle_indexed) {
+  // Unequal masses exist only from schema 4; equal masses end at schema 3.
+  const std::uint32_t current =
+      m_groups.size() > 1U ? k_neutrino_response_schema_unequal_masses : k_neutrino_response_schema;
+  const std::uint32_t oldest = m_groups.size() > 1U ? current : 1U;
+  if (block.module_name != k_neutrino_response_module || block.schema_version < oldest ||
+      block.schema_version > current || block.particle_indexed) {
     throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar has an incompatible schema");
   }
   // A04-10 migration policy: schema 1 (no identity) and 2 (partial identity)
   // are accepted ONLY when the caller certifies that the outer restart
   // authority verified the normalized configuration hash (restoreLegacy);
   // a plain restore requires the current schema's complete identity.
-  if (block.schema_version != k_neutrino_response_schema && !m_allow_legacy_identity) {
+  if (block.schema_version != current && !m_allow_legacy_identity) {
     throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar schema " +
                              std::to_string(block.schema_version) +
                              " lacks the complete physics identity; restore it only through a restart whose "
@@ -777,7 +922,7 @@ void NeutrinoSpectralSource::restore(const core::ModuleSidecarBlock& block) {
                              " sidecar was written with a different neutrino method or k binning (restart refused)");
   }
   const std::uint64_t stored_identity = block.schema_version >= 2U ? reader.u64() : m_identity_hash;
-  if (block.schema_version == k_neutrino_response_schema && stored_identity != m_identity_hash) {
+  if (block.schema_version == current && stored_identity != m_identity_hash) {
     throw std::runtime_error(std::string(k_neutrino_response_module) +
                              " sidecar was written with different transfer tables, background or response binning "
                              "(identity hash mismatch; restart refused)");
@@ -795,15 +940,16 @@ void NeutrinoSpectralSource::restore(const core::ModuleSidecarBlock& block) {
   // sidecar leaves the live history untouched (strong guarantee).
   const std::size_t payload_begin = reader.offset;
   (void)reader.f64();
-  const std::size_t n_delta = reader.skipVec(bins);
-  const std::size_t n_theta = reader.skipVec(bins);
+  const std::size_t row = bins * m_groups.size();
+  const std::size_t n_delta = reader.skipVec(row);
+  const std::size_t n_theta = reader.skipVec(row);
   const std::size_t n_s = reader.skipVec(cap);
   const std::size_t n_a = reader.skipVec(cap);
   const std::size_t n_amp = reader.skipVec(cap * bins);
-  const std::size_t n_ratio = reader.skipVec(cap * bins);
+  const std::size_t n_ratio = reader.skipVec(cap * row);
   const std::size_t n_current = reader.skipVec(bins);
   const std::size_t n_multiplier = reader.skipVec(bins);
-  if (n_a != n_s || n_amp != n_s * bins || n_ratio != n_s * bins) {
+  if (n_a != n_s || n_amp != n_s * bins || n_ratio != n_s * row) {
     throw std::runtime_error(std::string(k_neutrino_response_module) + " sidecar history is inconsistent");
   }
   if (n_current != bins || n_multiplier != bins || reader.offset != block.payload.size()) {
@@ -828,7 +974,7 @@ void NeutrinoSpectralSource::restore(const core::ModuleSidecarBlock& block) {
     };
     if (n_s > 0U) {
       if (!(a_initial > 0.0) || !std::isfinite(a_initial)) fail("non-positive or non-finite initial epoch");
-      if (n_delta != bins || n_theta != bins) fail("history without complete initial rows");
+      if (n_delta != row || n_theta != row) fail("history without complete initial rows");
     }
     values([&](std::size_t, double v) { if (!std::isfinite(v)) fail("non-finite initial delta ratio"); });
     values([&](std::size_t, double v) { if (!std::isfinite(v)) fail("non-finite initial theta ratio"); });
