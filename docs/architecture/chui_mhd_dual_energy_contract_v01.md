@@ -109,3 +109,25 @@ new structure at the grid scale. No cell was rejected.
 Condition 1 is not settled. The owner first accepted it and then withdrew that (2026-12-28), asking where the worst cell
 is and whether it follows one patch, half the time step or unlimited reconstruction. If it follows velocity extrema or
 the limiter, solver work may start. If it follows an edge, it stops.
+
+Where the worst cell is (2026-12-28; gravity off, a = 0.040003, one root patch at every size, cell indices from 0):
+
+| cells per side | 16 | 32 | 64 |
+|---|---|---|---|
+| cell with the worst deficit `/E` | (0,12,9) | (1,24,19) | (4,57,16) |
+| cells to the nearest box face | 0 | 1 | 4 |
+| cells to the nearest velocity extremum | 0.1 | 0.3 | 2.1 |
+| tiles in the run | 8 of 8^3 | none | none |
+| worst deficit `/E` | 2.2e-7 | 2.6e-7 | 6.6e-7 |
+| same, half the time step | 2.2e-7 | 2.6e-7 | 6.6e-7 |
+| same, PPM limiting off | 2.3e-7 | 2.6e-7 | 6.6e-7 |
+
+- Edges: the same flow translated by (5,3,7)/16 of the box gives the same errors translated with it, to 5e-11 in
+  `du/u`. At 32, tiles of 8, tiles of 16 and no tiles agree to 5e-12. The error follows no box, patch or tile edge.
+- Extrema: of the largest 0.1 percent of `abs(du)`, 9 percent at 32 and 1 percent at 64 are within one cell of a
+  velocity extremum (all cells: 68 and 43 percent).
+- Limiter: turning it off changes the largest `abs(du/u)` from 0.32 to 0.27 percent at 16 and not at 32 or 64.
+
+So the error follows neither an edge nor, beyond a small effect at 16, extrema or the limiter. It is the smooth
+truncation error, and `/E` is largest where the flow is nearly at rest. The owner's two cases do not cover this;
+condition 1 stays open until they decide.
