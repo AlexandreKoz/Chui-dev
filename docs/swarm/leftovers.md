@@ -105,8 +105,8 @@ source files reverted the mixed case stops again with the same message.
 | MHD observables are refused (refusal); Ly-alpha coupling fixed at zero | #173 | D6 |
 | Polarized HI is zero; `traceStraightRay` and `traceOwnedRay` differ for rays lying in a face | #173, #183 | D7 |
 | OSKAR itself was never run on the export | #183 | D8 |
-| Lightcone with hierarchical steps is refused (refusal); no HEALPix maps. The D9 order excludes hierarchical steps and A12 does not mention the lightcone | #216, #231 | D9 |
-| MHD lightcone with AMR regrid not run through the workflow; the force-free MHD test is too weak to catch a leak | #231 review | D9 |
+| Lightcone with hierarchical steps is refused (refusal): D9 excludes it and the A12 order does not mention it. A12 is proposed to finish it; its scope is the owner's choice | #216, #231 | A12 (proposed) |
+| MHD lightcone with AMR regrid not run through the workflow | #231 review | D9 |
 | The lightcone refuses every thermochemistry backend except `fixed_hybrid` and `fixed_detailed` (refusal) | #216 | D9 |
 | Cosmic-ray electron losses take the CMB energy density with no runtime caller | #179 | D3 |
 | Cosmic ray force: 7.1% error with reflecting walls at 32 cells; 24 B per cell outside admission | #228 review | D3 |

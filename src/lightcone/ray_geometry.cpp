@@ -518,4 +518,40 @@ std::array<double, 3> unitVectorFromAngles(double theta, double phi) {
   return {std::sin(theta) * std::cos(phi), std::sin(theta) * std::sin(phi), std::cos(theta)};
 }
 
+std::array<double, 3> healpixRingPixelDirection(std::uint32_t nside, std::uint64_t pixel) {
+  const std::uint64_t n = nside;
+  const std::uint64_t count = 12U * n * n;
+  if (n == 0U || n > (std::uint64_t{1} << 24U) || pixel >= count) {
+    throw std::invalid_argument("HEALPix pixel outside 12 nside^2");
+  }
+  const std::uint64_t cap = 2U * n * (n - 1U);  // pixels of one polar cap
+  const double nd = static_cast<double>(n);
+  const double half_pi = 0.5 * 3.14159265358979323846;
+  double z = 0.0;
+  double one_minus_abs_z = 0.0;
+  double phi = 0.0;
+  if (pixel < cap || pixel >= count - cap) {
+    const bool south = pixel >= cap;
+    // Count from the nearer pole; ring i holds 4 i pixels.
+    const std::uint64_t q = south ? count - 1U - pixel : pixel;
+    const auto i = static_cast<std::uint64_t>(0.5 * (1.0 + std::sqrt(static_cast<double>(1U + 2U * q))));
+    const std::uint64_t from_pole = q - 2U * i * (i - 1U);
+    const std::uint64_t j = south ? 4U * i - 1U - from_pole : from_pole;  // 0-based, in increasing phi
+    const double id = static_cast<double>(i);
+    one_minus_abs_z = id * id / (3.0 * nd * nd);
+    z = (south ? -1.0 : 1.0) * (1.0 - one_minus_abs_z);
+    phi = (static_cast<double>(j) + 0.5) * half_pi / id;
+  } else {
+    const std::uint64_t q = pixel - cap;
+    const std::uint64_t i = q / (4U * n) + n;  // ring from the +z pole
+    const std::uint64_t j = q % (4U * n);
+    z = 2.0 * (2.0 * nd - static_cast<double>(i)) / (3.0 * nd);
+    one_minus_abs_z = 1.0 - std::abs(z);
+    // Rings alternate between starting on phi = 0 and half a pixel after it.
+    phi = (static_cast<double>(j) + (((i + n) & 1U) != 0U ? 0.0 : 0.5)) * half_pi / nd;
+  }
+  const double sin_theta = std::sqrt(one_minus_abs_z * (2.0 - one_minus_abs_z));
+  return {sin_theta * std::cos(phi), sin_theta * std::sin(phi), z};
+}
+
 }  // namespace cosmosim::lightcone

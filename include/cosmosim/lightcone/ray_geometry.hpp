@@ -156,4 +156,9 @@ void requireContiguousSegments(std::span<const RaySegment> merged, double length
 // Unit vector from spherical angles (theta from +z, phi from +x toward +y).
 [[nodiscard]] std::array<double, 3> unitVectorFromAngles(double theta, double phi);
 
+// Unit vector to the centre of a HEALPix pixel in the RING scheme (Gorski et
+// al. 2005), 0 <= pixel < 12 nside^2: rings of constant z from the +z pole,
+// each ordered in increasing phi from +x toward +y.
+[[nodiscard]] std::array<double, 3> healpixRingPixelDirection(std::uint32_t nside, std::uint64_t pixel);
+
 }  // namespace cosmosim::lightcone
