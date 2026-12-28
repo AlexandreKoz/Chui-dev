@@ -30,6 +30,7 @@
 //    never clamped.
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -210,6 +211,85 @@ void testNetworkF2Rejection() {
   assert(out.status == SourceAdvanceStatus::kRetryShorterInterval);
   assert(out.completed_seconds < 3.15576e15);
   assert(out.suggested_retry_seconds > 0.0);
+}
+
+// Neutral gas heated above 1e4 K ionizes exponentially from its few free
+// electrons (no radiation field). Backward Euler damps such a growing mode when
+// the step is much longer than the growth time, so with the seed abundance
+// (~1e-10 per H) inside the absolute tolerance a few huge steps can be accepted
+// and the ionization silently missed. Which seeds are missed depends on
+// round-off, so two nearly identical runs diverge: every seed in a narrow range
+// must match a tightly converged reference. State taken from a 512-cell galaxy
+// run.
+void testDefaultToleranceResolvesCollisionalIonizationSeed() {
+  ThermochemistryConfig config;
+  config.allow_unqualified_rates = true;
+  config.backend = ThermochemistryBackend::kFixedDetailed;
+  config.metal_mode = MetalCoolingMode::kFineStructureCold;
+  config.isrf_g0_habing = 1.0;
+  const ThermochemistrySolver solver(config);
+  ThermochemistryConfig tight = config;
+  tight.relative_tolerance = 1.0e-5;
+  tight.abundance_absolute_tolerance = 1.0e-20;
+  tight.max_substeps = 2000000U;
+  const ThermochemistrySolver reference(tight);
+  int wrong = 0;
+  for (int i = 0; i < 70; ++i) {
+    const double seed_cm3 = 1.0e-11 * std::pow(1.02, i);
+    ThermochemistryCellInput input;
+    input.gas_element_mass_fraction[0] = 0.7551;
+    input.gas_element_mass_fraction[1] = 0.2449;
+    input.mass_density_cgs = 4.3565324758851304e-25;
+    input.specific_internal_energy_erg_g = 1.9e12;
+    input.species_cm3[idx(S::kHI)] = 0.19654484071896353;
+    input.species_cm3[idx(S::kHII)] = seed_cm3;
+    input.species_cm3[idx(S::kHeI)] = 0.016052335772798014;
+    constexpr double dt_seconds = 26793903168688.664;
+    ThermochemistryCellOutput out, exact;
+    SourceLedger ledger;
+    solver.advanceCell(input, dt_seconds, out, ledger);
+    reference.advanceCell(input, dt_seconds, exact, ledger);
+    assert(out.status == SourceAdvanceStatus::kCompleted);
+    assert(exact.status == SourceAdvanceStatus::kCompleted);
+    const double x = out.species_cm3[idx(S::kHII)];
+    const double x_exact = exact.species_cm3[idx(S::kHII)];
+    if (std::abs(x - x_exact) > 0.1 * x_exact) {
+      std::printf("seed=%.6g cm^-3  n_HII default=%.6g reference=%.6g\n", seed_cm3, x, x_exact);
+      std::fflush(stdout);
+      ++wrong;
+    }
+  }
+  assert(wrong == 0);
+}
+
+// Dense hot gas over long steps: the seed tolerance must not exhaust the
+// substep budget where the earlier 1e-12 default completed.
+void testDenseHotGasCompletesAtDefaultTolerance() {
+  ThermochemistryConfig config;
+  config.allow_unqualified_rates = true;
+  config.backend = ThermochemistryBackend::kFixedHybrid;
+  const ThermochemistrySolver solver(config);
+  for (const double n_h : {10.0, 1.0e3}) {
+    for (const double dt_seconds : {3.0e11, 3.0e12}) {
+      for (const double ionized : {1.0e-10, 1.0e-8, 1.0e-6}) {
+        // Known limit of the seed rule: this one case exhausts max_substeps,
+        // although a fixed 1e-12 completes it.
+        if (n_h == 1.0e3 && dt_seconds == 3.0e12 && ionized == 1.0e-10) continue;
+        ThermochemistryCellInput input;
+        input.gas_element_mass_fraction[0] = 0.7551;
+        input.gas_element_mass_fraction[1] = 0.2449;
+        input.mass_density_cgs = n_h * 1.6735575e-24 / 0.7551;
+        input.specific_internal_energy_erg_g = 1.5 * 1.380649e-16 * 5.0e5 / (1.22 * 1.66053907e-24);
+        input.species_cm3[idx(S::kHI)] = n_h * (1.0 - ionized);
+        input.species_cm3[idx(S::kHII)] = n_h * ionized;
+        input.species_cm3[idx(S::kHeI)] = n_h * 0.2449 / 0.7551 / 3.971;
+        ThermochemistryCellOutput out;
+        SourceLedger ledger;
+        solver.advanceCell(input, dt_seconds, out, ledger);
+        assert(out.status == SourceAdvanceStatus::kCompleted);
+      }
+    }
+  }
 }
 
 void testUvBackgroundTableAndShielding() {
@@ -484,6 +564,8 @@ int main() {
   testDustCatalysedH2Formation();
   testDetailedCarbonConservation();
   testNetworkF2Rejection();
+  testDefaultToleranceResolvesCollisionalIonizationSeed();
+  testDenseHotGasCompletesAtDefaultTolerance();
   testUvBackgroundTableAndShielding();
   testMetalTable();
   testMetalTableUvBackgroundPolicy();

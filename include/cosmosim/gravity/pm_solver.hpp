@@ -251,6 +251,9 @@ struct PmSolveOptions {
   // the periodic Poisson operator (pm_spectral_hook.hpp). Not owned. Null keeps
   // the predecessor operator bit-for-bit. Refused by isolated/open and CUDA solves.
   PmSpectralSourceHook* spectral_source_hook = nullptr;
+  // Admit negative source masses (delta-f neutrino weights). The periodic
+  // solve removes the mean, so a net negative mesh is legal there.
+  bool allow_signed_mass = false;
 };
 
 struct PmProfileEvent {

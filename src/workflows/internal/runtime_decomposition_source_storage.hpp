@@ -30,6 +30,9 @@ namespace cosmosim::workflows::internal {
   if (!state.particle_sidecar.has_gravity_softening_override.empty()) {
     bytes += sizeof(std::uint8_t);
   }
+  if (!state.particle_sidecar.neutrino_density_contrast.empty()) {
+    bytes += sizeof(double);
+  }
   if (species_tag == static_cast<std::uint32_t>(core::ParticleSpecies::kGas)) {
     bytes += sizeof(double) * 8U + sizeof(std::uint64_t) * 2U + sizeof(std::uint32_t) * 2U;
   } else if (species_tag == static_cast<std::uint32_t>(core::ParticleSpecies::kStar)) {
@@ -257,7 +260,7 @@ class RuntimeDecompositionSourceStorage {
    std::vector<std::uint32_t> m_gas_patch_indices;
 
   std::vector<std::uint32_t> m_compact_patch_indices;
-   std::array<std::uint64_t, 5U> m_particle_memory_bytes_by_species{};
+   std::array<std::uint64_t, core::k_particle_species_count> m_particle_memory_bytes_by_species{};
 
   std::uint64_t m_source_scratch_bytes = 0U;
 };

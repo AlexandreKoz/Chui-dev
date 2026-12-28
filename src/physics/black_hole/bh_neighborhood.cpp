@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
@@ -89,6 +90,24 @@ std::vector<BhSupportReply> LocalBhSupportExchange::returnReplies(std::span<cons
     });
     return out;
   });
+}
+
+bool bhSphereIntersectsBox(const std::array<double, 3>& center, double radius, const BhRankBox& box,
+                           const PeriodicBox& domain) noexcept {
+  if (box.occupied == 0U) return false;
+  double d2 = 0.0;
+  for (std::size_t a = 0; a < 3; ++a) {
+    const double lo = box.lo[a];
+    const double hi = box.hi[a];
+    double best = std::numeric_limits<double>::max();
+    const int images = (domain.periodic && domain.extent[a] > 0.0) ? 1 : 0;
+    for (int image = -images; image <= images; ++image) {
+      const double x = center[a] + image * domain.extent[a];
+      best = std::min(best, x < lo ? lo - x : (x > hi ? x - hi : 0.0));
+    }
+    d2 += best * best;
+  }
+  return d2 <= radius * radius;
 }
 
 BhProximityFilter::BhProximityFilter(std::span<const BhSupportQuery> queries, const PeriodicBox& box)

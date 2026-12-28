@@ -31,6 +31,7 @@
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/neutrinos/neutrino_linear_response.hpp"
+#include "cosmosim/neutrinos/neutrino_particles.hpp"
 #include "cosmosim/core/openmp_runtime.hpp"
 #include "cosmosim/workflows/runtime_module_registry.hpp"
 #include "cosmosim/core/time_scheduler.hpp"
@@ -470,7 +471,13 @@ class GravityRuntimeImpl final : public GravityRuntime {
       std::filesystem::path zoom_region_path = {})
       : m_services(services),
         m_config(config),
+        m_neutrino_light_speed_code(neutrinos::usesNeutrinoParticles(config)
+                ? neutrinos::makeNeutrinoParticleModel(config).lightSpeedCode()
+                : 0.0),
         m_mode_policy(mode_policy),
+        m_neutrino_model(neutrinos::usesNeutrinoParticles(config)
+                ? std::optional<neutrinos::NeutrinoParticleModel>(neutrinos::makeNeutrinoParticleModel(config))
+                : std::nullopt),
         m_pm_update_cadence_steps(static_cast<std::uint64_t>(config.numerics.treepm_update_cadence_steps)),
         m_pm_grid_shape(gravity::PmGridShape{
             static_cast<std::size_t>(config.numerics.treepm_pm_grid_nx),
@@ -618,6 +625,11 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_neutrino_source = neutrinos::NeutrinoSpectralSource::fromConfig(
         config, &services.mpi_context, services.memory_governor);
     m_tree_pm_options.pm_options.spectral_source_hook = m_neutrino_source.get();
+    // A8 (EXP-N05-a): species spectra come from the PM mesh pass, so they are
+    // exact on any rank count.
+    if (m_neutrino_source != nullptr && config.analysis.enable_diagnostics) {
+      m_neutrino_source->enableSpectrumCapture();
+    }
     if (m_runtime_topology.usesCuda()) {
       m_pm_backend += "+cuda_cic";
     }
@@ -679,6 +691,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
     if (m_neutrino_source != nullptr) {
       m_neutrino_source->commitTransaction();
     }
+    publishPendingSpeciesSpectra();
     // Publish the journal in order through the same bounded window the
     // non-transactional path uses (oldest accepted records are evicted only
     // by newer accepted records).
@@ -769,7 +782,60 @@ class GravityRuntimeImpl final : public GravityRuntime {
   }
 
  private:
+  // A8: species spectra of accepted PM refreshes. A rejected attempt is never
+  // written. A write failure cannot undo the accepted step, so it is reported.
+  void publishPendingSpeciesSpectra() noexcept {
+    if (m_pending_species_spectra.empty()) return;
+    try {
+      if (m_services.mpi_context.isRoot()) {
+        const std::filesystem::path directory =
+            std::filesystem::path(m_config.output.output_directory) / m_config.output.run_name / "diagnostics";
+        std::filesystem::create_directories(directory);
+        for (const auto& [name, text] : m_pending_species_spectra) {
+          std::ofstream out(directory / name, std::ios::trunc);
+          out << text;
+          out.close();
+          if (!out) throw std::runtime_error("cannot write " + (directory / name).string());
+        }
+      }
+    } catch (const std::exception& error) {
+      try {
+        m_services.profiler.recordEvent(core::RuntimeEvent{
+            .event_kind = "analysis.species_power_spectrum_write_failed",
+            .severity = core::RuntimeEventSeverity::kWarning,
+            .subsystem = "gravity.neutrino",
+            .message = error.what(),
+            .payload = {}});
+      } catch (...) {
+      }
+    }
+    m_pending_species_spectra.clear();
+  }
+
+  // Collective (every rank calls it once per refreshing PM solve).
+  void stageSpeciesSpectrum(std::span<const double> local_mass_code, std::uint64_t field_version) {
+    if (m_neutrino_source == nullptr || !m_neutrino_source->needsSpectrum()) return;
+    std::vector<double> sums(2U, 0.0);
+    for (const double mass : local_mass_code) {
+      sums[0] += mass;
+      sums[1] += mass * mass;
+    }
+    if (m_services.mpi_context.isEnabled() && m_services.mpi_context.worldSize() > 1) {
+      m_services.mpi_context.allreduceSumDoublesInPlace(sums);
+    }
+    const double h = m_config.cosmology.hubble_param;
+    const double volume = m_config.cosmology.box_size_x_mpc_comoving * m_config.cosmology.box_size_y_mpc_comoving *
+        m_config.cosmology.box_size_z_mpc_comoving * h * h * h;
+    const double shot_noise = sums[0] > 0.0 ? volume * sums[1] / (sums[0] * sums[0]) : 0.0;
+    std::ostringstream name;
+    name << "species_power_spectrum_pm" << std::setw(8) << std::setfill('0') << field_version << ".csv";
+    m_pending_species_spectra.emplace_back(
+        name.str(), neutrinos::formatSpeciesSpectrumCsv(m_neutrino_source->latestSpectrum(), shot_noise));
+    if (!m_cycle_transaction_open) publishPendingSpeciesSpectra();
+  }
+
   void discardRejectedAttempt() {
+    m_pending_species_spectra.clear();
     // 2. Diagnostics: the attempt's trajectory counts move to execution cost.
     m_long_range_refresh_count -= m_pending_long_range_refreshes;
     m_long_range_reuse_count -= m_pending_long_range_reuses;
@@ -853,6 +919,18 @@ class GravityRuntimeImpl final : public GravityRuntime {
       if (!(a_now > 0.0) || a_last > a_now * (1.0 + 1.0e-12)) {
         throw std::runtime_error(
             "neutrino history extends beyond the restored accepted scale factor (future/stale sidecar; refused)");
+      }
+    }
+    // EXP-A06-03: every accepted PM refresh appends one history entry at the
+    // scheduler's field-build scale factor, so the two must agree exactly. A
+    // well-formed but older sidecar is refused here.
+    if (history_required) {
+      const double a_history = m_neutrino_source->lastHistoryScaleFactor();
+      const double a_field = integrator.pm_sync_state.lastRefreshScaleFactor();
+      if (std::abs(a_history - a_field) > 1.0e-12 * a_field) {
+        throw std::runtime_error(
+            "neutrino history ends at a = " + std::to_string(a_history) + " but the accepted PM field was built at a = " +
+            std::to_string(a_field) + " (stale sidecar; refused)");
       }
     }
     m_neutrino_source_restored = true;
@@ -954,6 +1032,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
     active("gravity_runtime.source_y", m_local_source_y);
     active("gravity_runtime.source_z", m_local_source_z);
     active("gravity_runtime.source_mass", m_local_source_mass);
+    active("gravity_runtime.neutrino_x", m_neutrino_x);
+    active("gravity_runtime.neutrino_y", m_neutrino_y);
+    active("gravity_runtime.neutrino_z", m_neutrino_z);
+    active("gravity_runtime.neutrino_mass", m_neutrino_mass);
     active("gravity_runtime.source_species", m_local_source_species_tag);
     active("gravity_runtime.source_softening", m_local_source_softening_comoving);
     active("gravity_runtime.source_softening_mask", m_local_source_softening_override_mask);
@@ -2138,6 +2220,25 @@ class GravityRuntimeImpl final : public GravityRuntime {
         force_target_particles,
         source_prediction_epoch,
         context.active_set.particle_indices);
+    if (m_neutrino_model.has_value() && context.profiler_session != nullptr &&
+        m_config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF) {
+      // Rank-local record of the delta-f weights this force solve deposits.
+      std::ostringstream scale_text;
+      std::ostringstream weight_text;
+      scale_text << std::setprecision(17) << m_neutrino_momentum_scale_factor;
+      weight_text << std::setprecision(17) << m_neutrino_max_abs_weight;
+      context.profiler_session->recordEvent(core::RuntimeEvent{
+          .event_kind = "gravity.neutrino_weights",
+          .severity = core::RuntimeEventSeverity::kInfo,
+          .subsystem = "gravity.neutrino",
+          .step_index = context.integrator_state.step_index,
+          .simulation_time_code = context.integrator_state.current_time_code,
+          .scale_factor = context.integrator_state.current_scale_factor,
+          .message = "delta-f weights used by the gravity solve",
+          .payload = {{"momentum_scale_factor", scale_text.str()},
+                      {"max_abs_weight", weight_text.str()}},
+      });
+    }
     // Refresh derived top-domain leaf bounds against the source snapshot this
     // solve will evaluate (post-prediction compact sources). Cached-kick
     // paths returned earlier, so this O(N) scan never runs on a pure cache hit.
@@ -2477,6 +2578,13 @@ class GravityRuntimeImpl final : public GravityRuntime {
           core::comovingKpcToCode(m_config, m_config.numerics.gravity_softening_kpc_comoving);
     }
 
+    m_tree_pm_options.mesh_only_sources = {
+        .enabled = m_neutrino_model.has_value(),
+        .pos_x_comoving = m_neutrino_x,
+        .pos_y_comoving = m_neutrino_y,
+        .pos_z_comoving = m_neutrino_z,
+        .mass_code = m_neutrino_mass};
+
     const gravity::GravitySourceSnapshot source_snapshot{
         .pos_x_comoving = sourcePosX(context.state),
         .pos_y_comoving = sourcePosY(context.state),
@@ -2536,6 +2644,9 @@ class GravityRuntimeImpl final : public GravityRuntime {
     // sources), so it is not a cadence refresh and counts as the planned reuse.
     const bool solve_long_range_mesh = decision.refresh_long_range_field ||
         (m_rebuild_long_range_mesh && !m_tree_pm_options.short_range_only);
+    if (m_neutrino_source != nullptr && solve_long_range_mesh && !decision.refresh_long_range_field) {
+      m_neutrino_source->markNextSolveAsRebuild();
+    }
     m_tree_pm_coordinator.solveActiveSetWithPmCadence(
         source_snapshot.pos_x_comoving,
         source_snapshot.pos_y_comoving,
@@ -2592,6 +2703,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
         allow_heavy_reference_checks);
 
     if (decision.refresh_long_range_field) {
+      stageSpeciesSpectrum(source_snapshot.mass_code, decision.field_version);
       // N03: persist the response history produced by this PM solve so the
       // next checkpoint carries it (restart equivalence).
       if (m_neutrino_source != nullptr &&
@@ -3174,14 +3286,24 @@ class GravityRuntimeImpl final : public GravityRuntime {
     throw std::invalid_argument("Hubble drag factor requested outside KDK kick stage");
   }
 
-  static void applyPeculiarVelocityKick(
+  void applyPeculiarVelocityKick(
       core::SimulationState& state,
       std::uint32_t particle_index,
       double accel_x_code,
       double accel_y_code,
       double accel_z_code,
       double kick_factor_code,
-      double hubble_drag_factor) {
+      double hubble_drag_factor) const {
+    if (m_neutrino_light_speed_code > 0.0 &&
+        state.particleSpeciesTag(particle_index) ==
+            static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino)) {
+      // A9 (EXP-N04): du/dt + H u = gamma (1 + v^2/c^2) A / a^2 for u = q / (m a).
+      const double ux = state.particles.velocity_x_peculiar[particle_index];
+      const double uy = state.particles.velocity_y_peculiar[particle_index];
+      const double uz = state.particles.velocity_z_peculiar[particle_index];
+      kick_factor_code *=
+          neutrinos::relativisticKickFactor(ux * ux + uy * uy + uz * uz, m_neutrino_light_speed_code);
+    }
     state.particles.velocity_x_peculiar[particle_index] =
         hubble_drag_factor * state.particles.velocity_x_peculiar[particle_index] + kick_factor_code * accel_x_code;
     state.particles.velocity_y_peculiar[particle_index] =
@@ -3730,6 +3852,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
     releaseVectorCapacity(m_local_source_y);
     releaseVectorCapacity(m_local_source_z);
     releaseVectorCapacity(m_local_source_mass);
+    releaseVectorCapacity(m_neutrino_x);
+    releaseVectorCapacity(m_neutrino_y);
+    releaseVectorCapacity(m_neutrino_z);
+    releaseVectorCapacity(m_neutrino_mass);
     releaseVectorCapacity(m_local_source_species_tag);
     releaseVectorCapacity(m_local_source_softening_comoving);
     releaseVectorCapacity(m_local_source_softening_override_mask);
@@ -3860,6 +3986,13 @@ class GravityRuntimeImpl final : public GravityRuntime {
 
     m_source_representation =
         gravity::GravitySourceRepresentation::kMaterializedGeneric;
+    // Scale factor of the momenta read here, for delta-f weights: q = m a u. It
+    // is not the force epoch. Before the first half kick u belongs to a_begin;
+    // after it, up to the second half kick, u belongs to a_mid although the
+    // positions are already at a_end and the step is not yet committed.
+    const double neutrino_scale_factor = !m_mode_policy.cosmological_comoving_frame ? 1.0
+        : context.stage == core::IntegrationStage::kGravityKickPre ? context.integrator_state.current_scale_factor
+                                                                   : context.timeline_step.scale_factor_midpoint;
     m_borrowed_particle_index_generation = 0U;
     m_borrowed_gravity_source_generation = 0U;
     state.requireGasCellIdentityMapCoversDenseRows(
@@ -3875,6 +4008,12 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_local_source_y.clear();
     m_local_source_z.clear();
     m_local_source_mass.clear();
+    m_neutrino_x.clear();
+    m_neutrino_y.clear();
+    m_neutrino_z.clear();
+    m_neutrino_mass.clear();
+    m_neutrino_max_abs_weight = 0.0;
+    m_neutrino_momentum_scale_factor = neutrino_scale_factor;
     m_local_source_species_tag.clear();
     m_local_source_softening_comoving.clear();
     m_local_source_softening_override_mask.clear();
@@ -4121,11 +4260,35 @@ class GravityRuntimeImpl final : public GravityRuntime {
               state.particle_sidecar.hasGravitySofteningOverride(global_index)
           ? 1U
           : 0U;
+      double tree_source_mass = state.particles.mass_code[global_index];
+      const bool neutrino_row = m_neutrino_model.has_value() &&
+          state.particleSpeciesTag(global_index) ==
+              static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino);
+      if (neutrino_row) {
+        const double ux = state.particles.velocity_x_peculiar[global_index];
+        const double uy = state.particles.velocity_y_peculiar[global_index];
+        const double uz = state.particles.velocity_z_peculiar[global_index];
+        const double u_squared = ux * ux + uy * uy + uz * uz;
+        double gravitating = tree_source_mass *
+            neutrinos::relativisticGamma(u_squared, m_neutrino_light_speed_code);
+        if (m_config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF) {
+          const double weight = m_neutrino_model->weight(
+              state.particle_sidecar.particle_id[global_index], u_squared, neutrino_scale_factor,
+              state.particle_sidecar.neutrino_density_contrast.at(global_index));
+          m_neutrino_max_abs_weight = std::max(m_neutrino_max_abs_weight, std::abs(weight));
+          gravitating *= weight;
+        }
+        m_neutrino_x.push_back(periodic_sources ? wrapPeriodicPosition(source_x, box_size_x) : source_x);
+        m_neutrino_y.push_back(periodic_sources ? wrapPeriodicPosition(source_y, box_size_y) : source_y);
+        m_neutrino_z.push_back(periodic_sources ? wrapPeriodicPosition(source_z, box_size_z) : source_z);
+        m_neutrino_mass.push_back(gravitating);
+        tree_source_mass = 0.0;
+      }
       const std::uint32_t source_index = appendSource(
           source_x,
           source_y,
           source_z,
-          state.particles.mass_code[global_index],
+          tree_source_mass,
           state.particleSpeciesTag(global_index),
           softening_value,
           softening_override,
@@ -4212,7 +4375,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
 
   const RuntimeServices& m_services;
   const core::SimulationConfig& m_config;
+  // Code-unit speed of light when the run carries neutrino particles, else 0.
+  double m_neutrino_light_speed_code = 0.0;
   const core::ModePolicy& m_mode_policy;
+  std::optional<neutrinos::NeutrinoParticleModel> m_neutrino_model;
   parallel::DistributedExecutionTopology m_runtime_topology{};
   std::uint64_t m_pm_update_cadence_steps = 1;
   gravity::PmGridShape m_pm_grid_shape{};
@@ -4225,6 +4391,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
   std::string m_pm_backend = "unknown";
   // CHUI-EXT-PHYS-REF-v1 N03 neutrino long-range source (null when disabled).
   std::unique_ptr<neutrinos::NeutrinoSpectralSource> m_neutrino_source;
+  std::vector<std::pair<std::string, std::string>> m_pending_species_spectra;
   bool m_neutrino_source_restored = false;
   bool m_neutrino_restored_at_open = false;
   mutable gravity::TreePmCoordinator m_tree_pm_coordinator;
@@ -4258,6 +4425,14 @@ class GravityRuntimeImpl final : public GravityRuntime {
   std::vector<double> m_local_source_y;
   std::vector<double> m_local_source_z;
   std::vector<double> m_local_source_mass;
+  // Neutrino rows as mesh-only sources (A9): signed gravitating mass (w m gamma
+  // for delta-f). Their tree source mass is zero.
+  std::vector<double> m_neutrino_x;
+  std::vector<double> m_neutrino_y;
+  std::vector<double> m_neutrino_z;
+  std::vector<double> m_neutrino_mass;
+  double m_neutrino_max_abs_weight = 0.0;
+  double m_neutrino_momentum_scale_factor = 1.0;
   std::vector<std::uint32_t> m_local_source_species_tag;
   std::vector<double> m_local_source_softening_comoving;
   std::vector<std::uint8_t> m_local_source_softening_override_mask;

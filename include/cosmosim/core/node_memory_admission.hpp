@@ -113,6 +113,10 @@ class NodeMemoryPool {
  public:
   virtual ~NodeMemoryPool() = default;
   [[nodiscard]] virtual bool tryAcquire(std::uint64_t bytes) noexcept = 0;
+  // Acquire only if usage afterwards stays strictly below limit_bytes (and
+  // within capacity). Test and take are ONE atomic step, so co-located ranks
+  // cannot together cross the limit (best-effort green band, BAR-B05).
+  [[nodiscard]] virtual bool tryAcquireBelow(std::uint64_t bytes, std::uint64_t limit_bytes) noexcept = 0;
   // Record bytes that already exist (baseline reconciliation of memory that
   // is resident regardless of admission). May push usage above capacity, in
   // which case every later tryAcquire on the node fails until releases bring
@@ -132,6 +136,7 @@ class AtomicCounterNodeMemoryPool final : public NodeMemoryPool {
  public:
   AtomicCounterNodeMemoryPool(std::uint64_t* counter, std::uint64_t capacity_bytes);
   [[nodiscard]] bool tryAcquire(std::uint64_t bytes) noexcept override;
+  [[nodiscard]] bool tryAcquireBelow(std::uint64_t bytes, std::uint64_t limit_bytes) noexcept override;
   void forceAcquire(std::uint64_t bytes) noexcept override;
   void release(std::uint64_t bytes) noexcept override;
   [[nodiscard]] std::uint64_t capacityBytes() const noexcept override;
@@ -149,6 +154,7 @@ class ProcessLocalNodeMemoryPool final : public NodeMemoryPool {
   ProcessLocalNodeMemoryPool(const ProcessLocalNodeMemoryPool&) = delete;
   ProcessLocalNodeMemoryPool& operator=(const ProcessLocalNodeMemoryPool&) = delete;
   [[nodiscard]] bool tryAcquire(std::uint64_t bytes) noexcept override;
+  [[nodiscard]] bool tryAcquireBelow(std::uint64_t bytes, std::uint64_t limit_bytes) noexcept override;
   void forceAcquire(std::uint64_t bytes) noexcept override;
   void release(std::uint64_t bytes) noexcept override;
   [[nodiscard]] std::uint64_t capacityBytes() const noexcept override;

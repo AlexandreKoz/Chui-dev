@@ -59,6 +59,7 @@ namespace {
       restored.particle_sidecar.particle_id == reference.particle_sidecar.particle_id &&
       logicalParticleMetadataEqualForRestart(restored, reference) &&
       restored.particle_sidecar.gravity_softening_comoving == reference.particle_sidecar.gravity_softening_comoving &&
+      restored.particle_sidecar.neutrino_density_contrast == reference.particle_sidecar.neutrino_density_contrast &&
       restored.particle_sidecar.has_gravity_softening_override == reference.particle_sidecar.has_gravity_softening_override &&
       restored.cells.center_x_comoving == reference.cells.center_x_comoving &&
       restored.cells.center_y_comoving == reference.cells.center_y_comoving &&

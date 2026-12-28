@@ -39,6 +39,8 @@
 #include "cosmosim/mhd/mhd_runtime_adapter.hpp"
 #include "cosmosim/mhd/mhd_transport.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/physics/composition_particle_closure.hpp"
 #include "cosmosim/physics/composition_transport.hpp"
 
@@ -341,7 +343,11 @@ class MhdRuntimeBridge {
   // preparation of one stage retain besides the lanes x rows delta: one
   // record per leaf face, the element budget and, per remote donor cell, the
   // owner entry, its donor fractions and one outbound correction.
-  [[nodiscard]] std::uint64_t compositionTransferStorageBytes(std::size_t lanes) const;
+  [[nodiscard]] std::uint64_t compositionTransferStorageBytes(std::size_t lanes,
+                                                              bool include_owner_map = true) const;
+  // Cells of the bound local patches, and remote donor cells of this rank.
+  [[nodiscard]] std::uint64_t activeCellCount() const noexcept;
+  [[nodiscard]] std::uint64_t compositionRemoteCellCount() const noexcept { return m_remote_cells.size(); }
   // Pass 06: `stage` selects the SSPRK2 stage (0: dt F(U^n)/a_n with donors
   // at U^n; 1: (dt/2) F(U^(1))/a_{n+1} with donors at the stage-A state).
   [[nodiscard]] std::unique_ptr<physics::CompositionFluxAccumulator> buildCompositionTransfers(
@@ -525,6 +531,20 @@ class MhdRuntimeBridge {
   core::MemoryReservation m_closure_reservation{};
   physics::CompositionParticleClosure m_closure{};
   bool m_closure_lane = false;
+  // MHD-21B: equilibrium_primordial stores no species, so mu follows the stage
+  // thermal state through the chemistry solver. Built with the mode; the delta
+  // is the post-ideal composition of the current attempt (empty before it).
+  struct EquilibriumClosure {
+    physics::BaryonicDataProducts data;
+    physics::ThermochemistryOperatorConfig config;
+    std::unique_ptr<physics::ThermochemistrySolver> solver;
+    physics::CompositionLayout layout;
+  };
+  [[nodiscard]] double equilibriumInverseMu(const core::SimulationState& state, std::size_t index,
+                                            std::size_t cell, double rho_comoving, double pressure_comoving,
+                                            double scale_factor) const;
+  std::unique_ptr<EquilibriumClosure> m_equilibrium;
+  std::span<const double> m_equilibrium_delta{};
   const CompositionAttemptHooks* m_attempt_hooks = nullptr;
   bool m_attempt_open = false;      // buildCompositionTransfers allowed (inside the hook)
   bool m_attempt_prepared = false;  // a prepared composition awaits commit

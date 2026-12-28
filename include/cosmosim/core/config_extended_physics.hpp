@@ -27,8 +27,8 @@ enum class NeutrinoMethodConfig : std::uint8_t {
   kBackgroundOnly = 1,   // N01: homogeneous FD background only (requires cosmology.radiation_background)
   kTransferRatio = 2,    // N03a: instantaneous T_nu/T_cb ratio from versioned Boltzmann tables
   kLinearResponse = 3,   // N03b: time-dependent Newtonian linear response to the evolving potential
-  kParticles = 4,        // N04: ordinary collisionless particles (kernels only; admission refused)
-  kDeltaF = 5,           // N04: weighted delta-f particles (kernels only; admission refused)
+  kParticles = 4,        // N04: ordinary collisionless particles
+  kDeltaF = 5,           // N04: weighted delta-f particles
 };
 enum class BoltzmannTableFormatConfig : std::uint8_t {
   kChuiV1 = 0,        // chui_boltzmann_transfer_v1 (self-describing metadata header)
@@ -49,6 +49,15 @@ struct NeutrinoPerturbationConfig {
   double response_max_mean_velocity_c = 0.0;  // validity: <|p|>/(m c) at the start must be below (required)
   double response_k_min_h_mpc = 0.0;        // response table domain (required, > 0)
   double response_k_max_h_mpc = 0.0;        // must cover the PM Nyquist wavenumber
+  // N04 particles / delta_f only.
+  double particle_max_drift_cells = 0.0;    // required: rms neutrino move per step in PM cells
+  std::uint64_t particle_seed = 1U;         // thermal momentum sampling, keyed by particle ID
+  // N05 halo neutrino profiles (profile_bins = 0 disables them).
+  // N05 particle / delta-f spectra on a cubic reference mesh (0 disables them).
+  std::uint32_t spectrum_mesh = 0U;
+  std::uint32_t profile_bins = 0U;          // logarithmic shells between r_min and r_max
+  double profile_r_min_mpc_comoving = 0.0;
+  double profile_r_max_mpc_comoving = 0.0;
   bool operator==(const NeutrinoPerturbationConfig&) const = default;
 };
 
@@ -135,11 +144,30 @@ struct InstrumentsConfig {
   bool operator==(const InstrumentsConfig&) const = default;
 };
 
+// ---------------------------------------------------------------- lightcone
+// Evolving lightcone accumulated during the run (observables/lightcone_product.hpp):
+// radial rays over a square field of view from one observer at numerics.a_end.
+struct LightconeConfig {
+  bool enabled = false;
+  double observer_x_mpc_comoving = 0.0;
+  double observer_y_mpc_comoving = 0.0;
+  double observer_z_mpc_comoving = 0.0;
+  double axis_theta_deg = 0.0;  // field-of-view centre, angle from +z
+  double axis_phi_deg = 0.0;    // angle from +x toward +y
+  double field_of_view_deg = 0.0;  // full side of the square field, (0, 120]
+  std::uint32_t pixels_per_side = 0U;
+  double max_redshift = 0.0;  // emission redshift limit, seen from z = 0
+  std::string output_stem = "lightcone";
+  std::uint32_t max_product_mib = 65536U;
+  bool operator==(const LightconeConfig&) const = default;
+};
+
 struct ExtendedPhysicsConfig {
   NeutrinoPerturbationConfig neutrinos;
   CosmicRayConfig cosmic_rays;
   ObservablesConfig observables;
   InstrumentsConfig instruments;
+  LightconeConfig lightcone;
   bool operator==(const ExtendedPhysicsConfig&) const = default;
 };
 

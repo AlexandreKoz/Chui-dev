@@ -23,7 +23,7 @@
 //     same-runtime retry reproduces a clean run bitwise;
 //  5. constant coefficients + composition (legacy regression): no lane,
 //     composition transported and conserved;
-//  6. table + equilibrium_primordial: MHD_UNSUPPORTED_PHYSICS.
+//  6. table + equilibrium_primordial: admitted, lanes conserved (MHD-21B).
 // Single rank only: the distributed completion (directed composition
 // exchange) is not exercised here.
 //
@@ -401,17 +401,16 @@ void testTiledMemoryIsStable(const TableSpec& table, Provider provider, const ch
   CHUI_REQUIRE(static_cast<double>(run.owned_last) <= 1.02 * static_cast<double>(run.owned_first));
 }
 
-void testEquilibriumPrimordialRefused(const TableSpec& table) {
+// MHD-21B: equilibrium_primordial runs with table coefficients, mu following
+// the stage thermal state.
+void testEquilibriumPrimordialAdmitted(const TableSpec& table) {
+  const RunResult run = runInterval(Backend::kEquilibriumPrimordial, Provider::kTable, table,
+                                    CompositionPattern::kContact);
+  CHUI_REQUIRE(run.lane);
+  CHUI_REQUIRE(run.committed);
   const core::FrozenConfig frozen = makeConfig(Backend::kEquilibriumPrimordial, Provider::kTable, table.path, 0.0);
-  const cosmosim::parallel::MpiContext mpi;
-  wi::MhdRuntimeBridge bridge(frozen.config, mpi, nullptr, core::UnitSystem{});
-  bool refused = false;
-  try {
-    bridge.setCompositionTransport(true);
-  } catch (const std::exception& error) {
-    refused = std::string(error.what()).find("MHD_UNSUPPORTED_PHYSICS") != std::string::npos;
-  }
-  CHUI_REQUIRE(refused);
+  const core::SimulationState initial = makeState(frozen.config, CompositionPattern::kContact);
+  requireConservedAndConsistent(initial, run.state, frozen.config, true);
 }
 
 #endif
@@ -430,7 +429,7 @@ int main(int argc, char** argv) {
   if (mode.empty()) {
     // Code diffusivity ~1e-2 at T_ref: a measurable Ohmic change per interval.
     const TableSpec table = writeTable(core::UnitSystem{}, 1.0e-2);
-    testEquilibriumPrimordialRefused(table);
+    testEquilibriumPrimordialAdmitted(table);
     testTableLaneContact(table);
     testUniformFractionInvariance(table);
     testConstantMuNegativeControl(table);

@@ -26,6 +26,8 @@ class EffectiveMultiphaseEosTable;
 
 namespace cosmosim::workflows {
 
+class AnalysisRuntime;
+
 class GravityRuntime;
 class HydroAmrRuntime;
 class SourceRuntime;
@@ -102,6 +104,10 @@ class TimeCoordinator {
       RuntimeExecutionPlan execution_plan,
       const internal::MigrationBalanceRuntime& migration_balance,
       std::shared_ptr<const physics::EffectiveMultiphaseEosTable> effective_eos_table = nullptr) noexcept;
+
+  // Products that observe accepted states only (EXP-S03-b lightcone). Set
+  // before runRungZeroSegment(); not owned.
+  void setAcceptedStateObserver(AnalysisRuntime& analysis) noexcept { m_accepted_state_observer = &analysis; }
 
   // Execute one bounded rung-zero segment. This owns active-set formation,
   // ordered endpoint/output clipping, adaptive-bin refresh, rebalance, and
@@ -181,6 +187,7 @@ class TimeCoordinator {
   std::shared_ptr<const physics::EffectiveMultiphaseEosTable> m_effective_eos_table;
   core::StepOrchestrator m_lifecycle;
   TimestepLimiterRecord m_last_timestep_limiter{};
+  AnalysisRuntime* m_accepted_state_observer = nullptr;
 };
 
 }  // namespace cosmosim::workflows

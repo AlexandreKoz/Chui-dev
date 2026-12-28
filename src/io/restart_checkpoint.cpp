@@ -45,6 +45,14 @@ namespace {
 
 constexpr std::uint64_t k_offset_basis = 14695981039346656037ull;
 constexpr std::uint64_t k_prime = 1099511628211ull;
+// A9: the neutrino species is appended to species_count_by_species only when
+// present, so other checkpoints keep their bytes and payload hash.
+constexpr std::size_t k_species_without_neutrinos = static_cast<std::size_t>(core::ParticleSpecies::kNeutrino);
+[[nodiscard]] std::span<const std::uint64_t> storedSpeciesCounts(const core::SimulationState& state) {
+  const auto& counts = state.species.count_by_species;
+  return {counts.data(), counts[k_species_without_neutrinos] == 0U ? k_species_without_neutrinos : counts.size()};
+}
+
 constexpr std::uint32_t k_restart_schema_v14 = 14;
 constexpr std::uint32_t k_restart_schema_v15 = 15;
 constexpr std::uint32_t k_restart_schema_v16 = 16;
@@ -2216,6 +2224,10 @@ void writeStateGroup(hid_t root, const core::SimulationState& state) {
       H5T_STD_U8LE,
       H5T_NATIVE_UINT8,
       state.particle_sidecar.has_gravity_softening_override);
+  if (!state.particle_sidecar.neutrino_density_contrast.empty()) {
+    writeDataset1d(particle_sidecar_group.get(), "neutrino_density_contrast", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE,
+                   state.particle_sidecar.neutrino_density_contrast);
+  }
 
   Hdf5Handle cells_group(openOrCreateGroup(state_group.get(), "cells"));
   writeDataset1d(cells_group.get(), "center_x_comoving", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, state.cells.center_x_comoving);
@@ -2261,7 +2273,8 @@ void writeStateGroup(hid_t root, const core::SimulationState& state) {
   writePendingFluxRegisterGroup(state_group.get(), state.pending_flux_registers);
   writeAmrTemporalBoundaryHistoryGroup(state_group.get(), state.amr_temporal_boundary_history);
 
-  writeDataset1d(state_group.get(), "species_count_by_species", H5T_STD_U64LE, H5T_NATIVE_UINT64, std::vector<std::uint64_t>(state.species.count_by_species.begin(), state.species.count_by_species.end()));
+  const std::span<const std::uint64_t> stored_species_counts = storedSpeciesCounts(state);
+  writeDataset1d(state_group.get(), "species_count_by_species", H5T_STD_U64LE, H5T_NATIVE_UINT64, std::vector<std::uint64_t>(stored_species_counts.begin(), stored_species_counts.end()));
 
   writeStarSidecarGroup(state_group.get(), state.star_particles);
 
@@ -2378,6 +2391,10 @@ void readStateGroup(hid_t root, core::SimulationState& state, std::uint32_t sche
   state.particle_sidecar.has_gravity_softening_override =
       readDataset1dAligned<std::uint8_t>(
           particle_sidecar_group.get(), "has_gravity_softening_override", H5T_NATIVE_UINT8);
+  if (H5Lexists(particle_sidecar_group.get(), "neutrino_density_contrast", H5P_DEFAULT) > 0) {
+    state.particle_sidecar.neutrino_density_contrast =
+        readDataset1dAligned<double>(particle_sidecar_group.get(), "neutrino_density_contrast", H5T_NATIVE_DOUBLE);
+  }
 
   Hdf5Handle cells_group(H5Gopen2(state_group.get(), "cells", H5P_DEFAULT));
   state.cells.center_x_comoving = readDataset1dAligned<double>(cells_group.get(), "center_x_comoving", H5T_NATIVE_DOUBLE);
@@ -2456,9 +2473,12 @@ void readStateGroup(hid_t root, core::SimulationState& state, std::uint32_t sche
   readAmrTemporalBoundaryHistoryGroup(state_group.get(), state, schema_version);
 
   const auto species_count = readDataset1d<std::uint64_t>(state_group.get(), "species_count_by_species", H5T_NATIVE_UINT64);
-  if (species_count.size() != state.species.count_by_species.size()) {
+  // Checkpoints without neutrino particles store the pre-A9 five species.
+  if (species_count.size() != k_species_without_neutrinos &&
+      species_count.size() != state.species.count_by_species.size()) {
     throw std::runtime_error("invalid species_count_by_species size in restart");
   }
+  state.species.count_by_species.fill(0U);
   std::copy(species_count.begin(), species_count.end(), state.species.count_by_species.begin());
 
   readStarSidecarGroup(state_group.get(), state.star_particles);
@@ -3212,6 +3232,9 @@ RestartIntegrityDigests restartPayloadIntegrityDigestsImpl(
   }
   append_any_vec(state.particle_sidecar.gravity_softening_comoving);
   append_any_vec(state.particle_sidecar.has_gravity_softening_override);
+  if (!state.particle_sidecar.neutrino_density_contrast.empty()) {
+    append_any_vec(state.particle_sidecar.neutrino_density_contrast);
+  }
 
   append_any_vec(state.cells.center_x_comoving);
   append_any_vec(state.cells.center_y_comoving);
@@ -3510,7 +3533,7 @@ RestartIntegrityDigests restartPayloadIntegrityDigestsImpl(
   append_any_vec(state.tracers.mass_fraction_of_host);
   append_any_vec(state.tracers.last_host_mass_code);
   append_any_vec(state.tracers.cumulative_exchanged_mass_code);
-  append_any_vec(state.species.count_by_species);
+  append_any_vec(storedSpeciesCounts(state));
 
   const auto ordered_sidecars = state.sidecars.blocksSortedByName();
   for (const core::ModuleSidecarBlock* block : ordered_sidecars) {
@@ -3823,7 +3846,8 @@ std::string restartConfigurationCompatibilityRecord(
   if (restart.normalized_config_hash_hex == current.provenance.config_hash_hex) {
     if (restart.normalized_config_text != current.normalized_text) fail("hash agrees but normalized text differs");
     // Preserve a previous migration record across subsequent exact resumes.
-    for (const std::string revision : {"treepm_normalized_defaults_v2", "treepm_normalized_defaults_v1"}) {
+    for (const std::string revision : {"inert_added_keys_v1", "treepm_normalized_defaults_v2",
+                                       "treepm_normalized_defaults_v1"}) {
       const std::string historical_begin = "restart_config_compatibility_begin="+revision+"\n";
       const std::string historical_end = "restart_config_compatibility_end="+revision+"\n";
       const auto begin = restart.provenance.derived_runtime_state.find(historical_begin);
@@ -3833,6 +3857,42 @@ std::string restartConfigurationCompatibilityRecord(
       return restart.provenance.derived_runtime_state.substr(begin,end+historical_end.size()-begin);
     }
     return {};
+  }
+  // A new key or a changed default that cannot act on this run: project the
+  // current text back to what the older build wrote and require equality.
+  if (restart.payload_integrity_verified) {
+    std::string older = current.normalized_text;
+    std::string changes;
+    std::string refusal;
+    const std::string neighbor_key = "\nhydro_dual_energy_neighbor_eta = ";
+    if (const auto position = older.find(neighbor_key);
+        position != std::string::npos && restart.normalized_config_text.find(neighbor_key) == std::string::npos) {
+      older.erase(position, older.find('\n', position + 1U) - position);
+      changes += "added_key=numerics.hydro_dual_energy_neighbor_eta\n";
+      if (current.config.numerics.hydro_dual_energy != core::HydroDualEnergyConfigMode::kOff &&
+          current.config.numerics.hydro_dual_energy_neighbor_eta != 0.0) {
+        refusal = "checkpoint predates numerics.hydro_dual_energy_neighbor_eta; set it to 0 to resume";
+      }
+    }
+    const std::string tolerance_key = "\nthermochemistry_abundance_absolute_tolerance = ";
+    const std::string new_tolerance = tolerance_key + "1e-15\n";
+    const std::string old_tolerance = tolerance_key + "1e-12\n";
+    if (const auto position = older.find(new_tolerance);
+        position != std::string::npos && restart.normalized_config_text.find(old_tolerance) != std::string::npos) {
+      older.replace(position, new_tolerance.size(), old_tolerance);
+      changes += "changed_default=physics.thermochemistry_abundance_absolute_tolerance\n";
+      // Only a Part 2 thermochemistry backend reads the tolerance.
+      if (current.config.physics.thermochemistry_backend != core::ThermochemistryBackendMode::kLegacyCooling) {
+        refusal = "checkpoint used physics.thermochemistry_abundance_absolute_tolerance = 1e-12; set it to resume";
+      }
+    }
+    if (!changes.empty() && older == restart.normalized_config_text) {
+      if (!refusal.empty()) fail(refusal);
+      return "restart_config_compatibility_begin=inert_added_keys_v1\n" + changes +
+             "original_normalized_hash_hex=" + restart.normalized_config_hash_hex + "\n"
+             "derived_normalized_hash_hex=" + current.provenance.config_hash_hex + "\n"
+             "restart_config_compatibility_end=inert_added_keys_v1\n";
+    }
   }
   // This exact historical default projection is also valid for the current
   // fully verified v24 checkpoint. v24 adds output-cadence integrity but does
@@ -4043,6 +4103,12 @@ std::string restartConfigurationCompatibilityRecord(
     removeKeyLines({"hydro_reconstruction", "hydro_slope_limiter", "hydro_integration_scheme",
         "hydro_riemann_solver", "hydro_dual_energy", "hydro_dual_energy_eta",
         "node_memory_admission", "node_memory_budget_bytes", "node_memory_reserve_bytes"});
+  }
+  // Neighbourhood dual-energy threshold: inert here, because this migration
+  // path already requires numerics.hydro_dual_energy = off.
+  if (projected.find("\nhydro_dual_energy_neighbor_eta = ") != std::string::npos &&
+      restart.normalized_config_text.find("\nhydro_dual_energy_neighbor_eta = ") == std::string::npos) {
+    removeKeyLines({"hydro_dual_energy_neighbor_eta"});
   }
   // Patch 52 key (T02 event publication-lag bound). A checkpoint written
   // before it carries no value; only the default (0 = no extra clip, lag
@@ -4824,6 +4890,9 @@ RestartVerificationResult verifyRestartCheckpointHdf5(
         [&](std::size_t i){ return state.particleLastDriftScaleFactor(i); }, H5T_NATIVE_DOUBLE, w, result);
     VERIFY_SPAN("/state/particle_sidecar/gravity_softening_comoving", double, H5T_NATIVE_DOUBLE, state.particle_sidecar.gravity_softening_comoving);
     VERIFY_SPAN("/state/particle_sidecar/has_gravity_softening_override", std::uint8_t, H5T_NATIVE_UINT8, state.particle_sidecar.has_gravity_softening_override);
+    if (!state.particle_sidecar.neutrino_density_contrast.empty()) {
+      VERIFY_SPAN("/state/particle_sidecar/neutrino_density_contrast", double, H5T_NATIVE_DOUBLE, state.particle_sidecar.neutrino_density_contrast);
+    }
 
     VERIFY_SPAN("/state/cells/center_x_comoving", double, H5T_NATIVE_DOUBLE, state.cells.center_x_comoving);
     VERIFY_SPAN("/state/cells/center_y_comoving", double, H5T_NATIVE_DOUBLE, state.cells.center_y_comoving);
@@ -5025,7 +5094,7 @@ RestartVerificationResult verifyRestartCheckpointHdf5(
     VERIFY_SPAN("/state/tracers/last_host_mass_code", double, H5T_NATIVE_DOUBLE, state.tracers.last_host_mass_code);
     VERIFY_SPAN("/state/tracers/cumulative_exchanged_mass_code", double, H5T_NATIVE_DOUBLE, state.tracers.cumulative_exchanged_mass_code);
     verifyDatasetSpanChunked<std::uint64_t>(file.get(), "/state/species_count_by_species",
-        std::span<const std::uint64_t>(state.species.count_by_species.data(), state.species.count_by_species.size()),
+        storedSpeciesCounts(state),
         H5T_NATIVE_UINT64, w, result);
 #undef VERIFY_SPAN
 

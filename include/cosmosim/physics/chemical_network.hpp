@@ -86,6 +86,9 @@ struct RateEnvironment {
   double dust_to_gas_relative_mw = 0.0;
   double redshift = 0.0;
   double t_cmb0_k = k_fixsen2009_t_cmb0_k;  // T_CMB(z) = t_cmb0_k (1+z)
+  // Order C5: runs with transported radiation use case B (on-the-spot)
+  // recombination rates and cooling (Hui & Gnedin 1997) in cooling::primordial.
+  bool case_b_recombination = false;
 };
 
 using NetworkState = std::array<double, k_chemical_species_count>;
@@ -192,6 +195,17 @@ double recombinationHeIII(double t);      // case A
 // cross-checks of the case convention (not called by the network).
 double recombinationHIICaseAFerland1992(double t);
 double recombinationHIICaseBFerland1992(double t);
+// Order C5: case B set for transported radiation, Hui & Gnedin (1997, MNRAS
+// 292, 27; arXiv:astro-ph/9612232) appendix A. H+ is the Ferland et al. (1992)
+// fit above (0.7%, 1-1e9 K). He+ is Burgess & Seaton (1960), about 10% from
+// 5e3 to 5e5 K (dielectronicHeII is added separately). He++ is the scaled
+// hydrogen fit (2%). The *Cooling functions return the thermal energy lost per
+// recombination times the coefficient [erg cm^3 s^-1].
+double recombinationHeIICaseB(double t);
+double recombinationHeIIICaseB(double t);
+double recombinationCoolingHIICaseB(double t);
+double recombinationCoolingHeIICaseB(double t);
+double recombinationCoolingHeIIICaseB(double t);
 // Galli & Palla (1998, A&A 335, 403), Table 1 (H3, H5, H8, H7).
 double formationHminus(double t);         // H + e -> H- + gamma
 double associativeDetachment(double t);   // H- + H -> H2 + e

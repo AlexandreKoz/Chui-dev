@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -57,6 +58,7 @@ constexpr std::uint32_t k_species_star = static_cast<std::uint32_t>(core::Partic
 constexpr std::uint32_t k_species_black_hole =
     static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole);
 constexpr std::uint32_t k_species_tracer = static_cast<std::uint32_t>(core::ParticleSpecies::kTracer);
+constexpr std::uint32_t k_species_neutrino = static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino);
 
 [[nodiscard]] std::size_t mapSpeciesTagToPartType(std::uint32_t species_tag) {
   if (species_tag == k_species_gas) {
@@ -70,6 +72,9 @@ constexpr std::uint32_t k_species_tracer = static_cast<std::uint32_t>(core::Part
   }
   if (species_tag == k_species_star) {
     return 4;
+  }
+  if (species_tag == k_species_neutrino) {
+    return 2U;
   }
   if (species_tag == k_species_black_hole) {
     return 5;
@@ -96,6 +101,7 @@ constexpr std::uint32_t k_species_tracer = static_cast<std::uint32_t>(core::Part
   if (part_type == 4U) return k_species_star;
   if (part_type == 5U) return k_species_black_hole;
   if (chui_authored && part_type == 3U) return k_species_tracer;
+  if (chui_authored && part_type == 2U) return k_species_neutrino;
   throw std::runtime_error(
       "snapshot import: populated PartType" + std::to_string(part_type) +
       " is scientifically ambiguous for the selected dialect; provide an explicit part_type_species_map");
@@ -1080,6 +1086,10 @@ void SnapshotReadResult::requireEvolutionReady() const {
 
 namespace {
 
+[[nodiscard]] inline double mhdSnapshotMagneticPressure(const std::array<double, 3>& b, double scale_factor) {
+  return 0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / scale_factor;
+}
+
 // Per-row derived B_comov from the authoritative face flux (v7). Holds only a
 // per-patch index (O(P)); values are computed chunk by chunk.
 class MhdSnapshotFieldSampler {
@@ -1892,6 +1902,11 @@ void writeScienceSnapshotHdf5(
       }
     }
 
+    // Delta-f rows carry their initial density contrast (decided by the deck,
+    // so every rank declares the same datasets).
+    const bool writes_neutrino_contrast = type_index == 2U && payload.config != nullptr &&
+        payload.config->extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF;
+
     const auto add_extra = [&](std::string_view name, hid_t file_type) {
       meta.datasetInto([&]() -> StreamingDataset& { return extra[std::string(name)]; }, type_group.get(), name,
                        file_type, file_row_count, 1, policy, close_order);
@@ -1900,6 +1915,8 @@ void writeScienceSnapshotHdf5(
     auto add_u64 = [&](std::string_view name) { add_extra(name, H5T_STD_U64LE); };
     auto add_u32 = [&](std::string_view name) { add_extra(name, H5T_STD_U32LE); };
     auto add_u8 = [&](std::string_view name) { add_extra(name, H5T_STD_U8LE); };
+
+    if (writes_neutrino_contrast) add_double("CHUI_NeutrinoDensityContrast");
 
     if (type_index == 0U) {
       meta.uint32(type_group.get(), "GasIdentitySchemaVersion", 1U);
@@ -2226,7 +2243,7 @@ void writeScienceSnapshotHdf5(
             coords[j * 3U + 0U] = b[0];
             coords[j * 3U + 1U] = b[1];
             coords[j * 3U + 2U] = b[2];
-            d7[j] = 0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / a_field;
+            d7[j] = mhdSnapshotMagneticPressure(b, a_field);
           }
           writeStreamingChunk(write_metrics, *magnetic_field_ds, H5T_NATIVE_DOUBLE, coords.data(),
                               file_row_base + offset, count);
@@ -2382,6 +2399,12 @@ void writeScienceSnapshotHdf5(
           }
         }
         write_base(output_offset, count);
+        if (writes_neutrino_contrast) {
+          for (std::size_t j = 0; j < count; ++j) {
+            d0[j] = state.particle_sidecar.neutrino_density_contrast.at(particle_indices[j]);
+          }
+          write_double_extra("CHUI_NeutrinoDensityContrast", d0.data(), output_offset, count);
+        }
         if (type_index == 4U) {
           write_double_extra("Metallicity", d0.data(), output_offset, count);
           write_double_extra("StellarFormationTime", d1.data(), output_offset, count);
@@ -2539,6 +2562,237 @@ void writeScienceSnapshotHdf5(
 }
 
 
+#if COSMOSIM_ENABLE_HDF5
+namespace {
+
+constexpr std::size_t k_magnetic_readback_rows = 4096U;
+
+[[noreturn]] void magneticReadbackMismatch(const std::string& what) {
+  throw std::runtime_error("science snapshot magnetic readback mismatch: " + what);
+}
+
+// Rows [begin, begin + count) of a dataset whose full shape must be
+// {rows} (columns == 1) or {rows, columns}, stored with the given class/size.
+template <typename T>
+void readMagneticRows(hid_t group, const char* name, hid_t memory_type, std::uint64_t rows,
+                      std::uint64_t columns, std::uint64_t begin, std::uint64_t count,
+                      std::vector<T>& out) {
+  Hdf5Handle dataset(H5Dopen2(group, name, H5P_DEFAULT));
+  if (!dataset.valid()) magneticReadbackMismatch(std::string("missing dataset ") + name);
+  Hdf5Handle space(H5Dget_space(dataset.get()));
+  Hdf5Handle stored(H5Dget_type(dataset.get()));
+  std::array<hsize_t, 2> dims{0U, 1U};
+  const int rank = columns == 1U ? 1 : 2;
+  if (!space.valid() || H5Sget_simple_extent_ndims(space.get()) != rank ||
+      H5Sget_simple_extent_dims(space.get(), dims.data(), nullptr) != rank ||
+      dims[0] != rows || (rank == 2 && dims[1] != columns)) {
+    magneticReadbackMismatch(std::string("shape of ") + name);
+  }
+  if (!stored.valid() || H5Tget_class(stored.get()) != H5Tget_class(memory_type) ||
+      H5Tget_size(stored.get()) != sizeof(T)) {
+    magneticReadbackMismatch(std::string("element type of ") + name);
+  }
+  out.resize(static_cast<std::size_t>(count * columns));
+  if (count == 0U) return;
+  const std::array<hsize_t, 2> start{static_cast<hsize_t>(begin), 0U};
+  const std::array<hsize_t, 2> extent{static_cast<hsize_t>(count), static_cast<hsize_t>(columns)};
+  Hdf5Handle memory(H5Screate_simple(rank, extent.data(), nullptr));
+  if (!memory.valid() ||
+      H5Sselect_hyperslab(space.get(), H5S_SELECT_SET, start.data(), nullptr, extent.data(), nullptr) < 0 ||
+      H5Dread(dataset.get(), memory_type, memory.get(), space.get(), H5P_DEFAULT, out.data()) < 0) {
+    magneticReadbackMismatch(std::string("cannot read ") + name);
+  }
+}
+
+void requireMagneticString(hid_t object, const char* key, std::string_view expected) {
+  std::string value;
+  readScalarStringAttribute(object, key, value);
+  if (H5Aexists(object, key) <= 0 || value != expected) {
+    magneticReadbackMismatch(std::string("attribute ") + key);
+  }
+}
+
+}  // namespace
+#endif
+
+void verifyScienceSnapshotMagneticOutputHdf5(
+    const std::filesystem::path& input_path,
+    const SnapshotWritePayload& payload,
+    const SnapshotIoPolicy& policy) {
+  static_cast<void>(policy);
+#if !COSMOSIM_ENABLE_HDF5
+  static_cast<void>(input_path);
+  static_cast<void>(payload);
+  throw std::runtime_error("COSMOSIM_ENABLE_HDF5=OFF: snapshot verifier unavailable");
+#else
+  if (payload.state == nullptr || payload.config == nullptr) {
+    throw std::invalid_argument("magnetic readback requires a payload with state/config");
+  }
+  if (!payload.config->mhd.enabled) return;
+  const core::SimulationState& state = *payload.state;
+  const auto& faces = state.magnetic_faces;
+  const bool shared = payload.collective_single_file;
+  const std::uint64_t cells = state.cells.size();
+  const std::uint64_t file_cells =
+      shared ? payload.set_member.global_part_count[0] : cells;
+  const std::uint64_t cell_base = shared ? payload.collective_file_row_offset[0] : 0U;
+
+  // Chunk buffers (ids, B, pressure; face table rows or one flux lane) are
+  // admitted before they exist; the sampler admits its own index.
+  core::MemoryReservation lease;
+  if (payload.memory_governor != nullptr) {
+    lease = payload.memory_governor->reserve(
+        core::MemoryClass::kDiagnostic,
+        k_magnetic_readback_rows * (5U * sizeof(double) + 3U * sizeof(std::uint64_t)),
+        "io.snapshot.magnetic_readback");
+    lease.commit();
+  }
+
+  Hdf5Handle file(H5Fopen(input_path.string().c_str(), H5F_ACC_RDONLY, H5P_DEFAULT));
+  if (!file.valid()) magneticReadbackMismatch("cannot open " + input_path.string());
+  const std::string_view sha = shared ? std::string_view(payload.mhd_coefficient_table_sha256)
+                                      : std::string_view(faces.coefficient_table_sha256);
+  {
+    Hdf5Handle header(H5Gopen2(file.get(), "/Header", H5P_DEFAULT));
+    requireMagneticString(header.get(), "MagneticUnits", "code_comoving_lorentz_heaviside");
+    requireMagneticString(header.get(), "MagneticFrame", "Comoving");
+    requireMagneticString(header.get(), "CoefficientTableSha256", sha);
+  }
+
+  const double a_field = payload.mhd_scale_factor > 0.0 ? payload.mhd_scale_factor
+                                                        : state.metadata.scale_factor;
+  if (cells != 0U) {
+    Hdf5Handle gas(H5Gopen2(file.get(), "/PartType0", H5P_DEFAULT));
+    if (!gas.valid()) magneticReadbackMismatch("missing /PartType0");
+    {
+      Hdf5Handle field(H5Dopen2(gas.get(), "MagneticField", H5P_DEFAULT));
+      if (!field.valid()) magneticReadbackMismatch("missing dataset MagneticField");
+      requireMagneticString(field.get(), "Frame", "Comoving");
+      requireMagneticString(field.get(), "MagneticUnit", "Code");
+    }
+    const MhdSnapshotFieldSampler sampler(state, payload.memory_governor);
+    const std::string id_name(scienceSnapshotSchemaMap().particle_ids.canonical_name);
+    std::vector<std::uint64_t> ids;
+    std::vector<double> field;
+    std::vector<double> pressure;
+    for (std::uint64_t begin = 0U; begin < cells; begin += k_magnetic_readback_rows) {
+      const std::uint64_t count = std::min<std::uint64_t>(k_magnetic_readback_rows, cells - begin);
+      readMagneticRows(gas.get(), id_name.c_str(), H5T_NATIVE_UINT64, file_cells, 1U, cell_base + begin,
+                       count, ids);
+      readMagneticRows(gas.get(), "MagneticField", H5T_NATIVE_DOUBLE, file_cells, 3U, cell_base + begin,
+                       count, field);
+      readMagneticRows(gas.get(), "MagneticPressure", H5T_NATIVE_DOUBLE, file_cells, 1U,
+                       cell_base + begin, count, pressure);
+      for (std::uint64_t j = 0U; j < count; ++j) {
+        const std::size_t row = static_cast<std::size_t>(begin + j);
+        const auto* identity = state.gas_cell_identity.findByLocalRow(
+            core::checkedLocalCellRow(row, "magnetic readback gas row"));
+        if (identity == nullptr || ids[j] != identity->gas_cell_id) {
+          magneticReadbackMismatch("gas ParticleIDs order");
+        }
+        const std::array<double, 3> b = sampler.cellField(state, row);
+        if (field[3U * j] != b[0] || field[3U * j + 1U] != b[1] || field[3U * j + 2U] != b[2]) {
+          magneticReadbackMismatch("MagneticField at gas_cell_id " + std::to_string(ids[j]));
+        }
+        if (pressure[j] != mhdSnapshotMagneticPressure(b, a_field)) {
+          magneticReadbackMismatch("MagneticPressure at gas_cell_id " + std::to_string(ids[j]));
+        }
+      }
+    }
+  }
+
+  if (!payload.config->mhd.io.output_face_flux) return;
+  Hdf5Handle group(H5Gopen2(file.get(), "/MHD/FaceFlux", H5P_DEFAULT));
+  if (!group.valid()) magneticReadbackMismatch("missing /MHD/FaceFlux");
+  requireMagneticString(group.get(), "magnetic_units", io::k_mhd_restart_magnetic_units);
+  requireMagneticString(group.get(), "coefficient_table_sha256", sha);
+  if (cells != 0U) requireMagneticString(group.get(), "face_flux_contract", faces.contract);
+
+  const auto& layout = payload.mhd_face_flux_layout;
+  const std::uint64_t local_patches = faces.patches.size();
+  const std::uint64_t patches = shared ? layout.global_patches : local_patches;
+  const std::uint64_t patch_base = shared ? layout.patch_offset : 0U;
+  const std::array<const core::AlignedVector<double>*, 3> lanes{
+      &faces.face_flux_x_comoving, &faces.face_flux_y_comoving, &faces.face_flux_z_comoving};
+  const std::array<const char*, 3> offset_names{"face_offset_x", "face_offset_y", "face_offset_z"};
+  const std::array<const char*, 3> flux_names{"face_flux_x_comoving", "face_flux_y_comoving",
+                                              "face_flux_z_comoving"};
+  std::array<std::uint64_t, 3> face_base{};
+  std::array<std::uint64_t, 3> file_faces{};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    face_base[axis] = shared ? layout.face_offset[axis] : 0U;
+    file_faces[axis] = shared ? layout.global_faces[axis] : lanes[axis]->size();
+  }
+
+  std::vector<std::uint64_t> u64;
+  std::vector<std::uint32_t> u32;
+  std::vector<std::uint8_t> u8;
+  std::vector<double> f64;
+  for (std::uint64_t begin = 0U; begin < local_patches; begin += k_magnetic_readback_rows) {
+    const std::uint64_t count = std::min<std::uint64_t>(k_magnetic_readback_rows, local_patches - begin);
+    const std::uint64_t at = patch_base + begin;
+    const auto record = [&](std::uint64_t j) -> const core::MagneticFacePatchRecord& {
+      return faces.patches[static_cast<std::size_t>(begin + j)];
+    };
+    readMagneticRows(group.get(), "patch_id", H5T_NATIVE_UINT64, patches, 1U, at, count, u64);
+    for (std::uint64_t j = 0U; j < count; ++j) {
+      if (u64[j] != record(j).patch_id) magneticReadbackMismatch("face-flux patch_id order");
+    }
+    readMagneticRows(group.get(), "geometry_generation", H5T_NATIVE_UINT64, patches, 1U, at, count, u64);
+    for (std::uint64_t j = 0U; j < count; ++j) {
+      if (u64[j] != record(j).geometry_generation) magneticReadbackMismatch("geometry_generation");
+    }
+    readMagneticRows(group.get(), "refinement_level", H5T_NATIVE_UINT8, patches, 1U, at, count, u8);
+    for (std::uint64_t j = 0U; j < count; ++j) {
+      if (u8[j] != static_cast<std::uint8_t>(record(j).level)) magneticReadbackMismatch("refinement_level");
+    }
+    readMagneticRows(group.get(), "face_dims_xyz", H5T_NATIVE_UINT32, patches, 3U, at, count, u32);
+    for (std::uint64_t j = 0U; j < count; ++j) {
+      if (u32[3U * j] != record(j).nx || u32[3U * j + 1U] != record(j).ny || u32[3U * j + 2U] != record(j).nz) {
+        magneticReadbackMismatch("face_dims_xyz");
+      }
+    }
+    readMagneticRows(group.get(), "patch_origin_comoving", H5T_NATIVE_DOUBLE, patches, 3U, at, count, f64);
+    for (std::uint64_t j = 0U; j < count; ++j) {
+      if (f64[3U * j] != record(j).origin_x_comoving || f64[3U * j + 1U] != record(j).origin_y_comoving ||
+          f64[3U * j + 2U] != record(j).origin_z_comoving) {
+        magneticReadbackMismatch("patch_origin_comoving");
+      }
+    }
+    readMagneticRows(group.get(), "cell_width_comoving", H5T_NATIVE_DOUBLE, patches, 3U, at, count, f64);
+    for (std::uint64_t j = 0U; j < count; ++j) {
+      if (f64[3U * j] != record(j).cell_width_x_comoving || f64[3U * j + 1U] != record(j).cell_width_y_comoving ||
+          f64[3U * j + 2U] != record(j).cell_width_z_comoving) {
+        magneticReadbackMismatch("cell_width_comoving");
+      }
+    }
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      readMagneticRows(group.get(), offset_names[axis], H5T_NATIVE_UINT64, patches + 1U, 1U, at, count, u64);
+      for (std::uint64_t j = 0U; j < count; ++j) {
+        const auto& r = record(j);
+        const std::uint64_t local = axis == 0U ? r.flux_x_offset : axis == 1U ? r.flux_y_offset : r.flux_z_offset;
+        if (u64[j] != face_base[axis] + local) magneticReadbackMismatch(offset_names[axis]);
+      }
+    }
+  }
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    // The closing offset, checked by every rank against the run-wide extent.
+    readMagneticRows(group.get(), offset_names[axis], H5T_NATIVE_UINT64, patches + 1U, 1U, patches, 1U, u64);
+    if (u64[0] != file_faces[axis]) magneticReadbackMismatch(offset_names[axis]);
+    const std::uint64_t local_faces = lanes[axis]->size();
+    for (std::uint64_t begin = 0U; begin < local_faces; begin += k_magnetic_readback_rows) {
+      const std::uint64_t count = std::min<std::uint64_t>(k_magnetic_readback_rows, local_faces - begin);
+      readMagneticRows(group.get(), flux_names[axis], H5T_NATIVE_DOUBLE, file_faces[axis], 1U,
+                       face_base[axis] + begin, count, f64);
+      // Bit comparison: these are the authoritative lanes, not derived values.
+      if (std::memcmp(f64.data(), lanes[axis]->data() + begin, static_cast<std::size_t>(count) * sizeof(double)) != 0) {
+        magneticReadbackMismatch(flux_names[axis]);
+      }
+    }
+  }
+#endif
+}
+
 void verifySingleFileScienceSnapshotPartitionHdf5(
     const std::filesystem::path& input_path,
     const SnapshotWritePayload& payload,
@@ -2641,6 +2895,7 @@ void verifySingleFileScienceSnapshotPartitionHdf5(
     }
     flush();
   }
+  verifyScienceSnapshotMagneticOutputHdf5(input_path, payload, policy);
 #endif
 }
 
@@ -2975,6 +3230,7 @@ SnapshotReadResult readGadgetArepoSnapshotHdf5(
     std::vector<double> tracer_last_host_mass_chunk;
     std::vector<double> tracer_exchange_chunk;
     std::vector<double> softening_chunk;
+    std::vector<double> neutrino_contrast_chunk;
     std::vector<std::uint8_t> softening_override_mask_chunk;
     std::vector<double> gas_internal_energy_chunk;
     std::vector<double> gas_density_chunk;
@@ -3058,6 +3314,11 @@ SnapshotReadResult readGadgetArepoSnapshotHdf5(
       readDatasetChunk1d(group.get(), "GravitySofteningComoving", 0, local_count, softening_chunk);
     } else {
       softening_chunk.clear();
+    }
+    if (type_index == 2U && hdf5PathExists(group.get(), "CHUI_NeutrinoDensityContrast")) {
+      readDatasetChunk1d(group.get(), "CHUI_NeutrinoDensityContrast", 0, local_count, neutrino_contrast_chunk);
+    } else {
+      neutrino_contrast_chunk.clear();
     }
     if (hdf5PathExists(group.get(), "GravitySofteningOverrideMask")) {
       readDatasetChunk1dU8(group.get(), "GravitySofteningOverrideMask", 0, local_count, softening_override_mask_chunk);
@@ -3346,6 +3607,12 @@ SnapshotReadResult readGadgetArepoSnapshotHdf5(
       result.state.particle_sidecar.particle_id[global_i] = internal_particle_id;
       result.state.particle_sidecar.species_tag[global_i] = mapPartTypeToSpeciesTag(type_index, options, chui_authored);
       result.state.particle_sidecar.owning_rank[global_i] = 0;
+      if (!neutrino_contrast_chunk.empty()) {
+        if (result.state.particle_sidecar.neutrino_density_contrast.empty()) {
+          result.state.particle_sidecar.neutrino_density_contrast.resize(result.state.particles.size(), 0.0);
+        }
+        result.state.particle_sidecar.neutrino_density_contrast[global_i] = neutrino_contrast_chunk[i];
+      }
       if (!softening_chunk.empty()) {
         if (result.state.particle_sidecar.gravity_softening_comoving.empty()) {
           result.state.particle_sidecar.gravity_softening_comoving.resize(result.state.particles.size(), 0.0);

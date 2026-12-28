@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace cosmosim::neutrinos {
@@ -64,5 +65,48 @@ struct SpeciesSpectra {
 
 [[nodiscard]] double shotNoisePower(std::span<const double> masses, double box_volume);
 [[nodiscard]] double deltaFNoisePower(std::span<const double> signed_masses, double background_mass, double box_volume);
+
+// ---------------------------------------------------- halo neutrino profiles
+// Sums over one spherical shell around one centre; additive across ranks.
+struct NeutrinoShellSums {
+  double count = 0.0;    // markers in the shell
+  double mass = 0.0;     // sum of (signed) estimator masses
+  double mass_sq = 0.0;  // sum of their squares, for the noise estimate
+};
+
+// Shell 0 is the ball r < edges[0]; shell i is [edges[i-1], edges[i]).
+[[nodiscard]] std::vector<double> logarithmicShellEdges(double r_min, double r_max, std::size_t bins);
+
+// Accumulates the local markers into out[centre * edges.size() + shell] on a
+// periodic box (minimum image). edges.back() must not exceed half the smallest side.
+void accumulateHaloShells(std::span<const std::array<double, 3>> centres,
+                          std::span<const std::array<double, 3>> positions, std::span<const double> masses,
+                          const std::array<double, 3>& box, std::span<const double> edges,
+                          std::span<NeutrinoShellSums> out);
+
+// CSV "chui_neutrino_halo_profile_v1". mean_density is the comoving background
+// neutrino density. density_contrast is mass / (V rho) - 1 for particles and
+// mass / (V rho) for delta-f markers, whose background is analytic; noise is
+// sqrt(sum m^2) / (V rho). resolved = 0 marks shells inside one PM cell.
+[[nodiscard]] std::string formatHaloProfileCsv(std::span<const std::uint64_t> halo_ids,
+                                               std::span<const double> edges,
+                                               std::span<const NeutrinoShellSums> sums, double mean_density,
+                                               bool delta_f, double pm_cell_size, double scale_factor);
+
+// ----------------------------------------- particle / delta-f run spectra
+struct NeutrinoWeightStatistics {
+  double count = 0.0;
+  double sum = 0.0;
+  double sum_sq = 0.0;
+  double minimum = 0.0;
+  double maximum = 0.0;
+};
+
+// CSV "chui_neutrino_particle_spectrum_v1". Noise powers are reported, not
+// subtracted; weights are 1 for ordinary particles.
+[[nodiscard]] std::string formatParticleSpectrumCsv(const SpeciesSpectra& spectra, bool delta_f,
+                                                    double scale_factor, double f_nu, double cold_noise,
+                                                    double neutrino_noise,
+                                                    const NeutrinoWeightStatistics& weights);
 
 }  // namespace cosmosim::neutrinos

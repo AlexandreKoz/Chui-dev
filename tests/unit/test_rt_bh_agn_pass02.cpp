@@ -155,8 +155,13 @@ void testA11A14A15Admission() {
                        "agn_refinement_enabled"));
   CHUI_REQUIRE(rejects(referenceEngine() + "physics.bh_seed_max_per_cell = 2\n", "legacy_host_cell seeding key"));
   CHUI_REQUIRE(rejects(referenceEngine() + "physics.bh_newton_g_si = 7.0e-11\n", "legacy_host_cell constants"));
-  CHUI_REQUIRE(rejects(referenceEngine() + "physics.bh_merger_model = bound_pair\nparallel.mpi_ranks_expected = 2\n",
-                       "rank-local candidate pairs"));
+  // Order C6: distributed pair arbitration is implemented, so the former
+  // multi-rank refusal is gone (rank-count equivalence is tested in
+  // integration_rt_distributed_halo_mpi).
+  CHUI_REQUIRE(c::loadFrozenConfigFromString(
+                   referenceEngine() + "physics.bh_merger_model = bound_pair\nparallel.mpi_ranks_expected = 2\n",
+                   "c6_merger_ranks")
+                   .config.parallel.mpi_ranks_expected == 2);
 }
 
 c::SimulationState makeGas() {
@@ -182,6 +187,7 @@ p::SourceTransactionPlan heating(const c::SimulationState& s, double q, std::uin
   inc.delta.total_energy_code = q;
   plan.cells.push_back(inc);
   plan.source_increment = inc.delta.negated();
+  plan.owner_gated = true;  // cases without a donor image stand in for an owner-checked producer
   return plan;
 }
 

@@ -214,11 +214,18 @@ RuntimeCapabilityReport buildRuntimeCapabilityReport(
        .detail = "Distributed gas-cell hydro ghosting requires an MPI-enabled build."},
 #endif
       {.name = "black_hole_seeding_candidate_provider",
-       .status = RuntimeCapabilityStatus::kUnsupported,
-       .requested = config.physics.bh_enable_seeding, .compiled = false,
-       .dependency_available = false, .runtime_available = false, .active = false,
+       .status = config.physics.bh_engine.model == core::BhEngineModelConfig::kReferenceV1 &&
+               config.physics.bh_engine.seed_model != core::BhSeedModelConfig::kNone
+           ? RuntimeCapabilityStatus::kSupported
+           : RuntimeCapabilityStatus::kUnsupported,
+       .requested = config.physics.bh_enable_seeding,
+       .compiled = true, .dependency_available = true,
+       .runtime_available = config.physics.bh_engine.model == core::BhEngineModelConfig::kReferenceV1 &&
+           config.physics.bh_engine.seed_model != core::BhSeedModelConfig::kNone,
+       .active = config.physics.bh_enable_seeding,
+       .implementation_maturity = RuntimeImplementationMaturity::kProductionScalable,
        .scientific_maturity = RuntimeScientificMaturity::kProvisional,
-       .detail = "ReferenceWorkflow has no authoritative halo/candidate provider for black-hole seeding and fails closed when bh_enable_seeding=true; pre-seeded black-hole accretion/feedback remains available independently."},
+       .detail = "The reference BH engine seeds from a friends-of-friends provider (physics.bh_seed_model=halo_fof on any rank count, halo_fof_serial on one rank); the legacy BH path has no provider and fails closed when bh_enable_seeding=true."},
       {.name = "distributed_metal_diffusion",
 #if COSMOSIM_ENABLE_MPI
        .status = config.physics.metal_species_mode == core::MetalSpeciesMode::kCoreElements
@@ -481,15 +488,6 @@ std::string mhdProductionDispatchRefusal(const core::SimulationConfig& config,
            "(Faraday RM, synchrotron, full Stokes) have no authoritative face-field provider "
            "contract yet; species composition itself is transported by the magnetized update "
            "(pass 06) and accepted-epoch publication is owned by the analysis runtime";
-  }
-  // Pass 04 (M04-01): MHD requires global-step retries; the time-dependent
-  // linear-response neutrino history is a live stateful PM hook whose
-  // rollback is verified only for the shared gravity cycle transaction added
-  // in pass 04 and remains unvalidated for the combined path.
-  if (config.extended.neutrinos.method == core::NeutrinoMethodConfig::kLinearResponse) {
-    return "extended.neutrinos.method=linear_response with MHD is refused: the combined "
-           "global-step retry of the spectral response history is not yet validated "
-           "(pass-04 M04-01); background_only and transfer_ratio are stateless and admitted";
   }
 #if !COSMOSIM_ENABLE_HDF5
   return "MHD requires an HDF5-enabled build: cosmosim_restart_v26 and snapshot v7 are the only "

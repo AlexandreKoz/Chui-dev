@@ -777,6 +777,7 @@ add_library(cosmosim_observables STATIC
   src/observables/cmb_secondaries.cpp
   src/observables/radio_transfer.cpp
   src/observables/fits_writer.cpp
+  src/observables/lightcone_product.cpp
   src/observables/observable_pipeline.cpp)
 
 # CHUI-EXT-PHYS-REF-v1 N01-N05 massive-neutrino methods: PM spectral source
@@ -1188,6 +1189,18 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_distributed_rays_mpi> ${MPIEXEC_POSTFLAGS})
       set_tests_properties(integration_distributed_rays_mpi_np${chui_rays_np}
         PROPERTIES LABELS "extended_physics;mpi;distributed;integration")
+    endforeach()
+    # D5 (EXP-S03-b): evolving lightcone, ranks, retry and restart.
+    add_executable(test_integration_lightcone_mpi tests/integration/test_lightcone_mpi.cpp)
+    target_include_directories(test_integration_lightcone_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_lightcone_mpi PRIVATE cosmosim_all)
+    foreach(chui_lightcone_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_lightcone_mpi_np${chui_lightcone_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_lightcone_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_lightcone_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_lightcone_mpi_np${chui_lightcone_np}
+        PROPERTIES LABELS "extended_physics;mpi;distributed;integration;restart" RUN_SERIAL TRUE TIMEOUT 1800)
     endforeach()
     # Continuation v02 (F01): distributed RT halo/reflux equivalence (NOT RUN).
     add_executable(test_integration_rt_distributed_halo_mpi tests/integration/test_rt_distributed_halo_mpi.cpp)
@@ -1685,6 +1698,24 @@ if(COSMOSIM_ENABLE_TESTS)
     endforeach()
   endif()
 
+  # B2 (MHD-C20-04): snapshot readback of the magnetic output.
+  add_executable(test_integration_mhd_snapshot_readback_mpi
+    tests/integration/test_mhd_snapshot_readback_mpi.cpp)
+  target_include_directories(test_integration_mhd_snapshot_readback_mpi PRIVATE
+    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests)
+  target_link_libraries(test_integration_mhd_snapshot_readback_mpi PRIVATE cosmosim_all)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_readback_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_mhd_snapshot_readback_mpi_np${chui_readback_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_readback_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_mhd_snapshot_readback_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_mhd_snapshot_readback_mpi_np${chui_readback_np}
+        PROPERTIES PROCESSORS ${chui_readback_np} SKIP_RETURN_CODE 77 TIMEOUT 300
+                   LABELS "mpi;distributed;mhd;snapshot;integration")
+    endforeach()
+  endif()
+
   # Pass 20B (R20-06): the bounded donor phase of a magnetized composition
   # attempt against an allgather oracle, with faults and corrupted payloads.
   add_executable(test_integration_mhd_composition_donor_stream_mpi
@@ -2030,6 +2061,29 @@ if(COSMOSIM_ENABLE_TESTS)
           LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
       endforeach()
     endforeach()
+    # B3 (MHD-21B): table coefficients with gas composition on several ranks.
+    # The one-rank run writes the reference that the 2- and 4-rank runs compare.
+    add_executable(test_integration_mhd_composition_chemistry_mpi
+      tests/integration/test_mhd_composition_chemistry_mpi.cpp)
+    target_include_directories(test_integration_mhd_composition_chemistry_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_mhd_composition_chemistry_mpi PRIVATE cosmosim_all)
+    foreach(chui_b3_case IN ITEMS hybrid detailed adaptive equilibrium lifecycle)
+      foreach(chui_b3_np IN ITEMS 1 2 4)
+        set(chui_b3_test integration_mhd_composition_chemistry_${chui_b3_case}_mpi_np${chui_b3_np})
+        add_test(
+          NAME ${chui_b3_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_b3_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_mhd_composition_chemistry_mpi> ${MPIEXEC_POSTFLAGS}
+                  ${chui_b3_case} ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(${chui_b3_test} PROPERTIES
+          LABELS "integration;mhd;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
+        if(chui_b3_np EQUAL 1)
+          set_tests_properties(${chui_b3_test} PROPERTIES FIXTURES_SETUP mhd_composition_${chui_b3_case})
+        else()
+          set_tests_properties(${chui_b3_test} PROPERTIES FIXTURES_REQUIRED mhd_composition_${chui_b3_case})
+        endif()
+      endforeach()
+    endforeach()
     # Recursive AMR subcycling with a rank that holds no gas.
     add_executable(test_integration_amr_subcycling_empty_rank_mpi tests/integration/test_amr_subcycling_empty_rank_mpi.cpp)
     target_link_libraries(test_integration_amr_subcycling_empty_rank_mpi PRIVATE cosmosim_all)
@@ -2214,6 +2268,10 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_unit_composition_particle_closure tests/unit/test_composition_particle_closure.cpp)
   target_link_libraries(test_unit_composition_particle_closure PRIVATE cosmosim_all)
   add_test(NAME unit_composition_particle_closure COMMAND test_unit_composition_particle_closure)
+  # B3 (MHD-21B): mu of equilibrium gas at a given internal energy.
+  add_executable(test_unit_equilibrium_particle_closure tests/unit/test_equilibrium_particle_closure.cpp)
+  target_link_libraries(test_unit_equilibrium_particle_closure PRIVATE cosmosim_all)
+  add_test(NAME unit_equilibrium_particle_closure COMMAND test_unit_equilibrium_particle_closure)
   # Pass 20A (R20-03): derived mu cache / temperature mirror ownership.
   add_executable(test_unit_gas_composition_cache tests/unit/test_gas_composition_cache.cpp)
   target_include_directories(test_unit_gas_composition_cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -2938,6 +2996,18 @@ if(COSMOSIM_ENABLE_TESTS)
     cosmosim_mark_runtime_truth_test(
       integration_initial_condition_manifest_runtime
       integration hdf5 ic manifest runtime_truth)
+    if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_FFTW)
+      # A9: the neutrino run (stop/resume, rejected step) on several ranks.
+      foreach(chui_nu_np IN ITEMS 2 4)
+        add_test(
+          NAME integration_neutrino_particles_runtime_mpi_np${chui_nu_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_nu_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_initial_condition_manifest_runtime> ${MPIEXEC_POSTFLAGS})
+        cosmosim_mark_runtime_truth_test(
+          integration_neutrino_particles_runtime_mpi_np${chui_nu_np}
+          integration hdf5 mpi distributed)
+      endforeach()
+    endif()
 
     # One external IC at h != 1 and a != 1, run with length_unit = mpc and kpc.
     add_executable(test_integration_unit_frame_invariance

@@ -178,6 +178,7 @@ namespace {
         break;  // PartType0 authority is CellSoa, not a duplicate gas-particle row.
       case core::ParticleSpecies::kDarkMatter: ++counts[1]; break;
       case core::ParticleSpecies::kTracer: ++counts[3]; break;
+      case core::ParticleSpecies::kNeutrino: ++counts[2]; break;
       case core::ParticleSpecies::kStar: ++counts[4]; break;
       case core::ParticleSpecies::kBlackHole: ++counts[5]; break;
       default: throw std::runtime_error("snapshot output encountered unsupported particle species");
@@ -770,6 +771,11 @@ bool maybeWriteOutputs(
               "snapshot scientific roundtrip verification failed: " +
               snapshot_verification.detail);
         }
+      }
+      // Member files, under both verification policies (the single-file
+      // partition verifier already includes this check).
+      if (!collective_single_file) {
+        io::verifyScienceSnapshotMagneticOutputHdf5(report.snapshot_path, snapshot_payload, snapshot_policy);
       }
     } catch (...) {
       local_snapshot_readback_failure = std::current_exception();
@@ -1620,7 +1626,15 @@ void OutputRestartRuntime::execute(OutputRestartStageView& view) {
     // block right before the checkpoint, so the restart payload (and its
     // integrity digest) carries it. Only a serialized image; the sidecar
     // stays the single live authority.
-    physics::packGasCompositionIntoModuleSidecar(context.state);
+    // BAR-B04: the image is admitted before it is allocated, and a refusal on
+    // one rank stops every rank before any of them writes the checkpoint.
+    std::exception_ptr pack_failure;
+    try {
+      physics::packGasCompositionIntoModuleSidecar(context.state, m_services.memory_governor);
+    } catch (...) {
+      pack_failure = std::current_exception();
+    }
+    m_services.mpi_context.rethrowCollectivePreparationFailure(pack_failure, "restart composition image");
   }
   const bool output_flushed = maybeWriteOutputs(
       m_frozen_config,

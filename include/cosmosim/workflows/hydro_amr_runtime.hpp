@@ -95,6 +95,10 @@ class HydroAmrRuntime {
   // The TimeCoordinator calls it after every committed migration, before any
   // consumer or output. No-op without an active composition.
   virtual void rederiveGasCompositionCaches(core::SimulationState& /*state*/) noexcept {}
+  // EXP-S03-b, COLLECTIVE: before the first step, create or restore the gas
+  // composition and fill the temperature cache from the internal energy, so
+  // the state a run starts from can be observed.
+  virtual void prepareObservableGasState(core::SimulationState& /*state*/) {}
 };
 
 // Empty when every MHD admission predicate of the synchronized CPU reference

@@ -679,3 +679,26 @@ Ledger: `docs/architecture/chui_mhd_implementation_pass18c1_status.md`.
 
 Ledger: `docs/architecture/chui_mhd_implementation_pass18c3_status.md`.
 
+
+## Order A3 — atomic node green band and composition admission (2026-12-25)
+
+**Node green band (BAR-B05).** A best-effort reservation used to read the pool's usage, test it against
+the 85% node band, and then acquire in a second step, so co-located ranks could together cross the band.
+`core::NodeMemoryPool::tryAcquireBelow(bytes, limit)` now tests and takes in one compare-and-swap.
+Mandatory reservations still use `tryAcquire` up to the node capacity; no limit changed. Migration: the
+method is pure virtual, so any other `NodeMemoryPool` implementation must add it.
+
+**Composition creation and restart restore (BAR-B04).** `physics::prepareGasCompositionInitialization`
+forecasts the sidecar with `GasCompositionSidecar::forecastCapacityBytes` (plus, for a restore, the ID map
+and row buffers), reserves it, and builds it aside; `publishGasCompositionInitialization` moves it into the
+state and transfers the bytes to the governor baseline. `ensureGasCompositionInitialized` does both and
+takes an optional governor. The reference workflow runs the two steps around one collective vote at the
+pre-step initialization boundary, so a refusal on one rank stops all ranks before any rank publishes.
+Runs without magnetic fields therefore now create their composition before the first step, as magnetized
+runs already did.
+
+**Restart image (A3 follow-up).** `packGasCompositionIntoModuleSidecar` takes an optional governor: it
+reserves the exact serialized size before allocating, while the previous checkpoint's image still coexists,
+and then replaces that image's bytes in the baseline. The checkpoint path agrees a refusal across ranks.
+
+Not yet governed: the radiation and observable providers listed under `EXP-I04`.

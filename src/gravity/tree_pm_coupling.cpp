@@ -2046,6 +2046,15 @@ core::MemoryReport TreePmCoordinator::memoryReport() const {
         .governed_commitment = m_worker_leaf_commitment.committed()});
   }
   m_grid.appendMemoryReport(builder);
+  if (m_mesh_only_grid != nullptr) {
+    // Same lanes as m_grid, so they need their own labels.
+    core::MemoryReportBuilder mesh_only_builder;
+    m_mesh_only_grid->appendMemoryReport(mesh_only_builder);
+    for (core::MemoryEntry entry : std::move(mesh_only_builder).finish().entries) {
+      entry.label.insert(0U, "mesh_only.");
+      builder.addEntry(std::move(entry));
+    }
+  }
   m_pm_solver.appendMemoryReport(builder);
   m_tree_solver.appendMemoryReport(builder);
   const std::uint64_t fixed_feedback_bytes = sizeof(m_spatial_work_history) +
@@ -2552,6 +2561,33 @@ void TreePmCoordinator::solveActiveSetWithPmCadence(
     };
   };
 
+  // Mesh-only sources (A9): their own unfiltered periodic solve, run before the
+  // cold one so it uses no communication arena. Added to m_grid below.
+  const bool add_mesh_only_force = perform_long_range_refresh && options.mesh_only_sources.enabled;
+  if (add_mesh_only_force) {
+    std::exception_ptr mesh_only_failure;
+    PmSolveOptions mesh_only_options = pm_options;
+    mesh_only_options.tree_pm_split_scale_comoving = 0.0;
+    mesh_only_options.allow_signed_mass = true;
+    mesh_only_options.spectral_source_hook = nullptr;
+    try {
+      if (mesh_only_options.boundary_condition != PmBoundaryCondition::kPeriodic ||
+          mesh_only_options.execution_policy == core::ExecutionPolicy::kCuda) {
+        throw std::invalid_argument("mesh-only gravity sources need the periodic host PM solver");
+      }
+      if (m_mesh_only_grid == nullptr) {
+        m_mesh_only_grid = std::make_unique<PmGridStorage>(m_shape, m_grid.slabLayout());
+      }
+    } catch (...) {
+      mesh_only_failure = std::current_exception();
+    }
+    coordinate_tree_pm_failure(mesh_only_failure, "mesh-only source preparation");
+    const TreePmOptions::MeshOnlySources& extra = options.mesh_only_sources;
+    m_pm_solver.assignDensityPeriodicFftBacked(*m_mesh_only_grid, extra.pos_x_comoving, extra.pos_y_comoving,
+                                               extra.pos_z_comoving, extra.mass_code, mesh_only_options, nullptr);
+    m_pm_solver.solvePoissonPeriodicForcesOnly(*m_mesh_only_grid, mesh_only_options, nullptr);
+  }
+
   // Configure the one production communication backing allocation before any
   // distributed gravity protocol can borrow it. Tree-exchange and halo-staging
   // requirements stay source-derived; the PM density and interpolation phases
@@ -2667,6 +2703,15 @@ void TreePmCoordinator::solveActiveSetWithPmCadence(
           m_grid, pm_options, profile != nullptr ? &profile->pm_profile : nullptr);
     } else {
       m_pm_solver.solvePoissonIsolatedOpen(m_grid, pm_options, profile != nullptr ? &profile->pm_profile : nullptr);
+    }
+    if (add_mesh_only_force) {
+      const auto add = [](std::span<double> total, std::span<const double> part) {
+        for (std::size_t i = 0; i < total.size(); ++i) total[i] += part[i];
+      };
+      const PmGridStorage& extra_grid = *m_mesh_only_grid;
+      add(m_grid.force_x(), extra_grid.force_x());
+      add(m_grid.force_y(), extra_grid.force_y());
+      add(m_grid.force_z(), extra_grid.force_z());
     }
     if (tree_pm_uses_distributed_payload_communication &&
         !m_grid.ownsFullDomain() && m_grid.slabLayout().world_size > 1) {

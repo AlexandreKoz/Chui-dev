@@ -5,6 +5,7 @@
 // disk/horizon split, the exact pending-budget debit and the restartable
 // module sidecar. Order C2 adds the closed angular momentum,
 // merger budget, refusal and old-schema cases.
+#include "../support/test_allocation_counter.hpp"
 #include "../support/test_require.hpp"
 
 #include <array>
@@ -22,8 +23,14 @@
 #include "cosmosim/physics/agn/agn_injection.hpp"
 #include "cosmosim/physics/black_hole/bh_engine.hpp"
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/black_hole/bh_lifecycle.hpp"
 #include "cosmosim/physics/black_hole/bh_merger.hpp"
+#include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
+#include "cosmosim/physics/black_hole/bh_seed_provider.hpp"
 #include "cosmosim/physics/black_hole/bh_spin.hpp"
+#include "cosmosim/physics/star_formation.hpp"
+#include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
 
 namespace p = cosmosim::physics;
@@ -314,7 +321,7 @@ void testInvalidInputRefused() {
 
 // Schema-1 and schema-2 rows load with zero ledgers.
 void testOldRecordSchemasLoad() {
-  for (const std::uint32_t schema : {p::k_bh_engine_schema_v1, p::k_bh_engine_schema_v2}) {
+  for (const std::uint32_t schema : {p::k_bh_engine_schema_v1, p::k_bh_engine_schema_v2, p::k_bh_engine_schema_v3}) {
     auto state = makeState();
     p::BlackHoleEngineRecord rec{};
     rec.horizon_mass_code = 1.0e7;
@@ -325,12 +332,15 @@ void testOldRecordSchemasLoad() {
     c::ModuleSidecarBlock block = *state.sidecars.find(p::k_bh_engine_module);
     block.schema_version = schema;
     block.row_stride_bytes = static_cast<std::uint32_t>(
-        schema == p::k_bh_engine_schema_v1 ? p::k_bh_engine_record_v1_bytes : p::k_bh_engine_record_v2_bytes);
+        schema == p::k_bh_engine_schema_v1       ? p::k_bh_engine_record_v1_bytes
+            : schema == p::k_bh_engine_schema_v2 ? p::k_bh_engine_record_v2_bytes
+                                                 : p::k_bh_engine_record_v3_bytes);
     block.payload.resize(block.row_stride_bytes);
     state.sidecars.upsert(std::move(block));
     const auto loaded = p::BlackHoleEngineStore(state).get(99U);
     CHUI_REQUIRE(loaded.horizon_mass_code == 1.0e7 && loaded.disk_mass_code == 3.0);
     CHUI_REQUIRE(loaded.gw_energy_code == 0.0 && loaded.held_inflow_mass_code == 0.0);
+    CHUI_REQUIRE(loaded.captured_metal_mass_code == 0.0 && loaded.captured_element_mass_code[0] == 0.0);
   }
 }
 
@@ -665,9 +675,222 @@ void testAgnRegridRefinesAndKeepsSupport() {
   CHUI_REQUIRE(report.local_cell_count == 9U);
 }
 
+// Arms the allocation counter at every vote, so the count after
+// advanceInterval() is what was allocated after the last one.
+class VoteCountingExchange final : public p::BhSupportExchange {
+ public:
+  std::vector<p::BhSupportQuery> routeQueries(std::span<const p::BhSupportQuery> q) override {
+    return m_local.routeQueries(q);
+  }
+  std::vector<p::BhSupportReply> returnReplies(std::span<const p::BhSupportReply> r) override {
+    return m_local.returnReplies(r);
+  }
+  bool allAgree(bool local_ok) override {
+    chui_test::armAllocationCounter();
+    return local_ok;
+  }
+  std::uint32_t worldRank() const noexcept override { return 0U; }
+
+ private:
+  p::LocalBhSupportExchange m_local;
+};
+
+// RBA-F06: withdrawal, owner records and sidecar publish with no allocation
+// after the unanimous vote.
+void testNoAllocationAfterWithdrawalVote() {
+  auto state = makeState();
+  const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
+  const auto ctx = spinContext(units);
+  auto physics = spinPhysics();
+  physics.bh_alpha_bondi = 100.0;
+  const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
+  const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(physics, units, 0.1, box, 1.0e-20));
+  VoteCountingExchange exchange;
+  const auto report = engine.advanceInterval(state, ctx, exchange);
+  const std::size_t allocations = chui_test::disarmAllocationCounter();
+  CHUI_REQUIRE(report.withdrawn_mass_code > 0.0);
+  CHUI_REQUIRE(!report.touched_gas_rows.empty());
+  CHUI_REQUIRE(allocations == 0U);
+}
+
+// RBA-F06: the owner check refuses a postimage that lost any conserved
+// quantity, and accepts the one that did not.
+void testAccretionOwnerCheckCatchesAWrongRecord() {
+  p::BhAccretionOwnerImage good;
+  good.before.horizon_mass_code = 1.0e7;
+  good.particle_mass_before_code = 1.0e7;
+  good.withdrawn.mass_code = 1.0e3;
+  good.withdrawn.total_energy_code = 5.0e6;
+  good.withdrawn.momentum_code = {1.0e4, 0.0, 0.0};
+  good.withdrawn.angular_momentum_code = {0.0, 0.0, 2.0e5};
+  good.withdrawn.element_mass_code[0] = 7.6e2;
+  good.withdrawn.metal_mass_code = 2.0e1;
+  good.after = good.before;
+  good.after.disk_mass_code = 1.0e3;
+  good.after.cumulative_captured_gas_energy_code = 5.0e6;
+  good.after.disk_angular_momentum_code = {0.0, 0.0, 2.0e5};
+  good.after.disk_element_mass_code[0] = 7.6e2;
+  good.after.disk_metal_mass_code = 2.0e1;
+  good.velocity_after = {1.0e4 / 1.0001e7, 0.0, 0.0};
+  std::string failure;
+  CHUI_REQUIRE(p::bhAccretionOwnerCloses(good, nullptr, &failure));
+  const auto refused = [&](auto&& damage, const char* what) {
+    p::BhAccretionOwnerImage bad = good;
+    damage(bad);
+    failure.clear();
+    CHUI_REQUIRE(!p::bhAccretionOwnerCloses(bad, nullptr, &failure));
+    CHUI_REQUIRE(failure.find(what) != std::string::npos);
+  };
+  refused([](auto& i) { i.after.disk_mass_code -= 1.0; }, "mass");
+  refused([](auto& i) { i.after.cumulative_captured_gas_energy_code -= 1.0; }, "energy");
+  refused([](auto& i) { i.velocity_after[0] *= 0.999; }, "momentum");
+  refused([](auto& i) { i.after.disk_angular_momentum_code[2] *= 0.999; }, "angular momentum");
+  refused([](auto& i) { i.after.disk_element_mass_code[0] -= 1.0; }, "element");
+  refused([](auto& i) { i.after.disk_metal_mass_code -= 1.0; }, "metal");
+}
+
+// Order C6: fails the `fail_at`-th vote, standing in for a peer rank that
+// failed at that stage.
+class FailingVoteExchange final : public p::BhSupportExchange {
+ public:
+  explicit FailingVoteExchange(int fail_at) : m_fail_at(fail_at) {}
+  std::vector<p::BhSupportQuery> routeQueries(std::span<const p::BhSupportQuery> q) override {
+    return m_local.routeQueries(q);
+  }
+  std::vector<p::BhSupportReply> returnReplies(std::span<const p::BhSupportReply> r) override {
+    return m_local.returnReplies(r);
+  }
+  bool allAgree(bool local_ok) override { return local_ok && m_votes++ != m_fail_at; }
+  std::uint32_t worldRank() const noexcept override { return 0U; }
+  [[nodiscard]] bool fired() const noexcept { return m_votes > m_fail_at; }
+
+ private:
+  p::LocalBhSupportExchange m_local;
+  int m_fail_at = 0;
+  int m_votes = 0;
+};
+
+c::SimulationState makeSeedingState() {
+  auto state = makeState();
+  p::BlackHoleEngineStore store(state);
+  p::BlackHoleEngineRecord rec{};
+  rec.horizon_mass_code = 1.0e7;
+  rec.flags = p::kBhFlagInitialized;
+  store.put(99U, rec);
+  store.store(state);
+  const auto layout = p::CompositionLayout::make({});
+  state.gas_composition.configure(layout.descriptor(), state.cells.size());
+  for (std::size_t r = 0; r < state.cells.size(); ++r) {
+    const double m = state.cells.mass_code[r];
+    state.gas_composition.setValue(layout.elementLane(p::ChemicalElement::kH), r, 0.74 * m);
+    state.gas_composition.setValue(layout.elementLane(p::ChemicalElement::kO), r, 0.02 * m);
+    state.gas_cells.metal_mass_code[r] = 0.02 * m;
+  }
+  return state;
+}
+
+std::array<double, 4> gasInventory(const c::SimulationState& state) {
+  const auto layout = p::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+  std::array<double, 4> total{};
+  for (std::size_t r = 0; r < state.cells.size(); ++r) {
+    total[0] += state.cells.mass_code[r];
+    total[1] += state.gas_composition.value(layout.elementLane(p::ChemicalElement::kH), r);
+    total[2] += state.gas_composition.value(layout.elementLane(p::ChemicalElement::kO), r);
+    total[3] += state.gas_cells.metal_mass_code[r];
+  }
+  return total;
+}
+
+// What seeding takes from the gas is on the new BH: mass, elements, metals.
+// A failed vote at any stage leaves state and scheduler untouched.
+void testSeedingCarriesCompositionAndIsAtomic() {
+  p::BhHaloSeedCandidate candidate;
+  candidate.halo_key = 7U;
+  candidate.halo_mass_code = 1.0e12;
+  p::BhSeedingParameters par;
+  par.halo_mass_threshold_code = 1.0;
+  par.seed_mass_code = 1.0e5;
+  for (int fail_at = 0;; ++fail_at) {
+    auto state = makeSeedingState();
+    candidate.donor_gas_cell_id = state.gas_cells.gas_cell_id[3];
+    const auto before = gasInventory(state);
+    const auto block = state.sidecars.find(p::k_bh_engine_module)->payload;
+    c::HierarchicalTimeBinScheduler scheduler(2);
+    scheduler.reset(1U, 0U, 0U);
+    p::LocalParticleIdRegistry registry;
+    FailingVoteExchange exchange(fail_at);
+    bool threw = false;
+    try {
+      auto prepared = p::prepareHaloSeeding(state, {&candidate, 1}, par, 1U, 1U, 0.0, registry, exchange, &scheduler);
+      p::publishHaloSeeding(state, prepared, &scheduler);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    CHUI_REQUIRE(threw == exchange.fired());
+    if (threw) {
+      CHUI_REQUIRE(gasInventory(state) == before);
+      CHUI_REQUIRE(state.particles.size() == 1U && state.black_holes.size() == 1U);
+      CHUI_REQUIRE(state.sidecars.find(p::k_bh_engine_module)->payload == block);
+      CHUI_REQUIRE(scheduler.elementCount() == 1U);
+      continue;
+    }
+    CHUI_REQUIRE(fail_at >= 3);  // select, stage and publish_prepare all vote
+    CHUI_REQUIRE(state.particles.size() == 2U && scheduler.elementCount() == 2U);
+    const auto after = gasInventory(state);
+    const auto record = p::BlackHoleEngineStore(state).get(state.particle_sidecar.particle_id[1]);
+    const std::array<double, 4> gained{
+        state.particles.mass_code[1],
+        record.captured_element_mass_code[static_cast<std::size_t>(p::ChemicalElement::kH)],
+        record.captured_element_mass_code[static_cast<std::size_t>(p::ChemicalElement::kO)],
+        record.captured_metal_mass_code};
+    for (std::size_t i = 0; i < 4; ++i) {
+      CHUI_REQUIRE(gained[i] > 0.0 && std::abs(before[i] - after[i] - gained[i]) <= 1.0e-12 * before[i]);
+    }
+    CHUI_REQUIRE(record.disk_metal_mass_code == 0.0 && record.disk_mass_code == 0.0);
+    break;
+  }
+}
+
+// A failed vote at any stage of a merging interval leaves both holes in place.
+void testMergerVoteFailureKeepsBothHoles() {
+  const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
+  const auto ctx = spinContext(units);
+  auto physics = spinPhysics();
+  physics.bh_engine.merger_model = c::BhMergerModelConfig::kBoundPair;
+  const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
+  const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(physics, units, 0.1, box, 1.0e-20));
+  int refused = 0;
+  for (int fail_at = 0;; ++fail_at) {
+    auto state = makeBinaryState(ctx.frame.speedOfLightCode(), ctx.frame.newtonGCode());
+    FailingVoteExchange exchange(fail_at);
+    bool threw = false;
+    try {
+      (void)engine.advanceInterval(state, ctx, exchange);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    // Not every vote is a failure vote: the pair-arbitration convergence vote
+    // only repeats a round when answered "no".
+    CHUI_REQUIRE(!threw || exchange.fired());
+    if (!threw) {
+      CHUI_REQUIRE(state.particles.size() == 1U);
+      if (!exchange.fired()) break;
+      continue;
+    }
+    ++refused;
+    CHUI_REQUIRE(state.particles.size() == 2U && state.black_holes.size() == 2U);
+    const p::BlackHoleEngineStore store(state);
+    CHUI_REQUIRE(store.has(99U) && store.has(100U));
+    CHUI_REQUIRE(p::retiredParticleIds(state).empty());
+  }
+  CHUI_REQUIRE(refused >= 3);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  testAccretionOwnerCheckCatchesAWrongRecord();
+  testNoAllocationAfterWithdrawalVote();
   testIntervalLedgersClose();
   testDiskAndHoleAngularMomentumCloses();
   testAngularMomentumBudgetCases();
@@ -675,6 +898,8 @@ int main(int argc, char** argv) {
   testOldRecordSchemasLoad();
   testMovingBinaryMergerBudgetCloses();
   testMergerAngularMomentumCases();
+  testSeedingCarriesCompositionAndIsAtomic();
+  testMergerVoteFailureKeepsBothHoles();
   testAgnRegridRefinesAndKeepsSupport();
   const std::string only = argc > 1 ? argv[1] : "";
   if (only.empty() || only == "drain") testDrainedDiskStaysValid();

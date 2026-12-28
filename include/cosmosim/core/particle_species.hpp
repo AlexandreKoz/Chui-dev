@@ -13,7 +13,9 @@ enum class ParticleSpecies : std::uint8_t {
   kStar = 2,
   kBlackHole = 3,
   kTracer = 4,
-  kCount = 5,
+  // A9 (EXP-N04): massive-neutrino particles and delta-f markers.
+  kNeutrino = 5,
+  kCount = 6,
 };
 
 inline constexpr std::size_t k_particle_species_count =

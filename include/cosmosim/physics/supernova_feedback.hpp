@@ -31,7 +31,8 @@ namespace cosmosim::physics {
 //     eq. 18-19 form):  p_i = w_i * min( p_0 sqrt(1 + m_i/(w_i m_ej)),
 //                                         p_term(n_i, Z_i) N_SN )
 //     p_0 = sqrt(2 m_ej E); terminal momentum per SN from Kim & Ostriker
-//     (2015, ApJ 802, 99) eq. 17:  p_term = 2.17e5 Msun km/s E51^0.93 n^-0.13
+//     (2015, ApJ 802, 99), final momentum in the two-phase medium with the
+//     shell-formation energy scaling:  p_term = 2.8e5 Msun km/s E51^0.93 n^-0.17
 //     (n = n_H of the cell, proper cm^-3). A cell where the energy-conserving
 //     branch is smaller than the terminal momentum is RESOLVED (Sedov phase
 //     captured), else UNRESOLVED (terminal momentum). Both are counted.
@@ -46,7 +47,8 @@ namespace cosmosim::physics {
 //  5. Energy closure: total injected energy E + 0.5 m_ej v_star^2 is split
 //     into the exact kinetic-energy change of every cell (computed from the
 //     final momenta) and thermal energy (the remainder, distributed with
-//     w_i). If the kinetic change would exceed the budget, the momenta are
+//     w_i). A cell on the UNRESOLVED branch gets no heat: its thermal share
+//     is ledgered as radiated (the SGS share is kept). If the kinetic change would exceed the budget, the momenta are
 //     scaled down (bisection) until it fits; nothing is created. A configured
 //     fraction of the thermal part goes to the SGS reservoir instead.
 //  6. Dust: SN shocks destroy solids in the swept mass (McKee 1989 form,
@@ -135,6 +137,8 @@ struct FeedbackCellDelta {
   double thermal_energy = 0.0;
   double sgs_energy = 0.0;
   double intended_kinetic = 0.0;
+  double radiated_energy = 0.0;
+  std::uint64_t unresolved_sources = 0U;
   std::array<double, k_chemical_element_count> elements{};
   std::array<double, k_dust_reservoir_count> dust{};
   double swept_mass_for_dust = 0.0;
@@ -149,6 +153,9 @@ struct FeedbackLedger {
   double kinetic_energy_injected_code = 0.0;
   double thermal_energy_injected_code = 0.0;
   double sgs_energy_injected_code = 0.0;
+  // Leftover energy of unresolved cells, lost to radiation (not deposited).
+  // energy_budget = kinetic + thermal + sgs + radiated at staging.
+  double radiated_energy_code = 0.0;
   double radial_momentum_requested_code = 0.0;
   double radial_momentum_delivered_code = 0.0;
   double net_vector_momentum_residual_code = 0.0;  // |sum dp - m_ej v_star| (round-off)
@@ -276,6 +283,8 @@ class MechanicalFeedbackDeposition {
     std::array<double, 3> momentum{};
     double thermal_energy = 0.0;
     double sgs_energy = 0.0;
+    double radiated_energy = 0.0;
+    std::uint64_t unresolved_sources = 0U;
     std::array<double, k_chemical_element_count> elements{};
     std::array<double, k_dust_reservoir_count> dust{};
     double swept_mass_for_dust = 0.0;

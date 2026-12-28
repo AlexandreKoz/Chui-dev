@@ -471,6 +471,32 @@ double recombinationHIICaseBFerland1992(double t) {
   t = tClamp(t);
   return 2.753e-14 * std::pow(315614.0 / t, 1.5) * std::pow(1.0 + std::pow(115188.0 / t, 0.407), -2.242);
 }
+double recombinationHeIICaseB(double t) {
+  t = tClamp(t);
+  return 1.26e-14 * std::pow(2.0 * 285335.0 / t, 0.750);
+}
+double recombinationHeIIICaseB(double t) {
+  t = tClamp(t);
+  const double lambda = 2.0 * 631515.0 / t;
+  return 2.0 * 2.753e-14 * std::pow(lambda, 1.500) * std::pow(1.0 + std::pow(lambda / 2.740, 0.407), -2.242);
+}
+double recombinationCoolingHIICaseB(double t) {
+  t = tClamp(t);
+  const double lambda = 2.0 * 157807.0 / t;
+  return 3.435e-30 * t * std::pow(lambda, 1.970) * std::pow(1.0 + std::pow(lambda / 2.250, 0.376), -3.720);
+}
+double recombinationCoolingHeIICaseB(double t) {
+  t = tClamp(t);
+  return k_boltzmann_erg_per_k * t * recombinationHeIICaseB(t);
+}
+double recombinationCoolingHeIIICaseB(double t) {
+  t = tClamp(t);
+  const double lambda = 2.0 * 631515.0 / t;
+  // Factor 2, not the 8 printed by Hui & Gnedin 1997: hydrogenic scaling
+  // beta_Z(T) = Z^3 beta_H(T / Z^2) gives 2 (owner decision, 2026-12-28; see
+  // docs/chemistry_rate_provenance.md).
+  return 2.0 * 3.435e-30 * t * std::pow(lambda, 1.970) * std::pow(1.0 + std::pow(lambda / 2.250, 0.376), -3.720);
+}
 double formationH2plus(double t) {
   // GP98 Table 1 H8 is published as valid for 1 <= T <= 32000 K (verified,
   // Part 2.5). Beyond the upper limit the 3.2e4 K value is held (the cubic
@@ -610,9 +636,15 @@ CoolingHeatingTerms primordial(const RateEnvironment& env, const NetworkState& n
   // (The Cen 1992 He 2^3S n_e^2 n_He+ term is NOT part of KWH96 Table 1 and
   // was removed in Part 2.5; see omitted_channels.)
   const double t3 = std::pow(t / 1.0e3, -0.2) / (1.0 + std::pow(t / 1.0e6, 0.7));
-  rad += 8.70e-27 * sqrt_t * t3 * n_e * hii;
-  rad += 1.55e-26 * std::pow(t, 0.3647) * n_e * heii;
-  rad += 3.48e-26 * sqrt_t * t3 * n_e * heiii;
+  if (env.case_b_recombination) {
+    rad += rates::recombinationCoolingHIICaseB(t) * n_e * hii;
+    rad += rates::recombinationCoolingHeIICaseB(t) * n_e * heii;
+    rad += rates::recombinationCoolingHeIIICaseB(t) * n_e * heiii;
+  } else {
+    rad += 8.70e-27 * sqrt_t * t3 * n_e * hii;
+    rad += 1.55e-26 * std::pow(t, 0.3647) * n_e * heii;
+    rad += 3.48e-26 * sqrt_t * t3 * n_e * heiii;
+  }
   rad += 1.24e-13 * std::pow(t, -1.5) * std::exp(-470000.0 / t) * (1.0 + 0.3 * std::exp(-94000.0 / t)) *
       n_e * heii;
   rad += 7.50e-19 * f5 * std::exp(-118348.0 / t) * n_e * hi;

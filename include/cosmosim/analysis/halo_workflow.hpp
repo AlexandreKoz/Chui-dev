@@ -85,6 +85,10 @@ struct FofConfig {
   bool include_stars = true;
   bool include_black_holes = true;
   FofNeighborSearch neighbor_search = FofNeighborSearch::kSpatialHash;
+  // When > 0, used as the comoving linking length instead of the value derived
+  // from the particle count of the view (a rank of a distributed finder holds
+  // only part of the population).
+  double linking_length_comov_override = 0.0;
 };
 
 struct FofProfilingCounters {

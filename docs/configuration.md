@@ -244,6 +244,11 @@ Einstein-de Sitter (`omega_matter=1`, `omega_lambda=0`) is accepted.
     internal-energy lane initialized from the canonical `e`; the solver never
     overwrites `E`, and the resulting non-conservative thermal correction is
     ledgered in `dual_energy_sync_delta` (`docs/hydro_numerics.md` section 7).
+  - `hydro_dual_energy_neighbor_eta` (double in [0, 1), default `3.0e-3`, `0`
+    disables). With dual energy on, `E - K` must also reach this fraction of
+    the largest total energy density of the cell and its face neighbours.
+    Results differ from earlier versions. A checkpoint written before this key
+    existed resumes when dual energy is off, or with the key set to `0`.
   - Validation is fail-closed: unknown enum spellings and eta outside (0, 1)
     are rejected. All six keys appear in the normalized dump, so enabling them
     changes the normalized-config hash (reproducibility: intended).
@@ -812,7 +817,7 @@ Handoff: `docs/repair/chui_part2_thermochemistry_stellar_physics_20261103.md`.
 | `uv_background_model` | adds `treecool_table` | Part 2 backends accept only `none` or `treecool_table` (`hm12`/`fg20` are legacy analytic proxies). With `treecool_table`, the reference cooling behind the `effective_multiphase_tng_like` EOS table applies no UV heating; the table's rates still act through the thermochemistry source. |
 | `uv_background_table_path`, `uv_background_table_sha256` | "" | TREECOOL file and its SHA-256. Since Part 2.5 the checksum is **required** whenever a path is set (64 lower-case hex digits), for this pair and likewise for `metal_cooling_table_*` and `ssp_yield_table_*`. Data files are thereby bound to the config hash and restart identity. `tools/chui_data/validate_treecool.py` prints the value. |
 | `thermochemistry_relative_tolerance` | 1e-4, (0, 0.1) | stiff-solver relative tolerance |
-| `thermochemistry_abundance_absolute_tolerance` | 1e-12, (0, 1e-4] | per-H-nucleus abundance atol |
+| `thermochemistry_abundance_absolute_tolerance` | 1e-15, (0, 1e-4] | per-H-nucleus floor for the ionized-hydrogen atol, which is 1e-5 of its value at the start of the step, held between this key and 1e-12; every other species uses max(key, 1e-12). The free-electron seed of neutral gas is ~1e-10 and collisional ionization grows from it: a fixed 1e-12 could silently miss that ionization. The default was 1e-12, so results differ, and a checkpoint written with it resumes with `legacy_cooling`; with any other backend set `1.0e-12` to resume |
 | `thermochemistry_max_substeps`, `thermochemistry_max_newton_iterations` | 4096, 12 | step-attempt and Newton budgets; exhaustion rejects the stage (F2) |
 | `thermochemistry_analytic_relaxation_time_years`, `thermochemistry_analytic_equilibrium_temperature_k` | 1e6, 1e4 | REFERENCE backend only |
 | `isrf_g0_habing` | 0 | FUV field for H₂/CO photodissociation and photoelectric heating |
@@ -1053,6 +1058,9 @@ authoritative `/MHD/FaceFlux` group in the v7 snapshot (same schema as v26
 `/state/mhd`).
 
 Pass 05 (M05-02) communication budget semantics:
+Only MHD and composition traffic counts against this budget: the MHD communication leases, the composition owner map,
+neighbour metadata and donor exchange. Other modules' buffers, such as gravity's TreePM arena, are limited by the memory
+governor alone.
 `mhd_performance.mhd_comm_budget_mib_per_rank` bounds ONE exchange round of the
 MHD level stepper including the wire send staging, the received payloads, the
 bounded all-to-all round buffers inside the transport, per-peer headers and
@@ -1176,13 +1184,34 @@ that differs from the run by more than 1e-6 relative is refused. Tables without 
 ### `[neutrinos]` (N02–N05)
 
 `method` = `none | background_only | transfer_ratio | linear_response | particles | delta_f`
-(`particles`/`delta_f` refused: no neutrino particle species). `table_format` = `chui_v1 | class_tk |
+(`particles`/`delta_f`: see below). `table_format` = `chui_v1 | class_tk |
 camb_transfer`, `table_gauge` = `synchronous | newtonian`, `table_paths`, `table_sha256`,
 `table_redshifts` (strictly decreasing, ≥ 2 epochs; transfer ratio: bracket [z_end, z_begin]; linear
 response: bracket z_begin), `response_k_bins` [8, 4096], `response_history_capacity` [16, 1048576],
 `response_max_mean_velocity_c` (linear response; required in (0,1)), `response_k_min_h_mpc`,
 `response_k_max_h_mpc` (must cover the PM mesh). Linear response: Newtonian gauge, no CAMB, degenerate
 masses. Both PM models: periodic host PM only (`parallel.gpu_devices = 0`).
+
+`particles` and `delta_f` (order A9) take neutrino particles from the IC file as `PartType2` (position, bulk
+velocity, rest mass, ID; `delta_f` also `CHUI_NeutrinoDensityContrast`). They use no `table_*` or `response_*`
+keys. Their own gravity acts through the PM mesh only (no Gaussian split, never the tree), so it is limited to
+the mesh resolution. Neutrinos still feel cold matter through PM plus tree, so the two forces are not equal and
+opposite below a few PM cells.
+
+For `delta_f` the IC file must place the neutrino markers with number density proportional to `1 + delta_i`,
+where `delta_i` is the `CHUI_NeutrinoDensityContrast` value, at equal rest mass per eigenstate. Uniformly placed
+markers with a non-zero contrast give `delta/(1+delta)` instead of `delta`. CHUI does not check or correct this.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `particle_max_drift_cells` | none, required > 0 | Largest rms neutrino comoving move per step, in PM cells. |
+| `particle_seed` | `1` | Seed of the thermal momenta, which depend only on (seed, particle ID). |
+| `profile_bins` | `0` | Logarithmic shells of the halo neutrino profile; `0` turns it off. |
+| `profile_r_min_mpc_comoving`, `profile_r_max_mpc_comoving` | `0` | Inner and outer shell radius. |
+| `spectrum_mesh` | `0` | Cubic mesh of the cold, cross and neutrino power spectra: a power of two in [8, 512], `0` off. Every rank holds two full meshes; cubic box only. |
+
+Refused for now: hierarchical rungs, zoom correction, non-periodic boundaries, MHD, GPU devices and generated ICs.
+`mode.ic_part_type2_policy` must stay at `reject`, because CHUI assigns `PartType2` itself.
 
 ### `[cosmic_rays]` (CR01–CR08)
 
@@ -1224,6 +1253,28 @@ power uses the common ensemble mean, and the HI cube FITS axis order is `[VRAD, 
 `none|gaussian|airy` (+ `beam_fwhm_deg`, `beam_reference_mhz` / `dish_diameter_m`), `source_distance_mpc`
 (isolated runs only). Observes the `observables.hi_cube` product of the same step. `oskar_export` publishes
 its inputs as a folder product, listed as one `member` of the observables manifest.
+
+### `[lightcone]` (EXP-S03-b, evolving lightcone recorded during the run)
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | When `false`, every other key must keep its default. |
+| `observer_x_mpc_comoving`, `_y_`, `_z_` | `0` | Observer position in the periodic box. The observer sits at `numerics.a_end`. |
+| `axis_theta_deg`, `axis_phi_deg` | `0` | Centre of the field of view (theta from +z in [0, 180], phi from +x toward +y). |
+| `field_of_view_deg` | `0` | Full side of the square gnomonic field, in (0, 120]. |
+| `pixels_per_side` | `0` | Rays per side, [1, 4096]. |
+| `max_redshift` | `0` | Earliest emission recorded; `1/(1+max_redshift)` must be below `numerics.a_end`. |
+| `output_stem` | `lightcone` | Plain file stem. |
+| `max_product_mib` | `65536` | Limit on the shell and map files. |
+
+Requires a cosmological comoving run, `integrator_time_variable` `scale_factor` or `log_scale_factor`,
+`physics.thermochemistry_backend` `fixed_hybrid` or `fixed_detailed` (the backends that store species),
+`numerics.hierarchical_max_rung = 0`, `mhd.enabled = false`, and gas leaf patches that tile the whole box.
+A run never deletes the lightcone of an earlier one: rerunning into the same directory is refused (see the
+resume rules in `output_schema.md`). The maps are Compton-y, electron optical depth, kSZ and dispersion measure.
+There is no full-sky
+(HEALPix) pixelization and no line, lensing or ISW product. The periodic box is tiled with a fixed
+orientation, so structures repeat along long rays; the summary file records how often.
 
 ### `[physics]` addition (F02)
 

@@ -77,6 +77,8 @@ enum class IcSpeciesPolicy : std::uint8_t {
   kStar = 5,
   kBlackHole = 6,
   kTracer = 7,
+  // PartType2 massive-neutrino particles (neutrinos.method = particles | delta_f).
+  kNeutrino = 8,
 };
 
 enum class IcMissingFieldPolicy : std::uint8_t {

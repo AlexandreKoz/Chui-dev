@@ -494,9 +494,10 @@ void testConfigAndCapabilityAdmission() {
                      .find("observables") != std::string::npos);
     cosmosim::core::SimulationConfig neutrinos = supported.config;
     neutrinos.extended.neutrinos.method = cosmosim::core::NeutrinoMethodConfig::kLinearResponse;
+    // A8: the response history rolls back with a rejected global step
+    // (unit_neutrino_methods), so linear_response is admitted with MHD.
     CHUI_REQUIRE(cosmosim::workflows::mhdProductionDispatchRefusal(
-                     neutrinos, cosmosim::core::ModePolicy{})
-                     .find("linear_response") != std::string::npos);
+                     neutrinos, cosmosim::core::ModePolicy{}) == supported_refusal);
     // Stateless background-only neutrinos are NOT refused by the MHD predicate.
     cosmosim::core::SimulationConfig background = supported.config;
     background.extended.neutrinos.method = cosmosim::core::NeutrinoMethodConfig::kBackgroundOnly;

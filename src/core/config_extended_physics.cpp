@@ -220,6 +220,12 @@ const std::vector<ExtendedKeyDefault>& extendedPhysicsKeyDefaults() {
       {"neutrinos.response_max_mean_velocity_c", "0"},
       {"neutrinos.response_k_min_h_mpc", "0"},
       {"neutrinos.response_k_max_h_mpc", "0"},
+      {"neutrinos.particle_max_drift_cells", "0"},
+      {"neutrinos.particle_seed", "1"},
+      {"neutrinos.profile_bins", "0"},
+      {"neutrinos.spectrum_mesh", "0"},
+      {"neutrinos.profile_r_min_mpc_comoving", "0"},
+      {"neutrinos.profile_r_max_mpc_comoving", "0"},
   };
   static const std::vector<ExtendedKeyDefault> all_keys = [] {
     std::vector<ExtendedKeyDefault> merged = keys;
@@ -272,6 +278,15 @@ void parseExtendedPhysicsConfig(const ExtendedKeyLookup& lookup, SimulationConfi
         parseFinite(lookup("neutrinos.response_max_mean_velocity_c"), "neutrinos.response_max_mean_velocity_c");
     nu.response_k_min_h_mpc = parseFinite(lookup("neutrinos.response_k_min_h_mpc"), "neutrinos.response_k_min_h_mpc");
     nu.response_k_max_h_mpc = parseFinite(lookup("neutrinos.response_k_max_h_mpc"), "neutrinos.response_k_max_h_mpc");
+    nu.particle_max_drift_cells =
+        parseFinite(lookup("neutrinos.particle_max_drift_cells"), "neutrinos.particle_max_drift_cells");
+    nu.particle_seed = parseUint64(lookup("neutrinos.particle_seed"), "neutrinos.particle_seed");
+    nu.profile_bins = parseUint32(lookup("neutrinos.profile_bins"), "neutrinos.profile_bins");
+    nu.spectrum_mesh = parseUint32(lookup("neutrinos.spectrum_mesh"), "neutrinos.spectrum_mesh");
+    nu.profile_r_min_mpc_comoving =
+        parseFinite(lookup("neutrinos.profile_r_min_mpc_comoving"), "neutrinos.profile_r_min_mpc_comoving");
+    nu.profile_r_max_mpc_comoving =
+        parseFinite(lookup("neutrinos.profile_r_max_mpc_comoving"), "neutrinos.profile_r_max_mpc_comoving");
   }
   parseExtendedPhysicsSectionsAfterNeutrinos(lookup, config);
 }
@@ -311,6 +326,15 @@ void appendExtendedPhysicsNormalizedText(NormalizedConfigStream& stream, const E
     stream << "response_max_mean_velocity_c = " << nu.response_max_mean_velocity_c << '\n';
     stream << "response_k_min_h_mpc = " << nu.response_k_min_h_mpc << '\n';
     stream << "response_k_max_h_mpc = " << nu.response_k_max_h_mpc << '\n';
+    // Emitted only for the particle methods so other decks keep their normalized text.
+    if (nu.method == NeutrinoMethodConfig::kParticles || nu.method == NeutrinoMethodConfig::kDeltaF) {
+      stream << "particle_max_drift_cells = " << nu.particle_max_drift_cells << '\n';
+      stream << "particle_seed = " << nu.particle_seed << '\n';
+      stream << "profile_bins = " << nu.profile_bins << '\n';
+      stream << "spectrum_mesh = " << nu.spectrum_mesh << '\n';
+      stream << "profile_r_min_mpc_comoving = " << nu.profile_r_min_mpc_comoving << '\n';
+      stream << "profile_r_max_mpc_comoving = " << nu.profile_r_max_mpc_comoving << '\n';
+    }
   }
   appendExtendedPhysicsSectionsAfterNeutrinos(stream, extended);
 }
@@ -378,15 +402,54 @@ void validateNeutrinos(const SimulationConfig& config) {
           "neutrinos.method=" + neutrinoMethodConfigToString(nu.method) +
               " requires cosmology.radiation_background=photons_neutrinos with at least one "
               "cosmology.ncdm_masses_ev entry");
-  if (nu.method == NeutrinoMethodConfig::kParticles || nu.method == NeutrinoMethodConfig::kDeltaF) {
-    require(false,
-            "neutrinos.method=" + neutrinoMethodConfigToString(nu.method) +
-                ": the sampling, relativistic drift/kick and delta-f weight kernels exist "
-                "(cosmosim/neutrinos/neutrino_particles.hpp) but the canonical particle model has no neutrino "
-                "species (core::ParticleSpecies, k_particle_species_count), so species-resolved softening, "
-                "migration, restart and the signed-weight PM deposition edge are not wired; a signed weight would "
-                "otherwise pass through the positive-mass tree (FAIL_CLOSED)");
+  const bool particle_method =
+      nu.method == NeutrinoMethodConfig::kParticles || nu.method == NeutrinoMethodConfig::kDeltaF;
+  if (particle_method) {
+    const std::string name = "neutrinos.method=" + neutrinoMethodConfigToString(nu.method);
+    // Only the particle keys may differ from their defaults: no table, no response.
+    NeutrinoPerturbationConfig allowed;
+    allowed.method = nu.method;
+    allowed.particle_max_drift_cells = nu.particle_max_drift_cells;
+    allowed.particle_seed = nu.particle_seed;
+    allowed.profile_bins = nu.profile_bins;
+    allowed.spectrum_mesh = nu.spectrum_mesh;
+    allowed.profile_r_min_mpc_comoving = nu.profile_r_min_mpc_comoving;
+    allowed.profile_r_max_mpc_comoving = nu.profile_r_max_mpc_comoving;
+    require(nu == allowed, name + " takes no Boltzmann tables: table_* / response_* keys would have no effect");
+    require(nu.particle_max_drift_cells > 0.0,
+            name + " needs neutrinos.particle_max_drift_cells > 0: the largest rms neutrino move per step in PM "
+                   "cells (no default)");
+    // The reference FFT is serial and radix-2; every rank holds two full meshes.
+    require(nu.spectrum_mesh == 0U || (nu.spectrum_mesh >= 8U && nu.spectrum_mesh <= 512U &&
+                                       (nu.spectrum_mesh & (nu.spectrum_mesh - 1U)) == 0U),
+            "neutrinos.spectrum_mesh must be 0 or a power of two in [8, 512]");
+    if (nu.profile_bins == 0U) {
+      require(nu.profile_r_min_mpc_comoving == 0.0 && nu.profile_r_max_mpc_comoving == 0.0,
+              "neutrinos.profile_r_* would have no effect with neutrinos.profile_bins = 0");
+    } else {
+      require(nu.profile_bins <= 256U && nu.profile_r_min_mpc_comoving > 0.0 &&
+                  nu.profile_r_max_mpc_comoving > nu.profile_r_min_mpc_comoving,
+              "neutrino halo profiles need profile_bins <= 256 and 0 < profile_r_min_mpc_comoving < "
+              "profile_r_max_mpc_comoving");
+    }
+    require(config.numerics.hierarchical_max_rung == 0,
+            name + " is not yet integrated with hierarchical time steps (numerics.hierarchical_max_rung must be 0)");
+    require(config.mode.ic_part_type2_policy == InitialConditionSpeciesPolicy::kReject,
+            name + " reads neutrinos from PartType2: leave mode.ic_part_type2_policy at its default");
+    require(config.mode.ic_convention != InitialConditionConvention::kGenerated,
+            name + " needs neutrino particles from an initial-condition file (PartType2)");
+    require(!config.mhd.enabled, name + " is not yet tested with mhd.enabled=true");
+    require(config.parallel.gpu_devices <= 0, name + ": the neutrino mesh deposit exists only on the host PM solver");
+    require(buildModePolicy(config.mode).gravity_boundary == GravityBoundaryModel::kPeriodicPoisson,
+            name + " requires periodic gravity");
+    require(config.mode.zoom_long_range_strategy == ZoomLongRangeStrategy::kDisabled,
+            name + " is not yet integrated with the focused zoom PM correction");
+    return;
   }
+  require(nu.particle_max_drift_cells == 0.0 && nu.particle_seed == 1U && nu.profile_bins == 0U &&
+              nu.spectrum_mesh == 0U &&
+              nu.profile_r_min_mpc_comoving == 0.0 && nu.profile_r_max_mpc_comoving == 0.0,
+          "neutrinos.particle_* / profile_* keys apply only to neutrinos.method=particles or delta_f");
   if (nu.method == NeutrinoMethodConfig::kBackgroundOnly) {
     require(nu.table_paths.empty() && nu.table_sha256.empty() && nu.table_redshifts.empty(),
             "neutrinos.method=background_only takes no Boltzmann tables (inert keys)");
@@ -465,11 +528,13 @@ void validateNeutrinos(const SimulationConfig& config) {
     require(nu.table_gauge == BoltzmannGaugeConfig::kNewtonian,
             "neutrinos.method=linear_response requires Newtonian-gauge tables (the response equation and its "
             "initial theta are Newtonian-gauge quantities)");
-    for (const double m : species.ncdm_masses_ev) {
-      require(std::abs(m - species.ncdm_masses_ev.front()) <= 1.0e-12 * species.ncdm_masses_ev.front(),
-              "neutrinos.method=linear_response supports degenerate eigenstate masses only (one Fermi-Dirac "
-              "velocity scale); use transfer_ratio for non-degenerate hierarchies");
-    }
+    const bool unequal_masses = std::any_of(
+        species.ncdm_masses_ev.begin(), species.ncdm_masses_ev.end(), [&](double m) {
+          return std::abs(m - species.ncdm_masses_ev.front()) > 1.0e-12 * species.ncdm_masses_ev.front();
+        });
+    require(!unequal_masses || nu.table_format == BoltzmannTableFormatConfig::kClassTk,
+            "neutrinos.method=linear_response with unequal masses needs the per-eigenstate d_ncdm[i] / t_ncdm[i] "
+            "initial values, which only neutrinos.table_format = class_tk carries");
   }
   require(buildModePolicy(config.mode).gravity_boundary == GravityBoundaryModel::kPeriodicPoisson,
           "neutrinos.method=" + neutrinoMethodConfigToString(nu.method) +

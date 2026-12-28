@@ -139,6 +139,7 @@ constexpr std::size_t kMaxManifestJsonCollectionEntries = 1U << 20U;
     case IcSpeciesPolicy::kStar: return "star";
     case IcSpeciesPolicy::kBlackHole: return "black_hole";
     case IcSpeciesPolicy::kTracer: return "tracer";
+    case IcSpeciesPolicy::kNeutrino: return "neutrino";
   }
   throw std::invalid_argument("unknown IC species policy");
 }
@@ -151,6 +152,7 @@ constexpr std::size_t kMaxManifestJsonCollectionEntries = 1U << 20U;
   if (value == "star") return IcSpeciesPolicy::kStar;
   if (value == "black_hole") return IcSpeciesPolicy::kBlackHole;
   if (value == "tracer") return IcSpeciesPolicy::kTracer;
+  if (value == "neutrino") return IcSpeciesPolicy::kNeutrino;
   throw std::invalid_argument("unsupported IC species policy: " + std::string(value));
 }
 [[nodiscard]] std::string_view missingFieldPolicyName(

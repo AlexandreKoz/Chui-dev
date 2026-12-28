@@ -149,6 +149,10 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   // Sorted unique stable ids of remote (non-local) cells that are donors or
   // conservative targets of recorded face transfers.
   [[nodiscard]] std::vector<std::uint64_t> requiredRemoteDonorIds() const;
+  // Remote sides of the borrowed records, duplicates included, counted without
+  // allocating: the exact capacity requiredRemoteDonorIds() reserves, so a
+  // caller can admit that memory first.
+  [[nodiscard]] std::size_t remoteDonorReferenceCount() const noexcept;
   // Remote donor lane mass fractions (row-major, `lanes` per id, ids sorted
   // unique). Must cover every id returned by requiredRemoteDonorIds() whose
   // side is a donor; a missing donor fails closed in prepare.

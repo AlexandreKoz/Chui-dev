@@ -68,7 +68,7 @@ void validateDistributedTotals(
     const parallel::MpiContext& mpi_context,
     const core::SimulationState& state,
     const IcManifest& manifest,
-    const std::array<double, 5>& local_source_mass);
+    const std::array<double, core::k_particle_species_count>& local_source_mass);
 
 #endif
 

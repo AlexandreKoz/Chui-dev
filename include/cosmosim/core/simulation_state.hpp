@@ -74,6 +74,10 @@ struct ParticleSidecar {
   // not independent per-particle override truth.
   AlignedVector<double> gravity_softening_comoving;
   AlignedVector<std::uint8_t> has_gravity_softening_override;
+  // Optional delta-f lane (A9): initial neutrino density contrast delta_i, so that
+  // f_i = (1 + delta_i) f_ref(q_thermal). Empty unless neutrinos.method=delta_f;
+  // zero on rows of other species.
+  AlignedVector<double> neutrino_density_contrast;
 
   void resize(std::size_t count);
   [[nodiscard]] std::size_t size() const noexcept;
@@ -719,6 +723,32 @@ class ModuleSidecarRegistry {
     BlockMap::node_type m_node;   // new module: inserted as a node
     BlockMap m_replacement;       // new module: private pre-sized table
   };
+  // Several blocks that must become visible together (RBA-F06). Two blocks
+  // prepared one by one for modules not yet present each size their private
+  // table for size()+1, so the second publish() cannot follow the first.
+  // prepareGroup() performs every fallible step for all of them; publish()
+  // then installs all with no allocation, validation or throw. Same rules as
+  // PreparedBlock otherwise. Module names in one group must be distinct.
+  class PreparedGroup {
+   public:
+    PreparedGroup() = default;
+    PreparedGroup(PreparedGroup&&) noexcept = default;
+    PreparedGroup& operator=(PreparedGroup&&) noexcept = default;
+    PreparedGroup(const PreparedGroup&) = delete;
+    PreparedGroup& operator=(const PreparedGroup&) = delete;
+    [[nodiscard]] bool valid() const noexcept { return m_owner != nullptr; }
+
+   private:
+    friend class ModuleSidecarRegistry;
+    const ModuleSidecarRegistry* m_owner = nullptr;
+    std::size_t m_size_at_prepare = 0U;
+    std::vector<ModuleSidecarBlock> m_existing;  // swapped into their slots
+    std::vector<BlockMap::node_type> m_nodes;    // inserted as new nodes
+    BlockMap m_replacement;                      // private table sized for size()+new
+  };
+  [[nodiscard]] PreparedGroup prepareGroup(std::vector<ModuleSidecarBlock> blocks);
+  void publish(PreparedGroup& prepared) noexcept;
+
   // Legacy entry: structure allocations are charged to the caller's active
   // StructuralGrowthLimit, if any, and are otherwise unbounded.
   [[nodiscard]] PreparedBlock prepare(ModuleSidecarBlock block);
@@ -1222,6 +1252,8 @@ struct ParticleMigrationRecord {
   bool has_gravity_softening_value = false;
   bool has_gravity_softening_override = false;
   double gravity_softening_comoving = 0.0;
+  bool has_neutrino_density_contrast = false;
+  double neutrino_density_contrast = 0.0;
   bool has_gas_cell_fields = false;
   GasCellMigrationFields gas_cell_fields{};
   bool has_star_fields = false;
@@ -1248,6 +1280,26 @@ struct ParticleMigrationCommit {
   // and only the final batch advances the particle identity/index generations,
   // so a batched application stamps the same single epoch as one commit.
   std::optional<bool> destination_softening_expectation;
+  bool advance_particle_generations = true;
+  // Module blocks that replace (or add to) the local ones as part of this
+  // commit, so rows for arriving particles and dropped rows of departing ones
+  // publish together with the particle tables (order C6).
+  std::vector<ModuleSidecarBlock> replaced_module_blocks;
+};
+
+// A fully built, not yet published particle migration (order C6). Only
+// commits with preserve_gas_cell_state can be staged: gas state is not part
+// of it. Callers may edit the staged particle and sidecar tables before they
+// publish.
+struct PreparedParticleMigration {
+  ParticleSoa particles;
+  ParticleSidecar particle_sidecar;
+  StarParticleSidecar star_particles;
+  BlackHoleParticleSidecar black_holes;
+  TracerParticleSidecar tracers;
+  ModuleSidecarRegistry sidecars;
+  ParticleSpeciesIndex particle_species_index;
+  std::array<std::uint64_t, k_particle_species_count> count_by_species{};
   bool advance_particle_generations = true;
 };
 
@@ -1429,6 +1481,12 @@ class SimulationState {
       std::span<const std::uint32_t> local_indices,
       const HierarchicalTimeBinScheduler& scheduler) const;
   void commitParticleMigration(const ParticleMigrationCommit& commit);
+  // Two-phase form of commitParticleMigration for transactions that vote
+  // across ranks: every fallible step happens in prepare, which changes
+  // nothing; publish only moves the staged tables in. Nothing may change the
+  // particle tables or module blocks between the two.
+  [[nodiscard]] PreparedParticleMigration prepareParticleMigration(const ParticleMigrationCommit& commit);
+  void publishParticleMigration(PreparedParticleMigration&& prepared) noexcept;
   [[nodiscard]] std::vector<GasCellMigrationRecord> packGasCellMigrationRecords(
       std::span<const std::uint32_t> local_cell_rows,
       std::uint64_t ghost_hydro_epoch = 0) const;
@@ -1499,6 +1557,7 @@ class SimulationState {
   double m_common_last_drift_time_code = 0.0;
   double m_common_last_drift_scale_factor = 1.0;
   void bumpParticleIdentityGeneration() noexcept;
+  void migrateParticles(const ParticleMigrationCommit& commit, PreparedParticleMigration* prepared);
 
   std::uint64_t m_particle_index_generation = 0;
   std::uint64_t m_particle_mass_generation = 1;

@@ -795,6 +795,12 @@ void appendState(core::SimulationState& out, const core::SimulationState& in, st
     else out.particle_sidecar.gravity_softening_comoving.resize(out.particles.size(), 0.0);
     for (std::size_t i = 0; i < in.particles.size(); ++i) out.particle_sidecar.gravity_softening_comoving[particle_offset+i] = in.particle_sidecar.gravity_softening_comoving[i];
   }
+  if (!in.particle_sidecar.neutrino_density_contrast.empty()) {
+    out.particle_sidecar.neutrino_density_contrast.resize(out.particles.size(), 0.0);
+    for (std::size_t i = 0; i < in.particles.size(); ++i) {
+      out.particle_sidecar.neutrino_density_contrast[particle_offset + i] = in.particle_sidecar.neutrino_density_contrast[i];
+    }
+  }
   if (!in.particle_sidecar.has_gravity_softening_override.empty()) {
     if (out.particle_sidecar.has_gravity_softening_override.empty()) out.particle_sidecar.has_gravity_softening_override.resize(out.particles.size(), 0U);
     else out.particle_sidecar.has_gravity_softening_override.resize(out.particles.size(), 0U);

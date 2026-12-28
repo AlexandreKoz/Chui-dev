@@ -91,6 +91,8 @@ science sidecar using documented `CHUI_` extension names for model-specific quan
 
 Science snapshot topology is an I/O policy rather than an MPI-rank invariant. With `output.snapshot_layout = auto`, serial output is one `snap_###.hdf5`; MPI output also uses one collective `snap_###.hdf5` when the build has MPI-enabled Parallel HDF5. All ranks write owned hyperslabs directly into global datasets, `NumFilesPerSnapshot = 1`, and `NumPart_ThisFile` is the complete file count. Before a collective single-file publication, every rank must agree on the same normalized absolute shared run directory; disagreement fails collectively before any rank enters Parallel-HDF5 file creation. Publication is transactional: ranks write `snap_###.hdf5.partial`, perform exact bounded partition readback, agree success collectively, and only then publish the final filename. The accompanying `chui_snapshot_set_v3` `.complete` marker records `distributed_science_readback_v1` integrity without a root-only whole-file hash pass. A cadence snapshot committed by the current runtime instance may satisfy final-endpoint closure for that same step; a committed namespace left by another invocation is not treated as idempotent and remains protected by overwrite refusal.
 
+Magnetized (`chui_science_snapshot_v7`) runtime readback also compares the magnetic output with the live state, for member files under both `full` and `structural` verification and for the single-file partition readback (`verifyScienceSnapshotMagneticOutputHdf5`): the `Header` magnetic unit, frame and coefficient-table attributes; `PartType0/MagneticField` and `MagneticPressure` shape, element type and values in `gas_cell_id` order; and, when `mhd.io.output_face_flux` is set, the `/MHD/FaceFlux` patch table, offsets and face lanes (bit for bit). Rows are read in chunks of at most 4096, admitted before allocation. A difference rejects the snapshot before its completion marker is written. The file schema is unchanged.
+
 The explicit `sharded` compatibility layout continues to use rank members plus a `chui_snapshot_set_v2` per-member SHA-256 completion marker. `aggregated`/`snapshot_num_files` reserve a future fixed-file-count backend and currently fail closed. Legacy `snapdir_###/<generation>.complete` sets remain readable. Science snapshot topology is independent from the same-world-size, rank-local restart topology.
 
 See `docs/snapshot_hdf5_io.md` for the detailed contract.
@@ -728,6 +730,31 @@ observable pipeline (`observables.enabled`), never into snapshots:
 All files are written to `*.partial` and renamed on success. UVH5 / Measurement Set are not
 written (adapter not implemented).
 
+## Evolving lightcone products (order D5, EXP-S03-b)
+
+No science-snapshot or restart schema version changes. With `lightcone.enabled` the run directory holds:
+
+* `<stem>_lightcone_shells/shell_step<N>.fits`: one file per accepted step inside `max_redshift`, BITPIX −64,
+  axes `[TAN_E1, TAN_E2, PLANE]`. Planes: Compton-y, electron optical depth, kSZ screened by the electrons of
+  this shell only, dispersion measure in m⁻² (observer frame, `1+z_obs = (1+z)(1+v_los/c)` with `v_los` the
+  radial peculiar velocity, positive receding). `AEMITMIN`/`AEMITMAX` give the emission scale factors.
+* `<stem>_lightcone_manifest.txt` (`chui_lightcone_manifest_v1`): `config_hash`, `observer_scale_factor`, and one
+  `shell = <step> <a_begin> <a_end> <sha256> <file>` row per shell, replaced atomically after each shell.
+* When the run reaches `numerics.a_end`: `<stem>_lightcone_{compton_y,tau_e,ksz_dt_over_t,dispersion_measure}.fits`
+  (the sum of the shells; kSZ is screened by all nearer shells) and `<stem>_lightcone_summary.txt`
+  (`chui_lightcone_summary_v1`, with the replication and missing-mode metadata).
+
+Resume: a restart must use the same configuration and run directory. The run is refused if the remaining shells
+do not reach the restored scale factor, if a shell does not match its SHA-256, or if the manifest belongs to
+another configuration. The previous state needed for time interpolation is rebuilt from the restored state, so
+the restart format is unchanged.
+
+No lightcone product is deleted. A run is refused, with every file unchanged, when it would replace a finished
+lightcone (one with a summary), or when it starts at step 0 in a directory holding shells of an earlier run. When
+a run resumes before the end of an interrupted one, the shells later than the restored step are moved, with a copy
+of the old manifest, to `<stem>_lightcone_superseded/step<restored>_<n>/` just before the first new shell is
+written. Resuming from the final state of a finished run leaves its files as they are.
+
 ## Radiation science moments (continuation v02, F04; NOT_RUN)
 
 Every science snapshot of an RT-enabled run carries `/Radiation/Moments` (`science_schema =
@@ -781,7 +808,23 @@ switch on POSIX (power-loss durable); elsewhere the guarantee is process-crash r
   (counter-aligned disk, slim state, binding-limited, NR remnant); they were
   zero before.
 
+## `chui_bh_engine_v1` schema 4 (order C6)
+
+Appends `captured_element_mass_code` (one double per chemical element) and `captured_metal_mass_code` to the schema-3
+row. See `docs/restart_checkpointing.md`.
+
 ## `/state/radiation` version 2 (restart only)
 
 `schema_version = 2` adds `species_remainder_mass_code`; see `docs/restart_checkpointing.md`. Science-output
 radiation groups remain version 1.
+
+## Neutrino particles (order A9)
+
+* IC and snapshot group `PartType2` holds neutrino particles (`neutrinos.method = particles | delta_f`).
+  Snapshot `Velocities` are the particle lanes, which hold momentum per rest mass over a (equal to the peculiar
+  velocity when slow). IC velocities are the bulk part only; CHUI adds the thermal part.
+* `delta_f` adds `/PartType2/CHUI_NeutrinoDensityContrast` (`float64`), required in the IC file and written to
+  snapshots.
+* `diagnostics/neutrino_particle_spectrum_step########.csv` (`chui_neutrino_particle_spectrum_v1`).
+* `diagnostics/neutrino_halo_profile_step########.csv` (`chui_neutrino_halo_profile_v1`): see the extended
+  physics numerical contracts.

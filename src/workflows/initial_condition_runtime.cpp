@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "workflows/internal/cartesian_gas_cell_layout.hpp"
+#include "cosmosim/neutrinos/neutrino_particles.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/core/profiling.hpp"
@@ -303,10 +304,17 @@ InitialConditionStartupResult InitialConditionRuntime::materialize(
                          config.extended.neutrinos.method == core::NeutrinoMethodConfig::kLinearResponse;
     std::exception_ptr closure_failure;
     double local_mass_code = 0.0;
-    const bool applies = !restoring && pm_hook && core::buildModePolicy(config.mode).cosmological_comoving_frame &&
+    const bool particles = neutrinos::usesNeutrinoParticles(config);
+    const bool applies = !restoring && (pm_hook || particles) &&
+                         core::buildModePolicy(config.mode).cosmological_comoving_frame &&
                          config.mode.ic_convention != core::InitialConditionConvention::kGenerated;
     if (applies) {
-      for (const double m : ic_result.state.particles.mass_code) local_mass_code += m;
+      for (std::size_t i = 0; i < ic_result.state.particles.size(); ++i) {
+        // Neutrino particles are checked against their own density below.
+        if (ic_result.state.particleSpeciesTag(i) ==
+            static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino)) continue;
+        local_mass_code += ic_result.state.particles.mass_code[i];
+      }
       for (const double m : ic_result.state.cells.mass_code) local_mass_code += m;
     }
     double global_mass_code = local_mass_code;
@@ -345,6 +353,54 @@ InitialConditionStartupResult InitialConditionRuntime::materialize(
     }
     m_services.mpi_context.rethrowCollectivePreparationFailure(closure_failure,
                                                                "neutrino cold-mass closure");
+  }
+  // A9 (EXP-N04): the file gives each neutrino marker its position, bulk
+  // velocity and rest mass. Eigenstate = particle ID modulo the number of
+  // masses; the thermal momentum is a pure function of (seed, ID).
+  if (!restoring && neutrinos::usesNeutrinoParticles(m_frozen_config.config)) {
+    const core::SimulationConfig& config = m_frozen_config.config;
+    core::SimulationState& state = ic_result.state;
+    std::exception_ptr neutrino_failure;
+    std::vector<double> mass_by_eigenstate;
+    try {
+      const neutrinos::NeutrinoParticleModel model = neutrinos::makeNeutrinoParticleModel(config);
+      mass_by_eigenstate.assign(model.masses_ev.size(), 0.0);
+      const double a = state.metadata.scale_factor;
+      for (std::size_t i = 0; i < state.particles.size(); ++i) {
+        if (state.particleSpeciesTag(i) != static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino)) continue;
+        const std::uint64_t id = state.particle_sidecar.particle_id[i];
+        const std::array<double, 3> thermal = model.thermalVelocityCode(id, a);
+        state.particles.velocity_x_peculiar[i] += thermal[0];
+        state.particles.velocity_y_peculiar[i] += thermal[1];
+        state.particles.velocity_z_peculiar[i] += thermal[2];
+        mass_by_eigenstate[model.eigenstate(id)] += state.particles.mass_code[i];
+      }
+    } catch (...) { neutrino_failure = std::current_exception(); }
+    m_services.mpi_context.rethrowCollectivePreparationFailure(neutrino_failure, "neutrino particle sampling");
+    if (m_services.mpi_context.isEnabled() && m_services.mpi_context.worldSize() > 1) {
+      m_services.mpi_context.allreduceSumDoublesInPlace(mass_by_eigenstate);
+    }
+    std::exception_ptr density_failure;
+    try {
+      const neutrinos::NeutrinoParticleModel model = neutrinos::makeNeutrinoParticleModel(config);
+      const core::UnitSystem units = core::makeUnitSystem(config.units.length_unit, config.units.mass_unit,
+                                                          config.units.velocity_unit);
+      constexpr double k_mpc_m = 3.0856775814913673e22;
+      const double volume_m3 = config.cosmology.box_size_x_mpc_comoving * k_mpc_m *
+                               config.cosmology.box_size_y_mpc_comoving * k_mpc_m *
+                               config.cosmology.box_size_z_mpc_comoving * k_mpc_m;
+      for (std::size_t g = 0; g < mass_by_eigenstate.size(); ++g) {
+        const double found = mass_by_eigenstate[g] * units.mass_si_per_code / volume_m3;
+        const double expected = neutrinos::neutrinoRestMassDensitySi(model.masses_ev[g], model.temperature_k);
+        if (std::abs(found - expected) > 1.0e-4 * expected) {
+          throw std::runtime_error(
+              "neutrino particles of mass eigenstate " + std::to_string(g) + " (ID modulo " +
+              std::to_string(mass_by_eigenstate.size()) + ") carry " + std::to_string(found / expected) +
+              " of the background rest-mass density; refused");
+        }
+      }
+    } catch (...) { density_failure = std::current_exception(); }
+    m_services.mpi_context.rethrowCollectivePreparationFailure(density_failure, "neutrino particle mass closure");
   }
   const io::IcImportCounters& counters = ic_result.report.counters;
   m_services.profiler.recordEvent(core::RuntimeEvent{

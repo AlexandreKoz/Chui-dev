@@ -29,9 +29,13 @@
 //   GAS EXCHANGE — continuation v03 (A05-04), ONE discrete transfer:
 //     The energy moment advects enthalpy: F^E_eq = (E_b + P_b) w (Hopkins,
 //     Squire & Butsky 2022 form of the CR energy flux), the number moment
-//     N_b w. Force density on the gas f = sum_b (phi_b / 3) K_E^-1 (F^E_b -
-//     F^E_eq,b), phi_b = 3 P_b / E_b; diffusive limit f = -grad P_cr, so the
-//     continuum CR energy equation reads d e/dt + div(e w) = -P div u +
+//     N_b w. Force density on the gas f = sum_b f_b, phi_b = 3 P_b / E_b,
+//     H_b = F^E_b - F^E_eq,b: along the field the flux-based force
+//     (phi_b / 3) b (b . H_b) / kappa_par, across it minus the full gradient
+//     of the bin pressure (D10; see obliqueFaceForce in the grey header).
+//     Diffusive limit across the field f = -grad P_cr exactly, along it
+//     -sum_b (P_b / E_b) b (b . grad E_b); for a spectrum of uniform shape
+//     both are -grad P_cr, so the continuum CR energy equation reads d e/dt + div(e w) = -P div u +
 //     v_st . grad P (adiabatic + streaming) with gas gain w . f.
 //     Discretely the face exchange Q_c = sum_faces w . impulse / 2 per cell is
 //     computed ONCE by S (one weak-field criterion, the face one) and NOT
@@ -134,7 +138,7 @@ class CrSpectralTwoMomentState {
 // A04-03: the complete scratch of one spectral step, allocated once BEFORE
 // any mutation under governor admission. Lanes per cell (FP64):
 //   trial N, trial E               2
-//   trial F^N, trial F^E           6
+//   trial F^N, trial F^E           6   (commit: trial F^N is then the flux scratch of the force)
 //   updated moment                 1
 //   force scale phi_b              1
 //   total CR pressure P_cr         1

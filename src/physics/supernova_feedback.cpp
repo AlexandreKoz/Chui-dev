@@ -17,7 +17,9 @@ namespace cosmosim::physics {
 double kimOstriker2015TerminalMomentumMsunKms(double energy_per_sn_erg, double n_h_cm3) {
   const double e51 = std::max(energy_per_sn_erg, 0.0) / 1.0e51;
   const double n = std::max(n_h_cm3, 1.0e-6);  // fit validity floor (KO15 tested n >= 0.001)
-  return 2.17e5 * std::pow(e51, 0.93) * std::pow(n, -0.13);
+  // Final momentum in the two-phase (cloudy) medium, 2.8e5 n^-0.17; the
+  // E51^0.93 scaling is taken from the same paper's shell-formation fit.
+  return 2.8e5 * std::pow(e51, 0.93) * std::pow(n, -0.17);
 }
 
 MechanicalFeedbackDeposition::MechanicalFeedbackDeposition(MechanicalFeedbackConfig config, FeedbackUnits units)
@@ -203,6 +205,8 @@ std::vector<FeedbackCellDelta> MechanicalFeedbackDeposition::remoteDeltas(int so
     w.momentum = d.momentum;
     w.thermal_energy = d.thermal_energy;
     w.sgs_energy = d.sgs_energy;
+    w.radiated_energy = d.radiated_energy;
+    w.unresolved_sources = d.unresolved_sources;
     w.intended_kinetic = d.intended_kinetic;
     w.elements = d.elements;
     w.dust = d.dust;
@@ -224,6 +228,8 @@ void MechanicalFeedbackDeposition::addImportedDelta(const core::SimulationState&
   for (int c = 0; c < 3; ++c) d.momentum[c] += in.momentum[c];
   d.thermal_energy += in.thermal_energy;
   d.sgs_energy += in.sgs_energy;
+  d.radiated_energy += in.radiated_energy;
+  d.unresolved_sources += in.unresolved_sources;
   d.intended_kinetic += in.intended_kinetic;
   for (std::size_t e = 0; e < k_chemical_element_count; ++e) d.elements[e] += in.elements[e];
   for (std::size_t r = 0; r < k_dust_reservoir_count; ++r) d.dust[r] += in.dust[r];
@@ -408,6 +414,7 @@ void MechanicalFeedbackDeposition::stage(const core::SimulationState& state, con
   const double e_per_sn = n_sn > 0.0 ? source.supernova_energy_erg / n_sn : 0.0;
   std::vector<std::array<double, 3>> dp_star(k);
   double radial_requested = 0.0;
+  std::vector<std::uint8_t> unresolved(k, 0U);
   for (std::size_t i = 0; i < k; ++i) {
     const Target& t = targets[i];
     double p = 0.0;
@@ -417,7 +424,7 @@ void MechanicalFeedbackDeposition::stage(const core::SimulationState& state, con
           ? t.w * n_sn * kimOstriker2015TerminalMomentumMsunKms(e_per_sn, t.n_h) * msun_kms_code
           : p_energy;
       if (p_energy <= p_term) { p = p_energy; ++m_ledger.resolved_cells; }
-      else { p = p_term; ++m_ledger.unresolved_cells; }
+      else { p = p_term; unresolved[i] = 1U; ++m_ledger.unresolved_cells; }
     }
     p += t.w * (source.presn_momentum_code + source.wind_momentum_code);
     radial_requested += p;
@@ -473,6 +480,7 @@ void MechanicalFeedbackDeposition::stage(const core::SimulationState& state, con
   // Stage deltas.
   std::array<double, 3> injected{};
   double radial_delivered = 0.0;
+  double thermal_added = 0.0, radiated = 0.0;
   for (std::size_t i = 0; i < k; ++i) {
     const Target& t = targets[i];
     RowDelta& d = delta(t.row);
@@ -498,7 +506,17 @@ void MechanicalFeedbackDeposition::stage(const core::SimulationState& state, con
     }
     const double thermal = t.w * thermal_total;
     d.sgs_energy += m_config.sgs_energy_fraction * thermal;
-    d.thermal_energy += (1.0 - m_config.sgs_energy_fraction) * thermal;
+    // An unresolved cell has already radiated the leftover by the time the
+    // final momentum is reached: it gets no heat.
+    const double heat = (1.0 - m_config.sgs_energy_fraction) * thermal;
+    if (unresolved[i] != 0U) {
+      d.radiated_energy += heat;
+      ++d.unresolved_sources;
+      radiated += heat;
+    } else {
+      d.thermal_energy += heat;
+      thermal_added += heat;
+    }
     for (std::size_t e = 0; e < k_chemical_element_count; ++e) d.elements[e] += t.w * source.ejecta_elements_code[e];
     for (std::size_t r = 0; r < k_dust_reservoir_count; ++r) d.dust[r] += t.w * source.ejecta_dust_code[r];
     if (n_sn > 0.0) {
@@ -519,7 +537,8 @@ void MechanicalFeedbackDeposition::stage(const core::SimulationState& state, con
   for (std::size_t r = 0; r < k_dust_reservoir_count; ++r) m_ledger.dust_injected_code += source.ejecta_dust_code[r];
   m_ledger.energy_budget_code += e_available;
   m_ledger.kinetic_energy_injected_code += dke;
-  m_ledger.thermal_energy_injected_code += (1.0 - m_config.sgs_energy_fraction) * thermal_total;
+  m_ledger.thermal_energy_injected_code += thermal_added;
+  m_ledger.radiated_energy_code += radiated;
   m_ledger.sgs_energy_injected_code += m_config.sgs_energy_fraction * thermal_total;
   ++m_ledger.sources;
 }
@@ -556,6 +575,14 @@ std::vector<std::uint32_t> MechanicalFeedbackDeposition::commit(core::Simulation
       const double ke_new = (px * px + py * py + pz * pz) / (2.0 * m_new);
       const double ke_old = 0.5 * m_old * (vx * vx + vy * vy + vz * vz);
       closure_thermal = d.intended_kinetic - (ke_new - ke_old);
+      if (d.unresolved_sources != 0U) {
+        // No heat in an unresolved cell: a surplus is radiated, and a
+        // shortfall is taken from the radiated energy before the gas.
+        const double from_radiated = closure_thermal > 0.0
+            ? -closure_thermal : std::min(d.radiated_energy, -closure_thermal);
+        closure_thermal += from_radiated;
+        m_ledger.radiated_energy_code -= from_radiated;
+      }
       const double thermal_available = m_old * state.gas_cells.internal_energy_code[row] + d.thermal_energy;
       if (closure_thermal < -thermal_available) {
         m_ledger.kinetic_cross_term_unclosed_code += -thermal_available - closure_thermal;

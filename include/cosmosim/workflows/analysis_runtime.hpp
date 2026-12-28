@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,6 +29,16 @@ class AnalysisRuntime {
   [[nodiscard]] virtual std::string optionalCadenceProvenance() const = 0;
   virtual void finalizePending(
       std::uint64_t completed_step, double time_code, double scale_factor) = 0;
+  // EXP-S03-b products that need accepted states only. COLLECTIVE when
+  // recordsAcceptedStates(): beginAcceptedStates() once with the state the run
+  // starts or resumes from, then recordAcceptedStep() after each accepted
+  // global step, before that step's output is written.
+  [[nodiscard]] virtual bool recordsAcceptedStates() const noexcept { return false; }
+  virtual void beginAcceptedStates(const std::filesystem::path& /*run_directory*/,
+                                   const core::SimulationState& /*state*/, std::uint64_t /*completed_step*/,
+                                   double /*scale_factor*/) {}
+  virtual void recordAcceptedStep(const core::SimulationState& /*state*/, std::uint64_t /*completed_step*/,
+                                  double /*scale_factor_begin*/, double /*scale_factor_end*/) {}
 
 };
 

@@ -106,14 +106,15 @@ Explicit strictly increasing channel edges; per-channel Gauss–Legendre averagi
 ## N02–N06 — massive-neutrino perturbation methods (`cosmosim_neutrinos`)
 
 Models are distinct and separately admitted (`neutrinos.method`): `background_only` (S01 only),
-`transfer_ratio`, `linear_response` (both integrated, unqualified), `particles` / `delta_f` (reference
-kernels; admission FAIL_CLOSED). No model substitutes another.
+`transfer_ratio`, `linear_response` (both integrated, unqualified), `particles` / `delta_f` (order A9, see
+N04 below for what is not implemented yet). No model substitutes another.
 
 ### PM coupling contract (`gravity/pm_spectral_hook.hpp`, `pm_solver.cpp::applyDerivedPoissonOperator`)
-`Ψ_k = −4πG W⁻² S_split M(|k|) δρ_cb,k / k²`, `M = 1 + (ρ̄_ν/ρ̄_cb) R(k)`, k ≠ 0 (k = 0 stays 0, so ρ̄_ν
-enters only H(a)). Deposited density is cold matter only (Ω_cb particles). M commutes with window
-deconvolution and the Gaussian long-range split; the short-range tree carries no neutrino force
-(declared scale limit; `shortRangeOmissionBound(k) = M(k) − 1`). Observation of the cold amplitude is a
+`Ψ_k = −4πG W⁻² [S_split + (M(|k|) − 1)] δρ_cb,k / k²`, `M = 1 + (ρ̄_ν/ρ̄_cb) R(k)`, k ≠ 0 (k = 0 stays 0, so ρ̄_ν
+enters only H(a)). Deposited density is cold matter only (Ω_cb particles). The Gaussian split filters the
+cold source only: the short-range tree carries no neutrino force, so the neutrino term is applied
+unfiltered on the mesh. Neutrino power above the mesh Nyquist wavenumber is omitted
+(`shortRangeOmissionBound`). Zoom runs with neutrinos are refused. Observation of the cold amplitude is a
 deterministic serial storage-order pass (`forEachLogicalSpectralModeSerial`), Hermitian multiplicity 1/2
 for the r2c half spectrum, then a collective `allreduceSumDoublesInPlace`. The mesh |k| domain is checked
 before any OpenMP loop (`requireWavenumberDomain`), so the noexcept multiplier never extrapolates. The
@@ -137,37 +138,106 @@ Ali-Haïmoud & Bird 2013, MNRAS 428, 3375). Quadrature: trapezoid over the PM-so
 (weight (s − s') = 0 at s' = s). Bins without mesh modes interpolate ln A in ln k between observed bins.
 F: 5001-point table on y ∈ [0, 50] (oscillatory Gauss–Legendre quadrature, ≥ 16 nodes per period) plus
 the derived asymptotic series `∫x f sin(xy)dx = 1/(2y³)+1/(2y⁵)+3/(2y⁷)+…`.
-* **Validity (admission).** Degenerate eigenstates; Newtonian-gauge tables with θ columns (CLASS
+* **Unequal masses (A8).** Eigenstates with equal mass form one group g with its own `u₀,g`, initial
+  `δ_g`, `θ_g` and history; all groups share the source `ρ̄_cb δ_cb + Σ_h ρ̄_h δ_h`, and
+  `R = Σ_g ρ̄_g R_g / Σ_g ρ̄_g`. The per-eigenstate initial values come from the CLASS `d_ncdm[i]` /
+  `t_ncdm[i]` columns, so unequal masses require `table_format = class_tk`. Column `i` is taken as the
+  `i`-th entry of `ncdm_masses_ev`; the file cannot verify this order. One group is the previous
+  equation unchanged.
+* **Validity (admission).** Newtonian-gauge tables with θ columns (CLASS
   Newtonian or chui_v1; CAMB refused); `<|p|>/(mc)` at a_begin below the user-declared
   `response_max_mean_velocity_c` (no default bound); periodic host PM; table epochs bracket z_begin.
 * **State.** Bounded history (s, a, A_b, R_b) reserved through `MemoryGovernor`
-  (`kCanonicalPersistent`, `capacity × (2 + 2 n_bins) × 8 B`); persisted as whole-block module sidecar
-  `chui_neutrino_response_v1` (no restart schema bump; existing module-block persistence) after every
-  refreshing PM solve and restored on first execute; replicated on all ranks after the reduction;
-  deterministic replay truncates entries with a ≥ a_solve; a full history refuses.
+  (`kCanonicalPersistent`, `capacity × (2 + n_bins (1 + n_groups)) × 8 B`); persisted as whole-block module
+  sidecar `chui_neutrino_response_v1` (no restart schema bump; existing module-block persistence; block
+  schema 3 for equal masses, 4 for unequal masses) after every refreshing PM solve and restored on first
+  execute; replicated on all ranks after the reduction; deterministic replay truncates entries with
+  a ≥ a_solve; a full history refuses. The history is not compressed.
+* **Restart epoch (A8, EXP-A06-03).** The newest history entry must be at the scale factor of the
+  checkpoint's accepted PM refresh (relative 1e-12); a well-formed but older block is refused.
+* **Rebuild (A8).** Rebuilding the mesh of an already accepted field after a rejected step is not a new
+  history epoch; the history is left unchanged.
+* **MHD (A8).** `linear_response` with MHD is admitted: a rejected step rolls the history back
+  (`testMagnetizedRetryWithLinearResponse` on one rank; restart and retry on two ranks in
+  `test_reference_workflow_distributed_treepm_mpi`). AMR-refined MHD with `linear_response` is not tested.
 
-### Particles and δf (N04, reference kernels only)
+### Particles and δf (N04, order A9)
 Lagrangian `L = −mca√((1+2Ψ)c² − (1−2Φ)v²)`, Φ = Ψ, first order: `dx/dt = q/(aε)`,
-`dq/dt = −(ε/a)(1+v²/c²)∇Ψ`, `εc² = √(q²c²+m²c⁴a²)` (derived; dΦ/dt term neglected). δf weight
-`w = 1 − f_ref(q)/f_i` with `f_i = f_ref(q_initial)` (**recalled lead**: Elbers et al. 2021, MNRAS 507,
-2614); gravitational estimator mass `w × m_rest γ`; signed masses refused on the tree path; no clipping.
-Thermal sampling by inverse CDF of `x²/(eˣ+1)`, counter-based SplitMix64 keyed by (seed, id, draw).
-**Missing edges (FAIL_CLOSED):** neutrino particle species in `core::ParticleSpecies`, IC displacement and
-bulk velocity from transfer tables (N02 IC adapter), signed PM deposition path, migration/restart lanes.
+`dq/dt = −(ε/a)(1+v²/c²)∇Ψ`, `εc² = √(q²c²+m²c⁴a²)` (derived; dΦ/dt term neglected).
+
+* **Stored variable.** The particle velocity lanes hold `u = q/(ma)` (equal to γv). With `γ = √(1+u²/c²)` the
+  drift is the Newtonian drift times `1/γ` and the kick is the Newtonian kick times `2γ − 1/γ`.
+* **Species and identity.** `ParticleSpecies::kNeutrino`, HDF5 `PartType2`. The mass eigenstate is
+  `particle_id mod (number of ncdm_masses_ev)`. Thermal momentum is a pure function of
+  (`neutrinos.particle_seed`, particle ID): inverse CDF of `x²/(eˣ+1)` with counter-based SplitMix64.
+* **Initial conditions.** The IC file gives positions and bulk velocities; CHUI adds the thermal velocity once
+  (not on restart). Neutrino masses must give each eigenstate the deck's background rest-mass density to 1e-4.
+* **δf weight.** `w = 1 − f_ref(q)/((1+δ_i) f_ref(q_thermal))`, signed and never clipped. `δ_i` is the initial
+  neutrino density contrast at the particle, read from `PartType2/CHUI_NeutrinoDensityContrast` (required) and
+  carried through migration and snapshots. (**Recalled lead**: Elbers et al. 2021, MNRAS 507, 2614.)
+* **δf phase-space measure (IC requirement).** Every marker has the same rest mass per eigenstate and samples
+  the actual initial distribution `f_i = (1+δ_i) f_ref(q_thermal)`: the IC file must place neutrino markers
+  with number density proportional to `1 + δ_i`. Then `Σ m w / V = ρ̄ δ`. Uniformly placed markers with a
+  non-zero contrast column give `ρ̄ δ/(1+δ)` instead, which is wrong at second order in δ. CHUI cannot detect
+  this and does not move markers.
+* **Momentum epoch.** The weight uses `q = m a u` with the scale factor the momenta belong to: `a_begin` before
+  the first half kick, `a_mid` from there to the second half kick (although positions are then at `a_end`).
+  Each solve records it in the `gravity.neutrino_weights` operational event with the largest `|w|`.
+* **Step limit.** `neutrinos.particle_max_drift_cells` (required, no default): the rank-global rms neutrino
+  comoving move `|u/γ| Δt / a` per step is at most that many of the smallest PM cell width.
+* **Admission.** Refused (temporary guards) with hierarchical rungs, zoom correction, non-periodic boundaries,
+  MHD, GPU devices, generated ICs and a `PartType2` rejection policy.
+
+* **Gravity.** Neutrino particles feel the PM plus tree force of cold matter and gas. Their own force comes
+  from the mesh only: on each long-range refresh a separate periodic solve deposits the signed gravitating masses
+  (`m γ`, times `w` for δf) with no Gaussian split, and its force is added to the cold mesh force. Their tree
+  source mass is zero. The force is therefore limited to the PM resolution. `PmSolveOptions::allow_signed_mass`
+  (default false) admits negative deposits for that solve only.
+* **Momentum consequence.** The two directions of the cold–neutrino force use different operators: neutrinos
+  feel cold matter through PM plus tree, cold matter feels neutrinos through the unfiltered mesh only. Below a
+  few PM cells the pair force is therefore not equal and opposite, and total momentum is not conserved to
+  solver accuracy there.
+
+### Halo neutrino profiles (N05, order A9)
+When `analysis.enable_diagnostics = true` and `neutrinos.profile_bins > 0`, at the science light interval the
+run finds friends-of-friends halos on non-neutrino particles and writes
+`diagnostics/neutrino_halo_profile_step########.csv` (`chui_neutrino_halo_profile_v1`): logarithmic spherical
+shells from `profile_r_min_mpc_comoving` to `profile_r_max_mpc_comoving` plus the central ball, per shell the
+particle count, density contrast (`mass/(Vρ̄) − 1`, or `mass/(Vρ̄)` for δf), noise `√Σm²/(Vρ̄)` and
+`resolved = 0` inside one PM cell.
+
+### Particle and δf spectra (N05, order A9)
+When diagnostics are on and `neutrinos.spectrum_mesh > 0`, at the science light interval the run writes
+`diagnostics/neutrino_particle_spectrum_step########.csv` (`chui_neutrino_particle_spectrum_v1`): the estimator
+of the next section with CIC deconvolution on `spectrum_mesh/2` shells, cold matter against its own mean and
+neutrinos against the background energy-mass density, with both noise powers (reported, not subtracted) and the
+count, mean, rms, minimum and maximum of the weights. The cold field is the non-gas particles and leaf gas cells.
 
 ### Species statistics (N05)
 CIC deposit against the BACKGROUND mean; `P_XY = V⟨Re δ_X δ_Y*⟩/N⁶`, optional `W⁻²` CIC deconvolution;
 `P_m = f_cb²P_cc + 2f_cb f_ν P_cν + f_ν² P_νν`; shot noise `VΣm²/(Σm)²`; δf noise `VΣ(wm)²/M_bg²`;
 response family `P_cν = R P_cc`, `P_νν = R² P_cc`. Reference serial radix-2 FFT (`spectral/reference_fft`).
 
-### Tests (`unit_neutrino_methods`, NOT_RUN)
+**Run output (A8, `linear_response` and `transfer_ratio`).** When `analysis.enable_diagnostics = true` (the default), each accepted PM refresh
+writes `<output_directory>/<run_name>/diagnostics/species_power_spectrum_pm<field version>.csv`
+(`chui_species_power_spectrum_v1`: scale factor, neutrino fraction, cold shot noise, then per non-empty
+response bin `k_h_mpc, modes, p_cold_cold, p_cold_nu, p_nu_nu, p_total, ratio_nu_cold`). The cold power is
+taken from the PM mesh with the assignment window removed, so it stops at the mesh resolution; shot noise is
+reported, not subtracted and counts every PM source mass, gas cells included. Bins are the response k bins and
+`k_h_mpc` is the bin centre. The neutrino columns are the response family above (in phase with cold matter).
+A rejected step publishes nothing; a write failure is reported as a warning event.
+
+### Tests (`unit_neutrino_methods`)
 EXT-N03-T01 F(0)=1, small-y `1 − y²⟨x²⟩/6`, table vs quadrature 2e-7, asymptotic 1e-5; EXT-N03-T02 EdS
 superconformal time 1e-12; EXT-N03-T03 transfer-ratio multiplier and domain refusal; EXT-N03-T04 cold
 limit vs independent RK4 (|R−1| < 2e-3); EXT-N03-T05 sidecar round trip and replay; EXT-N03-T06 capacity
-refusal; EXT-N04-T01 δf weight sign, signed-mass refusal, NR drift 1e-9, FD sample mean (6σ);
+refusal; A8 cold limit with two mass groups, two groups 1e-9 apart against the degenerate answer, restart
+continuation, stale-history refusal, spectra output, captured spectrum against the CIC estimator, long-range
+force split, MHD retry (two-rank capture and output in
+`test_reference_workflow_distributed_treepm_mpi`); all tables are synthetic. EXT-N04-T01 δf weight sign, signed-mass refusal, NR drift 1e-9, FD sample mean (6σ);
 EXT-N05-T01 single-mode spectrum normalization, shot noise, ratio-family total. Missing (named for the
-execution campaign): PM-integrated neutrino DMO run vs CLASS P(k) suppression, MPI/rank equivalence of
-the reduction, restart equivalence through the real checkpoint writer.
+execution campaign): PM-integrated neutrino DMO run vs CLASS P(k) suppression (NOT_RUN, needs real
+tables).
 
 ---
 

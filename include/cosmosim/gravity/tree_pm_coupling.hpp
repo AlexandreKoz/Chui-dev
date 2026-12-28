@@ -300,6 +300,18 @@ struct TreePmOptions {
   bool allow_stale_long_range_field = false;
   bool enable_zoom_long_range_correction = false;
   PmGridShape zoom_focused_pm_shape{};
+  // Signed point masses that act through the periodic mesh only, without the
+  // Gaussian split, and are never tree sources (neutrino particles, A9).
+  // `enabled` is rank-uniform; the spans are this rank's rows. Read on
+  // long-range refreshes, whose force then holds both contributions.
+  struct MeshOnlySources {
+    bool enabled = false;
+    std::span<const double> pos_x_comoving;
+    std::span<const double> pos_y_comoving;
+    std::span<const double> pos_z_comoving;
+    std::span<const double> mass_code;
+  };
+  MeshOnlySources mesh_only_sources{};
   std::span<const std::uint8_t> source_is_high_res;
   std::span<const std::uint8_t> active_is_high_res;
   double zoom_region_center_x_comoving = 0.0;
@@ -693,6 +705,8 @@ class TreePmCoordinator {
   PmGridShape m_shape;
   parallel::MpiContext m_mpi_context;
   PmGridStorage m_grid;
+  // Allocated on the first solve with mesh-only sources.
+  std::unique_ptr<PmGridStorage> m_mesh_only_grid;
   PmSolver m_pm_solver;
   TreeGravitySolver m_tree_solver;
   // Bounded derived planner feedback; survives ownership changes because bins

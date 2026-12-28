@@ -790,11 +790,13 @@ void writeParticleRecord(WireWriter& out, const core::ParticleMigrationRecord& r
   if (record.has_scheduler_fields) common_flags |= 1U << 0U;
   if (record.has_gravity_softening_value) common_flags |= 1U << 1U;
   if (record.has_gravity_softening_override) common_flags |= 1U << 2U;
+  if (record.has_neutrino_density_contrast) common_flags |= 1U << 3U;
   out.u8(common_flags);
   if (record.has_scheduler_fields) appendSchedulerFields(out, record.scheduler_fields);
   out.f64(record.last_drift_time_code);
   out.f64(record.last_drift_scale_factor);
   if (record.has_gravity_softening_value) out.f64(record.gravity_softening_comoving);
+  if (record.has_neutrino_density_contrast) out.f64(record.neutrino_density_contrast);
 
   std::uint8_t species_flags = 0U;
   if (record.has_gas_cell_fields) species_flags |= 1U << 0U;
@@ -840,10 +842,11 @@ core::ParticleMigrationRecord decodeParticleMigrationRecord(
   record.mass_code = in.f64("mass_code");
   record.time_bin = in.u8("time_bin");
   const std::uint8_t common_flags = in.u8("common_flags");
-  if ((common_flags & 0xf8U) != 0U) throw std::runtime_error("particle migration wire common flags contain unknown bits");
+  if ((common_flags & 0xf0U) != 0U) throw std::runtime_error("particle migration wire common flags contain unknown bits");
   record.has_scheduler_fields = (common_flags & (1U << 0U)) != 0U;
   record.has_gravity_softening_value = (common_flags & (1U << 1U)) != 0U;
   record.has_gravity_softening_override = (common_flags & (1U << 2U)) != 0U;
+  record.has_neutrino_density_contrast = (common_flags & (1U << 3U)) != 0U;
   if (record.has_gravity_softening_override && !record.has_gravity_softening_value) {
     throw std::runtime_error("particle migration wire softening override lacks a softening value");
   }
@@ -851,6 +854,7 @@ core::ParticleMigrationRecord decodeParticleMigrationRecord(
   record.last_drift_time_code = in.f64("last_drift_time_code");
   record.last_drift_scale_factor = in.f64("last_drift_scale_factor");
   if (record.has_gravity_softening_value) record.gravity_softening_comoving = in.f64("gravity_softening_comoving");
+  if (record.has_neutrino_density_contrast) record.neutrino_density_contrast = in.f64("neutrino_density_contrast");
 
   const std::uint8_t species_flags = in.u8("species_flags");
   if ((species_flags & 0xf0U) != 0U) throw std::runtime_error("particle migration wire species flags contain unknown bits");
@@ -1356,6 +1360,7 @@ std::size_t estimateParticleMigrationWireUpperBoundBytes(
   representative.has_gravity_softening_value = !state.particle_sidecar.gravity_softening_comoving.empty();
   representative.has_gravity_softening_override =
       state.particle_sidecar.hasGravitySofteningOverride(local_particle_index);
+  representative.has_neutrino_density_contrast = !state.particle_sidecar.neutrino_density_contrast.empty();
   const auto species = static_cast<core::ParticleSpecies>(representative.species_tag);
   representative.has_gas_cell_fields = species == core::ParticleSpecies::kGas;
   representative.has_star_fields = species == core::ParticleSpecies::kStar;

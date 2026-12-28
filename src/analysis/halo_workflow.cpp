@@ -408,6 +408,10 @@ bool FofHaloFinder::includeSpecies(core::ParticleSpecies species) const noexcept
       return m_config.include_black_holes;
     case core::ParticleSpecies::kTracer:
       return false;
+    case core::ParticleSpecies::kNeutrino:
+      // Halo centres come from clustered matter; neutrino profiles are measured
+      // around them afterwards.
+      return false;
   }
   return false;
 }
@@ -476,8 +480,9 @@ HaloCatalog FofHaloFinder::buildCatalogFromView(
   }
   const double mean_spacing_comov =
       box_size_comov / std::cbrt(static_cast<double>(candidate_indices.size()));
-  const double linking_length_comov =
-      m_config.linking_length_factor_mean_interparticle * mean_spacing_comov;
+  const double linking_length_comov = m_config.linking_length_comov_override > 0.0
+      ? m_config.linking_length_comov_override
+      : m_config.linking_length_factor_mean_interparticle * mean_spacing_comov;
   const double linking_length_sq = linking_length_comov * linking_length_comov;
 
   DisjointSet ds(candidate_indices.size());
@@ -757,8 +762,11 @@ DistributedHaloCatalogResult FofHaloFinder::buildDistributedCatalogFromView(
   std::unordered_map<std::uint64_t, std::uint64_t> halo_by_id;
   halo_by_id.reserve(label_count_size);
   for (std::size_t i = 0; i < label_count_size; ++i) {
-    const auto [it, inserted] = halo_by_id.emplace(
-        readWireU64(labels, offset), readWireU64(labels, offset));
+    // Two statements: the order of function arguments is unspecified, and each
+    // read advances the offset.
+    const std::uint64_t particle_id = readWireU64(labels, offset);
+    const std::uint64_t halo_id = readWireU64(labels, offset);
+    const auto [it, inserted] = halo_by_id.emplace(particle_id, halo_id);
     if (!inserted) {
       throw std::runtime_error("distributed FOF encountered duplicate particle ID in global membership map");
     }

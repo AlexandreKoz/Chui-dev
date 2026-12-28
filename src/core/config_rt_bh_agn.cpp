@@ -403,23 +403,13 @@ void validateBlackHoleEngine(const SimulationConfig& config) {
   if (bh.merger_model == BhMergerModelConfig::kBoundPair) {
     require(finitePositive(bh.merger_radius_softening_factor),
             "physics.bh_merger_radius_softening_factor must be > 0");
-    // Pass 02: pairs split by a rank boundary are not evaluated (rank-local
-    // candidate set): the merger outcome would depend on the decomposition.
-    require(config.parallel.mpi_ranks_expected <= 1,
-            "physics.bh_merger_model=bound_pair evaluates rank-local candidate pairs only; with "
-            "parallel.mpi_ranks_expected > 1 the merger set would depend on the decomposition (distributed pair "
-            "arbitration is NOT_IMPLEMENTED; FAIL_CLOSED)");
-  }
-  if (bh.dynamics_model == BhDynamicsModelConfig::kUnresolvedChandrasekhar) {
-    require(config.parallel.mpi_ranks_expected <= 1,
-            "physics.bh_dynamics_model=unresolved_chandrasekhar samples the DM/stellar background from LOCAL "
-            "particles only; with parallel.mpi_ranks_expected > 1 the friction would depend on the decomposition "
-            "(distributed background statistics NOT_IMPLEMENTED; FAIL_CLOSED)");
   }
   if (bh.seed_model == BhSeedModelConfig::kHaloFofSerial) {
     require(config.parallel.mpi_ranks_expected <= 1,
-            "physics.bh_seed_model=halo_fof_serial is a single-rank provider; distributed seeding has no bounded "
-            "authoritative halo provider (root-global FoF is inadmissible) and stays FAIL_CLOSED");
+            "physics.bh_seed_model=halo_fof_serial is a single-rank provider; use halo_fof with "
+            "parallel.mpi_ranks_expected > 1");
+  }
+  if (bh.seed_model != BhSeedModelConfig::kNone) {
     require(bh.seed_cadence_steps >= 1U, "physics.bh_seed_cadence_steps must be >= 1");
   }
   require(p.bh_enable_seeding == (bh.seed_model != BhSeedModelConfig::kNone),

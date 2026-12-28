@@ -32,6 +32,9 @@ inline void planParticlePopulationGrowth(core::RetainedCapacityTransaction& plan
   if (!state.particle_sidecar.has_gravity_softening_override.empty()) {
     plan.add(state.particle_sidecar.has_gravity_softening_override, particle_count);
   }
+  if (!state.particle_sidecar.neutrino_density_contrast.empty()) {
+    plan.add(state.particle_sidecar.neutrino_density_contrast, particle_count);
+  }
   plan.add(state.particle_species_index.local_index_by_global, particle_count);
   plan.add(state.particle_species_index.global_index_by_species[
       core::particleSpeciesIndex(species)], species_count);

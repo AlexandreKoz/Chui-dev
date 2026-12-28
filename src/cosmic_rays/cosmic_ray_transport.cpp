@@ -186,6 +186,14 @@ double mcLimiter(double a, double b, double c, double d) noexcept {
   return sign * m;
 }
 
+double obliqueFaceForce(const std::array<double, 3>& b, std::size_t a, const std::array<double, 3>& h,
+                        const std::array<double, 3>& grad_p, double kappa_parallel, double flux_scale) noexcept {
+  if (!(kappa_parallel > 0.0)) return -grad_p[a];
+  const double b_h = b[0] * h[0] + b[1] * h[1] + b[2] * h[2];
+  const double b_grad_p = b[0] * grad_p[0] + b[1] * grad_p[1] + b[2] * grad_p[2];
+  return flux_scale * b[a] * b_h / (3.0 * kappa_parallel) - (grad_p[a] - b[a] * b_grad_p);
+}
+
 double advectionTimestep(const CrGrid& grid, const CrMediumView& m, double cfl) {
   double rate = 0.0;
   for (std::size_t c = 0; c < grid.cells(); ++c) {
@@ -452,78 +460,138 @@ bool advanceTwoMoment(const CrGrid& grid, CrTwoMomentState& state, const CrMediu
   exchange.resize(n);
   double gas_gain = 0.0;
   double cr_change = 0.0;
+  // H = F_avg - F_eq of the substep on every + face (zero on walls).
+  std::vector<std::array<double, 3>> excess(n);
   for (std::size_t step = 0; step < substeps; ++step) {
     std::vector<double> transfer(n, 0.0);  // energy moved CR -> gas per cell (per volume)
     std::array<std::vector<double>, 3> impulse{std::vector<double>(n, 0.0), std::vector<double>(n, 0.0),
                                                std::vector<double>(n, 0.0)};
-    // 1. Face fluxes: exact relaxation toward the frozen target.
-    for (std::size_t a = 0; a < 3U; ++a) {
-      if (!activeAxis(grid, a)) continue;
+    // Everything about the + face of p along a that does not depend on F.
+    struct Face {
+      std::array<double, 3> b{}, g{};
+      bool weak = false;
+      double diffusive = 0.0, kappa_n = 0.0, v_total = 0.0, f_eq = 0.0;
+    };
+    const auto face_at = [&](const Ijk& p, std::size_t a) {
       const std::array<std::span<const double>, 3> u_lanes{m.ux, m.uy, m.uz};
-      for (std::size_t k = 0; k < grid.n[2]; ++k) {
-        for (std::size_t j = 0; j < grid.n[1]; ++j) {
-          for (std::size_t i = 0; i < grid.n[0]; ++i) {
-            const Ijk p{static_cast<long>(i), static_cast<long>(j), static_cast<long>(k)};
-            Ijk q = p;
-            q[a] += 1;
-            const std::size_t c = grid.index(i, j, k);
-            if (!acc.inside(q) && grid.boundary == CrBoundary::kReflecting) {
-              work.f[c][a] = 0.0;  // wall: zero normal flux
-              continue;
+      Face face;
+      Ijk q = p;
+      q[a] += 1;
+      const auto bp = fieldAt(acc, m, p);
+      const auto bq = fieldAt(acc, m, q);
+      face.b = unitOrZero({0.5 * (bp[0] + bq[0]), 0.5 * (bp[1] + bq[1]), 0.5 * (bp[2] + bq[2])},
+                          s.diffusion.weak_field_threshold, face.weak);
+      const auto& b = face.b;
+      face.g = faceGradient(acc, work.e, p, a);
+      const auto& g = face.g;
+      const double bg = b[0] * g[0] + b[1] * g[1] + b[2] * g[2];
+      if (face.weak) {
+        face.kappa_n = s.diffusion.kappa_isotropic_weak;
+        face.diffusive = -face.kappa_n * g[a];
+      } else {
+        face.diffusive =
+            -s.diffusion.kappa_parallel * b[a] * bg - s.diffusion.kappa_perpendicular * (g[a] - b[a] * bg);
+        face.kappa_n =
+            b[a] * b[a] * s.diffusion.kappa_parallel + (1.0 - b[a] * b[a]) * s.diffusion.kappa_perpendicular;
+      }
+      const double u_face = 0.5 * (acc.medium(u_lanes[a], p) + acc.medium(u_lanes[a], q));
+      double v_st = 0.0;
+      if (streaming && !face.weak) {
+        const double vs = 0.5 * (acc.medium(m.streaming_speed, p) + acc.medium(m.streaming_speed, q));
+        v_st = -vs * b[a] * (bg > 0.0 ? 1.0 : (bg < 0.0 ? -1.0 : 0.0));
+      }
+      face.v_total = u_face + v_st;
+      const double e_up = face.v_total > 0.0 ? acc.scalar(work.e, p) : acc.scalar(work.e, q);
+      face.f_eq = s.gamma_cr * e_up * face.v_total;
+      return face;
+    };
+    const auto wall = [&](Ijk p, std::size_t a) {
+      p[a] += 1;
+      return !acc.inside(p) && grid.boundary == CrBoundary::kReflecting;
+    };
+    const auto for_each_plus_face = [&](auto&& visit) {
+      for (std::size_t a = 0; a < 3U; ++a) {
+        if (!activeAxis(grid, a)) continue;
+        for (std::size_t k = 0; k < grid.n[2]; ++k) {
+          for (std::size_t j = 0; j < grid.n[1]; ++j) {
+            for (std::size_t i = 0; i < grid.n[0]; ++i) {
+              visit(Ijk{static_cast<long>(i), static_cast<long>(j), static_cast<long>(k)}, a, grid.index(i, j, k));
             }
-            const auto bp = fieldAt(acc, m, p);
-            const auto bq = fieldAt(acc, m, q);
-            bool weak = false;
-            const auto b = unitOrZero({0.5 * (bp[0] + bq[0]), 0.5 * (bp[1] + bq[1]), 0.5 * (bp[2] + bq[2])},
-                                      s.diffusion.weak_field_threshold, weak);
-            const auto g = faceGradient(acc, work.e, p, a);
-            double diffusive = 0.0;
-            double kappa_n = 0.0;
-            if (weak) {
-              kappa_n = s.diffusion.kappa_isotropic_weak;
-              diffusive = -kappa_n * g[a];
-            } else {
-              const double bg = b[0] * g[0] + b[1] * g[1] + b[2] * g[2];
-              diffusive = -s.diffusion.kappa_parallel * b[a] * bg - s.diffusion.kappa_perpendicular * (g[a] - b[a] * bg);
-              kappa_n = b[a] * b[a] * s.diffusion.kappa_parallel + (1.0 - b[a] * b[a]) * s.diffusion.kappa_perpendicular;
-            }
-            const double u_face = 0.5 * (acc.medium(u_lanes[a], p) + acc.medium(u_lanes[a], q));
-            double v_st = 0.0;
-            if (streaming && !weak) {
-              const double bg = b[0] * g[0] + b[1] * g[1] + b[2] * g[2];
-              const double vs = 0.5 * (acc.medium(m.streaming_speed, p) + acc.medium(m.streaming_speed, q));
-              v_st = -vs * b[a] * (bg > 0.0 ? 1.0 : (bg < 0.0 ? -1.0 : 0.0));
-            }
-            const double v_total = u_face + v_st;
-            const double e_up = v_total > 0.0 ? acc.scalar(work.e, p) : acc.scalar(work.e, q);
-            const double f_eq = s.gamma_cr * e_up * v_total;
-            const double f_target = f_eq + diffusive;
-            const double f_pre = work.f[c][a];
-            double f_post = f_target;
-            double face_impulse = 0.0;
-            if (kappa_n > 0.0) {
-              const double x = h * cr2 / (3.0 * kappa_n);
-              const double decay = std::exp(-x);
-              f_post = f_target + (f_pre - f_target) * decay;
-              const double avg_factor = x > 1.0e-12 ? -std::expm1(-x) / x : 1.0 - 0.5 * x;
-              const double f_avg = f_target + (f_pre - f_target) * avg_factor;
-              face_impulse = h * (f_avg - f_eq) / (3.0 * kappa_n);
-            } else {
-              // Perfect coupling: the normal force is the CR pressure gradient.
-              face_impulse = -h * (s.gamma_cr - 1.0) * g[a];
-            }
-            work.f[c][a] = f_post;
-            const double energy_moved = v_total * face_impulse;
-            const std::size_t cq = acc.idx(acc.inside(q) ? q : acc.wrap(q));
-            transfer[c] += 0.5 * energy_moved;
-            transfer[cq] += 0.5 * energy_moved;
-            impulse[a][c] += 0.5 * face_impulse;
-            impulse[a][cq] += 0.5 * face_impulse;
-            report.max_speed_ratio = std::max(report.max_speed_ratio, std::abs(v_total) / s.reduced_speed);
           }
         }
       }
-    }
+    };
+    // 1a. Face fluxes: exact relaxation toward the frozen target.
+    for_each_plus_face([&](const Ijk& p, std::size_t a, std::size_t c) {
+      if (wall(p, a)) {
+        work.f[c][a] = 0.0;  // wall: zero normal flux
+        excess[c][a] = 0.0;
+        return;
+      }
+      const Face face = face_at(p, a);
+      const double f_target = face.f_eq + face.diffusive;
+      const double f_pre = work.f[c][a];
+      double f_post = f_target;
+      double avg_minus_eq = face.diffusive;
+      if (face.kappa_n > 0.0) {
+        const double x = h * cr2 / (3.0 * face.kappa_n);
+        f_post = f_target + (f_pre - f_target) * std::exp(-x);
+        const double avg_factor = x > 1.0e-12 ? -std::expm1(-x) / x : 1.0 - 0.5 * x;
+        avg_minus_eq = face.diffusive + (f_pre - f_target) * avg_factor;
+      }
+      work.f[c][a] = f_post;
+      excess[c][a] = avg_minus_eq;
+    });
+    // 1b. Gas impulse and energy: needs every axis' flux (D10).
+    for_each_plus_face([&](const Ijk& p, std::size_t a, std::size_t c) {
+      if (wall(p, a)) return;
+      const Face face = face_at(p, a);
+      Ijk q = p;
+      q[a] += 1;
+      const std::size_t cq = acc.idx(acc.inside(q) ? q : acc.wrap(q));
+      double force = 0.0;
+      if (face.weak) {
+        force = face.kappa_n > 0.0 ? excess[c][a] / (3.0 * face.kappa_n) : -(s.gamma_cr - 1.0) * face.g[a];
+      } else {
+        std::array<double, 3> big_h{};
+        std::array<double, 3> grad_p{};
+        for (std::size_t t = 0; t < 3U; ++t) {
+          if (t == a) {
+            big_h[t] = excess[c][a];
+            grad_p[t] = (s.gamma_cr - 1.0) * face.g[a];
+          } else if (grid.n[t] > 1U) {
+            // Mean of the four t-faces around this a-face; central gradient
+            // (the limited one of the flux would clip at extrema).
+            double sum_h = 0.0;
+            double sum_g = 0.0;
+            for (const Ijk& cell : {p, q}) {
+              Ijk lo = cell;
+              Ijk hi = cell;
+              lo[t] -= 1;
+              hi[t] += 1;
+              if (acc.inside(cell) || grid.boundary == CrBoundary::kPeriodic) {
+                sum_h += excess[acc.idx(acc.wrap(cell))][t];
+                if (acc.inside(lo) || grid.boundary == CrBoundary::kPeriodic) sum_h += excess[acc.idx(acc.wrap(lo))][t];
+              }
+              sum_g += (acc.scalar(work.e, hi) - acc.scalar(work.e, lo)) / (2.0 * grid.dx[t]);
+            }
+            big_h[t] = 0.25 * sum_h;
+            grad_p[t] = (s.gamma_cr - 1.0) * 0.5 * sum_g;
+          } else {
+            const double bg = face.b[0] * face.g[0] + face.b[1] * face.g[1] + face.b[2] * face.g[2];
+            big_h[t] = -(s.diffusion.kappa_parallel - s.diffusion.kappa_perpendicular) * face.b[t] * bg;
+          }
+        }
+        force = obliqueFaceForce(face.b, a, big_h, grad_p, s.diffusion.kappa_parallel, 1.0);
+      }
+      const double face_impulse = h * force;
+      const double energy_moved = face.v_total * face_impulse;
+      transfer[c] += 0.5 * energy_moved;
+      transfer[cq] += 0.5 * energy_moved;
+      impulse[a][c] += 0.5 * face_impulse;
+      impulse[a][cq] += 0.5 * face_impulse;
+      report.max_speed_ratio = std::max(report.max_speed_ratio, std::abs(face.v_total) / s.reduced_speed);
+    });
     // 2. Energy update with the new face fluxes and the gas transfer.
     std::vector<double> e_new = work.e;
     for (std::size_t k = 0; k < grid.n[2]; ++k) {

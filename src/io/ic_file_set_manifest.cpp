@@ -126,6 +126,8 @@ namespace cosmosim::io::file_set_internal {
       return static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole);
     case IcSpeciesPolicy::kTracer:
       return static_cast<std::uint32_t>(core::ParticleSpecies::kTracer);
+    case IcSpeciesPolicy::kNeutrino:
+      return static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino);
     case IcSpeciesPolicy::kReject:
       break;
   }
@@ -1560,6 +1562,12 @@ void observeExternalParticleIdDomain(
             group_path + "/SmoothingLength: no gas smoothing-length lane");
       }
     }
+    if (species_policy[type] == IcSpeciesPolicy::kNeutrino &&
+        config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF) {
+      // Positions alone do not give a delta-f marker its starting density.
+      add("CHUI_NeutrinoDensityContrast", {"CHUI_NeutrinoDensityContrast"}, true,
+          IcFieldSemantics::kIntensive);
+    }
     if (species_policy[type] == IcSpeciesPolicy::kStar) {
       if (!add("StellarFormationTime",
                {"GFM_StellarFormationTime", "StellarFormationTime",
@@ -1696,6 +1704,10 @@ void observeExternalParticleIdDomain(
       mapConfiguredPolicy(config.mode.ic_part_type2_policy, 2U);
   manifest.species_policy[3] =
       mapConfiguredPolicy(config.mode.ic_part_type3_policy, 3U);
+  if ((config.extended.neutrinos.method == core::NeutrinoMethodConfig::kParticles ||
+      config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF)) {
+    manifest.species_policy[2] = IcSpeciesPolicy::kNeutrino;
+  }
   if (options.manifest != nullptr) {
     manifest.dialect = options.manifest->dialect;
     manifest.dialect_version = options.manifest->dialect_version;

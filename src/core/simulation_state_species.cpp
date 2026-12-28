@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -626,6 +627,7 @@ void SimulationState::commitCompactHomogeneousDmoCandidate(
       !candidate_sidecar.particle_flags.empty() || !candidate_sidecar.owning_rank.empty() ||
       !candidate_sidecar.last_drift_time_code.empty() || !candidate_sidecar.last_drift_scale_factor.empty() ||
       !candidate_sidecar.gravity_softening_comoving.empty() || !candidate_sidecar.has_gravity_softening_override.empty() ||
+      !candidate_sidecar.neutrino_density_contrast.empty() ||
       (!candidate_sidecar.sfc_key.empty() && candidate_sidecar.sfc_key.size() != count) ||
       !std::isfinite(common_last_drift_time_code) || !std::isfinite(common_last_drift_scale_factor) ||
       common_last_drift_scale_factor <= 0.0) {
@@ -877,6 +879,10 @@ template <typename SidecarRow, typename ModuleRow>
   if (particle_sidecar.hasGravitySofteningOverride(index)) {
     record.has_gravity_softening_value = true;
     record.has_gravity_softening_override = true;
+  }
+  if (!particle_sidecar.neutrino_density_contrast.empty()) {
+    record.has_neutrino_density_contrast = true;
+    record.neutrino_density_contrast = particle_sidecar.neutrino_density_contrast[index];
   }
 
   if (record.species_tag == static_cast<std::uint32_t>(ParticleSpecies::kGas)) {
@@ -1136,6 +1142,48 @@ ParticleMigrationRecord ParticleMigrationSource::record(std::uint32_t local_inde
 }
 
 void SimulationState::commitParticleMigration(const ParticleMigrationCommit& commit) {
+  migrateParticles(commit, nullptr);
+}
+
+PreparedParticleMigration SimulationState::prepareParticleMigration(const ParticleMigrationCommit& commit) {
+  if (!commit.preserve_gas_cell_state || hasHomogeneousDmoMetadata()) {
+    throw std::invalid_argument(
+        "prepareParticleMigration: staged commits keep gas state and need materialized particle metadata");
+  }
+  PreparedParticleMigration prepared;
+  migrateParticles(commit, &prepared);
+  return prepared;
+}
+
+void SimulationState::publishParticleMigration(PreparedParticleMigration&& prepared) noexcept {
+  static_assert(std::is_nothrow_move_assignable_v<ParticleSoa> && std::is_nothrow_move_assignable_v<ParticleSidecar> &&
+                std::is_nothrow_move_assignable_v<StarParticleSidecar> &&
+                std::is_nothrow_move_assignable_v<BlackHoleParticleSidecar> &&
+                std::is_nothrow_move_assignable_v<TracerParticleSidecar> &&
+                std::is_nothrow_move_assignable_v<ParticleSpeciesIndex>);
+  particles = std::move(prepared.particles);
+  particle_sidecar = std::move(prepared.particle_sidecar);
+  star_particles = std::move(prepared.star_particles);
+  black_holes = std::move(prepared.black_holes);
+  tracers = std::move(prepared.tracers);
+  sidecars = std::move(prepared.sidecars);
+  particle_species_index = std::move(prepared.particle_species_index);
+  species.count_by_species = prepared.count_by_species;
+  if (prepared.advance_particle_generations) {
+    bumpParticleIdentityGeneration();
+  }
+  m_particle_identity_validation_certificate = ParticleIdentityValidationCertificate{
+      .identity_generation = m_particle_identity_generation,
+      .particle_count = particle_sidecar.particle_id.size(),
+      .local_uniqueness_proven = true,
+      .nonzero_ids_proven = true,
+  };
+  if (prepared.advance_particle_generations) {
+    bumpParticleIndexGeneration();
+  }
+}
+
+void SimulationState::migrateParticles(const ParticleMigrationCommit& commit, PreparedParticleMigration* prepared) {
   if (commit.world_rank < 0) {
     throw std::invalid_argument("commitParticleMigration: world_rank must be non-negative");
   }
@@ -1328,6 +1376,20 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
   if (has_softening_override_mask) {
     new_sidecar.has_gravity_softening_override.resize(final_count, 0U);
   }
+  // Delta-f lane: present on a rank once it holds or receives any row of it. A
+  // destination that keeps the lane refuses records that lost it.
+  const bool has_contrast_lane = !particle_sidecar.neutrino_density_contrast.empty() ||
+      std::any_of(commit.inbound_records.begin(), commit.inbound_records.end(),
+                  [](const ParticleMigrationRecord& record) { return record.has_neutrino_density_contrast; });
+  if (has_contrast_lane) {
+    for (const auto& inbound : commit.inbound_records) {
+      if (!inbound.has_neutrino_density_contrast) {
+        throw std::invalid_argument(
+            "commitParticleMigration: inbound record is missing the delta-f density contrast");
+      }
+    }
+    new_sidecar.neutrino_density_contrast.resize(final_count, 0.0);
+  }
 
   std::size_t write_index = 0;
   for (std::size_t i = 0; i < particle_count; ++i) {
@@ -1356,6 +1418,9 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
     if (has_softening_override_mask && particle_sidecar.hasGravitySofteningOverride(i)) {
       new_sidecar.has_gravity_softening_override[write_index] = 1U;
     }
+    if (has_contrast_lane && !particle_sidecar.neutrino_density_contrast.empty()) {
+      new_sidecar.neutrino_density_contrast[write_index] = particle_sidecar.neutrino_density_contrast[i];
+    }
     ++write_index;
   }
 
@@ -1380,6 +1445,9 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
     }
     if (has_softening_override_mask && inbound.has_gravity_softening_override) {
       new_sidecar.has_gravity_softening_override[write_index] = 1U;
+    }
+    if (has_contrast_lane) {
+      new_sidecar.neutrino_density_contrast[write_index] = inbound.neutrino_density_contrast;
     }
     ++write_index;
   }
@@ -1781,7 +1849,18 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
     }
   };
 
-  for (const ModuleSidecarBlock* block : sidecars.blocksSortedByName()) {
+  std::vector<const ModuleSidecarBlock*> source_blocks = sidecars.blocksSortedByName();
+  for (const ModuleSidecarBlock& replacement : commit.replaced_module_blocks) {
+    const auto at = std::find_if(source_blocks.begin(), source_blocks.end(), [&](const ModuleSidecarBlock* block) {
+      return block->module_name == replacement.module_name;
+    });
+    if (at != source_blocks.end()) {
+      *at = &replacement;
+    } else {
+      source_blocks.push_back(&replacement);
+    }
+  }
+  for (const ModuleSidecarBlock* block : source_blocks) {
     if (!block->isParticleIndexed()) {
       rebuilt_module_sidecars.upsert(*block);
       rebuilt_module_names.insert(block->module_name);
@@ -1833,6 +1912,24 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
     }
     rebuilt_module_sidecars.upsert(std::move(rebuilt_block));
     rebuilt_module_names.insert(module_name);
+  }
+
+  if (prepared != nullptr) {
+    for (const auto tag : new_sidecar.species_tag) {
+      if (!isValidParticleSpeciesTag(tag)) {
+        throw std::invalid_argument("commitParticleMigration: invalid species tag in rebuilt sidecar");
+      }
+      ++prepared->count_by_species[tag];
+    }
+    prepared->particle_species_index.rebuild(new_sidecar);
+    prepared->particles = std::move(new_particles);
+    prepared->particle_sidecar = std::move(new_sidecar);
+    prepared->star_particles = std::move(rebuilt_star);
+    prepared->black_holes = std::move(rebuilt_black_holes);
+    prepared->tracers = std::move(rebuilt_tracers);
+    prepared->sidecars = std::move(rebuilt_module_sidecars);
+    prepared->advance_particle_generations = commit.advance_particle_generations;
+    return;
   }
 
   particles = std::move(new_particles);

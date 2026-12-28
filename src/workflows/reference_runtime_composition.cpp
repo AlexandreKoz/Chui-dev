@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "cosmosim/neutrinos/neutrino_particles.hpp"
 #include "cosmosim/core/periodic_domain.hpp"
 #include "cosmosim/hydro/hydro_core_solver.hpp"
 #include "cosmosim/physics/effective_multiphase_ism.hpp"
@@ -39,8 +40,10 @@ class DriftRuntime final {
       bool periodic,
       double box_size_x,
       double box_size_y,
-      double box_size_z) noexcept
-      : m_services(services),
+      double box_size_z,
+      double neutrino_light_speed_code) noexcept
+      : m_neutrino_light_speed_code(neutrino_light_speed_code),
+        m_services(services),
         m_periodic(periodic),
         m_box_size_x(box_size_x),
         m_box_size_y(box_size_y),
@@ -73,12 +76,23 @@ class DriftRuntime final {
           static_cast<std::uint32_t>(core::ParticleSpecies::kGas)) {
         continue;
       }
+      double particle_drift_factor = drift_factor;
+      if (context.state.particleSpeciesTag(particle_index) ==
+          static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino)) {
+        // A9 (EXP-N04): lanes hold u = q / (m a), and dx/dt = u / (gamma a).
+        const auto& particles = context.state.particles;
+        particle_drift_factor *= neutrinos::relativisticDriftFactor(
+            particles.velocity_x_peculiar[particle_index] * particles.velocity_x_peculiar[particle_index] +
+                particles.velocity_y_peculiar[particle_index] * particles.velocity_y_peculiar[particle_index] +
+                particles.velocity_z_peculiar[particle_index] * particles.velocity_z_peculiar[particle_index],
+            m_neutrino_light_speed_code);
+      }
       context.state.particles.position_x_comoving[particle_index] +=
-          context.state.particles.velocity_x_peculiar[particle_index] * drift_factor;
+          context.state.particles.velocity_x_peculiar[particle_index] * particle_drift_factor;
       context.state.particles.position_y_comoving[particle_index] +=
-          context.state.particles.velocity_y_peculiar[particle_index] * drift_factor;
+          context.state.particles.velocity_y_peculiar[particle_index] * particle_drift_factor;
       context.state.particles.position_z_comoving[particle_index] +=
-          context.state.particles.velocity_z_peculiar[particle_index] * drift_factor;
+          context.state.particles.velocity_z_peculiar[particle_index] * particle_drift_factor;
 
       if (context.hierarchical_kdk.enabled) {
         // Canonical p=a*u remains fixed under the drift operator.
@@ -110,6 +124,8 @@ class DriftRuntime final {
   }
 
  private:
+  // Code-unit speed of light when the run carries neutrino particles, else 0.
+  double m_neutrino_light_speed_code = 0.0;
   const RuntimeServices& m_services;
   bool m_periodic = false;
   double m_box_size_x = 0.0;
@@ -278,6 +294,10 @@ namespace {
   const double box_size_z =
       core::boxSizeCode(inputs.config)[2];
 
+  const double neutrino_light_speed_code = neutrinos::usesNeutrinoParticles(inputs.config)
+      ? neutrinos::makeNeutrinoParticleModel(inputs.config).lightSpeedCode()
+      : 0.0;
+
   return RuntimeModuleDescriptor{
       .module_id = "drift",
       .schema_version = 1,
@@ -297,14 +317,15 @@ namespace {
               0U, RuntimeTaskPressureClass::kModerate, RuntimeTaskPressureClass::kHigh,
               RuntimeTaskPressureClass::kLow),
       }},
-      .factory = [periodic, box_size_x, box_size_y, box_size_z](
+      .factory = [periodic, box_size_x, box_size_y, box_size_z, neutrino_light_speed_code](
                      const RuntimeModuleFactoryContext& context) {
         auto owner = std::make_shared<DriftRuntime>(
             context.services,
             periodic,
             box_size_x,
             box_size_y,
-            box_size_z);
+            box_size_z,
+            neutrino_light_speed_code);
         RuntimeModuleInstance instance;
         instance.owner_lifetime = owner;
         instance.stage_tasks.push_back(RuntimeStageTaskContribution{

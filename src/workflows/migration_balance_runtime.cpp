@@ -1334,6 +1334,7 @@ void exchangeMigrationControlLanes(
       state.sidecars.size() == 0U &&
       state.particle_sidecar.gravity_softening_comoving.empty() &&
       state.particle_sidecar.has_gravity_softening_override.empty() &&
+      state.particle_sidecar.neutrino_density_contrast.empty() &&
       rebalance.amr_patch_ownership_updates.empty();
 }
 
@@ -3705,6 +3706,9 @@ struct StartupDensityOccupancyGrids {
   }
   if (!state.particle_sidecar.has_gravity_softening_override.empty()) {
     bytes += sizeof(std::uint8_t);
+  }
+  if (!state.particle_sidecar.neutrino_density_contrast.empty()) {
+    bytes += sizeof(double);
   }
   if (species_tag == static_cast<std::uint32_t>(core::ParticleSpecies::kGas)) {
     bytes += sizeof(double) * 8U + sizeof(std::uint64_t) * 2U + sizeof(std::uint32_t);

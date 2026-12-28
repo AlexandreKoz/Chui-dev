@@ -36,7 +36,8 @@ inline constexpr const char* k_bh_engine_module = "chui_bh_engine_v1";
 // writes schema 2. No schema-1 field changes meaning or offset.
 // Schema 3 (order C2) appends the persistent loss ledgers; schema-1 and
 // schema-2 rows are read and zero-extended.
-inline constexpr std::uint32_t k_bh_engine_schema = 3U;
+inline constexpr std::uint32_t k_bh_engine_schema = 4U;
+inline constexpr std::uint32_t k_bh_engine_schema_v3 = 3U;
 inline constexpr std::uint32_t k_bh_engine_schema_v2 = 2U;
 inline constexpr std::uint32_t k_bh_engine_schema_v1 = 1U;
 
@@ -142,6 +143,11 @@ struct BlackHoleEngineRecord {
   double low_accretion_mass_code = 0.0;  // inner mass accreted below 1e-3 mdot_E
   double low_accretion_time_code = 0.0;  // proper time spent there while accreting
   double held_inflow_mass_code = 0.0;    // inflow refused for lack of disk angular momentum (stayed in disk)
+  // ---------------------------------------------------- schema 4 (order C6)
+  // Elements and metals of the gas converted into the hole at seeding. They
+  // never enter the disk, the wind or the feedback budgets.
+  std::array<double, k_chemical_element_count> captured_element_mass_code{};
+  double captured_metal_mass_code = 0.0;
 
   [[nodiscard]] double pendingEjectaMassCode() const noexcept { return pending_wind_mass_code; }
   [[nodiscard]] double dynamicalMassCode() const noexcept {
@@ -156,6 +162,8 @@ inline constexpr std::size_t k_bh_engine_record_v1_bytes = offsetof(BlackHoleEng
 
 inline constexpr std::size_t k_bh_engine_record_v2_bytes =
     offsetof(BlackHoleEngineRecord, radiated_angular_momentum_code);
+inline constexpr std::size_t k_bh_engine_record_v3_bytes =
+    offsetof(BlackHoleEngineRecord, captured_element_mass_code);
 
 // Refuses invalid persistent input: non-finite values, non-positive horizon
 // mass, negative reservoirs, or |a| > 1 beyond rounding when (G, c) are given.

@@ -249,7 +249,8 @@ void testConfigAdmission() {
   std::string early = cosmologicalDeck("", "[neutrinos]\nmethod = background_only\n");
   early.replace(early.find("a_begin = 0.02"), 14, "a_begin = 1e-05");
   CHUI_REQUIRE(rejects(early, "matter-radiation equality"));
-  CHUI_REQUIRE(rejects(cosmologicalDeck("", "[neutrinos]\nmethod = delta_f\n"), "FAIL_CLOSED"));
+  // delta-f is implemented (A9); it is admitted only with an explicit step limit.
+  CHUI_REQUIRE(rejects(cosmologicalDeck("", "[neutrinos]\nmethod = delta_f\n"), "particle_max_drift_cells"));
   CHUI_REQUIRE(rejects(cosmologicalDeck("", "[neutrinos]\nmethod = transfer_ratio\n"), "requires neutrinos.table_paths"));
 }
 

@@ -900,6 +900,12 @@ streaming verifier expects v26 for magnetized payloads.
   inflow held for lack of disk angular momentum. Schema-1 and schema-2 rows load with these fields zero (losses before
   the upgrade are not reconstructed). Writers emit schema 3 only, so older builds refuse the block. The restart format
   number is unchanged.
+* `chui_bh_engine_v1` **schema 4** (order C6) appends the captured composition (per-element and total-metal mass a
+  seed took from the gas). Schema 1-3 rows load with it zero. Writers emit schema 4 only, so older builds refuse the
+  block. The restart format number is unchanged.
+* Reproducibility (order C6): seeding, dynamical friction and mergers of `reference_v1` do not depend on the rank
+  count. One-rank friction results differ from earlier builds only when black holes share background particles or
+  distances tie exactly.
 * Reproducibility (order C2): `reference_v1` disk, spin and merger trajectories with `kerr_thin_disk` differ from
   earlier builds because the old disk angular momentum drain was not conservative. `legacy_host_cell` is unchanged.
 * Restart with a changed RT spectral definition fails (hash mismatch at the
@@ -991,3 +997,13 @@ streaming verifier expects v26 for magnetized payloads.
 * Restart schema numbers (v27, v28) are unchanged. The science-output radiation group stays at version 1 and does
   not carry the remainder.
 * The AMR patch migration wire is version 9: it carries the remainder of a migrating patch.
+
+## Neutrino particles (order A9)
+
+No restart schema number changes.
+
+* `/state/species_count_by_species` has six values when neutrino particles exist and five otherwise, so other
+  checkpoints keep their bytes and payload hash. Both lengths load; older readers refuse the six-value form.
+* `/state/particle_sidecar/neutrino_density_contrast` (`float64`) is written only for `delta_f`, and is part of
+  the payload hash when present.
+* Thermal momenta and mass eigenstates are not stored: they are functions of (`particle_seed`, particle ID).

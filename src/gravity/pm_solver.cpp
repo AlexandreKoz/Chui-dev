@@ -2558,7 +2558,8 @@ class PmSolver::Impl {
       PlanResources& plan,
       const BoxLengths& lengths,
       const PmSolveOptions& options,
-      const PmGridShape& shape) {
+      const PmGridShape& shape,
+      double mean_density) {
     const bool rebuilt = ensureSpectralAxisMetadata(plan, lengths, options, shape);
     auto fourier = fourierGrid();
     if (fourier.size() != plan.allocated_local_complex_cells ||
@@ -2609,6 +2610,36 @@ class PmSolver::Impl {
             });
       }
       hook->finalizeObservation(bin_power, bin_modes);
+      if (hook->needsSpectrum()) {
+        bin_power.assign(hook->binCount(), 0.0);
+        bin_modes.assign(hook->binCount(), 0.0);
+        // delta_k = rho_k / (N^3 rho_bar); P = V |delta_k|^2 / W^2.
+        const double norm = mean_density > 0.0
+            ? lengths.lx * lengths.ly * lengths.lz /
+                  std::pow(static_cast<double>(shape.cellCount()) * mean_density, 2)
+            : 0.0;
+        const int window_exponent = assignmentWindowExponent(options.assignment_scheme);
+        const auto axis_window = [window_exponent](double k, double length, std::size_t n) {
+          return std::pow(sinc(0.5 * k * length / static_cast<double>(n)), static_cast<double>(window_exponent));
+        };
+        const std::size_t nz_complex = shape.nz / 2U + 1U;
+        const bool nz_even = (shape.nz % 2U) == 0U;
+        forEachLogicalSpectralModeSerial(
+            plan, shape,
+            [&](std::size_t index, std::size_t, std::size_t, std::size_t iz, double kx, double ky, double kz) {
+              const double k2 = kx * kx + ky * ky + kz * kz;
+              if (k2 == 0.0) return;
+              const std::size_t bin = hook->binIndex(std::sqrt(k2));
+              if (bin == PmSpectralSourceHook::k_no_bin) return;
+              const double window = axis_window(kx, lengths.lx, shape.nx) * axis_window(ky, lengths.ly, shape.ny) *
+                  axis_window(kz, lengths.lz, shape.nz);
+              const double multiplicity = (iz == 0U || (nz_even && iz == nz_complex - 1U)) ? 1.0 : 2.0;
+              bin_power[bin] += multiplicity * norm * std::norm(fourier[index]) /
+                  std::max(window * window, 1.0e-12);
+              bin_modes[bin] += multiplicity;
+            });
+        hook->recordSpectrum(bin_power, bin_modes);
+      }
     }
     forEachLogicalSpectralMode(
         plan, shape,
@@ -3635,6 +3666,12 @@ void PmGridStorage::commitForceHaloCacheRefresh(
   const std::size_t expected_values = core::checkedSizeMultiply(
       halo_depth_x, plane_size,
       "PM force halo cache commit value count");
+  // A rank without mesh planes exchanges nothing and reports depth 0, although
+  // the lanes were sized for the requested depth: publish no cache.
+  if (halo_depth_x == 0U) {
+    clearForceHaloCache();
+    return;
+  }
   const auto require_extent = [&](const std::vector<double>& values) {
     if (values.size() != expected_values) {
       throw std::invalid_argument(
@@ -3647,7 +3684,7 @@ void PmGridStorage::commitForceHaloCacheRefresh(
   require_extent(m_force_halo_cache.right_force_x);
   require_extent(m_force_halo_cache.right_force_y);
   require_extent(m_force_halo_cache.right_force_z);
-  if (halo_depth_x == 0U || plane_size == 0U) {
+  if (plane_size == 0U) {
     clearForceHaloCache();
     return;
   }
@@ -3987,7 +4024,7 @@ void PmSolver::assignDensityImpl(
   std::optional<std::size_t> first_non_finite_source_index;
   for (std::size_t p = 0; p < mass.size(); ++p) {
     if (!std::isfinite(pos_x[p]) || !std::isfinite(pos_y[p]) || !std::isfinite(pos_z[p]) ||
-        !std::isfinite(mass[p]) || mass[p] < 0.0) {
+        !std::isfinite(mass[p]) || (mass[p] < 0.0 && !options.allow_signed_mass)) {
       first_non_finite_source_index = p;
       break;
     }
@@ -4005,7 +4042,8 @@ void PmSolver::assignDensityImpl(
     if (!grid.slabLayout().ownsGlobalX(record.global_ix)) {
       throw std::invalid_argument("PmSolver::assignDensity received contribution for non-owned PM slab x-index");
     }
-    if (!std::isfinite(record.mass_contribution) || record.mass_contribution < 0.0) {
+    if (!std::isfinite(record.mass_contribution) ||
+        (record.mass_contribution < 0.0 && !options.allow_signed_mass)) {
       throw std::invalid_argument(
           "PmSolver::assignDensity received a non-finite or negative mass contribution");
     }
@@ -4196,7 +4234,7 @@ void PmSolver::assignDensityImpl(
           record.destination_rank != static_cast<std::uint32_t>(world_rank) ||
           record.exchange_epoch != exchange_epoch ||
           !std::isfinite(record.y_grid) || !std::isfinite(record.z_grid) ||
-          !std::isfinite(record.mass_code) || record.mass_code < 0.0) {
+          !std::isfinite(record.mass_code) || (record.mass_code < 0.0 && !options.allow_signed_mass)) {
         throw std::invalid_argument("PmSolver::assignDensity received invalid bounded density-plane record");
       }
       const PmAxisStencil1d sy = makeAxisStencil(record.y_grid, options.assignment_scheme);
@@ -4722,7 +4760,7 @@ void PmSolver::solvePoissonPeriodicImpl(
   const auto poisson_start = std::chrono::steady_clock::now();
   const BoxLengths lengths = effectiveBoxLengths(options);
   const bool spectral_operator_rebuilt =
-      m_impl->applyDerivedPoissonOperator(plan, lengths, options, m_shape);
+      m_impl->applyDerivedPoissonOperator(plan, lengths, options, m_shape, mean_density);
   if (profile != nullptr && spectral_operator_rebuilt) {
     ++profile->spectral_operator_rebuilds;
   }

@@ -1141,15 +1141,16 @@ class SourceRuntimeImpl final : public SourceRuntime {
         throw std::invalid_argument(
             "physics.bh_enable_seeding=true requires physics.enable_black_hole_agn=true");
       }
-      // CHUI-RT-BH-AGN-REF-v1 (BH01): the reference engine has an explicit,
-      // admitted provider (physics.bh_seed_model=halo_fof_serial, single rank);
-      // the legacy callback still has none and stays fail-closed.
+      // CHUI-RT-BH-AGN-REF-v1 (BH01): the reference engine has explicit,
+      // admitted providers (physics.bh_seed_model=halo_fof, any rank count,
+      // or halo_fof_serial, single rank); the legacy callback still has none
+      // and stays fail-closed.
       if (config.physics.bh_engine.model == core::BhEngineModelConfig::kReferenceV1 &&
-          config.physics.bh_engine.seed_model == core::BhSeedModelConfig::kHaloFofSerial) {
-        if (mpi_context.isEnabled() && mpi_context.worldSize() > 1) {
+          config.physics.bh_engine.seed_model != core::BhSeedModelConfig::kNone) {
+        if (config.physics.bh_engine.seed_model == core::BhSeedModelConfig::kHaloFofSerial &&
+            mpi_context.isEnabled() && mpi_context.worldSize() > 1) {
           throw std::runtime_error(
-              "physics.bh_seed_model=halo_fof_serial is a single-rank provider; distributed BH seeding has no "
-              "bounded authoritative halo provider and remains fail-closed");
+              "physics.bh_seed_model=halo_fof_serial is a single-rank provider; use halo_fof on several ranks");
         }
       } else {
       throw std::runtime_error(
@@ -1258,7 +1259,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
   // Create / restore / check the composition of the configured model, then
   // re-derive the mu/T caches of rows a layout event recreated (pass 20A).
   void ensureGasComposition(core::SimulationState& state) {
-    (void)physics::ensureGasCompositionInitialized(state, m_physics_config);
+    (void)physics::ensureGasCompositionInitialized(state, m_physics_config, m_memory_governor);
     (void)m_composition_cache.rederiveAfterLayoutEvent(state, m_composition_closure,
                                                        temperatureReferenceFactor());
   }
@@ -2690,6 +2691,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     // engine (bridge) replaces the legacy callback; RT-only runs keep the
     // legacy BH path (if enabled) followed by the bridge's RT interval.
     bool rt_bh_agn_gas_mutated = false;
+    bool bridge_seeded_particles_scheduled = false;
     std::vector<std::uint32_t> rt_bh_agn_touched_rows;
     const bool reference_bh_engine = m_rt_bh_agn != nullptr && m_rt_bh_agn->engineEnabled();
     if (m_bh_enabled && !reference_bh_engine) {
@@ -2743,6 +2745,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
       bridge_inputs.thermodynamic_refresh = &bridge_refresh_policy;
       internal::RtBhAgnEpochReport bridge_report = m_rt_bh_agn->executeDiscreteEpoch(context.state, bridge_inputs);
       rt_bh_agn_gas_mutated = bridge_report.gas_mutated;
+      bridge_seeded_particles_scheduled = bridge_report.seeded_particles_scheduled;
       // Pass 03 (E06/E07): the committed AGN adequacy requests live in the
       // persistent chui_agn_refinement_queue_v1 sidecar (published inside
       // the AGN transaction); the regrid planner reads them from the state.
@@ -2765,6 +2768,14 @@ class SourceRuntimeImpl final : public SourceRuntime {
         context.retired_particle_ids->insert(context.retired_particle_ids->end(),
                                              bridge_report.removed_particle_ids.begin(),
                                              bridge_report.removed_particle_ids.end());
+        // The removal renumbered the particle rows, so the step's active set,
+        // taken from the old rows, is replaced by the scheduler's new one.
+        if (context.particle_scheduler != nullptr && context.active_set.particles_from_scheduler) {
+          context.active_set.particle_indices = context.particle_scheduler->activeElements();
+          context.active_set.particles_are_subset =
+              context.active_set.particle_indices.size() != context.state.particles.size();
+          context.active_set.source_particle_index_generation = context.state.particleIndexGeneration();
+        }
       }
     }
     if (black_hole_report.counters.gas_mass_removed_code > 0.0 || rt_bh_agn_gas_mutated) {
@@ -2781,7 +2792,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
             black_hole_report.seeded_particle_ids.begin(),
             black_hole_report.seeded_particle_ids.end());
       }
-      if (context.particle_scheduler != nullptr) {
+      if (context.particle_scheduler != nullptr && !bridge_seeded_particles_scheduled) {
         const std::uint64_t current_tick = context.particle_scheduler->currentTick();
         if (current_tick == std::numeric_limits<std::uint64_t>::max()) {
           throw std::overflow_error("source runtime BH activation tick overflows uint64");
@@ -4452,6 +4463,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
                       {"kinetic_energy_injected_code", std::to_string(l.kinetic_energy_injected_code)},
                       {"thermal_energy_injected_code", std::to_string(l.thermal_energy_injected_code)},
                       {"sgs_energy_injected_code", std::to_string(l.sgs_energy_injected_code)},
+                      {"radiated_energy_code", std::to_string(l.radiated_energy_code)},
                       {"radial_momentum_requested_code", std::to_string(l.radial_momentum_requested_code)},
                       {"radial_momentum_delivered_code", std::to_string(l.radial_momentum_delivered_code)},
                       {"net_vector_momentum_residual_code", std::to_string(l.net_vector_momentum_residual_code)},
