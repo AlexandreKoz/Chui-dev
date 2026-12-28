@@ -102,7 +102,8 @@ void collectively(const parallel::MpiContext* mpi, const char* phase, Fn&& fn) {
 
 }  // namespace
 
-ObservablePipeline::ObservablePipeline(const core::SimulationConfig& config, const parallel::MpiContext* mpi)
+ObservablePipeline::ObservablePipeline(const core::SimulationConfig& config, const parallel::MpiContext* mpi,
+                                       core::MemoryGovernor*)
     : m_mpi(mpi),
       m_config(config),
       m_units(core::makeUnitSystem(config.units.length_unit, config.units.mass_unit, config.units.velocity_unit)),

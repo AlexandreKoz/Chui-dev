@@ -6421,6 +6421,14 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
 };
 }  // namespace
 
+std::uint64_t agnRefinementAdmissionBytes(std::uint64_t request_bytes, std::uint64_t patch_count,
+                                          std::uint64_t cell_count, std::uint64_t) {
+  return 2U * request_bytes +
+      patch_count * (3U * sizeof(physics::AgnRefinementPatch) + sizeof(amr::PatchDescriptor) +
+                     sizeof(int) + sizeof(std::uint64_t)) +
+      cell_count * sizeof(std::uint32_t);
+}
+
 std::unique_ptr<HydroAmrRuntime> makeHydroAmrRuntime(
     const core::SimulationConfig& config,
     const core::ModePolicy& mode_policy,

@@ -228,6 +228,19 @@ std::vector<std::uint64_t> CompositionFluxAccumulator::requiredRemoteDonorIds() 
   return ids;
 }
 
+std::vector<std::uint64_t> CompositionFluxAccumulator::requiredRemoteDonorIds(std::size_t) const {
+  return requiredRemoteDonorIds();
+}
+
+std::uint64_t CompositionFluxAccumulator::remoteDonorListBytes(std::size_t, std::size_t, std::size_t, std::size_t) {
+  return 0U;
+}
+
+core::MemoryReservation CompositionFluxAccumulator::admitRemoteDonorList(
+    std::size_t, std::size_t, std::size_t, std::uint64_t, core::MemoryGovernor*) const {
+  return {};
+}
+
 void CompositionFluxAccumulator::setRemoteDonorFractions(
     std::span<const std::uint64_t> sorted_ids, std::span<const double> fractions_row_major, std::size_t lanes) {
   if (!std::is_sorted(sorted_ids.begin(), sorted_ids.end()) ||

@@ -127,7 +127,11 @@ class ObservablePipeline {
  public:
   // `mpi` (not owned, must outlive the pipeline) is required when the state is
   // one rank's part of a distributed run; null means the state is complete.
-  explicit ObservablePipeline(const core::SimulationConfig& config, const parallel::MpiContext* mpi = nullptr);
+  // The 21 cm collision table is loaded here and admitted from `governor`
+  // (not owned, must outlive the pipeline) before it is read; a refusal on one
+  // rank is raised on all.
+  explicit ObservablePipeline(const core::SimulationConfig& config, const parallel::MpiContext* mpi = nullptr,
+                              core::MemoryGovernor* governor = nullptr);
   [[nodiscard]] bool due(std::uint64_t step) const noexcept;
   // Computes the epoch into a STAGING directory (nothing is visible in the
   // output directory). `governor` may be null only in unit fixtures.
@@ -149,6 +153,7 @@ class ObservablePipeline {
   core::SimulationConfig m_config;
   core::UnitSystem m_units;
   core::LambdaCdmBackground m_background;
+  core::MemoryReservation m_collision_table_reservation;  // outlives the table
   std::unique_ptr<CollisionalCouplingTable> m_collision_table;
   std::optional<std::uint64_t> m_staged_step;
   std::vector<std::string> m_staged_files;  // file names relative to the staging epoch directory

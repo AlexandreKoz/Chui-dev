@@ -271,6 +271,10 @@ std::optional<RestartSetDeclaration> parseRestartSetDeclaration(std::string_view
   return declaration;
 }
 
+std::uint64_t restartSetMetadataBytes(std::uint32_t, std::uint64_t) {
+  return 0U;
+}
+
 void writeRestartSetMarker(
     const std::filesystem::path& marker_path,
     const RestartSetManifest& manifest,
