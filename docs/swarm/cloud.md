@@ -15,7 +15,7 @@ docs/swarm/orders/. Never start from main, because it does not contain the swarm
 
 Coordination:
 - Run phase 0 first, in one thread, from docs/swarm/orders/phase0.md. Start nothing else until I say phase 1 can begin.
-- Then run one order at a time until I ask for more. Never run two orders that share a file.
+- Several orders may run at once. Never run two orders that share a file.
 - Start an order only when the orders it needs are merged into swarm/integration.
 - Show me your plan before starting threads.
 
@@ -25,7 +25,8 @@ Finishing an order:
 - Then start a separate review thread that follows .claude/agents/chui-reviewer.md, changes no code and posts
   ACCEPT or REJECT with evidence. The thread that wrote the code never reviews it.
 - I merge every pull request. Never merge, force-push, enable auto-merge or change CI configuration.
-- After I merge, run the full mpi-hdf5-fftw-debug suite on swarm/integration in a new thread and report regressions.
+- One full mpi-hdf5-fftw-debug run on a trial merge may cover several finished orders. Report regressions.
+- A test registration line in CMakeLists.txt does not count as sharing a file.
 
 Machine: 4 CPUs and 16 GB. Build with -j4 and run one test suite at a time. Run long builds and tests in the
 background and keep checking them. There is no GPU, so report GPU work as blocked.
