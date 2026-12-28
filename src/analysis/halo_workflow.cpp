@@ -408,6 +408,10 @@ bool FofHaloFinder::includeSpecies(core::ParticleSpecies species) const noexcept
       return m_config.include_black_holes;
     case core::ParticleSpecies::kTracer:
       return false;
+    case core::ParticleSpecies::kNeutrino:
+      // Halo centres come from clustered matter; neutrino profiles are measured
+      // around them afterwards.
+      return false;
   }
   return false;
 }

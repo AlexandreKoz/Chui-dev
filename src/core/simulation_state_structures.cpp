@@ -53,6 +53,9 @@ void ParticleSidecar::resize(std::size_t count) {
   if (!gravity_softening_comoving.empty()) {
     gravity_softening_comoving.resize(count);
   }
+  if (!neutrino_density_contrast.empty()) {
+    neutrino_density_contrast.resize(count, 0.0);
+  }
   if (!has_gravity_softening_override.empty()) {
     has_gravity_softening_override.resize(count, 0U);
     if (gravity_softening_comoving.empty()) {
@@ -73,8 +76,13 @@ bool ParticleSidecar::isConsistent() const noexcept {
       (!last_drift_scale_factor.empty() && last_drift_scale_factor.size() != expected) ||
       (!gravity_softening_comoving.empty() && gravity_softening_comoving.size() != expected) ||
       (!has_gravity_softening_override.empty() && has_gravity_softening_override.size() != expected) ||
-      (!has_gravity_softening_override.empty() && gravity_softening_comoving.empty())) {
+      (!has_gravity_softening_override.empty() && gravity_softening_comoving.empty()) ||
+      (!neutrino_density_contrast.empty() && neutrino_density_contrast.size() != expected)) {
     return false;
+  }
+  for (const double delta : neutrino_density_contrast) {
+    // 1 + delta multiplies a phase-space density, so it must stay positive.
+    if (!std::isfinite(delta) || !(delta > -1.0)) return false;
   }
   if (last_drift_time_code.size() != last_drift_scale_factor.size()) return false;
   for (std::size_t i = 0; i < last_drift_time_code.size(); ++i) {

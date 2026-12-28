@@ -196,6 +196,7 @@ void accountParticleSidecar(MemoryReportBuilder& builder, const ParticleSidecar&
   addOwned(builder, MemorySubsystem::kSidecars, MemoryLifetime::kPersistent, "particle_sidecar.last_drift_time_code", sidecar.last_drift_time_code);
   addOwned(builder, MemorySubsystem::kSidecars, MemoryLifetime::kPersistent, "particle_sidecar.last_drift_scale_factor", sidecar.last_drift_scale_factor);
   addOwned(builder, MemorySubsystem::kSidecars, MemoryLifetime::kPersistent, "particle_sidecar.gravity_softening_comoving", sidecar.gravity_softening_comoving);
+  addOwned(builder, MemorySubsystem::kSidecars, MemoryLifetime::kPersistent, "particle_sidecar.neutrino_density_contrast", sidecar.neutrino_density_contrast);
   addOwned(builder, MemorySubsystem::kSidecars, MemoryLifetime::kPersistent, "particle_sidecar.has_gravity_softening_override", sidecar.has_gravity_softening_override);
 }
 

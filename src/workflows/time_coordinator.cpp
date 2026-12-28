@@ -1,3 +1,4 @@
+#include "cosmosim/neutrinos/neutrino_particles.hpp"
 #include "cosmosim/workflows/time_coordinator.hpp"
 #include "cosmosim/core/stage_transaction.hpp"
 
@@ -1336,6 +1337,43 @@ void TimeCoordinator::runRungZeroSegment(
       if (mhd_dt < local_physical_dt) {
         local_physical_dt = mhd_dt;
         m_last_timestep_limiter.criterion = "mhd_fast_magnetosonic_or_nonideal";
+      }
+    }
+    if (neutrinos::usesNeutrinoParticles(config)) {
+      // A9 (EXP-N04): neutrinos.particle_max_drift_cells bounds the rank-global
+      // rms neutrino move in PM cells. Collective; ranks without rows contribute zero.
+      const double c_code = neutrinos::makeNeutrinoParticleModel(config).lightSpeedCode();
+      const auto world_rank = static_cast<std::uint32_t>(m_services.mpi_context.worldRank());
+      double speed_sq_sum = 0.0;
+      std::uint64_t count = 0U;
+      for (std::size_t row = 0; row < state.particles.size(); ++row) {
+        if (state.particleSpeciesTag(row) != static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino) ||
+            state.particleOwningRank(row) != world_rank) {
+          continue;
+        }
+        const double ux = state.particles.velocity_x_peculiar[row];
+        const double uy = state.particles.velocity_y_peculiar[row];
+        const double uz = state.particles.velocity_z_peculiar[row];
+        const double u_sq = ux * ux + uy * uy + uz * uz;
+        const double factor = neutrinos::relativisticDriftFactor(u_sq, c_code);
+        speed_sq_sum += u_sq * factor * factor;
+        ++count;
+      }
+      speed_sq_sum = m_services.mpi_context.allreduceSumDouble(speed_sq_sum);
+      const std::uint64_t global_count = m_services.mpi_context.allreduceSumUint64(count);
+      if (global_count > 0U) {
+        const std::array<double, 3> box = core::boxSizeCode(config);
+        const double cell = std::min({box[0] / config.numerics.treepm_pm_grid_nx,
+                                      box[1] / config.numerics.treepm_pm_grid_ny,
+                                      box[2] / config.numerics.treepm_pm_grid_nz});
+        const double neutrino_dt = neutrinos::neutrinoDriftStepLimit(
+            std::sqrt(speed_sq_sum / static_cast<double>(global_count)),
+            cosmology_background != nullptr ? integrator_state.current_scale_factor : 1.0,
+            cell, config.extended.neutrinos.particle_max_drift_cells);
+        if (neutrino_dt < local_physical_dt) {
+          local_physical_dt = neutrino_dt;
+          m_last_timestep_limiter.criterion = "neutrino_particle_max_drift_cells";
+        }
       }
     }
     double accepted_dt = m_services.mpi_context.allreduceMinDouble(local_physical_dt);

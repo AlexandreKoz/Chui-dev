@@ -3,20 +3,29 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "cosmosim/analysis/diagnostics.hpp"
+#include "cosmosim/analysis/halo_workflow.hpp"
 #include "cosmosim/analysis/zoom_contamination.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/core/simulation_mode.hpp"
 #include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/core/units.hpp"
+#include "cosmosim/neutrinos/neutrino_particles.hpp"
+#include "cosmosim/neutrinos/species_power_spectrum.hpp"
 #include "cosmosim/observables/lightcone_product.hpp"
 #include "cosmosim/observables/observable_pipeline.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
@@ -92,6 +101,138 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
     m_services.profiler.counters().addCount("runtime.audited_stage_count");
     m_stage_sequence->push_back(
         std::string(core::integrationStageName(context.stage)));
+  }
+
+  // A9 (EXP-N05-b): neutrino density profiles around the friends-of-friends
+  // haloes of the clustered matter. Collective; rank zero writes one CSV.
+  void reportNeutrinoHaloProfiles(const core::StepContext& context, std::uint64_t step, double scale_factor) {
+    const core::SimulationState& state = context.state;
+    const parallel::MpiContext& mpi = m_services.mpi_context;
+    const auto rank = static_cast<std::uint32_t>(mpi.worldRank());
+    const neutrinos::NeutrinoParticleModel model = neutrinos::makeNeutrinoParticleModel(m_config);
+    const bool delta_f = m_config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF;
+    const double light_speed = model.lightSpeedCode();
+
+    std::vector<double> x, y, z, vx, vy, vz, mass;
+    std::vector<std::uint32_t> tags;
+    std::vector<std::uint64_t> ids;
+    std::vector<std::array<double, 3>> nu_positions;
+    std::vector<double> nu_masses;
+    std::exception_ptr preparation_failure;
+    try {
+      for (std::size_t i = 0; i < state.particles.size(); ++i) {
+        if (state.particleOwningRank(i) != rank) continue;
+        const std::uint32_t tag = state.particleSpeciesTag(i);
+        const std::array<double, 3> u{state.particles.velocity_x_peculiar[i], state.particles.velocity_y_peculiar[i],
+                                      state.particles.velocity_z_peculiar[i]};
+        if (tag == static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino)) {
+          const std::uint64_t id = state.particle_sidecar.particle_id[i];
+          const double u_squared = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+          double gravitating = state.particles.mass_code[i] * neutrinos::relativisticGamma(u_squared, light_speed);
+          if (delta_f) {
+            gravitating *= model.weight(id, u_squared, scale_factor,
+                                        state.particle_sidecar.neutrino_density_contrast.at(i));
+          }
+          nu_positions.push_back({state.particles.position_x_comoving[i], state.particles.position_y_comoving[i],
+                                  state.particles.position_z_comoving[i]});
+          nu_masses.push_back(gravitating);
+          continue;
+        }
+        x.push_back(state.particles.position_x_comoving[i]);
+        y.push_back(state.particles.position_y_comoving[i]);
+        z.push_back(state.particles.position_z_comoving[i]);
+        vx.push_back(u[0]);
+        vy.push_back(u[1]);
+        vz.push_back(u[2]);
+        mass.push_back(state.particles.mass_code[i]);
+        tags.push_back(tag);
+        ids.push_back(state.particle_sidecar.particle_id[i]);
+      }
+    } catch (...) { preparation_failure = std::current_exception(); }
+    FailureCoordinator(m_services).rethrowCollectiveFailure(preparation_failure, "neutrino halo profile inputs");
+
+    analysis::HaloParticleView view;
+    view.position_x_comoving = x;
+    view.position_y_comoving = y;
+    view.position_z_comoving = z;
+    view.velocity_x_peculiar = vx;
+    view.velocity_y_peculiar = vy;
+    view.velocity_z_peculiar = vz;
+    view.mass_code = mass;
+    view.species_tag = tags;
+    view.particle_id = ids;
+    view.normalized_config_hash = state.metadata.normalized_config_hash;
+    analysis::FofConfig fof;
+    fof.linking_length_factor_mean_interparticle = m_config.analysis.halo_fof_linking_length_factor;
+    fof.min_group_size = static_cast<std::uint64_t>(std::max(m_config.analysis.halo_fof_min_group_size, 1));
+    fof.include_gas = m_config.analysis.halo_include_gas;
+    fof.include_stars = m_config.analysis.halo_include_stars;
+    fof.include_black_holes = m_config.analysis.halo_include_black_holes;
+    const analysis::DistributedHaloCatalogResult found = analysis::FofHaloFinder(fof).buildDistributedCatalogFromView(
+        view, m_config, mpi, step, scale_factor);
+
+    // Root owns the catalogue; every rank needs the identifiers and centres.
+    std::vector<std::uint8_t> packed;
+    if (found.has_global_catalog) {
+      for (const analysis::HaloCatalogEntry& halo : found.root_catalog.halos) {
+        std::array<std::uint8_t, sizeof(std::uint64_t) + 3U * sizeof(double)> row{};
+        std::memcpy(row.data(), &halo.halo_id, sizeof(std::uint64_t));
+        std::memcpy(row.data() + sizeof(std::uint64_t), halo.center_of_mass_comov.data(), 3U * sizeof(double));
+        packed.insert(packed.end(), row.begin(), row.end());
+      }
+    }
+    packed = mpi.broadcastBytesFromRoot(packed, found.root_rank);
+    constexpr std::size_t k_row = sizeof(std::uint64_t) + 3U * sizeof(double);
+    std::vector<std::uint64_t> halo_ids(packed.size() / k_row);
+    std::vector<std::array<double, 3>> centres(halo_ids.size());
+    for (std::size_t h = 0; h < halo_ids.size(); ++h) {
+      std::memcpy(&halo_ids[h], packed.data() + h * k_row, sizeof(std::uint64_t));
+      std::memcpy(centres[h].data(), packed.data() + h * k_row + sizeof(std::uint64_t), 3U * sizeof(double));
+    }
+
+    const auto& nu = m_config.extended.neutrinos;
+    const std::vector<double> edges = neutrinos::logarithmicShellEdges(
+        core::comovingMpcToCode(m_config, nu.profile_r_min_mpc_comoving),
+        core::comovingMpcToCode(m_config, nu.profile_r_max_mpc_comoving), nu.profile_bins);
+    const std::array<double, 3> box = core::boxSizeCode(m_config);
+    std::vector<neutrinos::NeutrinoShellSums> sums(centres.size() * edges.size());
+    std::vector<double> flat(sums.size() * 3U, 0.0);
+    std::exception_ptr accumulation_failure;
+    try {
+      neutrinos::accumulateHaloShells(centres, nu_positions, nu_masses, box, edges, sums);
+      for (std::size_t i = 0; i < sums.size(); ++i) {
+        flat[3U * i] = sums[i].count;
+        flat[3U * i + 1U] = sums[i].mass;
+        flat[3U * i + 2U] = sums[i].mass_sq;
+      }
+    } catch (...) { accumulation_failure = std::current_exception(); }
+    FailureCoordinator(m_services).rethrowCollectiveFailure(accumulation_failure, "neutrino halo profile shells");
+    if (mpi.isEnabled() && mpi.worldSize() > 1 && !flat.empty()) mpi.allreduceSumDoublesInPlace(flat);
+
+    std::exception_ptr publication_failure;
+    if (mpi.isRoot()) {
+      try {
+        for (std::size_t i = 0; i < sums.size(); ++i) sums[i] = {flat[3U * i], flat[3U * i + 1U], flat[3U * i + 2U]};
+        const core::LambdaCdmBackground background(core::cosmologyBackgroundConfigFromSimulation(m_config));
+        const core::UnitSystem units = core::makeUnitSystem(
+            m_config.units.length_unit, m_config.units.mass_unit, m_config.units.velocity_unit);
+        // Comoving energy-mass density, matching the gamma m carried by each marker.
+        const double mean_density = background.totalMassiveNeutrinoDensityParameter(scale_factor) *
+            scale_factor * scale_factor * scale_factor * background.criticalDensity0Si() *
+            units.length_si_per_code * units.length_si_per_code * units.length_si_per_code / units.mass_si_per_code;
+        const std::filesystem::path directory =
+            std::filesystem::path(m_config.output.output_directory) / m_config.output.run_name / "diagnostics";
+        std::filesystem::create_directories(directory);
+        std::ostringstream name;
+        name << "neutrino_halo_profile_step" << std::setw(8) << std::setfill('0') << step << ".csv";
+        std::ofstream out(directory / name.str(), std::ios::trunc);
+        out << neutrinos::formatHaloProfileCsv(halo_ids, edges, sums, mean_density, delta_f,
+                                               box[0] / m_config.numerics.treepm_pm_grid_nx, scale_factor);
+        out.close();
+        if (!out) throw std::runtime_error("cannot write " + (directory / name.str()).string());
+      } catch (...) { publication_failure = std::current_exception(); }
+    }
+    FailureCoordinator(m_services).rethrowCollectiveFailure(publication_failure, "neutrino halo profile publication");
   }
 
   // G3.4: operational zoom-contamination report at the run-health cadence
@@ -229,6 +370,10 @@ class AnalysisRuntimeImpl final : public AnalysisRuntime {
     if (!std::isfinite(scale_factor) || scale_factor <= 0.0) {
       throw std::runtime_error(
           "analysis completed-state scale factor must be finite and positive");
+    }
+    if (neutrinos::usesNeutrinoParticles(m_config) && m_config.extended.neutrinos.profile_bins != 0U &&
+        step % static_cast<std::uint64_t>(m_config.analysis.science_light_interval_steps) == 0) {
+      reportNeutrinoHaloProfiles(context, step, scale_factor);
     }
     const auto run = [&](analysis::DiagnosticClass diagnostic_class,
                          core::MemoryReservation* reservation = nullptr) {

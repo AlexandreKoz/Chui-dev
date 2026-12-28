@@ -176,6 +176,15 @@ namespace cosmosim::workflows::internal {
             std::to_string(particle_id));
       }
     }
+    if (!expected.particle_sidecar.neutrino_density_contrast.empty() &&
+        species == core::ParticleSpecies::kNeutrino &&
+        (restored.state.particle_sidecar.neutrino_density_contrast.empty() ||
+         !snapshotScalarEquivalent(
+             expected.particle_sidecar.neutrino_density_contrast[expected_i],
+             restored.state.particle_sidecar.neutrino_density_contrast[restored_i]))) {
+      return fail("snapshot delta-f density contrast mismatch for particle_id=" +
+                  std::to_string(particle_id));
+    }
     if (expected_has_softening &&
         !snapshotScalarEquivalent(
             expected.particle_sidecar.gravity_softening_comoving[expected_i],

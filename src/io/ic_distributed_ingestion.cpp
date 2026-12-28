@@ -414,6 +414,10 @@ void appendManifestLists(IcManifest& destination, IcManifest&& source) {
       mapConfiguredPolicy(config.mode.ic_part_type3_policy, 3U),
       IcSpeciesPolicy::kStar,
       IcSpeciesPolicy::kBlackHole};
+  if ((config.extended.neutrinos.method == core::NeutrinoMethodConfig::kParticles ||
+      config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF)) {
+    species_policy[2] = IcSpeciesPolicy::kNeutrino;
+  }
   if (options.manifest != nullptr) {
     species_policy = options.manifest->species_policy;
   }
@@ -1114,7 +1118,7 @@ IcReadResult readDistributedGadgetArepoHdf5Ic(
                     injectIcTestFault(mpi_context, "deserialization");
                     ParticleRecord record =
                         internal::deserializeIcRecord(inbound_bytes, offset);
-                    if (record.species >= 5U) {
+                    if (!core::isValidParticleSpeciesTag(record.species)) {
                       throw std::runtime_error(
                           "distributed IC wire record has invalid species");
                     }
@@ -1131,6 +1135,9 @@ IcReadResult readDistributedGadgetArepoHdf5Ic(
                     } else if (record.species == static_cast<std::uint32_t>(
                                                      core::ParticleSpecies::kTracer)) {
                       policy = IcSpeciesPolicy::kTracer;
+                    } else if (record.species == static_cast<std::uint32_t>(
+                                                     core::ParticleSpecies::kNeutrino)) {
+                      policy = IcSpeciesPolicy::kNeutrino;
                     }
                     validateRecordScientificState(
                         record, policy, routing.box_size,

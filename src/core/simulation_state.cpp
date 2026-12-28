@@ -695,6 +695,7 @@ void reorderParticles(
   reorderOptionalParentLane(state.particle_sidecar.last_drift_scale_factor, new_to_old_index);
   reorderOptionalParentLane(state.particle_sidecar.gravity_softening_comoving, new_to_old_index);
   reorderOptionalParentLane(state.particle_sidecar.has_gravity_softening_override, new_to_old_index);
+  reorderOptionalParentLane(state.particle_sidecar.neutrino_density_contrast, new_to_old_index);
 
   syncStarSidecarRows(state.star_particles, reorder_map.old_to_new_index, sync_policy.star_particles);
   syncBlackHoleSidecarRows(state.black_holes, reorder_map.old_to_new_index, sync_policy.black_holes);

@@ -31,6 +31,7 @@
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/neutrinos/neutrino_linear_response.hpp"
+#include "cosmosim/neutrinos/neutrino_particles.hpp"
 #include "cosmosim/core/openmp_runtime.hpp"
 #include "cosmosim/workflows/runtime_module_registry.hpp"
 #include "cosmosim/core/time_scheduler.hpp"
@@ -470,6 +471,9 @@ class GravityRuntimeImpl final : public GravityRuntime {
       std::filesystem::path zoom_region_path = {})
       : m_services(services),
         m_config(config),
+        m_neutrino_light_speed_code(neutrinos::usesNeutrinoParticles(config)
+                ? neutrinos::makeNeutrinoParticleModel(config).lightSpeedCode()
+                : 0.0),
         m_mode_policy(mode_policy),
         m_pm_update_cadence_steps(static_cast<std::uint64_t>(config.numerics.treepm_update_cadence_steps)),
         m_pm_grid_shape(gravity::PmGridShape{
@@ -3249,14 +3253,24 @@ class GravityRuntimeImpl final : public GravityRuntime {
     throw std::invalid_argument("Hubble drag factor requested outside KDK kick stage");
   }
 
-  static void applyPeculiarVelocityKick(
+  void applyPeculiarVelocityKick(
       core::SimulationState& state,
       std::uint32_t particle_index,
       double accel_x_code,
       double accel_y_code,
       double accel_z_code,
       double kick_factor_code,
-      double hubble_drag_factor) {
+      double hubble_drag_factor) const {
+    if (m_neutrino_light_speed_code > 0.0 &&
+        state.particleSpeciesTag(particle_index) ==
+            static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino)) {
+      // A9 (EXP-N04): du/dt + H u = gamma (1 + v^2/c^2) A / a^2 for u = q / (m a).
+      const double ux = state.particles.velocity_x_peculiar[particle_index];
+      const double uy = state.particles.velocity_y_peculiar[particle_index];
+      const double uz = state.particles.velocity_z_peculiar[particle_index];
+      kick_factor_code *=
+          neutrinos::relativisticKickFactor(ux * ux + uy * uy + uz * uz, m_neutrino_light_speed_code);
+    }
     state.particles.velocity_x_peculiar[particle_index] =
         hubble_drag_factor * state.particles.velocity_x_peculiar[particle_index] + kick_factor_code * accel_x_code;
     state.particles.velocity_y_peculiar[particle_index] =
@@ -4287,6 +4301,8 @@ class GravityRuntimeImpl final : public GravityRuntime {
 
   const RuntimeServices& m_services;
   const core::SimulationConfig& m_config;
+  // Code-unit speed of light when the run carries neutrino particles, else 0.
+  double m_neutrino_light_speed_code = 0.0;
   const core::ModePolicy& m_mode_policy;
   parallel::DistributedExecutionTopology m_runtime_topology{};
   std::uint64_t m_pm_update_cadence_steps = 1;
