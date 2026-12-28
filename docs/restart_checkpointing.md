@@ -997,3 +997,13 @@ streaming verifier expects v26 for magnetized payloads.
 * Restart schema numbers (v27, v28) are unchanged. The science-output radiation group stays at version 1 and does
   not carry the remainder.
 * The AMR patch migration wire is version 9: it carries the remainder of a migrating patch.
+
+## Neutrino particles (order A9)
+
+No restart schema number changes.
+
+* `/state/species_count_by_species` has six values when neutrino particles exist and five otherwise, so other
+  checkpoints keep their bytes and payload hash. Both lengths load; older readers refuse the six-value form.
+* `/state/particle_sidecar/neutrino_density_contrast` (`float64`) is written only for `delta_f`, and is part of
+  the payload hash when present.
+* Thermal momenta and mass eigenstates are not stored: they are functions of (`particle_seed`, particle ID).
