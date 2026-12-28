@@ -1272,7 +1272,7 @@ its inputs as a folder product, listed as one `member` of the observables manife
 
 Requires a cosmological comoving run, `integrator_time_variable` `scale_factor` or `log_scale_factor`,
 `physics.thermochemistry_backend` `fixed_hybrid` or `fixed_detailed` (the backends that store species),
-`numerics.hierarchical_max_rung = 0`, `mhd.enabled = false`, and gas leaf patches that tile the whole box.
+`numerics.hierarchical_max_rung = 0`, and gas leaf patches that tile the whole box.
 A run never deletes the lightcone of an earlier one: rerunning into the same directory is refused (see the
 resume rules in `output_schema.md`). The maps are Compton-y, electron optical depth, kSZ and dispersion measure.
 There is no full-sky
