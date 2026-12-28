@@ -452,7 +452,7 @@ Stellar evolution + AGN:
 - `stellar_evolution_table_path`, `stellar_evolution_hubble_time_years`
 - `enable_black_hole_agn`
 - `bh_seed_halo_mass_threshold_code`, `bh_seed_mass_code`, `bh_seed_max_per_cell`
-- `bh_seed_model` (`none`, `halo_fof_serial` for one rank, or `halo_fof` for any rank count; seeding requires `bh_engine_model = reference_v1` and `bh_seed_cadence_steps >= 1`)
+- `bh_seed_model` (`none`, `halo_fof_serial` for one rank, or `halo_fof` for any rank count; seeding requires `bh_enable_seeding = true` (default `false`), `bh_engine_model = reference_v1` and `bh_seed_cadence_steps >= 1`)
 - `bh_alpha_bondi`, `bh_use_eddington_cap`, `bh_epsilon_r`, `bh_epsilon_f`
 - `bh_feedback_coupling_efficiency`, `bh_duty_cycle_active_edd_ratio_threshold`
 - `bh_proton_mass_si`, `bh_thomson_cross_section_si`, `bh_newton_g_si`, `bh_speed_of_light_si`
