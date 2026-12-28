@@ -1073,6 +1073,19 @@ void testPmRejectsInvalidEnumsNegativeMassAndOverflow() {
   assert(threw);
 }
 
+// The slab split gives whole ceil(nx / ranks) blocks, so some rank counts leave a
+// rank without planes. Its halo exchange reports depth 0, and committing that
+// must publish no cache instead of throwing.
+void testEmptySlabCommitsNoForceHaloCache() {
+  const cosmosim::gravity::PmGridShape shape{16, 4, 4};
+  const auto layout = cosmosim::parallel::makePmSlabLayout(16, 4, 4, 5, 4);
+  assert(layout.local_nx() == 0U);
+  cosmosim::gravity::PmGridStorage grid(shape, layout);
+  grid.beginForceHaloCacheRefresh(1U);
+  grid.commitForceHaloCacheRefresh(0U, -1, -1, 1U);
+  assert(!grid.hasForceHaloCache());
+}
+
 }  // namespace
 
 int main() {
@@ -1081,6 +1094,7 @@ int main() {
 #endif
 
   testCicMassConservation();
+  testEmptySlabCommitsNoForceHaloCache();
   testTscMassConservationAndPeriodicWrap();
   testPoissonAnalyticMode();
   testEvenGridNyquistFirstDerivativeContract();
