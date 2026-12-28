@@ -251,6 +251,65 @@ void testInteriorCurlOnNonCubicCells() {
   }
 }
 
+// MHD-F1: a solenoidal linear field (uniform current) is reproduced on every
+// fine face, including the parent's edge cells, so no current appears at patch
+// edges. Regrid prolongs each parent from its own faces only.
+void testLinearFieldUpToPatchEdges() {
+  for (const std::array<std::size_t, 3> cells :
+       {std::array<std::size_t, 3>{4, 6, 8}, std::array<std::size_t, 3>{2, 4, 2}}) {
+    const MhdPatchGeometry g = patch(cells, {0.1, 0.37, 1.9}, {0.2, -0.4, 1.0});
+    // B = (0.3 + 0.7 y - 0.2 z, -0.1 + 0.4 z + 0.9 x, 0.2 - 0.6 x + 0.5 y).
+    const auto fill = [](MhdFaceFluxStorage& faces) {
+      const MhdPatchGeometry& p = faces.geometry();
+      const std::array<double, 3> d{p.dx_comoving, p.dy_comoving, p.dz_comoving};
+      const std::array<double, 3> o{p.origin_x_comoving, p.origin_y_comoving, p.origin_z_comoving};
+      const std::array<std::size_t, 3> n{p.nx, p.ny, p.nz};
+      for (std::size_t axis = 0; axis < 3U; ++axis) {
+        std::span<double> lane = axis == 0U ? faces.fluxX()
+                                            : (axis == 1U ? faces.fluxY() : faces.fluxZ());
+        std::array<std::size_t, 3> extent = n;
+        ++extent[axis];
+        for (std::size_t k = 0; k < extent[2]; ++k) {
+          for (std::size_t j = 0; j < extent[1]; ++j) {
+            for (std::size_t i = 0; i < extent[0]; ++i) {
+              const std::array<std::size_t, 3> c{i, j, k};
+              std::array<double, 3> x{};
+              for (std::size_t a = 0; a < 3U; ++a) {
+                x[a] = o[a] + (static_cast<double>(c[a]) + (a == axis ? 0.0 : 0.5)) * d[a];
+              }
+              const std::array<double, 3> b{0.3 + 0.7 * x[1] - 0.2 * x[2],
+                                            -0.1 + 0.4 * x[2] + 0.9 * x[0],
+                                            0.2 - 0.6 * x[0] + 0.5 * x[1]};
+              lane[i + extent[0] * (j + extent[1] * k)] =
+                  b[axis] * d[(axis + 1U) % 3U] * d[(axis + 2U) % 3U];
+            }
+          }
+        }
+      }
+    };
+    MhdFaceFluxStorage parent(g);
+    fill(parent);
+    std::array<MhdFaceFluxStorage, 8> children{};
+    CHUI_REQUIRE(MhdAmrSynchronizer::prolongFaceFluxesConstrained(
+                     g, parent.fluxX(), parent.fluxY(), parent.fluxZ(), MhdProlongationConstraints{},
+                     children, k_tolerance)
+                     .ok);
+    for (const MhdFaceFluxStorage& child : children) {
+      MhdFaceFluxStorage exact(child.geometry());
+      fill(exact);
+      for (std::size_t i = 0; i < child.fluxX().size(); ++i) {
+        CHUI_REQUIRE(std::abs(child.fluxX()[i] - exact.fluxX()[i]) <= 1.0e-12);
+      }
+      for (std::size_t i = 0; i < child.fluxY().size(); ++i) {
+        CHUI_REQUIRE(std::abs(child.fluxY()[i] - exact.fluxY()[i]) <= 1.0e-12);
+      }
+      for (std::size_t i = 0; i < child.fluxZ().size(); ++i) {
+        CHUI_REQUIRE(std::abs(child.fluxZ()[i] - exact.fluxZ()[i]) <= 1.0e-12);
+      }
+    }
+  }
+}
+
 void testNonFiniteRejected() {
   const MhdPatchGeometry g = patch({2, 2, 2}, {1.0, 1.0, 1.0}, {0.0, 0.0, 0.0});
   MhdFaceFluxStorage faces = solenoidal(g);
@@ -283,6 +342,7 @@ int main() {
   testSimultaneousNeighboursAgree();
   testAnisotropicCells();
   testInteriorCurlOnNonCubicCells();
+  testLinearFieldUpToPatchEdges();
   testNonFiniteRejected();
   return 0;
 }
