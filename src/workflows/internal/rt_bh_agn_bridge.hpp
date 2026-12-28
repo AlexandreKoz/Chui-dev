@@ -29,6 +29,7 @@
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/physics/agn/agn_injection.hpp"
+#include "cosmosim/physics/radiation_background.hpp"
 #include "cosmosim/physics/black_hole/bh_engine.hpp"
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/physics/black_hole/bh_seed_provider.hpp"
@@ -124,6 +125,16 @@ class RtBhAgnSourceBridge {
     m_governor = governor;
     if (m_radiation.has_value()) m_radiation->setMemoryGovernor(governor);
   }
+  // Order C5: what the joint radiation solve needs from the chemistry
+  // configuration: the run's UV background table (null: none), whether it is
+  // self-shielded, and T_CMB(z=0) for Compton exchange (0 in non-cosmological
+  // runs).
+  void setJointChemistryEnvironment(std::shared_ptr<const physics::UvBackgroundTable> uv_background,
+                                    bool self_shielding, double compton_t_cmb0_k) {
+    m_uv_background = std::move(uv_background);
+    m_uv_self_shielding = self_shielding;
+    if (m_radiation.has_value()) m_radiation->setComptonCmbTemperature(compton_t_cmb0_k);
+  }
   [[nodiscard]] RtBhAgnEpochReport executeDiscreteEpoch(core::SimulationState& state, const RtBhAgnEpochInputs& in);
   // Pass 02 (A12/R09): source-based pre-run/phase estimate of the RT peak on
   // this rank: canonical moments (if not yet allocated) + the interval
@@ -157,6 +168,8 @@ class RtBhAgnSourceBridge {
   // A01-10: canonical RT state and deposit admission.
   core::MemoryGovernor* m_governor = nullptr;
   std::vector<double> m_agn_group_fractions;
+  std::shared_ptr<const physics::UvBackgroundTable> m_uv_background;
+  bool m_uv_self_shielding = false;
   // CHUI-EXT-PHYS-REF-v1 F02 stellar luminosity provider (null when disabled).
   std::unique_ptr<radiation::StellarLuminosityTable> m_stellar_table;
   std::unique_ptr<core::LambdaCdmBackground> m_background;

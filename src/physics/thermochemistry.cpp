@@ -628,7 +628,7 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
     }
   }
   x[w_index] = 1.0;
-  if (network && !radiation_owns && x[idx(S::kHI)] > 0.0 && totalElectronDensity(input, n_begin) == 0.0) {
+  if (network && x[idx(S::kHI)] > 0.0 && totalElectronDensity(input, n_begin) == 0.0) {
     // Exactly electron-free gas is a spurious fixed point: every collisional
     // ionization channel of the network is proportional to n_e, so neutral
     // initial conditions could never ionize at any temperature. Seed a trace

@@ -289,6 +289,8 @@ class RadiationRuntime {
   // Terminates on a candidate that is not ready or not current.
   static void publishInterval(core::SimulationState& state, RadiationIntervalCandidate& candidate) noexcept;
   void setMemoryGovernor(core::MemoryGovernor* governor) noexcept { m_settings.governor = governor; }
+  // Joint mode: T_CMB(z=0) for Compton exchange, 0 in non-cosmological runs.
+  void setComptonCmbTemperature(double t_cmb0_k) noexcept { m_settings.compton_t_cmb0_k = t_cmb0_k; }
 
  private:
   RadiationRuntimeSettings m_settings;

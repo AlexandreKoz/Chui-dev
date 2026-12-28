@@ -309,14 +309,18 @@ struct JointSystem {
     out.residual[0] = x[0] * (1.0 + ion[0]) - b[0] - rec[0] * hii;
     out.residual[1] = x[1] * (1.0 + ion[1]) - b[1] - rec[1] * x[2];
     out.residual[2] = x[2] * (1.0 + ion[2] + rec[1]) - b[2] - ion[1] * x[1] - rec[2] * heiii;
-    // The tolerance is relative to the absorbers. In a stiff cell the terms of
-    // an equation are many orders larger than the absorbers and their double
-    // precision round-off exceeds that; the limit is never below it.
+    // The tolerance is relative to the smaller of the populations an equation
+    // connects (and never above the absorbers'): a change that is small next
+    // to the neutrals can be all of a trace ionization, which collisions then
+    // multiply over many substeps. In a stiff cell the terms of an equation are
+    // many orders larger and their double precision round-off exceeds that; the
+    // limit is never below it.
     constexpr double round_off = 64.0 * std::numeric_limits<double>::epsilon();
-    const double target = relative_tolerance * (b[0] + b[1] + b[2]);
-    out.limit[0] = std::max(target, round_off * (b[0] + x[0] * (1.0 + ion[0]) + rec[0] * n_h));
-    out.limit[1] = std::max(target, round_off * (b[1] + x[1] * (1.0 + ion[1]) + rec[1] * n_he));
-    out.limit[2] = std::max(target, round_off * (b[2] + x[2] * (1.0 + ion[2] + rec[1]) + ion[1] * x[1] +
+    const double absorbers = b[0] + b[1] + b[2];
+    auto target = [&](double p, double q) { return relative_tolerance * std::min({p, q, absorbers}); };
+    out.limit[0] = std::max(target(x[0], hii), round_off * (b[0] + x[0] * (1.0 + ion[0]) + rec[0] * n_h));
+    out.limit[1] = std::max(target(x[1], x[2]), round_off * (b[1] + x[1] * (1.0 + ion[1]) + rec[1] * n_he));
+    out.limit[2] = std::max(target(x[2], x[1] + heiii), round_off * (b[2] + x[2] * (1.0 + ion[2] + rec[1]) + ion[1] * x[1] +
                                                  rec[2] * n_he));
     return std::isfinite(out.fixed[0] + out.fixed[1] + out.fixed[2]) &&
         std::isfinite(out.residual[0] + out.residual[1] + out.residual[2]);

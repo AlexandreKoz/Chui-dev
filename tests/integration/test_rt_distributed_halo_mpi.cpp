@@ -49,6 +49,7 @@
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/physics/star_formation.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
 #include "workflows/internal/rt_bh_agn_bridge.hpp"
@@ -273,6 +274,120 @@ void testAgnRegridWithEmptyRank(int rank, int size) {
     std::cout << "AGN regrid np=" << size << ": " << report.global_cell_count << " gas cells\n";
   }
   require(report.global_cell_count == 8U, "AGN refinement with an empty rank", rank);
+}
+
+// Order C5: a production run with rt_opacity_model=photoionization. Static hot
+// neutral gas (n_H ~ 1 cm^-3, 1e5 K) in one 4^3 patch ionizes by collisions;
+// only the joint radiation solve may change H and He, and a resumed run must
+// match a direct one.
+void testIonizingWorkflow(int rank, int size) {
+#if COSMOSIM_ENABLE_HDF5
+  constexpr std::uint32_t n = 4U;
+  constexpr double L = 0.004;
+  constexpr double rho = 3.25e7;  // msun / kpc^3
+  const std::string text =
+      "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
+      "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
+      "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
+      "[cosmology]\nbox_size_x = 0.004\nbox_size_y = 0.004\nbox_size_z = 0.004\n\n"
+      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 8.0e-6\nmax_global_steps = 8\n"
+      "hierarchical_max_rung = 0\ntreepm_pm_grid = 8\ntreepm_enable_window_deconvolution = false\n"
+      "treepm_allow_diagnostic_naive_dft = true\ngravity_softening = 0.00001 kpc\n\n[physics]\n"
+      "enable_cooling = true\nthermochemistry_backend = fixed_hybrid\nmetal_species_mode = core_elements\nuv_background_model = none\n"
+      "thermochemistry_allow_unqualified_rates = true\nrt_enabled = true\nrt_opacity_model = photoionization\n"
+      "rt_spectrum_upper_edge_ev = 100\nrt_source_shape = blackbody_reference\n"
+      "rt_allow_reference_models = true\nrt_boundary = periodic\n\n[output]\n"
+      "run_name = c5_np" + std::to_string(size) + "\nsnapshot_layout = sharded\noutput_directory = integration_outputs\n"
+      "output_stem = snapshot\nrestart_stem = restart\nsnapshot_interval_steps = 0\n"
+      "snapshot_interval_time_code = 2.0e-6\nwrite_restarts = true\n\n[parallel]\nmpi_ranks_expected = " +
+      std::to_string(size) +
+      "\nomp_threads = 1\ngpu_devices = 0\ndeterministic_reduction = true\n"
+      "decomposition_runtime_rebalance_enabled = false\n";
+
+  core::SimulationState state;  // replicated: the startup partition takes each rank's share
+  {
+    const std::size_t cells = n * n * n;
+    state.resizeParticles(cells);
+    state.resizeCells(cells);
+    state.resizePatches(1);
+    const double dx = L / n;
+    state.patches.patch_id[0] = 9101U;
+    state.patches.first_cell[0] = 0U;
+    state.patches.cell_count[0] = static_cast<std::uint32_t>(cells);
+    state.patches.extent_x_comoving[0] = state.patches.extent_y_comoving[0] = state.patches.extent_z_comoving[0] = L;
+    state.patches.cell_dim_x[0] = state.patches.cell_dim_y[0] = state.patches.cell_dim_z[0] = n;
+    std::vector<core::GasCellIdentityRecord> identities;
+    for (std::uint32_t i = 0; i < cells; ++i) {
+      const std::array<double, 3> x{(i % n + 0.5) * dx, (i / n % n + 0.5) * dx, (i / (n * n) + 0.5) * dx};
+      state.particles.position_x_comoving[i] = state.cells.center_x_comoving[i] = x[0];
+      state.particles.position_y_comoving[i] = state.cells.center_y_comoving[i] = x[1];
+      state.particles.position_z_comoving[i] = state.cells.center_z_comoving[i] = x[2];
+      state.particles.mass_code[i] = state.cells.mass_code[i] = rho * dx * dx * dx;
+      state.particle_sidecar.particle_id[i] = state.particle_sidecar.sfc_key[i] = 9201U + i;
+      state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(core::ParticleSpecies::kGas);
+      state.cells.patch_index[i] = 0U;
+      state.gas_cells.gas_cell_id[i] = 9301U + i;
+      state.gas_cells.parent_particle_id[i] = 9201U + i;
+      state.gas_cells.density_code[i] = rho;
+      state.gas_cells.internal_energy_code[i] = 2.0e3;
+      state.gas_cells.pressure_code[i] = rho * 2.0e3 * 2.0 / 3.0;
+      state.gas_cells.temperature_code[i] = 1.0e5;
+      state.gas_cells.sound_speed_code[i] = 47.0;
+      identities.push_back({.gas_cell_id = 9301U + i, .parent_particle_id = 9201U + i, .owning_patch_id = 9101U,
+                            .local_cell_row = i});
+    }
+    state.species.count_by_species.fill(0);
+    state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)] = cells;
+    state.rebuildSpeciesIndex();
+    state.replaceGasCellIdentityRecords(identities);
+  }
+
+  const auto frozen = core::loadFrozenConfigFromString(text, "c5_workflow");
+  cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
+  const std::filesystem::path root = "integration_outputs/c5_np" + std::to_string(size);
+  if (rank == 0) std::filesystem::remove_all(root);
+#if COSMOSIM_ENABLE_MPI
+  MPI_Barrier(MPI_COMM_WORLD);
+#endif
+  cosmosim::workflows::ReferenceWorkflowOptions direct_options;
+  direct_options.dt_time_code = 1.0e-6;
+  direct_options.initial_state_override = &state;
+  direct_options.max_steps_override = 8U;
+  const auto direct = runner.run(root / "direct", direct_options);
+  cosmosim::workflows::ReferenceWorkflowOptions first_options = direct_options;
+  first_options.max_steps_override = 4U;
+  const auto first = runner.run(root / "first", first_options);
+  require(!first.restart_path.empty(), "c5: a checkpoint was written", rank);
+  if (first.restart_path.empty()) return;
+  const cosmosim::io::RestartReadResult checkpoint = cosmosim::io::readRestartCheckpointHdf5(first.restart_path);
+  cosmosim::workflows::ReferenceWorkflowOptions resume_options;
+  resume_options.dt_time_code = 1.0e-6;
+  resume_options.restart_state_override = &checkpoint;
+  resume_options.max_steps_override = 4U;
+  const auto resumed = runner.run(root / "resumed", resume_options);
+  require(direct.final_state_digest == resumed.final_state_digest, "c5: resumed state digest", rank);
+  const auto& gas = checkpoint.state;
+  require(gas.radiation.group_count == 3U || gas.cells.size() == 0U, "c5: radiation state is in the checkpoint", rank);
+  if (gas.cells.size() > 0U) {
+    const auto layout = cosmosim::physics::CompositionLayout::make(
+        cosmosim::physics::compositionLayoutRequestFromConfig(frozen.config.physics));
+    core::SimulationState restored = checkpoint.state;
+    cosmosim::physics::restoreGasCompositionFromModuleSidecar(restored, layout);
+    auto lane = [&](cosmosim::physics::ChemicalSpecies sp) {
+      return restored.gas_composition.value(layout.speciesLane(static_cast<std::size_t>(sp)), 0U);
+    };
+    using Sp = cosmosim::physics::ChemicalSpecies;
+    const double x_hii = lane(Sp::kHII) / (lane(Sp::kHI) + lane(Sp::kHII));
+    std::cout << "c5 workflow np=" << size << " rank " << rank << ": x_HII " << x_hii << " at the checkpoint\n";
+    // The gas cannot fully ionize: its thermal energy pays for the ionizations
+    // and the line cooling. An independent 0D integration of the same hydrogen
+    // and helium rates with 2e5 s steps gives x_HII = 0.405 after 1.23e11 s.
+    require(std::abs(x_hii - 0.405) < 0.01, "c5: hot gas ionized through the joint solve", rank);
+  }
+#else
+  (void)rank;
+  (void)size;
+#endif
 }
 
 // Order C6: black hole seeding, dynamical friction and mergers give the same
@@ -783,6 +898,7 @@ int main(int argc, char** argv) {
     const int rank = mpi.worldRank();
     const int size = std::max(1, mpi.worldSize());
     testAgnRegridWithEmptyRank(rank, size);
+    testIonizingWorkflow(rank, size);
     c6::test(mpi, rank, size);
     c6::testWorkflowRestart(rank, size);
     const std::vector<Leaf> all = tiling();
