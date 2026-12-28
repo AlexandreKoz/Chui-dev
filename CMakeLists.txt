@@ -2061,6 +2061,18 @@ if(COSMOSIM_ENABLE_TESTS)
           LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
       endforeach()
     endforeach()
+    # A15: one ParticleIDs set across ranks, at snapshot write and at resume.
+    add_executable(test_integration_snapshot_identity_mpi tests/integration/test_snapshot_identity_mpi.cpp)
+    target_link_libraries(test_integration_snapshot_identity_mpi PRIVATE cosmosim_all)
+    foreach(chui_identity_np IN ITEMS 1 2 4)
+      set(chui_identity_test integration_snapshot_identity_mpi_np${chui_identity_np})
+      add_test(
+        NAME ${chui_identity_test}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_identity_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_snapshot_identity_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(${chui_identity_test} PROPERTIES
+        LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 600)
+    endforeach()
     # B3 (MHD-21B): table coefficients with gas composition on several ranks.
     # The one-rank run writes the reference that the 2- and 4-rank runs compare.
     add_executable(test_integration_mhd_composition_chemistry_mpi

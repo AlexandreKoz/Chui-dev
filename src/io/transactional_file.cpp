@@ -9,6 +9,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <system_error>
 #include <utility>
 
@@ -43,6 +44,7 @@ std::atomic<std::uint64_t> g_temp_counter{0};
 }
 
 PublicationTestHook g_publication_test_hook;
+DirectorySyncTestHook g_directory_sync_test_hook;
 
 void reachPublicationPoint(PublicationPoint point, const std::filesystem::path& output_path) {
 #if COSMOSIM_ENABLE_TESTS
@@ -73,17 +75,33 @@ void setPublicationTestHook(PublicationTestHook hook) {
   g_publication_test_hook = std::move(hook);
 }
 
+void setDirectorySyncTestHook(DirectorySyncTestHook hook) {
+  g_directory_sync_test_hook = std::move(hook);
+}
+
 void ensureParentDirectory(const std::filesystem::path& output_path) {
   const std::filesystem::path parent = output_path.parent_path();
   if (parent.empty()) {
     return;
   }
+  // A new directory survives a power loss only once the directory that holds
+  // its entry is synced, so note which ones are missing before creating them.
+  std::vector<std::filesystem::path> missing;
   std::error_code error;
-  std::filesystem::create_directories(parent, error);
+  for (std::filesystem::path current = parent;
+       !current.empty() && !std::filesystem::exists(current, error) && !error;
+       current = current.parent_path()) {
+    missing.push_back(current);
+    if (current == current.parent_path()) break;
+  }
+  if (!error) std::filesystem::create_directories(parent, error);
   if (error) {
     throw std::runtime_error(
         "failed to create output parent directory " + parent.string() +
         ": " + error.message());
+  }
+  for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+    syncDirectoryForDurability(effectiveParent(*it));
   }
 }
 
@@ -201,6 +219,11 @@ void syncDirectoryForDurability(const std::filesystem::path& directory) {
         "failed to close directory after fsync " + target.string() + ": " +
         std::strerror(errno));
   }
+#if COSMOSIM_ENABLE_TESTS
+  if (g_directory_sync_test_hook) {
+    g_directory_sync_test_hook(target);
+  }
+#endif
 #endif
 }
 
