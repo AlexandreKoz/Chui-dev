@@ -288,6 +288,15 @@ class HierarchicalTimeBinScheduler {
 
   void reset(std::uint32_t element_count, std::uint8_t initial_bin, std::uint64_t start_tick = 0);
   void appendElements(std::uint32_t new_element_count, std::uint8_t initial_bin, std::uint64_t first_activation_tick);
+  // Order C6: replace this scheduler with a staged copy of it. Cannot fail.
+  // When the active set is unchanged its storage is kept, because an open
+  // step context holds a span into it.
+  void publishStaged(HierarchicalTimeBinScheduler&& staged) noexcept {
+    std::vector<std::uint32_t> held = std::move(m_active_elements);
+    *this = std::move(staged);
+    if (held == m_active_elements) m_active_elements.swap(held);
+    refreshOwnedCapacityHighWater();
+  }
   // The elements were renumbered as a whole (an AMR regrid replaced the dense
   // gas-cell rows). max_bin 0 only: every element is on rung 0, so no
   // per-element history has to follow. Keeps the current tick and an open

@@ -1471,7 +1471,7 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     });
     // Publication: nothing below allocates or fails.
     if (staged.particles.has_value()) state.publishParticleMigration(std::move(*staged.particles));
-    if (staged.scheduler.has_value()) *ctx.particle_scheduler = std::move(*staged.scheduler);
+    if (staged.scheduler.has_value()) ctx.particle_scheduler->publishStaged(std::move(*staged.scheduler));
     for (const std::uint64_t id : staged.removed) report.removed_particle_ids.push_back(id);
     report.mergers += staged.mergers;
     report.nr_remnants += staged.nr_remnants;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -95,6 +96,9 @@ PreparedHaloSeeding prepareHaloSeeding(core::SimulationState& state, std::span<c
   const std::vector<std::uint64_t> ids = registry.precommit(state, keys);
   out.lease.reset(&registry);
 
+  std::vector<std::uint64_t> new_ids;
+  core::ParticleMigrationCommit commit;
+  std::optional<BlackHoleEngineStore> staged_store;
   collectiveStage(exchange, "bh.seed.stage", [&] {
     if (ids.size() != unique.size()) throw std::runtime_error("applyHaloSeeding: ID precommit returned a wrong count");
     if (unique.empty()) return;
@@ -105,9 +109,8 @@ PreparedHaloSeeding prepareHaloSeeding(core::SimulationState& state, std::span<c
     const bool composition = state.gas_composition.enabled();
     std::optional<CompositionLayout> layout;
     if (composition) layout = CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
-    BlackHoleEngineStore store(state);
+    BlackHoleEngineStore& store = staged_store.emplace(state);
     out.gas.emplace(TransactionFloors{par.mass_floor_code, 0.0});
-    core::ParticleMigrationCommit commit;
     commit.world_rank = static_cast<int>(exchange.worldRank());
     commit.preserve_gas_cell_state = true;
     commit.inbound_records.reserve(unique.size());
@@ -205,11 +208,23 @@ PreparedHaloSeeding prepareHaloSeeding(core::SimulationState& state, std::span<c
     if (!out.gas->prepare(state) || !out.gas->validate() || !out.gas->authorize(true)) {
       throw std::runtime_error("applyHaloSeeding: seed conversion rejected: " + out.gas->report().failure);
     }
-    // Capacity and memory admission for the growth, before the new tables.
-    registry.preparePopulationGrowth(state, unique.size(), core::ParticleSpecies::kBlackHole);
-    std::vector<std::uint64_t> new_ids(ids.begin(), ids.end());
+    new_ids.assign(ids.begin(), ids.end());
     std::sort(new_ids.begin(), new_ids.end());
-    commit.replaced_module_blocks.push_back(store.buildBlock(state, new_ids));
+    commit.replaced_module_blocks.push_back(staged_store->buildBlock(state, new_ids));
+  });
+
+  // Capacity and memory admission for the growth, before the new tables. It is
+  // collective on the workflow registry, so every rank calls it, also with no
+  // seed; a failure is voted on in the next stage.
+  std::exception_ptr growth_failure;
+  try {
+    registry.preparePopulationGrowth(state, unique.size(), core::ParticleSpecies::kBlackHole);
+  } catch (...) {
+    growth_failure = std::current_exception();
+  }
+  collectiveStage(exchange, "bh.seed.publish_prepare", [&] {
+    if (growth_failure) std::rethrow_exception(growth_failure);
+    if (unique.empty()) return;
     out.particles.emplace(state.prepareParticleMigration(commit));
     if (scheduler != nullptr) {
       if (scheduler->currentTick() == std::numeric_limits<std::uint64_t>::max()) {
@@ -229,7 +244,7 @@ void publishHaloSeeding(core::SimulationState& state, PreparedHaloSeeding& prepa
     // Sized and authorized in prepare(): the commit does not allocate.
     prepared.report.touched_gas_rows = prepared.gas->commit(state);
     state.notifyParticleMassMutation();
-    if (scheduler != nullptr && prepared.scheduler.has_value()) *scheduler = std::move(*prepared.scheduler);
+    if (scheduler != nullptr && prepared.scheduler.has_value()) scheduler->publishStaged(std::move(*prepared.scheduler));
     prepared.particles.reset();
   }
   // The gravity-source generation is advanced once, collectively, by the
