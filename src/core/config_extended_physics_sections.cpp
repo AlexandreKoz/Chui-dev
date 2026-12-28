@@ -368,8 +368,6 @@ void validateExtendedPhysicsSectionsAfterNeutrinos(const SimulationConfig& confi
                    "and no electron density is substituted");
     requireSection(config.numerics.hierarchical_max_rung == 0,
                    "lightcone records gas runs, which require numerics.hierarchical_max_rung=0");
-    requireSection(!config.mhd.enabled,
-                   "lightcone is not admitted with mhd.enabled=true (not tested with magnetized composition transport)");
     requireSection(lc.pixels_per_side >= 1U && lc.pixels_per_side <= 4096U,
                    "lightcone.pixels_per_side must lie in [1, 4096]");
     requireSection(lc.field_of_view_deg > 0.0 && lc.field_of_view_deg <= 120.0,

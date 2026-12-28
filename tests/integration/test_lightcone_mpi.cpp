@@ -6,7 +6,9 @@
 // n c/H0 (2/3)(a0^-3/2 - 1), n the comoving electron density.
 // Workflow cases run the production reference workflow with [lightcone]: every
 // accepted step records one shell, a rejected and retried step records once,
-// and a restarted run reproduces the maps of an unbroken one.
+// and a restarted run reproduces the maps of an unbroken one. The same holds
+// with MHD. Resume cases: shells set aside by an interrupted older resume come
+// back, and a finished summary is checked against its maps.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -449,6 +451,121 @@ void recorderCases(const par::MpiContext& mpi, const fs::path& base) {
     require(refused(config, dir, 3U, "SHA-256"), "a damaged shell is refused");
   }
 
+  // 4b. Resume an interrupted run from an older checkpoint, stop after one step
+  //     (what an output overwrite guard does), then resume from the newest
+  //     checkpoint: the shells set aside come back without a manual copy.
+  {
+    const Layout layout{size, false, false};
+    const fs::path unbroken = base / "unbroken";  // written by case 4
+    const auto attempt = [&](const std::string& name, auto&& body) {
+      try {
+        body();
+      } catch (const std::exception& error) {
+        require(false, name + ": " + error.what());
+      }
+    };
+    static core::MemoryGovernor governor;
+    const auto interrupt = [&](const fs::path& dir, std::size_t recorded, std::size_t older) {
+      obs::LightconeRecorder first(config, &mpi);  // no finalize: the run was stopped
+      first.begin(dir, stateAt(0U, evolving(steps[0]), layout, rank), 0U, steps[0], &governor);
+      for (std::size_t s = 1U; s <= recorded; ++s) {
+        first.record(stateAt(s, evolving(steps[s]), layout, rank), s, steps[s - 1U], steps[s], &governor);
+      }
+      obs::LightconeRecorder again(config, &mpi);
+      again.begin(dir, stateAt(older, evolving(steps[older]), layout, rank), older, steps[older], &governor);
+      again.record(stateAt(older + 1U, evolving(steps[older + 1U]), layout, rank), older + 1U, steps[older],
+                   steps[older + 1U], &governor);
+    };
+
+    const fs::path mid = base / "recover_mid";
+    attempt("resume from the newest checkpoint", [&] {
+      interrupt(mid, 3U, 1U);
+      obs::LightconeRecorder newest(config, &mpi);
+      record(newest, mid, steps, evolving, layout, rank, 3U, steps.size() - 1U);
+      if (rank == 0) {
+        require(newest.shells().size() == steps.size() - 1U, "one shell per step after the recovery");
+        compareMaps(unbroken, mid, 1.0e-13, "recovered against unbroken");
+      }
+    });
+
+    // The same with a checkpoint at the observer: no step is left to record.
+    const fs::path end = base / "recover_end";
+    attempt("resume from the final checkpoint", [&] {
+      interrupt(end, steps.size() - 1U, 2U);
+      obs::LightconeRecorder newest(config, &mpi);
+      record(newest, end, steps, evolving, layout, rank, steps.size() - 1U, steps.size() - 1U);
+      if (rank == 0) compareMaps(unbroken, end, 1.0e-13, "recovered at the observer against unbroken");
+    });
+
+    // A set-aside shell that was damaged is never brought back.
+    const fs::path bad = base / "recover_damaged";
+    attempt("set up the damaged case", [&] { interrupt(bad, 3U, 1U); });
+    if (rank == 0) {
+      std::ofstream(bad / "lightcone_lightcone_superseded" / "step1_1" / "lightcone_lightcone_shells" /
+                        "shell_step3.fits",
+                    std::ios::app)
+          << 'x';
+    }
+    (void)mpi.allreduceSumUint64(0U);
+    bool refused = false;
+    try {
+      obs::LightconeRecorder newest(config, &mpi);
+      newest.begin(bad, stateAt(3U, evolving(steps[3]), layout, rank), 3U, steps[3]);
+    } catch (const std::exception& error) {
+      refused = std::string(error.what()).find("do not cover") != std::string::npos;
+    }
+    require(refused, "a damaged set-aside shell does not fill the gap");
+
+    // 4c. A finished summary is checked against its maps.
+    const fs::path dir = base / "unbroken";
+    const std::size_t last = steps.size() - 1U;
+    const auto resumeAtEnd = [&] {
+      obs::LightconeRecorder recorder(config, &mpi);
+      record(recorder, dir, steps, evolving, layout, rank, last, last);
+      (void)mpi.allreduceSumUint64(0U);
+    };
+    const auto before = lightconeFiles(dir);
+    const std::string tau_name = "lightcone_lightcone_tau_e.fits";
+    const std::string y_name = "lightcone_lightcone_compton_y.fits";
+    const std::string summary_name = "lightcone_lightcone_summary.txt";
+    if (rank == 0) {
+      std::fstream tau(dir / tau_name, std::ios::in | std::ios::out | std::ios::binary);
+      tau.seekp(2880);
+      tau.put('\x7f');
+    }
+    if (rank == 0) fs::remove(dir / y_name);
+    (void)mpi.allreduceSumUint64(0U);
+    attempt("resume a finished run with damaged maps", resumeAtEnd);
+    if (rank == 0) {
+      auto after = lightconeFiles(dir);
+      require(after[tau_name] == before.at(tau_name), "an altered map is rebuilt from the shells");
+      require(after[y_name] == before.at(y_name), "a missing map is rebuilt from the shells");
+      require(after.count("lightcone_lightcone_superseded/step5_1/" + tau_name) == 1U,
+              "the altered map is kept aside");
+    }
+    // A summary written before map checksums existed: accepted as it is while
+    // the maps are complete, rebuilt when one is missing.
+    if (rank == 0) {
+      std::ifstream in(dir / summary_name);
+      std::string text;
+      std::string line;
+      while (std::getline(in, line)) {
+        if (line.rfind("map = ", 0) == 0) continue;
+        if (line == "schema = chui_lightcone_summary_v2") line = "schema = chui_lightcone_summary_v1";
+        text += line + '\n';
+      }
+      std::ofstream(dir / summary_name, std::ios::trunc) << text;
+    }
+    (void)mpi.allreduceSumUint64(0U);
+    const auto legacy = lightconeFiles(dir);
+    attempt("resume a finished version 1 lightcone", resumeAtEnd);
+    require(rank != 0 || lightconeFiles(dir) == legacy, "a complete version 1 lightcone is left unchanged");
+    if (rank == 0) fs::remove(dir / y_name);
+    (void)mpi.allreduceSumUint64(0U);
+    attempt("resume a version 1 lightcone with a missing map", resumeAtEnd);
+    require(rank != 0 || lightconeFiles(dir)[y_name] == before.at(y_name), "version 1: a missing map is rebuilt");
+  }
+
   // 5. A refused memory reservation stops every rank before anything is written.
   {
     bool stopped = false;
@@ -489,7 +606,7 @@ void recorderCases(const par::MpiContext& mpi, const fs::path& base) {
 constexpr double k_a_begin = 0.5;
 constexpr double k_a_end = 0.502;
 
-std::string deck(const std::string& name, int world_size, int retries) {
+std::string deck(const std::string& name, int world_size, int retries, const std::string& extra = "") {
   std::ostringstream s;
   s << "schema_version = 1\n\n"
        "[units]\nlength_unit = mpc\nmass_unit = msun\nvelocity_unit = km_s\ncoordinate_frame = comoving\n\n"
@@ -504,6 +621,7 @@ std::string deck(const std::string& name, int world_size, int retries) {
        "[physics]\nenable_cooling = true\nenable_star_formation = false\nenable_feedback = false\n"
        "enable_stellar_evolution = false\nmetal_species_mode = core_elements\nuv_background_model = none\n"
        "thermochemistry_allow_unqualified_rates = true\nthermochemistry_backend = fixed_hybrid\n\n"
+    << extra <<
        "[lightcone]\nenabled = true\npixels_per_side = " << k_pixels
     << "\nfield_of_view_deg = 30\naxis_theta_deg = 40\naxis_phi_deg = 15\nmax_redshift = 3\n\n[output]\n";
   if (world_size > 1) s << cosmosim::test_support::k_multirank_snapshot_layout;
@@ -545,6 +663,52 @@ core::SimulationState workflowState(int world_size) {
       state.cells.center_x_comoving[row] = origin[0] + (c % n + 0.5) * dx;
       state.cells.center_y_comoving[row] = origin[1] + ((c / n) % n + 0.5) * dx;
       state.cells.center_z_comoving[row] = origin[2] + (c / (n * n) + 0.5) * dx;
+      const double rho = 6.0e9 * (1.0 + 0.05 * std::sin(0.8 * state.cells.center_x_comoving[row]));
+      state.cells.mass_code[row] = rho * dx * dx * dx;
+      state.cells.patch_index[row] = p;
+      state.gas_cells.gas_cell_id[row] = 20000U + row;
+      state.gas_cells.density_code[row] = rho;
+      state.gas_cells.velocity_x_peculiar[row] = 5.0;
+      state.gas_cells.velocity_y_peculiar[row] = -3.0;
+      state.gas_cells.internal_energy_code[row] = 150.0;
+      state.gas_cells.pressure_code[row] = (2.0 / 3.0) * rho * 150.0;
+      state.gas_cells.temperature_code[row] = 7.0e3;
+      state.gas_cells.sound_speed_code[row] = 12.9;
+      ids.push_back({.gas_cell_id = 20000U + row, .parent_particle_id = std::nullopt,
+                     .owning_patch_id = 9101U + p, .local_cell_row = row});
+    }
+  }
+  state.replaceGasCellIdentityRecords(std::move(ids));
+  return state;
+}
+
+// The same box as two slabs of 8 x 16 x 16 cubic cells: patches small enough
+// for this test do not fit the MHD bytes-per-active-cell limit. The second slab
+// belongs to rank 1; further ranks start without any patch.
+core::SimulationState slabState(int world_size) {
+  constexpr std::uint32_t nx = 8U;
+  constexpr std::uint32_t n = 16U;
+  constexpr std::uint32_t cells = nx * n * n;
+  constexpr double dx = 0.5;
+  core::SimulationState state;
+  state.resizeCells(2U * cells);
+  state.resizePatches(2U);
+  std::vector<core::GasCellIdentityRecord> ids;
+  for (std::uint32_t p = 0; p < 2U; ++p) {
+    state.patches.patch_id[p] = 9101U + p;
+    state.patches.first_cell[p] = p * cells;
+    state.patches.cell_count[p] = cells;
+    state.patches.owning_rank[p] = world_size > 1 ? p : 0U;
+    state.patches.origin_x_comoving[p] = dx * nx * p;
+    state.patches.extent_x_comoving[p] = dx * nx;
+    state.patches.extent_y_comoving[p] = state.patches.extent_z_comoving[p] = dx * n;
+    state.patches.cell_dim_x[p] = nx;
+    state.patches.cell_dim_y[p] = state.patches.cell_dim_z[p] = n;
+    for (std::uint32_t c = 0; c < cells; ++c) {
+      const std::uint32_t row = p * cells + c;
+      state.cells.center_x_comoving[row] = dx * nx * p + (c % nx + 0.5) * dx;
+      state.cells.center_y_comoving[row] = ((c / nx) % n + 0.5) * dx;
+      state.cells.center_z_comoving[row] = (c / (nx * n) + 0.5) * dx;
       const double rho = 6.0e9 * (1.0 + 0.05 * std::sin(0.8 * state.cells.center_x_comoving[row]));
       state.cells.mass_code[row] = rho * dx * dx * dx;
       state.cells.patch_index[row] = p;
@@ -679,6 +843,87 @@ void workflowCases(const par::MpiContext& mpi, const fs::path& base) {
   }
 }
 
+// A uniform seed field along x, comoving.
+std::string mhdSections(double b_x) {
+  std::ostringstream s;
+  s << "[mhd]\nenabled = true\nreconstruction = plm_mc\n\n[mhd_performance]\nactive_batch_target_patches = 1\n\n"
+       "[mhd_io]\ninitial_field_seed = uniform\ninitial_field_uniform_b_x_comoving = "
+    << b_x << "\n\n";
+  return s.str();
+}
+
+// The lightcone with an MHD run: the recorder only reads, records each accepted
+// step once, restarts, and its gas temperature holds no magnetic energy.
+void mhdWorkflowCases(const par::MpiContext& mpi, const fs::path& base) {
+  const int size = std::max(1, mpi.worldSize());
+  const core::SimulationState initial = slabState(size);
+  const std::string mhd = mhdSections(1.0e-6);
+  const auto frozen = core::loadFrozenConfigFromString(deck("run", size, 1, mhd), "lightcone_mhd");
+  require(frozen.config.mhd.enabled, "the deck enables MHD");
+  const double dt = 0.25 * (frozen.config.numerics.t_code_end - frozen.config.numerics.t_code_begin);
+  const wf::ReferenceWorkflowRunner runner(frozen);
+  const auto options = [&](const core::SimulationState& state) {
+    return wf::ReferenceWorkflowOptions{.dt_time_code = dt, .write_outputs = true, .initial_state_override = &state};
+  };
+
+  const auto whole = runner.run(base / "whole", options(initial));
+  const fs::path whole_dir = base / "whole" / "run";
+  std::string plain_deck = deck("run", size, 1, mhd);
+  const std::size_t from = plain_deck.find("[lightcone]");
+  plain_deck.erase(from, plain_deck.find("[output]") - from);
+  const auto plain = wf::ReferenceWorkflowRunner(core::loadFrozenConfigFromString(plain_deck, "lightcone_mhd_off"))
+                         .run(base / "plain", options(initial));
+  require(plain.final_state_digest == whole.final_state_digest, "MHD: the lightcone leaves the evolution unchanged");
+  if (g_rank == 0) {
+    requireOneShellPerStep(readManifest(whole_dir), whole.completed_steps, "MHD");
+    const auto maps = readMaps(whole_dir);
+    require(!maps[0].empty(), "MHD wrote the final maps");
+    for (std::size_t i = 0; i < maps[0].size(); ++i) {
+      require(maps[0][i] > 0.0 && maps[1][i] > 0.0 && maps[3][i] > 0.0, "MHD maps are positive");
+    }
+  }
+
+  auto reject = options(initial);
+  reject.global_step_test_reject_point = wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf;
+  reject.global_step_test_reject_step = 1U;
+  reject.global_step_test_reject_rank = size - 1;
+  const auto retried = runner.run(base / "retried", reject);
+  if (g_rank == 0) {
+    requireOneShellPerStep(readManifest(base / "retried" / "run"), retried.completed_steps, "MHD retried");
+    require(retried.completed_steps > whole.completed_steps, "MHD: the rejected step was retried");
+    compareMaps(whole_dir, base / "retried" / "run", 1.0e-3, "MHD retried against unbroken");
+  }
+
+  auto stop = options(initial);
+  stop.max_steps_override = 2U;
+  const auto first = runner.run(base / "resumed", stop);
+  const auto checkpoint = cosmosim::io::readRestartCheckpointHdf5(first.restart_path);
+  (void)runner.run(base / "resumed",
+                   {.dt_time_code = dt, .write_outputs = true, .restart_state_override = &checkpoint});
+  if (g_rank == 0) compareMaps(whole_dir, base / "resumed" / "run", 1.0e-12, "MHD resumed against unbroken");
+
+  // Uniform gas at rest: a uniform field exerts no force, so the maps cannot
+  // depend on its strength unless magnetic energy leaked into the temperature.
+  core::SimulationState rest = initial;
+  for (std::size_t row = 0; row < rest.cells.size(); ++row) {
+    const double mass = 6.0e9 * 0.125;  // 0.5 Mpc cells
+    rest.cells.mass_code[row] = mass;
+    rest.gas_cells.density_code[row] = 6.0e9;
+    rest.gas_cells.velocity_x_peculiar[row] = 0.0;
+    rest.gas_cells.velocity_y_peculiar[row] = 0.0;
+    rest.gas_cells.pressure_code[row] = (2.0 / 3.0) * 6.0e9 * 150.0;
+  }
+  for (const auto& [name, b_x] : {std::pair<const char*, double>{"rest_weak", 1.0e-8}, {"rest_strong", 1.0}}) {
+    (void)wf::ReferenceWorkflowRunner(
+        core::loadFrozenConfigFromString(deck("run", size, 1, mhdSections(b_x)), name))
+        .run(base / name, options(rest));
+  }
+  if (g_rank == 0) {
+    compareMaps(base / "rest_weak" / "run", base / "rest_strong" / "run", 1.0e-9,
+                "MHD: maps independent of a force-free field");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -698,6 +943,7 @@ int main(int argc, char** argv) {
     try {
       recorderCases(mpi, base / "recorder");
       workflowCases(mpi, base / "workflow");
+      mhdWorkflowCases(mpi, base / "mhd");
     } catch (const std::exception& error) {
       std::cerr << "rank " << g_rank << " FAILED: " << error.what() << std::endl;
 #if COSMOSIM_ENABLE_MPI
