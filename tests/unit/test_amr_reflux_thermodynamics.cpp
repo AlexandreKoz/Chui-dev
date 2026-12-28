@@ -137,11 +137,32 @@ void testDualEnergyRefluxKeepsColdThermalState() {
   CHUI_REQUIRE(with_dual.gas_cells.velocity_x_peculiar[1] == without_dual.gas_cells.velocity_x_peculiar[1]);
 }
 
+// The neighbourhood test also applies at reflux: a coarse cell that passes the
+// local test keeps its thermal state when a neighbour in its patch is much more
+// energetic.
+void testDualEnergyRefluxUsesNeighbourhood() {
+  for (const double neighbor_eta : {3.0e-3, 0.0}) {
+    cosmosim::core::SimulationState state = makeState(0.35, 0.9);
+    state.gas_cells.velocity_x_peculiar[0] = 100.0;
+    const double e_before = state.gas_cells.internal_energy_code[1];
+    const auto descriptors = cosmosim::amr::buildProductionAmrPatchDescriptors(state);
+    const std::vector<cosmosim::amr::FluxRegisterEntry> entries{completeRegister()};
+    const auto diagnostics = cosmosim::amr::applyFluxRegistersToSimulationState(
+        state, entries, descriptors, k_gamma,
+        cosmosim::amr::AmrThermodynamicCachePolicy{.dual_energy = true, .dual_energy_eta = 1.0e-3,
+                                                   .dual_energy_neighbor_eta = neighbor_eta});
+    CHUI_REQUIRE(diagnostics.dual_energy_reflux_cells == (neighbor_eta > 0.0 ? 1U : 0U));
+    CHUI_REQUIRE((std::abs(state.gas_cells.internal_energy_code[1] - e_before) <= 1.0e-12 * e_before) ==
+                 (neighbor_eta > 0.0));
+  }
+}
+
 }  // namespace
 
 int main() {
   testRefluxWritesPolicyConsistentCaches();
   testLegacyPathUnchanged();
   testDualEnergyRefluxKeepsColdThermalState();
+  testDualEnergyRefluxUsesNeighbourhood();
   return 0;
 }
