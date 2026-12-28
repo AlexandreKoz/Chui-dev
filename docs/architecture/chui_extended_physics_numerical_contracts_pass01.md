@@ -180,9 +180,11 @@ Lagrangian `L = −mca√((1+2Ψ)c² − (1−2Φ)v²)`, Φ = Ψ, first order: `
 * **Admission.** Refused (temporary guards) with hierarchical rungs, zoom correction, non-periodic boundaries,
   MHD, GPU devices, generated ICs and a `PartType2` rejection policy.
 
-**Not implemented yet:** the signed neutrino PM deposit and the exclusion of neutrinos from tree sources (the
-δf weight does not act on gravity), restart compatibility for the new species and lane, and particle/δf
-spectra and weight statistics.
+* **Gravity.** Neutrino particles feel the PM plus tree force of cold matter and gas. Their own force comes
+  from the mesh only: on each long-range refresh a separate periodic solve deposits the signed gravitating masses
+  (`m γ`, times `w` for δf) with no Gaussian split, and its force is added to the cold mesh force. Their tree
+  source mass is zero. The force is therefore limited to the PM resolution. `PmSolveOptions::allow_signed_mass`
+  (default false) admits negative deposits for that solve only.
 
 ### Halo neutrino profiles (N05, order A9)
 When `analysis.enable_diagnostics = true` and `neutrinos.profile_bins > 0`, at the science light interval the

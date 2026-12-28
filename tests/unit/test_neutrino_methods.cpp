@@ -24,6 +24,7 @@
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/constants.hpp"
 #include "cosmosim/gravity/pm_solver.hpp"
+#include "cosmosim/gravity/tree_pm_coupling.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
 #include "cosmosim/core/cosmology.hpp"
@@ -702,6 +703,52 @@ void testHaloShells() {
   CHUI_REQUIRE(sums[2].count == 1.0 && sums[2].mass == 5.0);
 }
 
+// A9 (EXP-N04): signed mesh-only masses act through the mesh without the
+// Gaussian split and never through the tree. One Fourier mode on mesh nodes has
+// the exact force a_x = -4 pi G (dm / dx^3) sin(k x) / k.
+void testMeshOnlySignedForce() {
+  namespace g = cosmosim::gravity;
+  constexpr std::size_t n = 8U;
+  const double dx = 1.0 / static_cast<double>(n);
+  const double amplitude = 0.01;
+  std::vector<double> x, y, z, tree_mass, signed_mass;
+  std::vector<std::uint32_t> active;
+  for (std::size_t ix = 0; ix < n; ++ix) {
+    for (std::size_t iy = 0; iy < n; ++iy) {
+      for (std::size_t iz = 0; iz < n; ++iz) {
+        active.push_back(static_cast<std::uint32_t>(x.size()));
+        x.push_back(dx * static_cast<double>(ix));
+        y.push_back(dx * static_cast<double>(iy));
+        z.push_back(dx * static_cast<double>(iz));
+        tree_mass.push_back(0.0);  // a neutrino row is no tree source
+        signed_mass.push_back(amplitude * std::cos(2.0 * k::k_pi * x.back()));
+      }
+    }
+  }
+  g::TreePmOptions options;
+  options.pm_options.box_size_mpc_comoving = 1.0;
+  options.pm_options.gravitational_constant_code = 1.0;
+  options.tree_options.gravitational_constant_code = 1.0;
+  options.tree_options.softening.epsilon_comoving = 0.01 * dx;
+  options.split_policy = g::makeTreePmSplitPolicyFromMeshSpacing(1.25, 3.0, dx);
+
+  for (const bool enabled : {false, true}) {
+    options.mesh_only_sources = {.enabled = enabled, .pos_x_comoving = x, .pos_y_comoving = y,
+                                 .pos_z_comoving = z, .mass_code = signed_mass};
+    std::vector<double> ax(x.size(), 0.0), ay(x.size(), 0.0), az(x.size(), 0.0);
+    g::TreePmForceAccumulatorView accumulator{active, ax, ay, az, {}};
+    g::TreePmCoordinator coordinator(g::PmGridShape{n, n, n});
+    coordinator.solveActiveSet(x, y, z, tree_mass, accumulator, options);
+    const double wavenumber = 2.0 * k::k_pi;
+    const double peak = 4.0 * k::k_pi * amplitude / (dx * dx * dx) / wavenumber;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const double expected = enabled ? -peak * std::sin(wavenumber * x[i]) : 0.0;
+      CHUI_REQUIRE(std::abs(ax[i] - expected) < 1.0e-10 * peak);
+      CHUI_REQUIRE(std::abs(ay[i]) < 1.0e-10 * peak && std::abs(az[i]) < 1.0e-10 * peak);
+    }
+  }
+}
+
 void testSpeciesSpectra() {
   const std::size_t n = 16;
   nu::SpeciesMesh mesh;
@@ -1113,6 +1160,7 @@ int main(int argc, char** argv) {
   testParticleKernels();
   testRunParticleModel();
   testHaloShells();
+  testMeshOnlySignedForce();
   testSpeciesSpectra();
 #if COSMOSIM_ENABLE_MPI
   MPI_Finalize();

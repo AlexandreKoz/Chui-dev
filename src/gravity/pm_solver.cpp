@@ -4024,7 +4024,7 @@ void PmSolver::assignDensityImpl(
   std::optional<std::size_t> first_non_finite_source_index;
   for (std::size_t p = 0; p < mass.size(); ++p) {
     if (!std::isfinite(pos_x[p]) || !std::isfinite(pos_y[p]) || !std::isfinite(pos_z[p]) ||
-        !std::isfinite(mass[p]) || mass[p] < 0.0) {
+        !std::isfinite(mass[p]) || (mass[p] < 0.0 && !options.allow_signed_mass)) {
       first_non_finite_source_index = p;
       break;
     }
@@ -4042,7 +4042,8 @@ void PmSolver::assignDensityImpl(
     if (!grid.slabLayout().ownsGlobalX(record.global_ix)) {
       throw std::invalid_argument("PmSolver::assignDensity received contribution for non-owned PM slab x-index");
     }
-    if (!std::isfinite(record.mass_contribution) || record.mass_contribution < 0.0) {
+    if (!std::isfinite(record.mass_contribution) ||
+        (record.mass_contribution < 0.0 && !options.allow_signed_mass)) {
       throw std::invalid_argument(
           "PmSolver::assignDensity received a non-finite or negative mass contribution");
     }
@@ -4233,7 +4234,7 @@ void PmSolver::assignDensityImpl(
           record.destination_rank != static_cast<std::uint32_t>(world_rank) ||
           record.exchange_epoch != exchange_epoch ||
           !std::isfinite(record.y_grid) || !std::isfinite(record.z_grid) ||
-          !std::isfinite(record.mass_code) || record.mass_code < 0.0) {
+          !std::isfinite(record.mass_code) || (record.mass_code < 0.0 && !options.allow_signed_mass)) {
         throw std::invalid_argument("PmSolver::assignDensity received invalid bounded density-plane record");
       }
       const PmAxisStencil1d sy = makeAxisStencil(record.y_grid, options.assignment_scheme);

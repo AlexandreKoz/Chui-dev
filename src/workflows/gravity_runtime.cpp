@@ -475,6 +475,9 @@ class GravityRuntimeImpl final : public GravityRuntime {
                 ? neutrinos::makeNeutrinoParticleModel(config).lightSpeedCode()
                 : 0.0),
         m_mode_policy(mode_policy),
+        m_neutrino_model(neutrinos::usesNeutrinoParticles(config)
+                ? std::optional<neutrinos::NeutrinoParticleModel>(neutrinos::makeNeutrinoParticleModel(config))
+                : std::nullopt),
         m_pm_update_cadence_steps(static_cast<std::uint64_t>(config.numerics.treepm_update_cadence_steps)),
         m_pm_grid_shape(gravity::PmGridShape{
             static_cast<std::size_t>(config.numerics.treepm_pm_grid_nx),
@@ -2552,6 +2555,13 @@ class GravityRuntimeImpl final : public GravityRuntime {
           core::comovingKpcToCode(m_config, m_config.numerics.gravity_softening_kpc_comoving);
     }
 
+    m_tree_pm_options.mesh_only_sources = {
+        .enabled = m_neutrino_model.has_value(),
+        .pos_x_comoving = m_neutrino_x,
+        .pos_y_comoving = m_neutrino_y,
+        .pos_z_comoving = m_neutrino_z,
+        .mass_code = m_neutrino_mass};
+
     const gravity::GravitySourceSnapshot source_snapshot{
         .pos_x_comoving = sourcePosX(context.state),
         .pos_y_comoving = sourcePosY(context.state),
@@ -3949,6 +3959,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
 
     m_source_representation =
         gravity::GravitySourceRepresentation::kMaterializedGeneric;
+    // Scale factor of the positions and momenta read here, for delta-f weights.
+    const double neutrino_scale_factor = !m_mode_policy.cosmological_comoving_frame ? 1.0
+        : prediction_epoch == SourcePredictionEpoch::kStepEnd ? context.timeline_step.scale_factor_end
+                                                              : context.integrator_state.current_scale_factor;
     m_borrowed_particle_index_generation = 0U;
     m_borrowed_gravity_source_generation = 0U;
     state.requireGasCellIdentityMapCoversDenseRows(
@@ -3964,6 +3978,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_local_source_y.clear();
     m_local_source_z.clear();
     m_local_source_mass.clear();
+    m_neutrino_x.clear();
+    m_neutrino_y.clear();
+    m_neutrino_z.clear();
+    m_neutrino_mass.clear();
     m_local_source_species_tag.clear();
     m_local_source_softening_comoving.clear();
     m_local_source_softening_override_mask.clear();
@@ -4210,11 +4228,33 @@ class GravityRuntimeImpl final : public GravityRuntime {
               state.particle_sidecar.hasGravitySofteningOverride(global_index)
           ? 1U
           : 0U;
+      double tree_source_mass = state.particles.mass_code[global_index];
+      const bool neutrino_row = m_neutrino_model.has_value() &&
+          state.particleSpeciesTag(global_index) ==
+              static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino);
+      if (neutrino_row) {
+        const double ux = state.particles.velocity_x_peculiar[global_index];
+        const double uy = state.particles.velocity_y_peculiar[global_index];
+        const double uz = state.particles.velocity_z_peculiar[global_index];
+        const double u_squared = ux * ux + uy * uy + uz * uz;
+        double gravitating = tree_source_mass *
+            neutrinos::relativisticGamma(u_squared, m_neutrino_light_speed_code);
+        if (m_config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF) {
+          gravitating *= m_neutrino_model->weight(
+              state.particle_sidecar.particle_id[global_index], u_squared, neutrino_scale_factor,
+              state.particle_sidecar.neutrino_density_contrast.at(global_index));
+        }
+        m_neutrino_x.push_back(periodic_sources ? wrapPeriodicPosition(source_x, box_size_x) : source_x);
+        m_neutrino_y.push_back(periodic_sources ? wrapPeriodicPosition(source_y, box_size_y) : source_y);
+        m_neutrino_z.push_back(periodic_sources ? wrapPeriodicPosition(source_z, box_size_z) : source_z);
+        m_neutrino_mass.push_back(gravitating);
+        tree_source_mass = 0.0;
+      }
       const std::uint32_t source_index = appendSource(
           source_x,
           source_y,
           source_z,
-          state.particles.mass_code[global_index],
+          tree_source_mass,
           state.particleSpeciesTag(global_index),
           softening_value,
           softening_override,
@@ -4304,6 +4344,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
   // Code-unit speed of light when the run carries neutrino particles, else 0.
   double m_neutrino_light_speed_code = 0.0;
   const core::ModePolicy& m_mode_policy;
+  std::optional<neutrinos::NeutrinoParticleModel> m_neutrino_model;
   parallel::DistributedExecutionTopology m_runtime_topology{};
   std::uint64_t m_pm_update_cadence_steps = 1;
   gravity::PmGridShape m_pm_grid_shape{};
@@ -4350,6 +4391,12 @@ class GravityRuntimeImpl final : public GravityRuntime {
   std::vector<double> m_local_source_y;
   std::vector<double> m_local_source_z;
   std::vector<double> m_local_source_mass;
+  // Neutrino rows as mesh-only sources (A9): signed gravitating mass (w m gamma
+  // for delta-f). Their tree source mass is zero.
+  std::vector<double> m_neutrino_x;
+  std::vector<double> m_neutrino_y;
+  std::vector<double> m_neutrino_z;
+  std::vector<double> m_neutrino_mass;
   std::vector<std::uint32_t> m_local_source_species_tag;
   std::vector<double> m_local_source_softening_comoving;
   std::vector<std::uint8_t> m_local_source_softening_override_mask;

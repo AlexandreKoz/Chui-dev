@@ -1194,8 +1194,8 @@ masses. Both PM models: periodic host PM only (`parallel.gpu_devices = 0`).
 
 `particles` and `delta_f` (order A9) take neutrino particles from the IC file as `PartType2` (position, bulk
 velocity, rest mass, ID; `delta_f` also `CHUI_NeutrinoDensityContrast`). They use no `table_*` or `response_*`
-keys. **Their gravity is not finished: there is no signed mesh deposit yet, so the delta-f weight does not act
-on the force.**
+keys. Their own gravity acts through the PM mesh only (no Gaussian split, never the tree), so it is limited to
+the mesh resolution.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
