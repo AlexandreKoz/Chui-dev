@@ -365,6 +365,9 @@ namespace {
 void fillInitialGasComposition(const core::SimulationState& state, const CompositionLayout& layout,
                                const PrimordialCompositionPolicy& policy,
                                core::GasCompositionSidecar& sidecar) {
+  if (!(policy.electrons_per_hydrogen >= 0.0) || policy.electrons_per_hydrogen > 1.0) {
+    throw std::invalid_argument("composition initialization requires 0 <= electrons per hydrogen <= 1");
+  }
   const std::size_t rows = state.cells.size();
   sidecar.configure(layout.descriptor(), rows, layout.sparseLaneBegin(),
                     layout.sparseDefaultSourceLanes());
@@ -379,13 +382,17 @@ void fillInitialGasComposition(const core::SimulationState& state, const Composi
     for (std::size_t e = 0; e < k_chemical_element_count; ++e) {
       sidecar.setValue(layout.elementLane(static_cast<ChemicalElement>(e)), row, elements[e]);
     }
-    // Species start in the neutral atomic state; the first thermochemistry
-    // solve relaxes them (an explicit, documented initialization; equilibrium
-    // initialization is available through the equilibrium backend).
+    // Species start atomic, neutral except for the policy's H+ fraction; the
+    // first thermochemistry solve relaxes them (an explicit, documented
+    // initialization; equilibrium initialization is available through the
+    // equilibrium backend).
     const std::size_t species = sidecar.descriptor().species_lane_count;
     if (species >= k_hybrid_species_count) {
+      const double hydrogen = elements[static_cast<std::size_t>(ChemicalElement::kH)];
+      const double ionized = policy.electrons_per_hydrogen * hydrogen;
       sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHI)), row,
-                       elements[static_cast<std::size_t>(ChemicalElement::kH)]);
+                       hydrogen - ionized);
+      sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHII)), row, ionized);
       sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kHeI)), row,
                        elements[static_cast<std::size_t>(ChemicalElement::kHe)]);
     }

@@ -27,7 +27,19 @@ namespace cosmosim::physics {
 [[nodiscard]] bool part2ThermochemistrySelected(const core::PhysicsConfig& physics);
 [[nodiscard]] CompositionLayoutRequest compositionLayoutRequestFromConfig(const core::PhysicsConfig& physics);
 [[nodiscard]] PrimordialCompositionPolicy primordialPolicyFromConfig(const core::PhysicsConfig& physics);
+// cosmo_cube and zoom_in: the runs whose thermochemistry couples to the CMB.
+[[nodiscard]] bool cosmologicalThermochemistry(const core::SimulationConfig& config) noexcept;
+// Residual free electrons per H nucleus of a cosmological start,
+// x_e = 1.2e-5 sqrt(Omega_m) / (h Omega_b) (Peebles 1993, as quoted by Abel et
+// al. 1997, arXiv:astro-ph/9706262); zero in other runs. Throws when the
+// cosmology gives no fraction in [0, 1].
+[[nodiscard]] double initialElectronsPerHydrogen(const core::SimulationConfig& config);
 
+// The overloads taking the whole SimulationConfig are the ones a run must use:
+// a fresh composition then carries initialElectronsPerHydrogen(config). The
+// PhysicsConfig overloads know no cosmology and create neutral gas. Neither
+// changes a composition that is present or restored from a checkpoint.
+//
 // Idempotent: enables the composition sidecar with the configured layout on
 // a state whose gas carries none yet (fresh initial conditions), using the
 // explicit primordial + solar-pattern initialization policy; verifies the
@@ -48,6 +60,10 @@ struct GasCompositionInitialization {
 };
 [[nodiscard]] GasCompositionInitialization prepareGasCompositionInitialization(
     const core::SimulationState& state, const core::PhysicsConfig& physics, core::MemoryGovernor* governor);
+[[nodiscard]] GasCompositionInitialization prepareGasCompositionInitialization(
+    const core::SimulationState& state, const core::SimulationConfig& config, core::MemoryGovernor* governor);
+bool ensureGasCompositionInitialized(core::SimulationState& state, const core::SimulationConfig& config,
+                                     core::MemoryGovernor* governor = nullptr);
 void publishGasCompositionInitialization(core::SimulationState& state, GasCompositionInitialization&& prepared,
                                          core::MemoryGovernor* governor);
 

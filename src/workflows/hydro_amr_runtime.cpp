@@ -4277,7 +4277,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     std::exception_ptr failure;
     physics::GasCompositionInitialization prepared;
     try {
-      prepared = physics::prepareGasCompositionInitialization(state, m_config.physics, m_memory_governor);
+      prepared = physics::prepareGasCompositionInitialization(state, m_config, m_memory_governor);
     } catch (...) { failure = std::current_exception(); }
     m_mpi_context.rethrowCollectivePreparationFailure(failure, phase);
     physics::publishGasCompositionInitialization(state, std::move(prepared), m_memory_governor);

@@ -82,7 +82,7 @@ struct ThermochemistryConfig {
   const MetalCoolingTable* metal_table = nullptr;
   MetalTableRangePolicy metal_table_range = MetalTableRangePolicy::kReject;
   double fine_structure_switch_temperature_k = 1.0e4;
-  bool cosmological = false;  // enables Compton exchange with the CMB
+  bool cosmological = false;  // enables the CMB terms: Compton, C II / O I lines
   // Present CMB temperature of the run's background authority.
   double t_cmb0_k = k_fixsen2009_t_cmb0_k;
   // Corrective gate: the equilibrium, hybrid and detailed backends use rate
