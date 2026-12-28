@@ -51,6 +51,7 @@ source files reverted the mixed case stops again with the same message.
 | At AMR reflux the neighbour test sees only the coarse cell's own patch | #215 | A16 |
 | No committed test drives the two composition call sites of the workflow with a fresh cosmological start | #238 | A16 |
 | C II and O I losses of metal-ion ladder datasets and element cooling tables get no CMB term | #238 | A16 |
+| The thermochemistry energy ledger takes end-of-substep rates, so the energy budget can be off by a few percent at the default tolerance of 1e-4. Predates A18 | #238 | A16 |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A6 |
 | Hot long-step cells still run out of chemistry substeps | #211 | A7 |
 | No real metal-ion rate table was tested. Data | #211 | A7 |

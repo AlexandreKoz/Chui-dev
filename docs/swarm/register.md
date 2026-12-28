@@ -58,8 +58,8 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | A8 | PARTIAL | Zoom with neutrinos refused; CLASS gate not run; refined MHD with response untested (#221) | A17 |
 | B1 | DELIVERED | Tiled execution within 512 B as counted; composition buffers counted by B2 (#178, #208) | B9 (leftovers) |
 | B2 | DELIVERED | Donor cap before allocation and readback verification (#208, #213) | A14 (leftovers) |
-| B4 | PARTIAL | Mixed refine and coarsen untested; false current at patch edges (#191) | B10 |
-| B5 | PARTIAL | Gravity and cooling work terms open; `MHD-N06` moved to B7 (#189, #192) | B10, B7 |
+| B4 | PARTIAL | Mixed refine and coarsen untested; false current at patch edges (#191) | B11 (B10 takes the false current if its parent patch check finds a production path) |
+| B5 | PARTIAL | Gravity and cooling work terms open; `MHD-N06` moved to B7 (#189, #192) | B11, B7 |
 | C1 | DELIVERED | Faults around every rename and sync on 1, 2 and 4 ranks (#171). No multi-node filesystem | A15 (leftovers) |
 | C2 | DELIVERED | Budgets close as vectors; old checkpoints load (#174) | C8 (leftovers) |
 | C3 | DELIVERED | Gross and net photons, energy ledger, collective rank failures (#175, #181) | C5 (leftovers) |
@@ -90,7 +90,7 @@ means there is evidence. Anything else is **not met**, and the cell says why. "n
 or review shows it. "part" means the test or the review covers only part of the requirement; each review accepted its
 pull request, not the whole requirement. Tests passed in the full
 run at `bdcae9ee` (555 of 555), which covers pull requests up to #233. Tests added or changed by #232, #236 and #238 are
-**pending** a later run. "pending" counts as not met. Rows no merged pull request touched meet
+**pending** a later run. "pending" counts as not met, and so does a row marked "part" that names one of those tests. Rows no merged pull request touched meet
 none of the five on record.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete |
