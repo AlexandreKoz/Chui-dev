@@ -96,6 +96,7 @@ source files reverted the mixed case stops again with the same message.
 | OSKAR itself was never run on the export | #183 | D8 |
 | Lightcone with MHD and with hierarchical steps is refused (refusal); no HEALPix | #216 | D9 |
 | The lightcone refuses every thermochemistry backend except `fixed_hybrid` and `fixed_detailed` (refusal) | #216 | D9 |
+| Lightcone with hierarchical steps stays refused: D9 excludes it and the A12 order does not mention it. A12 is proposed to finish it; its scope is the owner's choice | #231 | A12 (proposed) |
 | Resume from an older lightcone checkpoint needs a manual copy; a finished summary is not checked against its maps | #216 review | D9 |
 | Cosmic-ray electron losses take the CMB energy density with no runtime caller | #179 | D3 |
 | CMB primary data and atomic constants. Data | #172 | D6 |

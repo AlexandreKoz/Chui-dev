@@ -69,6 +69,9 @@ inline constexpr std::array<SectionChoice<CosmicRayModelConfig>, 4> k_cosmic_ray
 
 inline constexpr std::array<SectionChoice<LosAxisConfig>, 3> k_los_axis_names{{
     {"x", LosAxisConfig::kX}, {"y", LosAxisConfig::kY}, {"z", LosAxisConfig::kZ}}};
+inline constexpr std::array<SectionChoice<LightconePixelizationConfig>, 2> k_lightcone_pixelization_names{{
+    {"tangent_plane", LightconePixelizationConfig::kTangentPlane},
+    {"healpix_ring", LightconePixelizationConfig::kHealpixRing}}};
 inline constexpr std::array<SectionChoice<ForestProfileConfig>, 2> k_forest_profile_names{{
     {"voigt", ForestProfileConfig::kVoigt}, {"doppler_only", ForestProfileConfig::kDopplerOnly}}};
 inline constexpr std::array<SectionChoice<HiSpinModelConfig>, 2> k_hi_spin_model_names{{
@@ -122,6 +125,9 @@ inline constexpr std::array<SectionChoice<InstrumentBeamConfig>, 3> k_instrument
 }  // namespace
 
 std::string losAxisConfigToString(LosAxisConfig value) { return sectionChoiceToString(value, k_los_axis_names, "LosAxisConfig"); }
+std::string lightconePixelizationConfigToString(LightconePixelizationConfig value) {
+  return sectionChoiceToString(value, k_lightcone_pixelization_names, "LightconePixelizationConfig");
+}
 std::string forestProfileConfigToString(ForestProfileConfig value) {
   return sectionChoiceToString(value, k_forest_profile_names, "ForestProfileConfig");
 }
@@ -195,6 +201,8 @@ const std::vector<ExtendedKeyDefault>& extendedPhysicsSectionKeyDefaults() {
       {"lightcone.axis_phi_deg", "0"},
       {"lightcone.field_of_view_deg", "0"},
       {"lightcone.pixels_per_side", "0"},
+      {"lightcone.pixelization", "tangent_plane"},
+      {"lightcone.healpix_nside", "0"},
       {"lightcone.max_redshift", "0"},
       {"lightcone.output_stem", "lightcone"},
       {"lightcone.max_product_mib", "65536"},
@@ -263,6 +271,9 @@ void parseExtendedPhysicsSectionsAfterNeutrinos(const ExtendedKeyLookup& lookup,
   lc.axis_phi_deg = number("axis_phi_deg");
   lc.field_of_view_deg = number("field_of_view_deg");
   lc.pixels_per_side = parseSectionUint(lookup("lightcone.pixels_per_side"), "lightcone.pixels_per_side");
+  lc.pixelization = parseSectionChoice(lookup("lightcone.pixelization"), "lightcone.pixelization",
+                                       k_lightcone_pixelization_names);
+  lc.healpix_nside = parseSectionUint(lookup("lightcone.healpix_nside"), "lightcone.healpix_nside");
   lc.max_redshift = number("max_redshift");
   lc.output_stem = trimmedValue(lookup("lightcone.output_stem"));
   lc.max_product_mib = parseSectionUint(lookup("lightcone.max_product_mib"), "lightcone.max_product_mib");
@@ -329,6 +340,10 @@ void appendExtendedPhysicsSectionsAfterNeutrinos(NormalizedConfigStream& stream,
     stream << "axis_phi_deg = " << lc.axis_phi_deg << '\n';
     stream << "field_of_view_deg = " << lc.field_of_view_deg << '\n';
     stream << "pixels_per_side = " << lc.pixels_per_side << '\n';
+    if (lc.pixelization == LightconePixelizationConfig::kHealpixRing) {
+      stream << "pixelization = " << lightconePixelizationConfigToString(lc.pixelization) << '\n';
+      stream << "healpix_nside = " << lc.healpix_nside << '\n';
+    }
     stream << "max_redshift = " << lc.max_redshift << '\n';
     stream << "output_stem = " << lc.output_stem << '\n';
     stream << "max_product_mib = " << lc.max_product_mib << '\n';
@@ -368,12 +383,24 @@ void validateExtendedPhysicsSectionsAfterNeutrinos(const SimulationConfig& confi
                    "and no electron density is substituted");
     requireSection(config.numerics.hierarchical_max_rung == 0,
                    "lightcone records gas runs, which require numerics.hierarchical_max_rung=0");
-    requireSection(lc.pixels_per_side >= 1U && lc.pixels_per_side <= 4096U,
-                   "lightcone.pixels_per_side must lie in [1, 4096]");
-    requireSection(lc.field_of_view_deg > 0.0 && lc.field_of_view_deg <= 120.0,
-                   "lightcone.field_of_view_deg must lie in (0, 120] (gnomonic square field)");
-    requireSection(lc.axis_theta_deg >= 0.0 && lc.axis_theta_deg <= 180.0 && std::abs(lc.axis_phi_deg) <= 360.0,
-                   "lightcone.axis_theta_deg must lie in [0, 180] and axis_phi_deg in [-360, 360]");
+    if (lc.pixelization == LightconePixelizationConfig::kHealpixRing) {
+      // 12 * 1024^2 rays, within the 4096^2 bound of the square field.
+      requireSection(lc.healpix_nside >= 1U && lc.healpix_nside <= 1024U,
+                     "lightcone.pixelization=healpix_ring needs lightcone.healpix_nside in [1, 1024]");
+      requireSection(lc.pixels_per_side == 0U && lc.field_of_view_deg == 0.0 && lc.axis_theta_deg == 0.0 &&
+                         lc.axis_phi_deg == 0.0,
+                     "lightcone.pixelization=healpix_ring covers the full sky: pixels_per_side, field_of_view_deg and "
+                     "the axis angles would have no effect; remove them");
+    } else {
+      requireSection(lc.healpix_nside == 0U,
+                     "lightcone.healpix_nside has no effect without lightcone.pixelization=healpix_ring");
+      requireSection(lc.pixels_per_side >= 1U && lc.pixels_per_side <= 4096U,
+                     "lightcone.pixels_per_side must lie in [1, 4096]");
+      requireSection(lc.field_of_view_deg > 0.0 && lc.field_of_view_deg <= 120.0,
+                     "lightcone.field_of_view_deg must lie in (0, 120] (gnomonic square field)");
+      requireSection(lc.axis_theta_deg >= 0.0 && lc.axis_theta_deg <= 180.0 && std::abs(lc.axis_phi_deg) <= 360.0,
+                     "lightcone.axis_theta_deg must lie in [0, 180] and axis_phi_deg in [-360, 360]");
+    }
     requireSection(lc.max_redshift > 0.0 && 1.0 / (1.0 + lc.max_redshift) < config.numerics.a_end,
                    "lightcone.max_redshift must reach beyond the observer: 1/(1+max_redshift) < numerics.a_end");
     requireSection(!lc.output_stem.empty() && lc.output_stem.find('/') == std::string::npos &&
