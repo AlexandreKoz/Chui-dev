@@ -109,6 +109,8 @@ struct RtBhAgnEpochReport {
   std::uint64_t thermodynamic_refreshed_rows = 0U;            // pass 02 (A10)
   double rmhd_magnetic_energy_comoving = 0.0;                 // pass 02 (R03): local, unchanged by RT
   std::uint64_t seeded = 0U;
+  // Order C6: the seeding event already added its particles to the scheduler.
+  bool seeded_particles_scheduled = false;
 };
 
 class RtBhAgnSourceBridge {
@@ -137,6 +139,11 @@ class RtBhAgnSourceBridge {
  private:
   [[nodiscard]] std::vector<physics::BhHaloSeedCandidate> serialHaloCandidates(const core::SimulationState& state,
                                                                                const RtBhAgnEpochInputs& in) const;
+  // Collective friends-of-friends over the owned particles of every rank
+  // (physics.bh_seed_model=halo_fof). Each candidate is returned on the rank
+  // that owns its donor cell.
+  [[nodiscard]] std::vector<physics::BhHaloSeedCandidate> distributedHaloCandidates(
+      const core::SimulationState& state, const RtBhAgnEpochInputs& in, physics::BhSupportExchange& exchange) const;
   core::SimulationConfig m_config;
   core::UnitSystem m_units;
   const parallel::MpiContext& m_mpi;

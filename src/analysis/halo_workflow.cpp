@@ -476,8 +476,9 @@ HaloCatalog FofHaloFinder::buildCatalogFromView(
   }
   const double mean_spacing_comov =
       box_size_comov / std::cbrt(static_cast<double>(candidate_indices.size()));
-  const double linking_length_comov =
-      m_config.linking_length_factor_mean_interparticle * mean_spacing_comov;
+  const double linking_length_comov = m_config.linking_length_comov_override > 0.0
+      ? m_config.linking_length_comov_override
+      : m_config.linking_length_factor_mean_interparticle * mean_spacing_comov;
   const double linking_length_sq = linking_length_comov * linking_length_comov;
 
   DisjointSet ds(candidate_indices.size());
