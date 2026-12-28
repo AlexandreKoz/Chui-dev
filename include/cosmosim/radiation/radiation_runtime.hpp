@@ -210,7 +210,13 @@ struct RadiationIntervalCandidate {
   double flux_scale = 1.0;            // c / c_hat
   double scale_factor_end = 1.0;
   std::size_t canonical_values = 0U;  // canonical lane size the candidate was prepared against
-  std::uint64_t radiation_geometry_digest = 0U;
+  // EXP-A06-06 seal: what the candidate was solved from. gas_deltas and
+  // transfers hold dense rows, so publication is legal only while all of
+  // these still match (RadiationRuntime::candidateIsCurrent).
+  std::uint64_t cell_index_generation = 0U;
+  std::uint64_t radiation_geometry_digest = 0U;  // leaf records, group count, spectrum
+  std::uint64_t radiation_input_digest = 0U;     // moments, remainder lane, scale factor
+  std::uint64_t matter_digest = 0U;              // gas identity, mass, momentum, energy, composition per row
   core::MemoryReservation workspace;
   bool ready = false;
 };
@@ -258,6 +264,11 @@ class RadiationRuntime {
   // LOCAL, noexcept. Applies a ready candidate (its report, including the
   // sorted touched rows, was completed at prepare); terminates on a contract
   // violation (candidate prepared against another canonical layout).
+  // True while `state` still matches the seal of `candidate`. Rank-local, no
+  // allocation: distributed callers agree on it before their commit vote.
+  [[nodiscard]] static bool candidateIsCurrent(const core::SimulationState& state,
+                                               const RadiationIntervalCandidate& candidate) noexcept;
+  // Terminates on a candidate that is not ready or not current.
   static void publishInterval(core::SimulationState& state, RadiationIntervalCandidate& candidate) noexcept;
   void setMemoryGovernor(core::MemoryGovernor* governor) noexcept { m_settings.governor = governor; }
 
