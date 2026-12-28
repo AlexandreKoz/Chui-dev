@@ -2969,6 +2969,18 @@ if(COSMOSIM_ENABLE_TESTS)
     cosmosim_mark_runtime_truth_test(
       integration_initial_condition_manifest_runtime
       integration hdf5 ic manifest runtime_truth)
+    if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_FFTW)
+      # A9: the neutrino run (stop/resume, rejected step) on several ranks.
+      foreach(chui_nu_np IN ITEMS 2 4)
+        add_test(
+          NAME integration_neutrino_particles_runtime_mpi_np${chui_nu_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_nu_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_initial_condition_manifest_runtime> ${MPIEXEC_POSTFLAGS})
+        cosmosim_mark_runtime_truth_test(
+          integration_neutrino_particles_runtime_mpi_np${chui_nu_np}
+          integration hdf5 mpi distributed)
+      endforeach()
+    endif()
 
     # One external IC at h != 1 and a != 1, run with length_unit = mpc and kpc.
     add_executable(test_integration_unit_frame_invariance

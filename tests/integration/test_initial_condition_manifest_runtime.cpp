@@ -12,6 +12,7 @@
 #include <hdf5.h>
 
 #include "cosmosim/core/build_config.hpp"
+#include "cosmosim/gravity/pm_solver.hpp"
 #if COSMOSIM_ENABLE_MPI
 #include <mpi.h>
 #endif
@@ -388,8 +389,8 @@ void writeManifestRuntimeConfig(
 }  // namespace
 
 #if COSMOSIM_ENABLE_MPI
-// Run by hand under mpiexec (no multi-rank CTest entry yet): the neutrino run
-// with stop and resume on several ranks.
+// Under mpiexec (CTest _mpi_np2/_np4): the neutrino run with stop and resume
+// and a rejected, retried step on several ranks.
 int runNeutrinoRanks(int world_size, int world_rank) {
   namespace core = cosmosim::core;
   const std::filesystem::path root =
@@ -435,6 +436,8 @@ int runNeutrinoRanks(int world_size, int world_rank) {
                   static_cast<unsigned long long>(full.final_state_digest));
     }
   }
+  MPI_Barrier(MPI_COMM_WORLD);
+  if (world_rank == 0) std::filesystem::remove_all(root);
   return 0;
 }
 
@@ -533,12 +536,14 @@ int main(int argc, char**) {
   }
   assert(conflict_rejected);
 
-  checkNeutrinoParticles(root, services);
+  // Neutrino runs need the TreePM backend; a build without FFTW skips them.
+  if (cosmosim::gravity::treePmSupportedByBuild()) {
+    checkNeutrinoParticles(root, services);
 #if COSMOSIM_ENABLE_MPI
-  // Stop and resume plus a rejected, retried step (the rank run on one rank).
-  runNeutrinoRanks(1, 0);
-  std::filesystem::remove_all("manifest_runtime_ranks_tmp_np1");
+    // Stop and resume plus a rejected, retried step (the rank run on one rank).
+    runNeutrinoRanks(1, 0);
 #endif
+  }
 
   std::filesystem::remove_all(root);
   return 0;
