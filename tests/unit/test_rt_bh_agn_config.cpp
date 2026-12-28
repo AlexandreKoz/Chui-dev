@@ -84,6 +84,28 @@ void testReferenceEngineRefusals() {
                        "momentum_entrainment"));
 }
 
+// Order C6: the distributed provider and the two former single-rank features
+// are admitted on several ranks; the serial provider stays single-rank.
+void testBlackHoleRankAdmission() {
+  const std::string seeding = referenceEngine() +
+      "physics.bh_enable_seeding = true\nphysics.bh_seed_cadence_steps = 4\n"
+      "physics.bh_seed_halo_mass_threshold_code = 1.0\nphysics.bh_seed_mass_code = 1.0e-4\n";
+  const std::string ranks = "parallel.mpi_ranks_expected = 4\n";
+  const auto frozen = loadFrozenConfigFromString(
+      seeding + "physics.bh_seed_model = halo_fof\nphysics.bh_dynamics_model = unresolved_chandrasekhar\n"
+                "physics.bh_merger_model = bound_pair\n" + ranks,
+      "c6_ranks");
+  CHUI_REQUIRE(frozen.config.physics.bh_engine.seed_model == cosmosim::core::BhSeedModelConfig::kHaloFof);
+  CHUI_REQUIRE(frozen.normalized_text.find("bh_seed_model = halo_fof\n") != std::string::npos);
+  CHUI_REQUIRE(loadFrozenConfigFromString(frozen.normalized_text, "c6_reload").normalized_text ==
+               frozen.normalized_text);
+  CHUI_REQUIRE(rejects(seeding + "physics.bh_seed_model = halo_fof_serial\n" + ranks, "single-rank provider"));
+  std::string no_cadence = seeding + "physics.bh_seed_model = halo_fof\n";
+  no_cadence.replace(no_cadence.find("seed_cadence_steps = 4"), std::string("seed_cadence_steps = 4").size(),
+                     "seed_cadence_steps = 0");
+  CHUI_REQUIRE(rejects(no_cadence, "bh_seed_cadence_steps"));
+}
+
 void testRadiationAdmission() {
   const std::string rt = k_base + "physics.rt_enabled = true\n";
   CHUI_REQUIRE(rejects(rt + "physics.rt_transport = vet\nphysics.rt_spectrum_upper_edge_ev = 100\n", "P1"));
@@ -110,6 +132,7 @@ int main() {
   testInertKeysRejected();
   testReferenceEngineAdmittedAndRoundTrips();
   testReferenceEngineRefusals();
+  testBlackHoleRankAdmission();
   testRadiationAdmission();
   return 0;
 }
