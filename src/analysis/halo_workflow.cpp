@@ -762,8 +762,11 @@ DistributedHaloCatalogResult FofHaloFinder::buildDistributedCatalogFromView(
   std::unordered_map<std::uint64_t, std::uint64_t> halo_by_id;
   halo_by_id.reserve(label_count_size);
   for (std::size_t i = 0; i < label_count_size; ++i) {
-    const auto [it, inserted] = halo_by_id.emplace(
-        readWireU64(labels, offset), readWireU64(labels, offset));
+    // Two statements: the order of function arguments is unspecified, and each
+    // read advances the offset.
+    const std::uint64_t particle_id = readWireU64(labels, offset);
+    const std::uint64_t halo_id = readWireU64(labels, offset);
+    const auto [it, inserted] = halo_by_id.emplace(particle_id, halo_id);
     if (!inserted) {
       throw std::runtime_error("distributed FOF encountered duplicate particle ID in global membership map");
     }

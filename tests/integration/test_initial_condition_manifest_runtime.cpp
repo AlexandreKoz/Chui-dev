@@ -198,7 +198,9 @@ std::string neutrinoConfigText(const std::filesystem::path& source, const std::f
       "[numerics]\na_begin = 0.02\na_end = 1.0\nmax_global_steps = 2\ntreepm_pm_grid = 16\n"
       "[physics]\nenable_cooling = false\nenable_star_formation = false\nenable_feedback = false\n"
       "enable_stellar_evolution = false\n"
-      "[neutrinos]\nmethod = " + method + "\nparticle_max_drift_cells = 0.5\n"
+      "[analysis]\nscience_light_interval_steps = 1\n"
+      "[neutrinos]\nmethod = " + method + "\nparticle_max_drift_cells = 0.5\nprofile_bins = 4\n"
+      "profile_r_min_mpc_comoving = 1.0\nprofile_r_max_mpc_comoving = 10.0\n"
       "[output]\nrun_name = nu_" + method + "\noutput_directory = " + root.string() +
       "\nwrite_restarts = false\n";
 }
@@ -247,6 +249,12 @@ void writeNeutrinoSource(const std::filesystem::path& path, const cosmosim::core
       positions[3U * i] = (static_cast<double>(i % 4U) + offset) * k_nu_box_mpc / 4.0;
       positions[3U * i + 1U] = (static_cast<double>((i / 4U) % 4U) + offset) * k_nu_box_mpc / 4.0;
       positions[3U * i + 2U] = (static_cast<double>(i / 16U) + offset) * k_nu_box_mpc / 4.0;
+      // Half of the dark matter forms one tight clump, so there is a halo.
+      if (type == 1 && i < 32U) {
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          positions[3U * i + axis] = 25.0 + 0.4 * static_cast<double>((i >> (2U * axis)) % 4U);
+        }
+      }
       masses[i] = type == 1 ? cold_mass : nu_mass;
       ids[i] = static_cast<std::uint64_t>(type) * 1000U + i;
     }
@@ -314,6 +322,16 @@ void checkNeutrinoParticles(const std::filesystem::path& root,
     const auto report = runner.run(root / ("nu_run_" + method), cosmosim::workflows::ReferenceWorkflowOptions{});
     assert(report.completed_steps == 2U);
     assert(report.global_particle_count == 128U);
+    // The halo profile is written at every accepted step with its header.
+    const std::filesystem::path diagnostics = root / ("nu_run_" + method) / ("nu_" + method) / "diagnostics";
+    std::ifstream profile(diagnostics / "neutrino_halo_profile_step00000002.csv");
+    std::string header;
+    assert(std::getline(profile, header) && header.find("chui_neutrino_halo_profile_v1") != std::string::npos);
+    std::size_t rows = 0U;
+    for (std::string line; std::getline(profile, line);) {
+      rows += !line.empty() && line[0] >= '0' && line[0] <= '9' ? 1U : 0U;
+    }
+    assert(rows >= 5U);  // the central ball and four shells of at least one halo
   }
 }
 
