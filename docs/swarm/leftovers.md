@@ -108,7 +108,7 @@ source files reverted the mixed case stops again with the same message.
 ## Physics audit findings (not leftovers of a merged pull request)
 
 From the [CHUI physics correctness audit](https://claude.ai/artifact/FyRjYNYeP94nqFCn1Zmo5y) at `6f2d9b07`. Kept
-separate because they were not listed by any merged pull request. Orders other than `A13` are proposed, not approved.
+separate because they were not listed by any merged pull request. Their plans are approved; none is issued.
 
 | # | Finding | Order |
 | --- | --- | --- |
@@ -120,5 +120,5 @@ separate because they were not listed by any merged pull request. Orders other t
 | 6 | C II and O I cooling ignore the CMB | `A18` |
 | 7 | Cosmic-ray pressure force is wrong for an oblique field | `D10` |
 
-Two items from the gravity and time stepping audit go to `A20` (proposed): the first global step ignores the gravity
+Two items from the gravity and time stepping audit go to `A20`: the first global step ignores the gravity
 timestep limit, and the growth tests would pass with gravity 30% wrong.
