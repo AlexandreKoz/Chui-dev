@@ -472,7 +472,7 @@ T readPod(const std::vector<std::byte>& in, std::size_t& offset) {
 }
 }  // namespace
 
-void packGasCompositionIntoModuleSidecar(core::SimulationState& state) {
+void packGasCompositionIntoModuleSidecar(core::SimulationState& state, core::MemoryGovernor*) {
   const auto& sidecar = state.gas_composition;
   if (!sidecar.enabled()) return;
   sidecar.requireAlignedWith(state.gas_cells.gas_cell_id, "packGasCompositionIntoModuleSidecar");

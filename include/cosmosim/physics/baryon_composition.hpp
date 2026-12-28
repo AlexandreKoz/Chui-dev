@@ -259,7 +259,7 @@ std::array<double, k_chemical_element_count> removeGasFractionFromComposition(
 // ---------------------------------------------------------------------------
 inline constexpr const char* k_gas_composition_module = "chui_gas_composition_v1";
 inline constexpr std::uint32_t k_gas_composition_schema = 3U;
-void packGasCompositionIntoModuleSidecar(core::SimulationState& state);
+void packGasCompositionIntoModuleSidecar(core::SimulationState& state, core::MemoryGovernor* governor = nullptr);
 // Returns true when the sidecar was restored from the module block.
 bool restoreGasCompositionFromModuleSidecar(core::SimulationState& state, const CompositionLayout& layout);
 
