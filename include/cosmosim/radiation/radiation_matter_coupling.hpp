@@ -150,6 +150,13 @@ struct PhotochemistryCell {
   double compton_t_cmb0_k = 0.0;             // 0: no Compton term
   double redshift = 0.0;
   double temperature_k = 0.0;                // out
+  // Joint mode: external UV background (not transported here, disjoint from
+  // the photon groups by origin): optically thin rates per HI, HeI, HeII
+  // [s^-1] and heating per absorber [erg s^-1]. With self_shielding the
+  // Rahmati et al. (2013) factor at the solve's temperature multiplies both.
+  std::array<double, k_radiation_absorber_count> background_gamma_s{};
+  std::array<double, k_radiation_absorber_count> background_heat_erg_s{};
+  bool background_self_shielding = false;
 };
 
 struct PhotochemistryResult {
@@ -169,6 +176,8 @@ struct PhotochemistryResult {
   double recombination_emission_erg_cm3 = 0.0;
   double transported_ionization_energy_erg_cm3 = 0.0;  // events x I_a: what the photons paid into ionization
   std::array<double, k_radiation_absorber_count> collisions_cm3{};  // collisional ionizations of HI, HeI, HeII
+  std::array<double, k_radiation_absorber_count> background_cm3{};  // ionizations by the UV background
+  double background_heating_erg_cm3 = 0.0;                          // to the gas, from the UV background
   double collisional_energy_erg_cm3 = 0.0;                          // thermal -> chemical reservoir
   double cooling_energy_erg_cm3 = 0.0;  // radiated thermal energy (signed: Compton may heat)
 };

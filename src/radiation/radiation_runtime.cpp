@@ -101,6 +101,7 @@ struct GasVar {
   // Joint chemistry: collisional ionizations out of HI, HeI, HeII (comoving,
   // like events) and radiated thermal energy [erg per comoving cm^3].
   std::array<std::vector<double>, 3> collisions;
+  std::array<std::vector<double>, 3> background;  // ionizations by the UV background
   std::vector<double> cooling;
   std::vector<double> heat;
   std::vector<double> photons;
@@ -114,6 +115,7 @@ struct GasVar {
       events[a].assign(photo ? n : 0U, 0.0);
       recombinations[a].assign(joint ? n : 0U, 0.0);
       collisions[a].assign(joint ? n : 0U, 0.0);
+      background[a].assign(joint ? n : 0U, 0.0);
     }
     cooling.assign(joint ? n : 0U, 0.0);
     heat.assign(photo ? n : 0U, 0.0);
@@ -133,6 +135,7 @@ struct GasVar {
       blend(events[a], saved.events[a]);
       blend(recombinations[a], saved.recombinations[a]);
       blend(collisions[a], saved.collisions[a]);
+      blend(background[a], saved.background[a]);
     }
     blend(cooling, saved.cooling);
     blend(heat, saved.heat);
@@ -150,6 +153,7 @@ struct GasVar {
       cp(events[a], o.events[a]);
       cp(recombinations[a], o.recombinations[a]);
       cp(collisions[a], o.collisions[a]);
+      cp(background[a], o.background[a]);
     }
     cp(cooling, o.cooling);
     cp(heat, o.heat);
@@ -728,7 +732,8 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   enum Lane : std::size_t {
     kDEgas, kAbsDEgas, kDErad, kEradAfter, kEmitted, kBoundary, kDPx, kDPy, kDPz, kAbsDP, kDGx, kDGy, kDGz,
     kBGx, kBGy, kBGz, kEvents, kPhotons, kRecombinations, kNet, kAbsorbers,
-    kAbsorbed, kChemical, kEmission, kRepresentation, kEnergyScale, kSolverNet, kCollisions, kCooling, kLaneCount
+    kAbsorbed, kChemical, kEmission, kRepresentation, kEnergyScale, kSolverNet, kCollisions, kCooling,
+    kBackground, kBackgroundEnergy, kLaneCount
   };
   std::vector<double> ledger_local;
   GlobalSumBuffers ledger_buffers;
@@ -768,10 +773,10 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       std::uint64_t work = radiationIntervalWorkspaceBytes(nvalues, ncells, m_settings.coupling_model,
                                                            in.sources.size(), ng, state.patches.size());
       if (joint) {
-        // Three recombination, three collision and one cooling lane in each of
-        // the two GasVar copies.
+        // Three recombination, three collision, three background and one
+        // cooling lane in each of the two GasVar copies.
         work = core::checkedMemoryBytesAdd(
-            work, core::checkedMemoryBytesMultiply(ncells, 2U * 7U * sizeof(double), "RT joint chemistry lanes"),
+            work, core::checkedMemoryBytesMultiply(ncells, 2U * 10U * sizeof(double), "RT joint chemistry lanes"),
             "RT joint chemistry lanes");
       }
       if (photo && rad.species_remainder_mass_code.empty()) {
@@ -911,6 +916,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     double pressure_work_erg = 0.0;
     double recombination_emission_erg = 0.0;
     double cooling_erg = 0.0;
+    double background_erg = 0.0;  // heating plus ionization energy from the UV background
     double absorbed_erg = 0.0;  // measured on the radiation lanes around each solve
     double rounding_erg = 0.0;  // carried: lane difference minus the solver's exchange
     void halve() noexcept {
@@ -918,6 +924,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       rounding_erg *= 0.5;
       recombination_emission_erg *= 0.5;
       cooling_erg *= 0.5;
+      background_erg *= 0.5;
       ionization_erg *= 0.5;
       representation_erg *= 0.5;
       pressure_work_erg *= 0.5;
@@ -1020,6 +1027,10 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           if (!(cell.thermal_energy_erg_cm3 > 0.0)) return false;
           cell.compton_t_cmb0_k = m_settings.compton_t_cmb0_k;
           cell.redshift = 1.0 / a - 1.0;
+          const physics::UvBackgroundRates& uvb = in.background;
+          cell.background_gamma_s = {uvb.gamma_hi_s, uvb.gamma_hei_s, uvb.gamma_heii_s};
+          cell.background_heat_erg_s = {uvb.heat_hi_erg_s, uvb.heat_hei_erg_s, uvb.heat_heii_erg_s};
+          cell.background_self_shielding = in.background_self_shielding;
         }
         double energy_before = 0.0;
         for (std::uint32_t g = 0; g < ng; ++g) {
@@ -1047,6 +1058,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           if (joint) {
             gw.recombinations[a][k] += res.recombinations_cm3[a] * a3;
             gw.collisions[a][k] += res.collisions_cm3[a] * a3;
+            gw.background[a][k] += res.background_cm3[a] * a3;
           }
         }
         if (joint) gw.cooling[k] += res.cooling_energy_erg_cm3 * a3;
@@ -1058,7 +1070,8 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         gw.heat[k] += heat_comoving;
         gw.photons[k] += res.photons_absorbed_cm3 * a3;
         const double gain_comoving =
-            heat_comoving - (res.collisional_energy_erg_cm3 + res.cooling_energy_erg_cm3) * a3;
+            heat_comoving +
+            (res.background_heating_erg_cm3 - res.collisional_energy_erg_cm3 - res.cooling_energy_erg_cm3) * a3;
         gw.etot[k] += gain_comoving / a_end3 / m_settings.coupling.energy_density_cgs_per_code;
         // Group by group, so the differences are not lost in a large sum.
         double lost = 0.0;
@@ -1084,6 +1097,10 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         tally.ionization_erg += res.ionization_energy_erg_cm3 * a3 * cell_volume_cm3[r];
         tally.recombination_emission_erg += res.recombination_emission_erg_cm3 * a3 * cell_volume_cm3[r];
         tally.cooling_erg += res.cooling_energy_erg_cm3 * a3 * cell_volume_cm3[r];
+        double background_erg = res.background_heating_erg_cm3;
+        for (std::size_t a = 0; a < 3; ++a) background_erg += res.background_cm3[a] * std::array{k_ionization_potential_hi_ev, k_ionization_potential_hei_ev,
+                                                          k_ionization_potential_heii_ev}[a] * k_ev_erg;
+        tally.background_erg += background_erg * a3 * cell_volume_cm3[r];
         tally.representation_erg += res.representation_energy_erg_cm3 * a3 * cell_volume_cm3[r];
         tally.pressure_work_erg += res.pressure_work_erg_cm3 * a3 * cell_volume_cm3[r];
         if (!(thermalDensity(gw, k) / rho > 0.0)) return false;
@@ -1258,6 +1275,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     report.photo_pressure_work_erg += tally.pressure_work_erg;
     report.photo_recombination_emission_erg += tally.recombination_emission_erg;
     report.photo_cooling_energy_erg += tally.cooling_erg;
+    report.photo_background_energy_erg += tally.background_erg;
     report.photo_absorbed_energy_erg += tally.absorbed_erg - tally.rounding_erg;
     report.photo_rounding_energy_erg += tally.rounding_erg;
     switch (path) {
@@ -1327,6 +1345,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   CompensatedSum gross_events;
   CompensatedSum gross_recombinations;
   CompensatedSum gross_collisions;
+  CompensatedSum gross_background;
   CompensatedSum net_ionizations;         // committed: lane plus remainder change
   CompensatedSum solver_net_ionizations;  // from the solver's final absorbers
   CompensatedSum absorber_count;  // scale of the lane round-off floor
@@ -1426,7 +1445,10 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           // recombinations), not from differences of rounded species values:
           // what a lane cannot hold stays in the cell's remainder.
           auto event_mass = [&](std::size_t a, physics::ChemicalSpecies sp) {
-            return to_mass(gas.events[a][k] + (joint ? gas.collisions[a][k] - gas.recombinations[a][k] : 0.0), sp);
+            return to_mass(
+                gas.events[a][k] +
+                    (joint ? gas.collisions[a][k] + gas.background[a][k] - gas.recombinations[a][k] : 0.0),
+                sp);
           };
           const double m_hi = event_mass(0U, physics::ChemicalSpecies::kHI);
           const double m_hei = event_mass(1U, physics::ChemicalSpecies::kHeI);
@@ -1469,6 +1491,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
             if (joint) {
               gross_recombinations.add(gas.recombinations[a][k] * vol_comoving_cm3);
               gross_collisions.add(gas.collisions[a][k] * vol_comoving_cm3);
+              gross_background.add(gas.background[a][k] * vol_comoving_cm3);
             }
           }
           absorber_count.add((hi0 / (physics::chemicalSpeciesInfo(physics::ChemicalSpecies::kHI).mass_amu * k_amu_g) +
@@ -1482,6 +1505,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       report.photo_events_count = gross_events.value();
       report.photo_recombinations_count = gross_recombinations.value();
       report.photo_collisional_ionizations_count = gross_collisions.value();
+      report.photo_background_ionizations_count = gross_background.value();
       report.photo_net_ionizations_count = net_ionizations.value();
       report.photo_chemical_energy_change_erg = chemical_erg.value();
       std::sort(report.touched_gas_rows.begin(), report.touched_gas_rows.end());
@@ -1530,6 +1554,8 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     local[kRecombinations] = report.photo_recombinations_count;
     local[kCollisions] = report.photo_collisional_ionizations_count;
     local[kCooling] = report.photo_cooling_energy_erg;
+    local[kBackground] = report.photo_background_ionizations_count;
+    local[kBackgroundEnergy] = report.photo_background_energy_erg;
     local[kNet] = report.photo_net_ionizations_count;
     local[kAbsorbers] = absorber_count.value();
     local[kSolverNet] = solver_net_ionizations.value();
@@ -1542,7 +1568,8 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     const double erg_per_code = m_settings.coupling.energy_density_cgs_per_code *
                                 std::pow(m_settings.coupling.length_cm_per_code, 3.0);
     local[kEnergyScale] = abs_erad_after.value() / in.scale_factor_end * erg_per_code +
-                          std::abs(report.photo_absorbed_energy_erg) + absorber_erg.value();
+                          std::abs(report.photo_absorbed_energy_erg) + absorber_erg.value() +
+                          std::abs(report.photo_background_energy_erg);
     for (const double v : local) {
       if (!std::isfinite(v)) local[kDEgas] = std::numeric_limits<double>::quiet_NaN();  // poisons the global gate
     }
@@ -1560,6 +1587,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
     report.global_photons_absorbed_count = global[kPhotons];
     report.global_photo_recombinations_count = global[kRecombinations];
     report.global_photo_collisional_ionizations_count = global[kCollisions];
+    report.global_photo_background_ionizations_count = global[kBackground];
     report.global_photo_net_ionizations_count = global[kNet];
     const bool isolated = in.scale_factor_begin == in.scale_factor_end && in.hubble_begin_code == 0.0 &&
                           in.hubble_end_code == 0.0;
@@ -1616,14 +1644,15 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       // recombinations. Applies with no light too.
       // Both the committed species and the solver's final absorbers are held
       // to it.
-      const double reacted = global[kEvents] + global[kCollisions] - global[kRecombinations];
+      const double ionized = global[kEvents] + global[kCollisions] + global[kBackground];
+      const double reacted = ionized - global[kRecombinations];
       const double mismatch = std::max(std::abs(global[kNet] - reacted), std::abs(global[kSolverNet] - reacted));
       const double allowed = RadiationIntervalReport::k_species_ledger_gate *
-              (global[kEvents] + global[kCollisions] + global[kRecombinations]) +
+              (ionized + global[kRecombinations]) +
           64.0 * std::numeric_limits<double>::epsilon() * global[kAbsorbers];
       // With no events there is nothing to be relative to (the absolute gate
       // below still applies), so the residual is reported as zero.
-      const double reactions = global[kEvents] + global[kCollisions] + global[kRecombinations];
+      const double reactions = ionized + global[kRecombinations];
       report.photo_species_residual = reactions > 0.0 ? mismatch / reactions : 0.0;
       if (!(mismatch <= allowed)) {
         throw std::runtime_error("RadiationRuntime: GLOBAL species change does not match photo-events minus "
@@ -1637,9 +1666,10 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
       const double gas_erg = global[kDEgas] * m_settings.coupling.energy_density_cgs_per_code *
                              std::pow(m_settings.coupling.length_cm_per_code, 3.0);
       const double energy_mismatch = std::abs(
-          global[kAbsorbed] -
+          global[kAbsorbed] + global[kBackgroundEnergy] -
           (gas_erg + global[kChemical] + global[kEmission] + global[kCooling] + global[kRepresentation]));
-      const double exchanged = std::abs(global[kAbsorbed]) + global[kEmission] + std::abs(global[kCooling]);
+      const double exchanged = std::abs(global[kAbsorbed]) + global[kEmission] + std::abs(global[kCooling]) +
+          std::abs(global[kBackgroundEnergy]);
       const double energy_allowed = RadiationIntervalReport::k_photo_energy_gate * exchanged +
           64.0 * std::numeric_limits<double>::epsilon() * global[kEnergyScale];
       report.photo_energy_residual = exchanged > 0.0 ? energy_mismatch / exchanged : 0.0;

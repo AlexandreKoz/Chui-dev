@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "cosmosim/physics/chemical_network.hpp"
+#include "cosmosim/physics/radiation_background.hpp"
 #include "cosmosim/radiation/radiation_closure.hpp"
 
 namespace cosmosim::radiation {
@@ -267,6 +268,14 @@ struct JointSystem {
   double n_particles_fixed = 0.0;  // particles other than electrons
   double relative_tolerance = 0.0;
   ReactionTerms reactions;
+  std::array<double, 3> background_gamma_s{};
+  bool background_self_shielding = false;
+
+  // Self-shielding factor of the UV background at temperature t.
+  [[nodiscard]] double backgroundShield(double t) const {
+    if (!background_self_shielding || !(background_gamma_s[0] > 0.0)) return 1.0;
+    return physics::rahmati2013ShieldingFactor(reactions.n_h, t, background_gamma_s[0]);
+  }
 
   // T and the rates use the electrons of x, or *held_ne when it is given (used
   // only while the electron density is being bracketed).
@@ -280,8 +289,9 @@ struct JointSystem {
     const double h = reactions.h_s;
     std::array<double, 3> ion{};   // out of HI, HeI, HeII
     std::array<double, 3> rec{};   // into HI, HeI, HeII, per parent ion
+    const double shield = backgroundShield(out.temperature_k);
     for (std::size_t a = 0; a < 3; ++a) {
-      ion[a] = gamma[a] + h * reactions.collisional[a] * ne;
+      ion[a] = gamma[a] + h * reactions.collisional[a] * ne + h * shield * background_gamma_s[a];
       rec[a] = h * reactions.recombination[a] * ne;
     }
     const double n_h = reactions.n_h;
@@ -556,6 +566,9 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     double pressure_work = 0.0;
     double cooling = 0.0;
     double collisional_energy = 0.0;
+    std::array<double, 3> background{};
+    double background_heat = 0.0;
+    double background_energy = 0.0;
   };
   const double rho = cell.density_code;
   const double ch2 = k.c_hat_code * k.c_hat_code;
@@ -585,7 +598,18 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
       const double heiii_old = std::max(reactions.n_he - b[1] - b[2], 0.0);
       const double heiii = std::max(reactions.n_he - x[1] - x[2], 0.0);
       // Recombinations minus collisional ionizations of each stage.
-      const std::array<double, 3> net{x[0] - b[0] + sink[0], x[1] - b[1] + sink[1], heiii_old - heiii + sink[2]};
+      // Ionizations by the UV background (external photons) are fixed by x.
+      const double shield = cell.background_self_shielding && cell.background_gamma_s[0] > 0.0
+          ? physics::rahmati2013ShieldingFactor(reactions.n_h, temperature_k, cell.background_gamma_s[0])
+          : 1.0;
+      for (std::size_t a = 0; a < 3; ++a) {
+        ex.background[a] = reactions.h_s * shield * cell.background_gamma_s[a] * x[a];
+        ex.background_heat += reactions.h_s * shield * cell.background_heat_erg_s[a] * x[a];
+        ex.background_energy += ex.background[a] * k_absorber_threshold_ev[a] * k_ev_erg;
+      }
+      const std::array<double, 3> net{x[0] - b[0] + sink[0] + ex.background[0],
+                                      x[1] - b[1] + sink[1] + ex.background[1],
+                                      heiii_old - heiii + sink[2] + ex.background[2]};
       for (std::size_t a = 0; a < 3; ++a) {
         ex.recombinations[a] = net[a] >= 0.0 ? coll[a] + net[a] : rec[a];
         ex.collisions[a] = net[a] >= 0.0 ? coll[a] : rec[a] - net[a];
@@ -655,7 +679,8 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     // bracket is grown from e^rhs, so the root nearest the start is taken.
     const double e_rhs = cell.thermal_energy_erg_cm3;
     JointSystem joint{sp, n_rhs, b, coeff, 0.0,
-                      reactions.n_h + reactions.n_he + cell.other_particles_cm3, k.relative_tolerance, reactions};
+                      reactions.n_h + reactions.n_he + cell.other_particles_cm3, k.relative_tolerance, reactions,
+                      cell.background_gamma_s, cell.background_self_shielding};
     auto evaluate = [&](double e, double& g) -> bool {
       joint.thermal_energy_erg_cm3 = e;
       JointEvaluation state;
@@ -665,7 +690,8 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
       if (!solved) return false;
       ex = exchangeAt(state.temperature_k);
       cell.temperature_k = state.temperature_k;
-      g = e - e_rhs - (ex.photoheating - ex.pressure_work - ex.collisional_energy - ex.cooling);
+      g = e - e_rhs -
+          (ex.photoheating + ex.background_heat - ex.pressure_work - ex.collisional_energy - ex.cooling);
       return std::isfinite(g);
     };
     auto closeEnough = [&](double e, double g) { return std::abs(g) <= 1.0e-10 * std::max(e, e_rhs); };
@@ -718,7 +744,7 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
       if (!done) return out;
     }
     cell.thermal_energy_erg_cm3 =
-        e_rhs + ex.photoheating - ex.pressure_work - ex.collisional_energy - ex.cooling;
+        e_rhs + ex.photoheating + ex.background_heat - ex.pressure_work - ex.collisional_energy - ex.cooling;
     if (!(cell.thermal_energy_erg_cm3 > 0.0)) return out;
   }
   out.residual = res;
@@ -727,7 +753,9 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
   out.collisions_cm3 = ex.collisions;
   out.photons_absorbed_cm3 = ex.photons;
   out.photoheating_erg_cm3 = ex.photoheating;
-  out.ionization_energy_erg_cm3 = ex.ionization + ex.collisional_energy;
+  out.ionization_energy_erg_cm3 = ex.ionization + ex.collisional_energy + ex.background_energy;
+  out.background_cm3 = ex.background;
+  out.background_heating_erg_cm3 = ex.background_heat;
   out.representation_energy_erg_cm3 = ex.representation;
   out.transported_ionization_energy_erg_cm3 = ex.ionization;
   out.collisional_energy_erg_cm3 = ex.collisional_energy;
