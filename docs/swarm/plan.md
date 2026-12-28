@@ -217,6 +217,9 @@ reserved for the star-forming gas pressure fix.
 | B9 | Pass 21B remainder: derefinement with composition, dust, molecules and electron counts under MHD, feedback coupling, a real coefficient table | B | B3 |
 | B10 | Passes 23A and 23B remainder: `MHD-F1` to `F3`, and the MHD reference deck stop | B | B4, B5; the owner's decision on draft #212 |
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
+| D11 | Cosmic rays from AGN jets (the jet part of `EXP-CR05-a`); not issued | D | D3 |
+| D12 | Shock finder and shock injection (the shock part of `EXP-CR05-a`); not issued | D | D3 |
+| D13 | Electron part of `EXP-CR01`; not issued | D | D3 |
 
 Added on 28 December 2026 for the physics audit findings. The owner approved each plan and its choices in `orders/`
 that day. A19 and D10 are issued; the others are not yet. A16 also takes finding 3. D10 comes first, because D3 must not enable cosmic rays before it.
