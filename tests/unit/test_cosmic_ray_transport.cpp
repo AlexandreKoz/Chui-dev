@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
 #include <vector>
 
@@ -575,9 +576,145 @@ void testSpectralCoupledExchange() {
   }
 }
 
+// D10 (physics audit finding 7): the gas force is minus the CR pressure
+// gradient within 5% for a field oblique to the grid, with the gradient along
+// the field and across it, and the gas energy gain is that same force times
+// the gas velocity.
+constexpr double k_two_pi = 2.0 * 3.141592653589793;
+
+struct ObliqueCase {
+  std::array<double, 3> b;  // unit field
+  double sign;              // wave e(x + sign y)
+  double perpendicular_fraction;
+};
+
+std::vector<ObliqueCase> obliqueCases() {
+  const double s2 = 1.0 / std::sqrt(2.0);
+  const double s3 = 1.0 / std::sqrt(3.0);
+  std::vector<ObliqueCase> cases;
+  for (const double perp : {0.0, 0.1}) {
+    cases.push_back({{s2, s2, 0.0}, 1.0, perp});   // gradient along the field
+    cases.push_back({{s2, s2, 0.0}, -1.0, perp});  // gradient across the field
+    cases.push_back({{s3, s3, s3}, 1.0, perp});    // field also out of the plane
+  }
+  return cases;
+}
+
+cr::CrGrid obliqueGrid() {
+  cr::CrGrid grid;
+  grid.n = {32, 32, 1};
+  grid.dx = {1.0 / 32.0, 1.0 / 32.0, 1.0};
+  return grid;
+}
+
+double waveAt(const cr::CrGrid& grid, std::size_t c, double sign) {
+  const double x = (static_cast<double>(c % grid.n[0]) + 0.5) * grid.dx[0];
+  const double y = (static_cast<double>(c / grid.n[0]) + 0.5) * grid.dx[1];
+  return k_two_pi * (x + sign * y);
+}
+
+// Checks one accumulated exchange against -grad P dt with P = p0 (1 + 0.1 sin).
+void requirePressureForce(const cr::CrGrid& grid, const ObliqueCase& k, const cr::CrGasExchange& gas, double p0,
+                          double dt, const std::array<double, 3>& u, const char* solver) {
+  double diff = 0.0;
+  double norm = 0.0;
+  for (std::size_t c = 0; c < grid.cells(); ++c) {
+    const double gx = p0 * 0.1 * k_two_pi * std::cos(waveAt(grid, c, k.sign));
+    const std::array<double, 3> expected{-gx * dt, -k.sign * gx * dt, 0.0};
+    const std::array<double, 3> got{gas.momentum_x[c], gas.momentum_y[c], gas.momentum_z[c]};
+    for (std::size_t a = 0; a < 3U; ++a) {
+      diff += (got[a] - expected[a]) * (got[a] - expected[a]);
+      norm += expected[a] * expected[a];
+    }
+    const double work = u[0] * got[0] + u[1] * got[1] + u[2] * got[2];
+    CHUI_REQUIRE(std::abs(gas.energy[c] - work) <= 1.0e-12 * p0 * dt);
+  }
+  const double error = std::sqrt(diff / norm);
+  std::printf("%s b=(%.2f,%.2f,%.2f) wave=(1,%+.0f) kperp/kpar=%.1f: force error %.4f\n", solver, k.b[0], k.b[1],
+              k.b[2], k.sign, k.perpendicular_fraction, error);
+  CHUI_REQUIRE(error < 0.05);
+}
+
+Medium obliqueMedium(const cr::CrGrid& grid, const ObliqueCase& k, const std::array<double, 3>& u) {
+  Medium m(grid.cells());
+  std::fill(m.ux.begin(), m.ux.end(), u[0]);
+  std::fill(m.uy.begin(), m.uy.end(), u[1]);
+  std::fill(m.bx.begin(), m.bx.end(), k.b[0]);
+  std::fill(m.by.begin(), m.by.end(), k.b[1]);
+  std::fill(m.bz.begin(), m.bz.end(), k.b[2]);
+  return m;
+}
+
+void testGreyObliqueForce() {
+  const cr::CrGrid grid = obliqueGrid();
+  const std::array<double, 3> u{0.02, 0.01, 0.0};
+  const double dt = 1.0e-3;
+  for (const ObliqueCase& k : obliqueCases()) {
+    const Medium m = obliqueMedium(grid, k, u);
+    cr::CrTwoMomentSettings settings;
+    settings.reduced_speed = 50.0;
+    settings.diffusion.kappa_parallel = 1.0e-2;
+    settings.diffusion.kappa_perpendicular = k.perpendicular_fraction * 1.0e-2;
+    cr::CrTwoMomentState state;
+    state.e.resize(grid.cells());
+    state.f.assign(grid.cells(), {0.0, 0.0, 0.0});
+    for (std::size_t c = 0; c < grid.cells(); ++c) state.e[c] = 1.0 + 0.1 * std::sin(waveAt(grid, c, k.sign));
+    cr::CrTwoMomentReport report;
+    cr::CrGasExchange gas;
+    // First call relaxes the flux from zero; the second is measured.
+    CHUI_REQUIRE(cr::advanceTwoMoment(grid, state, m.view(), settings, dt, report, &gas));
+    CHUI_REQUIRE(cr::advanceTwoMoment(grid, state, m.view(), settings, dt, report, &gas));
+    CHUI_REQUIRE(std::abs(report.cr_energy_change + report.gas_energy_gain) < 1.0e-12);
+    // gas energy = transfer (CR -> gas) = u . impulse.
+    requirePressureForce(grid, k, gas, settings.gamma_cr - 1.0, dt, u, "grey");
+  }
+}
+
+void testSpectralObliqueForce() {
+  const cr::CrGrid grid = obliqueGrid();
+  const std::array<double, 3> u{0.02, 0.01, 0.0};
+  const double dt = 1.0e-3;
+  const double rest = cr::crSpeciesRestEnergyJ(cr::CrSpecies::kProton);
+  for (const ObliqueCase& k : obliqueCases()) {
+    const Medium m = obliqueMedium(grid, k, u);
+    auto settings = spectralSettings();
+    settings.diffusion.perpendicular_fraction = k.perpendicular_fraction;
+    const auto grid_p = cr::CrMomentumGrid::logarithmic(0.5, 50.0, 4);
+    cr::CrSpectralTwoMomentState state(grid_p, settings, grid.cells(), nullptr);
+    for (std::size_t b = 0; b < state.bins(); ++b) {
+      for (std::size_t c = 0; c < grid.cells(); ++c) {
+        const double f0 =
+            (1.0 + 0.1 * std::sin(waveAt(grid, c, k.sign))) * std::pow(grid_p.edges[b] / grid_p.edges[0], -4.5);
+        state.number(b)[c] = cr::powerLawNumber(grid_p.edges[b], grid_p.edges[b + 1U], 4.5, f0);
+        state.energy(b)[c] = cr::powerLawEnergy(grid_p.edges[b], grid_p.edges[b + 1U], 4.5, f0, rest);
+      }
+    }
+    // Total pressure at unit amplitude (every bin scales with the same wave).
+    double p0 = 0.0;
+    for (std::size_t b = 0; b < state.bins(); ++b) {
+      p0 += state.binPressure(b, 0) / (1.0 + 0.1 * std::sin(waveAt(grid, 0, k.sign)));
+    }
+    cr::CrSpectralWorkspace ws(grid.cells(), state.bins(), nullptr);
+    cr::CrSpectralTwoMomentReport report;
+    cr::CrGasExchange first;
+    first.resize(grid.cells());
+    CHUI_REQUIRE(cr::advanceSpectralTwoMomentSpatial(grid, state, m.view(), dt, ws, report, &first));
+    cr::CrGasExchange gas;
+    gas.resize(grid.cells());
+    CHUI_REQUIRE(cr::advanceSpectralTwoMomentSpatial(grid, state, m.view(), dt, ws, report, &gas));
+    // The spatial operator hands the energy exchange to the momentum
+    // operator, so compare that lane (rebuilt each call) with u . impulse.
+    cr::CrGasExchange measured = gas;
+    measured.energy = ws.exchange;
+    requirePressureForce(grid, k, measured, p0, dt, u, "spectral");
+  }
+}
+
 }  // namespace
 
 int main() {
+  testGreyObliqueForce();
+  testSpectralObliqueForce();
   testBinRealizability();
   testSpectralCoupledExchange();
   testSpectralSpatialConservation();

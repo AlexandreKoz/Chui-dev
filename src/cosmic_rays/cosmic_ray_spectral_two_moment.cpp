@@ -122,6 +122,8 @@ struct MomentCoefficients {
 // One moment M over dt (in place on m / f), spatial operator S only. The gas
 // force uses the (optional) per-cell phi lane; streaming direction uses the
 // gradient of the CR pressure lane (all bins stream in the same direction).
+// `excess` (cells entries, required with phi) is scratch for H = F_avg - F_eq
+// on every + face: the force needs all axes' flux at once (D10).
 // Returns false on negativity or a face-limit violation (outputs then
 // partially updated: callers use trial lanes only).
 // Continuation v03 (A05-04): the energy moment advects ENTHALPY, F^E_eq =
@@ -135,7 +137,8 @@ struct MomentCoefficients {
                               std::span<double> updated, const CrMediumView& medium, std::span<const double> pressure,
                               std::span<const double> phi, std::span<const double> enthalpy,
                               const MomentCoefficients& k, double dt, CrGasExchange* gas,
-                              std::span<double> exchange, CrSpectralTwoMomentReport& report) {
+                              std::span<double> exchange, std::span<std::array<double, 3>> excess,
+                              CrSpectralTwoMomentReport& report) {
   const CrGrid& grid = t.g;
   const std::size_t n = grid.cells();
   double rate = 0.0;
@@ -148,63 +151,116 @@ struct MomentCoefficients {
   const bool streaming = !medium.streaming_speed.empty() && !pressure.empty();
   const std::array<std::span<const double>, 3> u{medium.ux, medium.uy, medium.uz};
   for (std::size_t step = 0; step < substeps; ++step) {
+    // Everything about the + face of c along a that does not depend on F.
+    struct Face {
+      std::size_t q = 0;
+      std::array<double, 3> b{}, g{};
+      bool weak = false;
+      double diffusive = 0.0, kappa_n = 0.0, w = 0.0;
+    };
+    const auto face_at = [&](std::size_t c, std::size_t a) {
+      Face face;
+      face.q = t.step(c, a, +1);
+      const std::size_t q = face.q;
+      face.b = unitField(medium, c, q, k.diffusion.weak_field_threshold, face.weak);
+      const auto& b = face.b;
+      face.g = faceGradient(t, m, c, q, a);
+      const auto& g = face.g;
+      if (face.weak) {
+        face.kappa_n = k.diffusion.kappa_isotropic_weak;
+        face.diffusive = -face.kappa_n * g[a];
+      } else {
+        const double bg = b[0] * g[0] + b[1] * g[1] + b[2] * g[2];
+        face.diffusive =
+            -k.diffusion.kappa_parallel * b[a] * bg - k.diffusion.kappa_perpendicular * (g[a] - b[a] * bg);
+        face.kappa_n =
+            b[a] * b[a] * k.diffusion.kappa_parallel + (1.0 - b[a] * b[a]) * k.diffusion.kappa_perpendicular;
+      }
+      double v_st = 0.0;
+      if (streaming && !face.weak) {
+        const auto gp = faceGradient(t, pressure, c, q, a);
+        const double bgp = b[0] * gp[0] + b[1] * gp[1] + b[2] * gp[2];
+        const double vs = 0.5 * (medium.streaming_speed[c] + medium.streaming_speed[q]);
+        v_st = -vs * b[a] * (bgp > 0.0 ? 1.0 : (bgp < 0.0 ? -1.0 : 0.0));
+      }
+      face.w = 0.5 * (lane(u[a], c) + lane(u[a], q)) + v_st;
+      return face;
+    };
     // 1. Face fluxes: exact relaxation toward the frozen target (in place:
     //    each face update reads only its own previous value and M).
     for (std::size_t c = 0; c < n; ++c) {
       for (std::size_t a = 0; a < 3U; ++a) {
-        if (!t.active(a)) {
+        if (!excess.empty()) excess[c][a] = 0.0;
+        if (!t.active(a) || t.wallFace(c, a)) {
           f[c][a] = 0.0;
           continue;
         }
-        if (t.wallFace(c, a)) {
-          f[c][a] = 0.0;
-          continue;
-        }
-        const std::size_t q = t.step(c, a, +1);
-        bool weak = false;
-        const auto b = unitField(medium, c, q, k.diffusion.weak_field_threshold, weak);
-        const auto g = faceGradient(t, m, c, q, a);
-        double diffusive = 0.0;
-        double kappa_n = 0.0;
-        if (weak) {
-          kappa_n = k.diffusion.kappa_isotropic_weak;
-          diffusive = -kappa_n * g[a];
-        } else {
-          const double bg = b[0] * g[0] + b[1] * g[1] + b[2] * g[2];
-          diffusive = -k.diffusion.kappa_parallel * b[a] * bg -
-                      k.diffusion.kappa_perpendicular * (g[a] - b[a] * bg);
-          kappa_n = b[a] * b[a] * k.diffusion.kappa_parallel + (1.0 - b[a] * b[a]) * k.diffusion.kappa_perpendicular;
-        }
-        double v_st = 0.0;
-        if (streaming && !weak) {
-          const auto gp = faceGradient(t, pressure, c, q, a);
-          const double bgp = b[0] * gp[0] + b[1] * gp[1] + b[2] * gp[2];
-          const double vs = 0.5 * (medium.streaming_speed[c] + medium.streaming_speed[q]);
-          v_st = -vs * b[a] * (bgp > 0.0 ? 1.0 : (bgp < 0.0 ? -1.0 : 0.0));
-        }
-        const double w = 0.5 * (lane(u[a], c) + lane(u[a], q)) + v_st;
-        const std::size_t up = w > 0.0 ? c : q;
+        const Face face = face_at(c, a);
+        const std::size_t up = face.w > 0.0 ? c : face.q;
         const double m_up = m[up] * (enthalpy.empty() ? 1.0 : enthalpy[up]);
-        const double f_eq = m_up * w;
-        const double f_target = f_eq + diffusive;
+        const double f_eq = m_up * face.w;
+        const double f_target = f_eq + face.diffusive;
         const double f_pre = f[c][a];
         double f_post = f_target;
-        double avg_minus_eq = diffusive;  // F_avg - F_eq in the instantaneous limit
-        if (kappa_n > 0.0) {
-          const double x = h * cr2 / (3.0 * kappa_n);
+        double avg_minus_eq = face.diffusive;  // F_avg - F_eq in the instantaneous limit
+        if (face.kappa_n > 0.0) {
+          const double x = h * cr2 / (3.0 * face.kappa_n);
           f_post = f_target + (f_pre - f_target) * std::exp(-x);
           const double avg_factor = x > 1.0e-12 ? -std::expm1(-x) / x : 1.0 - 0.5 * x;
-          avg_minus_eq = diffusive + (f_pre - f_target) * avg_factor;
+          avg_minus_eq = face.diffusive + (f_pre - f_target) * avg_factor;
         }
         f[c][a] = f_post;
-        report.max_speed_ratio = std::max(report.max_speed_ratio, std::abs(w) / k.reduced_speed);
-        if (!phi.empty() && (gas != nullptr || !exchange.empty())) {
-          // Gas force on the face: (phi/3) K^-1 (F_avg - F_eq); for K -> 0
-          // the perfectly coupled limit -(phi/3) grad_n M.
+        if (!excess.empty()) excess[c][a] = avg_minus_eq;
+        report.max_speed_ratio = std::max(report.max_speed_ratio, std::abs(face.w) / k.reduced_speed);
+      }
+    }
+    // 1b. Gas impulse and face exchange (M is still the opening value).
+    if (!phi.empty() && (gas != nullptr || !exchange.empty())) {
+      if (excess.size() != n) throw std::logic_error("CR spectral two-moment: force needs the flux scratch lane");
+      // Pressure of the bin, P_b = phi_b M / 3.
+      const auto bin_pressure = [&](std::size_t c) { return phi[c] * m[c] / 3.0; };
+      for (std::size_t c = 0; c < n; ++c) {
+        for (std::size_t a = 0; a < 3U; ++a) {
+          if (!t.active(a) || t.wallFace(c, a)) continue;
+          const Face face = face_at(c, a);
+          const std::size_t q = face.q;
           const double phi_face = 0.5 * (phi[c] + phi[q]);
-          const double impulse = kappa_n > 0.0 ? phi_face * h * avg_minus_eq / (3.0 * kappa_n)
-                                               : -phi_face * h * g[a] / 3.0;
-          const double energy = w * impulse;
+          double force = 0.0;
+          if (face.weak) {
+            force = face.kappa_n > 0.0 ? phi_face * excess[c][a] / (3.0 * face.kappa_n) : -phi_face * face.g[a] / 3.0;
+          } else {
+            std::array<double, 3> big_h{};
+            std::array<double, 3> grad_p{};
+            for (std::size_t d = 0; d < 3U; ++d) {
+              if (d == a) {
+                big_h[d] = excess[c][a];
+                grad_p[d] = (bin_pressure(q) - bin_pressure(c)) / grid.dx[d];
+              } else if (t.active(d)) {
+                // Mean of the four d-faces around this a-face.
+                double sum_h = 0.0;
+                double sum_p = 0.0;
+                for (const std::size_t cell : {c, q}) {
+                  const std::size_t lo = t.step(cell, d, -1);
+                  const std::size_t hi = t.step(cell, d, +1);
+                  sum_h += excess[cell][d];
+                  if (lo != cell) sum_h += excess[lo][d];  // lo == cell: low wall, zero flux
+                  sum_p += (bin_pressure(hi) - bin_pressure(lo)) / (2.0 * grid.dx[d]);
+                }
+                big_h[d] = 0.25 * sum_h;
+                grad_p[d] = 0.5 * sum_p;
+              } else {
+                const double bg = face.b[0] * face.g[0] + face.b[1] * face.g[1] + face.b[2] * face.g[2];
+                big_h[d] = -(k.diffusion.kappa_parallel - k.diffusion.kappa_perpendicular) * face.b[d] * bg;
+              }
+            }
+            if (k.diffusion.kappa_parallel > 0.0) {
+              force = obliqueFaceForce(face.b, a, big_h, grad_p, k.diffusion.kappa_parallel, phi_face);
+            } else {
+              force = -grad_p[a];
+            }
+          }
+          const double impulse = h * force;
+          const double energy = face.w * impulse;
           if (gas != nullptr) {
             std::array<std::vector<double>*, 3> mom{&gas->momentum_x, &gas->momentum_y, &gas->momentum_z};
             (*mom[a])[c] += 0.5 * impulse;
@@ -490,9 +546,9 @@ bool advanceSpectralTwoMomentSpatial(const CrGrid& grid, CrSpectralTwoMomentStat
     std::copy(state.energy(b).begin(), state.energy(b).end(), ws.trial_e.begin());
     std::copy(state.energyFlux(b).begin(), state.energyFlux(b).end(), ws.trial_fe.begin());
     if (!momentStep(t, ws.trial_n, ws.trial_fn, ws.updated, medium, ws.pressure, {}, {},
-                    coefficients(ws.kappa_momentum_n[b]), dt, nullptr, {}, dry) ||
+                    coefficients(ws.kappa_momentum_n[b]), dt, nullptr, {}, {}, dry) ||
         !momentStep(t, ws.trial_e, ws.trial_fe, ws.updated, medium, ws.pressure, {}, ws.enthalpy,
-                    coefficients(ws.kappa_momentum_e[b]), dt, nullptr, {}, dry)) {
+                    coefficients(ws.kappa_momentum_e[b]), dt, nullptr, {}, {}, dry)) {
       return false;
     }
     for (std::size_t c = 0; c < nc; ++c) {
@@ -511,13 +567,16 @@ bool advanceSpectralTwoMomentSpatial(const CrGrid& grid, CrSpectralTwoMomentStat
     std::copy(state.energy(b).begin(), state.energy(b).end(), ws.trial_e.begin());
     std::copy(state.energyFlux(b).begin(), state.energyFlux(b).end(), ws.trial_fe.begin());
     if (!momentStep(t, ws.trial_n, ws.trial_fn, ws.updated, medium, ws.pressure, {}, {},
-                    coefficients(ws.kappa_momentum_n[b]), dt, nullptr, {}, report) ||
-        !momentStep(t, ws.trial_e, ws.trial_fe, ws.updated, medium, ws.pressure, ws.force_scale, ws.enthalpy,
-                    coefficients(ws.kappa_momentum_e[b]), dt, gas, ws.exchange, report)) {
+                    coefficients(ws.kappa_momentum_n[b]), dt, nullptr, {}, {}, report)) {
       throw std::logic_error("CR spectral two-moment: commit recomputation diverged from the dry run");
     }
     std::copy(ws.trial_n.begin(), ws.trial_n.end(), state.number(b).begin());
     std::copy(ws.trial_fn.begin(), ws.trial_fn.end(), state.numberFlux(b).begin());
+    // The published number flux frees trial_fn for the energy pass' force scratch.
+    if (!momentStep(t, ws.trial_e, ws.trial_fe, ws.updated, medium, ws.pressure, ws.force_scale, ws.enthalpy,
+                    coefficients(ws.kappa_momentum_e[b]), dt, gas, ws.exchange, ws.trial_fn, report)) {
+      throw std::logic_error("CR spectral two-moment: commit recomputation diverged from the dry run");
+    }
     std::copy(ws.trial_e.begin(), ws.trial_e.end(), state.energy(b).begin());
     std::copy(ws.trial_fe.begin(), ws.trial_fe.end(), state.energyFlux(b).begin());
   }
