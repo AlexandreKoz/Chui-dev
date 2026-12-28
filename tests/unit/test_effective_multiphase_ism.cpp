@@ -3,7 +3,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
+#include <utility>
 
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/units.hpp"
@@ -162,9 +164,41 @@ void testReferenceCoolingWithTabulatedUvBackground() {
   assert(rates.cooling_rate_erg_cm3_s > 0.0);
 }
 
+// Springel & Hernquist (2003), Figure 1: mass-weighted effective temperature
+// against density over the threshold, read from the figure's vector curve. The
+// figure has no softening (q_EOS = 1) and t* = 2.1 Gyr; the energy, cooling and
+// threshold are the code defaults.
+void testDefaultModelFollowsSpringelHernquistFigure1() {
+  cosmosim::core::PhysicsConfig physics;
+  physics.sf_effective_q_eos = 1.0;
+  const auto units = cosmosim::core::makeUnitSystem("kpc", "msun", "km_s");
+  physics.sf_effective_t_star_at_threshold_code = 2.1 * 3.15576e16 / units.timeSiPerCode();
+  const cosmosim::physics::EffectiveMultiphaseEosTable table(
+      cosmosim::physics::makeEffectiveMultiphaseEosConfig(physics),
+      units,
+      cosmosim::physics::makeEffectiveIsmReferenceCoolingProvider(physics));
+  const double u_1e4 = table.specificInternalEnergyFromTemperatureCode(
+      1.0e4, table.config().mean_molecular_weight_ionized);
+  bool within = true;
+  for (const auto& [ratio, figure_k] : {std::pair{1.0e1, 9.78e4}, std::pair{1.0e2, 3.16e5},
+                                        std::pair{1.0e3, 7.19e5}, std::pair{1.0e4, 9.94e5},
+                                        std::pair{1.0e5, 7.67e5}}) {
+    const auto point = table.lookup(ratio * table.thresholdDensityPhysCode());
+    assert(point.valid);
+    const double temperature_k = 1.0e4 * point.entry.specific_internal_energy_eff_code / u_1e4;
+    const double error_dex = std::log10(temperature_k / figure_k);
+    std::printf("density/threshold %8.0f  T_eff %.3g K  figure %.3g K  error %+.3f dex\n",
+                ratio, temperature_k, figure_k, error_dex);
+    within = within && std::abs(error_dex) < 0.1;
+  }
+  std::fflush(stdout);
+  assert(within);
+}
+
 }  // namespace
 
 int main() {
+  testDefaultModelFollowsSpringelHernquistFigure1();
   testReferenceCoolingWithTabulatedUvBackground();
   testThresholdAndDensityScaling();
   testTableDeterminismMonotonicityAndDerivative();

@@ -35,7 +35,21 @@ A=A_0r^{-4/5},
 u_{\rm hot}=u_{\rm cold}+\frac{u_{\rm SN}}{1+A}.
 \]
 
-The cooling time is obtained from CHUÍ's authoritative cooling provider under the deterministic reference environment recorded by the table metadata. With the configured massive-star fraction \(\beta\), the equilibrium helper is
+The hot-phase cooling time is
+
+\[
+t_{\rm cool}=\frac{\tfrac32\,n_{\rm tot}kT_{\rm hot}}{\Lambda_{\rm net}(n_{\rm H},T_{\rm hot})},\qquad n_{\rm tot}=n_{\rm H}+n_{\rm He}+n_e.
+\]
+
+\(\Lambda_{\rm net}\) is primordial H and He cooling with CHUÍ's Katz et al. (1996) rates, in collisional ionization equilibrium, at z = 0, with no UV background and no metals. This holds for every run, whatever its cooling backend or UV background. A strong UV field would change the effective temperatures by less than 1%. The thermochemistry module keeps its equilibrium backend behind `thermochemistry_allow_unqualified_rates` until its numerical validation is recorded; the table uses the same rates without that opt-in.
+
+### Parameters and reference curve
+
+The defaults follow Springel & Hernquist (2003): \(u_{\rm SN}=1.81\times10^6\) (km/s)², \(t_{\star,0}=2.1\) Gyr, \(A_0=1000\), \(T_{\rm cold}=1000\) K, \(\beta=0.1\). The threshold stays fixed at 0.13 cm⁻³ instead of being derived from their eq. 23, which with these rates would give 0.069 cm⁻³ (10⁴ K gas taken as ionized) or 0.35 cm⁻³ (neutral). `sf_effective_supernova_specific_energy_code` is in code units, so the default means 1.81e6 (km/s)² only when the velocity unit is km/s. With `q_EOS = 1` the effective temperature is within 0.1 dex of their Figure 1 between 10 and 10⁵ times the threshold (`unit_effective_multiphase_ism`).
+
+Table schema 2 (order A13) replaced the legacy power-law hot-phase cooling, which left the effective temperature near 10⁴ K at all densities.
+
+With the configured massive-star fraction \(\beta\), the equilibrium helper is
 
 \[
 y=\frac{t_\star}{t_{\rm cool}}
@@ -78,7 +92,7 @@ The derivative is tabulated from the normalized pressure curve. It reaches primi
 `EffectiveMultiphaseEosTable` is built once after units and cooling configuration are frozen. It uses logarithmic density spacing, monotonic linear interpolation, positive derivative checks, no lookup allocation, and a deterministic FNV-based content hash. Provenance records:
 
 - EOS and star-formation schema versions;
-- parameter-set name (`chui_sh03_tng_like_v1` by default);
+- parameter-set name (`chui_sh03_tng_like_v2` by default);
 - density range and bin count;
 - EOS table hash;
 - cooling reference description;
