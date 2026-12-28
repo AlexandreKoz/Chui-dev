@@ -303,6 +303,8 @@ struct HydroFluxRegisterRecord {
   HydroFaceSide orientation = HydroFaceSide::kLower;
   double face_area_comoving = 0.0;
   double dt_code = 0.0;
+  // Riemann flux, oriented to the coarse cell and divided by the scale factor of
+  // this (sub)step: flux_code * area * dt_code is what the cell update applies.
   HydroConservedState flux_code;
 };
 

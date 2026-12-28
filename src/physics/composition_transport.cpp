@@ -208,8 +208,17 @@ void CompositionFluxAccumulator::releaseRemoteStorage() noexcept {
   std::vector<RemoteCorrection>().swap(m_outbound);
 }
 
+std::size_t CompositionFluxAccumulator::remoteDonorReferenceCount() const noexcept {
+  std::size_t count = 0U;
+  for (const Record& record : m_records) {
+    count += (record.owner_remote_id != 0U ? 1U : 0U) + (record.neighbor_remote_id != 0U ? 1U : 0U);
+  }
+  return count;
+}
+
 std::vector<std::uint64_t> CompositionFluxAccumulator::requiredRemoteDonorIds() const {
   std::vector<std::uint64_t> ids;
+  ids.reserve(remoteDonorReferenceCount());
   for (const Record& record : m_records) {
     if (record.owner_remote_id != 0U) ids.push_back(record.owner_remote_id);
     if (record.neighbor_remote_id != 0U) ids.push_back(record.neighbor_remote_id);

@@ -310,7 +310,7 @@ void accountRadiationMoments(MemoryReportBuilder& builder, const RadiationMoment
   if (rad.group_edges_ev.capacity() == 0U && rad.patches.capacity() == 0U &&
       rad.energy_density_comoving.capacity() == 0U &&
       rad.flux_x_comoving.capacity() == 0U && rad.flux_y_comoving.capacity() == 0U &&
-      rad.flux_z_comoving.capacity() == 0U) {
+      rad.flux_z_comoving.capacity() == 0U && rad.species_remainder_mass_code.capacity() == 0U) {
     return;
   }
   addOwnedWithClass(builder, MemorySubsystem::kGasHydro, MemoryLifetime::kPersistent,
@@ -323,6 +323,11 @@ void accountRadiationMoments(MemoryReportBuilder& builder, const RadiationMoment
                     MemoryClass::kCanonicalPersistent, "rt.flux_z_comoving", rad.flux_z_comoving);
   addOwnedWithClass(builder, MemorySubsystem::kGasHydro, MemoryLifetime::kPersistent,
                     MemoryClass::kCanonicalPersistent, "rt.patch_records", rad.patches);
+  if (rad.species_remainder_mass_code.capacity() != 0U) {
+    addOwnedWithClass(builder, MemorySubsystem::kGasHydro, MemoryLifetime::kPersistent,
+                      MemoryClass::kCanonicalPersistent, "rt.species_remainder_mass_code",
+                      rad.species_remainder_mass_code);
+  }
   addOwnedWithClass(builder, MemorySubsystem::kGasHydro, MemoryLifetime::kPersistent,
                     MemoryClass::kCanonicalPersistent, "rt.group_edges_ev", rad.group_edges_ev);
 }

@@ -2,6 +2,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -15,6 +17,8 @@ namespace {
 
 constexpr double k_gamma = 1.4;
 constexpr double k_conservation_tol = 5.0e-4;
+// Periodic domain with no sources: every total is conserved to round-off.
+constexpr double k_comoving_roundoff_tol = 1.0e-12;
 
 struct Totals {
   double mass = 0.0;
@@ -331,6 +335,116 @@ void testStaleRefluxTargetMappingFails() {
   assert(rejected);
 }
 
+// A 2^3 level-0 patch on [0,1]^3 and a (2,4,4) level-1 patch on [1,1.5]x[0,1]^2, uneven in
+// every conserved quantity so that coarse and fine face fluxes differ.
+[[nodiscard]] cosmosim::core::SimulationState makePeriodicCoarseFineState() {
+  cosmosim::core::SimulationState state;
+  state.resizeCells(40);
+  state.resizePatches(2);
+  setPatch(state, 0, cosmosim::amr::PatchDescriptor{
+      .patch_id = 101,
+      .level = 0,
+      .morton_key = 101,
+      .origin_comov = {0.0, 0.0, 0.0},
+      .extent_comov = {1.0, 1.0, 1.0},
+      .cell_dims = {2, 2, 2}}, 0, 8);
+  setPatch(state, 1, cosmosim::amr::PatchDescriptor{
+      .patch_id = 201,
+      .parent_patch_id = 101,
+      .level = 1,
+      .morton_key = 201,
+      .origin_comov = {1.0, 0.0, 0.0},
+      .extent_comov = {0.5, 1.0, 1.0},
+      .cell_dims = {2, 4, 4}}, 8, 32);
+
+  std::vector<cosmosim::core::GasCellIdentityRecord> records;
+  records.reserve(40);
+  for (std::uint32_t row = 0; row < 40U; ++row) {
+    const bool fine = row >= 8U;
+    const double volume = fine ? 0.015625 : 0.125;
+    const double rho = 1.0 + 0.3 * std::sin(1.3 * row);
+    setCell(state, row, 0.0, rho, 0.2 * std::sin(0.7 * row), 0.1 * std::cos(1.1 * row), 0.1 * std::sin(2.3 * row),
+            (k_gamma - 1.0) * rho * (fine ? 2.0 : 1.0), fine ? 1U : 0U, fine ? 201U : 101U, 9000U + row, records);
+    const std::uint32_t local = fine ? row - 8U : row;
+    const std::uint32_t n_x = 2U;
+    const std::uint32_t n_y = fine ? 4U : 2U;
+    const double dx = fine ? 0.25 : 0.5;
+    const double dy = fine ? 0.25 : 0.5;
+    state.cells.center_x_comoving[row] = (fine ? 1.0 : 0.0) + (local % n_x + 0.5) * dx;
+    state.cells.center_y_comoving[row] = ((local / n_x) % n_y + 0.5) * dy;
+    state.cells.center_z_comoving[row] = (local / (n_x * n_y) + 0.5) * dy;
+    state.cells.mass_code[row] = rho * volume;
+    state.gas_cells.metal_mass_code[row] = (0.02 + 0.01 * std::cos(0.9 * row)) * state.cells.mass_code[row];
+  }
+  state.gas_cell_identity.assign(std::move(records));
+  return state;
+}
+
+[[nodiscard]] double totalMetalMass(const cosmosim::core::SimulationState& state) {
+  double total = 0.0;
+  for (std::uint32_t row = 0; row < state.cells.size(); ++row) {
+    total += state.gas_cells.metal_mass_code[row];
+  }
+  return total;
+}
+
+// Reflux must use the same dt/a as the cell update; without the 1/a the totals drift when a != 1.
+void testComovingRefluxConservesTotals(bool subcycled, double a_begin, double a_end) {
+  cosmosim::core::SimulationState state = makePeriodicCoarseFineState();
+  const Totals before = totalState(state, cosmosim::amr::buildProductionAmrPatchDescriptors(state));
+  const double metals_before = totalMetalMass(state);
+
+  cosmosim::hydro::HydroCoreSolver solver(k_gamma);
+  cosmosim::hydro::HlleRiemannSolver riemann;
+  const cosmosim::hydro::HydroUpdateContext update{
+      .dt_code = 1.0e-2,
+      .time_begin_code = 0.0,
+      .time_end_code = 1.0e-2,
+      .scale_factor_begin = a_begin,
+      .scale_factor = 0.5 * (a_begin + a_end),
+      .scale_factor_end = a_end};
+  const cosmosim::hydro::HydroSourceContext source_context{.update = update};
+  cosmosim::amr::ProductionAmrHydroOptions options;
+  options.adiabatic_index = k_gamma;
+  options.density_floor = 1.0e-12;
+  options.pressure_floor = 1.0e-12;
+  options.physical_boundary_kind = cosmosim::hydro::HydroBoundaryKind::kPeriodic;
+  options.periodic_box_extent_comoving = {1.5, 1.0, 1.0};
+  options.domain_extent_comoving = {1.5, 1.0, 1.0};
+
+  std::vector<std::uint32_t> active_rows(40);
+  std::iota(active_rows.begin(), active_rows.end(), 0U);
+  const auto diagnostics = subcycled
+      ? cosmosim::amr::advanceProductionAmrHydroSubcycled(
+            state, {}, update, source_context, solver, riemann, {}, options)
+      : cosmosim::amr::advanceProductionAmrHydro(
+            state, active_rows, update, source_context, solver, riemann, {}, options);
+  if (subcycled) {
+    assert(diagnostics.substeps_by_level.size() >= 2U && diagnostics.substeps_by_level[1] == 2U);
+    assert(diagnostics.pending_register_applied_count > 0U);
+    assert(state.pending_flux_registers.empty());
+  } else {
+    assert(diagnostics.reflux.complete_register_count > 0U);
+    assert(diagnostics.reflux.corrected_mass_code > 0.0);
+  }
+
+  const Totals after = totalState(state, cosmosim::amr::buildProductionAmrPatchDescriptors(state));
+  const double errors[] = {
+      std::abs(after.mass - before.mass) / before.mass,
+      std::abs(after.momentum_x - before.momentum_x) / before.mass,
+      std::abs(after.momentum_y - before.momentum_y) / before.mass,
+      std::abs(after.momentum_z - before.momentum_z) / before.mass,
+      std::abs(after.total_energy - before.total_energy) / before.total_energy,
+      std::abs(totalMetalMass(state) - metals_before) / metals_before};
+  std::printf("comoving reflux %s a=%.2f..%.2f: mass %.2e momentum %.2e %.2e %.2e energy %.2e metals %.2e\n",
+              subcycled ? "subcycled" : "synchronized", a_begin, a_end,
+              errors[0], errors[1], errors[2], errors[3], errors[4], errors[5]);
+  std::fflush(stdout);
+  for (const double error : errors) {
+    assert(error < k_comoving_roundoff_tol);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -339,5 +453,11 @@ int main() {
   testCompleteManualRefluxAppliesOnceByStableGasCellId();
   testRefluxRowReorderTargetsStableGasCellId();
   testStaleRefluxTargetMappingFails();
+  for (const bool subcycled : {false, true}) {
+    testComovingRefluxConservesTotals(subcycled, 1.0, 1.0);
+    testComovingRefluxConservesTotals(subcycled, 0.5, 0.5);
+    testComovingRefluxConservesTotals(subcycled, 0.1, 0.1);
+    testComovingRefluxConservesTotals(subcycled, 0.1, 0.2);
+  }
   return 0;
 }

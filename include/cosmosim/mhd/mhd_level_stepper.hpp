@@ -829,6 +829,7 @@ class MhdLevelStepper {
   void idealSsprk2(const MhdStageContext& interval, MhdStageCounters& counters,
                    MhdLevelAdvanceResult& result);
   [[nodiscard]] double evaluateNonIdealRate(MhdNonIdealOperatorKind kind, double scale_factor,
+                              double time_weight,
                                             MhdTransportStageDiagnostics& diagnostics,
                                             MhdLevelAdvanceResult& result);
   void explicitNonIdealSubstep(MhdNonIdealOperatorKind kind, const MhdStageContext& sub,

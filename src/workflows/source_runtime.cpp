@@ -1258,7 +1258,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
   // Create / restore / check the composition of the configured model, then
   // re-derive the mu/T caches of rows a layout event recreated (pass 20A).
   void ensureGasComposition(core::SimulationState& state) {
-    (void)physics::ensureGasCompositionInitialized(state, m_physics_config);
+    (void)physics::ensureGasCompositionInitialized(state, m_physics_config, m_memory_governor);
     (void)m_composition_cache.rederiveAfterLayoutEvent(state, m_composition_closure,
                                                        temperatureReferenceFactor());
   }

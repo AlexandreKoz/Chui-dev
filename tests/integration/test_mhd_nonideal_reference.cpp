@@ -229,9 +229,9 @@ void testHallWhistler() {
   // J . E_H vanishes pointwise; the discrete diagnostic sums E_c J_c over the
   // three edge families (different locations), so it vanishes to O((k dx)^2).
   // Bound it against the Joule rate an equal Ohmic diffusivity would produce,
-  // eta k^2 |delta B|^2 V per evaluation (V = 1, |delta B| = 1e-5).
-  const double joule_scale = eta_hall * k_two_pi * k_two_pi * 1.0e-10 *
-      static_cast<double>(std::max<std::uint64_t>(1U, evaluations));
+  // eta k^2 |delta B|^2 V over the run (V = 1, |delta B| = 1e-5, t = 0.125):
+  // the diagnostic is a time integral, so the bound is one too.
+  const double joule_scale = eta_hall * k_two_pi * k_two_pi * 1.0e-10 * 0.125;
   CHUI_REQUIRE(std::isfinite(work) && std::abs(work) <= 0.05 * joule_scale);
   // Polarity reversal compares two runs of the same resolution (64 cells: the
   // subcycled cost grows as N^3 and the comparison is resolution-independent).

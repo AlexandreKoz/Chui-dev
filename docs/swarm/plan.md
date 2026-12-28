@@ -154,7 +154,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 | D4 | Spectral and two-moment cosmic rays | `EXP-CR02-b`, `CR03`, `CR04-a`, `CR04-b`, `CR05-b`, `CR06`, `CR07-b` | D3 |
 | D5 | Evolving lightcone | `EXP-S03-b` | D1 |
 | A11 | Baryonic test decks in cube, zoom, galaxy and cluster modes | `BAR-V01`, `BAR-V02` | A3 to A7 |
-| B7 | MHD gate decks and performance harness | MHD G, I, N, BP and MP gates | B3 to B5 |
+| B7 | MHD gate decks and performance harness | MHD G, I, N, BP and MP gates, with `MHD-N06` moved from B5 by the owner's choice (needs a forcing interface, or another way to force a manufactured solution) | B3 to B5 |
 | C8 | Resolved supply, disk states, recoil, delayed binaries, seeds, nozzle | RBA P1 BH and AGN | B6, C6 |
 | C9 | Rays, VET, Monte Carlo, hard X-ray, dust and IR, OpenMP and GPU | `EXP-R02-b`, `R03`, `R04`, `R05`; RBA P1 radiation | C7, D1 |
 | D6 | Lyman-alpha, CMB, lensing and SZ | `EXP-L01` to `L03`, `C01` to `C03-b` | C5, D5 |
@@ -162,6 +162,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 | D8 | Virtual observatory and its file formats | `EXP-O01` to `O04` | D7 |
 | B8 | Recursive magnetic AMR subcycling, including across ranks | MHD recursive AMR tier | A2, B4, B5 |
 | C10 | Nonideal RMHD, combined recursive stepping and cosmological reduced light speed | RBA conditional tier, now mandatory | B3, B8, C7 |
+| A12 | **Proposed, not started:** hierarchical time steps for gas runs (`orders/a12.md`) | extends `BAR-T02`; owner decides whether mandatory | A2, A3, A4, owner's go-ahead |
 | Lead | Configuration, example decks, CMake and capability table | `EXP-I02`, `I05`, `I06` | Every order |
 
 ## Merge, test and machine rules

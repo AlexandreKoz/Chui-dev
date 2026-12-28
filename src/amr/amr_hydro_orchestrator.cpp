@@ -836,6 +836,15 @@ void validateGasCellIdRangeAvailable(
       throw std::invalid_argument("production AMR regrid gas-cell-id range collides with identity map");
     }
   }
+  // Gas-species particle rows share their cell's ID by design; any other species
+  // holding one of these IDs would be written twice into ParticleIDs.
+  for (std::size_t row = 0; row < state.particle_sidecar.particle_id.size(); ++row) {
+    const std::uint64_t particle_id = state.particle_sidecar.particle_id[row];
+    if (state.particle_sidecar.species_tag[row] != static_cast<std::uint32_t>(core::ParticleSpecies::kGas) &&
+        particle_id >= first_gas_cell_id && particle_id < last_exclusive) {
+      throw std::invalid_argument("production AMR regrid gas-cell-id range collides with a particle ID");
+    }
+  }
 }
 
 [[nodiscard]] std::uint64_t nextFreePatchId(const core::SimulationState& state, std::size_t count) {
@@ -857,6 +866,11 @@ void validateGasCellIdRangeAvailable(
       throw std::overflow_error("production AMR next gas-cell-id seed overflows uint64");
     }
     candidate = std::max(candidate, gas_cell_id + 1U);
+  }
+  // Same rule as the workflow's regrid ID window: start above particle IDs too,
+  // skipping the upper half reserved for particles born during a run.
+  for (const std::uint64_t particle_id : state.particle_sidecar.particle_id) {
+    if (particle_id < (std::uint64_t{1} << 63U)) candidate = std::max(candidate, particle_id + 1U);
   }
   validateGasCellIdRangeAvailable(state, candidate, count);
   return candidate;
@@ -2659,11 +2673,18 @@ struct AmrSynchronizedSweepWorkspace {
         boundaryClassForSide(patch, all_descriptors, hydro::HydroFaceAxis::kZ, hydro::HydroFaceSide::kLower, periodic_frame),
         boundaryClassForSide(patch, all_descriptors, hydro::HydroFaceAxis::kZ, hydro::HydroFaceSide::kUpper, periodic_frame),
     };
-    if (periodic_box) {
+    geometries.push_back(buildAmrHydroPatchGeometry(state, patch, geometry_options));
+    // A distributed level sweep does not exchange the neighbours of the other
+    // levels' patches, so those are not judged here (the recursive driver has
+    // checked them). Every other sweep sees all neighbours and checks them all.
+    const bool neighbours_visible = distributed_exchange == nullptr ||
+        !distributed_exchange->remote_patches_cover_swept_levels_only || all_cells_active || std::any_of(
+            geometries.back().real_cells.begin(), geometries.back().real_cells.end(),
+            [&isActiveCell](const AmrHydroCellDescriptor& cell) { return isActiveCell(cell.local_cell_row); });
+    if (periodic_box && neighbours_visible) {
       validatePeriodicAmrPatchTopology(
           patch, all_descriptors, options.periodic_box_extent_comoving, geometry_options.boundary_classes);
     }
-    geometries.push_back(buildAmrHydroPatchGeometry(state, patch, geometry_options));
     populateAmrHydroFluxRegisterFaces(geometries.back(), all_descriptors,
         periodic_box ? options.periodic_box_extent_comoving : std::array<double, 3>{0.0, 0.0, 0.0});
     const std::uint64_t actual = geometries.back().ownedCapacityBytes();
@@ -3795,7 +3816,7 @@ ProductionAmrHydroDiagnostics advanceProductionAmrHydroRecursiveImpl(
   std::vector<std::vector<std::uint32_t>> rows_by_level;
   std::vector<std::uint32_t> ratio_to_next;
   try {
-  descriptors = buildProductionAmrPatchDescriptors(state);
+  if (!empty_rank) descriptors = buildProductionAmrPatchDescriptors(state);
   requireCapacity(descriptors, state.patches.size());
   levels.reserve(level_count);
   requireCapacity(levels, level_count);
@@ -3873,6 +3894,26 @@ ProductionAmrHydroDiagnostics advanceProductionAmrHydroRecursiveImpl(
           }
         }
       }
+    }
+  }
+  // Full periodic tiling check of every local patch, active or not, while the
+  // neighbours of all levels are in view: the level sweeps exchange fewer.
+  if (options.physical_boundary_kind == hydro::HydroBoundaryKind::kPeriodic) {
+    const internal::AmrPeriodicFrame frame =
+        internal::makeAmrPeriodicFrame(true, options.periodic_box_extent_comoving);
+    for (const PatchDescriptor& patch : descriptors) {
+      std::array<AmrHydroBoundaryClass, 6> classes{};
+      std::size_t slot = 0U;
+      for (const hydro::HydroFaceAxis axis : {hydro::HydroFaceAxis::kX, hydro::HydroFaceAxis::kY, hydro::HydroFaceAxis::kZ}) {
+        for (const hydro::HydroFaceSide side : {hydro::HydroFaceSide::kLower, hydro::HydroFaceSide::kUpper}) {
+          classes[slot] = boundaryClassForSide(patch, descriptors, axis, side, frame);
+          if (classes[slot] == AmrHydroBoundaryClass::kPhysical) {
+            classes[slot] = boundaryClassForSide(patch, remote_neighbours, axis, side, frame);
+          }
+          ++slot;
+        }
+      }
+      validatePeriodicAmrPatchTopology(patch, descriptors, options.periodic_box_extent_comoving, classes);
     }
   }
   ratio_to_next.assign(levels.size(), 1U);
@@ -3968,7 +4009,8 @@ ProductionAmrHydroDiagnostics advanceProductionAmrHydroRecursiveImpl(
                   .ghost_hydro_epoch = ghost_hydro_epoch,
                   .expected_ghost_hydro_epoch = ghost_hydro_epoch,
                   .remote_patches = remote_patches,
-                  .outbound_remote_flux_registers = &outbound}));
+                  .outbound_remote_flux_registers = &outbound,
+                  .remote_patches_cover_swept_levels_only = true}));
         } else {
           accumulateDiagnostics(diagnostics, advanceProductionAmrHydro(
               state, rows_by_level[i], update, source_context, solver, riemann_solver, source_terms, level_options));

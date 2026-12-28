@@ -130,39 +130,6 @@ void setNormal(hydro::HydroFace& face, hydro::HydroFaceAxis axis, hydro::HydroFa
   return hydro::k_invalid_cell_index;
 }
 
-[[nodiscard]] std::uint64_t sourceGasCellIdForGhost(
-    const AmrHydroPatchGeometry& patch_geometry,
-    hydro::HydroFaceAxis axis,
-    hydro::HydroFaceSide side,
-    std::size_t a,
-    std::size_t b,
-    AmrHydroBoundaryClass boundary_class) {
-  if (boundary_class != AmrHydroBoundaryClass::kPhysical) {
-    return 0U;
-  }
-
-  const auto& geometry = patch_geometry.geometry;
-  std::size_t source = hydro::k_invalid_cell_index;
-  switch (axis) {
-    case hydro::HydroFaceAxis::kX: {
-      const std::size_t i = side == hydro::HydroFaceSide::kLower ? geometry.nx - 1U : 0U;
-      source = geometry.linearCellIndex(i, a, b);
-      break;
-    }
-    case hydro::HydroFaceAxis::kY: {
-      const std::size_t j = side == hydro::HydroFaceSide::kLower ? geometry.ny - 1U : 0U;
-      source = geometry.linearCellIndex(a, j, b);
-      break;
-    }
-    case hydro::HydroFaceAxis::kZ: {
-      const std::size_t k = side == hydro::HydroFaceSide::kLower ? geometry.nz - 1U : 0U;
-      source = geometry.linearCellIndex(a, b, k);
-      break;
-    }
-  }
-  return patch_geometry.gas_cell_ids.at(source);
-}
-
 void appendBoundaryGhost(
     AmrHydroPatchGeometry& patch_geometry,
     const AmrHydroGeometryOptions& options,
@@ -177,8 +144,6 @@ void appendBoundaryGhost(
   const std::size_t ghost_cell = geometry.cellCount() + ghost_slot;
   const std::size_t owner = boundaryOwner(geometry, axis, side, a, b);
   const std::uint64_t owner_gas_cell_id = patch_geometry.gas_cell_ids.at(owner);
-  const std::uint64_t source_gas_cell_id =
-      sourceGasCellIdForGhost(patch_geometry, axis, side, a, b, boundary_class);
 
   // Periodic physical boundary: the ghost is the wrapped cell of the SAME
   // patch (valid only when the patch spans the periodic box along this axis;
@@ -191,6 +156,12 @@ void appendBoundaryGhost(
   const std::size_t wrapped_source = periodic_wrap
       ? wrappedPeriodicSource(geometry, axis, side, a, b)
       : owner;
+  // Stable identity of that same source, read by composition transport as the
+  // inflow donor: the wrapped cell on a periodic face, the owner on open and
+  // reflective faces. A non-physical ghost is traced by the orchestrator.
+  const std::uint64_t source_gas_cell_id = boundary_class == AmrHydroBoundaryClass::kPhysical
+      ? patch_geometry.gas_cell_ids.at(wrapped_source)
+      : 0U;
   geometry.ghost_cells.push_back(hydro::HydroGhostCell{
       .owner_real_cell = owner,
       .source_real_cell = wrapped_source,

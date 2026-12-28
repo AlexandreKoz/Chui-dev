@@ -69,7 +69,17 @@ int main() {
     state.radiation.energy_density_comoving[i] = 1.0 + 0.01 * static_cast<double>(i);
     state.radiation.flux_x_comoving[i] = 0.3 * state.radiation.energy_density_comoving[i];
   }
+  // Photochemistry remainder: a mass per cell, so splits and merges keep the sum.
+  auto& rem = state.radiation.species_remainder_mass_code;
+  rem.resize(64U * 5U);
+  for (std::size_t i = 0; i < rem.size(); ++i) rem[i] = (i % 2U == 0U ? 1.0 : -1.0) * 1.0e-20 * static_cast<double>(i + 1U);
   const core::RadiationMomentSoa original = state.radiation;
+  auto species = [](const core::RadiationMomentSoa& r) {
+    std::array<double, 5> sum{};
+    for (std::size_t i = 0; i < r.species_remainder_mass_code.size(); ++i) sum[i % 5U] += r.species_remainder_mass_code[i];
+    return sum;
+  };
+  const auto species_before = species(original);
   const auto before = integrals(state.radiation);
   // Refine: root becomes a covered parent; eight children leaves.
   state.resizePatches(9U);
@@ -79,6 +89,11 @@ int main() {
   rad::remapRadiationAfterRegrid(state, 0U, nullptr);
   CHUI_REQUIRE(state.radiation.patches.size() == 8U);
   const auto refined = integrals(state.radiation);
+  CHUI_REQUIRE(state.radiation.species_remainder_mass_code.size() == 8U * 64U * 5U);
+  CHUI_REQUIRE(state.radiation.species_remainder_mass_code[0] == original.species_remainder_mass_code[0] / 8.0);
+  for (std::size_t q = 0; q < 5U; ++q) {
+    CHUI_REQUIRE(std::abs(species(state.radiation)[q] - species_before[q]) <= 1.0e-13 * std::abs(species_before[q]));
+  }
   for (int q = 0; q < 4; ++q) CHUI_REQUIRE(std::abs(refined[q] - before[q]) <= 1.0e-13 * std::abs(before[q]) + 1e-300);
   for (std::size_t i = 0; i < state.radiation.energy_density_comoving.size(); ++i) {
     CHUI_REQUIRE(std::abs(state.radiation.flux_x_comoving[i]) <= state.radiation.energy_density_comoving[i]);
@@ -91,6 +106,11 @@ int main() {
   for (std::size_t i = 0; i < original.energy_density_comoving.size(); ++i) {
     CHUI_REQUIRE(std::abs(state.radiation.energy_density_comoving[i] - original.energy_density_comoving[i]) <=
                  1.0e-14 * original.energy_density_comoving[i]);
+  }
+  CHUI_REQUIRE(state.radiation.species_remainder_mass_code.size() == 64U * 5U);
+  for (std::size_t i = 0; i < 64U * 5U; ++i) {
+    CHUI_REQUIRE(std::abs(state.radiation.species_remainder_mass_code[i] - original.species_remainder_mass_code[i]) <=
+                 1.0e-14 * std::abs(original.species_remainder_mass_code[i]));
   }
   // Uncovered leaf: a patch outside the old records is refused.
   state.resizePatches(2U);

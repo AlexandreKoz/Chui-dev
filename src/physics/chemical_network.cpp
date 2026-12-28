@@ -516,7 +516,9 @@ double collisionalDissociationH2ByH(double t, double n_h_nuclei, double x_h, dou
   const double ncr = h2DissociationCriticalDensity(t, x_h, x_h2, x_he);
   // GA08 eq. 13 in log space: weight w = (n/ncr)/(1 + n/ncr).
   const double ratio = std::isfinite(ncr) ? std::max(n_h_nuclei, 0.0) / ncr : 0.0;
-  const double w = ratio / (1.0 + ratio);
+  // A critical density that underflows to zero (hot gas, eq. 17) gives an
+  // infinite ratio, for which the weight is its limit of 1.
+  const double w = std::isinf(ratio) ? 1.0 : ratio / (1.0 + ratio);
   return std::pow(10.0, w * log_lte + (1.0 - w) * log_v0);
 }
 double dissociativeRecombinationH2plus(double t) {

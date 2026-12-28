@@ -771,6 +771,11 @@ bool maybeWriteOutputs(
               snapshot_verification.detail);
         }
       }
+      // Member files, under both verification policies (the single-file
+      // partition verifier already includes this check).
+      if (!collective_single_file) {
+        io::verifyScienceSnapshotMagneticOutputHdf5(report.snapshot_path, snapshot_payload, snapshot_policy);
+      }
     } catch (...) {
       local_snapshot_readback_failure = std::current_exception();
     }

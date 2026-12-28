@@ -80,7 +80,9 @@ constexpr std::string_view k_restart_schema_name_v27 = "cosmosim_restart_v27";
 // tests for the optional MHD/radiation groups).
 constexpr std::uint32_t k_restart_schema_v28 = 28;
 constexpr std::string_view k_restart_schema_name_v28 = "cosmosim_restart_v28";
-constexpr std::uint32_t k_radiation_restart_group_schema = 1U;
+// v2 adds species_remainder_mass_code; v1 checkpoints load with a zero
+// remainder. The science-output radiation group stays at v1.
+constexpr std::uint32_t k_radiation_restart_group_schema = 2U;
 
 struct RestartSchemaCapabilities {
   bool mhd = false;
@@ -2041,11 +2043,12 @@ void validateAmrTemporalBoundaryHistoryForRestart(const core::SimulationState& s
 }
 
 void writeRadiationRestartGroup(hid_t root, const core::RadiationMomentSoa& rad,
-                                const char* parent_path = "/state", const char* group_name = "radiation") {
+                                const char* parent_path = "/state", const char* group_name = "radiation",
+                                bool restart_payload = true) {
   if (!rad.isConsistent()) throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: inconsistent radiation state");
   Hdf5Handle state_group(openOrCreateGroup(root, parent_path));
   Hdf5Handle g(openOrCreateGroup(state_group.get(), group_name));
-  writeScalarU32Attribute(g.get(), "schema_version", k_radiation_restart_group_schema);
+  writeScalarU32Attribute(g.get(), "schema_version", restart_payload ? k_radiation_restart_group_schema : 1U);
   writeScalarStringAttribute(g.get(), "contract", rad.contract);
   writeScalarStringAttribute(g.get(), "spectral_profile", rad.spectral_profile);
   writeScalarStringAttribute(g.get(), "spectral_definition_sha256", rad.spectral_definition_sha256);
@@ -2086,11 +2089,16 @@ void writeRadiationRestartGroup(hid_t root, const core::RadiationMomentSoa& rad,
   writeDataset1d(g.get(), "flux_x_comoving", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, rad.flux_x_comoving);
   writeDataset1d(g.get(), "flux_y_comoving", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, rad.flux_y_comoving);
   writeDataset1d(g.get(), "flux_z_comoving", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, rad.flux_z_comoving);
+  if (restart_payload) {
+    writeDataset1d(g.get(), "species_remainder_mass_code", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE,
+                   rad.species_remainder_mass_code);
+  }
 }
 
 [[nodiscard]] core::RadiationMomentSoa readRadiationRestartGroup(hid_t file, double expected_scale_factor) {
   Hdf5Handle g(openRequiredGroup(file, "/state/radiation"));
-  if (readScalarU32Attribute(g.get(), "schema_version") != k_radiation_restart_group_schema) {
+  const std::uint32_t group_schema = readScalarU32Attribute(g.get(), "schema_version");
+  if (group_schema != 1U && group_schema != k_radiation_restart_group_schema) {
     throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: unsupported /state/radiation group schema");
   }
   core::RadiationMomentSoa rad;
@@ -2143,9 +2151,13 @@ void writeRadiationRestartGroup(hid_t root, const core::RadiationMomentSoa& rad,
   rad.flux_x_comoving = readDataset1dAligned<double>(g.get(), "flux_x_comoving", H5T_NATIVE_DOUBLE);
   rad.flux_y_comoving = readDataset1dAligned<double>(g.get(), "flux_y_comoving", H5T_NATIVE_DOUBLE);
   rad.flux_z_comoving = readDataset1dAligned<double>(g.get(), "flux_z_comoving", H5T_NATIVE_DOUBLE);
+  if (group_schema >= 2U) {
+    rad.species_remainder_mass_code =
+        readDataset1dAligned<double>(g.get(), "species_remainder_mass_code", H5T_NATIVE_DOUBLE);
+  }
   if (!rad.isConsistent()) throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: restored radiation state inconsistent");
   for (const auto* lane : {&rad.energy_density_comoving, &rad.flux_x_comoving, &rad.flux_y_comoving,
-                           &rad.flux_z_comoving}) {
+                           &rad.flux_z_comoving, &rad.species_remainder_mass_code}) {
     for (const double v : *lane) {
       if (!std::isfinite(v)) throw std::runtime_error("RT_RESTART_SCHEMA_MISMATCH: non-finite radiation moment");
     }
@@ -2888,7 +2900,7 @@ void writeRestartDiagnosticsGroup(hid_t root, const RestartDiagnosticsSummary& d
 void writeRadiationScienceGroup(std::int64_t hdf5_file, const core::RadiationMomentSoa& rad,
                                 const std::string& parent_path, const std::string& group_name) {
   const hid_t file = static_cast<hid_t>(hdf5_file);
-  writeRadiationRestartGroup(file, rad, parent_path.c_str(), group_name.c_str());
+  writeRadiationRestartGroup(file, rad, parent_path.c_str(), group_name.c_str(), false);
   Hdf5Handle parent(openOrCreateGroup(file, parent_path.c_str()));
   Hdf5Handle g(openOrCreateGroup(parent.get(), group_name.c_str()));
   writeScalarStringAttribute(g.get(), "science_schema", "chui_rt_science_moments_v1");
@@ -3416,6 +3428,12 @@ RestartIntegrityDigests restartPayloadIntegrityDigestsImpl(
                              &rad.flux_z_comoving}) {
       append_u64(static_cast<std::uint64_t>(lane->size()));
       for (const double v : *lane) append_u64(std::bit_cast<std::uint64_t>(v));
+    }
+    // Group v2. An empty (zero) remainder adds nothing, so digests of version 1
+    // checkpoints are unchanged.
+    if (!rad.species_remainder_mass_code.empty()) {
+      append_u64(static_cast<std::uint64_t>(rad.species_remainder_mass_code.size()));
+      for (const double v : rad.species_remainder_mass_code) append_u64(std::bit_cast<std::uint64_t>(v));
     }
   }
 

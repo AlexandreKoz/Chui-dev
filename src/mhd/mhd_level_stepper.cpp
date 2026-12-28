@@ -2373,6 +2373,7 @@ void MhdLevelStepper::idealSsprk2(const MhdStageContext& interval, MhdStageCount
 // ---------------------------------------------------------------------------
 
 double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, double scale_factor,
+                                             double time_weight,
                                              MhdTransportStageDiagnostics& diagnostics,
                                              MhdLevelAdvanceResult& result) {
   exchangeHalo(scale_factor);
@@ -2407,6 +2408,10 @@ double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, doubl
     }
     for (BatchSlot& slot : m_slots) {
       local_stable = std::min(local_stable, slot.stable_dt);
+      // computeEmf accumulates the J.E rates; the reported integrals are the
+      // rates times this evaluation's weight in the time-integrated EMF.
+      slot.transport.joule_heating_integral *= time_weight;
+      slot.transport.hall_work_integral *= time_weight;
       diagnostics += slot.transport;
       slot.transport = MhdTransportStageDiagnostics{};
       result.ghost_prolongation_slope_fallbacks += slot.slope_fallbacks;
@@ -2463,7 +2468,7 @@ void MhdLevelStepper::explicitNonIdealSubstep(MhdNonIdealOperatorKind kind,
     }
   };
   snapshotStage0(false);
-  require_stable(evaluateNonIdealRate(kind, sub.scale_factor, diagnostics, result));
+  require_stable(evaluateNonIdealRate(kind, sub.scale_factor, 0.5 * h, diagnostics, result));
   collective("nonideal.substep1", [&]() {
     for (PatchRuntime& patch : m_local) {
       std::span<double> energy = patch.binding.gas->totalEnergy();
@@ -2478,7 +2483,7 @@ void MhdLevelStepper::explicitNonIdealSubstep(MhdNonIdealOperatorKind kind,
     }
   });
   reconcileFaces(false, nullptr);
-  require_stable(evaluateNonIdealRate(kind, sub.scale_factor_end, diagnostics, result));
+  require_stable(evaluateNonIdealRate(kind, sub.scale_factor_end, 0.5 * h, diagnostics, result));
   collective("nonideal.substep2", [&]() {
     for (PatchRuntime& patch : m_local) {
       std::span<double> energy = patch.binding.gas->totalEnergy();
@@ -2516,12 +2521,26 @@ void MhdLevelStepper::rkl2Cycle(const MhdStageContext& sub, std::int32_t stages,
       throw MhdError(MhdErrorCode::kStiffnessBudgetExceeded, std::move(failure));
     }
   };
+  // Weight of every L evaluation in Y_s, from the recurrence run backwards:
+  // influence[j] = dY_s/dY_j. Used only by the heating diagnostics.
+  std::vector<double> influence(static_cast<std::size_t>(stages) + 3U, 0.0);
+  influence[static_cast<std::size_t>(stages)] = 1.0;
+  for (auto j = static_cast<std::size_t>(stages) - 1U; j >= 1U; --j) {
+    influence[j] = coefficients.mu[j + 1U] * influence[j + 1U] +
+        (j + 2U <= static_cast<std::size_t>(stages)
+             ? coefficients.nu[j + 2U] * influence[j + 2U]
+             : 0.0);
+  }
+  double y0_rate_weight = coefficients.mu_tilde[1] * influence[1];
+  for (std::size_t j = 2U; j <= static_cast<std::size_t>(stages); ++j) {
+    y0_rate_weight += coefficients.gamma_tilde[j] * influence[j];
+  }
   // Pass 06: the RKL2 L(Y_0) EMF borrows idle slot signal lanes for this cycle.
   lendRklEmf();
   RollbackGuard rkl_lease([this]() noexcept { returnRklEmf(); });
   snapshotStage0(false);  // Y_0 (energy + faces + integrals)
-  require_stable(
-      evaluateNonIdealRate(MhdNonIdealOperatorKind::kDiffusion, a_mid, diagnostics, result));
+  require_stable(evaluateNonIdealRate(MhdNonIdealOperatorKind::kDiffusion, a_mid,
+                                      y0_rate_weight * tau, diagnostics, result));
   collective("rkl2.stage1", [&]() {
     for (PatchRuntime& patch : m_local) {
       // Keep L(Y_0) and Y_{j-2} := Y_0.
@@ -2557,8 +2576,9 @@ void MhdLevelStepper::rkl2Cycle(const MhdStageContext& sub, std::int32_t stages,
     const double y0_weight = 1.0 - mu - nu;
     const double mu_tilde_tau = coefficients.mu_tilde[index] * tau;
     const double gamma_tilde_tau = coefficients.gamma_tilde[index] * tau;
-    require_stable(
-        evaluateNonIdealRate(MhdNonIdealOperatorKind::kDiffusion, a_mid, diagnostics, result));
+    require_stable(evaluateNonIdealRate(MhdNonIdealOperatorKind::kDiffusion, a_mid,
+                                        coefficients.mu_tilde[index] * influence[index] * tau,
+                                        diagnostics, result));
     collective("rkl2.stage", [&]() {
       for (PatchRuntime& patch : m_local) {
         // Y_j = mu Y_{j-1} + nu Y_{j-2} + (1-mu-nu) Y_0 + mu~ tau L(Y_{j-1})

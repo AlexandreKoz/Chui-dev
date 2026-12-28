@@ -413,9 +413,9 @@ struct MagneticFaceSoa {
 // radiation moments for on-the-fly multigroup M1 transport. Core-owned
 // storage lane only (shapes and bytes; no RT algorithm). One record per
 // authoritative LEAF patch, keyed by (patch_id, geometry_generation); cell
-// order inside a record equals the hydro patch cell order (local index
-// ix + nx (iy + ny iz)), so RT cell c of a record couples to gas row
-// PatchSoa::first_cell + c without a map. Lanes are group-major per patch:
+// order inside a record is the x-fastest lattice
+// index ix + nx (iy + ny iz). Gas rows of a patch may be stored in any order,
+// so RT cells are matched to rows by cell centre. Lanes are group-major per patch:
 //   value(record, g, c) = lane[record.value_offset + g * ncell + c].
 // Stored convention: comoving moment densities E_comov = a^4 E_phys,
 // F_comov = a^4 F_phys at PHYSICAL group edges (RT companion section 4);
@@ -452,6 +452,19 @@ struct RadiationMomentSoa {
   AlignedVector<double> flux_y_comoving;
   AlignedVector<double> flux_z_comoving;
 
+  // Photochemistry rounding remainder (/state/radiation group v2): the part of
+  // each H/He species mass the composition lanes cannot hold, in lane (mass)
+  // units. Cell-major, k_species_remainder_count values per radiation cell in
+  // the order HI, HII, HeI, HeII, HeIII; see radiation_remainder.hpp. Empty
+  // means zero everywhere (grey RT, fresh runs, version 1 checkpoints).
+  static constexpr std::size_t k_species_remainder_count = 5U;
+  AlignedVector<double> species_remainder_mass_code;
+
+  // First remainder value of a record (value_offset counts cells x groups).
+  [[nodiscard]] std::size_t speciesRemainderOffset(const RadiationPatchRecord& record) const noexcept {
+    return static_cast<std::size_t>(record.value_offset / group_count) * k_species_remainder_count;
+  }
+
   // Continuation v03 (A05-07): physical speed of light in code units, a
   // configuration MIRROR set by the RT owner each epoch (not persisted; 0 =
   // unknown). Used only to validate the physical flux cone |F| <= c E of
@@ -462,7 +475,7 @@ struct RadiationMomentSoa {
   // disabled": an enabled zero-work rank is empty() but initialized().
   [[nodiscard]] bool empty() const noexcept {
     return patches.empty() && energy_density_comoving.empty() && flux_x_comoving.empty() &&
-        flux_y_comoving.empty() && flux_z_comoving.empty();
+        flux_y_comoving.empty() && flux_z_comoving.empty() && species_remainder_mass_code.empty();
   }
   // Continuation v03 (A05-07): RT model identity is present (group count and
   // spectral hash), independent of local cells. Every rank of an RT run is
@@ -477,6 +490,7 @@ struct RadiationMomentSoa {
     flux_x_comoving.clear();
     flux_y_comoving.clear();
     flux_z_comoving.clear();
+    species_remainder_mass_code.clear();
     group_edges_ev.clear();
     spectral_profile.clear();
     spectral_definition_sha256.clear();
@@ -705,6 +719,32 @@ class ModuleSidecarRegistry {
     BlockMap::node_type m_node;   // new module: inserted as a node
     BlockMap m_replacement;       // new module: private pre-sized table
   };
+  // Several blocks that must become visible together (RBA-F06). Two blocks
+  // prepared one by one for modules not yet present each size their private
+  // table for size()+1, so the second publish() cannot follow the first.
+  // prepareGroup() performs every fallible step for all of them; publish()
+  // then installs all with no allocation, validation or throw. Same rules as
+  // PreparedBlock otherwise. Module names in one group must be distinct.
+  class PreparedGroup {
+   public:
+    PreparedGroup() = default;
+    PreparedGroup(PreparedGroup&&) noexcept = default;
+    PreparedGroup& operator=(PreparedGroup&&) noexcept = default;
+    PreparedGroup(const PreparedGroup&) = delete;
+    PreparedGroup& operator=(const PreparedGroup&) = delete;
+    [[nodiscard]] bool valid() const noexcept { return m_owner != nullptr; }
+
+   private:
+    friend class ModuleSidecarRegistry;
+    const ModuleSidecarRegistry* m_owner = nullptr;
+    std::size_t m_size_at_prepare = 0U;
+    std::vector<ModuleSidecarBlock> m_existing;  // swapped into their slots
+    std::vector<BlockMap::node_type> m_nodes;    // inserted as new nodes
+    BlockMap m_replacement;                      // private table sized for size()+new
+  };
+  [[nodiscard]] PreparedGroup prepareGroup(std::vector<ModuleSidecarBlock> blocks);
+  void publish(PreparedGroup& prepared) noexcept;
+
   // Legacy entry: structure allocations are charged to the caller's active
   // StructuralGrowthLimit, if any, and are otherwise unbounded.
   [[nodiscard]] PreparedBlock prepare(ModuleSidecarBlock block);
@@ -1081,6 +1121,8 @@ struct AmrPatchMigrationRecord {
   std::vector<double> radiation_flux_x_comoving;
   std::vector<double> radiation_flux_y_comoving;
   std::vector<double> radiation_flux_z_comoving;
+  // Wire v9: photochemistry remainder of the patch (empty = zero).
+  std::vector<double> radiation_species_remainder_mass_code;
 };
 
 // Pass 09 (M08-04/M07-11): RUN-WIDE magnetic identity of a patch migration.

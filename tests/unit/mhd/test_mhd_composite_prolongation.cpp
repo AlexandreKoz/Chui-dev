@@ -199,6 +199,58 @@ void testAnisotropicCells() {
   CHUI_REQUIRE(measure(children).within(k_tolerance));
 }
 
+// MHD-F1: boundary data that is a pure checkerboard on the two parent faces
+// normal to axis a, with zero field on the other four, carries no current along a
+// at the parent centre. The interior fine edges there must reproduce that for
+// non-cubic cells (Toth-Roe); divergence alone does not fix this freedom.
+void testInteriorCurlOnNonCubicCells() {
+  const std::array<double, 3> spacing{0.1, 0.37, 1.9};
+  const MhdPatchGeometry g = patch({2, 2, 2}, spacing, {0.0, 0.0, 0.0});
+  const MhdFaceFluxStorage parent(g);  // zero parent flux on every face
+  const double amplitude = 0.3;
+  for (std::size_t a = 0; a < 3U; ++a) {
+    const std::size_t u = (a + 1U) % 3U;
+    const std::size_t v = (a + 2U) % 3U;
+    MhdProlongationConstraints constraints{};
+    auto& plane = constraints.planes[2U * a];
+    plane.prescribed_mask.assign(4U, 1U);
+    plane.prescribed_flux.assign(16U, 0.0);
+    for (std::size_t q = 0; q < 16U; ++q) {
+      const std::size_t f1 = q % 4U;
+      const std::size_t f2 = q / 4U;
+      plane.prescribed_flux[q] = ((f1 + f2) % 2U == 0U) ? amplitude : -amplitude;
+    }
+    std::array<MhdFaceFluxStorage, 8> children{};
+    CHUI_REQUIRE(MhdAmrSynchronizer::prolongFaceFluxesConstrained(
+                     g, parent.fluxX(), parent.fluxY(), parent.fluxZ(), constraints, children,
+                     k_tolerance)
+                     .ok);
+    const std::array<double, 3> d{0.5 * spacing[0], 0.5 * spacing[1], 0.5 * spacing[2]};
+    for (const MhdFaceFluxStorage& child : {children[0]}) {
+      const auto field = [&](std::size_t axis, const std::array<std::size_t, 3>& c) {
+        const double area = d[(axis + 1U) % 3U] * d[(axis + 2U) % 3U];
+        const double flux = axis == 0U ? child.faceFluxX(c[0], c[1], c[2])
+                            : axis == 1U ? child.faceFluxY(c[0], c[1], c[2])
+                                         : child.faceFluxZ(c[0], c[1], c[2]);
+        return flux / area;
+      };
+      // Curl along a on the interior fine edge at (u, v) = (1, 1).
+      std::array<std::size_t, 3> lo_u{};
+      lo_u[u] = 1U;  // u-normal face below the edge in v
+      std::array<std::size_t, 3> hi_u = lo_u;
+      hi_u[v] = 1U;
+      std::array<std::size_t, 3> lo_v{};
+      lo_v[v] = 1U;
+      std::array<std::size_t, 3> hi_v = lo_v;
+      hi_v[u] = 1U;
+      const double dv_du = (field(v, hi_v) - field(v, lo_v)) / d[u];
+      const double du_dv = (field(u, hi_u) - field(u, lo_u)) / d[v];
+      CHUI_REQUIRE(std::abs(dv_du) + std::abs(du_dv) > 1.0e-3);  // non-trivial interior field
+      CHUI_REQUIRE(std::abs(dv_du - du_dv) <= 1.0e-12 * (std::abs(dv_du) + std::abs(du_dv)));
+    }
+  }
+}
+
 void testNonFiniteRejected() {
   const MhdPatchGeometry g = patch({2, 2, 2}, {1.0, 1.0, 1.0}, {0.0, 0.0, 0.0});
   MhdFaceFluxStorage faces = solenoidal(g);
@@ -230,6 +282,7 @@ int main() {
   testPrescribedTwistAuthority();
   testSimultaneousNeighboursAgree();
   testAnisotropicCells();
+  testInteriorCurlOnNonCubicCells();
   testNonFiniteRejected();
   return 0;
 }

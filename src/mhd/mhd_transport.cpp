@@ -1211,6 +1211,14 @@ void MhdNonIdealRateOperator::computeEmf(MhdNonIdealOperatorKind kind,
             if (e[node_axis] == 0 || e[node_axis] == n[node_axis]) {
               edge_weight *= 0.5;
             }
+            // Tangential E vanishes on a conducting wall (applied below), so a
+            // wall edge does no heating or work.
+            if ((e[node_axis] == 0 &&
+                 boundary.lower[node_axis] == MhdBoundaryKind::kReflectingConductingWall) ||
+                (e[node_axis] == n[node_axis] &&
+                 boundary.upper[node_axis] == MhdBoundaryKind::kReflectingConductingWall)) {
+              edge_weight = 0.0;
+            }
           }
           if (kind == MhdNonIdealOperatorKind::kDiffusion) {
             const std::array<double, 3> field_vector = nonIdealElectricField(

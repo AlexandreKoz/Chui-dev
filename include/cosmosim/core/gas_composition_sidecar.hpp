@@ -183,6 +183,12 @@ class GasCompositionSidecar {
   [[nodiscard]] bool isConsistent(std::size_t expected_rows) const noexcept;
 
   [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept;
+  // What ownedCapacityBytes() will be for a freshly configured sidecar with
+  // this layout, so the bytes can be reserved before configure() allocates.
+  // sparse_lane_count is 0 for dense storage. Throws std::overflow_error.
+  [[nodiscard]] static std::uint64_t forecastCapacityBytes(
+      const GasCompositionLayoutDescriptor& descriptor, std::size_t sparse_lane_count,
+      std::size_t row_count, std::size_t sparse_row_capacity);
   [[nodiscard]] std::uint64_t currentSizeBytes() const noexcept;
 
   AlignedVector<std::uint64_t> gas_cell_id;

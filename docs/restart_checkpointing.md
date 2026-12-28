@@ -980,3 +980,14 @@ streaming verifier expects v26 for magnetized payloads.
 * **Reproducibility impact.** Restarted, migrated and regridded Part-2 runs change in every consumer of mu or T that
   used a fallback. An uninterrupted run and its restart now see the same mu. Runs without a composition are unchanged.
 * `equilibrium_primordial` stores no species, so its rows keep an unknown mu until the next chemistry commit.
+
+## Radiation group version 2: photochemistry remainder (2026-12-25)
+
+* `/state/radiation` is now `schema_version = 2`. It adds `species_remainder_mass_code` (f64), five values per
+  radiation cell in the order HI, HII, HeI, HeII, HeIII, cell-major in record order: the part of each species mass
+  that the composition lanes cannot hold. The dataset has length 0 when every remainder is zero.
+* Version 1 groups load with a zero remainder. The payload digest includes the remainder only when the dataset is
+  not empty, so version 1 digests are unchanged. Older readers refuse version 2.
+* Restart schema numbers (v27, v28) are unchanged. The science-output radiation group stays at version 1 and does
+  not carry the remainder.
+* The AMR patch migration wire is version 9: it carries the remainder of a migrating patch.

@@ -244,6 +244,31 @@ void test_patch_commit_rejects_stale_gas_ghost_epoch() {
   assert(state.rowForGasCellId(7002).has_value());
 }
 
+// Temporal history stores a lattice position, not a row offset: a patch whose
+// rows are stored in another order migrates all the same.
+void test_temporal_history_follows_cell_positions() {
+  SimulationState state;
+  seedPatchState(state);
+  // Row 0 of patch 101 is now lattice cell 1 and row 1 is lattice cell 0.
+  std::swap(state.cells.center_x_comoving[0], state.cells.center_x_comoving[1]);
+  std::vector<cosmosim::core::AmrTemporalBoundaryHistoryRecord> history(
+      state.amr_temporal_boundary_history.records().begin(), state.amr_temporal_boundary_history.records().end());
+  history[0].cells[0].patch_local_cell = 1U;
+  history[0].cells[1].patch_local_cell = 0U;
+  state.amr_temporal_boundary_history.assign(history);
+
+  const std::array<std::uint32_t, 1> outbound_patch{0};
+  AmrPatchMigrationCommit commit;
+  commit.world_rank = 0;
+  commit.expected_gas_cell_identity_generation = state.gasCellIdentityGeneration();
+  commit.expected_ghost_hydro_epoch = 42;
+  commit.outbound_local_patch_indices = {0};
+  commit.inbound_records = state.packAmrPatchMigrationRecords(outbound_patch, 42);
+  state.commitAmrPatchMigration(commit);
+  assert(state.amr_temporal_boundary_history.size() == 1U);
+  assert(state.validateOwnershipInvariants());
+}
+
 // A sidecar host link is a local cell row: a patch may only take it away with
 // the particle that owns it, and an arriving particle names its host by
 // gas_cell_id.
@@ -316,6 +341,7 @@ void test_migration_keeps_sidecar_host_links() {
 }  // namespace
 
 int main() {
+  test_temporal_history_follows_cell_positions();
   test_migration_keeps_sidecar_host_links();
   test_patch_payload_carries_descriptor_and_gas_sidecars_atomically();
   test_patch_commit_rejects_stale_gas_ghost_epoch();

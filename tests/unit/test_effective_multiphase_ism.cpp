@@ -149,9 +149,23 @@ void testClosureSharesReadOnlyTable() {
   assert(closure.table().tableHash() == table->tableHash());
 }
 
+// A tabulated (TREECOOL) UV background gives ionization and heating rates per
+// ion, which this z = 0 hot-phase reference cannot use: it applies no UV
+// heating instead of refusing at startup.
+void testReferenceCoolingWithTabulatedUvBackground() {
+  cosmosim::core::PhysicsConfig physics;
+  physics.uv_background_model = cosmosim::core::UvBackgroundModel::kTreecoolTable;
+  const auto provider = cosmosim::physics::makeEffectiveIsmReferenceCoolingProvider(physics);
+  const auto rates = provider.lookupRates(cosmosim::physics::CoolingRateQuery{
+      .temperature_k = 1.0e6, .hydrogen_number_density_cgs = 0.1, .metallicity_mass_fraction = 0.0, .redshift = 0.0});
+  assert(rates.heating_rate_erg_cm3_s == 0.0);
+  assert(rates.cooling_rate_erg_cm3_s > 0.0);
+}
+
 }  // namespace
 
 int main() {
+  testReferenceCoolingWithTabulatedUvBackground();
   testThresholdAndDensityScaling();
   testTableDeterminismMonotonicityAndDerivative();
   testQeosLimitsAndThresholdContinuity();

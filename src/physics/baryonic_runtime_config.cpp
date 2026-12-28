@@ -49,22 +49,58 @@ PrimordialCompositionPolicy primordialPolicyFromConfig(const core::PhysicsConfig
   return PrimordialCompositionPolicy{.helium_mass_fraction = physics.chemistry_primordial_helium_mass_fraction};
 }
 
-bool ensureGasCompositionInitialized(core::SimulationState& state, const core::PhysicsConfig& physics) {
+GasCompositionInitialization prepareGasCompositionInitialization(
+    const core::SimulationState& state, const core::PhysicsConfig& physics, core::MemoryGovernor* governor) {
+  GasCompositionInitialization result;
   if (!part2ThermochemistrySelected(physics)) {
     if (state.gas_composition.enabled()) {
       throw std::runtime_error(
           "state carries a CHUI gas composition sidecar but the configuration selects legacy_cooling; "
           "resuming element-resolved state with element tracking disabled would discard it");
     }
-    return false;
+    return result;
   }
   const CompositionLayout layout = CompositionLayout::make(compositionLayoutRequestFromConfig(physics));
-  const bool was_enabled = state.gas_composition.enabled();
-  if (!was_enabled && restoreGasCompositionFromModuleSidecar(state, layout)) {
-    return false;  // restored from a checkpoint, not initialized
+  if (state.gas_composition.enabled()) {
+    if (!(state.gas_composition.descriptor() == layout.descriptor()) ||
+        state.gas_composition.sparseStorageEnabled() != layout.sparseDetailedStorage()) {
+      throw std::runtime_error(
+          "state already carries composition layout '" + state.gas_composition.descriptor().layout_name +
+          "' but '" + layout.descriptor().layout_name +
+          "' or a different adaptive storage policy was requested; an explicit, versioned conversion "
+          "is required");
+    }
+    return result;
   }
-  enableGasComposition(state, layout, primordialPolicyFromConfig(physics));
-  return !was_enabled;
+  auto built = buildRestoredGasComposition(state, layout, governor);
+  if (!built.has_value()) {
+    built = buildInitialGasComposition(state, layout, primordialPolicyFromConfig(physics), governor);
+    result.initialized = true;
+  }
+  result.required = true;
+  result.sidecar = std::move(built->sidecar);
+  result.persistent = std::move(built->lease);
+  return result;
+}
+
+void publishGasCompositionInitialization(core::SimulationState& state, GasCompositionInitialization&& prepared,
+                                         core::MemoryGovernor* governor) {
+  if (!prepared.required) return;
+  state.gas_composition = std::move(prepared.sidecar);
+  if (governor != nullptr && prepared.persistent.valid()) {
+    prepared.persistent.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(
+        governor->snapshot().baseline_owned_bytes, state.gas_composition.ownedCapacityBytes(),
+        "gas composition baseline"));
+  }
+  prepared.required = false;
+}
+
+bool ensureGasCompositionInitialized(core::SimulationState& state, const core::PhysicsConfig& physics,
+                                     core::MemoryGovernor* governor) {
+  GasCompositionInitialization prepared = prepareGasCompositionInitialization(state, physics, governor);
+  const bool initialized = prepared.initialized;
+  publishGasCompositionInitialization(state, std::move(prepared), governor);
+  return initialized;
 }
 
 BaryonicDataProducts loadBaryonicDataProducts(const core::PhysicsConfig& physics) {

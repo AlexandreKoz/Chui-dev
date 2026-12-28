@@ -3,12 +3,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "cosmosim/core/gas_composition_sidecar.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 
 namespace cosmosim::core {
 class SimulationState;
@@ -260,5 +262,22 @@ inline constexpr std::uint32_t k_gas_composition_schema = 3U;
 void packGasCompositionIntoModuleSidecar(core::SimulationState& state);
 // Returns true when the sidecar was restored from the module block.
 bool restoreGasCompositionFromModuleSidecar(core::SimulationState& state, const CompositionLayout& layout);
+
+// Build a sidecar WITHOUT publishing it into the state, reserving its bytes
+// (and the builder's temporaries) with the governor before allocating. The
+// returned committed lease covers the sidecar until the caller publishes it
+// and transfers the bytes to the governor baseline. A refusal throws
+// core::MemoryAdmissionError with the state untouched. A null governor builds
+// without accounting.
+struct AdmittedGasComposition {
+  core::GasCompositionSidecar sidecar;
+  core::MemoryReservation lease;
+};
+[[nodiscard]] AdmittedGasComposition buildInitialGasComposition(
+    const core::SimulationState& state, const CompositionLayout& layout,
+    const PrimordialCompositionPolicy& policy, core::MemoryGovernor* governor);
+// std::nullopt when the state carries no checkpointed composition block.
+[[nodiscard]] std::optional<AdmittedGasComposition> buildRestoredGasComposition(
+    const core::SimulationState& state, const CompositionLayout& layout, core::MemoryGovernor* governor);
 
 }  // namespace cosmosim::physics

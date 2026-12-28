@@ -952,6 +952,9 @@ void writeAmrPatchRecord(WireWriter& out, const core::AmrPatchMigrationRecord& r
       out.u64(static_cast<std::uint64_t>(lane->size()));
       for (const double v : *lane) out.f64(v);
     }
+    // v9: photochemistry remainder (length 0 = zero).
+    out.u64(static_cast<std::uint64_t>(record.radiation_species_remainder_mass_code.size()));
+    for (const double v : record.radiation_species_remainder_mass_code) out.f64(v);
   }
 }
 }  // namespace
@@ -1139,6 +1142,18 @@ core::AmrPatchMigrationRecord decodeAmrPatchMigrationRecord(
       lane->resize(core::checkedIntegralNarrow<std::size_t>(count, "radiation_value_count"));
       for (double& v : *lane) v = in.f64("radiation_value");
     }
+    const std::uint64_t remainder_count = in.u64("radiation_remainder_count");
+    const std::uint64_t remainder_expected =
+        expected / record.radiation_group_count * core::RadiationMomentSoa::k_species_remainder_count;
+    if (remainder_count != 0U &&
+        (remainder_count != remainder_expected ||
+         core::checkedMemoryBytesMultiply(remainder_count, sizeof(double), "radiation remainder bytes") >
+             static_cast<std::uint64_t>(bytes.size() - in.offset()))) {
+      throw std::runtime_error("AMR patch migration wire radiation value count mismatch");
+    }
+    record.radiation_species_remainder_mass_code.resize(
+        core::checkedIntegralNarrow<std::size_t>(remainder_count, "radiation_remainder_count"));
+    for (double& v : record.radiation_species_remainder_mass_code) v = in.f64("radiation_remainder");
   }
   if (!in.atEnd()) throw std::runtime_error("AMR patch migration wire record has trailing bytes");
   return record;
@@ -1398,6 +1413,11 @@ std::size_t estimateAmrPatchMigrationWireUpperBoundBytes(
         state.radiation.spectral_definition_sha256.size(), "AMR radiation migration metadata");
     bytes = core::checkedSizeAdd(bytes, core::checkedSizeAdd(header, payload,
         "AMR radiation wire bound"), "AMR migration wire bound");
+    const std::size_t remainder = state.radiation.species_remainder_mass_code.empty() ? 0U
+        : core::checkedSizeMultiply(cell_count,
+              core::RadiationMomentSoa::k_species_remainder_count * sizeof(double), "AMR radiation remainder");
+    bytes = core::checkedSizeAdd(bytes, core::checkedSizeAdd(8U, remainder, "AMR radiation remainder"),
+                                 "AMR migration wire bound");
   }
   for (const core::PendingFluxRegisterRecord& pending : state.pending_flux_registers.records()) {
     if (pending.coarse_patch_id == patch_id) {
@@ -1492,6 +1512,11 @@ std::size_t estimateAmrPatchMigrationDynamicHeapUpperBoundBytes(
     bytes = core::checkedSizeAdd(bytes, core::checkedSizeAdd(payload,
         state.radiation.spectral_definition_sha256.size() + 1U, "radiation heap payload"),
         "AMR migration radiation heap bytes");
+    if (!state.radiation.species_remainder_mass_code.empty()) {
+      bytes = core::checkedSizeAdd(bytes, core::checkedSizeMultiply(cell_count,
+          core::RadiationMomentSoa::k_species_remainder_count * sizeof(double), "AMR radiation remainder"),
+          "AMR migration radiation heap bytes");
+    }
   }
   for (const core::PendingFluxRegisterRecord& pending : state.pending_flux_registers.records()) {
     if (pending.coarse_patch_id == patch_id) {
@@ -1637,6 +1662,12 @@ void writeStatePatchRecord(WireWriter& out, const AmrPatchStateWireSource& sourc
       const double* values = lane->data() + radiation->value_offset;
       out.elements(count, sizeof(double), [&](std::uint64_t i) { out.f64(values[i]); });
     }
+    const std::uint64_t remainder_count = moments.species_remainder_mass_code.empty() ? 0U
+        : count / moments.group_count * core::RadiationMomentSoa::k_species_remainder_count;
+    out.u64(remainder_count);
+    const double* remainder = remainder_count == 0U ? nullptr
+        : moments.species_remainder_mass_code.data() + moments.speciesRemainderOffset(*radiation);
+    out.elements(remainder_count, sizeof(double), [&](std::uint64_t i) { out.f64(remainder[i]); });
   }
 }
 
@@ -1707,6 +1738,8 @@ AmrPatchStateWireSource::AmrPatchStateWireSource(const core::SimulationState& st
   m_shape.cell_dims = {fields.cell_dim_x, fields.cell_dim_y, fields.cell_dim_z};
   m_shape.has_magnetic_faces = m_magnetic != nullptr;
   m_shape.has_radiation = m_radiation != nullptr;
+  m_shape.has_species_remainder =
+      m_radiation != nullptr && !state.radiation.species_remainder_mass_code.empty();
   if (state.gas_composition.enabled() && state.gas_composition.sparseStorageEnabled()) {
     for (std::uint32_t k = 0U; k < cell_count; ++k) {
       m_shape.explicit_sparse_rows += state.gas_composition.hasExplicitSparseRow(first_cell + k) ? 1U : 0U;
@@ -1734,6 +1767,10 @@ AmrPatchStateWireSource::AmrPatchStateWireSource(const core::SimulationState& st
     const std::uint64_t n = radiationCountOf(*m_radiation, state.radiation.group_count);
     bytes = add(bytes, 8U + state.radiation.spectral_definition_sha256.size() + k_radiation_header_bytes);
     bytes = add(bytes, mul(4U, add(8U, mul(n, sizeof(double)))));
+    const std::uint64_t remainder = m_shape.has_species_remainder
+        ? n / state.radiation.group_count * core::RadiationMomentSoa::k_species_remainder_count
+        : 0U;
+    bytes = add(bytes, add(8U, mul(remainder, sizeof(double))));
   }
   m_bytes = bytes;
 }
@@ -1858,7 +1895,7 @@ void AmrPatchStreamDecoder::nextValueLane() {
   ++m_lane;
   if (magnetic && m_lane < 3U) {
     expect(Section::kMagneticCount, sizeof(std::uint64_t));
-  } else if (!magnetic && m_lane < 4U) {
+  } else if (!magnetic && m_lane < 5U) {
     expect(Section::kRadiationCount, sizeof(std::uint64_t));
   } else if (magnetic) {
     enterRadiation();
@@ -1999,7 +2036,10 @@ void AmrPatchStreamDecoder::handle() {
       const std::uint64_t nz = m_shape.cell_dims[2];
       const std::uint64_t expected = magnetic
           ? (m_lane == 0U ? (nx + 1U) * ny * nz : (m_lane == 1U ? nx * (ny + 1U) * nz : nx * ny * (nz + 1U)))
-          : core::checkedMemoryBytesMultiply(nx * ny * nz, m_radiation_groups, "radiation values");
+          : (m_lane < 4U ? core::checkedMemoryBytesMultiply(nx * ny * nz, m_radiation_groups, "radiation values")
+                         : (m_shape.has_species_remainder
+                                ? nx * ny * nz * core::RadiationMomentSoa::k_species_remainder_count
+                                : 0U));
       if (count != expected) {
         throw std::runtime_error("AMR patch migration wire value count mismatch");
       }

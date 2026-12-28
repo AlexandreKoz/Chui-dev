@@ -58,7 +58,7 @@ constexpr std::array<Family, k_family_count> k_families{
 // Canonical row view: a bounded list of word segments read directly from the
 // canonical SoA lanes. Never owns population-scale storage.
 struct Segment {
-  enum class Kind : std::uint8_t { kWords, kDoubles, kBytes, kComposition };
+  enum class Kind : std::uint8_t { kWords, kDoubles, kBytes, kComposition, kZeros };
   Kind kind = Kind::kWords;
   std::size_t first = 0U;  // kWords: first scalar index
   std::size_t count = 0U;  // elements (words, doubles, bytes, lanes)
@@ -98,6 +98,13 @@ class RowView {
     push(Segment{.kind = Segment::Kind::kDoubles, .count = lane.size(), .doubles = lane.data()});
     m_words += lane.size();
   }
+  // Same words as doubles() over `count` zeros, with no storage behind them.
+  void zeros(std::size_t count) {
+    w(static_cast<std::uint64_t>(count));
+    if (count == 0U) return;
+    push(Segment{.kind = Segment::Kind::kZeros, .count = count});
+    m_words += count;
+  }
   void bytes(std::span<const std::byte> payload) {
     w(static_cast<std::uint64_t>(payload.size()));
     if (payload.empty()) return;
@@ -129,6 +136,7 @@ class RowView {
     const std::size_t e = cursor.element++;
     switch (s.kind) {
       case Segment::Kind::kWords: return m_scalars[s.first + e];
+      case Segment::Kind::kZeros: return 0U;
       case Segment::Kind::kDoubles: return std::bit_cast<std::uint64_t>(s.doubles[e]);
       case Segment::Kind::kComposition: return std::bit_cast<std::uint64_t>(s.composition->value(e, s.row));
       case Segment::Kind::kBytes: {
@@ -495,6 +503,15 @@ struct StateContext {
     view.doubles(checkedSlice(rad.flux_x_comoving, r.value_offset, count, "radiation flux x"));
     view.doubles(checkedSlice(rad.flux_y_comoving, r.value_offset, count, "radiation flux y"));
     view.doubles(checkedSlice(rad.flux_z_comoving, r.value_offset, count, "radiation flux z"));
+    // An empty remainder equals an all-zero one: a rank may allocate zeros for
+    // a patch that arrived without one.
+    const std::uint64_t remainder = cells * core::RadiationMomentSoa::k_species_remainder_count;
+    if (rad.species_remainder_mass_code.empty()) {
+      view.zeros(remainder);
+    } else {
+      view.doubles(checkedSlice(rad.species_remainder_mass_code, rad.speciesRemainderOffset(r), remainder,
+                                "radiation species remainder"));
+    }
   }
 
   void view(Family family, std::size_t row, RowView& out) const {

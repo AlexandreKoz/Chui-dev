@@ -55,9 +55,14 @@ stage-local rollback (MHD SSPRK2) is not a whole-step rollback.
   plan, prepare (scratch image, no state change), validate (ledger closure), authorize (unanimous vote), commit in
   ascending `gas_cell_id` order without allocation.
 - A plan is checked against the cell index generation; a stale one is rejected.
-- The independent donor image is checked only when a plan declares one, and several producers derive the source
-  increment from the negated gas delta **(audit, `RBA-F06`)**.
-- Sidecar rows are published separately from the gas commit, not as one group **(audit, `RBA-F06`)**.
+- Since A4, `validate()` refuses a plan that neither declares a `DonorImage` nor sets `owner_gated`. An
+  `owner_gated` producer checks the source owner's staged postimage itself before the vote
+  (`bhAccretionOwnerCloses`, the AGN owner gate). Seeding declares an image. A new producer must do one of the two.
+- Module sidecar blocks that must appear together go through `ModuleSidecarRegistry::prepareGroup`. A caller reserves
+  its own result lists with `preparedRowCount()` before the vote; BH withdrawal and the RT commit allocate nothing
+  after it. Black hole mergers and halo seeding still have fallible steps after their first write.
+- A `RadiationIntervalCandidate` is sealed against the geometry, moments and gas it was solved from. Callers agree on
+  `RadiationRuntime::candidateIsCurrent` before their vote; `publishInterval` terminates on a stale candidate.
 - Star formation, stellar feedback and thermochemistry have their own commit paths in `SourceRuntime`.
   Source-controller counters and ledgers outside `SimulationState` are covered by `captureRollbackCheckpoint`.
 - Replay protection is by persisted per-source, per-channel cursors.
@@ -97,10 +102,10 @@ before anything is published; never raise a limit to pass a test.
 | Restart `cosmosim_restart_v26` | 26 | magnetic faces |
 | Restart `cosmosim_restart_v27` | 27 | radiation |
 | Restart `cosmosim_restart_v28` | 28 | magnetic faces and radiation |
-| `/state/mhd` group, `/state/radiation` group | 1, 1 | inside the above |
+| `/state/mhd` group, `/state/radiation` group | 1, 2 | inside the above; radiation v1 loads with a zero remainder |
 | Science snapshot | 6, or 7 with MHD | |
 | IC audit manifest | 4 | |
-| Migration wire: particle, DMO particle, AMR patch, fragment | 4, 1, 8, 2 | in flight only |
+| Migration wire: particle, DMO particle, AMR patch, fragment | 4, 1, 9, 2 | in flight only |
 | Composition exchange wire | 2 | in flight only |
 
 Restart sets add a completion marker written by rank zero after every member is published; the marker is written
