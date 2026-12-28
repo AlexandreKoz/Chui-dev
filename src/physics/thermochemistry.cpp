@@ -181,7 +181,8 @@ ThermochemistrySolver::ThermochemistrySolver(ThermochemistryConfig config) : m_c
         *m_config.metal_ion_table,
         m_config.metal_table_range == MetalTableRangePolicy::kReject ? MetalIonRangePolicy::kReject
                                                                      : MetalIonRangePolicy::kClampAndCount,
-        m_config.relative_tolerance, m_config.abundance_absolute_tolerance, m_config.max_substeps);
+        m_config.relative_tolerance, std::max(m_config.abundance_absolute_tolerance, 1.0e-12),
+        m_config.max_substeps);
   }
 }
 
