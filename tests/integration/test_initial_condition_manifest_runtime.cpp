@@ -17,6 +17,7 @@
 #include "cosmosim/workflows/reference_workflow.hpp"
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/io/ic_reader.hpp"
+#include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
 #include "workflows/internal/initial_condition_runtime.hpp"
@@ -202,7 +203,7 @@ std::string neutrinoConfigText(const std::filesystem::path& source, const std::f
       "[neutrinos]\nmethod = " + method + "\nparticle_max_drift_cells = 0.5\nprofile_bins = 4\n"
       "profile_r_min_mpc_comoving = 1.0\nprofile_r_max_mpc_comoving = 10.0\n"
       "[output]\nrun_name = nu_" + method + "\noutput_directory = " + root.string() +
-      "\nwrite_restarts = false\n";
+      "\nsnapshot_interval_steps = 1\nwrite_restarts = true\n";
 }
 
 void writeNeutrinoSource(const std::filesystem::path& path, const cosmosim::core::SimulationConfig& config) {
@@ -321,6 +322,7 @@ void checkNeutrinoParticles(const std::filesystem::path& root,
     const cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
     const auto report = runner.run(root / ("nu_run_" + method), cosmosim::workflows::ReferenceWorkflowOptions{});
     assert(report.completed_steps == 2U);
+    assert(report.restart_roundtrip_ok && report.snapshot_roundtrip_ok);
     assert(report.global_particle_count == 128U);
     // The halo profile is written at every accepted step with its header.
     const std::filesystem::path diagnostics = root / ("nu_run_" + method) / ("nu_" + method) / "diagnostics";
@@ -332,6 +334,22 @@ void checkNeutrinoParticles(const std::filesystem::path& root,
       rows += !line.empty() && line[0] >= '0' && line[0] <= '9' ? 1U : 0U;
     }
     assert(rows >= 5U);  // the central ball and four shells of at least one halo
+
+    // Stop after one step and resume: same final state as the uninterrupted
+    // two-step run, with the delta-f lane carried by the checkpoint.
+    cosmosim::workflows::ReferenceWorkflowOptions first_half;
+    first_half.max_steps_override = 1U;
+    const auto first = runner.run(root / ("nu_first_" + method), first_half);
+    const auto checkpoint = cosmosim::io::readRestartCheckpointHdf5(first.restart_path);
+    assert(checkpoint.state.species.count_by_species[
+               static_cast<std::size_t>(core::ParticleSpecies::kNeutrino)] == 64U);
+    assert(method == "particles" ? checkpoint.state.particle_sidecar.neutrino_density_contrast.empty()
+                                 : checkpoint.state.particle_sidecar.neutrino_density_contrast.size() == 128U);
+    cosmosim::workflows::ReferenceWorkflowOptions second_half;
+    second_half.max_steps_override = 1U;
+    second_half.restart_state_override = &checkpoint;
+    const auto resumed = runner.run(root / ("nu_resumed_" + method), second_half);
+    assert(resumed.final_state_digest == report.final_state_digest);
   }
 }
 
