@@ -146,7 +146,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 | B5 | Pass 23B: edge EMF consistency and energy closure | `MHD-F2`, `MHD-F3` | B1 |
 | C5 | Joint H/He chemistry, spectral sources and full-c cosmological radiation | `EXP-F02`, `R01`, `R02-a`, `A06-02`; `RBA-F09` | A4, C3 |
 | C6 | Seeding, friction and mergers across ranks | RBA P0 black hole lifecycle | A4, C2 |
-| D3 | Grey cosmic rays coupled to MHD | `EXP-CR01`, `CR02-a`, `CR05-a`, `CR07-a` | A4, B3 |
+| D3 | Grey cosmic rays coupled to MHD | `EXP-CR01`, `CR02-a`, `CR05-a`, `CR07-a` | A4, B3, D10 |
 | A9 | Neutrino particles and their diagnostics | `EXP-N04`, `N05-b` | A8 |
 | A10 | Shared restart schemas and collective radiation output | `EXP-F04`, `I03`; `RBA-F10` | C1, C5, D3 |
 | B6 | Magnetic field sampling; magnetic jets | RBA P1 magnetic feedback | B4, C2 |
@@ -162,7 +162,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 | D8 | Virtual observatory and its file formats | `EXP-O01` to `O04` | D7 |
 | B8 | Recursive magnetic AMR subcycling, including across ranks | MHD recursive AMR tier | A2, B4, B5 |
 | C10 | Nonideal RMHD, combined recursive stepping and cosmological reduced light speed | RBA conditional tier, now mandatory | B3, B8, C7 |
-| A12 | **Proposed, not started:** hierarchical time steps for gas runs (`orders/a12.md`) | extends `BAR-T02`; owner decides whether mandatory | A2, A3, A4, owner's go-ahead |
+| A12 | **Required, not started:** hierarchical time steps for gas runs (`orders/a12.md`) | extends `BAR-T02`; mandatory (owner, 28 December 2026) | A2, A3, A4, owner's go-ahead; proposed after B10 and A13 |
 | Lead | Configuration, example decks, CMake and capability table | `EXP-I02`, `I05`, `I06` | Every order |
 
 ## Follow-up orders
@@ -179,6 +179,16 @@ Added on 28 December 2026 for leftovers that no order above covers. None is issu
 | B9 | Pass 21B remainder: derefinement with composition, dust, molecules and electron counts under MHD, feedback coupling, a real coefficient table | B | B3 |
 | B10 | Passes 23A and 23B remainder: `MHD-F1` to `F3`, and the MHD reference deck stop | B | B4, B5; the owner's decision on draft #212 |
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
+
+Added on 28 December 2026 for the physics audit findings. The owner approved each plan and its choices in `orders/`
+that day; none is issued yet. A16 also takes finding 3. D10 comes first, because D3 must not enable cosmic rays before it.
+
+| Order | Work | Lane | Needs |
+| --- | --- | --- | --- |
+| D10 | Finding 7: cosmic ray force with the field at an angle to the grid | D | A9 |
+| A18 | Findings 2 and 6: initial electrons, CMB terms in fine-structure cooling | A | B3 |
+| A19 | Findings 4 and 5: supernova momentum and leftover heat | A | None |
+| A20 | First-step gravity limit and growth test | A | A9 |
 
 ## Merge, test and machine rules
 
