@@ -3,6 +3,7 @@
 #include "cosmosim/radiation/radiation_remainder.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -558,6 +559,73 @@ bool radiationRecordsMatchPatches(const core::SimulationState& state, std::uint3
     }
   }
   return true;
+}
+
+namespace {
+
+// FNV-1a over 64-bit words: a change detector for the candidate seal, not a
+// cryptographic hash.
+struct SealDigest {
+  std::uint64_t value = 1469598103934665603ULL;
+  void add(std::uint64_t word) noexcept { value = (value ^ word) * 1099511628211ULL; }
+  void add(double x) noexcept { add(std::bit_cast<std::uint64_t>(x)); }
+};
+
+struct CandidateSeal {
+  std::uint64_t geometry = 0U;
+  std::uint64_t radiation = 0U;
+  std::uint64_t matter = 0U;
+};
+
+[[nodiscard]] CandidateSeal sealRadiationInputs(const core::SimulationState& state) noexcept {
+  const core::RadiationMomentSoa& rad = state.radiation;
+  SealDigest geometry;
+  geometry.add(static_cast<std::uint64_t>(rad.group_count));
+  for (const char ch : rad.spectral_definition_sha256) geometry.add(static_cast<std::uint64_t>(ch));
+  for (const core::RadiationPatchRecord& p : rad.patches) {
+    geometry.add(p.patch_id);
+    geometry.add(p.geometry_generation);
+    geometry.add(static_cast<std::uint64_t>(p.level));
+    geometry.add(static_cast<std::uint64_t>(p.nx));
+    geometry.add(static_cast<std::uint64_t>(p.ny));
+    geometry.add(static_cast<std::uint64_t>(p.nz));
+    for (const double x : {p.origin_x_comoving, p.origin_y_comoving, p.origin_z_comoving, p.cell_width_x_comoving,
+                           p.cell_width_y_comoving, p.cell_width_z_comoving}) {
+      geometry.add(x);
+    }
+    geometry.add(p.value_offset);
+  }
+  SealDigest radiation;
+  radiation.add(rad.scale_factor);
+  for (const auto* lane : {&rad.energy_density_comoving, &rad.flux_x_comoving, &rad.flux_y_comoving,
+                           &rad.flux_z_comoving, &rad.species_remainder_mass_code}) {
+    radiation.add(static_cast<std::uint64_t>(lane->size()));
+    for (const double x : *lane) radiation.add(x);
+  }
+  SealDigest matter;
+  const std::size_t rows = std::min(state.cells.size(), state.gas_cells.size());
+  matter.add(static_cast<std::uint64_t>(state.cells.size()));
+  const std::size_t lanes = state.gas_composition.enabled() ? state.gas_composition.laneCount() : 0U;
+  for (std::size_t row = 0; row < rows; ++row) {
+    matter.add(state.gas_cells.gas_cell_id[row]);
+    matter.add(state.cells.mass_code[row]);
+    matter.add(state.gas_cells.velocity_x_peculiar[row]);
+    matter.add(state.gas_cells.velocity_y_peculiar[row]);
+    matter.add(state.gas_cells.velocity_z_peculiar[row]);
+    matter.add(state.gas_cells.internal_energy_code[row]);
+    for (std::size_t lane = 0; lane < lanes; ++lane) matter.add(state.gas_composition.value(lane, row));
+  }
+  return CandidateSeal{geometry.value, radiation.value, matter.value};
+}
+
+}  // namespace
+
+bool RadiationRuntime::candidateIsCurrent(const core::SimulationState& state,
+                                          const RadiationIntervalCandidate& candidate) noexcept {
+  if (!candidate.ready || candidate.cell_index_generation != state.cellIndexGeneration()) return false;
+  const CandidateSeal seal = sealRadiationInputs(state);
+  return seal.geometry == candidate.radiation_geometry_digest && seal.radiation == candidate.radiation_input_digest &&
+      seal.matter == candidate.matter_digest;
 }
 
 bool verifyRadiationState(const core::SimulationState& state, std::uint32_t rank, std::string* reason) {
@@ -1547,6 +1615,11 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
   candidate.flux_scale = c / ch;
   candidate.scale_factor_end = in.scale_factor_end;
   candidate.canonical_values = nvalues;
+  const CandidateSeal seal = sealRadiationInputs(state);
+  candidate.cell_index_generation = state.cellIndexGeneration();
+  candidate.radiation_geometry_digest = seal.geometry;
+  candidate.radiation_input_digest = seal.radiation;
+  candidate.matter_digest = seal.matter;
   candidate.ready = true;
   return candidate;
 }
@@ -1556,8 +1629,9 @@ void RadiationRuntime::publishInterval(core::SimulationState& state, RadiationIn
   const std::size_t n = candidate.canonical_values;
   if (!candidate.ready || rad.energy_density_comoving.size() != n || candidate.e.size() != n ||
       candidate.gx.size() != n || candidate.gy.size() != n || candidate.gz.size() != n ||
-      rad.flux_x_comoving.size() != n || rad.flux_y_comoving.size() != n || rad.flux_z_comoving.size() != n) {
-    std::terminate();  // contract violation: never publish a partial or foreign candidate
+      rad.flux_x_comoving.size() != n || rad.flux_y_comoving.size() != n || rad.flux_z_comoving.size() != n ||
+      !candidateIsCurrent(state, candidate)) {
+    std::terminate();  // contract violation: never publish a partial, foreign or stale candidate
   }
   for (std::size_t i = 0; i < n; ++i) {
     rad.energy_density_comoving[i] = candidate.e[i];

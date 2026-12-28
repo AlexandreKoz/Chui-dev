@@ -295,6 +295,10 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
   m_touched.reserve(m_rows.size());
   m_touched_rows.clear();
   m_touched_rows.reserve(m_rows.size());
+  m_layout.reset();
+  if (state.gas_composition.enabled()) {
+    m_layout = CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+  }
   m_phase = TransactionPhase::kPrepared;
   m_report.phase = m_phase;
   m_report.plans = m_plans.size();
@@ -307,6 +311,11 @@ bool SourceTransactionBatch::validate() {
   }
   double worst = 0.0;
   for (const SourceTransactionPlan& plan : m_plans) {
+    if (!plan.donor.declared && !plan.owner_gated) {
+      reject("source transaction has no independent donor image and no owner-side check (channel " +
+             std::string(sourceChannelLabel(plan.id.channel)) + ", source " + std::to_string(plan.id.source_id) + ")");
+      return false;
+    }
     ConservedIncrement gas{};
     for (const GasCellIncrement& c : plan.cells) gas += c.delta;
     double r = closureResidual(gas.mass_code, plan.source_increment.mass_code, plan.external_increment.mass_code);
@@ -390,8 +399,7 @@ std::vector<std::uint32_t> SourceTransactionBatch::commit(core::SimulationState&
   m_phase = TransactionPhase::kCommitted;
   m_report.phase = m_phase;
   const bool composition = state.gas_composition.enabled();
-  std::optional<CompositionLayout> layout;
-  if (composition) layout = CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+  const std::optional<CompositionLayout>& layout = m_layout;
   // Containers were sized in prepare(): no allocation after authorization.
   std::vector<std::uint32_t>& touched = m_touched;
   touched.clear();

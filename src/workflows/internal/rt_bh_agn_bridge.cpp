@@ -687,6 +687,12 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
     try {
       physics::bhMaybeInjectCollectiveFault("rt.receipt.prepare", rank);
       receipt_stage = radiation::prepareAgnRadiationReceipts(state, agn_plan);
+      if (!radiation::RadiationRuntime::candidateIsCurrent(state, rt_candidate)) {
+        throw std::runtime_error("RT candidate is stale: geometry, radiation or gas changed since it was solved");
+      }
+      // RBA-F06: nothing may allocate after the vote, so the step's row list
+      // is sized for the radiation rows here.
+      report.touched_gas_rows.reserve(report.touched_gas_rows.size() + rt_candidate.report.touched_gas_rows.size());
     } catch (const std::exception& e) {
       local_error = e.what();
     }

@@ -14,11 +14,15 @@
 //    committed by the first (no stale rates exist to be consumed);
 //  * reduced light speed: c_hat = 0.1 c changes nothing in the identity;
 //  * the grey/uncoupled path reports no photochemistry exchange.
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "../support/test_require.hpp"
@@ -529,9 +533,60 @@ void testRemainderIsAdmitted() {
   CHUI_REQUIRE(!run(with, false, nullptr));
 }
 
+// True when publishing `candidate` terminates the process (checked in a child
+// so this test survives).
+bool publicationTerminates(core::SimulationState& state, r::RadiationIntervalCandidate& candidate) {
+  const pid_t child = fork();
+  CHUI_REQUIRE(child >= 0);
+  if (child == 0) {
+    r::RadiationRuntime::publishInterval(state, candidate);
+    _exit(0);
+  }
+  int status = 0;
+  CHUI_REQUIRE(waitpid(child, &status, 0) == child);
+  return WIFSIGNALED(status);
+}
+
+// EXP-A06-06: a candidate stores dense rows. After a same-size reorder, or a
+// change of the gas or radiation it was solved from, it must not be published.
+void testStaleCandidateIsNeverPublished() {
+  const r::RadiationRuntime rt(settings(1.0));
+  auto prepared = [&] {
+    core::SimulationState state = makeState();
+    r::allocateRadiationState(state, rt.settings().spectrum, 1.0, 1.0, 0U);
+    for (double& e : state.radiation.energy_density_comoving) e = 1.0;
+    r::RadiationIntervalInputs in;
+    in.dt_proper_code = 0.02;
+    in.interval_index = 1U;
+    r::RadiationIntervalCandidate candidate = rt.prepareInterval(state, in);
+    return std::pair{std::move(state), std::move(candidate)};
+  };
+  {
+    auto [state, candidate] = prepared();
+    CHUI_REQUIRE(!publicationTerminates(state, candidate));  // untouched: publishes
+  }
+  {
+    auto [state, candidate] = prepared();
+    std::swap(state.gas_cells.gas_cell_id[0], state.gas_cells.gas_cell_id[1]);
+    std::swap(state.cells.mass_code[0], state.cells.mass_code[1]);
+    CHUI_REQUIRE(publicationTerminates(state, candidate));
+  }
+  {
+    auto [state, candidate] = prepared();
+    state.gas_cells.internal_energy_code[3] *= 2.0;
+    CHUI_REQUIRE(publicationTerminates(state, candidate));
+  }
+  {
+    auto [state, candidate] = prepared();
+    state.radiation.energy_density_comoving[0] *= 2.0;
+    CHUI_REQUIRE(publicationTerminates(state, candidate));
+  }
+}
+
 }  // namespace
 
 int main() {
+  testStaleCandidateIsNeverPublished();
   testRowOrderIndependence();
   testFaintLightAccumulates();
   testStrongLightToFullIonization();
