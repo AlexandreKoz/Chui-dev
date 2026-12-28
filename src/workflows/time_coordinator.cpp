@@ -1218,6 +1218,95 @@ void TimeCoordinator::runRungZeroSegment(
       : static_cast<std::uint64_t>(std::max(config.numerics.max_global_steps, 0));
   const std::uint64_t target_step_index = integrator_state.step_index + configured_segment_steps;
   core::TransientStepWorkspace workspace(m_services.memory_governor);
+  // BAR-G01: a fresh run holds no force yet, so the first timestep choice would
+  // skip the gravity limit. Evaluate the initial force once, before that choice.
+  // It runs as the step-zero bootstrap of the pre-kick with a kick of zero
+  // length (no velocity or thermal change); the first real pre-kick then reuses
+  // the cached result. Resumed runs restore their forces and do not come here.
+  // Collective.
+  if (!restoring_from_restart && integrator_state.step_index < target_step_index &&
+      integrator_state.current_time_code < config.numerics.t_code_end) {
+    std::vector<std::uint32_t> cell_rows;
+    core::MemoryReservation cell_rows_reservation;
+    std::exception_ptr preparation_failure;
+    try {
+      workspace.prepareGravityParticleIndexScratch(state.particles.size());
+      std::iota(workspace.gravity_particle_index_scratch.begin(),
+                workspace.gravity_particle_index_scratch.end(), 0U);
+      if (m_services.memory_governor != nullptr) {
+        cell_rows_reservation = m_services.memory_governor->reserve(
+            core::MemoryClass::kPhaseResident,
+            core::checkedSizeMultiply(state.cells.size(), sizeof(std::uint32_t), "initial force gas rows"),
+            "time.initial_force_gas_rows");
+        cell_rows_reservation.commit();
+      }
+      cell_rows.resize(state.cells.size());
+      std::iota(cell_rows.begin(), cell_rows.end(), 0U);
+    } catch (...) {
+      preparation_failure = std::current_exception();
+    }
+    FailureCoordinator(m_services).rethrowCollectiveFailure(preparation_failure, "initial force preparation");
+    core::StepContext context{
+        .state = state,
+        .integrator_state = integrator_state,
+        .active_set = {.particle_indices = workspace.gravity_particle_index_scratch,
+                       .cell_indices = cell_rows,
+                       .has_global_synchronization_metadata = true,
+                       .globally_complete_active_set = true},
+        .active_gravity_particles = {},
+        .workspace = &workspace,
+        .cosmology_background = cosmology_background,
+        .mode_policy = &mode_policy,
+        .profiler_session = &profiler,
+        .timeline_step = {.time_begin_code = integrator_state.current_time_code,
+                          .time_end_code = integrator_state.current_time_code,
+                          .scale_factor_begin = integrator_state.current_scale_factor,
+                          .scale_factor_end = integrator_state.current_scale_factor,
+                          .first_hubble_drag_factor = 1.0},
+        .stage = core::IntegrationStage::kGravityKickPre,
+    };
+    // Not a KDK stage of a step, so the stage-order audit does not count it.
+    context.hierarchical_kdk.force_only_synchronization = true;
+    // The same directive StepOrchestrator issues to the first pre-kick.
+    context.pm_refresh_directive.initial_cache_bootstrap_allowed = true;
+    if (integrator_state.pm_refresh_enabled && !integrator_state.pm_long_range_field_valid) {
+      context.pm_refresh_directive.reason = core::PmRefreshDirective::Reason::kInitialForceBootstrap;
+      context.pm_refresh_directive.force_evaluation_scale_factor = integrator_state.current_scale_factor;
+      context.pm_refresh_directive.cadence_opportunity_allowed = true;
+      context.pm_refresh_directive.sync_event_requested = true;
+    }
+    dispatchStage(context, false);
+    // Same commit as StepOrchestrator makes after a consumed PM directive.
+    const core::PmRefreshDirective& directive = context.pm_refresh_directive;
+    if (directive.has_sync_event) {
+      if (!directive.solver_executed || !directive.refresh_long_range_field) {
+        throw std::logic_error("initial force evaluation did not commit a fresh long-range field");
+      }
+      const core::PmSyncEvent event{directive.gravity_kick_opportunity, directive.refresh_long_range_field,
+          directive.field_version, directive.last_refresh_opportunity, directive.field_built_step_index,
+          directive.field_built_scale_factor};
+      integrator_state.pm_sync_state.commitKickOpportunity(event);
+      integrator_state.pm_sync_state.commitRefresh(event);
+      integrator_state.pm_long_range_field_valid = true;
+      integrator_state.pm_source_generation = state.gravitySourceGeneration();
+    }
+    workspace.clear();
+    cell_rows = {};
+    cell_rows_reservation = {};
+    // The solve grows gravity-owned retained storage; account it before the
+    // first step's admissions read the baseline.
+    if (m_services.memory_governor != nullptr) {
+      const std::array reports{
+          core::collectSimulationMemoryReport(state, &workspace),
+          core::collectSchedulerMemoryReport(particle_scheduler, gas_cell_scheduler),
+          m_gravity.memoryReport(),
+          m_hydro_amr.memoryReport(),
+          m_source.memoryReport(),
+          profiler.retainedEventMemoryReport()};
+      m_services.memory_governor->setBaselineOwnedBytes(
+          core::memoryReportBaselineOwnedBytes(core::mergeMemoryReports(reports)));
+    }
+  }
   // CHUI Part 3 Checkpoint D: collective global-step rollback (rung zero).
   // With numerics.global_step_max_retries > 0, the complete authoritative
   // step-start state (SimulationState incl. composition/star/module
