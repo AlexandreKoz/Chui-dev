@@ -24,6 +24,8 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -41,7 +43,12 @@
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_transport.hpp"
+#include "cosmosim/core/time_integration.hpp"
+#include "cosmosim/core/units.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/star_formation.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
+#include "workflows/internal/rt_bh_agn_bridge.hpp"
 
 namespace {
 
@@ -265,6 +272,381 @@ void testAgnRegridWithEmptyRank(int rank, int size) {
   require(report.global_cell_count == 8U, "AGN refinement with an empty rank", rank);
 }
 
+// Order C6: black hole seeding, dynamical friction and mergers give the same
+// result on any rank count. One epoch of the source bridge runs on a slab
+// decomposition of a 4 kpc periodic box and is compared, particle by particle
+// and cell by cell, with the same population on one rank. Halos, a bound BH
+// pair and the friction background straddle the slab faces.
+namespace c6 {
+
+constexpr int k_n = 8;
+constexpr double k_box = 4.0;
+
+struct Particle {
+  std::uint64_t id;
+  core::ParticleSpecies species;
+  std::array<double, 3> x;
+  std::array<double, 3> v;
+  double mass;
+};
+
+std::vector<Particle> population() {
+  std::vector<Particle> out;
+  std::uint64_t next = 1000U;
+  std::uint64_t state = 0x2545f4914f6cdd1dULL;
+  const auto uniform = [&state] {
+    state ^= state << 13U;
+    state ^= state >> 7U;
+    state ^= state << 17U;
+    return static_cast<double>(state >> 11U) * (1.0 / 9007199254740992.0);
+  };
+  const auto add = [&](core::ParticleSpecies s, std::array<double, 3> x, std::array<double, 3> v, double m) {
+    out.push_back(Particle{next++, s, x, v, m});
+  };
+  for (int i = 0; i < 400; ++i) {
+    add(i % 5 == 0 ? core::ParticleSpecies::kStar : core::ParticleSpecies::kDarkMatter,
+        {k_box * uniform(), k_box * uniform(), k_box * uniform()},
+        {200.0 * (uniform() - 0.5), 200.0 * (uniform() - 0.5), 200.0 * (uniform() - 0.5)}, 1.0e6);
+  }
+  // An unoccupied halo across the face at x = 2 (a 2- and 4-rank face).
+  for (int i = 0; i <= 20; ++i) {
+    add(core::ParticleSpecies::kDarkMatter, {1.70 + 0.03 * i, 1.25, 1.25}, {100.0 * (uniform() - 0.5), 100.0 * (uniform() - 0.5), 100.0 * (uniform() - 0.5)}, 2.0e6);
+  }
+  // An occupied halo across the periodic face.
+  for (int i = 0; i <= 20; ++i) {
+    add(core::ParticleSpecies::kDarkMatter, {std::fmod(3.70 + 0.03 * i, k_box), 2.75, 2.75},
+        {100.0 * (uniform() - 0.5), 100.0 * (uniform() - 0.5), 100.0 * (uniform() - 0.5)}, 2.0e6);
+  }
+  // A bound BH pair across x = 2, a single BH inside the occupied halo and a
+  // bound pair across the periodic face.
+  const auto bh = [&](std::uint64_t id, std::array<double, 3> x, std::array<double, 3> v, double m) {
+    out.push_back(Particle{id, core::ParticleSpecies::kBlackHole, x, v, m});
+  };
+  bh(90U, {1.99999, 3.25, 0.75}, {10.0, 0.1, 0.0}, 1.0e7);
+  bh(91U, {2.00001, 3.25, 0.75}, {10.0, -0.1, 0.0}, 5.0e6);
+  bh(92U, {3.90, 2.75, 2.75}, {0.0, 0.0, 30.0}, 1.0e7);
+  bh(93U, {3.999995, 0.75, 3.25}, {0.0, 0.05, 0.0}, 2.0e6);
+  bh(94U, {0.000005, 0.75, 3.25}, {0.0, -0.05, 0.0}, 8.0e6);
+  return out;
+}
+
+int slabOf(double x, int slabs) { return std::min(slabs - 1, static_cast<int>(x / (k_box / slabs))); }
+
+// The cells and particles of one slab (slabs == 1: everything). A rank >=
+// slabs owns nothing and joins every collective.
+core::SimulationState makeState(int slab, int slabs, std::uint32_t owner) {
+  namespace phys = cosmosim::physics;
+  core::SimulationState s;
+  const double dx = k_box / k_n;
+  if (slab < slabs) {
+    const int nx = k_n / slabs;
+    const std::size_t cells = static_cast<std::size_t>(nx) * k_n * k_n;
+    s.resizePatches(1);
+    s.patches.patch_id[0] = 1U + static_cast<std::uint64_t>(slab);
+    s.patches.level[0] = 0;
+    s.patches.first_cell[0] = 0U;
+    s.patches.cell_count[0] = static_cast<std::uint32_t>(cells);
+    s.patches.parent_patch_id[0] = 0U;
+    s.patches.origin_x_comoving[0] = slab * nx * dx;
+    s.patches.extent_x_comoving[0] = nx * dx;
+    s.patches.extent_y_comoving[0] = s.patches.extent_z_comoving[0] = k_box;
+    s.patches.cell_dim_x[0] = static_cast<std::uint32_t>(nx);
+    s.patches.cell_dim_y[0] = s.patches.cell_dim_z[0] = k_n;
+    s.patches.owning_rank[0] = owner;
+    s.resizeCells(cells);
+    std::vector<core::GasCellIdentityRecord> ids(cells);
+    std::size_t r = 0;
+    for (int k = 0; k < k_n; ++k) {
+      for (int j = 0; j < k_n; ++j) {
+        for (int i = slab * nx; i < (slab + 1) * nx; ++i, ++r) {
+          const std::uint64_t id = 1U + static_cast<std::uint64_t>(i + k_n * (j + k_n * k));
+          s.cells.center_x_comoving[r] = (i + 0.5) * dx;
+          s.cells.center_y_comoving[r] = (j + 0.5) * dx;
+          s.cells.center_z_comoving[r] = (k + 0.5) * dx;
+          // The densest cell near the halo at x = 2 is on the far side of the face.
+          const double mass = 1.0e7 * (1.0 + 1.0e-3 * static_cast<double>(i));
+          s.cells.mass_code[r] = mass;
+          s.cells.patch_index[r] = 0U;
+          s.gas_cells.density_code[r] = mass / (dx * dx * dx);
+          s.gas_cells.internal_energy_code[r] = 1.0e4;
+          s.gas_cells.temperature_code[r] = 1.0e6;
+          s.gas_cells.sound_speed_code[r] = 1.0e2;
+          s.gas_cells.velocity_x_peculiar[r] = 10.0;
+          s.gas_cells.gas_cell_id[r] = id;
+          s.gas_cells.metal_mass_code[r] = 0.02 * mass;
+          ids[r].gas_cell_id = id;
+          ids[r].local_cell_row = static_cast<std::uint32_t>(r);
+          ids[r].owning_patch_id = s.patches.patch_id[0];
+        }
+      }
+    }
+    s.gas_cell_identity.assign(std::move(ids));
+    s.synchronizeGasCellIdentityCompatibilityMirrors();
+  }
+  const phys::CompositionLayout layout = phys::CompositionLayout::make({});
+  s.gas_composition.configure(layout.descriptor(), s.cells.size());
+  for (std::size_t r = 0; r < s.cells.size(); ++r) {
+    const double m = s.cells.mass_code[r];
+    s.gas_composition.setValue(layout.elementLane(phys::ChemicalElement::kH), r, 0.74 * m);
+    s.gas_composition.setValue(layout.elementLane(phys::ChemicalElement::kHe), r, 0.24 * m);
+    s.gas_composition.setValue(layout.elementLane(phys::ChemicalElement::kO), r, 0.02 * m);
+  }
+  std::vector<Particle> mine;
+  for (const Particle& p : population()) {
+    if (slab < slabs && slabOf(p.x[0], slabs) == slab) mine.push_back(p);
+  }
+  s.resizeParticles(mine.size());
+  for (std::size_t i = 0; i < mine.size(); ++i) {
+    s.particles.position_x_comoving[i] = mine[i].x[0];
+    s.particles.position_y_comoving[i] = mine[i].x[1];
+    s.particles.position_z_comoving[i] = mine[i].x[2];
+    s.particles.velocity_x_peculiar[i] = mine[i].v[0];
+    s.particles.velocity_y_peculiar[i] = mine[i].v[1];
+    s.particles.velocity_z_peculiar[i] = mine[i].v[2];
+    s.particles.mass_code[i] = mine[i].mass;
+    s.particle_sidecar.particle_id[i] = mine[i].id;
+    s.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(mine[i].species);
+    s.particle_sidecar.owning_rank[i] = owner;
+    ++s.species.count_by_species[static_cast<std::size_t>(mine[i].species)];
+  }
+  phys::BlackHoleEngineStore store(s);
+  for (std::size_t i = 0; i < mine.size(); ++i) {
+    if (mine[i].species == core::ParticleSpecies::kStar) {
+      const std::size_t row = s.star_particles.size();
+      s.star_particles.resize(row + 1U);
+      s.star_particles.particle_index[row] = static_cast<std::uint32_t>(i);
+    }
+    if (mine[i].species != core::ParticleSpecies::kBlackHole) continue;
+    const std::size_t row = s.black_holes.size();
+    s.black_holes.resize(row + 1U);
+    s.black_holes.particle_index[row] = static_cast<std::uint32_t>(i);
+    s.black_holes.subgrid_mass_code[row] = mine[i].mass;
+    phys::BlackHoleEngineRecord rec{};
+    rec.horizon_mass_code = mine[i].mass;
+    rec.flags = phys::kBhFlagInitialized;
+    store.put(mine[i].id, rec);
+  }
+  if (s.black_holes.size() > 0U) store.store(s);
+  s.rebuildSpeciesIndex();
+  return s;
+}
+
+core::SimulationConfig config(int ranks) {
+  const std::string text =
+      "mode.mode = isolated_galaxy\nnumerics.treepm_enable_window_deconvolution = false\n"
+      "cosmology.box_size = 4.0 mpc\nnumerics.gravity_softening = 100.0 kpc\n"
+      "physics.enable_black_hole_agn = true\nphysics.bh_engine_model = reference_v1\n"
+      "physics.bh_supply_model = bondi\nphysics.agn_feedback_model = channels_v1\n"
+      "physics.bh_kernel_radius_min_kpc_phys = 500.0\nphysics.bh_kernel_radius_max_kpc_phys = 1500.0\n"
+      "physics.bh_kernel_target_gas_mass_code = 5.0e7\nphysics.bh_disk_viscous_time_years = 1.0e6\n"
+      "physics.bh_dynamics_model = unresolved_chandrasekhar\nphysics.bh_df_neighbor_count = 16\n"
+      "physics.bh_merger_model = bound_pair\n"
+      "physics.bh_enable_seeding = true\nphysics.bh_seed_model = halo_fof\nphysics.bh_seed_cadence_steps = 1\n"
+      "physics.bh_seed_halo_mass_threshold_code = 1.0e7\nphysics.bh_seed_mass_code = 1.0e5\n"
+      "analysis.halo_fof_min_group_size = 16\nparallel.mpi_ranks_expected = " +
+      std::to_string(ranks) + "\n";
+  return core::loadFrozenConfigFromString(text, "c6_bridge").config;
+}
+
+// IDs equal to the birth keys: the same on every rank count.
+class KeyIdRegistry final : public cosmosim::physics::ParticleIdPrecommit {
+ public:
+  bool fail_growth = false;
+  std::vector<std::uint64_t> precommit(const core::SimulationState&,
+                                       std::span<const std::uint64_t> keys) override {
+    return {keys.begin(), keys.end()};
+  }
+  void preparePopulationGrowth(core::SimulationState&, std::size_t, core::ParticleSpecies) override {
+    if (fail_growth) throw std::runtime_error("injected growth failure");
+  }
+};
+
+struct Run {
+  cosmosim::workflows::internal::RtBhAgnEpochReport report;
+  bool threw = false;
+  std::size_t scheduler_elements = 0U;
+};
+
+Run epoch(core::SimulationState& state, const par::MpiContext& mpi, int ranks, KeyIdRegistry& ids) {
+  const core::SimulationConfig cfg = config(ranks);
+  const core::UnitSystem units =
+      core::makeUnitSystem(cfg.units.length_unit, cfg.units.mass_unit, cfg.units.velocity_unit);
+  const double box = core::comovingMpcToCode(cfg, cfg.cosmology.box_size_mpc_comoving);
+  cosmosim::workflows::internal::RtBhAgnSourceBridge bridge(cfg, units, mpi, {box, box, box}, true);
+  core::HierarchicalTimeBinScheduler scheduler(2);
+  scheduler.reset(static_cast<std::uint32_t>(state.particles.size()), 0U, 0U);
+  const std::vector<std::uint8_t> owned(state.cells.size(), 1U);
+  cosmosim::workflows::internal::RtBhAgnEpochInputs in;
+  in.time_end_code = 1.0e-3;
+  in.physical_seconds = 1.0e-3 * units.timeSiPerCode();
+  in.step_index = 1U;
+  in.interval_index = 1U;
+  in.owned_leaf_mask = owned;
+  in.particle_scheduler = &scheduler;
+  in.id_precommit = &ids;
+  Run out;
+  try {
+    out.report = bridge.executeDiscreteEpoch(state, in);
+  } catch (const std::exception& e) {
+    out.threw = true;
+    if (!ids.fail_growth && mpi.worldRank() == 0) std::cerr << "epoch failed: " << e.what() << "\n";
+  }
+  out.scheduler_elements = scheduler.elementCount();
+  return out;
+}
+
+bool close(double a, double b, double scale) { return std::abs(a - b) <= 1.0e-10 * std::max(scale, std::abs(b)); }
+
+std::size_t particleRow(const core::SimulationState& s, std::uint64_t id) {
+  return static_cast<std::size_t>(std::find(s.particle_sidecar.particle_id.begin(),
+                                            s.particle_sidecar.particle_id.end(), id) -
+                                  s.particle_sidecar.particle_id.begin());
+}
+
+std::uint64_t sumOverRanks(std::uint64_t value) {
+#if COSMOSIM_ENABLE_MPI
+  std::uint64_t total = 0U;
+  MPI_Allreduce(&value, &total, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+  return total;
+#else
+  return value;
+#endif
+}
+
+double sumOverRanks(double value) {
+#if COSMOSIM_ENABLE_MPI
+  double total = 0.0;
+  MPI_Allreduce(&value, &total, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  return total;
+#else
+  return value;
+#endif
+}
+
+void compare(const core::SimulationState& local, const core::SimulationState& full, int rank,
+             const std::string& label) {
+  namespace phys = cosmosim::physics;
+  const phys::BlackHoleEngineStore mine(local);
+  const phys::BlackHoleEngineStore reference(full);
+  for (std::size_t i = 0; i < local.particles.size(); ++i) {
+    const std::uint64_t id = local.particle_sidecar.particle_id[i];
+    const std::size_t j = particleRow(full, id);
+    require(j < full.particles.size(), label + ": particle " + std::to_string(id) + " not in the reference", rank);
+    if (j >= full.particles.size()) continue;
+    const std::string what = label + ": particle " + std::to_string(id);
+    require(close(local.particles.mass_code[i], full.particles.mass_code[j], 1.0), what + " mass", rank);
+    require(close(local.particles.position_x_comoving[i], full.particles.position_x_comoving[j], k_box) &&
+                close(local.particles.position_y_comoving[i], full.particles.position_y_comoving[j], k_box) &&
+                close(local.particles.position_z_comoving[i], full.particles.position_z_comoving[j], k_box),
+            what + " position", rank);
+    require(close(local.particles.velocity_x_peculiar[i], full.particles.velocity_x_peculiar[j], 100.0) &&
+                close(local.particles.velocity_y_peculiar[i], full.particles.velocity_y_peculiar[j], 100.0) &&
+                close(local.particles.velocity_z_peculiar[i], full.particles.velocity_z_peculiar[j], 100.0),
+            what + " velocity " + std::to_string(local.particles.velocity_x_peculiar[i]) + " " +
+                std::to_string(local.particles.velocity_y_peculiar[i]) + " vs " +
+                std::to_string(full.particles.velocity_x_peculiar[j]) + " " +
+                std::to_string(full.particles.velocity_y_peculiar[j]) + " dx " +
+                std::to_string(local.particles.velocity_x_peculiar[i] - full.particles.velocity_x_peculiar[j]),
+            rank);
+    if (local.particle_sidecar.species_tag[i] != static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole)) {
+      continue;
+    }
+    require(mine.has(id) && reference.has(id), what + " BH record", rank);
+    if (!mine.has(id) || !reference.has(id)) continue;
+    const auto a = mine.get(id);
+    const auto b = reference.get(id);
+    require(close(a.horizon_mass_code, b.horizon_mass_code, 1.0) && close(a.disk_mass_code, b.disk_mass_code, 1.0) &&
+                close(a.gw_energy_code, b.gw_energy_code, 1.0) &&
+                close(a.captured_metal_mass_code, b.captured_metal_mass_code, 1.0) && a.flags == b.flags &&
+                a.seed_halo_key == b.seed_halo_key,
+            what + " record values", rank);
+    for (std::size_t e = 0; e < cosmosim::physics::k_chemical_element_count; ++e) {
+      require(close(a.captured_element_mass_code[e], b.captured_element_mass_code[e], 1.0),
+              what + " captured element " + std::to_string(e), rank);
+    }
+  }
+  for (std::size_t r = 0; r < local.cells.size(); ++r) {
+    const std::uint64_t id = local.gas_cells.gas_cell_id[r];
+    const auto j = full.rowForGasCellId(id);
+    const std::string what = label + ": cell " + std::to_string(id);
+    require(close(local.cells.mass_code[r], full.cells.mass_code[*j], 1.0) &&
+                close(local.gas_cells.internal_energy_code[r], full.gas_cells.internal_energy_code[*j], 1.0) &&
+                close(local.gas_cells.velocity_x_peculiar[r], full.gas_cells.velocity_x_peculiar[*j], 100.0) &&
+                close(local.gas_cells.metal_mass_code[r], full.gas_cells.metal_mass_code[*j], 1.0),
+            what, rank);
+  }
+}
+
+double gasElements(const core::SimulationState& s) {
+  double total = 0.0;
+  for (std::size_t lane = 0; lane < 3U; ++lane) {
+    const auto element = lane == 0U ? cosmosim::physics::ChemicalElement::kH
+        : lane == 1U                ? cosmosim::physics::ChemicalElement::kHe
+                                    : cosmosim::physics::ChemicalElement::kO;
+    const auto layout = cosmosim::physics::CompositionLayout::fromDescriptor(s.gas_composition.descriptor());
+    for (std::size_t r = 0; r < s.cells.size(); ++r) {
+      total += s.gas_composition.value(layout.elementLane(element), r);
+    }
+  }
+  return total;
+}
+
+void test(const par::MpiContext& mpi, int rank, int size) {
+  const par::MpiContext serial(false, 1, 0);
+  // Every rank also runs the whole population alone.
+  core::SimulationState full = makeState(0, 1, 0U);
+  KeyIdRegistry ids;
+  const Run reference = epoch(full, serial, 1, ids);
+  require(!reference.threw, "one-rank epoch", rank);
+  // The case exercises all three features.
+  require(reference.report.engine.mergers == 2U,
+          "reference merges two pairs, got " + std::to_string(reference.report.engine.mergers), rank);
+  require(reference.report.seeded == 1U, "reference seeds one halo, got " + std::to_string(reference.report.seeded),
+          rank);
+  require(reference.report.engine.df_applied >= 3U,
+          "reference applies friction, got " + std::to_string(reference.report.engine.df_applied), rank);
+  if (size < 2) return;
+  for (const int slabs : {size, size / 2}) {  // the second leaves ranks without cells or particles
+    if (slabs < 1 || k_n % slabs != 0) continue;
+    const std::string label = "c6 slabs=" + std::to_string(slabs);
+    core::SimulationState local = makeState(rank, slabs, static_cast<std::uint32_t>(rank));
+    const std::size_t before = local.particles.size();
+    KeyIdRegistry local_ids;
+    const Run run = epoch(local, mpi, size, local_ids);
+    require(!run.threw, label + ": epoch", rank);
+    if (run.threw) continue;
+    compare(local, full, rank, label);
+    require(sumOverRanks(local.particles.size()) == full.particles.size(), label + ": particle count", rank);
+    require(sumOverRanks(run.report.engine.mergers) == reference.report.engine.mergers, label + ": mergers", rank);
+    require(sumOverRanks(run.report.seeded) == reference.report.seeded, label + ": seeded", rank);
+    require(sumOverRanks(run.report.removed_particle_ids.size()) == reference.report.removed_particle_ids.size(),
+            label + ": removed", rank);
+    require(run.scheduler_elements == local.particles.size(), label + ": scheduler elements", rank);
+    require(before > 0U || rank >= slabs, label + ": owned rank has particles", rank);
+
+    // A failure on rank 0 while seeding is staged: every rank throws and no
+    // rank has seeded anything.
+    core::SimulationState failing = makeState(rank, slabs, static_cast<std::uint32_t>(rank));
+    KeyIdRegistry bad;
+    bad.fail_growth = run.report.seeded > 0U;  // only the rank that would seed fails
+    const Run failed = epoch(failing, mpi, size, bad);
+    require(failed.threw, label + ": every rank refuses the injected seeding failure", rank);
+    std::size_t bhs = 0U;
+    for (const std::uint32_t tag : failing.particle_sidecar.species_tag) {
+      bhs += tag == static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole) ? 1U : 0U;
+    }
+    // Mergers committed before seeding; the seed did not.
+    require(sumOverRanks(bhs) == 3U, label + ": BH count after the refused seeding", rank);
+    require(sumOverRanks(failing.particles.size()) + 1U == full.particles.size(),
+            label + ": particle count after the refused seeding", rank);
+    // Gas minus the successful run is what the seed would have taken.
+    require(sumOverRanks(gasElements(failing) - gasElements(local)) > 0.0,
+            label + ": the refused seed left the gas elements in place", rank);
+  }
+}
+
+}  // namespace c6
+
 }  // namespace
 
 #if COSMOSIM_ENABLE_MPI
@@ -293,6 +675,7 @@ int main(int argc, char** argv) {
     const int rank = mpi.worldRank();
     const int size = std::max(1, mpi.worldSize());
     testAgnRegridWithEmptyRank(rank, size);
+    c6::test(mpi, rank, size);
     const std::vector<Leaf> all = tiling();
     std::vector<Leaf> mine;
     for (std::size_t i = 0; i < all.size(); ++i) {
