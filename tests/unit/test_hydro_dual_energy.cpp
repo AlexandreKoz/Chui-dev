@@ -202,7 +202,7 @@ void testShockHeatingIsCapturedThroughTotalEnergy() {
 void testSlowCellAmongFastNeighboursKeepsAuxiliaryEnergy() {
   constexpr double speed = 100.0;
   constexpr double aux = 0.5;
-  for (const double neighbor_switch : {1.0e-2, 0.0}) {
+  for (const double neighbor_switch : {3.0e-3, 0.0}) {
     Box box = makeBox(true, 2.0 / 3.0, [](std::size_t) { return 1.0; },
         [](std::size_t i) { return i == k_n / 2U ? 0.0 : speed; });
     box.conserved.auxiliaryInternalEnergyDensityComoving()[k_n / 2U] = aux;  // E - K is 1

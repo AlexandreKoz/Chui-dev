@@ -1709,7 +1709,7 @@ struct ConfigKeySpec {
       {"numerics.hydro_riemann_solver", "hllc"},
       {"numerics.hydro_dual_energy", "off"},
       {"numerics.hydro_dual_energy_eta", "1.0e-3"},
-      {"numerics.hydro_dual_energy_neighbor_eta", "1.0e-2"},
+      {"numerics.hydro_dual_energy_neighbor_eta", "3.0e-3"},
       {"numerics.max_global_steps", "1024"},
       {"numerics.hierarchical_max_rung", "0"},
       {"numerics.hierarchical_coarse_displacement_criterion", "max_speed_mesh"},

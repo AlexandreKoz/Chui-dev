@@ -22,7 +22,7 @@ void testDefaultsPreserveHistoricalPath() {
   CHUI_REQUIRE(frozen.config.numerics.hydro_riemann_solver == co::HydroRiemannSolverMode::kHllc);
   CHUI_REQUIRE(frozen.config.numerics.hydro_dual_energy == co::HydroDualEnergyConfigMode::kOff);
   CHUI_REQUIRE(frozen.config.parallel.node_memory_admission == co::NodeMemoryAdmissionMode::kOff);
-  CHUI_REQUIRE(frozen.config.numerics.hydro_dual_energy_neighbor_eta == 1.0e-2);
+  CHUI_REQUIRE(frozen.config.numerics.hydro_dual_energy_neighbor_eta == 3.0e-3);
   CHUI_REQUIRE(frozen.normalized_text.find("hydro_reconstruction = piecewise_linear") != std::string::npos);
   CHUI_REQUIRE(frozen.normalized_text.find("node_memory_admission = off") != std::string::npos);
 }
