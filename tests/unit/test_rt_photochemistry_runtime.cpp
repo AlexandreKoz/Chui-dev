@@ -364,6 +364,13 @@ void testHeIIIRecombinationCoolingIsHydrogenic() {
     const double expected = 8.0 * ph::rates::recombinationCoolingHIICaseB(t / 4.0);
     CHUI_REQUIRE(std::abs(ph::rates::recombinationCoolingHeIIICaseB(t) / expected - 1.0) <= 2.0e-3);
   }
+  // Thermal energy removed per recombination stays below 1.5 kT, the mean
+  // thermal energy of an electron; the printed 8 gives about 3 kT.
+  for (double t = 10.0; t <= 1.0e8; t *= 1.2) {
+    const double per_recombination =
+        ph::rates::recombinationCoolingHeIIICaseB(t) / ph::rates::recombinationHeIIICaseB(t);
+    CHUI_REQUIRE(per_recombination < 1.5 * cosmosim::physics::k_boltzmann_erg_per_k * t);
+  }
 }
 
 // Single cells over wide ranges of density, ionization, temperature, photon
