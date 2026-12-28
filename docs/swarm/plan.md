@@ -168,6 +168,10 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 
 ## Scope to 3 January 2027
 
+3 January is the first milestone. The owner suggested on 28 December that everything could be finished by "the 27th",
+read as 27 January 2027: the target for the code of all 32 orders that were undelivered on 28 December. Check that date
+again after 3 January against how long the 10 committed orders really took.
+
 The owner approved the groups of orders below on 28 December 2026. The goal for that date is code and its tests, not
 comparison runs or other work on the owner's side. The planner reads that other work as scientific validation,
 performance measurements, large-memory and GPU runs, and real data tables; the owner may correct this. Meeting the
