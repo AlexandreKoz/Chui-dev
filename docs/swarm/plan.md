@@ -45,7 +45,7 @@ Every file has one writer. The main collision risk is `src/workflows/`: at 47,65
 
 | Owner | Files |
 | --- | --- |
-| Lead | `config*.cpp`, `runtime_capabilities.cpp`, `CMakeLists.txt`, `CURRENT_STATUS.md`, `docs/repair_*`, schema version numbers |
+| Lead | `config*.cpp`, `runtime_capabilities.cpp`, `CMakeLists.txt` (any order may add its own test registrations), `CURRENT_STATUS.md`, `docs/repair_*`, schema version numbers |
 | Lane A | `src/core`, `src/gravity`, `src/hydro`, `src/amr`, `src/parallel`, `src/neutrinos`, `src/io`, `src/workflows`, and the rest of `src/physics` |
 | Lane B | `src/mhd`, `workflows/internal/mhd_*`, `composition_donor_stream.*`, `composition_transport.*` |
 | Lane C | `src/radiation`, `physics/black_hole`, `physics/agn`, `rt_bh_agn_bridge.*`; for order C1 only, `restart_set*` and `transactional_file.*` |
@@ -82,8 +82,9 @@ Phase 0 is five jobs for the lead alone:
 
 ## First launch: five work orders
 
-The owner runs one order at a time after phase 0, until they ask for more. Each order except A1 begins with a test
-that fails on the current code.
+Since 28 December 2026 the owner allows several orders at once, as long as they share no files. A test registration
+line in `CMakeLists.txt` does not count as sharing a file. Each order except A1 begins with a test that fails on the
+current code.
 
 ### A1: Finish the regrid fix (`BAR-B01`, `MHD-C20-03`)
 
@@ -165,10 +166,47 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 | A12 | **Required, not started:** hierarchical time steps for gas runs (`orders/a12.md`) | extends `BAR-T02`; mandatory (owner, 28 December 2026) | A2, A3, A4, owner's go-ahead; proposed after B10 and A13 |
 | Lead | Configuration, example decks, CMake and capability table | `EXP-I02`, `I05`, `I06` | Every order |
 
+## Scope to 3 January 2027
+
+3 January is the first milestone. The owner suggested on 28 December that everything could be finished by "the 27th",
+read as 27 January 2027: the target for the code of all 32 orders that were undelivered on 28 December. Check that date
+again after 3 January against how long the 10 committed orders really took.
+
+The owner approved the groups of orders below on 28 December 2026. The goal for that date is code and its tests, not
+comparison runs or other work on the owner's side. The planner reads that other work as scientific validation,
+performance measurements, large-memory and GPU runs, and real data tables; the owner may correct this. Meeting the
+date never makes partial work complete.
+
+| Group | Orders |
+| --- | --- |
+| Committed | B3, A9, A19, D10, A13, A18, A20, A16, C5 stage 2, B10 with the MHD solver work |
+| If on track | A15, A14 (part), A6, A7, B9, D9 (part), D3, A17 |
+| After 3 January | A10, A11, A12, B6, B7, B8, C7, C8, C9, C10, D4, D6, D7, D8 |
+
+A12, B8 and C10 remain mandatory.
+
+The days are estimates. An order starts only when what it needs is merged, and never beside an order that shares a
+file. The owner merges every morning and evening, 1 January included. Two choices are still open: A6's evidence limit
+(per interval or per stage) and whether A16 moves nine more decks. B10 and A13 have no order files yet, so check their
+files against the other running orders before starting them, B10 against A18 in particular.
+
+| Day | Start or finish | Full run covering the batch |
+| --- | --- | --- |
+| 28 December | Finish the B3 review and the A9 pull request. A19 runs. D10 and D9 start | #218, #223, #222 |
+| 29 December | A13, A18, A20 and B10 start | A9, A19, D10 |
+| 30 December | C5 stage 2 after A18. A14 after A18. A16 after A13. A15 after A20 | A13, A18, A20 |
+| 31 December | C5 stage 2 and B10 continue. D3 after D10 and C5 stage 2 | D9, A14, A16 |
+| 1 January | A6, A17. B9 after B10 | C5 stage 2, B10 |
+| 2 January | A7. Last pull requests open by midday | The remaining batch |
+| 3 January | Final full run, register update, list of what stays partial. No new features | Final head |
+
+Make the full test suite faster after 3 January.
+
 ## Follow-up orders
 
-Added on 28 December 2026 for leftovers that no order above covers. None is issued yet. The item list for each is in
-[leftovers.md](leftovers.md). `A13` is reserved for the star-forming gas pressure fix.
+Added on 28 December 2026 for leftovers that no order above covers. D9 is issued, A14 has an approved order file
+and waits for A18, and no other is issued. The item list for each is in [leftovers.md](leftovers.md). `A13` is
+reserved for the star-forming gas pressure fix.
 
 | Order | Work | Lane | Needs |
 | --- | --- | --- | --- |
@@ -181,7 +219,7 @@ Added on 28 December 2026 for leftovers that no order above covers. None is issu
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
 
 Added on 28 December 2026 for the physics audit findings. The owner approved each plan and its choices in `orders/`
-that day; none is issued yet. A16 also takes finding 3. D10 comes first, because D3 must not enable cosmic rays before it.
+that day. A19 and D10 are issued; the others are not yet. A16 also takes finding 3. D10 comes first, because D3 must not enable cosmic rays before it.
 
 | Order | Work | Lane | Needs |
 | --- | --- | --- | --- |
@@ -197,7 +235,9 @@ that day; none is issued yet. A16 also takes finding 3. D10 comes first, because
 1. Each lane keeps one worktree and starts every order on a new branch from the tip of `swarm/integration`. Claude Code’s automatic worktrees start from the default branch, so the launch script creates these itself.
 2. The worker shows the test failing, fixes the code and runs the focused tests.
 3. The reviewer reruns that test on the old and new code, then attacks the change with other ranks, restart and bad input.
-4. The lead merges one branch at a time and runs the full `mpi-hdf5-fftw-debug` suite.
+4. Each order runs its own new and related tests on its branch. Every finished order must be covered by a full
+   `mpi-hdf5-fftw-debug` run. One run on a trial merge of several finished orders may cover them all (owner,
+   28 December 2026). Report any regression. The owner merges.
 5. At a checkpoint, the lead runs every CPU preset plus sanitizers. You decide when `swarm/integration` goes into `main`.
 
 ### A worker stops and reports when
