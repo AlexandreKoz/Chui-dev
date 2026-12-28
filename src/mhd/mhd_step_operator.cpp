@@ -404,6 +404,11 @@ void MhdGasStateSoa::resize(std::size_t cell_count) {
   }
 }
 
+void MhdGasStateSoa::resize(std::size_t cell_count, bool with_entropy) {
+  m_with_entropy = with_entropy;
+  resize(cell_count);
+}
+
 std::uint64_t MhdGasStateSoa::ownedCapacityBytes() const noexcept {
   return m_rho.ownedCapacityBytes() + m_mx.ownedCapacityBytes() +
       m_my.ownedCapacityBytes() + m_mz.ownedCapacityBytes() +

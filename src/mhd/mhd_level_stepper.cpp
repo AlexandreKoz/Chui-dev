@@ -376,15 +376,29 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
     runtime.binding = binding;
     m_local.push_back(std::move(runtime));
   }
-  // Temporary guard (order B10 stage 2): the level stepper does not yet carry
-  // the dual-energy entropy lane, so it refuses it instead of dropping it.
-  for (const MhdLevelPatchBinding& patch : patches) {
-    if (patch.gas != nullptr && patch.gas->hasEntropy()) {
+  const bool dual = m_config.dual_energy.has_value();
+  if (dual && (!(m_config.dual_energy->eta > 0.0) || !std::isfinite(m_config.dual_energy->eta) ||
+               !(m_config.dual_energy->eta2 > 0.0) || !std::isfinite(m_config.dual_energy->eta2))) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   makeContext("mhd_level_stepper", "dual-energy thresholds must be positive"));
+  }
+  for (const PatchRuntime& patch : m_local) {
+    if (patch.binding.gas != nullptr && patch.binding.gas->hasEntropy() != dual) {
       throw MhdError(MhdErrorCode::kInvalidField,
                      makeContext("mhd_level_stepper",
-                                 "the dual-energy entropy lane is not yet supported across patches"));
+                                 "gas entropy lane disagrees with the dual-energy setting"));
     }
   }
+  if (m_transport->size() > 1) {
+    const std::uint64_t here = dual ? 1U : 0U;
+    const std::uint64_t any = m_transport->allreduceMaxUint64(here);
+    const std::uint64_t none = m_transport->allreduceMaxUint64(1U - here);
+    if (any != 0U && none != 0U) {
+      throw MhdError(MhdErrorCode::kInvalidField,
+                     makeContext("mhd_level_stepper", "ranks disagree on the dual-energy setting"));
+    }
+  }
+  m_gas_lanes = dual ? MhdGasStateSoa::k_max_lane_count : MhdGasStateSoa::k_lane_count;
   m_cell_values = m_config.particle_closure_lane ? 10U : 9U;
   buildTopology(std::move(remote_patches));
   const std::size_t slots =
@@ -1186,6 +1200,17 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
     const auto ui = static_cast<std::size_t>(i);
     const auto uj = static_cast<std::size_t>(j);
     const auto uk = static_cast<std::size_t>(k);
+    if (m_halo_energy_mode) {
+      const std::size_t cell = g.cellIndex(ui, uj, uk);
+      std::array<double, 9> energy{};
+      energy[0] = gas.rho()[cell];
+      energy[4] = gas.totalEnergy()[cell];
+      append(energy);
+      if (m_cell_values == 10U) {
+        push(0.0);
+      }
+      return;
+    }
     MhdPrimitiveState w{};
     if (!m_operator.recoverCellPrimitive(
             gas.loadGas(g.cellIndex(ui, uj, uk)),
@@ -1254,6 +1279,16 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
         }
       }
       b[n] = 0.5 * (lower + upper) / (4.0 * faceArea(g, n));
+    }
+    if (m_halo_energy_mode) {
+      std::array<double, 9> energy{};
+      energy[0] = mean.rho_comoving;
+      energy[4] = mean.total_energy_density_comoving;
+      append(energy);
+      if (m_cell_values == 10U) {
+        push(0.0);
+      }
+      return;
     }
     MhdPrimitiveState w{};
     if (!m_operator.recoverCellPrimitive(mean, b, scale_factor, w)) {
@@ -1344,7 +1379,7 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
             const bool fine = item.kind == ItemKind::kGasRecordFine ||
                 item.kind == ItemKind::kEnergyRecordFine;
             const std::int64_t span = fine ? 2 : 1;
-            std::array<double, MhdBoundaryFaceFluxes::k_values_per_face> sum{};
+            std::array<double, MhdGasStateSoa::k_max_lane_count> sum{};
             double energy_sum = 0.0;
             for (std::int64_t d2 = 0; d2 < span; ++d2) {
               for (std::int64_t d1 = 0; d1 < span; ++d1) {
@@ -1352,7 +1387,7 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
                 const auto c2 = static_cast<std::size_t>(s[t2] + d2);
                 if (gas_record) {
                   const double* record = source.records.at(axis, side, c1, c2);
-                  for (std::size_t lane = 0; lane < sum.size(); ++lane) {
+                  for (std::size_t lane = 0; lane < m_gas_lanes; ++lane) {
                     sum[lane] += record[lane];
                   }
                 } else {
@@ -1362,8 +1397,8 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
             }
             const double inverse = fine ? 0.25 : 1.0;
             if (gas_record) {
-              for (const double value : sum) {
-                push(value * inverse);
+              for (std::size_t lane = 0; lane < m_gas_lanes; ++lane) {
+                push(sum[lane] * inverse);
               }
             } else {
               push(energy_sum * inverse);
@@ -1413,7 +1448,9 @@ void MhdLevelStepper::refreshStateDependentClosure(double scale_factor) {
 }
 
 void MhdLevelStepper::exchangeHalo(double scale_factor) {
-  refreshStateDependentClosure(scale_factor);
+  if (!m_halo_energy_mode) {
+    refreshStateDependentClosure(scale_factor);
+  }
   if (m_transport->size() <= 1) {
     return;  // every halo source is local and is read directly at batch time
   }
@@ -1712,9 +1749,8 @@ void MhdLevelStepper::applyItemsWrite(std::span<const Item> items, std::uint64_t
               const auto c2 = static_cast<std::size_t>(d[t2]);
               if (item.kind == ItemKind::kGasRecordOwner || item.kind == ItemKind::kGasRecordFine) {
                 double* record = patch.records.at(axis, side, c1, c2);
-                std::copy(values + cursor, values + cursor + MhdBoundaryFaceFluxes::k_values_per_face,
-                          record);
-                cursor += MhdBoundaryFaceFluxes::k_values_per_face;
+                std::copy(values + cursor, values + cursor + m_gas_lanes, record);
+                cursor += m_gas_lanes;
               } else {
                 patch.energy_records.at(axis, side, c1, c2) = values[cursor++];
               }
@@ -1782,7 +1818,7 @@ void MhdLevelStepper::reconcileGasRecords() {
                                                   static_cast<std::size_t>(s[t2]));
             double* to = patch.records.at(axis, dst_side, static_cast<std::size_t>(d[t1]),
                                           static_cast<std::size_t>(d[t2]));
-            std::copy(from, from + MhdBoundaryFaceFluxes::k_values_per_face, to);
+            std::copy(from, from + m_gas_lanes, to);
           }
         }
       }
@@ -1952,14 +1988,14 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
     const std::size_t cells = g.cellCount();
     const std::array<std::size_t, 3> faces{g.faceCountX(), g.faceCountY(), g.faceCountZ()};
     if (first) {
-      patch.rollback_gas.resize(cells);
-      patch.increment.resize(cells);
+      patch.rollback_gas.resize(cells, m_config.dual_energy.has_value());
+      patch.increment.resize(cells, m_config.dual_energy.has_value());
       for (std::size_t axis = 0; axis < 3U; ++axis) {
         patch.rollback_faces[axis].resize(faces[axis], 0.0);
         patch.stage0_faces[axis].resize(faces[axis], 0.0);
       }
       patch.emf.resize(g);
-      patch.records.resize(g);
+      patch.records.resize(g, m_gas_lanes);
       patch.halo_import.resize(static_cast<std::size_t>(patch.halo.import_doubles), 0.0);
       if (m_cell_values == 10U) {
         patch.closure_particle.resize(cells, 0.0);
@@ -2001,9 +2037,9 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       patch.yjm2_integral.resize(g);
     }
     if (flux_integrals && !m_allocated_flux_integrals) {
-      patch.gas_integral.resize(g);
-      patch.stage0_gas_integral.resize(g);
-      patch.rollback_gas_integral.resize(g);
+      patch.gas_integral.resize(g, m_gas_lanes);
+      patch.stage0_gas_integral.resize(g, m_gas_lanes);
+      patch.rollback_gas_integral.resize(g, m_gas_lanes);
     }
     if (flux_integrals && nonideal && patch.energy_integral.values[0][0].size() == 0U &&
         g.ny * g.nz != 0U) {
@@ -2061,7 +2097,7 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
         // Allocate each tile lane once at its largest shape; later tiles
         // re-shape inside that capacity.
         if (shape.cellCount() > slot.tile_increment.size()) {
-          slot.tile_increment.resize(shape.cellCount());
+          slot.tile_increment.resize(shape.cellCount(), m_config.dual_energy.has_value());
         }
         slot.tile_emf.reserveLanes(shape.edgeCountX(), shape.edgeCountY(), shape.edgeCountZ());
         const std::array<std::size_t, 3> face_counts{shape.faceCountX(), shape.faceCountY(),
@@ -2069,7 +2105,7 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
         const std::array<std::size_t, 3> plane{shape.ny * shape.nz, shape.nx * shape.nz,
                                                shape.nx * shape.ny};
         for (std::size_t axis = 0; axis < 3U; ++axis) {
-          const std::size_t record_count = plane[axis] * MhdBoundaryFaceFluxes::k_values_per_face;
+          const std::size_t record_count = plane[axis] * m_gas_lanes;
           for (MhdDoubleArray& lane : slot.tile_records.values[axis]) {
             if (record_count > lane.size()) {
               lane.resize(record_count, 0.0);
@@ -2122,7 +2158,7 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
 
 void MhdLevelStepper::snapshotRollback() {
   for (PatchRuntime& patch : m_local) {
-    for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+    for (std::size_t lane = 0; lane < m_gas_lanes; ++lane) {
       copyLane(patch.rollback_gas.lane(lane), patch.binding.gas->lane(lane));
     }
     for (std::size_t axis = 0; axis < 3U; ++axis) {
@@ -2135,7 +2171,7 @@ void MhdLevelStepper::snapshotRollback() {
 void MhdLevelStepper::restoreRollback() noexcept {
   m_compare_max = 0.0;
   for (PatchRuntime& patch : m_local) {
-    for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+    for (std::size_t lane = 0; lane < m_gas_lanes; ++lane) {
       copyLane(patch.binding.gas->lane(lane), patch.rollback_gas.lane(lane));
     }
     for (std::size_t axis = 0; axis < 3U; ++axis) {
@@ -2312,7 +2348,7 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
     forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
       PatchRuntime& patch = m_local[index];
       prepareSlot(index, slot, scale_factor);
-      for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+      for (std::size_t lane = 0; lane < m_gas_lanes; ++lane) {
         std::span<double> values = patch.increment.lane(lane);
         std::fill(values.begin(), values.end(), 0.0);
       }
@@ -2384,7 +2420,7 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
         combineRecords(patch.gas_integral, patch.stage0_gas_integral, alpha, beta, &patch.records,
                        weight / scale_factor);
       }
-      for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+      for (std::size_t lane = 0; lane < m_gas_lanes; ++lane) {
         std::span<double> values = patch.binding.gas->lane(lane);
         const std::span<const double> base = stage0GasLane(patch, lane);
         const std::span<const double> delta = patch.increment.lane(lane);
@@ -2397,6 +2433,162 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
     }
   });
   reconcileFaces(false, nullptr);
+  // Stage 1 enters the final state with weight 1/2 (Y = Y0/2 + ...).
+  selectDualEnergy(scale_factor, alpha == 0.0 ? 0.5 : 1.0);
+}
+
+void MhdLevelStepper::neighbourhoodEnergy(std::size_t patch_index, BatchSlot& slot,
+                                          double scale_factor) {
+  PatchRuntime& patch = m_local[patch_index];
+  const MhdPatchGeometry& g = patch.binding.geometry;
+  const std::span<const double> energy = std::as_const(*patch.binding.gas).totalEnergy();
+  const std::span<double> largest = patch.increment.totalEnergy();
+  const std::array<std::int64_t, 3> n{static_cast<std::int64_t>(g.nx),
+                                      static_cast<std::int64_t>(g.ny),
+                                      static_cast<std::int64_t>(g.nz)};
+  const auto at = [&](const std::array<std::int64_t, 3>& c) {
+    return g.cellIndex(static_cast<std::size_t>(c[0]), static_cast<std::size_t>(c[1]),
+                       static_cast<std::size_t>(c[2]));
+  };
+  // Neighbours inside the patch, wrapping on an axis the patch spans.
+  std::array<std::int64_t, 3> c{};
+  for (c[2] = 0; c[2] < n[2]; ++c[2]) {
+    for (c[1] = 0; c[1] < n[1]; ++c[1]) {
+      for (c[0] = 0; c[0] < n[0]; ++c[0]) {
+        double value = energy[at(c)];
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          for (const std::int64_t step : {std::int64_t{-1}, std::int64_t{1}}) {
+            std::array<std::int64_t, 3> other = c;
+            other[axis] += step;
+            if (other[axis] < 0 || other[axis] >= n[axis]) {
+              if (patch.boundary.lower[axis] != MhdBoundaryKind::kPeriodic) {
+                continue;  // another patch (below), or a wall or open face
+              }
+              other[axis] = (other[axis] + n[axis]) % n[axis];
+            }
+            value = std::max(value, energy[at(other)]);
+          }
+        }
+        largest[at(c)] = value;
+      }
+    }
+  }
+  // Neighbours held by other patches: only ghosts across one face count.
+  const auto take = [&](std::array<std::int64_t, 3> ghost, double value) {
+    std::size_t outside = 0U;
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      if (ghost[axis] == -1 || ghost[axis] == n[axis]) {
+        ++outside;
+        ghost[axis] = ghost[axis] < 0 ? 0 : n[axis] - 1;
+      } else if (ghost[axis] < 0 || ghost[axis] >= n[axis]) {
+        return;
+      }
+    }
+    if (outside == 1U) {
+      largest[at(ghost)] = std::max(largest[at(ghost)], value);
+    }
+  };
+  const HaloPlan& plan = patch.halo;
+  for (const Item& item : plan.items) {
+    const bool ghost = item.kind == ItemKind::kGhostCellDirect ||
+        item.kind == ItemKind::kGhostCellRestricted;
+    const bool sample = item.kind == ItemKind::kSampleCellDirect ||
+        item.kind == ItemKind::kSampleCellRestricted;
+    if (!ghost && !sample) {
+      continue;
+    }
+    const double* values = nullptr;
+    if (m_topo[item.src].local != k_npos) {
+      slot.values.resize(itemValueCount(item));
+      computeItemValues(item, scale_factor, std::as_writable_bytes(std::span(slot.values)));
+      values = slot.values.data();
+    } else {
+      values = patch.halo_import.data() + item.import_offset;
+    }
+    if (sample) {
+      std::copy(values, values + m_cell_values,
+                slot.cell_samples.data() + m_cell_values * item.slot);
+      continue;
+    }
+    std::size_t cursor = 0U;
+    for (std::int64_t k = item.dst_box.lo[2]; k < item.dst_box.hi[2]; ++k) {
+      for (std::int64_t j = item.dst_box.lo[1]; j < item.dst_box.hi[1]; ++j) {
+        for (std::int64_t i = item.dst_box.lo[0]; i < item.dst_box.hi[0]; ++i) {
+          take({i, j, k}, values[cursor + 4U]);
+          cursor += m_cell_values;
+        }
+      }
+    }
+  }
+  std::uint64_t ignored_fallbacks = 0U;
+  for (const ProlongCell& recipe : plan.prolong_cells) {
+    take({static_cast<std::int64_t>(recipe.dst[0]), static_cast<std::int64_t>(recipe.dst[1]),
+          static_cast<std::int64_t>(recipe.dst[2])},
+         prolongedPrimitive(recipe, slot, ignored_fallbacks).pressure_comoving);
+  }
+}
+
+void MhdLevelStepper::selectDualEnergy(double scale_factor, double ledger_weight) {
+  if (!m_config.dual_energy) {
+    return;
+  }
+  {
+    // The neighbour energies are those before any cell is selected.
+    m_halo_energy_mode = true;
+    RollbackGuard restore_mode([this]() noexcept { m_halo_energy_mode = false; });
+    exchangeHalo(scale_factor);
+    collective("dual_energy.neighbourhood", [&]() {
+      forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
+        neighbourhoodEnergy(index, slot, scale_factor);
+      });
+    });
+  }
+  collective("dual_energy.select", [&]() {
+    const double gamma = m_policy.gamma_adiabatic;
+    for (PatchRuntime& patch : m_local) {
+      const MhdPatchGeometry& g = patch.binding.geometry;
+      MhdGasStateSoa& gas = *patch.binding.gas;
+      const std::span<const double> largest = std::as_const(patch.increment).totalEnergy();
+      const double volume = g.dx_comoving * g.dy_comoving * g.dz_comoving;
+      MhdDualEnergyLedger ledger{};
+      std::size_t refused = 0U;
+      for (std::size_t k = 0; k < g.nz; ++k) {
+        for (std::size_t j = 0; j < g.ny; ++j) {
+          for (std::size_t i = 0; i < g.nx; ++i) {
+            const std::size_t cell = g.cellIndex(i, j, k);
+            const double rho = gas.rho()[cell];
+            const double mx = gas.momentumX()[cell];
+            const double my = gas.momentumY()[cell];
+            const double mz = gas.momentumZ()[cell];
+            const double kinetic = 0.5 * (mx * mx + my * my + mz * mz) / rho;
+            const std::array<double, 3> b = MhdStepOperator::cellFieldFromFaces(
+                g, faceLane(patch, 0U), faceLane(patch, 1U), faceLane(patch, 2U), i, j, k);
+            const double magnetic =
+                0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / scale_factor;
+            if (!mhdApplyDualEnergyCell(rho, kinetic, magnetic, gas.totalEnergy()[cell],
+                                        largest[cell], gamma, *m_config.dual_energy, volume,
+                                        gas.totalEnergy()[cell], gas.entropy()[cell], ledger)) {
+              ++refused;
+            }
+          }
+        }
+      }
+      if (refused != 0U) {
+        MhdFailureContext failure = makeContext(
+            "mhd_dual_energy", std::to_string(refused) +
+                " cell(s) with no admissible thermal energy (no floor applied)");
+        failure.patch_id = patch.binding.patch_id;
+        failure.geometry_generation = patch.binding.geometry_generation;
+        failure.scale_factor = scale_factor;
+        throw MhdError(MhdErrorCode::kNonPositiveState, std::move(failure));
+      }
+      ledger.signed_kinetic_dominated *= ledger_weight;
+      ledger.absolute_kinetic_dominated *= ledger_weight;
+      ledger.signed_magnetic_dominated *= ledger_weight;
+      ledger.absolute_magnetic_dominated *= ledger_weight;
+      m_attempt_dual_energy += ledger;
+    }
+  });
 }
 
 void MhdLevelStepper::idealSsprk2(const MhdStageContext& interval, MhdStageCounters& counters,
@@ -3019,12 +3211,12 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
   for (const PatchRuntime& patch : m_local) {
     const MhdPatchGeometry& geo = patch.binding.geometry;
     const std::size_t cells = geo.cellCount();
-    const std::uint64_t gas6 = 6U * lane(cells);
+    const std::uint64_t gas6 = m_gas_lanes * lane(cells);
     const std::uint64_t faces3 =
         lane(geo.faceCountX()) + lane(geo.faceCountY()) + lane(geo.faceCountZ());
     const std::uint64_t edges3 =
         lane(geo.edgeCountX()) + lane(geo.edgeCountY()) + lane(geo.edgeCountZ());
-    const std::uint64_t gas_records = record_bytes(geo, MhdBoundaryFaceFluxes::k_values_per_face);
+    const std::uint64_t gas_records = record_bytes(geo, m_gas_lanes);
     const std::uint64_t energy_records = record_bytes(geo, 1U);
     // Level-resident per patch: rollback gas+faces, stage-0 faces, increment,
     // stage EMF (also the slot's borrowed EMF output), boundary records (also
@@ -3072,9 +3264,9 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
                                                         (shape.nz + 2U * ghost));
     }
     if (!m_tiles.empty()) {
-      std::uint64_t bytes = 6U * lane(shape.cellCount()) + lane(shape.edgeCountX()) +
+      std::uint64_t bytes = m_gas_lanes * lane(shape.cellCount()) + lane(shape.edgeCountX()) +
           lane(shape.edgeCountY()) + lane(shape.edgeCountZ()) +
-          record_bytes(shape, MhdBoundaryFaceFluxes::k_values_per_face);
+          record_bytes(shape, m_gas_lanes);
       if (nonideal) {
         bytes += lane(shape.cellCount());
       }
@@ -3268,6 +3460,13 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
   }
   // Collective: an admission/allocation refusal on any rank stops every rank
   // before the first exchange (no rank may enter a stage alone).
+  // Temporary guard (order B10 stage 2b): non-ideal heating does not yet enter
+  // the entropy lane.
+  if (m_config.dual_energy && options.nonideal != nullptr) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   makeContext("mhd_level_stepper",
+                               "non-ideal operators with dual energy are not yet supported"));
+  }
   collective("allocation", [&]() {
     requireModeAdmitted(options);
     ensureAllocated(options);
@@ -3324,6 +3523,7 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
       }
       m_interval_rkl_stages = 0;
       m_interval_hall_subcycles = 0;
+      m_attempt_dual_energy = MhdDualEnergyLedger{};
       // Pass 19 (M07-09): every attempt restarts from the interval-start
       // closure (M^n); the forecast and the first D/H halves sample it.
       fillParticleClosureStart(options);
@@ -3357,7 +3557,18 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
       if (options.pre_accept_stage) {
         collective("pre_accept_stage", [&]() { options.pre_accept_stage(); });
       }
+      // Reduced before the commit: a transport failure still rolls back.
+      MhdDualEnergyLedger ledger = m_attempt_dual_energy;
+      if (m_config.dual_energy && m_transport->size() > 1) {
+        std::array<double, 5> sums{
+            ledger.signed_kinetic_dominated, ledger.absolute_kinetic_dominated,
+            ledger.signed_magnetic_dominated, ledger.absolute_magnetic_dominated,
+            static_cast<double>(ledger.entropy_cells)};
+        m_transport->allreduceSumDoubles(sums);
+        ledger = {sums[0], sums[1], sums[2], sums[3], static_cast<std::uint64_t>(sums[4])};
+      }
       guard.commit();
+      result.dual_energy = ledger;
       result.accepted = true;
       result.dt_accepted_code = attempt.dt_code;
       result.retry_count = retry;
@@ -3961,12 +4172,12 @@ void MhdLevelStepper::evaluateIdealTile(const Tile& tile, BatchSlot& slot, std::
   const MhdPatchGeometry& g = patch.binding.geometry;
   const MhdPatchGeometry tg = tileGeometry(tile);
   slot.tile_increment.resize(tg.cellCount());
-  for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+  for (std::size_t lane = 0; lane < m_gas_lanes; ++lane) {
     std::span<double> values = slot.tile_increment.lane(lane);
     std::fill(values.begin(), values.end(), 0.0);
   }
   slot.tile_emf.resize(tg);
-  slot.tile_records.resize(tg);
+  slot.tile_records.resize(tg, m_gas_lanes);
   const double mass_factor = weight / scale_factor;
   MhdFaceMassIntegralTarget mass_target{};
   if (m_track_mass_integrals) {
@@ -4003,8 +4214,8 @@ void MhdLevelStepper::evaluateIdealTile(const Tile& tile, BatchSlot& slot, std::
           if (on_patch) {
             double* target =
                 patch.records.at(axis, side, tile.first[a] + ca, tile.first[b] + cb);
-            std::copy(record, record + MhdBoundaryFaceFluxes::k_values_per_face, target);
-            std::fill(record, record + MhdBoundaryFaceFluxes::k_values_per_face, 0.0);
+            std::copy(record, record + m_gas_lanes, target);
+            std::fill(record, record + m_gas_lanes, 0.0);
           } else if (side == 1U && m_track_mass_integrals) {
             std::array<std::size_t, 3> p{};
             p[axis] = tile.first[axis] + tile.cells[axis];
@@ -4041,7 +4252,7 @@ void MhdLevelStepper::evaluateIdealTile(const Tile& tile, BatchSlot& slot, std::
   // were zeroed above and are applied after owner reconciliation.
   MhdStepOperator::applyBoundaryFaceFluxes(tg, slot.tile_records, scale_factor, weight,
                                            slot.tile_increment);
-  for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+  for (std::size_t lane = 0; lane < m_gas_lanes; ++lane) {
     const std::span<const double> from = slot.tile_increment.lane(lane);
     std::span<double> to = patch.increment.lane(lane);
     for (std::size_t k = 0; k < tg.nz; ++k) {

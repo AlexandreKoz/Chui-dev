@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "mhd_test_fixtures.hpp"
+#include "cosmosim/mhd/mhd_level_stepper.hpp"
 #include "cosmosim/mhd/mhd_step_operator.hpp"
 
 namespace {
@@ -217,11 +218,135 @@ void testExpansionFactor() {
                1e-12);
 }
 
+struct LevelRun {
+  std::vector<double> state;  // 7 lanes (6 when off) of every cell, global order
+  MhdDualEnergyLedger ledger{};
+  double worst_pressure_error = 0.0;
+  bool refused = false;
+};
+
+// The cold flow of testColdAdvection on the level stepper, with a weak uniform
+// field, carried diagonally so it crosses x, y and z patch faces.
+LevelRun coldLevel(bool dual_energy, std::array<std::int64_t, 3> patch_cells,
+                   std::uint32_t tile_cells = 0U) {
+  constexpr std::array<std::int64_t, 3> cells{16, 8, 8};
+  constexpr std::array<double, 3> spacing{1.0 / 16.0, 1.0 / 8.0, 1.0 / 8.0};
+  constexpr double pressure = 6.0e-7;
+  constexpr std::array<double, 3> field{6.0e-4, 8.0e-4, 0.0};
+  const auto profile = [](const std::array<double, 3>& x) {
+    cosmosim::mhd::test::GasPrimitive w{};
+    const double phase = 2.0 * std::numbers::pi * (x[0] + x[1] + x[2]);
+    w.rho = 1.0 + 0.5 * std::sin(phase);
+    const double shear = 0.3 * std::sin(phase);
+    w.velocity = {1.0 + shear, 0.5 - shear, 0.25};
+    w.pressure = pressure;
+    return w;
+  };
+  cosmosim::mhd::test::TestLevel level(cells, patch_cells, spacing,
+                                       cosmosim::mhd::test::periodicDomain());
+  level.initialize(profile, field, {}, 1.0, k_gamma);
+  if (dual_energy) level.enableEntropy(profile, k_gamma);
+  MhdNumericsPolicy policy{};
+  policy.gamma_adiabatic = k_gamma;
+  MhdLevelStepperConfig config{};
+  if (dual_energy) config.dual_energy = MhdDualEnergyThresholds{k_eta, k_eta2};
+  if (tile_cells != 0U) {
+    config.tiled_execution = true;
+    config.tile_cells = tile_cells;
+  }
+  MhdLevelStepper stepper = level.makeStepper(policy, config);
+  LevelRun run{};
+  const double dt = 0.15 * spacing[0];
+  for (int step = 0; step < 16; ++step) {
+    try {
+      const MhdLevelAdvanceResult result =
+          stepper.advance(cosmosim::mhd::test::isolatedInterval(step * dt, dt), {});
+      if (!result.accepted) {
+        run.refused = true;
+        return run;
+      }
+      run.ledger += result.dual_energy;
+    } catch (const MhdError& error) {
+      CHUI_REQUIRE(error.code() == MhdErrorCode::kNonPositiveState);
+      run.refused = true;
+      return run;
+    }
+  }
+  const std::size_t lanes = dual_energy ? 7U : 6U;
+  for (std::int64_t k = 0; k < cells[2]; ++k) {
+    for (std::int64_t j = 0; j < cells[1]; ++j) {
+      for (std::int64_t i = 0; i < cells[0]; ++i) {
+        for (std::size_t lane = 0; lane < lanes; ++lane) {
+          run.state.push_back(level.cellValue(lane, {i, j, k}));
+        }
+      }
+    }
+  }
+  for (std::size_t index = 0; index < level.patchCount(); ++index) {
+    const MhdPatchGeometry& g = level.binding(index).geometry;
+    const MhdFaceFluxStorage& faces = level.faces(index);
+    const MhdGasStateSoa& gas = level.gas(index);
+    for (std::size_t k = 0; k < g.nz; ++k) {
+      for (std::size_t j = 0; j < g.ny; ++j) {
+        for (std::size_t i = 0; i < g.nx; ++i) {
+          const std::size_t c = g.cellIndex(i, j, k);
+          const std::array<double, 3> b = faces.cellFieldComoving(i, j, k);
+          const double kinetic = 0.5 *
+              (gas.momentumX()[c] * gas.momentumX()[c] + gas.momentumY()[c] * gas.momentumY()[c] +
+               gas.momentumZ()[c] * gas.momentumZ()[c]) / gas.rho()[c];
+          const double p = (k_gamma - 1.0) *
+              (gas.totalEnergy()[c] - kinetic -
+               0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]));
+          run.worst_pressure_error =
+              std::max(run.worst_pressure_error, std::abs(p - pressure) / pressure);
+        }
+      }
+    }
+  }
+  return run;
+}
+
+// Contract acceptance 7, one level: patches and tiles leave the answer and the
+// ledger unchanged, so E_max and the entropy flux cross every patch face.
+void testLevelStepper() {
+  const LevelRun off = coldLevel(false, {16, 8, 8});
+  const LevelRun one = coldLevel(true, {16, 8, 8});
+  const LevelRun many = coldLevel(true, {8, 4, 4});
+  const LevelRun tiled = coldLevel(true, {16, 8, 8}, 4U);
+  std::printf("level cold: off refused=%d err=%.3e, on refused=%d err=%.3e cells=%llu\n",
+              off.refused ? 1 : 0, off.worst_pressure_error, one.refused ? 1 : 0,
+              one.worst_pressure_error,
+              static_cast<unsigned long long>(one.ledger.entropy_cells));
+  CHUI_REQUIRE(off.refused || off.worst_pressure_error > 1.0);
+  CHUI_REQUIRE(!one.refused && !many.refused && !tiled.refused);
+  // Eight cells per wavelength: measured 6.7e-2 here and 2.8e-2 on the doubled
+  // grid (truncation error of the advected entropy).
+  CHUI_REQUIRE(one.worst_pressure_error < 0.1);
+  CHUI_REQUIRE(one.ledger.entropy_cells > 0U);
+  for (const LevelRun* other : {&many, &tiled}) {
+    CHUI_REQUIRE(other->state.size() == one.state.size());
+    double worst = 0.0;
+    for (std::size_t i = 0; i < one.state.size(); ++i) {
+      worst = std::max(worst, std::abs(other->state[i] - one.state[i]));
+    }
+    std::printf("level cold: decomposition difference %.3e, ledger %.6e vs %.6e\n", worst,
+                other->ledger.absolute_kinetic_dominated, one.ledger.absolute_kinetic_dominated);
+    // Cold flow amplifies round-off by about 1 / (thermal / E): the difference
+    // scales as 1/p and is at 1e-15 for a warm flow, as with dual energy off.
+    CHUI_REQUIRE(worst < 1.0e-8);
+    CHUI_REQUIRE(other->ledger.entropy_cells == one.ledger.entropy_cells);
+    CHUI_REQUIRE(std::abs(other->ledger.absolute_kinetic_dominated -
+                          one.ledger.absolute_kinetic_dominated) <=
+                 1.0e-9 * one.ledger.absolute_kinetic_dominated);
+  }
+}
+
 }  // namespace
 
 int main() {
   testSelectionRule();
   testColdAdvection();
   testExpansionFactor();
+  testLevelStepper();
   return 0;
 }

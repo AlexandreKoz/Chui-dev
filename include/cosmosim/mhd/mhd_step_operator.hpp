@@ -68,6 +68,8 @@ class MhdGasStateSoa final {
   MhdGasStateSoa() = default;
   explicit MhdGasStateSoa(std::size_t cell_count, bool with_entropy = false);
   void resize(std::size_t cell_count);
+  // Sets whether the entropy lane exists, then resizes (used before allocation).
+  void resize(std::size_t cell_count, bool with_entropy);
   [[nodiscard]] std::size_t size() const noexcept { return m_rho.size(); }
   [[nodiscard]] bool hasEntropy() const noexcept { return m_with_entropy; }
   [[nodiscard]] std::size_t laneCount() const noexcept {
