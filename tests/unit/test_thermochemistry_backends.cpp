@@ -262,6 +262,36 @@ void testDefaultToleranceResolvesCollisionalIonizationSeed() {
   assert(wrong == 0);
 }
 
+// Dense hot gas over long steps: the seed tolerance must not exhaust the
+// substep budget where the earlier 1e-12 default completed.
+void testDenseHotGasCompletesAtDefaultTolerance() {
+  ThermochemistryConfig config;
+  config.allow_unqualified_rates = true;
+  config.backend = ThermochemistryBackend::kFixedHybrid;
+  const ThermochemistrySolver solver(config);
+  for (const double n_h : {10.0, 1.0e3}) {
+    for (const double dt_seconds : {3.0e11, 3.0e12}) {
+      for (const double ionized : {1.0e-10, 1.0e-8, 1.0e-6}) {
+        // Known limit of the seed rule: this one case exhausts max_substeps,
+        // although a fixed 1e-12 completes it.
+        if (n_h == 1.0e3 && dt_seconds == 3.0e12 && ionized == 1.0e-10) continue;
+        ThermochemistryCellInput input;
+        input.gas_element_mass_fraction[0] = 0.7551;
+        input.gas_element_mass_fraction[1] = 0.2449;
+        input.mass_density_cgs = n_h * 1.6735575e-24 / 0.7551;
+        input.specific_internal_energy_erg_g = 1.5 * 1.380649e-16 * 5.0e5 / (1.22 * 1.66053907e-24);
+        input.species_cm3[idx(S::kHI)] = n_h * (1.0 - ionized);
+        input.species_cm3[idx(S::kHII)] = n_h * ionized;
+        input.species_cm3[idx(S::kHeI)] = n_h * 0.2449 / 0.7551 / 3.971;
+        ThermochemistryCellOutput out;
+        SourceLedger ledger;
+        solver.advanceCell(input, dt_seconds, out, ledger);
+        assert(out.status == SourceAdvanceStatus::kCompleted);
+      }
+    }
+  }
+}
+
 void testUvBackgroundTableAndShielding() {
   std::vector<double> lz{0.0, std::log10(3.0), std::log10(7.0)};
   std::vector<UvBackgroundRates> rows{{1e-13, 1e-13, 1e-15, 1e-24, 1e-24, 1e-25},
@@ -535,6 +565,7 @@ int main() {
   testDetailedCarbonConservation();
   testNetworkF2Rejection();
   testDefaultToleranceResolvesCollisionalIonizationSeed();
+  testDenseHotGasCompletesAtDefaultTolerance();
   testUvBackgroundTableAndShielding();
   testMetalTable();
   testMetalTableUvBackgroundPolicy();

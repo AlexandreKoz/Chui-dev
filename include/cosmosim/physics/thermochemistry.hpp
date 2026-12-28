@@ -59,8 +59,9 @@ enum class MetalCoolingMode : std::uint8_t {
 struct ThermochemistryConfig {
   ThermochemistryBackend backend = ThermochemistryBackend::kFixedHybrid;
   double relative_tolerance = 1.0e-4;
-  // Per H nucleus. Must stay below the free-electron seed of neutral gas (~1e-10):
-  // collisional ionization grows exponentially from it.
+  // Per H nucleus. Lowest tolerance used for ionized hydrogen, which is
+  // 1e-5 of its value at the start of the step, held between this and 1e-12.
+  // Every other species uses max(this, 1e-12).
   double abundance_absolute_tolerance = 1.0e-15;
   std::uint32_t max_substeps = 4096U;
   std::uint32_t max_newton_iterations = 12U;
