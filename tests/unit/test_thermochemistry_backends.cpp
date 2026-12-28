@@ -672,7 +672,30 @@ void testFineStructureAgainstCmb() {
   }
 }
 
+// A18: without a radiation field (t_cmb = 0) the line cooling is bit for bit
+// the expression used before the CMB terms, which the adaptive solver amplifies
+// otherwise.
+void testFineStructureWithoutRadiationIsExact() {
+  for (double t = 3.0; t < 3.0e4; t *= 1.0137) {
+    for (const double n_h : {1.0e-4, 0.37, 91.0, 3.0e5}) {
+      const double n_x = 1.3e-4 * n_h;
+      const double n_e = 2.7e-3 * n_h;
+      const auto before = [&](double c_ul, double a_ul, double delta_e_k, double g_ratio) {
+        const double c_lu = c_ul * g_ratio * std::exp(-delta_e_k / t);
+        const double upper_fraction = c_lu / (c_lu + c_ul + a_ul);
+        return n_x * upper_fraction * a_ul * k_boltzmann_erg_per_k * delta_e_k;
+      };
+      const double cii = before(8.0e-10 * std::pow(t / 100.0, 0.07) * n_h + 2.8e-7 * std::pow(t / 100.0, -0.5) * n_e,
+                                2.4e-6, 91.2, 2.0);
+      const double oi = before(9.2e-11 * std::pow(t / 100.0, 0.67) * n_h, 8.9e-5, 227.7, 3.0 / 5.0);
+      assert(cooling::fineStructureCII(t, n_x, n_h, n_e) == cii);
+      assert(cooling::fineStructureOI(t, n_x, n_h) == oi);
+    }
+  }
+}
+
 int main() {
+  testFineStructureWithoutRadiationIsExact();
   testCosmologicalStartFormsH2();
   testFineStructureAgainstCmb();
   testComptonFollowsDeclaredCmbTemperature();

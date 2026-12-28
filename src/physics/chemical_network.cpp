@@ -596,7 +596,13 @@ namespace {
 double twoLevelLineCooling(double t, double n_total, double c_ul, double a_ul, double delta_e_k,
                            double g_ratio, double t_cmb_k) {
   const double c_lu = c_ul * g_ratio * std::exp(-delta_e_k / t);
-  const double occupation = t_cmb_k > 0.0 ? 1.0 / std::expm1(delta_e_k / t_cmb_k) : 0.0;
+  // No radiation: keep this order of operations. It differs from the general
+  // form only by round-off, which the adaptive solver amplifies.
+  if (!(t_cmb_k > 0.0)) {
+    const double upper_fraction = c_lu / (c_lu + c_ul + a_ul);
+    return n_total * upper_fraction * a_ul * k_boltzmann_erg_per_k * delta_e_k;
+  }
+  const double occupation = 1.0 / std::expm1(delta_e_k / t_cmb_k);
   const double up = c_lu + g_ratio * a_ul * occupation;
   const double down = c_ul + a_ul * (1.0 + occupation);
   const double net_excitation = c_lu * (1.0 + occupation) - c_ul * g_ratio * occupation;
