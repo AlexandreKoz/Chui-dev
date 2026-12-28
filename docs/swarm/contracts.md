@@ -60,7 +60,9 @@ stage-local rollback (MHD SSPRK2) is not a whole-step rollback.
   (`bhAccretionOwnerCloses`, the AGN owner gate). Seeding declares an image. A new producer must do one of the two.
 - Module sidecar blocks that must appear together go through `ModuleSidecarRegistry::prepareGroup`. A caller reserves
   its own result lists with `preparedRowCount()` before the vote; BH withdrawal and the RT commit allocate nothing
-  after it. Black hole mergers and halo seeding still have fallible steps after their first write.
+  after it. Since C6, black hole mergers and halo seeding also stage everything before the vote: particle tables
+  through `SimulationState::prepareParticleMigration` / `publishParticleMigration`, the scheduler through
+  `HierarchicalTimeBinScheduler::publishStaged` (keeps the open step's active-set storage).
 - A `RadiationIntervalCandidate` is sealed against the geometry, moments and gas it was solved from. Callers agree on
   `RadiationRuntime::candidateIsCurrent` before their vote; `publishInterval` terminates on a stale candidate.
 - Star formation, stellar feedback and thermochemistry have their own commit paths in `SourceRuntime`.

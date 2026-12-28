@@ -67,7 +67,7 @@ BH seeding is also a gas-to-BH transaction. An eligible host must contain more t
 
 ## Validation and remaining model limits
 
-The implementation now closes the local mass/frame/energy-unit defects identified by the 2026-08 scientific workflow audit. This is **implementation closure, not empirical calibration**. Quantitative BH/AGN science still requires Bondi/Eddington unit tests in the configured code-unit system, convergence/calibration studies, and multi-rank ownership tests for host-cell migration and seeding.
+The implementation now closes the local mass/frame/energy-unit defects identified by the 2026-08 scientific workflow audit. This is **implementation closure, not empirical calibration**. Quantitative BH/AGN science still requires Bondi/Eddington unit tests in the configured code-unit system, convergence/calibration studies, and multi-rank ownership tests for host-cell migration and seeding of this legacy module. Multi-rank seeding, friction and mergers of the reference engine are described in `docs/rt_bh_agn.md`.
 
 The current baseline is host-cell local; it does not yet implement kernel-weighted accretion from a resolved gas neighbourhood, BH repositioning, BH mergers, or a separately tracked swallowed-metal reservoir. Those are explicit future model extensions rather than hidden behaviour.
 

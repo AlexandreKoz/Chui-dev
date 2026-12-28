@@ -783,6 +783,11 @@ switch on POSIX (power-loss durable); elsewhere the guarantee is process-crash r
   (counter-aligned disk, slim state, binding-limited, NR remnant); they were
   zero before.
 
+## `chui_bh_engine_v1` schema 4 (order C6)
+
+Appends `captured_element_mass_code` (one double per chemical element) and `captured_metal_mass_code` to the schema-3
+row. See `docs/restart_checkpointing.md`.
+
 ## `/state/radiation` version 2 (restart only)
 
 `schema_version = 2` adds `species_remainder_mass_code`; see `docs/restart_checkpointing.md`. Science-output
