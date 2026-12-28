@@ -169,7 +169,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 ## Scope to 3 January 2027
 
 3 January is the first milestone. The owner suggested on 28 December that everything could be finished by "the 27th",
-read as 27 January 2027: the target for the code of all 32 orders that were undelivered on 28 December. Check that date
+read as 27 January 2027: the target for the code of 34 orders: the 32 that were undelivered on 28 December, and A21 and A22, added that day. Check that date
 again after 3 January against how long the 10 committed orders really took.
 
 The owner approved the groups of orders below on 28 December 2026. The goal for that date is code and its tests, not
@@ -181,7 +181,7 @@ date never makes partial work complete.
 | --- | --- |
 | Committed | B3, A9, A19, D10, A13, A18, A20, A16, C5 stage 2, B10 with the MHD solver work |
 | If on track | A15, A14 (part), A6, A7, B9, D9 (part), D3, A17 |
-| After 3 January | A10, A11, A12, B6, B7, B8, C7, C8, C9, C10, D4, D6, D7, D8 |
+| After 3 January | A10, A11, A12, A21, A22, B6, B7, B8, C7, C8, C9, C10, D4, D6, D7, D8 |
 
 A12, B8 and C10 remain mandatory.
 
@@ -205,7 +205,8 @@ Make the full test suite faster after 3 January.
 ## Follow-up orders
 
 Added on 28 December 2026 for leftovers that no order above covers. D9 is issued, A14 has an approved order file
-and waits for A18, and no other is issued. The item list for each is in [leftovers.md](leftovers.md). `A13` is
+and waits for A18, and no other is issued. The owner approved A21 and A22 on 28 December for after
+3 January. The item list for each is in [leftovers.md](leftovers.md). `A13` is
 reserved for the star-forming gas pressure fix.
 
 | Order | Work | Lane | Needs |
@@ -216,6 +217,8 @@ reserved for the star-forming gas pressure fix.
 | A17 | Neutrino response follow-up: `EXP-N03`, `N05-a` | A | A8 |
 | B9 | Pass 21B remainder: derefinement with composition, dust, molecules and electron counts under MHD, feedback coupling, a real coefficient table | B | B3 |
 | B10 | Passes 23A and 23B remainder: `MHD-F1` to `F3`, and the MHD reference deck stop | B | B4, B5; the owner's decision on draft #212 |
+| A21 | Neutrino particle follow-up: what A9 leaves open under `EXP-N04`, `N05-b` (`orders/a21.md`) | A | A9; A12 for hierarchical steps; after 3 January |
+| A22 | Neutrino phase sampling: `EXP-N02` (`orders/a22.md`) | A | A9; after 3 January |
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
 
 Added on 28 December 2026 for the physics audit findings. The owner approved each plan and its choices in `orders/`

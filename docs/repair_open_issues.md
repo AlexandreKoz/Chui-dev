@@ -1,3 +1,23 @@
+## 2026-12-28 — black holes, cosmic ray force, supernovae, lightcone and neutrinos, PRs #216, #220, #221, #228, #229, #231, #232 (MERGED; items OPEN)
+
+Full list of open items, with the order that takes each: `docs/swarm/leftovers.md`.
+
+- **C6 (#220, PARTIAL).** Seeding, friction and mergers across ranks (`RBA-K05` to `K07`) are implemented and tested on
+  1, 2 and 4 ranks. `RBA-K07` stays partial: the merger's local tidal context is unspecified and unimplemented. Black
+  hole block schema 4 adds captured composition from seeding. Gas drag, friction timestep limiting and recoil are open.
+- **D5 (#216, PARTIAL, NOT_QUALIFIED)** and **D9 (#231, PARTIAL, NOT_QUALIFIED).** The evolving lightcone accumulates
+  y, tau, kSZ and DM, is admitted with MHD, recovers set-aside shells and checks map checksums. Open: HEALPix,
+  hierarchical steps (refused), other thermochemistry backends (refused).
+- **A8 (#221, PARTIAL).** Open: the CLASS 1% comparison (NOT_RUN), zoom runs with neutrinos (refused), linear response
+  on refined MHD grids.
+- **D10 (#228).** Grey and spectral two-moment gas force and energy exchange are fixed at oblique fields. Cosmic rays
+  stay refused at startup (D3). The force error with reflecting walls is 7.1% at 32 cells.
+- **A19 (#229, PARTIAL).** Unresolved supernovae use the final momentum `2.8e5 E51^0.93 n^-0.17` and radiate the leftover
+  energy (`radiated_energy_code`). Open: a real-deck run (A11) and a registered multi-rank test (A15).
+- **A9 (#232, PARTIAL).** Particle and delta-f neutrinos run on periodic, fixed-step, non-MHD host runs with a mesh-only
+  neutrino force. Open: AMR gas lifecycle and memory admission, the refused combinations, cross-method and
+  free-streaming checks (A21), phase sampling (A22), reference comparisons and CUDA.
+
 ## 2026-12-25 — B3 (MHD-21B): chemistry with MHD on several ranks (IN REVIEW; items OPEN)
 
 Admitted: a coefficient table with gas composition on several ranks (`fixed_hybrid`, `fixed_detailed`, adaptive
