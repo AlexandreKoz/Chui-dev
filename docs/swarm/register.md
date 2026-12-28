@@ -406,7 +406,7 @@ A row not listed here was not changed. No row is source complete.
 | #173, #183, #190 | D1 | accepted | `EXP-S03-a` | Distributed rays through AMR leaves, any patch row order. Not validated, not measured |
 | #174 | C2 | accepted | `RBA-K04`, `K07`, `K22` to `K25` | Disk, spin and merger ledgers close in tests. No `.param.txt` run with black holes on several ranks |
 | #175, #181 | C3 | accepted | `RBA-K02`, `K13`, `EXP-R02-a` | Photon, species and energy ledgers (`F05`, ledger part of `F09`, `EXP-A06-01`, `A06-05`). Photoionization is still refused at startup |
-| #176 | none | not reviewed (script and notes only) | none | `python-debug` builds and passes at `fd82c21` |
+| #176 | none | accepted on 28 December, after merge; its setup-guard fix is #233 | none | `python-debug` builds and passes at `fd82c21` |
 | #177 | A1 | accepted | `BAR-A01`, `MHD-C20-03` | Every cell gets its kick on 1, 2 and 4 ranks, with restart, MHD on and off |
 | #178 | B1 | accepted | `MHD-21A`, `MP02`, `MP05` | Tiled kernels meet 512 B as the code counts it. Composition buffers are not counted |
 | #180 | none | accepted | `EXP-I05` | Some refused example decks now start. The BH/AGN cluster run holds no black hole |

@@ -1,7 +1,7 @@
 # Leftovers from merged pull requests
 
 Built on 28 December 2026 from the bodies and reviews of every pull request merged into `swarm/integration` up to
-`74ef375b` (#233). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
+`74ef375b` (#232). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
 `B9`, `B10`, `D9`, `A21`, `A22`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
 
 "Data" marks an item that also waits for a table or reference that is not in the repository. "Choice" marks one that
@@ -49,6 +49,8 @@ source files reverted the mixed case stops again with the same message.
 | H2 critical density with exactly zero helium fraction goes through 0/0 | #204 | A16 |
 | The dual-energy neighbour switch can lose shock heat in fast bulk flows; about 1% of cells still differ. Choice | #204, #215 | A16 |
 | At AMR reflux the neighbour test sees only the coarse cell's own patch | #215 | A16 |
+| No committed test drives the two composition call sites of the workflow with a fresh cosmological start | #238 | A16 |
+| C II and O I losses of metal-ion ladder datasets and element cooling tables get no CMB term | #238 | A16 |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A6 |
 | Hot long-step cells still run out of chemistry substeps | #211 | A7 |
 | No real metal-ion rate table was tested. Data | #211 | A7 |
@@ -116,7 +118,6 @@ source files reverted the mixed case stops again with the same message.
 | Zoom and isolated initial conditions; final cube decks need the SSP yield table. Data | #198, #204 | Lead |
 | One `asan-debug` test runs past the 1800 s limit under ctest | #170 | Lead |
 | `docs/configuration.md` text from #220, #222 and #231 waits for A13; the `docs/output_schema.md` paragraph for lightcone summary version 2 (#231) is not added | #220, #222, #231 | Lead |
-| `python-debug` change #176 was never independently reviewed | #176 | Lead |
 
 ## Physics audit findings (not leftovers of a merged pull request)
 
