@@ -24,6 +24,9 @@ Open:
   is round-off noise (about 1e-16 against a maximum of 2.2e-4) differ by up to 3e-30. The test compares faces on the
   field scale at 1e-10. The cause of the difference was not established.
 - **Not covered:** derefinement (coarsening) with composition on several ranks.
+- Evidence (2026-12-28, after merging `swarm/integration` with PR #214; `mpi-hdf5-fftw-release` only): the 29
+  composition tests without `lifecycle` pass on committed code. `lifecycle` passes on 1, 2 and 4 ranks only with the
+  regrid compensated sum applied. The full `mpi-hdf5-fftw-debug` suite has not been run on this order.
 - Seen, not changed: several 16^3 leaves with one memory slot are refused by the MP02 per-cell limit; the tests use
   24^3 leaves.
 - `docs/configuration.md` (`mhd_nonideal.coefficient_provider` row) still says that `table` with composition is
