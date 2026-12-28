@@ -155,13 +155,13 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 | D4 | Spectral and two-moment cosmic rays | `EXP-CR02-b`, `CR03`, `CR04-a`, `CR04-b`, `CR05-b`, `CR06`, `CR07-b` | D3 |
 | D5 | Evolving lightcone | `EXP-S03-b` | D1 |
 | A11 | Baryonic test decks in cube, zoom, galaxy and cluster modes | `BAR-V01`, `BAR-V02` | A3 to A7 |
-| B7 | MHD gate decks and performance harness | MHD G, I, N, BP and MP gates, with `MHD-N06` moved from B5 by the owner's choice (needs a forcing interface, or another way to force a manufactured solution) | B3 to B5 |
+| B7 | MHD gate decks and performance harness | MHD G, I, N, BP and MP gates, with `MHD-N06` moved from B5 by the owner's choice (needs a forcing interface, or another way to force a manufactured solution) | B3 to B5, B11 |
 | C8 | Resolved supply, disk states, recoil, delayed binaries, seeds, nozzle | RBA P1 BH and AGN | B6, C6 |
 | C9 | Rays, VET, Monte Carlo, hard X-ray, dust and IR, OpenMP and GPU | `EXP-R02-b`, `R03`, `R04`, `R05`; RBA P1 radiation | C7, D1 |
 | D6 | Lyman-alpha, CMB, lensing and SZ | `EXP-L01` to `L03`, `C01` to `C03-b` | C5, D5 |
 | D7 | HI, radio continuum, polarization and dispersion | `EXP-RA01` to `RA05-b` | B6, D4, D5 |
 | D8 | Virtual observatory and its file formats | `EXP-O01` to `O04` | D7 |
-| B8 | Recursive magnetic AMR subcycling, including across ranks | MHD recursive AMR tier | A2, B4, B5 |
+| B8 | Recursive magnetic AMR subcycling, including across ranks | MHD recursive AMR tier | A2, B4, B5, B11 |
 | C10 | Nonideal RMHD, combined recursive stepping and cosmological reduced light speed | RBA conditional tier, now mandatory | B3, B8, C7 |
 | A12 | **Required, not started:** hierarchical time steps for gas runs (`orders/a12.md`) | extends `BAR-T02`; mandatory (owner, 28 December 2026) | A2, A3, A4, owner's go-ahead; proposed after B10 and A13 |
 | Lead | Configuration, example decks, CMake and capability table | `EXP-I02`, `I05`, `I06` | Every order |
@@ -169,7 +169,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 ## Scope to 3 January 2027
 
 3 January is the first milestone. The owner suggested on 28 December that everything could be finished by "the 27th",
-read as 27 January 2027: the target for the code of 34 orders: the 32 that were undelivered on 28 December, and A21 and A22, added that day. Check that date
+read as 27 January 2027: the target for the code of 35 orders: the 32 that were undelivered on 28 December, A21 and A22, added that day, and B11, split from B10 that day. Check that date
 again after 3 January against how long the 10 committed orders really took.
 
 The owner approved the groups of orders below on 28 December 2026. The goal for that date is code and its tests, not
@@ -181,13 +181,13 @@ date never makes partial work complete.
 | --- | --- |
 | Committed | B3, A9, A19, D10, A13, A18, A20, A16, C5 stage 2, B10 with the MHD solver work |
 | If on track | A15, A14 (part), A6, A7, B9, D9 (part), D3, A17 |
-| After 3 January | A10, A11, A12, A21, A22, B6, B7, B8, C7, C8, C9, C10, D4, D6, D7, D8 |
+| After 3 January | A10, A11, A12, A21, A22, B6, B7, B8, B11, C7, C8, C9, C10, D4, D6, D7, D8 |
 
 A12, B8 and C10 remain mandatory.
 
 The days are estimates. An order starts only when what it needs is merged, and never beside an order that shares a
-file. The owner merges every morning and evening, 1 January included. One choice is still open: A6's evidence limit
-(per interval or per stage). A16's deck list is decided (`orders/a16.md`). B10 and A13 have no order files yet, so check their
+file. The owner merges every morning and evening, 1 January included. The A6 evidence limit is decided: per interval
+(`orders/a6.md`). A6 starts after C5 stage 2 is merged. A16's deck list is decided (`orders/a16.md`). B10 and A13 have no order files yet, so check their
 files against the other running orders before starting them, B10 against A18 in particular.
 
 | Day | Start or finish | Full run covering the batch |
@@ -209,14 +209,17 @@ and waits for A18, and no other is issued. The owner approved A21 and A22 on 28 
 3 January. The item list for each is in [leftovers.md](leftovers.md). `A13` is
 reserved for the star-forming gas pressure fix.
 
+Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labelled unqualified (owner, 28 December).
+
 | Order | Work | Lane | Needs |
 | --- | --- | --- | --- |
 | A14 | Memory admission follow-up: `EXP-I04`, donor lists, manifest metadata, row maps and reservations | A | A3 |
 | A15 | Retry, restart, rank and ID gaps left by A1, A2, A4 and the step-end fixes | A | A2, A4 |
 | A16 | Cooling, dual-energy and mixed ISM ghost leftovers | A | A5 |
 | A17 | Neutrino response follow-up: `EXP-N03`, `N05-a` | A | A8 |
-| B9 | Pass 21B remainder: derefinement with composition, dust, molecules and electron counts under MHD, feedback coupling, a real coefficient table | B | B3 |
-| B10 | Passes 23A and 23B remainder: `MHD-F1` to `F3`, and the MHD reference deck stop | B | B4, B5; the owner's decision on draft #212 |
+| B9 | Pass 21B remainder: derefinement with composition, dust, molecules and electron counts under MHD, feedback coupling, a real coefficient table | B | B3, B10 stages 1 to 3 |
+| B10 | The MHD reference deck stop and dual energy (stages 1 to 3). Merges as partial: `MHD-F1` to `F3` stay open | B | B4, B5; the owner's decision on draft #212 |
+| B11 | Pass 23 remainder, moved from B10 stage 4: `MHD-F1` to `F3` (`orders/b11.md`). Not on the same files as B9 at once | B | B10 stages 1 to 3; may move past 3 January |
 | A21 | Neutrino particle follow-up: what A9 leaves open under `EXP-N04`, `N05-b` (`orders/a21.md`) | A | A9; A12 for hierarchical steps; after 3 January |
 | A22 | Neutrino phase sampling: `EXP-N02` (`orders/a22.md`) | A | A9; after 3 January |
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
@@ -271,7 +274,7 @@ Scope and legacy cooling are decided. Order C2 also needs the black hole answer 
 | --- | --- | --- |
 | MHD with legacy cooling: support or refuse? | Phase 0 | Decided: refuse at startup. Move `cube_mhd_ref_v01` to a newer cooling model, because it now selects a combination that silently skips cooling |
 | Black hole spin and merger fits: what happens outside their range, and where do lost momentum and angular momentum go? | C2 | Refuse the fit; record every loss as an explicit outgoing vector |
-| Adaptive chemistry: evidence limit per stage or per interval? | A6 | Per interval, sampled the same way on any rank count |
+| Adaptive chemistry: evidence limit per stage or per interval? | A6 | Decided: per interval, with the rules in `orders/a6.md` |
 | Ghost cells between effective and resolved ISM: which closure? | A5 | Lane A derives options and you choose |
 | Recombination: case A or B, and where does the emitted energy go? | C5 | Follow the RT specification; otherwise you choose |
 | Tracer mass when its host cell splits or merges | A11 | You choose; no workflow uses it today |

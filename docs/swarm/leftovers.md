@@ -1,8 +1,8 @@
 # Leftovers from merged pull requests
 
 Built on 28 December 2026 from the bodies and reviews of every pull request merged into `swarm/integration` up to
-`74ef375b` (#232). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
-`B9`, `B10`, `D9`, `A21`, `A22`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
+`2b612203` (#236). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
+`B9`, `B10`, `D9`, `A21`, `A22`, `B11`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
 
 "Data" marks an item that also waits for a table or reference that is not in the repository. "Choice" marks one that
 also waits for the owner's physics choice.
@@ -74,10 +74,10 @@ source files reverted the mixed case stops again with the same message.
 | The equilibrium closure is a single-threaded root solve per cell and is slow | #222 | B9 |
 | Open-boundary 16^3 non-ideal admission, and wall and multi-patch tiling, have no committed test | #178 | B9 |
 | MHD composition path not run with z-fastest rows or open boundaries | #200, #203 | B9 |
-| Mixed refine and coarsen of magnetic fields is untested | #191 | B10 |
-| A linear field picks up a false current at patch edges when the parent patch is alone | #191 | B10 |
-| Gravity and cooling work terms of the MHD energy budget; expansion work is not exported | #189, #192 | B10 |
-| Coarse-fine EMF authority | #189 | B10 |
+| Mixed refine and coarsen of magnetic fields is untested | #191 | B11 |
+| A linear field picks up a false current at patch edges when the parent patch is alone | #191 | B11 |
+| Gravity and cooling work terms of the MHD energy budget; expansion work is not exported | #189, #192 | B11 |
+| Coarse-fine EMF authority | #189 | B11 |
 | `cube_mhd_ref_v01` stops with `MHD_NONPOSITIVE_STATE`. Choice: the dual-energy contract in draft #212 | #198, #204 | B10 |
 | `integration_mhd_output_set_mpi_np4` failed once in a combined-tree run; cause not found | #232 review | A15 |
 | No registered test runs mechanical feedback on several ranks, including retry and restart | #229 | A15 |
@@ -107,6 +107,7 @@ source files reverted the mixed case stops again with the same message.
 | OSKAR itself was never run on the export | #183 | D8 |
 | Lightcone with hierarchical steps is refused (refusal): D9 excludes it and the A12 order does not mention it. A12 is proposed to finish it; its scope is the owner's choice | #216, #231 | A12 (proposed) |
 | MHD lightcone with AMR regrid not run through the workflow | #231 review | D9 |
+| HEALPix maps lack the HISTORY lines of the square maps, including the `NOT_QUALIFIED` marker | #236 review | D9 |
 | The lightcone refuses every thermochemistry backend except `fixed_hybrid` and `fixed_detailed` (refusal) | #216 | D9 |
 | Cosmic-ray electron losses take the CMB energy density with no runtime caller | #179 | D3 |
 | Cosmic ray force: 7.1% error with reflecting walls at 32 cells; 24 B per cell outside admission | #228 review | D3 |
@@ -117,7 +118,7 @@ source files reverted the mixed case stops again with the same message.
 | RMHD decks need 3D initial conditions with a seed; zoom RMHD initial conditions are missing | #180 | Lead |
 | Zoom and isolated initial conditions; final cube decks need the SSP yield table. Data | #198, #204 | Lead |
 | One `asan-debug` test runs past the 1800 s limit under ctest | #170 | Lead |
-| `docs/configuration.md` text from #220, #222 and #231 waits for A13; the `docs/output_schema.md` paragraph for lightcone summary version 2 (#231) is not added | #220, #222, #231 | Lead |
+| `docs/configuration.md` text from #220, #222, #231 and #236 waits for A13; the `docs/output_schema.md` paragraphs for lightcone summary version 2 and HEALPix (#231, #236) are not added | #220, #222, #231, #236 | Lead |
 
 ## Physics audit findings (not leftovers of a merged pull request)
 

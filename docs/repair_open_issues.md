@@ -1,3 +1,11 @@
+## 2026-12-28 — early-universe gas chemistry and HEALPix lightcone, PRs #236, #238 (MERGED; items OPEN)
+
+- **D9 (#236, PARTIAL, NOT_QUALIFIED).** Full-sky HEALPix RING maps and a stronger force-free MHD leak test. Open:
+  hierarchical steps, MHD with AMR regrid.
+- **A18 (#238, PARTIAL).** Fresh `cosmo_cube` and `zoom_in` compositions start with residual free electrons, and C II
+  and O I fine-structure cooling includes the CMB. Open: no committed test through the two workflow call sites; ladder
+  and element-table C II and O I losses get no CMB term (A16).
+
 ## 2026-12-28 — black holes, cosmic ray force, supernovae, lightcone and neutrinos, PRs #216, #220, #221, #228, #229, #231, #232 (MERGED; items OPEN)
 
 Full list of open items, with the order that takes each: `docs/swarm/leftovers.md`.
