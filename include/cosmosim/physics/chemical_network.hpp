@@ -265,8 +265,12 @@ CoolingHeatingTerms primordial(const RateEnvironment& env, const NetworkState& n
 // (primary not accessible; verified against the KROME compilation, Grassi
 // et al. 2014 MNRAS 439 2386, Table B). O I: only the 63 um 3P1->3P2 line,
 // Delta E = 227.7 K (hc/lambda for lambda = 63.18 um).
-double fineStructureCII(double t, double n_cii, double n_h, double n_e);
-double fineStructureOI(double t, double n_oi, double n_h);
+// Net thermal energy the gas gives to the line. With t_cmb_k > 0 the CMB
+// blackbody also drives the line (absorption and stimulated emission, photon
+// occupation 1/(exp(Delta E / k T_cmb) - 1)): the result is zero at
+// t = t_cmb_k and negative (heating) below it. t_cmb_k = 0 is no radiation.
+double fineStructureCII(double t, double n_cii, double n_h, double n_e, double t_cmb_k = 0.0);
+double fineStructureOI(double t, double n_oi, double n_h, double t_cmb_k = 0.0);
 // Photoelectric heating, Bakes & Tielens (1994, ApJ 427, 822) as revised by
 // Wolfire et al. (2003, ApJ 587, 278) eqs. 23-24 with the PAH recombination
 // parameter phi_PAH = 0.5 (their standard model), scaled by D/D_MW. Grain

@@ -316,9 +316,30 @@ void testRestartImageAdmission() {
   CHUI_REQUIRE(snapshot.reserved_bytes == 0U && snapshot.committed_bytes == 0U);
 }
 
+// A18: only a fresh cosmological start gets the residual electrons. A
+// checkpointed composition is restored as written, never re-seeded.
+void testResumeKeepsCheckpointedElectrons() {
+  core::SimulationConfig config = core::loadFrozenConfigFromString(
+      "mode.mode = isolated_galaxy\nnumerics.treepm_enable_window_deconvolution = false\n", "a18_resume").config;
+  config.physics = physicsFor(core::ThermochemistryBackendMode::kFixedHybrid);
+  config.mode.mode = core::SimulationMode::kCosmoCube;
+  core::SimulationState state = makeBareState(4U);
+  (void)ph::ensureGasCompositionInitialized(state, config.physics);  // neutral, as before A18
+  const std::vector<double> before = lanesOf(state);
+  ph::packGasCompositionIntoModuleSidecar(state);
+  state.gas_composition = core::GasCompositionSidecar{};
+  CHUI_REQUIRE(!ph::ensureGasCompositionInitialized(state, config));  // restored, not initialized
+  const std::vector<double> after = lanesOf(state);
+  CHUI_REQUIRE(after.size() == before.size());
+  for (std::size_t i = 0; i < after.size(); ++i) {
+    CHUI_REQUIRE(after[i] == before[i] || (std::isnan(after[i]) && std::isnan(before[i])));
+  }
+}
+
 }  // namespace
 
 int main() {
+  testResumeKeepsCheckpointedElectrons();
   testRestartImageAdmission();
   testCompositionAdmissionCases();
   testRefreshRederivesMuBeforeTemperature();

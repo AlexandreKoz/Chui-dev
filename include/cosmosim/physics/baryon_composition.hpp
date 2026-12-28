@@ -196,6 +196,11 @@ struct PrimordialCompositionPolicy {
   // Primordial helium mass fraction Y_p (Aver, Olive & Skillman 2015, JCAP
   // 07, 011: Y_p = 0.2449 +- 0.0040).
   double helium_mass_fraction = 0.2449;
+  // Free electrons per H nucleus at creation, all from H+ (helium neutral).
+  // Zero is a neutral start. Cosmological runs carry the residual left by
+  // recombination (initialElectronsPerHydrogen in baryonic_runtime_config).
+  // Only the network layouts store species; element-only layouts ignore it.
+  double electrons_per_hydrogen = 0.0;
 };
 
 // Element masses for a cell of gas mass m with total metal mass m_Z: metals

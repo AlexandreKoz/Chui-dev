@@ -1,5 +1,6 @@
 #include "cosmosim/physics/baryonic_runtime_config.hpp"
 
+#include <cmath>
 #include <stdexcept>
 
 #include "cosmosim/core/simulation_state.hpp"
@@ -49,8 +50,27 @@ PrimordialCompositionPolicy primordialPolicyFromConfig(const core::PhysicsConfig
   return PrimordialCompositionPolicy{.helium_mass_fraction = physics.chemistry_primordial_helium_mass_fraction};
 }
 
-GasCompositionInitialization prepareGasCompositionInitialization(
-    const core::SimulationState& state, const core::PhysicsConfig& physics, core::MemoryGovernor* governor) {
+bool cosmologicalThermochemistry(const core::SimulationConfig& config) noexcept {
+  return config.mode.mode == core::SimulationMode::kCosmoCube ||
+      config.mode.mode == core::SimulationMode::kZoomIn;
+}
+
+double initialElectronsPerHydrogen(const core::SimulationConfig& config) {
+  if (!cosmologicalThermochemistry(config)) return 0.0;
+  const core::CosmologyConfig& c = config.cosmology;
+  const double x_e = 1.2e-5 * std::sqrt(c.omega_matter) / (c.hubble_param * c.omega_baryon);
+  if (!(x_e >= 0.0) || x_e > 1.0) {
+    throw std::invalid_argument(
+        "the residual electron fraction of a cosmological start needs cosmology.omega_matter, "
+        "cosmology.hubble_param and cosmology.omega_baryon that give 0 <= x_e <= 1");
+  }
+  return x_e;
+}
+
+namespace {
+GasCompositionInitialization prepareComposition(
+    const core::SimulationState& state, const core::PhysicsConfig& physics,
+    const core::SimulationConfig* cosmology_config, core::MemoryGovernor* governor) {
   GasCompositionInitialization result;
   if (!part2ThermochemistrySelected(physics)) {
     if (state.gas_composition.enabled()) {
@@ -74,13 +94,29 @@ GasCompositionInitialization prepareGasCompositionInitialization(
   }
   auto built = buildRestoredGasComposition(state, layout, governor);
   if (!built.has_value()) {
-    built = buildInitialGasComposition(state, layout, primordialPolicyFromConfig(physics), governor);
+    PrimordialCompositionPolicy policy = primordialPolicyFromConfig(physics);
+    // Only the network layouts store H+; others need no cosmology here.
+    if (cosmology_config != nullptr && layout.descriptor().species_lane_count > 0U) {
+      policy.electrons_per_hydrogen = initialElectronsPerHydrogen(*cosmology_config);
+    }
+    built = buildInitialGasComposition(state, layout, policy, governor);
     result.initialized = true;
   }
   result.required = true;
   result.sidecar = std::move(built->sidecar);
   result.persistent = std::move(built->lease);
   return result;
+}
+}  // namespace
+
+GasCompositionInitialization prepareGasCompositionInitialization(
+    const core::SimulationState& state, const core::PhysicsConfig& physics, core::MemoryGovernor* governor) {
+  return prepareComposition(state, physics, nullptr, governor);
+}
+
+GasCompositionInitialization prepareGasCompositionInitialization(
+    const core::SimulationState& state, const core::SimulationConfig& config, core::MemoryGovernor* governor) {
+  return prepareComposition(state, config.physics, &config, governor);
 }
 
 void publishGasCompositionInitialization(core::SimulationState& state, GasCompositionInitialization&& prepared,
@@ -98,6 +134,14 @@ void publishGasCompositionInitialization(core::SimulationState& state, GasCompos
 bool ensureGasCompositionInitialized(core::SimulationState& state, const core::PhysicsConfig& physics,
                                      core::MemoryGovernor* governor) {
   GasCompositionInitialization prepared = prepareGasCompositionInitialization(state, physics, governor);
+  const bool initialized = prepared.initialized;
+  publishGasCompositionInitialization(state, std::move(prepared), governor);
+  return initialized;
+}
+
+bool ensureGasCompositionInitialized(core::SimulationState& state, const core::SimulationConfig& config,
+                                     core::MemoryGovernor* governor) {
+  GasCompositionInitialization prepared = prepareGasCompositionInitialization(state, config, governor);
   const bool initialized = prepared.initialized;
   publishGasCompositionInitialization(state, std::move(prepared), governor);
   return initialized;
@@ -165,8 +209,7 @@ ThermochemistryOperatorConfig makeThermochemistryOperatorConfig(
   s.metal_ion_table = data.metal_ion_rate_table.get();
   s.metal_ion_elements = MetalIonElementSet::parse(p.chemistry_metal_ion_elements);
   s.allow_unqualified_rates = p.thermochemistry_allow_unqualified_rates;
-  s.cosmological = config.mode.mode == core::SimulationMode::kCosmoCube ||
-      config.mode.mode == core::SimulationMode::kZoomIn;
+  s.cosmological = cosmologicalThermochemistry(config);
   // S01: a declared CMB background is the single temperature authority.
   if (config.cosmology.radiation_species.enabled) s.t_cmb0_k = config.cosmology.radiation_species.t_cmb0_k;
   op.units.velocity_code_to_cm_s = units.velocity_si_per_code * 100.0;

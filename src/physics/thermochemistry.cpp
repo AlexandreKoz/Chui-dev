@@ -409,8 +409,11 @@ CoolingHeatingTerms ThermochemistrySolver::coolingHeating(const ThermochemistryC
     const double n_h_collider = n[idx(S::kHI)] + n[idx(S::kH2)];
     // C02: a covered element's fine-structure losses belong to its per-ion
     // dataset losses below; never count both.
-    const double fs = (ions_own_c ? 0.0 : cooling::fineStructureCII(env.temperature_k, n_cii, n_h_collider, n_e)) +
-        (ions_own_o ? 0.0 : cooling::fineStructureOI(env.temperature_k, n_oi, n_h_collider));
+    // As for Compton, the CMB drives the lines in cosmological runs only.
+    const double t_cmb = m_config.cosmological ? env.t_cmb0_k * (1.0 + std::max(env.redshift, 0.0)) : 0.0;
+    const double fs =
+        (ions_own_c ? 0.0 : cooling::fineStructureCII(env.temperature_k, n_cii, n_h_collider, n_e, t_cmb)) +
+        (ions_own_o ? 0.0 : cooling::fineStructureOI(env.temperature_k, n_oi, n_h_collider, t_cmb));
     metal += (1.0 - w_table) * fs;
   }
   if (use_table && (m_config.metal_mode == MetalCoolingMode::kElementTable || w_table > 0.0)) {

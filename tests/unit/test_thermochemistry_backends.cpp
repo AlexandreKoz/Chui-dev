@@ -35,6 +35,7 @@
 #include <string>
 
 #include "cosmosim/core/config.hpp"
+#include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/physics/chemical_network.hpp"
 #include "cosmosim/physics/metal_cooling_table.hpp"
@@ -554,7 +555,126 @@ void testComptonFollowsDeclaredCmbTemperature() {
   assert(std::abs((netCooling(3.5) - legacy) - expected) < 1.0e-10 * std::abs(expected));
 }
 
+// A18: a cosmological start carries the residual electrons of recombination
+// (Peebles 1993, x_e = 1.2e-5 sqrt(Omega_m) / (h Omega_b)) and so forms H2
+// through H-; a non-cosmological start stays neutral.
+void testCosmologicalStartFormsH2() {
+  namespace core = cosmosim::core;
+  core::SimulationConfig config = core::loadFrozenConfigFromString(
+      "mode.mode = isolated_galaxy\nnumerics.treepm_enable_window_deconvolution = false\n", "a18_case").config;
+  config.physics.thermochemistry_backend = core::ThermochemistryBackendMode::kFixedHybrid;
+  const double x_e = 1.2e-5 * std::sqrt(config.cosmology.omega_matter) /
+      (config.cosmology.hubble_param * config.cosmology.omega_baryon);
+  const auto formedH2 = [&](core::SimulationMode mode, double expected_x_e) {
+    config.mode.mode = mode;
+    core::SimulationState state;
+    state.resizeCells(1U);
+    state.cells.mass_code[0] = 1.0;
+    state.gas_cells.gas_cell_id[0] = 1U;
+    state.gas_cell_identity.assign({{.gas_cell_id = 1U, .parent_particle_id = std::nullopt,
+                                     .owning_patch_id = 1, .local_cell_row = 0U}});
+    assert(ensureGasCompositionInitialized(state, config));
+    const CompositionLayout layout = CompositionLayout::make(compositionLayoutRequestFromConfig(config.physics));
+    const auto lane = [&](S s) { return state.gas_composition.value(layout.speciesLane(idx(s)), 0U); };
+    const double hydrogen = state.gas_composition.value(layout.elementLane(ChemicalElement::kH), 0U);
+    assert(std::abs(lane(S::kHII) / hydrogen - expected_x_e) <= 1.0e-12 * x_e);
+    assert(std::abs((lane(S::kHI) + lane(S::kHII)) / hydrogen - 1.0) <= 1.0e-15);
+
+    ThermochemistryConfig solver_config;
+    solver_config.backend = ThermochemistryBackend::kFixedHybrid;
+    solver_config.allow_unqualified_rates = true;
+    solver_config.cosmological = expected_x_e > 0.0;
+    const ThermochemistrySolver solver(solver_config);
+    const double n_h = 1.0;
+    ThermochemistryCellInput input = primordialInput(n_h, uFromTemperature(500.0, 1.22));
+    input.redshift = 24.0;
+    input.species_cm3[idx(S::kHI)] = n_h * lane(S::kHI) / hydrogen;
+    input.species_cm3[idx(S::kHII)] = n_h * lane(S::kHII) / hydrogen;
+    ThermochemistryCellOutput out;
+    SourceLedger ledger;
+    solver.advanceCell(input, 3.0e14, out, ledger);
+    assert(out.status == SourceAdvanceStatus::kCompleted);
+    // Nuclei and charge close; the energy ledger closes with the binding term.
+    const double h_end = out.species_cm3[idx(S::kHI)] + out.species_cm3[idx(S::kHII)] +
+        out.species_cm3[idx(S::kHm)] + 2.0 * (out.species_cm3[idx(S::kH2)] + out.species_cm3[idx(S::kH2p)]);
+    assert(std::abs(h_end / n_h - 1.0) < 1.0e-12);
+    assert(ledger.charge_residual < 1.0e-12);
+    return out.species_cm3[idx(S::kH2)] / n_h;
+  };
+  const double cosmological = formedH2(core::SimulationMode::kCosmoCube, x_e);
+  const double zoom = formedH2(core::SimulationMode::kZoomIn, x_e);
+  const double isolated = formedH2(core::SimulationMode::kIsolatedGalaxy, 0.0);
+  std::printf("A18 H2 per H: cosmo_cube %.3e zoom_in %.3e isolated %.3e\n", cosmological, zoom, isolated);
+  assert(cosmological == zoom);
+  assert(cosmological > 1.0e-6);
+  assert(cosmological > 1.0e3 * isolated);
+}
+
+// A18: in cosmological runs the CMB pumps and stimulates the C II and O I
+// lines, so their net cooling vanishes at T_CMB and turns into heating below.
+void testFineStructureAgainstCmb() {
+  const double z = 24.0;
+  for (const auto backend : {ThermochemistryBackend::kFixedHybrid, ThermochemistryBackend::kFixedDetailed}) {
+    const auto metalCooling = [&](bool cosmological, double t_gas) {
+      ThermochemistryConfig config;
+      config.backend = backend;
+      config.allow_unqualified_rates = true;
+      config.metal_mode = MetalCoolingMode::kFineStructureCold;
+      config.cosmological = cosmological;
+      const ThermochemistrySolver solver(config);
+      ThermochemistryCellInput input = primordialInput(1.0, uFromTemperature(t_gas, 1.22));
+      input.gas_element_mass_fraction[static_cast<std::size_t>(ChemicalElement::kC)] = 2.0e-3;
+      input.gas_element_mass_fraction[static_cast<std::size_t>(ChemicalElement::kO)] = 6.0e-3;
+      input.redshift = z;
+      input.species_cm3[idx(S::kHII)] = 2.0e-4;
+      input.species_cm3[idx(S::kCII)] = 1.0e-4;
+      return solver.coolingHeating(input, input.species_cm3, t_gas).metal_cooling;
+    };
+    const double t_cmb = k_fixsen2009_t_cmb0_k * (1.0 + z);
+    const double without = metalCooling(false, t_cmb);
+    std::printf("A18 fine structure at T_CMB: cosmological %.3e isolated %.3e\n", metalCooling(true, t_cmb), without);
+    assert(without > 0.0);
+    assert(std::abs(metalCooling(true, t_cmb)) <= 1.0e-12 * without);
+    assert(metalCooling(true, 0.5 * t_cmb) < 0.0);
+    assert(metalCooling(true, 2.0 * t_cmb) > 0.0);
+    assert(metalCooling(true, 2.0 * t_cmb) < metalCooling(false, 2.0 * t_cmb));
+
+    // Gas colder than the CMB is warmed towards it, never past it, and the
+    // thermal energy budget still closes with the CMB terms as heating.
+    ThermochemistryConfig config;
+    config.backend = backend;
+    config.allow_unqualified_rates = true;
+    config.metal_mode = MetalCoolingMode::kFineStructureCold;
+    config.cosmological = true;
+    // The ledger takes end-of-substep rates, so its closure error is first
+    // order in the substep (with or without the CMB): tighten to resolve it.
+    config.relative_tolerance = 1.0e-6;
+    const ThermochemistrySolver solver(config);
+    ThermochemistryCellInput input = primordialInput(1.0, uFromTemperature(0.5 * t_cmb, 1.22));
+    input.gas_element_mass_fraction[static_cast<std::size_t>(ChemicalElement::kC)] = 2.0e-3;
+    input.gas_element_mass_fraction[static_cast<std::size_t>(ChemicalElement::kO)] = 6.0e-3;
+    input.redshift = z;
+    input.species_cm3[idx(S::kHII)] = 2.0e-4;
+    input.species_cm3[idx(S::kHI)] -= 2.0e-4;
+    input.species_cm3[idx(S::kCII)] = 1.0e-4;
+    ThermochemistryCellOutput out;
+    SourceLedger ledger;
+    solver.advanceCell(input, 3.0e14, out, ledger);
+    assert(out.status == SourceAdvanceStatus::kCompleted);
+    const double closure = ledger.thermal_energy_delta_erg -
+        (ledger.heating_gain_erg - ledger.radiative_loss_erg + ledger.floor_injection_erg);
+    std::printf("A18 warmed %.2f -> %.2f K (T_CMB %.2f), energy closure %.2e of %.2e erg\n", 0.5 * t_cmb,
+                out.temperature_k, t_cmb, closure, ledger.thermal_energy_delta_erg);
+    assert(out.temperature_k > 0.5 * t_cmb && out.temperature_k <= t_cmb * (1.0 + 1.0e-3));
+    assert(ledger.thermal_energy_delta_erg > 0.0);
+    assert(std::abs(closure) <= 1.0e-2 * ledger.thermal_energy_delta_erg);
+    assert(ledger.charge_residual < 1.0e-12);
+  }
+}
+
 int main() {
+  testCosmologicalStartFormsH2();
+  testFineStructureAgainstCmb();
   testComptonFollowsDeclaredCmbTemperature();
   testManifestBalance();
   testRateReferences();
