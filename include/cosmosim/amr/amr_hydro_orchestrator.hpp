@@ -43,6 +43,9 @@ struct AmrThermodynamicCachePolicy {
   // RefluxDiagnostics::dual_energy_reflux_thermal_correction_code.
   bool dual_energy = false;
   double dual_energy_eta = 1.0e-3;
+  // Neighbourhood test of the hydro solver (HydroDualEnergyPolicy). At reflux
+  // the neighbours are the face neighbours inside the coarse cell's own patch.
+  double dual_energy_neighbor_eta = 0.0;
 };
 
 // CHUI Part 3 Milestone I: reflux interval of one coarse/fine level pair

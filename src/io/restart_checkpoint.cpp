@@ -3823,7 +3823,8 @@ std::string restartConfigurationCompatibilityRecord(
   if (restart.normalized_config_hash_hex == current.provenance.config_hash_hex) {
     if (restart.normalized_config_text != current.normalized_text) fail("hash agrees but normalized text differs");
     // Preserve a previous migration record across subsequent exact resumes.
-    for (const std::string revision : {"treepm_normalized_defaults_v2", "treepm_normalized_defaults_v1"}) {
+    for (const std::string revision : {"inert_added_keys_v1", "treepm_normalized_defaults_v2",
+                                       "treepm_normalized_defaults_v1"}) {
       const std::string historical_begin = "restart_config_compatibility_begin="+revision+"\n";
       const std::string historical_end = "restart_config_compatibility_end="+revision+"\n";
       const auto begin = restart.provenance.derived_runtime_state.find(historical_begin);
@@ -3833,6 +3834,42 @@ std::string restartConfigurationCompatibilityRecord(
       return restart.provenance.derived_runtime_state.substr(begin,end+historical_end.size()-begin);
     }
     return {};
+  }
+  // A new key or a changed default that cannot act on this run: project the
+  // current text back to what the older build wrote and require equality.
+  if (restart.payload_integrity_verified) {
+    std::string older = current.normalized_text;
+    std::string changes;
+    std::string refusal;
+    const std::string neighbor_key = "\nhydro_dual_energy_neighbor_eta = ";
+    if (const auto position = older.find(neighbor_key);
+        position != std::string::npos && restart.normalized_config_text.find(neighbor_key) == std::string::npos) {
+      older.erase(position, older.find('\n', position + 1U) - position);
+      changes += "added_key=numerics.hydro_dual_energy_neighbor_eta\n";
+      if (current.config.numerics.hydro_dual_energy != core::HydroDualEnergyConfigMode::kOff &&
+          current.config.numerics.hydro_dual_energy_neighbor_eta != 0.0) {
+        refusal = "checkpoint predates numerics.hydro_dual_energy_neighbor_eta; set it to 0 to resume";
+      }
+    }
+    const std::string tolerance_key = "\nthermochemistry_abundance_absolute_tolerance = ";
+    const std::string new_tolerance = tolerance_key + "1e-15\n";
+    const std::string old_tolerance = tolerance_key + "1e-12\n";
+    if (const auto position = older.find(new_tolerance);
+        position != std::string::npos && restart.normalized_config_text.find(old_tolerance) != std::string::npos) {
+      older.replace(position, new_tolerance.size(), old_tolerance);
+      changes += "changed_default=physics.thermochemistry_abundance_absolute_tolerance\n";
+      // Only a Part 2 thermochemistry backend reads the tolerance.
+      if (current.config.physics.thermochemistry_backend != core::ThermochemistryBackendMode::kLegacyCooling) {
+        refusal = "checkpoint used physics.thermochemistry_abundance_absolute_tolerance = 1e-12; set it to resume";
+      }
+    }
+    if (!changes.empty() && older == restart.normalized_config_text) {
+      if (!refusal.empty()) fail(refusal);
+      return "restart_config_compatibility_begin=inert_added_keys_v1\n" + changes +
+             "original_normalized_hash_hex=" + restart.normalized_config_hash_hex + "\n"
+             "derived_normalized_hash_hex=" + current.provenance.config_hash_hex + "\n"
+             "restart_config_compatibility_end=inert_added_keys_v1\n";
+    }
   }
   // This exact historical default projection is also valid for the current
   // fully verified v24 checkpoint. v24 adds output-cadence integrity but does
@@ -4043,6 +4080,12 @@ std::string restartConfigurationCompatibilityRecord(
     removeKeyLines({"hydro_reconstruction", "hydro_slope_limiter", "hydro_integration_scheme",
         "hydro_riemann_solver", "hydro_dual_energy", "hydro_dual_energy_eta",
         "node_memory_admission", "node_memory_budget_bytes", "node_memory_reserve_bytes"});
+  }
+  // Neighbourhood dual-energy threshold: inert here, because this migration
+  // path already requires numerics.hydro_dual_energy = off.
+  if (projected.find("\nhydro_dual_energy_neighbor_eta = ") != std::string::npos &&
+      restart.normalized_config_text.find("\nhydro_dual_energy_neighbor_eta = ") == std::string::npos) {
+    removeKeyLines({"hydro_dual_energy_neighbor_eta"});
   }
   // Patch 52 key (T02 event publication-lag bound). A checkpoint written
   // before it carries no value; only the default (0 = no extra clip, lag

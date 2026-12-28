@@ -229,6 +229,7 @@ static_assert(std::is_trivially_copyable_v<PredictiveRefinementPoint>);
           ? hydro::HydroDualEnergyMode::kThermalFraction
           : hydro::HydroDualEnergyMode::kOff;
   policy.dual_energy.thermal_fraction_switch = config.numerics.hydro_dual_energy_eta;
+  policy.dual_energy.neighbor_energy_switch = config.numerics.hydro_dual_energy_neighbor_eta;
   return policy;
 }
 
@@ -2637,6 +2638,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
             m_solver.numericsPolicy().dual_energy.mode))},
         {"reference_dual_energy_eta", std::to_string(
             m_solver.numericsPolicy().dual_energy.thermal_fraction_switch)},
+        {"reference_dual_energy_neighbor_eta", std::to_string(
+            m_solver.numericsPolicy().dual_energy.neighbor_energy_switch)},
         {"production_reconstruction", std::string(hydro::hydroReconstructionSchemeToString(
             hydroReconstructionSchemeFromConfig(m_config)))},
         {"production_limiter", std::string(hydro::hydroSlopeLimiterToString(
@@ -2738,7 +2741,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         .scale_factor = scale_factor,
         .redshift = redshift,
         .dual_energy = m_solver.numericsPolicy().dual_energy.mode != hydro::HydroDualEnergyMode::kOff,
-        .dual_energy_eta = m_solver.numericsPolicy().dual_energy.thermal_fraction_switch};
+        .dual_energy_eta = m_solver.numericsPolicy().dual_energy.thermal_fraction_switch,
+        .dual_energy_neighbor_eta = m_solver.numericsPolicy().dual_energy.neighbor_energy_switch};
   }
 
   // Validation predicate of the fixed-grid hydro transaction: every staged

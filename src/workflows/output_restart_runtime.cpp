@@ -1625,7 +1625,15 @@ void OutputRestartRuntime::execute(OutputRestartStageView& view) {
     // block right before the checkpoint, so the restart payload (and its
     // integrity digest) carries it. Only a serialized image; the sidecar
     // stays the single live authority.
-    physics::packGasCompositionIntoModuleSidecar(context.state);
+    // BAR-B04: the image is admitted before it is allocated, and a refusal on
+    // one rank stops every rank before any of them writes the checkpoint.
+    std::exception_ptr pack_failure;
+    try {
+      physics::packGasCompositionIntoModuleSidecar(context.state, m_services.memory_governor);
+    } catch (...) {
+      pack_failure = std::current_exception();
+    }
+    m_services.mpi_context.rethrowCollectivePreparationFailure(pack_failure, "restart composition image");
   }
   const bool output_flushed = maybeWriteOutputs(
       m_frozen_config,

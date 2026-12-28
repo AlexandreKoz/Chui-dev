@@ -19,6 +19,7 @@
 //   * T outside [1e4, 1e8] K throws under the reject policy and is counted
 //     under clamp.
 // The fixture numbers are arbitrary test values, not atomic data.
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -169,11 +170,42 @@ void testRealDataset(const std::string& path) {
   CHUI_REQUIRE(!throws([&] { (void)ph::loadBaryonicDataProducts(physics); }));
 }
 
+// The default chemistry tolerance tightens ionized hydrogen only: the metal-ion
+// stages inside the network must still run at 1e-12.
+void testIonLadderKeepsCommonTolerance() {
+  const auto table = ph::MetalIonRateTable::parse(carbonFixture(true), "fixture", ph::MetalIonElementSet::parse("C"));
+  const ph::ThermochemistryConfig config = detailedConfig(&table, "C", true);
+  const ph::ThermochemistrySolver solver(config);
+  CHUI_REQUIRE(solver.metalIonSolver() != nullptr);
+  const auto substeps = [](const ph::MetalIonLadderSolver& ladder, std::array<double, 7>& x) {
+    x = {};
+    x[0] = 1.0;
+    ph::MetalIonEnvironment env;
+    env.temperature_k = 1.0e4;
+    env.electron_cm3 = 1.0e-2;
+    ph::MetalIonAdvanceReport report;
+    CHUI_REQUIRE(ladder.advance(ph::MetalIonElement::kC, x, env, 3.0e12, report) ==
+                 ph::SourceAdvanceStatus::kCompleted);
+    return report.accepted_substeps + report.rejected_substeps;
+  };
+  const ph::MetalIonLadderSolver common(table, ph::MetalIonRangePolicy::kReject, config.relative_tolerance,
+                                        1.0e-12, config.max_substeps);
+  const ph::MetalIonLadderSolver tight(table, ph::MetalIonRangePolicy::kReject, config.relative_tolerance,
+                                       1.0e-15, config.max_substeps);
+  std::array<double, 7> used{}, expected{}, other{};
+  const auto used_steps = substeps(*solver.metalIonSolver(), used);
+  const auto common_steps = substeps(common, expected);
+  CHUI_REQUIRE(substeps(tight, other) != common_steps);
+  CHUI_REQUIRE(used_steps == common_steps);
+  CHUI_REQUIRE(used == expected);
+}
+
 }  // namespace
 
 int main() {
   testGrammarRefusals();
   testOptInGate();
+  testIonLadderKeepsCommonTolerance();
   testAdaptiveLadderNeedsElementTable();
   if (const char* path = std::getenv("CHUI_C02_TABLE"); path != nullptr && *path != '\0') {
     testRealDataset(path);

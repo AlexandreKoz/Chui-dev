@@ -181,7 +181,8 @@ ThermochemistrySolver::ThermochemistrySolver(ThermochemistryConfig config) : m_c
         *m_config.metal_ion_table,
         m_config.metal_table_range == MetalTableRangePolicy::kReject ? MetalIonRangePolicy::kReject
                                                                      : MetalIonRangePolicy::kClampAndCount,
-        m_config.relative_tolerance, m_config.abundance_absolute_tolerance, m_config.max_substeps);
+        m_config.relative_tolerance, std::max(m_config.abundance_absolute_tolerance, 1.0e-12),
+        m_config.max_substeps);
   }
 }
 
@@ -524,7 +525,18 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
   };
 
   Vec atol{};
-  for (std::size_t i = 0; i < m; ++i) atol[i] = m_config.abundance_absolute_tolerance;
+  // Backward Euler damps the exponential growth of a tiny ionized seed that sits
+  // inside the tolerance, so ionized hydrogen alone tightens with its seed, down
+  // to the configured value. Tightening every species exhausts max_substeps in
+  // dense hot gas.
+  const double floor_atol = m_config.abundance_absolute_tolerance;
+  const double common_atol = std::max(floor_atol, 1.0e-12);
+  for (std::size_t i = 0; i < m; ++i) atol[i] = common_atol;
+  if (network) {
+    constexpr double k_seed_resolution = 1.0e-5;
+    const std::size_t hii = static_cast<std::size_t>(ChemicalSpecies::kHII);
+    atol[hii] = std::clamp(k_seed_resolution * input.species_cm3[hii] / n_h, floor_atol, common_atol);
+  }
   atol[w_index] = 1.0e-3 * m_config.relative_tolerance;  // energy is normalized by u0
 
   // Backward Euler step with Newton iteration and positivity damping.

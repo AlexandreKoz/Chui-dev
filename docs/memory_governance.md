@@ -697,6 +697,8 @@ pre-step initialization boundary, so a refusal on one rank stops all ranks befor
 Runs without magnetic fields therefore now create their composition before the first step, as magnetized
 runs already did.
 
-Not yet governed: the serialized composition image written into the restart module block
-(`packGasCompositionIntoModuleSidecar`), and the radiation and observable providers listed under
-`EXP-I04`.
+**Restart image (A3 follow-up).** `packGasCompositionIntoModuleSidecar` takes an optional governor: it
+reserves the exact serialized size before allocating, while the previous checkpoint's image still coexists,
+and then replaces that image's bytes in the baseline. The checkpoint path agrees a refusal across ranks.
+
+Not yet governed: the radiation and observable providers listed under `EXP-I04`.
