@@ -46,7 +46,7 @@ Add one conserved tracer per cell, `rho*s` with `s = p / rho^gamma` (name `MhdEn
 | # | Choice | Proposed | Alternative and its cost |
 |---|---|---|---|
 | C1 | Tracer | entropy `rho s` (conservative) | internal energy `rho e` as in hydro: needs a `-p div u` term and new AMR handling |
-| C2 | Thresholds | `eta = 1e-2`, `eta2` equal to the hydro neighbour threshold (0.01, configurable) | stricter values lose more shock heating in fast bulk flow |
+| C2 | Thresholds | `eta = 1e-2`, `eta2` equal to the hydro neighbour threshold (default 0.003, owner, 2026-12-28; configurable) | stricter values lose more shock heating in fast bulk flow |
 | C3 | Ledger against gates | reported separately; G04 closes including it; it does not count against the 1e-8 floor-energy limit | counting it as floor energy: cold cosmological decks would probably fail G05 |
 | C4 | Certification | REF-I and REF-NI gates run with `off`; `entropy_v1` runs are labelled and have their own gate set | certify with it on: all gates must be rerun with it |
 
