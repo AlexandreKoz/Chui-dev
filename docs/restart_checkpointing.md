@@ -476,6 +476,13 @@ Schema 22 adds persistent gas `metal_mass_code`, AMR metal flux registers, tempo
 Schema 21 remains explicitly readable. Fields absent from schema 21 are initialized through the documented backward-load defaults rather than silently reinterpreting an old payload under the new adaptive model. A historical restart retains its normalized model selector and configuration hash; changing model is an explicit configuration/restart compatibility decision.
 
 
+## MHD dual energy
+
+With `mhd.dual_energy = entropy_v1` the checkpoint schema is unchanged: the entropy tracer is rebuilt from the
+persisted density and specific internal energy. The cumulative selection ledger is the module sidecar
+`mhd_dual_energy_ledger` (schema 1, text). Resuming with another mode or other thresholds is refused by the
+normalized-configuration check.
+
 ## Star formation and effective-ISM continuation
 
 Restart schema v22 persists gas metal mass, stellar immutable birth identity, scheduler sidecars, integration tick, module metadata, and latest/cumulative star-formation ledgers. The effective EOS itself is reconstructed deterministically from normalized configuration and cooling policy; the restart-persistent `effective_multiphase_ism` sidecar records parameter set, EOS schema, table hash, cooling reference, and latest/cumulative energy adjustments for verification. Since CHUI Part 1 (audit F7) the adjustments are integrated code energies `sum(rho_comoving * delta_u * V_comoving)` and the sidecar carries `energy_ledger_version=2`, `energy_ledger_units=integrated_code_energy` and `legacy_density_ledger_discarded=0|1`. A restart from a sidecar without the version key discards (does not reinterpret) the legacy energy-density sums and sets `legacy_density_ledger_discarded=1`; the HDF5 restart schema version is unchanged because the sidecar payload is versioned inside the block. Derived cold fractions and pressures are recomputed rather than stored as writable authorities.

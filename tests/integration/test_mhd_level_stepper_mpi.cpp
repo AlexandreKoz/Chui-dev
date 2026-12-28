@@ -325,33 +325,50 @@ void testBudgets(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool mix
 
 // Dual-energy contract acceptance 7: ranks and refinement give the serial
 // answer, within the admitted memory, and the ledger closes the total energy.
-void testDualEnergy(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool mixed) {
+void testDualEnergy(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool mixed,
+                    bool nonideal) {
   const int rank = transport.rank();
   const auto owners = ownersFor(transport.size());
   MhdLevelStepperConfig serial_config{};
   serial_config.dual_energy = MhdDualEnergyThresholds{};
-  Row reference(owners, mixed);
+  cosmosim::core::UnitSystem units{};
+  units.length_unit = "cm";
+  units.mass_unit = "g";
+  units.velocity_unit = "cm/s";
+  units.length_si_per_code = 1.0e-2;
+  units.mass_si_per_code = 1.0e-3;
+  units.velocity_si_per_code = 1.0e-2;
+  MhdPhysicalPropertyModel model{};
+  model.units = &units;
+  model.mean_molecular_weight = 0.6;
+  ConstantMhdCoefficientProvider provider(1.0e-3, 0.0, 1.0e-3);
+  const MhdNonIdealRateOperator rate(&provider, model, MhdStiffnessLimits{}, true, false, true);
+  MhdLevelAdvanceOptions options{};
+  options.nonideal = nonideal ? &rate : nullptr;
+  Row reference(owners, mixed, nonideal);
   reference.makeColdDualEnergy();
   MhdLevelStepper serial(MhdNumericsPolicy{}, reference.domain, reference.bindings(0, true), {},
                          serial_config);
   MemoryGovernor governor(MemoryGovernorPolicy{.hard_limit_bytes = k_governor_limit});
   {
-    Row row(owners, mixed);
+    Row row(owners, mixed, nonideal);
     row.makeColdDualEnergy();
     auto config = configFor(transport, governor, k_mhd_default_comm_budget_bytes_per_rank);
     config.dual_energy = MhdDualEnergyThresholds{};
+    // As in production: the stepper picks tiles that fit MP02 (512 B/cell).
+    config.tiled_execution = true;
     MhdLevelStepper stepper(MhdNumericsPolicy{}, row.domain, row.bindings(rank), row.remote(rank),
                             config);
-    stepper.admitMemory(governor, {});
-    const double dt =
-        0.25 * serial.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), {});
+    stepper.admitMemory(governor, options);
+    const double dt = 0.25 *
+        serial.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), options);
     const double energy_begin = serial.levelBudget(1.0).energy_total;
     double booked = 0.0;
     std::uint64_t entropy_cells = 0U;
     for (int step = 0; step < 3; ++step) {
       const auto interval = cosmosim::mhd::test::isolatedInterval(step * dt, dt);
-      const auto expected = serial.advance(interval, {});
-      const auto result = stepper.advance(interval, {});
+      const auto expected = serial.advance(interval, options);
+      const auto result = stepper.advance(interval, options);
       requireAll(mpi, expected.accepted && result.accepted, "dual-energy interval not accepted");
       const double scale = std::abs(expected.dual_energy.absolute_kinetic_dominated);
       requireAll(mpi,
@@ -370,7 +387,7 @@ void testDualEnergy(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool 
     const double energy_end = stepper.levelBudget(1.0).energy_total;
     const double drift = energy_end - energy_begin;
     if (rank == 0) {
-      std::cout << "dual energy mixed=" << mixed << " drift " << drift << " booked " << booked
+      std::cout << "dual energy mixed=" << mixed << " nonideal=" << nonideal << " drift " << drift << " booked " << booked
                 << " total " << energy_begin << '\n';
     }
     requireAll(mpi, std::abs(drift - booked) <= 1.0e-11 * energy_begin,
@@ -942,8 +959,10 @@ int main(int argc, char** argv) {
     try {
       testBudgets(mpi, transport, false);
       testBudgets(mpi, transport, true);
-      testDualEnergy(mpi, transport, false);
-      testDualEnergy(mpi, transport, true);
+      for (const bool nonideal : {false, true}) {
+        testDualEnergy(mpi, transport, false, nonideal);
+        testDualEnergy(mpi, transport, true, nonideal);
+      }
       testRefusalAndRetry(mpi, transport);
       testClosureLane(mpi, transport, false);
       testClosureLane(mpi, transport, true);

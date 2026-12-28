@@ -841,6 +841,65 @@ void testIntervalIsUnitInvariantAtHighRedshift() {
   for (std::size_t i = 0; i < fa.size(); ++i) CHUI_REQUIRE(close(fb[i] / std::sqrt(s), fa[i], largest));
 }
 
+// B10: the dual-energy tracer is rebuilt from the persisted internal energy,
+// so a run continued from the canonical state (which is what a restart holds:
+// gas lanes, face fluxes and the ledger sidecar) by a fresh bridge is bitwise
+// the run that was not interrupted. Cold supersonic flow, so the selection
+// takes the tracer.
+void testDualEnergyThroughBridge() {
+  const core::FrozenConfig frozen = core::loadFrozenConfigFromString(
+      std::string(k_config) +
+          "dual_energy = entropy_v1\n[mhd_io]\ninitial_field_seed = circular_alfven\n"
+          "initial_field_uniform_b_x_comoving = 0.05\ninitial_field_amplitude_comoving = 0.01\n"
+          "initial_field_length_comoving = 1.0\n",
+      "mhd_dual_lifecycle");
+  const cosmosim::parallel::MpiContext mpi;
+  const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, core::BoundaryCondition::kPeriodic};
+  core::SimulationState state = makeRoot(k_governed_leaf);
+  for (std::size_t row = 0; row < state.cells.size(); ++row) {
+    const double rho = state.gas_cells.density_code[row];
+    state.gas_cells.pressure_code[row] = 1.0e-7;
+    state.gas_cells.internal_energy_code[row] = 1.0e-7 / ((k_gamma - 1.0) * rho);
+    state.gas_cells.sound_speed_code[row] = std::sqrt(k_gamma * 1.0e-7 / rho);
+    state.gas_cells.velocity_x_peculiar[row] = 1.0;
+    state.gas_cells.velocity_y_peculiar[row] = 0.1 * std::sin(6.283185307179586 * state.cells.center_x_comoving[row]);
+  }
+  core::IntegratorState integrator{};
+  integrator.current_scale_factor = 1.0;
+  const auto step = [&](wi::MhdRuntimeBridge& bridge, core::SimulationState& target, double dt) {
+    integrator.dt_time_code = dt;
+    core::StepContext context{.state = target, .integrator_state = integrator};
+    context.timeline_step.dt_time_code = dt;
+    context.timeline_step.scale_factor_begin = 1.0;
+    context.timeline_step.scale_factor_end = 1.0;
+    bridge.advance(context, domain, 1.0);
+  };
+  wi::MhdRuntimeBridge first(frozen.config, mpi, nullptr, core::UnitSystem{});
+  first.ensureMagneticState(state, integrator, domain, /*allow_seed=*/true);
+  const double dt = 0.5 * first.stableTimeStep(state, integrator, domain, /*cosmological=*/false);
+  step(first, state, dt);
+  const core::ModuleSidecarBlock* ledger = state.sidecars.find("mhd_dual_energy_ledger");
+  CHUI_REQUIRE(ledger != nullptr);
+  const auto text = [](const core::ModuleSidecarBlock& block) {
+    return std::string(reinterpret_cast<const char*>(block.payload.data()), block.payload.size());
+  };
+  CHUI_REQUIRE(text(*ledger).find("\nqualification=standard\n") != std::string::npos);
+  CHUI_REQUIRE(text(*ledger).find("\nentropy_cell_selections=0\n") == std::string::npos);
+  core::SimulationState resumed = state;
+  step(first, state, dt);
+  wi::MhdRuntimeBridge second(frozen.config, mpi, nullptr, core::UnitSystem{});
+  second.ensureMagneticState(resumed, integrator, domain, /*allow_seed=*/false);
+  step(second, resumed, dt);
+  const auto same = [](const auto& a, const auto& b) { return std::equal(a.begin(), a.end(), b.begin(), b.end()); };
+  CHUI_REQUIRE(same(state.gas_cells.density_code, resumed.gas_cells.density_code));
+  CHUI_REQUIRE(same(state.gas_cells.internal_energy_code, resumed.gas_cells.internal_energy_code));
+  CHUI_REQUIRE(same(state.gas_cells.velocity_x_peculiar, resumed.gas_cells.velocity_x_peculiar));
+  CHUI_REQUIRE(same(state.magnetic_faces.face_flux_x_comoving, resumed.magnetic_faces.face_flux_x_comoving));
+  CHUI_REQUIRE(text(*state.sidecars.find("mhd_dual_energy_ledger")) ==
+               text(*resumed.sidecars.find("mhd_dual_energy_ledger")));
+  for (const double u : state.gas_cells.internal_energy_code) CHUI_REQUIRE(u > 0.0 && std::isfinite(u));
+}
+
 }  // namespace
 
 int main() {
@@ -857,6 +916,7 @@ int main() {
   testMagneticPatchMigrationCommit();
   testCertifiedFaceFluxImportAndFaceFluxOutput();
   testIntervalIsUnitInvariantAtHighRedshift();
+  testDualEnergyThroughBridge();
   return 0;
 #endif
 }

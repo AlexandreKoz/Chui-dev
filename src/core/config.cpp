@@ -790,6 +790,14 @@ parseInitialConditionMissingFieldPolicy(
                     "' (only strict_ct is supported)");
 }
 
+[[nodiscard]] MhdDualEnergyConfigMode parseMhdDualEnergyConfigMode(const std::string& value) {
+  const std::string lower = toLower(value);
+  if (lower == "off") return MhdDualEnergyConfigMode::kOff;
+  if (lower == "entropy_v1") return MhdDualEnergyConfigMode::kEntropyV1;
+  throw ConfigError("key 'mhd.dual_energy': invalid value '" + value +
+                    "' (expected off or entropy_v1)");
+}
+
 [[nodiscard]] MhdPrecisionConfigMode parseMhdPrecisionConfigMode(const std::string& value) {
   const std::string lower = toLower(trim(value));
   if (lower == "float64") return MhdPrecisionConfigMode::kFloat64;
@@ -2115,6 +2123,9 @@ struct ConfigKeySpec {
       {"mhd.fallback_fraction_limit", "0.001"},
       {"mhd.floor_energy_fraction_limit", "1e-8"},
       {"mhd.deterministic", "true"},
+      {"mhd.dual_energy", "off"},
+      {"mhd.dual_energy_eta", "1.0e-2"},
+      {"mhd.dual_energy_neighbor_eta", "3.0e-3"},
       {"mhd_nonideal.enabled", "false"},
       {"mhd_nonideal.ohmic_enabled", "false"},
       {"mhd_nonideal.ambipolar_enabled", "false"},
@@ -2517,6 +2528,23 @@ void validateMhdConfig(const MhdConfig& mhd) {
   }
   if (mhd.floor_energy_fraction_limit < 0.0) {
     throw ConfigError("mhd.floor_energy_fraction_limit must be >= 0");
+  }
+  if (mhd.dual_energy == MhdDualEnergyConfigMode::kOff) {
+    if (mhd.dual_energy_eta != MhdConfig{}.dual_energy_eta ||
+        mhd.dual_energy_neighbor_eta != MhdConfig{}.dual_energy_neighbor_eta) {
+      throw ConfigError(
+          "mhd.dual_energy_eta and mhd.dual_energy_neighbor_eta have no effect with "
+          "mhd.dual_energy=off; remove them or set mhd.dual_energy=entropy_v1");
+    }
+  } else {
+    if (!std::isfinite(mhd.dual_energy_eta) || !(mhd.dual_energy_eta > 0.0) ||
+        !(mhd.dual_energy_eta < 1.0)) {
+      throw ConfigError("mhd.dual_energy_eta must be finite and in (0, 1)");
+    }
+    if (!std::isfinite(mhd.dual_energy_neighbor_eta) || !(mhd.dual_energy_neighbor_eta >= 0.0) ||
+        !(mhd.dual_energy_neighbor_eta < 1.0)) {
+      throw ConfigError("mhd.dual_energy_neighbor_eta must be finite and in [0, 1)");
+    }
   }
   if (mhd.reference_profile == MhdReferenceProfile::kIdeal) {
     if (mhd.nonideal.enabled || mhd.nonideal.ohmic_enabled ||
@@ -4515,6 +4543,15 @@ using internal::roundTripDoubleToString;
          << bridge_number(frozen.config.mhd.floor_energy_fraction_limit) << '\n';
   stream << "deterministic = " << (frozen.config.mhd.deterministic ? "true" : "false")
          << '\n';
+  // Written only when on, so a run without it keeps its earlier normalized
+  // text and can still be resumed.
+  if (frozen.config.mhd.dual_energy != MhdDualEnergyConfigMode::kOff) {
+    stream << "dual_energy = "
+           << mhdDualEnergyConfigModeToString(frozen.config.mhd.dual_energy) << '\n';
+    stream << "dual_energy_eta = " << bridge_number(frozen.config.mhd.dual_energy_eta) << '\n';
+    stream << "dual_energy_neighbor_eta = "
+           << bridge_number(frozen.config.mhd.dual_energy_neighbor_eta) << '\n';
+  }
   stream << "\n[mhd_nonideal]\n";
   stream << "enabled = "
          << (frozen.config.mhd.nonideal.enabled ? "true" : "false") << '\n';
@@ -5090,6 +5127,15 @@ using internal::roundTripDoubleToString;
   frozen.config.mhd.deterministic = parseBool(
       requireString(entries, consumed, "mhd.deterministic", defaultFor("mhd.deterministic")),
       "mhd.deterministic");
+  frozen.config.mhd.dual_energy = parseMhdDualEnergyConfigMode(
+      requireString(entries, consumed, "mhd.dual_energy", defaultFor("mhd.dual_energy")));
+  frozen.config.mhd.dual_energy_eta = parseFloating(
+      requireString(entries, consumed, "mhd.dual_energy_eta", defaultFor("mhd.dual_energy_eta")),
+      "mhd.dual_energy_eta");
+  frozen.config.mhd.dual_energy_neighbor_eta = parseFloating(
+      requireString(entries, consumed, "mhd.dual_energy_neighbor_eta",
+                    defaultFor("mhd.dual_energy_neighbor_eta")),
+      "mhd.dual_energy_neighbor_eta");
   frozen.config.mhd.nonideal.enabled = parseBool(requireString(
       entries, consumed, "mhd_nonideal.enabled", defaultFor("mhd_nonideal.enabled")),
       "mhd_nonideal.enabled");
@@ -6741,6 +6787,14 @@ std::string mhdDivergencePolicyConfigModeToString(MhdDivergencePolicyConfigMode 
   }
   throw ConfigError(
       "unhandled MhdDivergencePolicyConfigMode enum value during serialization");
+}
+
+std::string mhdDualEnergyConfigModeToString(MhdDualEnergyConfigMode value) {
+  switch (value) {
+    case MhdDualEnergyConfigMode::kOff: return "off";
+    case MhdDualEnergyConfigMode::kEntropyV1: return "entropy_v1";
+  }
+  throw ConfigError("unhandled MhdDualEnergyConfigMode enum value during serialization");
 }
 
 std::string mhdPrecisionConfigModeToString(MhdPrecisionConfigMode value) {

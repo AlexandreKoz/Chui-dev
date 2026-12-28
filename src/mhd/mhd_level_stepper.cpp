@@ -378,7 +378,7 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
   }
   const bool dual = m_config.dual_energy.has_value();
   if (dual && (!(m_config.dual_energy->eta > 0.0) || !std::isfinite(m_config.dual_energy->eta) ||
-               !(m_config.dual_energy->eta2 > 0.0) || !std::isfinite(m_config.dual_energy->eta2))) {
+               !(m_config.dual_energy->eta2 >= 0.0) || !std::isfinite(m_config.dual_energy->eta2))) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    makeContext("mhd_level_stepper", "dual-energy thresholds must be positive"));
   }
@@ -2015,6 +2015,10 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       patch.stage0_energy.resize(cells, 0.0);
       patch.energy_rate.resize(cells, 0.0);
       patch.energy_records.resize(g);
+      if (m_config.dual_energy) {
+        patch.stage0_entropy.resize(cells, 0.0);
+        patch.entropy_rate.resize(cells, 0.0);
+      }
     }
     if (super && !m_allocated_super) {
       for (std::size_t axis = 0; axis < 3U; ++axis) {
@@ -2022,6 +2026,10 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       }
       patch.yjm2_energy.resize(cells, 0.0);
       patch.energy_rate_y0.resize(cells, 0.0);
+      if (m_config.dual_energy) {
+        patch.yjm2_entropy.resize(cells, 0.0);
+        patch.entropy_rate_y0.resize(cells, 0.0);
+      }
       if (!rklEmfLentFromSlots()) {
         patch.emf_y0.resize(g);  // otherwise lent from the slot per RKL2 cycle
       }
@@ -2210,6 +2218,9 @@ void MhdLevelStepper::snapshotStage0(bool gas_all_lanes) {
     } else {
       // Pass 06: only the energy lane can differ from the rollback image.
       copyLane(patch.stage0_energy.span(), patch.binding.gas->totalEnergy());
+      if (m_config.dual_energy) {
+        copyLane(patch.stage0_entropy.span(), patch.binding.gas->entropy());
+      }
     }
     for (std::size_t axis = 0; axis < 3U; ++axis) {
       copyLane(patch.stage0_faces[axis].span(), faceLane(patch, axis));
@@ -2234,8 +2245,13 @@ const std::array<MhdDoubleArray, 3>& MhdLevelStepper::faceMassIntegral(std::size
 
 std::span<const double> MhdLevelStepper::stage0GasLane(const PatchRuntime& patch,
                                                       std::size_t lane) const noexcept {
-  return !m_stage0_aliases_rollback && lane == 4U ? patch.stage0_energy.span()
-                                                  : patch.rollback_gas.lane(lane);
+  if (!m_stage0_aliases_rollback && lane == 4U) {
+    return patch.stage0_energy.span();
+  }
+  if (!m_stage0_aliases_rollback && lane == 6U) {
+    return patch.stage0_entropy.span();
+  }
+  return patch.rollback_gas.lane(lane);
 }
 
 std::span<const double> MhdLevelStepper::stage0Energy(const PatchRuntime& patch) const noexcept {
@@ -2583,9 +2599,9 @@ void MhdLevelStepper::selectDualEnergy(double scale_factor, double ledger_weight
         throw MhdError(MhdErrorCode::kNonPositiveState, std::move(failure));
       }
       ledger.signed_kinetic_dominated *= ledger_weight;
-      ledger.absolute_kinetic_dominated *= ledger_weight;
+      ledger.absolute_kinetic_dominated *= std::abs(ledger_weight);
       ledger.signed_magnetic_dominated *= ledger_weight;
-      ledger.absolute_magnetic_dominated *= ledger_weight;
+      ledger.absolute_magnetic_dominated *= std::abs(ledger_weight);
       m_attempt_dual_energy += ledger;
     }
   });
@@ -2639,7 +2655,8 @@ double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, doubl
       // Pass 05 (M05-01): computeEmf overwrites every edge of the lent storage.
       const BorrowedEdgeOutputs borrowed(slot.workspace, patch.emf, nullptr);
       m_nonideal->computeEmf(kind, patch.binding.geometry, patch.boundary, slot.workspace.staggered,
-                             scale_factor, slot.nonideal, slot.workspace.emf, slot.transport);
+                             scale_factor, slot.nonideal, slot.workspace.emf, slot.transport,
+                             patch.entropy_rate.span());
     });
     }
     for (BatchSlot& slot : m_slots) {
@@ -2656,6 +2673,15 @@ double MhdLevelStepper::evaluateNonIdealRate(MhdNonIdealOperatorKind kind, doubl
   });
   const double stable =
       m_transport->size() > 1 ? m_transport->allreduceMinDouble(local_stable) : local_stable;
+  if (m_config.dual_energy) {
+    const double gamma = m_policy.gamma_adiabatic;
+    for (PatchRuntime& patch : m_local) {
+      const std::span<const double> rho = std::as_const(*patch.binding.gas).rho();
+      for (std::size_t cell = 0; cell < rho.size(); ++cell) {
+        patch.entropy_rate[cell] *= (gamma - 1.0) * std::pow(rho[cell], 1.0 - gamma);
+      }
+    }
+  }
   reconcileEdges();
   collective("nonideal.energy", [&]() {
     if (!m_tiles.empty()) {
@@ -2711,6 +2737,12 @@ void MhdLevelStepper::explicitNonIdealSubstep(MhdNonIdealOperatorKind kind,
       for (std::size_t cell = 0; cell < energy.size(); ++cell) {
         energy[cell] += h * patch.energy_rate[cell];
       }
+      if (m_config.dual_energy) {
+        std::span<double> entropy = patch.binding.gas->entropy();
+        for (std::size_t cell = 0; cell < entropy.size(); ++cell) {
+          entropy[cell] += h * patch.entropy_rate[cell];
+        }
+      }
       if (m_track_flux_integrals) {
         combineRecords(patch.energy_integral, patch.stage0_energy_integral, 0.0, 1.0,
                        &patch.energy_records, h);
@@ -2719,6 +2751,7 @@ void MhdLevelStepper::explicitNonIdealSubstep(MhdNonIdealOperatorKind kind,
     }
   });
   reconcileFaces(false, nullptr);
+  selectDualEnergy(sub.scale_factor_end, 0.5);
   require_stable(evaluateNonIdealRate(kind, sub.scale_factor_end, 0.5 * h, diagnostics, result));
   collective("nonideal.substep2", [&]() {
     for (PatchRuntime& patch : m_local) {
@@ -2726,6 +2759,13 @@ void MhdLevelStepper::explicitNonIdealSubstep(MhdNonIdealOperatorKind kind,
       const std::span<const double> energy0 = stage0Energy(patch);
       for (std::size_t cell = 0; cell < energy.size(); ++cell) {
         energy[cell] = 0.5 * energy0[cell] + 0.5 * (energy[cell] + h * patch.energy_rate[cell]);
+      }
+      if (m_config.dual_energy) {
+        std::span<double> entropy = patch.binding.gas->entropy();
+        for (std::size_t cell = 0; cell < entropy.size(); ++cell) {
+          entropy[cell] = 0.5 * patch.stage0_entropy[cell] +
+              0.5 * (entropy[cell] + h * patch.entropy_rate[cell]);
+        }
       }
       if (m_track_flux_integrals) {
         combineRecords(patch.energy_integral, patch.stage0_energy_integral, 0.5, 0.5,
@@ -2736,6 +2776,7 @@ void MhdLevelStepper::explicitNonIdealSubstep(MhdNonIdealOperatorKind kind,
     }
   });
   reconcileFaces(false, nullptr);
+  selectDualEnergy(sub.scale_factor_end, 1.0);
 }
 
 void MhdLevelStepper::rkl2Cycle(const MhdStageContext& sub, std::int32_t stages,
@@ -2800,10 +2841,19 @@ void MhdLevelStepper::rkl2Cycle(const MhdStageContext& sub, std::int32_t stages,
       for (std::size_t cell = 0; cell < energy.size(); ++cell) {
         energy[cell] += coefficients.mu_tilde[1] * tau * patch.energy_rate_y0[cell];
       }
+      if (m_config.dual_energy) {
+        copyLane(patch.entropy_rate_y0.span(), patch.entropy_rate.span());
+        copyLane(patch.yjm2_entropy.span(), patch.stage0_entropy.span());
+        std::span<double> entropy = patch.binding.gas->entropy();
+        for (std::size_t cell = 0; cell < entropy.size(); ++cell) {
+          entropy[cell] += coefficients.mu_tilde[1] * tau * patch.entropy_rate_y0[cell];
+        }
+      }
       applyCt(patch, patch.emf_y0, coefficients.mu_tilde[1] * tau);
     }
   });
   reconcileFaces(false, nullptr);
+  selectDualEnergy(a_mid, influence[1]);
   ++diagnostics.rkl_stage_count;
   for (std::int32_t j = 2; j <= stages; ++j) {
     const auto index = static_cast<std::size_t>(j);
@@ -2826,6 +2876,17 @@ void MhdLevelStepper::rkl2Cycle(const MhdStageContext& sub, std::int32_t stages,
           energy[cell] = mu * previous + nu * patch.yjm2_energy[cell] + y0_weight * energy0[cell] +
               mu_tilde_tau * patch.energy_rate[cell] + gamma_tilde_tau * patch.energy_rate_y0[cell];
           patch.yjm2_energy[cell] = previous;
+        }
+        if (m_config.dual_energy) {
+          std::span<double> entropy = patch.binding.gas->entropy();
+          for (std::size_t cell = 0; cell < entropy.size(); ++cell) {
+            const double previous = entropy[cell];
+            entropy[cell] = mu * previous + nu * patch.yjm2_entropy[cell] +
+                y0_weight * patch.stage0_entropy[cell] +
+                mu_tilde_tau * patch.entropy_rate[cell] +
+                gamma_tilde_tau * patch.entropy_rate_y0[cell];
+            patch.yjm2_entropy[cell] = previous;
+          }
         }
         for (std::size_t axis = 0; axis < 3U; ++axis) {
           std::span<double> lane = faceLane(patch, axis);
@@ -2874,6 +2935,7 @@ void MhdLevelStepper::rkl2Cycle(const MhdStageContext& sub, std::int32_t stages,
       }
     });
     reconcileFaces(false, nullptr);
+    selectDualEnergy(a_mid, influence[index]);
     ++diagnostics.rkl_stage_count;
   }
   ++diagnostics.rkl_cycle_count;
@@ -3113,6 +3175,8 @@ MhdLevelCapacityBreakdown MhdLevelStepper::measuredCapacity() const noexcept {
     bytes += patch.halo_import.ownedCapacityBytes() + patch.rollback_gas.ownedCapacityBytes() +
         patch.stage0_gas.ownedCapacityBytes() + patch.stage0_energy.ownedCapacityBytes() +
         patch.increment.ownedCapacityBytes() +
+        patch.stage0_entropy.ownedCapacityBytes() + patch.entropy_rate.ownedCapacityBytes() +
+        patch.yjm2_entropy.ownedCapacityBytes() + patch.entropy_rate_y0.ownedCapacityBytes() +
         patch.emf.ownedCapacityBytes() + patch.records.ownedCapacityBytes() +
         patch.energy_rate.ownedCapacityBytes() + patch.energy_records.ownedCapacityBytes() +
         patch.yjm2_energy.ownedCapacityBytes() + patch.energy_rate_y0.ownedCapacityBytes() +
@@ -3228,11 +3292,17 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     if (nonideal) {
       // Pass 06: stage-0 ENERGY lane only (+ rate lane, energy records).
       resident += lane(cells) + lane(cells) + energy_records;
+      if (m_config.dual_energy) {
+        resident += 2U * lane(cells);  // stage-0 and rate of rho s
+      }
     }
     if (super) {
       // Pass 06: L(Y_0) EMF lives in the patch's own slot when every patch has
       // one (single-patch RKL2 reference admission); otherwise level-resident.
       resident += faces3 + 2U * lane(cells) + (rklEmfLentFromSlots() ? 0U : edges3);
+      if (m_config.dual_energy) {
+        resident += 2U * lane(cells);  // Y_{j-2} and L(Y_0) of rho s
+      }
     }
     if (integrals) {
       resident += 2U * edges3 + (super ? edges3 : 0U);
@@ -3460,13 +3530,6 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
   }
   // Collective: an admission/allocation refusal on any rank stops every rank
   // before the first exchange (no rank may enter a stage alone).
-  // Temporary guard (order B10 stage 2b): non-ideal heating does not yet enter
-  // the entropy lane.
-  if (m_config.dual_energy && options.nonideal != nullptr) {
-    throw MhdError(MhdErrorCode::kInvalidField,
-                   makeContext("mhd_level_stepper",
-                               "non-ideal operators with dual energy are not yet supported"));
-  }
   collective("allocation", [&]() {
     requireModeAdmitted(options);
     ensureAllocated(options);
@@ -4282,8 +4345,20 @@ void MhdLevelStepper::evaluateNonIdealEmfTile(const Tile& tile, BatchSlot& slot,
   slot.tile_emf.resize(tg);
   {
     const BorrowedEdgeOutputs borrowed(slot.workspace, slot.tile_emf, nullptr);
+    const std::span<double> heating = m_config.dual_energy
+        ? slot.tile_energy_rate.span().first(tg.cellCount())
+        : std::span<double>{};
     m_nonideal->computeEmf(kind, tg, tileBoundary(tile), slot.workspace.staggered, scale_factor,
-                           slot.nonideal, slot.workspace.emf, slot.transport);
+                           slot.nonideal, slot.workspace.emf, slot.transport, heating);
+    const MhdPatchGeometry& g = patch.binding.geometry;
+    for (std::size_t k = 0; m_config.dual_energy && k < tg.nz; ++k) {
+      for (std::size_t j = 0; j < tg.ny; ++j) {
+        std::copy_n(heating.begin() + static_cast<std::ptrdiff_t>(tg.cellIndex(0U, j, k)), tg.nx,
+                    patch.entropy_rate.span().begin() +
+                        static_cast<std::ptrdiff_t>(g.cellIndex(
+                            tile.first[0], tile.first[1] + j, tile.first[2] + k)));
+      }
+    }
   }
   copyOwnedEdges(patch.emf, slot.tile_emf, patch.binding.geometry, tg, tile.first);
 }

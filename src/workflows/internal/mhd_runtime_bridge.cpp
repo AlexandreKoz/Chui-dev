@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -1363,18 +1364,19 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
   failure = nullptr;
   try {
     bindFaces(state);
-    // Gas staging (kPhaseResident): six comoving conserved lanes per local
-    // cell, admitted BEFORE allocation.
+    // Gas staging (kPhaseResident): the comoving conserved lanes per local
+    // cell (six, seven with the dual-energy tracer), admitted BEFORE
+    // allocation.
     std::uint64_t staging = 0U;
     for (const LocalPatch& patch : m_patches) {
-      staging += 6U * mhd::mhdAlignedLaneBytes(patch.geometry.cellCount());
+      staging += gasStagingLanes() * mhd::mhdAlignedLaneBytes(patch.geometry.cellCount());
     }
     if (m_governor != nullptr && staging != 0U) {
       m_staging_reservation =
           m_governor->reserve(core::MemoryClass::kPhaseResident, staging, "mhd_runtime.gas_staging");
     }
     for (LocalPatch& patch : m_patches) {
-      patch.gas.resize(patch.geometry.cellCount());
+      patch.gas.resize(patch.geometry.cellCount(), dualEnergy());
     }
     if (m_staging_reservation.pending()) {
       m_staging_reservation.commit();
@@ -1419,6 +1421,10 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     // MHD-21A: run the kernels on patch tiles when whole-patch scratch exceeds
     // the MP02 limit or the governor refuses it.
     stepper_config.tiled_execution = true;
+    if (dualEnergy()) {
+      stepper_config.dual_energy = mhd::MhdDualEnergyThresholds{
+          m_config.mhd.dual_energy_eta, m_config.mhd.dual_energy_neighbor_eta};
+    }
     m_stepper = std::make_unique<mhd::MhdLevelStepper>(m_policy, m_level_domain, std::move(bindings),
                                                        m_remote, stepper_config);
   } catch (...) {
@@ -1438,10 +1444,11 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     limits.io_chunk_bytes_per_rank = m_config.mhd.performance.mhd_io_chunk_mib_per_rank * k_mib;
     limits.active_batch_target_patches =
         static_cast<std::uint32_t>(m_config.mhd.performance.active_batch_target_patches);
-    // The six-lane gas image is counted in MP02 and leased by the bridge.
+    // The gas image is counted in MP02 and leased by the bridge.
     for (const LocalPatch& patch : m_patches) {
       const auto bytes = core::checkedMemoryBytesMultiply(
-          6U, mhd::mhdAlignedLaneBytes(patch.geometry.cellCount()), "MHD bridge gas staging");
+          gasStagingLanes(), mhd::mhdAlignedLaneBytes(patch.geometry.cellCount()),
+          "MHD bridge gas staging");
       limits.external_phase_resident_bytes = core::checkedMemoryBytesAdd(
           limits.external_phase_resident_bytes, bytes, "MHD bridge gas staging");
     }
@@ -1450,6 +1457,12 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
   }
   m_mpi.rethrowCollectivePreparationFailure(failure, "MHD memory admission input");
   if (m_governor != nullptr) m_stepper->admitMemory(*m_governor, advanceOptions(), limits);
+  if (dualEnergy() && m_config.mhd.nonideal.enabled && m_stepper->levelCount() > 1 &&
+      !m_warned_unqualified && m_transport.rank() == 0) {
+    m_warned_unqualified = true;
+    std::cerr << "WARNING: unqualified run: mhd.dual_energy=entropy_v1 with non-ideal MHD and "
+                 "AMR is not yet qualified (order B11)\n";
+  }
   if (m_composition_transport) {
     resolveCompositionNeighbours(state);
   } else {
@@ -1476,7 +1489,8 @@ mhd::MhdLevelAdvanceOptions MhdRuntimeBridge::loadAttempt(const core::Simulation
                                           patch.geometry};
       const mhd::MhdFaceFluxView view =
           mhd::makeMagneticFaceView(state.magnetic_faces, adapter, patch.face_record);
-      mhd::loadMhdGasFromState(state, patch.geometry, patch.rows, view, scale_factor, patch.gas);
+      mhd::loadMhdGasFromState(state, patch.geometry, patch.rows, view, scale_factor, patch.gas,
+                               m_policy.gamma_adiabatic);
     }
     options = attemptOptions(state, publication);
   } catch (...) {
@@ -1585,6 +1599,23 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
   // Accepted on every rank, and every fallible step was agreed before the
   // acceptance: nothing below can fail, vote or allocate.
   publishAcceptedInterval(state, publication);
+  if (dualEnergy() && context.profiler_session != nullptr) {
+    try {
+      core::CounterRegistry& counters = context.profiler_session->counters();
+      // IEEE-754 bit patterns, as for the divergence counters.
+      const mhd::MhdDualEnergyLedger& ledger = m_last.dual_energy;
+      const auto record = [&counters](const char* name, double value) {
+        counters.setCount(name, std::bit_cast<std::uint64_t>(value));
+      };
+      record("mhd_dual_energy_signed_kinetic_bits", ledger.signed_kinetic_dominated);
+      record("mhd_dual_energy_absolute_kinetic_bits", ledger.absolute_kinetic_dominated);
+      record("mhd_dual_energy_signed_magnetic_bits", ledger.signed_magnetic_dominated);
+      record("mhd_dual_energy_absolute_magnetic_bits", ledger.absolute_magnetic_dominated);
+      counters.addCount("mhd_dual_energy_entropy_cell_selections", ledger.entropy_cells);
+    } catch (...) {
+      context.profiler_session->noteDroppedEvent();
+    }
+  }
 }
 
 void MhdRuntimeBridge::preparePublication(const core::SimulationState& state, PublicationPlan& plan) {
@@ -1735,6 +1766,74 @@ void MhdRuntimeBridge::publishAcceptedInterval(core::SimulationState& state,
   m_telemetry.last_dt_accepted_code = m_last.dt_accepted_code;
   m_telemetry.last_magnetic_energy = m_last.budget_end.energy_magnetic;
   m_telemetry.last_total_energy = m_last.budget_end.energy_total;
+  if (dualEnergy()) {
+    recordDualEnergyLedger(state);
+  }
+}
+
+// Cumulative dual-energy ledger (contract v01): a run-level module sidecar, so
+// it restarts with the run. Every value is rank-global. An allocation failure
+// here terminates: the interval is already accepted.
+void MhdRuntimeBridge::recordDualEnergyLedger(core::SimulationState& state) noexcept {
+  constexpr std::string_view k_module = "mhd_dual_energy_ledger";
+  const core::ModuleSidecarBlock* previous = state.sidecars.find(k_module);
+  std::string text;
+  if (previous != nullptr) {
+    text.assign(reinterpret_cast<const char*>(previous->payload.data()), previous->payload.size());
+  }
+  const auto before = [&text](std::string_view key) {
+    const std::string tag = "\n" + std::string(key) + "=";
+    const std::size_t at = text.find(tag);
+    return at == std::string::npos ? 0.0 : std::stod(text.substr(at + tag.size()));
+  };
+  const mhd::MhdDualEnergyLedger& step = m_last.dual_energy;
+  const double signed_kinetic = before("signed_kinetic_dominated") + step.signed_kinetic_dominated;
+  const double absolute_kinetic =
+      before("absolute_kinetic_dominated") + step.absolute_kinetic_dominated;
+  const double signed_magnetic =
+      before("signed_magnetic_dominated") + step.signed_magnetic_dominated;
+  const double absolute_magnetic =
+      before("absolute_magnetic_dominated") + step.absolute_magnetic_dominated;
+  const double cells = before("entropy_cell_selections") + static_cast<double>(step.entropy_cells);
+  // Raw G04 change of the accepted intervals, then the same without what the
+  // selection booked.
+  const double raw = before("energy_change_raw") +
+      (m_last.budget_end.energy_total - m_last.budget_begin.energy_total);
+  const double total = m_last.budget_end.energy_total;
+  const double thermal = m_last.budget_end.energy_thermal;
+  const bool unqualified = m_config.mhd.nonideal.enabled && m_stepper->levelCount() > 1;
+  std::ostringstream stream;
+  stream.precision(17);
+  stream << "ledger=mhd_dual_energy_v1"
+         << "\nunits=comoving_code_energy"
+         << "\neta=" << m_config.mhd.dual_energy_eta
+         << "\nneighbor_eta=" << m_config.mhd.dual_energy_neighbor_eta
+         << "\nqualification="
+         << (unqualified || before("unqualified") != 0.0
+                 ? "unqualified_entropy_v1_nonideal_amr"
+                 : "standard")
+         << "\nunqualified=" << (unqualified || before("unqualified") != 0.0 ? 1 : 0)
+         << "\nsigned_kinetic_dominated=" << signed_kinetic
+         << "\nabsolute_kinetic_dominated=" << absolute_kinetic
+         << "\nsigned_magnetic_dominated=" << signed_magnetic
+         << "\nabsolute_magnetic_dominated=" << absolute_magnetic
+         << "\nentropy_cell_selections=" << cells
+         << "\nenergy_change_raw=" << raw
+         << "\nenergy_change_closed=" << raw - signed_kinetic - signed_magnetic
+         << "\nenergy_total=" << total
+         << "\nenergy_thermal=" << thermal
+         << "\nsigned_fraction_of_total=" << (signed_kinetic + signed_magnetic) / total
+         << "\nabsolute_fraction_of_total=" << (absolute_kinetic + absolute_magnetic) / total
+         << "\nsigned_fraction_of_thermal=" << (signed_kinetic + signed_magnetic) / thermal
+         << "\nabsolute_fraction_of_thermal=" << (absolute_kinetic + absolute_magnetic) / thermal
+         << '\n';
+  const std::string updated = stream.str();
+  core::ModuleSidecarBlock block;
+  block.module_name = std::string(k_module);
+  block.schema_version = 1U;
+  block.payload.resize(updated.size());
+  std::memcpy(block.payload.data(), updated.data(), updated.size());
+  state.sidecars.upsert(std::move(block));
 }
 
 

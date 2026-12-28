@@ -655,6 +655,12 @@ class MhdLevelStepper {
     // Non-ideal level-resident lanes.
     MhdDoubleArray energy_rate;
     MhdBoundaryFaceEnergyFluxes energy_records{};
+    // Dual energy: rho s follows the same stage combination as the energy,
+    // with rate (gamma - 1) rho^(1 - gamma) J.E (all empty when off).
+    MhdDoubleArray stage0_entropy{};
+    MhdDoubleArray entropy_rate{};
+    MhdDoubleArray yjm2_entropy{};
+    MhdDoubleArray entropy_rate_y0{};
     std::array<MhdDoubleArray, 3> yjm2_faces{};
     MhdDoubleArray yjm2_energy;
     MhdDoubleArray energy_rate_y0;

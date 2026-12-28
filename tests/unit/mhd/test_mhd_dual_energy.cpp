@@ -12,6 +12,8 @@
 #include "mhd_test_fixtures.hpp"
 #include "cosmosim/mhd/mhd_level_stepper.hpp"
 #include "cosmosim/mhd/mhd_step_operator.hpp"
+#include "cosmosim/core/units.hpp"
+#include "cosmosim/mhd/mhd_transport.hpp"
 
 namespace {
 
@@ -341,6 +343,145 @@ void testLevelStepper() {
   }
 }
 
+struct NonIdealRun {
+  double thermal_gain = 0.0;  // from the entropy lane
+  double heating = 0.0;       // the J.E diagnostic
+  double thermal_initial = 0.0;
+  double closure = 0.0;       // total-energy drift minus the ledger
+  double worst_split = 0.0;   // |E - K - M - U_s| / U_s
+  std::uint64_t rkl_stages = 0U;
+  std::uint64_t entropy_cells = 0U;
+};
+
+// Contract acceptance 6: a decaying circular Alfven-like field in a cold gas
+// moving at speed 1, so the kinetic energy dominates and the entropy is used.
+NonIdealRun coldHeating(double eta_ohmic, double eta_hall, double eta_ambipolar, double dt,
+                        int steps, std::uint32_t tile_cells) {
+  cosmosim::core::UnitSystem units{};
+  units.length_unit = "cm";
+  units.mass_unit = "g";
+  units.velocity_unit = "cm/s";
+  units.length_si_per_code = 1.0e-2;
+  units.mass_si_per_code = 1.0e-3;
+  units.velocity_si_per_code = 1.0e-2;
+  MhdPhysicalPropertyModel model{};
+  model.units = &units;
+  model.mean_molecular_weight = 0.6;
+
+  constexpr double pressure = 1.0e-9;
+  constexpr double delta = 1.0e-4;
+  const auto profile = [](const std::array<double, 3>&) {
+    cosmosim::mhd::test::GasPrimitive w{};
+    w.velocity = {1.0, 0.0, 0.0};
+    w.pressure = pressure;
+    return w;
+  };
+  cosmosim::mhd::test::TestLevel level({16, 4, 4}, {16, 4, 4}, {1.0 / 16, 0.25, 0.25},
+                                       cosmosim::mhd::test::periodicDomain());
+  level.initialize(profile, {1.0e-3, 0.0, 0.0},
+                   [](MhdAxis axis, std::array<double, 3> start, double length) {
+                     constexpr double k = 2.0 * std::numbers::pi;
+                     if (axis == MhdAxis::kZ) return delta * std::cos(k * start[0]) / k * length;
+                     if (axis == MhdAxis::kY) return -delta * std::sin(k * start[0]) / k * length;
+                     return 0.0;
+                   },
+                   1.0, k_gamma);
+  level.enableEntropy(profile, k_gamma);
+  ConstantMhdCoefficientProvider provider(eta_ohmic, eta_hall, eta_ambipolar);
+  const MhdNonIdealRateOperator rate(&provider, model, MhdStiffnessLimits{}, eta_ohmic > 0.0,
+                                     eta_hall != 0.0, eta_ambipolar > 0.0);
+  MhdLevelAdvanceOptions options{};
+  options.nonideal = &rate;
+  MhdNumericsPolicy policy{};
+  policy.gamma_adiabatic = k_gamma;
+  MhdLevelStepperConfig config{};
+  config.dual_energy = MhdDualEnergyThresholds{k_eta, k_eta2};
+  if (tile_cells != 0U) {
+    config.tiled_execution = true;
+    config.tile_cells = tile_cells;
+  }
+  MhdLevelStepper stepper = level.makeStepper(policy, config);
+
+  const MhdPatchGeometry& g = level.binding(0).geometry;
+  const double volume = g.dx_comoving * g.dy_comoving * g.dz_comoving;
+  const auto thermal = [&]() {
+    const MhdGasStateSoa& gas = level.gas(0);
+    double sum = 0.0;
+    for (std::size_t c = 0; c < g.cellCount(); ++c) {
+      sum += gas.entropy()[c] * std::pow(gas.rho()[c], k_gamma - 1.0) / (k_gamma - 1.0);
+    }
+    return sum * volume;
+  };
+  NonIdealRun run{};
+  run.thermal_initial = thermal();
+  const double energy_begin = stepper.levelBudget(1.0).energy_total;
+  double booked = 0.0;
+  for (int step = 0; step < steps; ++step) {
+    const MhdLevelAdvanceResult result = stepper.advance(
+        cosmosim::mhd::test::isolatedInterval(step * dt, dt), options);
+    CHUI_REQUIRE(result.accepted);
+    run.heating += result.transport.joule_heating_integral;
+    run.rkl_stages += result.transport.rkl_stage_count;
+    booked += result.dual_energy.signed_kinetic_dominated +
+        result.dual_energy.signed_magnetic_dominated;
+    run.entropy_cells += result.dual_energy.entropy_cells;
+  }
+  run.thermal_gain = thermal() - run.thermal_initial;
+  run.closure = std::abs(stepper.levelBudget(1.0).energy_total - energy_begin - booked) /
+      energy_begin;
+  const MhdGasStateSoa& gas = level.gas(0);
+  for (std::size_t k = 0; k < g.nz; ++k) {
+    for (std::size_t j = 0; j < g.ny; ++j) {
+      for (std::size_t i = 0; i < g.nx; ++i) {
+        const std::size_t c = g.cellIndex(i, j, k);
+        const std::array<double, 3> b = level.faces(0).cellFieldComoving(i, j, k);
+        const double kinetic = 0.5 *
+            (gas.momentumX()[c] * gas.momentumX()[c] + gas.momentumY()[c] * gas.momentumY()[c] +
+             gas.momentumZ()[c] * gas.momentumZ()[c]) / gas.rho()[c];
+        const double from_total = gas.totalEnergy()[c] - kinetic -
+            0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+        const double from_entropy =
+            gas.entropy()[c] * std::pow(gas.rho()[c], k_gamma - 1.0) / (k_gamma - 1.0);
+        run.worst_split =
+            std::max(run.worst_split, std::abs(from_total - from_entropy) / from_entropy);
+      }
+    }
+  }
+  return run;
+}
+
+void testNonIdealHeating() {
+  struct Case {
+    const char* name;
+    double ohmic, hall, ambipolar, dt;
+    int steps;
+    bool rkl2;
+    std::uint32_t tiles;
+  };
+  for (const Case& c : {Case{"ohmic", 0.05, 0.0, 0.0, 4.0e-3, 10, false, 0U},
+                        Case{"ohmic_tiled", 0.05, 0.0, 0.0, 4.0e-3, 10, false, 4U},
+                        Case{"ambipolar", 0.0, 0.0, 0.05, 4.0e-3, 10, false, 0U},
+                        Case{"ohmic_rkl2", 1.0, 0.0, 0.0, 8.0e-3, 2, true, 0U},
+                        Case{"hall_only", 0.0, 0.05, 0.0, 4.0e-3, 5, false, 0U}}) {
+    const NonIdealRun r = coldHeating(c.ohmic, c.hall, c.ambipolar, c.dt, c.steps, c.tiles);
+    std::printf("%s: thermal gain %.6e heating %.6e initial %.3e closure %.1e split %.1e "
+                "cells %llu rkl %llu\n",
+                c.name, r.thermal_gain, r.heating, r.thermal_initial, r.closure, r.worst_split,
+                static_cast<unsigned long long>(r.entropy_cells),
+                static_cast<unsigned long long>(r.rkl_stages));
+    CHUI_REQUIRE((r.rkl_stages > 0U) == c.rkl2);
+    CHUI_REQUIRE(r.entropy_cells > 0U);
+    CHUI_REQUIRE(r.closure < 1.0e-12);
+    CHUI_REQUIRE(r.worst_split < 1.0e-5);
+    if (c.ohmic > 0.0 || c.ambipolar > 0.0) {
+      CHUI_REQUIRE(r.heating > 0.0);
+      CHUI_REQUIRE(std::abs(r.thermal_gain - r.heating) <= 0.02 * r.heating);
+    } else {
+      CHUI_REQUIRE(std::abs(r.thermal_gain) <= 1.0e-6 * r.thermal_initial);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -348,5 +489,6 @@ int main() {
   testColdAdvection();
   testExpansionFactor();
   testLevelStepper();
+  testNonIdealHeating();
   return 0;
 }

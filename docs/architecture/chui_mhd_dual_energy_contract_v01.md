@@ -37,8 +37,16 @@ Add one conserved tracer per cell, `rho*s` with `s = p / rho^gamma` (name `MhdEn
 
 - `mhd.dual_energy = off | entropy_v1`, default `off`. `off` is bit-identical to today and allocates nothing.
   `numerics.hydro_dual_energy` stays refused with MHD. `eta` and `eta2` are new `mhd.` keys.
-- The tracer is persisted: new checkpoint schema version, restart refuses a mode mismatch, science output records
-  the mode, `eta`, `eta2` and the ledger totals.
+- As implemented (B10): the tracer is not a second stored quantity. `rho s` is an exact function of the persisted
+  density and specific internal energy (`p = (gamma-1) rho u`), so it is rebuilt from them at the start of every
+  interval and `u` is published from it. The checkpoint schema is unchanged. Restart refuses a mode or threshold
+  mismatch through the normalized configuration, which names the three keys when the mode is on. The cumulative
+  ledger is the module sidecar `mhd_dual_energy_ledger` (schema 1), saved in checkpoints with the mode label, `eta`,
+  `eta2`, signed and absolute totals by kinetic and magnetic dominance, their fractions of total and thermal energy,
+  and the raw and closed energy change. The per-interval ledger is also exported as profiler counters
+  (IEEE-754 bit patterns, `mhd_dual_energy_*`).
+- A run that combines `entropy_v1`, non-ideal MHD and AMR is labelled `unqualified` (ledger sidecar and a startup
+  warning) until order B11 is merged.
 - Memory: one lane per cell plus its stage and register copies, admitted by the memory governor.
 
 ## 4. Owner choices (approved as proposed)
