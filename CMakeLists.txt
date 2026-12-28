@@ -3637,6 +3637,25 @@ if(COSMOSIM_ENABLE_TESTS)
     integration_dmo_empty_rank_smoke_single_rank
     PROPERTIES LABELS "integration;gravity;dmo;workflow;empty_rank")
   if(COSMOSIM_ENABLE_HDF5 AND COSMOSIM_ENABLE_FFTW)
+    add_test(NAME validation_dmo_plane_wave_linear_growth
+      COMMAND test_validation_dmo_zeldovich_workflow --plane-wave-growth)
+    set_tests_properties(validation_dmo_plane_wave_linear_growth PROPERTIES
+      LABELS "validation;gravity;dmo;workflow;growth")
+    add_test(NAME integration_dmo_first_step_gravity_limit
+      COMMAND test_validation_dmo_zeldovich_workflow --first-step-gravity-limit)
+    set_tests_properties(integration_dmo_first_step_gravity_limit PROPERTIES
+      LABELS "integration;gravity;dmo;workflow;restart;timestep")
+    if(COSMOSIM_ENABLE_MPI)
+      foreach(dmo_limit_np IN ITEMS 2 4)
+        add_test(
+          NAME integration_dmo_first_step_gravity_limit_mpi_np${dmo_limit_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${dmo_limit_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_validation_dmo_zeldovich_workflow> --first-step-gravity-limit ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(integration_dmo_first_step_gravity_limit_mpi_np${dmo_limit_np}
+          PROPERTIES PROCESSORS ${dmo_limit_np}
+                     LABELS "integration;gravity;dmo;workflow;restart;timestep;mpi;distributed")
+      endforeach()
+    endif()
     add_test(NAME validation_dmo_zeldovich_workflow_single_rank COMMAND test_validation_dmo_zeldovich_workflow)
     add_test(NAME validation_hierarchical_dmo_growth_single_rank
       COMMAND test_validation_dmo_zeldovich_workflow --hierarchical-qualification)
