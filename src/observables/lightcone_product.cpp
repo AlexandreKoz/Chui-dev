@@ -39,6 +39,8 @@ constexpr std::size_t k_ray_batch = 64U;
 constexpr std::uint64_t k_segment_limit = std::uint64_t{1} << 22U;
 constexpr double k_scale_factor_match = 1.0e-10;  // relative; accepted endpoints are reproduced to rounding
 constexpr const char* k_manifest_schema = "chui_lightcone_manifest_v1";
+constexpr const char* k_summary_schema = "chui_lightcone_summary_v2";
+constexpr const char* k_summary_schema_v1 = "chui_lightcone_summary_v1";  // no map checksums
 
 // Gas of one ray segment of one snapshot, sent to the root as raw bytes.
 struct Sample {
@@ -116,6 +118,81 @@ void writeText(const fs::path& path, const std::string& text) {
 }
 
 constexpr std::array<const char*, k_planes> k_map_names{"compton_y", "tau_e", "ksz_dt_over_t", "dispersion_measure"};
+
+// The shell rows of a manifest written by this configuration.
+[[nodiscard]] std::vector<LightconeShellRecord> readManifestRows(const fs::path& path,
+                                                                 const std::string& config_hash) {
+  std::vector<LightconeShellRecord> shells;
+  std::ifstream in(path);
+  if (!in) return shells;
+  std::string line;
+  if (!std::getline(in, line) || line != std::string("schema = ") + k_manifest_schema) {
+    throw std::runtime_error("lightcone: unknown manifest schema in '" + path.string() + "'");
+  }
+  if (!std::getline(in, line) || line != "config_hash = " + config_hash) {
+    throw std::runtime_error("lightcone: '" + path.string() +
+                             "' belongs to another run configuration (use a distinct stem or directory)");
+  }
+  while (std::getline(in, line)) {
+    if (line.rfind("shell = ", 0) != 0) continue;
+    std::istringstream row(line.substr(8));
+    LightconeShellRecord shell;
+    row >> shell.step >> shell.a_begin >> shell.a_end >> shell.sha256 >> shell.file;
+    if (row.fail()) throw std::runtime_error("lightcone: malformed manifest row '" + line + "'");
+    shells.push_back(shell);
+  }
+  return shells;
+}
+
+// Whether `shells` follow each other from the emission limit up to the state at `a`.
+[[nodiscard]] bool coversUpTo(const std::vector<LightconeShellRecord>& shells, double limit, double a) {
+  if (!(a > limit) || sameScaleFactor(a, limit)) return shells.empty();
+  double reached = limit;
+  for (const LightconeShellRecord& shell : shells) {
+    if (!sameScaleFactor(shell.a_begin, reached)) return false;
+    reached = shell.a_end;
+  }
+  return !shells.empty() && sameScaleFactor(reached, a);
+}
+
+// Whether a finished lightcone still is what its summary describes. A version 1
+// summary holds no checksums, so only the presence and size of its maps count.
+[[nodiscard]] bool summaryMatchesMaps(const fs::path& directory, const std::string& stem,
+                                      const std::string& config_hash, std::size_t shells, std::uint64_t rays) {
+  const fs::path path = directory / (stem + "_lightcone_summary.txt");
+  std::ifstream in(path);
+  std::string line;
+  if (!std::getline(in, line)) return false;
+  const bool legacy = line == std::string("schema = ") + k_summary_schema_v1;
+  if (!legacy && line != std::string("schema = ") + k_summary_schema) {
+    throw std::runtime_error("lightcone: unknown summary schema in '" + path.string() + "'");
+  }
+  bool config_matches = false;
+  bool shells_match = false;
+  std::vector<std::pair<std::string, std::string>> rows;  // file, sha256
+  while (std::getline(in, line)) {
+    config_matches = config_matches || line == "config_hash = " + config_hash;
+    shells_match = shells_match || line == "shells = " + std::to_string(shells);
+    if (line.rfind("map = ", 0) != 0) continue;
+    std::istringstream row(line.substr(6));
+    std::string sha256;
+    std::string file;
+    row >> sha256 >> file;
+    rows.emplace_back(file, sha256);
+  }
+  if (!config_matches || !shells_match) return false;
+  for (const char* name : k_map_names) {
+    const std::string file = stem + "_lightcone_" + name + ".fits";
+    std::error_code error;
+    const std::uint64_t bytes = fs::file_size(directory / file, error);
+    // one to four header blocks and the data
+    if (error || bytes < 2880U + paddedDataBytes(rays) || bytes > 2880U * 4U + paddedDataBytes(rays)) return false;
+    if (legacy) continue;
+    const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& r) { return r.first == file; });
+    if (row == rows.end() || fileSha256(directory / file) != row->second) return false;
+  }
+  return true;
+}
 
 // Square tangent-plane axes shared by shell files and final maps.
 [[nodiscard]] FitsImage tangentImage(const core::LightconeConfig& lc) {
@@ -264,61 +341,53 @@ void LightconeRecorder::reconcile(std::uint64_t step, double a, core::MemoryGove
   fs::create_directories(out);
   m_shells.clear();
   m_superseded.clear();
+  m_restore.clear();
   m_complete = false;
   m_restored_step = step;
-  std::vector<LightconeShellRecord> later;
-  core::MemoryReservation read_buffer;  // one shell file at a time, for its checksum
+  const std::uint64_t pixels = m_config.extended.lightcone.pixels_per_side;
+  core::MemoryReservation read_buffer;  // one shell or map file at a time, for its checksum
   if (governor != nullptr) {
-    const std::uint64_t pixels = m_config.extended.lightcone.pixels_per_side;
     read_buffer = governor->reserve(core::MemoryClass::kDiagnostic, shellFileBytes(pixels * pixels),
                                     "observables.lightcone_reconcile");
     read_buffer.commit();
   }
-  std::ifstream in(manifestPath());
-  if (in) {
-    std::string line;
-    if (!std::getline(in, line) || line != std::string("schema = ") + k_manifest_schema) {
-      throw std::runtime_error("lightcone: unknown manifest schema in '" + manifestPath().string() + "'");
-    }
-    if (!std::getline(in, line) || line != "config_hash = " + m_config_hash) {
-      throw std::runtime_error("lightcone: '" + manifestPath().string() +
-                               "' belongs to another run configuration (use a distinct stem or directory)");
-    }
-    while (std::getline(in, line)) {
-      if (line.rfind("shell = ", 0) != 0) continue;
-      std::istringstream row(line.substr(8));
-      LightconeShellRecord shell;
-      row >> shell.step >> shell.a_begin >> shell.a_end >> shell.sha256 >> shell.file;
-      if (row.fail()) throw std::runtime_error("lightcone: malformed manifest row '" + line + "'");
-      (shell.step <= step ? m_shells : later).push_back(shell);
-    }
+  std::vector<LightconeShellRecord> later;
+  for (const LightconeShellRecord& shell : readManifestRows(manifestPath(), m_config_hash)) {
+    (shell.step <= step ? m_shells : later).push_back(shell);
   }
   const double limit = emissionLimit();
+  const std::string& stem = m_config.extended.lightcone.output_stem;
+  const bool finished = fs::exists(out / (stem + "_lightcone_summary.txt"));  // written last
+  std::string damage;  // why the recorded shells cannot be used
   double reached = limit;
   for (const LightconeShellRecord& shell : m_shells) {
     if (!sameScaleFactor(shell.a_begin, reached)) break;
-    if (fileSha256(out / shell.file) != shell.sha256) {
-      throw std::runtime_error("lightcone: shell '" + shell.file + "' does not match its recorded SHA-256");
+    if (!fs::exists(out / shell.file) || fileSha256(out / shell.file) != shell.sha256) {
+      damage = "lightcone: shell '" + shell.file + "' does not match its recorded SHA-256";
+      break;
     }
     reached = shell.a_end;
   }
-  const bool past_limit = a > limit && !sameScaleFactor(a, limit);
-  const bool contiguous = m_shells.empty() || sameScaleFactor(reached, m_shells.back().a_end);
-  if (past_limit ? (m_shells.empty() || !contiguous || !sameScaleFactor(reached, a)) : !m_shells.empty()) {
-    throw std::runtime_error("lightcone: the recorded shells do not cover the run up to the restored state (a=" +
-                             std::to_string(a) + "); resume in the output directory of the original run");
-  }
   // Nothing on disk changes here: the run may still be refused after this.
-  const std::string& stem = m_config.extended.lightcone.output_stem;
-  const bool at_end = later.empty() && !m_shells.empty() && sameScaleFactor(reached, m_a_observer);
-  if (fs::exists(out / (stem + "_lightcone_summary.txt"))) {  // written last: the lightcone is finished
+  if (!damage.empty() || !coversUpTo(m_shells, limit, a)) {
+    // An earlier resume may have set aside the shells this state needs.
+    if (finished || !recoverSetAside(step, a)) {
+      if (!damage.empty()) throw std::runtime_error(damage);
+      throw std::runtime_error("lightcone: the recorded shells do not cover the run up to the restored state (a=" +
+                               std::to_string(a) + "); resume in the output directory of the original run");
+    }
+    return;
+  }
+  const bool at_end = later.empty() && !m_shells.empty() && sameScaleFactor(m_shells.back().a_end, m_a_observer);
+  if (finished) {
     if (!at_end) {
       throw std::runtime_error("lightcone: '" + out.string() +
                                "' holds a finished lightcone that this run would replace; move it or use another "
                                "output directory or lightcone.output_stem");
     }
-    m_complete = true;
-    return;
+    m_complete = summaryMatchesMaps(out, stem, m_config_hash, m_shells.size(), pixels * pixels);
+    if (m_complete) return;
+    m_superseded.push_back(stem + "_lightcone_summary.txt");  // rebuilt from the shells
   }
   if (step == 0U && !later.empty()) {
     throw std::runtime_error("lightcone: '" + out.string() +
@@ -326,9 +395,84 @@ void LightconeRecorder::reconcile(std::uint64_t step, double a, core::MemoryGove
                              "output directory or lightcone.output_stem");
   }
   for (const LightconeShellRecord& shell : later) m_superseded.push_back(shell.file);
-  if (!at_end) {  // maps without a summary are the remains of an interrupted finalize
+  if (!at_end || finished) {  // maps without a matching summary are replaced
     for (const char* name : k_map_names) m_superseded.push_back(stem + "_lightcone_" + name + ".fits");
   }
+}
+
+// Looks through the manifests of earlier set-asides, newest first, for shells
+// that reach the restored state. Fills m_shells, m_restore and m_superseded;
+// changes nothing on disk.
+bool LightconeRecorder::recoverSetAside(std::uint64_t step, double a) {
+  const std::string& stem = m_config.extended.lightcone.output_stem;
+  const fs::path root = m_directory / (stem + "_lightcone_superseded");
+  if (!fs::is_directory(root)) return false;
+  std::vector<std::pair<fs::file_time_type, fs::path>> asides;
+  for (const auto& entry : fs::directory_iterator(root)) {
+    const fs::path manifest = entry.path() / manifestPath().filename();
+    if (fs::is_regular_file(manifest)) asides.emplace_back(fs::last_write_time(manifest), entry.path());
+  }
+  std::sort(asides.rbegin(), asides.rend());
+  const std::vector<LightconeShellRecord> live = readManifestRows(manifestPath(), m_config_hash);
+  const auto holds = [](const fs::path& path, const std::string& sha256) {
+    return fs::is_regular_file(path) && fileSha256(path) == sha256;
+  };
+  for (const auto& [time, aside] : asides) {
+    std::vector<LightconeShellRecord> chosen;
+    for (const LightconeShellRecord& shell : readManifestRows(aside / manifestPath().filename(), m_config_hash)) {
+      if (shell.step <= step) chosen.push_back(shell);
+    }
+    if (!coversUpTo(chosen, emissionLimit(), a)) continue;
+    std::vector<std::pair<fs::path, std::string>> restore;  // source, file
+    std::vector<std::string> replaced;
+    bool complete = true;
+    for (const LightconeShellRecord& shell : chosen) {
+      if (holds(m_directory / shell.file, shell.sha256)) continue;
+      // The set-aside that listed it moved only the later shells: look in all.
+      fs::path source;
+      for (const auto& other : asides) {
+        if (holds(other.second / shell.file, shell.sha256)) {
+          source = other.second / shell.file;
+          break;
+        }
+      }
+      if (source.empty()) {
+        complete = false;
+        break;
+      }
+      restore.emplace_back(source, shell.file);
+      replaced.push_back(shell.file);
+    }
+    if (!complete) continue;
+    for (const LightconeShellRecord& shell : live) {
+      if (std::none_of(chosen.begin(), chosen.end(), [&](const auto& c) { return c.file == shell.file; })) {
+        replaced.push_back(shell.file);
+      }
+    }
+    for (const char* name : k_map_names) replaced.push_back(stem + "_lightcone_" + name + ".fits");
+    m_shells = std::move(chosen);
+    m_restore = std::move(restore);
+    m_superseded = std::move(replaced);
+    return true;
+  }
+  return false;
+}
+
+// Sets aside what this run replaces, then brings back recovered shells.
+void LightconeRecorder::applyPending() {
+  setAsideSuperseded();
+  if (m_restore.empty()) return;
+  for (const auto& [source, file] : m_restore) {
+    const fs::path target = m_directory / file;
+    const fs::path partial = target.string() + ".partial";
+    fs::create_directories(target.parent_path());
+    fs::copy_file(source, partial, fs::copy_options::overwrite_existing);
+    syncPath(partial);
+    fs::rename(partial, target);
+    syncPath(target.parent_path());
+  }
+  m_restore.clear();
+  writeManifest();
 }
 
 // Moves what a resumed run replaces into its own folder; nothing is deleted.
@@ -570,7 +714,7 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
       throw std::runtime_error("lightcone: the shells would exceed lightcone.max_product_mib = " +
                                std::to_string(lc.max_product_mib) + " MiB");
     }
-    setAsideSuperseded();
+    applyPending();
     const std::string directory = lc.output_stem + "_lightcone_shells";
     fs::create_directories(m_directory / directory);
     LightconeShellRecord shell;
@@ -607,6 +751,7 @@ bool LightconeRecorder::finalize(std::uint64_t step, core::MemoryGovernor* gover
       complete = 1U;
       return;
     }
+    applyPending();
     const core::LightconeConfig& lc = m_config.extended.lightcone;
     const fs::path& out = m_directory;
     const std::size_t rays = static_cast<std::size_t>(lc.pixels_per_side) * lc.pixels_per_side;
@@ -639,13 +784,17 @@ bool LightconeRecorder::finalize(std::uint64_t step, core::MemoryGovernor* gover
       }
     }
     const std::array<const char*, k_planes> units{"dimensionless", "dimensionless", "dimensionless", "m-2"};
+    std::string map_rows;
     for (std::size_t m = 0; m < k_planes; ++m) {
       FitsImage image = tangentImage(lc);
       image.bunit = units[m];
       image.real_keys.emplace_back("OBSSCALE", m_a_observer);
       image.real_keys.emplace_back("AEMITMIN", m_shells.front().a_begin);
       image.data = std::move(maps[m]);
-      writeFitsImage((out / (lc.output_stem + "_lightcone_" + k_map_names[m] + ".fits")).string(), image);
+      const std::string file = lc.output_stem + "_lightcone_" + k_map_names[m] + ".fits";
+      writeFitsImage((out / file).string(), image);
+      syncPath(out / file);
+      map_rows += "map = " + fileSha256(out / file) + ' ' + file + '\n';
     }
     const std::array<double, 3> box = core::boxSizeCode(m_config);
     const double chi_max = m_distance->comovingDistanceM(m_shells.front().a_begin) -
@@ -654,14 +803,15 @@ bool LightconeRecorder::finalize(std::uint64_t step, core::MemoryGovernor* gover
         std::min({box[0], box[1], box[2]}) * m_units.length_si_per_code, chi_max);
     std::ostringstream summary;
     summary.precision(17);
-    summary << "schema = chui_lightcone_summary_v1\nstep = " << step << "\nconfig_hash = " << m_config_hash
+    summary << "schema = " << k_summary_schema << "\nstep = " << step << "\nconfig_hash = " << m_config_hash
             << "\nqualification = NOT_QUALIFIED\nobserver_scale_factor = " << m_a_observer
             << "\nemission_scale_factor_min = " << m_shells.front().a_begin << "\nshells = " << m_shells.size()
             << "\nchi_max_m = " << chi_max << "\nbox_size_m = " << replication.box_size_m
             << "\nreplicas_along_ray = " << replication.replicas_along_ray
             << "\nrepeated_structures = " << (replication.repeated_structures ? "true" : "false")
             << "\nmissing_mode_k_max_per_m = " << replication.missing_mode_k_max_per_m
-            << "\nreplication_strategy = " << replication.strategy << '\n';
+            << "\nreplication_strategy = " << replication.strategy << '\n'
+            << map_rows;
     writeText(out / (lc.output_stem + "_lightcone_summary.txt"), summary.str());
     complete = 1U;
   });
