@@ -376,6 +376,15 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
     runtime.binding = binding;
     m_local.push_back(std::move(runtime));
   }
+  // Temporary guard (order B10 stage 2): the level stepper does not yet carry
+  // the dual-energy entropy lane, so it refuses it instead of dropping it.
+  for (const MhdLevelPatchBinding& patch : patches) {
+    if (patch.gas != nullptr && patch.gas->hasEntropy()) {
+      throw MhdError(MhdErrorCode::kInvalidField,
+                     makeContext("mhd_level_stepper",
+                                 "the dual-energy entropy lane is not yet supported across patches"));
+    }
+  }
   m_cell_values = m_config.particle_closure_lane ? 10U : 9U;
   buildTopology(std::move(remote_patches));
   const std::size_t slots =

@@ -62,11 +62,20 @@ struct MhdNumericsPolicy {
 class MhdGasStateSoa final {
  public:
   static constexpr std::size_t k_lane_count = 6U;
+  // With the dual-energy entropy lane (contract v01): lane 6 is rho s.
+  static constexpr std::size_t k_max_lane_count = 7U;
 
   MhdGasStateSoa() = default;
-  explicit MhdGasStateSoa(std::size_t cell_count);
+  explicit MhdGasStateSoa(std::size_t cell_count, bool with_entropy = false);
   void resize(std::size_t cell_count);
   [[nodiscard]] std::size_t size() const noexcept { return m_rho.size(); }
+  [[nodiscard]] bool hasEntropy() const noexcept { return m_with_entropy; }
+  [[nodiscard]] std::size_t laneCount() const noexcept {
+    return m_with_entropy ? k_max_lane_count : k_lane_count;
+  }
+  // Empty without the entropy lane, which then allocates nothing.
+  [[nodiscard]] std::span<double> entropy() noexcept { return m_entropy.span(); }
+  [[nodiscard]] std::span<const double> entropy() const noexcept { return m_entropy.span(); }
   [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept;
 
   [[nodiscard]] std::span<double> rho() noexcept { return m_rho.span(); }
@@ -100,6 +109,8 @@ class MhdGasStateSoa final {
   MhdDoubleArray m_mz;
   MhdDoubleArray m_energy;
   MhdDoubleArray m_metal;
+  MhdDoubleArray m_entropy;
+  bool m_with_entropy = false;
 };
 
 // Numerical gas fluxes on the six patch-boundary face planes. A boundary face
@@ -111,10 +122,12 @@ struct MhdBoundaryFaceFluxes {
   std::size_t nx = 0;
   std::size_t ny = 0;
   std::size_t nz = 0;
+  // Values stored per face: the gas lane count of the patch (6, or 7 with rho s).
+  std::size_t width = k_values_per_face;
   // [axis][side]: side 0 = lower plane (face index 0), 1 = upper (index n).
   std::array<std::array<MhdDoubleArray, 2>, 3> values{};
 
-  void resize(const MhdPatchGeometry& geometry);
+  void resize(const MhdPatchGeometry& geometry, std::size_t values_per_face = k_values_per_face);
   [[nodiscard]] std::size_t faceCount(std::size_t axis) const noexcept;
   // Tangential coordinates (t1, t2) are the cyclic successors of `axis`.
   [[nodiscard]] double* at(std::size_t axis, std::size_t side, std::size_t t1,
@@ -123,6 +136,39 @@ struct MhdBoundaryFaceFluxes {
                                  std::size_t t2) const noexcept;
   [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept;
 };
+
+// Dual-energy contract v01 (mhd.dual_energy = entropy_v1): thresholds.
+struct MhdDualEnergyThresholds {
+  double eta = 1.0e-2;   // local: U_E >= eta E
+  double eta2 = 3.0e-3;  // neighbourhood: U_E >= eta2 max(E over cell and face neighbours)
+};
+
+// Every energy change the selection makes, in energy (density times volume),
+// split by the larger of the kinetic and magnetic energy of the cell.
+struct MhdDualEnergyLedger {
+  double signed_kinetic_dominated = 0.0;
+  double absolute_kinetic_dominated = 0.0;
+  double signed_magnetic_dominated = 0.0;
+  double absolute_magnetic_dominated = 0.0;
+  std::uint64_t entropy_cells = 0U;
+
+  MhdDualEnergyLedger& operator+=(const MhdDualEnergyLedger& rhs) noexcept;
+};
+
+[[nodiscard]] bool mhdUsesTotalEnergy(double thermal_from_total, double total_energy,
+                                      double neighbourhood_energy,
+                                      const MhdDualEnergyThresholds& thresholds) noexcept;
+// rho s, s = p / rho^gamma, for a thermal energy density p / (gamma - 1).
+[[nodiscard]] double mhdEntropyDensityFromThermal(double rho, double thermal, double gamma) noexcept;
+// Selection for one cell after a stage. Either resets rho s from E (E kept), or
+// rebuilds E from rho s and books the difference times `volume`. Returns false,
+// leaving both untouched, when the entropy energy is not finite and positive.
+[[nodiscard]] bool mhdApplyDualEnergyCell(double rho, double kinetic, double magnetic,
+                                          double total_energy_before, double neighbourhood_energy,
+                                          double gamma, const MhdDualEnergyThresholds& thresholds,
+                                          double volume, double& total_energy,
+                                          double& entropy_density,
+                                          MhdDualEnergyLedger& ledger) noexcept;
 
 struct MhdStageCounters {
   std::uint64_t faces_solved = 0U;

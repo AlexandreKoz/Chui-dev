@@ -165,6 +165,14 @@ class TestLevel {
 
 [[nodiscard]] inline MhdLevelDomain periodicDomain() { return MhdLevelDomain{}; }
 
+[[nodiscard]] inline MhdPatchBoundary periodicPatchBoundary() {
+  MhdPatchBoundary boundary{};
+  boundary.lower = {MhdBoundaryKind::kPeriodic, MhdBoundaryKind::kPeriodic,
+                    MhdBoundaryKind::kPeriodic};
+  boundary.upper = boundary.lower;
+  return boundary;
+}
+
 [[nodiscard]] inline MhdLevelDomain uniformDomain(MhdBoundaryKind kind) {
   MhdLevelDomain domain{};
   domain.lower = {kind, kind, kind};
