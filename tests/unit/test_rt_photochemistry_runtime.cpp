@@ -19,6 +19,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -30,6 +31,7 @@
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/chemical_network.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 
 namespace {
@@ -583,9 +585,58 @@ void testStaleCandidateIsNeverPublished() {
   }
 }
 
+// Order C5: a cell fed steadily for many recombination times must end in the
+// case B equilibrium of the joint solve: the photons absorbed per interval pay
+// for recombinations minus collisional ionizations (Hui & Gnedin 1997 case B
+// fit, printed in their appendix A; collisional rates of the chemistry
+// authority).
+void testSteadySourceReachesCaseBEquilibrium() {
+  core::SimulationState state = makeState();
+  r::RadiationRuntimeSettings s = settings(1.0);
+  s.joint_recombination = true;
+  s.config.max_subcycles = 1000000U;
+  s.config.max_retries = 16U;
+  const r::RadiationRuntime rt(s);
+  r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = 0.5;  // several recombination times per interval
+  for (std::uint32_t c = 0; c < 8U; ++c) in.sources.push_back({0U, c, 0U, 2.0});
+  r::RadiationIntervalReport rep;
+  for (std::uint64_t n = 1U; n <= 60U; ++n) {
+    in.interval_index = n;
+    rep = rt.advanceInterval(state, in);
+  }
+  const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+  const double l = s.coupling.length_cm_per_code;
+  double balance = 0.0;  // net recombinations per second in the box
+  for (std::uint32_t row = 0; row < 8U; ++row) {
+    auto n = [&](ph::ChemicalSpecies sp) {
+      return state.gas_composition.value(layout.speciesLane(static_cast<std::size_t>(sp)), row) /
+             ph::compositionGasMass(state.gas_composition, row) * state.gas_cells.density_code[row] *
+             s.coupling.density_cgs_per_code / (ph::chemicalSpeciesInfo(sp).mass_amu * ph::k_amu_g);
+    };
+    using Sp = ph::ChemicalSpecies;
+    const double t = state.gas_cells.temperature_code[row];
+    const double lambda = 2.0 * 157807.0 / t;
+    const double alpha_b = 2.753e-14 * std::pow(lambda, 1.5) * std::pow(1.0 + std::pow(lambda / 2.740, 0.407), -2.242);
+    const double ne = n(Sp::kHII) + n(Sp::kHeII) + 2.0 * n(Sp::kHeIII);
+    balance += (alpha_b * ne * n(Sp::kHII) - ph::rates::collisionalIonizationHI(t) * ne * n(Sp::kHI)) * 0.125 * l * l * l;
+    // Helium takes part of the photons too; count its net recombinations.
+    const double lambda_he = 2.0 * 285335.0 / t;
+    const double alpha_he = 1.26e-14 * std::pow(lambda_he, 0.750) + ph::rates::dielectronicHeII(t);
+    balance += (alpha_he * ne * n(Sp::kHeII) - ph::rates::collisionalIonizationHeI(t) * ne * n(Sp::kHeI)) * 0.125 * l * l * l;
+  }
+  const double rate = rep.photons_absorbed_count / (in.dt_proper_code * s.coupling.time_s_per_code);
+  CHUI_REQUIRE(rate > 0.0);
+  std::fprintf(stderr, "steady source: net recombinations %.6e /s, photons absorbed %.6e /s, T %.1f K\n", balance, rate,
+               state.gas_cells.temperature_code[0]);
+  CHUI_REQUIRE(std::abs(balance - rate) <= 0.02 * rate);
+}
+
 }  // namespace
 
 int main() {
+  testSteadySourceReachesCaseBEquilibrium();
   testStaleCandidateIsNeverPublished();
   testRowOrderIndependence();
   testFaintLightAccumulates();
