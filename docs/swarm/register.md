@@ -2,7 +2,7 @@
 
 One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
 It was not re-derived from the code, except where noted. Rows touched by pull requests merged into
-`swarm/integration` up to `01cb8f61` are updated from those pull requests and their reviews; see
+`swarm/integration` up to `74ef375b` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -36,8 +36,8 @@ All 178 rows, by column:
 | Column | yes | partial | no | refused | not mapped |
 | --- | --- | --- | --- | --- | --- |
 | Source written | 25 | 132 | 21 | - | - |
-| Reachable | 81 | 41 | 33 | 23 | - |
-| Tested | - | 82 | 44 | - | 52 |
+| Reachable | 81 | 44 | 32 | 21 | - |
+| Tested | - | 88 | 41 | - | 49 |
 
 No row is source complete, validated or performance measured.
 
@@ -45,7 +45,7 @@ No row is source complete, validated or performance measured.
 
 Each merged order against its text in `plan.md`. **DELIVERED** means the work the plan asks for is merged; it does not
 mean source complete. **PARTIAL** means part of it is missing or refused. Leftovers of both are in
-[leftovers.md](leftovers.md). Order B3 is not merged (#222) and is not counted.
+[leftovers.md](leftovers.md).
 
 | Order | Verdict | What is missing, or what shows delivery | Finished by |
 | --- | --- | --- | --- |
@@ -67,14 +67,19 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | C5 | PARTIAL | Stage 1 only (#218); photoionization is still refused | C5 stage 2 |
 | C6 | PARTIAL | Gas drag, friction timestep limit and tidal context missing (#220) | C8 |
 | D1 | PARTIAL | `EXP-A06-09` stays partial: MHD observables refused, polarized HI zero | D6, D7 |
-| D2 | PARTIAL | `EXP-A06-07` reservations, neutrino phases, CMB data open (#172, #179) | A14, A9, D6 |
-| D5 | PARTIAL | MHD and hierarchical steps refused; no HEALPix (#216) | D9 |
+| D2 | PARTIAL | `EXP-A06-07` reservations, neutrino phases, CMB data open (#172, #179) | A14, A22, D6 |
+| D5 | PARTIAL | Hierarchical steps refused; no HEALPix (#216). MHD admitted by D9 (#231) | D9 |
+| B3 | PARTIAL | Derefinement, dust, molecule and electron counts, feedback coupling and a real table untested (#222) | B9 |
+| D10 | DELIVERED | Force follows the pressure gradient at 45 degrees in both solvers (#228); CR03 contract text added with this update | D3 (leftovers) |
+| A19 | PARTIAL | No registered test on several ranks; no real deck with an unresolved supernova (#229) | A15, A11 |
+| D9 | PARTIAL | No HEALPix; hierarchical steps refused (#231) | D9, A12 |
+| A9 | PARTIAL | Refused combinations; AMR gas and admission not shown; no cross-method check (#232) | A21 |
 
 | Total | Count |
 | --- | --- |
-| Merged orders | 20 |
-| Delivered | 9 |
-| Partial | 11 |
+| Merged orders | 25 |
+| Delivered | 10 |
+| Partial | 15 |
 | Requirements source complete (of 178) | 0 |
 
 ## Source-complete conditions
@@ -82,8 +87,9 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 The five conditions of `plan.md`, one column each, for every requirement row a merged pull request worked on. `met`
 means there is evidence. Anything else is **not met**, and the cell says why. "not shown" means no merged pull request
 or review shows it. "part" means the test or the review covers only part of the requirement; each review accepted its
-pull request, not the whole requirement. Tests passed in the full run at `6f2d9b07` (539 of 539). The tests from #218
-passed on its branch and have not had a full run on `swarm/integration`. Rows no merged pull request touched meet
+pull request, not the whole requirement. Older tests passed in the full
+run at `6f2d9b07` (539 of 539). Tests added or changed by #218, #222, #223, #228, #229, #231 and #233 are **pending**
+the full run at `bdcae9ee`; those of #232 are not covered by it. "pending" counts as not met. Rows no merged pull request touched meet
 none of the five on record.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete |
@@ -97,7 +103,7 @@ none of the five on record.
 | `BAR-A01` | partial | whole row not shown | not shown | part | part | `integration_amr_regrid_kick_gas_mpi_np4`, `unit_amr_production_regrid` | #177, #205, #219 | no |
 | `BAR-A02` | met | AMR hydro only; whole row not shown | not shown | part | part | `integration_comoving_amr_reflux_conserve_mpi_np4`, `integration_amr_subcycling_periodic_mpi_np4` | #193, #197, #201 | no |
 | `BAR-A04` | met | whole row not shown | not shown | part | part | `integration_amr_predictive_empty_rank_mpi_np4` | #201 | no |
-| `BAR-G01` | met | particle copies stale inside a step | not shown | part | part | `integration_gas_particle_mirror_mpi_np4`, `unit_pm_solver` | #195, #202, #223 | no |
+| `BAR-G01` | met | particle copies stale inside a step | not shown | pending | part | `integration_gas_particle_mirror_mpi_np4`, `unit_pm_solver` | #195, #202, #223 | no |
 | `BAR-T01` | partial | stale_within_cadence retry refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_hydro_mpi_np4` | #187, #202 | no |
 | `MHD-C20-01` | met | met | no admission recorded for the commit protocol | met | met | `integration_mhd_output_set_mpi_np4` | #171 | no |
 | `MHD-C20-02` | met | met | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no |
@@ -107,7 +113,7 @@ none of the five on record.
 | `MHD-F1` | partial | mixed refine/coarsen untested; false current at patch edges | not shown | part | part | `unit_mhd_composite_prolongation` | #191, #200 | no |
 | `MHD-F2` | met | coarse-fine EMF authority open | not shown | part | part | `unit_mhd_tiled_edge_consistency` | #189 | no |
 | `MHD-F3` | met | gravity and cooling work terms open | not shown | part | part | `unit_mhd_boundary_energy_budget`, `unit_mhd_expanding_energy_budget` | #189, #192 | no |
-| `MHD-F8` | partial | retry with composition not tested; stale_within_cadence refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_mhd_mpi_np4` | #187 | no |
+| `MHD-F8` | partial | stale_within_cadence refused | rollback refusal untested | pending | part | `integration_global_step_gas_retry_mhd_mpi_np4`, `integration_mhd_composition_chemistry_hybrid_mpi_np4` | #187, #222 | no |
 | `MHD-MP02` | met | open-boundary 16^3 non-ideal untested | met | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208 | no |
 | `MHD-MP03` | met | label overflow and long regrid run untested | counted labels only | part | part | `integration_global_step_gas_retry_mhd_mpi_np4` | #213 | no |
 | `MHD-MP05` | met | not measured beyond the tiled cases | met | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no |
@@ -120,7 +126,7 @@ none of the five on record.
 | `RBA-K10` | met | no restart or split-gas test of a refined support | not shown | part | met | `unit_rt_bh_agn_pass03`, `integration_bh_engine_interval` | #185 | no |
 | `RBA-K11` | met | grey row-order path untested | not shown | part | part | `unit_rt_photochemistry_runtime`, `unit_rmhd_integration` | #194, #199 | no |
 | `RBA-K12` | partial | no RMHD deck runs | not shown | part | part | `unit_rt_bh_agn_pass02` | #182 | no |
-| `RBA-K13` | refused | stage 2 missing; joint solve untested on several ranks | stage lanes admitted | part | part | `unit_rt_photochemistry_runtime` | #175, #184, #218 | no |
+| `RBA-K13` | refused | stage 2 missing; joint solve untested on several ranks | stage lanes admitted | pending | part | `unit_rt_photochemistry_runtime` | #175, #184, #218 | no |
 | `RBA-K18` | met | whole row not shown | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #185, #194 | no |
 | `RBA-K20` | partial | whole row not shown | EXP-I04 open | part | part | `unit_memory_governor_best_effort` | #210 | no |
 | `RBA-K22` | met | no populated black hole restart round trip in #174 | not shown | part | part | `integration_bh_engine_interval` | #174 | no |
@@ -130,14 +136,20 @@ none of the five on record.
 | `EXP-S01` | met | consumer proof for cosmic rays missing | not shown | part | part | `unit_thermochemistry_backends` | #172, #179 | no |
 | `EXP-S02` | partial | CMB data and constants missing | not shown | part | part | `unit_spectral_data` | #172, #179 | no |
 | `EXP-S03-a` | met | MPI and output shown; restart and AMR output not shown | collision table not reserved | met | part | `integration_distributed_rays_mpi_np4` | #173, #183, #190 | no |
-| `EXP-S03-b` | partial | MHD and hierarchical steps refused | met | part | part | `integration_lightcone_mpi_np4` | #216 | no |
+| `EXP-S03-b` | hierarchical steps refused | MHD with AMR regrid not run through the workflow | met | pending | part | `integration_lightcone_mpi_np4` | #216, #231 | no |
 | `EXP-N01` | met | CLASS comparison not run | not shown | no test added by a merged PR | part | `unit_cosmological_background` (not changed by #172) | #172 | no |
 | `EXP-N02` | partial | phase sampling open | not shown | part | part | `unit_spectral_data` | #172 | no |
 | `EXP-N03` | met | zoom refused; refined MHD untested; CLASS gate not run | not shown | part | part | `unit_neutrino_methods`, `integration_reference_workflow_distributed_treepm_mpi_two_rank` | #221 | no |
 | `EXP-N05-a` | partial | transfer_ratio spectra untested | not shown | part | part | `unit_neutrino_methods` | #221 | no |
-| `EXP-R01` | partial | stage 2 missing | stage lanes admitted | part | part | `unit_rt_photochemistry_runtime` | #218 | no |
+| `EXP-R01` | partial | stage 2 missing | stage lanes admitted | pending | part | `unit_rt_photochemistry_runtime` | #218 | no |
 | `EXP-R02-a` | refused | photoionization refused at startup | not shown | part | part | `unit_rt_photochemistry_runtime` | #175, #181, #184 | no |
 | `EXP-I05` | partial | not every shipped deck runs | not shown | part | part | `integration_config_examples`, `python_monofonic_ics` | #180, #198, #204 | no |
+| `MHD-21B` | met | derefinement not tested | equilibrium closure's own data and solver copy not counted | pending | part | `integration_mhd_composition_chemistry_lifecycle_mpi_np4`, `unit_equilibrium_particle_closure` | #222 | no |
+| `BAR-F01` | not shown | no registered test on several ranks | per-source scratch not admitted | pending | part | `unit_stellar_population_feedback` | #229 | no |
+| `EXP-N04` | met | no run with AMR gas; no rejected step with gas | not shown for every new buffer | pending | part | `integration_initial_condition_manifest_runtime`, `integration_neutrino_particles_runtime_mpi_np4` | #232 | no |
+| `EXP-N05-b` | met | no run with AMR gas | not shown for every new buffer | pending | part | `integration_neutrino_particles_runtime_mpi_np4`, `unit_neutrino_methods` | #232 | no |
+| `EXP-CR03` | refused at startup | no lifecycle | 24 B per cell outside admission | pending | part | `unit_cosmic_ray_transport` | #228 | no |
+| `EXP-CR04-b` | refused at startup | no lifecycle | not shown | pending | part | `unit_cosmic_ray_transport` | #228 | no |
 
 ## Closed by PR #169 (`2d3f359`)
 
@@ -161,7 +173,7 @@ From `bar_baryonic_audit_20261223.md` section 3. The plan places orders by findi
 | `BAR-I02` | Subgrid turbulence | A11 | yes | yes | not mapped | no | no |
 | `BAR-S01` | Star formation (`B01`, `B02`) | A1, A2, A11 | yes | yes | partial | no | no |
 | `BAR-S02` | Stellar populations (yield tables) | A7, A11 | partial | yes | not mapped | no | no |
-| `BAR-F01` | Supernovae (`B01`, `B02`) | A2, A11 | yes | yes | not mapped | no | no |
+| `BAR-F01` | Supernovae (`B01`, `B02`) | A2, A11 | yes | yes | partial | no | no |
 | `BAR-F02` | Winds and pre-supernova (wind table) | A11 | partial | yes | not mapped | no | no |
 | `BAR-D01` | Elements, dust and diffusion | A3, A7 | partial | yes | partial | no | no |
 | `BAR-A01` | Automatic AMR (`B01`) | A1 | yes | partial | partial | no | no |
@@ -187,7 +199,7 @@ Residual defects and passes from `mhd_completion_audit_20261223.md`.
 | `MHD-C20-03` | Derefinement (PR #169) and gas-step rollback | A1, A2 | partial | partial | partial | no | no |
 | `MHD-C20-04` | Verify magnetic output on readback | B2 | yes | yes | partial | no | no |
 | `MHD-21A` | Tiled execution within 512 B per cell | B1 | partial | partial | partial | no | no |
-| `MHD-21B` | Composition chemistry on the real pipeline | B3 | partial | refused | no | no | no |
+| `MHD-21B` | Composition chemistry on the real pipeline | B3 | partial | partial | partial | no | no |
 | `MHD-F1` | Anisotropic constrained transfer | B4 | partial | partial | partial | no | no |
 | `MHD-F2` | Edge EMF and Riemann consistency | B5 | partial | yes | partial | no | no |
 | `MHD-F3` | Non-ideal energy closure | B5 | partial | yes | partial | no | no |
@@ -333,9 +345,9 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 | `EXP-N01` | P0 Per-eigenstate neutrino background | D2 | yes | yes | partial | no | no |
 | `EXP-N02` | P0 Species initial conditions | D2 | partial | partial | partial | no | no |
 | `EXP-N03` | P0 Neutrino PM response | A8 | partial | yes | partial | no | no |
-| `EXP-N04` | P1 Neutrino particles | A9 | partial | refused | no | no | no |
+| `EXP-N04` | P1 Neutrino particles | A9 | partial | partial | partial | no | no |
 | `EXP-N05-a` | P0 Species power spectra | A8 | partial | partial | partial | no | no |
-| `EXP-N05-b` | P1 Particle diagnostics | A9 | partial | no | not mapped | no | no |
+| `EXP-N05-b` | P1 Particle diagnostics | A9 | partial | partial | partial | no | no |
 | `EXP-R01` | P0 M1 with H and He coupling | C5 | partial | partial | partial | no | no |
 | `EXP-R02-a` | P0 Ionizing photon accounting | C5 | partial | refused | partial | no | no |
 | `EXP-R02-b` | P1 FUV to hard X-ray providers | C9 | no | no | no | no | no |
@@ -345,9 +357,9 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 | `EXP-CR01` | P0 Grey cosmic-ray state | D3 | partial | refused | no | no | no |
 | `EXP-CR02-a` | P0 Field-aligned transport | D3 | partial | refused | no | no | no |
 | `EXP-CR02-b` | P1 Anisotropic diffusion solver | D4 | partial | refused | no | no | no |
-| `EXP-CR03` | P1 Two-moment runtime | D4 | partial | refused | no | no | no |
+| `EXP-CR03` | P1 Two-moment runtime | D4 | partial | refused | partial | no | no |
 | `EXP-CR04-a` | P0 Spectral momentum transport | D4 | partial | no | not mapped | no | no |
-| `EXP-CR04-b` | P1 Spectral two-moment lifecycle | D4 | partial | no | not mapped | no | no |
+| `EXP-CR04-b` | P1 Spectral two-moment lifecycle | D4 | partial | no | partial | no | no |
 | `EXP-CR05-a` | P0 SN, AGN and shock sources | D3 | partial | refused | no | no | no |
 | `EXP-CR05-b` | P1 Secondaries and gamma rays | D4 | partial | refused | no | no | no |
 | `EXP-CR06` | P1 Electron spectrum ageing | D4 | partial | no | not mapped | no | no |
@@ -381,7 +393,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `01cb8f61`. #196, #206 and #224 are this register's own updates. "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `74ef375b`. #196, #206, #224 and #225 are this register's own updates. "Accepted" is the verdict of a separate review thread on
 the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 For the later pull requests, most are recorded only in their descriptions and in this table.
 A row not listed here was not changed. No row is source complete.
@@ -431,6 +443,13 @@ A row not listed here was not changed. No row is source complete.
 | #211 | none | accepted | `BAR-C01` | Tighter ionized-hydrogen tolerance (owner's choice) ends the large divergence with stellar evolution. Some hot long-step cells still run out of substeps |
 | #223 | none | accepted | `BAR-G01` | A rank without mesh planes no longer aborts a TreePM solve |
 | #218 | C5 stage 1 | accepted | `RBA-K13`, `EXP-R01` | H and He chemistry, gas energy and photons are solved together. Production runs are unchanged and still refused; not tested on several ranks |
+| #222 | B3 | accepted | `MHD-21B` | Table, adaptive and equilibrium chemistry with MHD on several ranks. Open: derefinement, dust and molecule counts, real table |
+| #226, #227, #230 | none | accepted | none | Documents: audit fix orders, the plan to 3 January, the A16 deck choice |
+| #228 | D10 | accepted | `EXP-CR03`, `CR04-b` | Cosmic ray gas force at oblique fields. Still refused at startup |
+| #229 | A19 | accepted | `BAR-F01` | Unresolved supernovae use the final momentum and radiate the leftover energy |
+| #231 | D9 | accepted | `EXP-S03-b` | Lightcone with MHD, set-aside shells recovered, map checksums. No HEALPix |
+| #232 | A9 | accepted as partial | `EXP-N04`, `N05-b` | Particle and delta-f neutrinos from a parameter file, with refused combinations. First review rejected a weight error, fixed |
+| #233 | none | accepted | none | Cloud setup installs `pybind11[global]` when only `pybind11` is present |
 
 ### Full suite evidence
 
@@ -448,5 +467,6 @@ A row not listed here was not changed. No row is source complete.
 | `067e20ec` | #213, #214 | 536 passed, 0 failed |
 | `a8240915` (local trial merge, not on the branch) | #219, #217, #216, #215, #211 on `067e20ec`; without #220 and #221 | 539 passed, 0 failed |
 | `6f2d9b07` | #216, #221, #220, #219, #217, #215, #211 | 539 passed, 0 failed |
+| `bdcae9ee` | #218, #222, #223, #228, #229, #231, #233 | **pending**: run in progress |
 
-No full run on `swarm/integration` covers #223 or #218 yet.
+No full run covers #232 yet.

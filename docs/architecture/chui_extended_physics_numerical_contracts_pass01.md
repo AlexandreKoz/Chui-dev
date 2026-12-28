@@ -364,10 +364,16 @@ crossing-beam M1 vs VET comparison, MPI/regrid RT, RT–MHD coupling.
   `κ_n = b_a²κ_∥ + (1−b_a²)κ_⊥` (approximation for oblique fields: the full tensor coupling of the face
   normal and transverse flux components is reduced to κ_n; recorded), donor-cell enthalpy flux, CR02 limited
   diffusive flux; gas impulse = time integral of `f_gas = (1/3)K⁻¹(F − F_eq)` using the exact exponential
-  average of F, energy `(u+v_st)·impulse` split between adjacent cells. Stiff limit = CR02 stencil
+  average of F (the force is superseded by the D10 paragraph below), energy `(u+v_st)·impulse` split between adjacent cells. Stiff limit = CR02 stencil
   (spatially asymptotic preserving); `Δt ≤ cfl/Σ c_r/Δx`. Periodic/reflecting only; positivity refusal.
   Not a copy of photon M1 (isotropic CR pressure, no M1 closure). Leads for later comparison: Jiang & Oh
   2018, Thomas & Pfrommer 2019 (**recalled leads**, formulations not transcribed).
+* **Gas force at oblique fields (D10, owner's choice 2026-12-28).** A face holds only the normal flux, so
+  `(F − F_eq)_a / (3 κ_n)` is not the force. Each face takes
+  `f_a = b_a (b·H)/(3 κ_∥) − [∂_a P − b_a (b·∇P)]`, `H = F − F_eq` (substep average): flux-based along the field, full
+  pressure gradient across it, with central transverse differences and the four-face mean for the transverse
+  components of `H`. On a one-cell axis `H` is the relaxed diffusive flux. `κ_∥ = 0` gives `−∇P`; weak-field faces use
+  `H_a/(3 κ_iso)`. The energy exchange is `(u + v_st)` times this impulse.
 * **CR04 spectra (recalled leads: Girichidis et al. 2020; Miniati 2001).** p̃ = p/(mc) bins; fixed-bin
   reference (number only, f constant per bin) and piecewise power law (number + energy conserved,
   slope by bisection on the monotone ⟨T⟩(q), bound slopes counted). Momentum-space fluxes

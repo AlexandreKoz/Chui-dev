@@ -1,8 +1,8 @@
 # Leftovers from merged pull requests
 
 Built on 28 December 2026 from the bodies and reviews of every pull request merged into `swarm/integration` up to
-`01cb8f61` (#224). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
-`B9`, `B10`, `D9`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
+`74ef375b` (#233). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
+`B9`, `B10`, `D9`, `A21`, `A22`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
 
 "Data" marks an item that also waits for a table or reference that is not in the repository. "Choice" marks one that
 also waits for the owner's physics choice.
@@ -34,6 +34,7 @@ source files reverted the mixed case stops again with the same message.
 | Generated-IC hybrid chemistry deck stops with "gas mass exceeds the element+dust mass"; cause unknown | #173 | A15 |
 | AGN refinement reservation omits the all-gather receive buffer | #185 review | A14 |
 | A rank with particles and no gas builds the particle ID map with no reservation | #195 review | A14 |
+| The equilibrium closure's own data and solver copy are not counted by the governor | #222 review | A14 |
 | `EXP-I04`: radiation exchange and observables tables are not admitted | #210, #217 | A14 |
 | The non-MHD AMR donor ID list is uncapped | #208 | A14 |
 | Checkpoint manifest metadata is not reserved | #208 | A14 |
@@ -58,11 +59,17 @@ source files reverted the mixed case stops again with the same message.
 | No registered test runs `transfer_ratio` with species spectra | #221 | A17 |
 | `stale_within_cadence` with moving particles rejects the neutrino run; not investigated | #221 | A17 |
 | `d_ncdm[i]` column order cannot be verified against `ncdm_masses_ev` | #221 | A17 |
-| Neutrino phase sampling of the initial conditions (`EXP-N02`). Choice | #172, #221 | A9 |
-| A retried MHD step was never tested with composition. #222 (open) adds such tests | #187 | B3 |
-| Derefinement with composition on several ranks is untested | #222 (open) | B9 |
-| Dust, molecules and electron particle counts under MHD; feedback coupling | #222 (open) | B9 |
-| No real MHD coefficient table. Data | #222 (open) | B9 |
+| Neutrino phase sampling of the initial conditions (`EXP-N02`). Choice | #172, #221, #232 | A22 |
+| Particle and delta-f neutrinos are refused with zoom, isolated boundaries, hierarchical steps, MHD, GPU or generated initial conditions (refusal) | #232 | A21 |
+| No neutrino particle run with AMR gas or a rejected step with gas; admission of every new buffer not shown | #232 | A21 |
+| No comparison of particle, delta-f and linear response; free streaming not checked through a run | #232 | A21 |
+| Real neutrino initial conditions and reference comparisons not run. Data; CUDA not run | #232 | A21 |
+| The delta-f event list grows with the number of steps | #232 review | A21 |
+| Derefinement with composition on several ranks is untested | #222 | B9 |
+| Dust, molecules and electron particle counts under MHD; feedback coupling | #222 | B9 |
+| No real MHD coefficient table. Data | #222 | B9 |
+| Face fluxes differ by round-off after restart with refinement and rebalance (cause unknown); rank comparison of fluxes uses sums only | #222 | B9 |
+| The equilibrium closure is a single-threaded root solve per cell and is slow | #222 | B9 |
 | Open-boundary 16^3 non-ideal admission, and wall and multi-patch tiling, have no committed test | #178 | B9 |
 | MHD composition path not run with z-fastest rows or open boundaries | #200, #203 | B9 |
 | Mixed refine and coarsen of magnetic fields is untested | #191 | B10 |
@@ -70,6 +77,8 @@ source files reverted the mixed case stops again with the same message.
 | Gravity and cooling work terms of the MHD energy budget; expansion work is not exported | #189, #192 | B10 |
 | Coarse-fine EMF authority | #189 | B10 |
 | `cube_mhd_ref_v01` stops with `MHD_NONPOSITIVE_STATE`. Choice: the dual-energy contract in draft #212 | #198, #204 | B10 |
+| `integration_mhd_output_set_mpi_np4` failed once in a combined-tree run; cause not found | #232 review | A15 |
+| No registered test runs mechanical feedback on several ranks, including retry and restart | #229 | A15 |
 | `MHD-N06` manufactured solution needs a forcing interface | #192 | B7 |
 | The MHD communication budget counts a fixed label list; governor label-pool overflow is untested | #213 | B7 |
 | Recombination light and the representation term are not independently checked; a mismatch under the round-off floor is not detected | #181 | C5 |
@@ -94,22 +103,25 @@ source files reverted the mixed case stops again with the same message.
 | MHD observables are refused (refusal); Ly-alpha coupling fixed at zero | #173 | D6 |
 | Polarized HI is zero; `traceStraightRay` and `traceOwnedRay` differ for rays lying in a face | #173, #183 | D7 |
 | OSKAR itself was never run on the export | #183 | D8 |
-| Lightcone with MHD and with hierarchical steps is refused (refusal); no HEALPix | #216 | D9 |
+| Lightcone with hierarchical steps is refused (refusal): D9 excludes it and the A12 order does not mention it. A12 is proposed to finish it; its scope is the owner's choice | #216, #231 | A12 (proposed) |
+| MHD lightcone with AMR regrid not run through the workflow | #231 review | D9 |
 | The lightcone refuses every thermochemistry backend except `fixed_hybrid` and `fixed_detailed` (refusal) | #216 | D9 |
-| Lightcone with hierarchical steps stays refused: D9 excludes it and the A12 order does not mention it. A12 is proposed to finish it; its scope is the owner's choice | #231 | A12 (proposed) |
-| Resume from an older lightcone checkpoint needs a manual copy; a finished summary is not checked against its maps | #216 review | D9 |
 | Cosmic-ray electron losses take the CMB energy density with no runtime caller | #179 | D3 |
+| Cosmic ray force: 7.1% error with reflecting walls at 32 cells; 24 B per cell outside admission | #228 review | D3 |
+| Cosmic ray force: spurious sideways part next to a zero-field region when the weak-field coefficient is large. #234 (open) fixes it | #228 review | D3 |
+| No baryonic test deck shows an unresolved supernova receiving the final momentum and no heat from a `.param.txt` run | #229 | A11 |
+| New public fields of mechanical feedback have no documentation; one code comment states the wrong tested density range | #229 review | Lead |
 | CMB primary data and atomic constants. Data | #172 | D6 |
 | RMHD decks need 3D initial conditions with a seed; zoom RMHD initial conditions are missing | #180 | Lead |
 | Zoom and isolated initial conditions; final cube decks need the SSP yield table. Data | #198, #204 | Lead |
 | One `asan-debug` test runs past the 1800 s limit under ctest | #170 | Lead |
-| Documentation and ledger text from #220, #221 and other merged PRs is not yet added; #222 and `swarm/a9` change those files | #216, #220, #221 | Lead |
+| `docs/configuration.md` text from #220, #222 and #231 waits for A13; the `docs/output_schema.md` paragraph for lightcone summary version 2 (#231) is not added | #220, #222, #231 | Lead |
 | `python-debug` change #176 was never independently reviewed | #176 | Lead |
 
 ## Physics audit findings (not leftovers of a merged pull request)
 
 From the [CHUI physics correctness audit](https://claude.ai/artifact/FyRjYNYeP94nqFCn1Zmo5y) at `6f2d9b07`. Kept
-separate because they were not listed by any merged pull request. Their plans are approved; none is issued.
+separate because they were not listed by any merged pull request. Their plans are approved. `D10` and `A19` are merged (#228, #229).
 
 | # | Finding | Order |
 | --- | --- | --- |
