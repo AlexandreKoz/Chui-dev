@@ -62,6 +62,10 @@ struct RadiationRuntimeSettings {
   bool joint_recombination = false;
   // Joint mode: T_CMB(z=0) for Compton exchange in cosmological runs, 0 off.
   double compton_t_cmb0_k = 0.0;
+  // Test hook, 0 in production: advanceInterval rejects this many substep
+  // attempts after their solves have run, as if a local solve had not
+  // converged, so the retry path can be tested.
+  std::uint32_t test_rejected_substeps = 0U;
 };
 
 // Pass 04 v03 (M01/M02) live allocation formula of

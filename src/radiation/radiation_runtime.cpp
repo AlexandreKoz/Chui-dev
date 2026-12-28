@@ -1205,6 +1205,7 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
                      [&] { return solveLocal(ustar, gas_stage, h, a1) && solver.admissible(ustar, bad); });
       }
     }
+    if (static_cast<std::uint32_t>(report.retries) < m_settings.test_rejected_substeps) ok = false;
     if (!ok) {
       if (retries_left == 0U) {
         std::ostringstream msg;

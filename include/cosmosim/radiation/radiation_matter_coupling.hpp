@@ -138,6 +138,9 @@ struct PhotochemistryCell {
   // recombination cooling: excitation, recombination, free-free and, when
   // compton_t_cmb0_k > 0, Compton exchange with the CMB. The recombined
   // ionization energy leaves as recombination_emission_erg_cm3.
+  // Converged: each species equation's defect <= relative_tolerance x (sum of
+  // the absorbers), and never below 64 machine epsilons of that equation's own
+  // terms (stiff cells).
   bool joint_recombination = false;
   double hydrogen_total_cm3 = 0.0;           // HI + HII
   double helium_total_cm3 = 0.0;             // HeI + HeII + HeIII

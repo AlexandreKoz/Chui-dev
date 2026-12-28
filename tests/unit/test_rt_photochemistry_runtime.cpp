@@ -20,6 +20,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -300,20 +301,118 @@ void testJointRecombinationRetry() {
   r::RadiationRuntimeSettings s = settings(1.0);
   s.joint_recombination = true;
   s.config.max_retries = 16U;
-  // The joint solve no longer struggles with this source at the usual
-  // tolerance, so ask for round-off accuracy: the stiffest substeps then miss
-  // it and are retried with half the step.
-  s.coupling.relative_tolerance = 1.0e-16;
+  // Reject two attempts after their solves have written the stage copies and
+  // the tallies: anything left behind would break the ledgers below.
+  s.test_rejected_substeps = 2U;
   const r::RadiationRuntime rt(s);
   r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
   r::RadiationIntervalInputs in;
   in.dt_proper_code = 0.5;
   for (std::uint32_t g = 0; g < s.spectrum.groupCount(); ++g) in.sources.push_back({0U, 3U, g, 5.0e4});
   const r::RadiationIntervalReport rep = rt.advanceInterval(state, in);
-  CHUI_REQUIRE(rep.retries > 0U);
+  CHUI_REQUIRE(rep.retries == 2U);
   CHUI_REQUIRE(rep.photon_event_residual <= 1.0e-9);
   checkStoichiometry(rep);
   checkEnergy(rep, s);
+}
+
+// Runtime intervals the joint solve used to abort: retries exhausted, species
+// outside their totals, a negative transfer, and ignition by collisions.
+void testJointStiffIntervals() {
+  struct Case {
+    double temperature_k, x_hii, source, dt;
+  };
+  for (const Case c : {Case{3.1446e4, 3.4910e-5, 6.0079e-1, 3.6611e-2}, Case{3.5534e2, 2.9043e-2, 1.5615e-3, 1.3247},
+                       Case{1.9628e2, 9.9746e-1, 2.7269e-4, 4.6989e-3}, Case{7.8841e4, 0.0, 6.4494e-2, 7.0722e-2}}) {
+    core::SimulationState state = makeState();
+    const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+    auto lane = [&](ph::ChemicalSpecies sp) { return layout.speciesLane(static_cast<std::size_t>(sp)); };
+    for (std::uint32_t row = 0; row < 8U; ++row) {
+      const double h = state.gas_composition.value(lane(ph::ChemicalSpecies::kHI), row);
+      const double he = state.gas_composition.value(lane(ph::ChemicalSpecies::kHeI), row);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHI), row, (1.0 - c.x_hii) * h);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHII), row, c.x_hii * h);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeI), row, (1.0 - c.x_hii) * he);
+      state.gas_composition.setValue(lane(ph::ChemicalSpecies::kHeII), row, c.x_hii * he);
+      state.gas_cells.internal_energy_code[row] = c.temperature_k / 1.0e4;
+    }
+    r::RadiationRuntimeSettings s = settings(1.0);
+    s.joint_recombination = true;
+    s.config.max_retries = 16U;
+    s.config.max_subcycles = 100000U;
+    s.coupling.relative_tolerance = 1.0e-10;
+    const r::RadiationRuntime rt(s);
+    r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
+    r::RadiationIntervalInputs in;
+    in.dt_proper_code = c.dt;
+    for (std::uint32_t g = 0; g < s.spectrum.groupCount(); ++g) in.sources.push_back({0U, 3U, g, c.source});
+    for (int n = 1; n <= 5; ++n) {
+      in.interval_index = n;
+      const r::RadiationIntervalReport rep = rt.advanceInterval(state, in);
+      CHUI_REQUIRE(rep.photon_event_residual <= 1.0e-9);
+      CHUI_REQUIRE(rep.photo_species_residual <= 1.0e-9);
+    }
+  }
+}
+
+// Single cells over wide ranges of density, ionization, temperature, photon
+// number and stage length: every one converges at the full stage length, with
+// species inside the H and He totals.
+void testJointSolveManyCells() {
+  const r::RadiationRuntimeSettings s = settings(1.0);
+  r::SpectralShape shape;
+  shape.kind = r::SpectralShapeKind::kBlackbody;
+  shape.blackbody_temperature_k = 1.0e5;
+  const auto sp = r::buildRadiationSpectralDefinition("ionizing3", 100.0, shape);
+  r::RadiationCouplingConstants k = s.coupling;
+  k.c_code = k.c_hat_code = 2.99792458e10;
+  k.length_cm_per_code = 1.0;
+  k.time_s_per_code = 1.0;
+  k.energy_density_cgs_per_code = 1.0e-12;
+  k.density_cgs_per_code = 1.0;
+  k.relative_tolerance = 1.0e-10;
+  k.max_iterations = 64U;
+  std::mt19937_64 rng(12345);
+  auto uniform = [&]() { return static_cast<double>(rng() >> 11U) * 0x1.0p-53; };
+  auto decade = [&](double lo, double hi) { return std::pow(10.0, lo + (hi - lo) * uniform()); };
+  auto fraction = [&]() {
+    const double v = uniform();
+    if (v < 0.1) return 0.0;
+    if (v < 0.2) return 1.0;
+    return v < 0.6 ? decade(-8.0, 0.0) : 1.0 - decade(-8.0, 0.0);
+  };
+  for (int it = 0; it < 4000; ++it) {
+    const double n_h = decade(-6.0, 2.0);
+    const double n_he = 0.08 * n_h;
+    const double x_hii = fraction();
+    const double y_heii = fraction();
+    const double y_heiii = uniform() * (1.0 - y_heii);
+    const double temperature = decade(2.0, 5.0);
+    const double photons = uniform() < 0.2 ? 0.0 : decade(-10.0, -2.0);
+    const double dt = decade(9.0, 14.0);
+    r::PhotochemistryCell cell;
+    cell.joint_recombination = true;
+    cell.density_code = n_h * 1.67e-24 / 0.76;
+    cell.hydrogen_total_cm3 = n_h;
+    cell.helium_total_cm3 = n_he;
+    cell.absorber_cm3 = {n_h * (1.0 - x_hii), n_he * (1.0 - y_heii - y_heiii), n_he * y_heii};
+    const double n_e = n_h - cell.absorber_cm3[0] + cell.absorber_cm3[2] + 2.0 * n_he * y_heiii;
+    cell.thermal_energy_erg_cm3 = 1.5 * 1.380649e-16 * temperature * (n_h + n_he + n_e);
+    std::vector<double> e(sp.groupCount());
+    std::vector<std::array<double, 3>> g(sp.groupCount(), {0.0, 0.0, 0.0});
+    std::vector<double> scratch(2U * sp.groupCount());
+    for (std::size_t q = 0; q < e.size(); ++q) {
+      e[q] = photons * sp.groups[q].mean_photon_energy_ev * 1.602176634e-12 / k.energy_density_cgs_per_code;
+    }
+    const r::PhotochemistryResult res = r::solvePhotochemistryImplicit(cell, sp, e, g, dt, k, scratch);
+    CHUI_REQUIRE(res.converged);
+    CHUI_REQUIRE(cell.absorber_cm3[0] >= 0.0 && cell.absorber_cm3[1] >= 0.0 && cell.absorber_cm3[2] >= 0.0);
+    CHUI_REQUIRE(cell.absorber_cm3[0] <= n_h * (1.0 + 1.0e-12));
+    CHUI_REQUIRE(cell.absorber_cm3[1] + cell.absorber_cm3[2] <= n_he * (1.0 + 1.0e-12));
+    for (std::size_t a = 0; a < 3; ++a) {
+      CHUI_REQUIRE(res.recombinations_cm3[a] >= 0.0 && res.collisions_cm3[a] >= 0.0);
+    }
+  }
 }
 
 // Rounding in the radiation lanes must not add up over many substeps: in highly
@@ -656,6 +755,8 @@ int main() {
   testJointRecombinationLedger();
   testPhotochemistryEnergyClosure();
   testJointRecombinationRetry();
+  testJointStiffIntervals();
+  testJointSolveManyCells();
   testEnergyClosureOverManySubsteps();
   testCoupledIntervalsAndChronology(1.0);
   testCoupledIntervalsAndChronology(0.1);
