@@ -6,21 +6,34 @@
 // NOT RUN in pass 01 (source-only campaign).
 #include "../support/test_require.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "../../src/core/internal/sha256.hpp"
+#include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/constants.hpp"
+#include "cosmosim/gravity/pm_solver.hpp"
+#include "cosmosim/io/restart_checkpoint.hpp"
+#include "cosmosim/workflows/reference_workflow.hpp"
 #include "cosmosim/core/cosmology.hpp"
 #include "cosmosim/neutrinos/neutrino_linear_response.hpp"
 #include "cosmosim/neutrinos/neutrino_particles.hpp"
 #include "cosmosim/neutrinos/species_power_spectrum.hpp"
 #include "cosmosim/spectral/boltzmann_tables.hpp"
+#if COSMOSIM_ENABLE_MPI
+#include <mpi.h>
+#endif
 
 namespace c = cosmosim::core;
 namespace k = cosmosim::core::constants;
@@ -78,6 +91,42 @@ s::BoltzmannTransferSet syntheticSet(const c::LambdaCdmBackground& bg, double z_
   req.path = "late";
   req.declared_redshift = z_late;
   auto e1 = s::parseBoltzmannTransferEpoch(epochText(z_late, delta_ratio, theta_ratio_class), req, bg);
+  return s::BoltzmannTransferSet({e0, e1});
+}
+
+// Synthetic CLASS-format Newtonian transfer file with one column pair per
+// eigenstate. The numbers only exercise the code; they are not physics.
+std::string classText(double z, const std::vector<double>& delta_ratio, double theta = 0.0) {
+  std::ostringstream text;
+  text.precision(17);
+  text << "# z=" << z << "\n# 1:k (h/Mpc)  2:d_cdm  3:d_b";
+  std::size_t column = 4;
+  for (std::size_t i = 0; i < delta_ratio.size(); ++i) text << "  " << column++ << ":d_ncdm[" << i << "]";
+  text << "  " << column++ << ":t_cdm  " << column++ << ":t_b";
+  for (std::size_t i = 0; i < delta_ratio.size(); ++i) text << "  " << column++ << ":t_ncdm[" << i << "]";
+  text << "\n";
+  for (const double kk : {1.0e-5, 1.0e-4, 1.0e-3, 1.0e-2, 1.0e-1, 1.0, 10.0}) {
+    text << kk << " 1 1";
+    for (const double r : delta_ratio) text << ' ' << r;
+    text << ' ' << theta << ' ' << theta;
+    for (std::size_t i = 0; i < delta_ratio.size(); ++i) text << ' ' << theta;
+    text << "\n";
+  }
+  return text.str();
+}
+
+s::BoltzmannTransferSet classSet(const c::LambdaCdmBackground& bg, double z_early, double z_late,
+                                  const std::vector<double>& delta_ratio, double theta) {
+  s::BoltzmannLoadRequest req;
+  req.format = c::BoltzmannTableFormatConfig::kClassTk;
+  req.declared_gauge = c::BoltzmannGaugeConfig::kNewtonian;
+  req.omega_baryon = 0.05;
+  req.path = "early";
+  req.declared_redshift = z_early;
+  auto e0 = s::parseBoltzmannTransferEpoch(classText(z_early, delta_ratio, theta), req, bg);
+  req.path = "late";
+  req.declared_redshift = z_late;
+  auto e1 = s::parseBoltzmannTransferEpoch(classText(z_late, delta_ratio, theta), req, bg);
   return s::BoltzmannTransferSet({e0, e1});
 }
 
@@ -158,8 +207,14 @@ void testTransferRatio() {
 // when free streaming is negligible (k u0 tau << 1, heavy 1 eV eigenstate,
 // k <= 1e-3 h/Mpc), so R must stay 1. The cold history comes from an
 // independent RK4 integration in s of (a, delta, delta').
-void testLinearResponseColdLimit() {
-  const c::LambdaCdmBackground bg(neutrinoBackground(1.0));
+void testLinearResponseColdLimit(const std::vector<double>& masses = {1.0}) {
+  auto config = neutrinoBackground(1.0);
+  config.radiation_species.ncdm_masses_ev = masses;
+  const c::LambdaCdmBackground bg(config);
+  const auto make_set = [&](double theta) {
+    return masses.size() == 1U ? syntheticSet(bg, 49.0, 9.0, 1.0, theta)
+                               : classSet(bg, 49.0, 9.0, std::vector<double>(masses.size(), 1.0), theta);
+  };
   const double rho_crit0 = bg.criticalDensity0Si();
   const auto rho_m = [&](double a) {
     return (bg.coldMatterDensityParameter0() / (a * a * a) + bg.totalMassiveNeutrinoDensityParameter(a)) * rho_crit0;
@@ -179,7 +234,7 @@ void testLinearResponseColdLimit() {
   settings.k_max_h_mpc = 1.0e-3;
   settings.hubble_param = 0.674;
   settings.omega_baryon = 0.05;
-  nu::NeutrinoSpectralSource source(bg, syntheticSet(bg, 49.0, 9.0, 1.0, theta_class), settings, nullptr, nullptr);
+  nu::NeutrinoSpectralSource source(bg, make_set(theta_class), settings, nullptr, nullptr);
   const double total_s = nu::superconformalTimeIntervalSi(bg, a_i, 0.1);
   constexpr int steps = 800;
   const double ds = total_s / steps;
@@ -207,7 +262,7 @@ void testLinearResponseColdLimit() {
   for (const double ratio : source.responseRatio()) CHUI_REQUIRE(std::abs(ratio - 1.0) < 2.0e-3);
   // EXT-N03-T05: persistence round trip and deterministic replay.
   const c::ModuleSidecarBlock block = source.serialize();
-  nu::NeutrinoSpectralSource restored(bg, syntheticSet(bg, 49.0, 9.0, 1.0, theta_class), settings, nullptr, nullptr);
+  nu::NeutrinoSpectralSource restored(bg, make_set(theta_class), settings, nullptr, nullptr);
   restored.restore(block);
   CHUI_REQUIRE(restored.historySize() == source.historySize());
   CHUI_REQUIRE(restored.fingerprint() == source.fingerprint());
@@ -482,6 +537,120 @@ void testParticleKernels() {
 }
 
 // EXT-N05-T01: a single cosine mode on the mesh and noise normalizations.
+// A constant multiplier with the spectrum capture switched on, binned exactly
+// like neutrinos::crossPowerSpectrum so the two can be compared bin by bin.
+class CapturingHook final : public cosmosim::gravity::PmSpectralSourceHook {
+ public:
+  CapturingHook(double multiplier, std::size_t bins, double k_fundamental, double k_nyquist)
+      : power(bins, 0.0), modes(bins, 0.0), m_multiplier(multiplier), m_kf(k_fundamental), m_kn(k_nyquist) {}
+  void beginSolve(double) override {}
+  bool needsObservation() const noexcept override { return false; }
+  std::size_t binCount() const noexcept override { return power.size(); }
+  std::size_t binIndex(double k) const noexcept override {
+    if (k > m_kn) return k_no_bin;
+    const auto bin = static_cast<std::size_t>((k - 0.5 * m_kf) / (m_kn - 0.5 * m_kf) * static_cast<double>(power.size()));
+    return std::min(bin, power.size() - 1U);
+  }
+  void finalizeObservation(std::span<const double>, std::span<const double>) override {}
+  bool needsSpectrum() const noexcept override { return true; }
+  void recordSpectrum(std::span<const double> p, std::span<const double> m) override {
+    power.assign(p.begin(), p.end());
+    modes.assign(m.begin(), m.end());
+  }
+  void requireWavenumberDomain(double, double) const override {}
+  double multiplier(double) const noexcept override { return m_multiplier; }
+  std::uint64_t fingerprint() const noexcept override { return 1U; }
+
+  std::vector<double> power;
+  std::vector<double> modes;
+
+ private:
+  double m_multiplier;
+  double m_kf;
+  double m_kn;
+};
+
+// The captured deposited-density spectrum against the independent mesh estimator.
+void testCapturedSpectrumMatchesMeshEstimator() {
+  constexpr std::size_t n = 16U;
+  constexpr std::size_t bins = 6U;
+  constexpr double box = 100.0;
+  constexpr double two_pi = 6.283185307179586476925286766559;
+  std::vector<double> x, y, z, mass;
+  std::vector<std::array<double, 3>> positions;
+  std::uint64_t seed = 12345U;
+  const auto uniform = [&seed]() {
+    seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<double>(seed >> 11U) / 9007199254740992.0;
+  };
+  double total_mass = 0.0;
+  for (std::size_t i = 0; i < 500U; ++i) {
+    positions.push_back({box * uniform(), box * uniform(), box * uniform()});
+    x.push_back(positions.back()[0]);
+    y.push_back(positions.back()[1]);
+    z.push_back(positions.back()[2]);
+    mass.push_back(1.0 + uniform());
+    total_mass += mass.back();
+  }
+  const cosmosim::gravity::PmGridShape shape{n, n, n};
+  cosmosim::gravity::PmGridStorage grid(shape);
+  cosmosim::gravity::PmSolver solver(shape);
+  CapturingHook hook(1.0, bins, two_pi / box, two_pi / box * static_cast<double>(n / 2U));
+  cosmosim::gravity::PmSolveOptions options;
+  options.box_size_mpc_comoving = box;
+  options.spectral_source_hook = &hook;
+  solver.assignDensity(grid, x, y, z, mass, options, nullptr);
+  solver.solvePoissonPeriodic(grid, options, nullptr);
+  // The estimator's mesh is cell centred and the PM mesh is node centred.
+  for (auto& position : positions) {
+    for (double& component : position) component += 0.5 * box / static_cast<double>(n);
+  }
+  const nu::SpeciesMesh mesh =
+      nu::depositCloudInCell(positions, mass, n, box, total_mass / (box * box * box));
+  const auto expected = nu::crossPowerSpectrum(mesh, mesh, bins, true);
+  for (std::size_t i = 0; i < bins; ++i) {
+    CHUI_REQUIRE(hook.modes[i] == static_cast<double>(expected[i].modes));
+    const double got = hook.power[i] / hook.modes[i];
+    CHUI_REQUIRE(std::abs(got - expected[i].power) <= 1.0e-10 * std::abs(expected[i].power));
+  }
+}
+
+// One Fourier mode through the TreePM long-range operator. The Gaussian split
+// filters the cold source only, because the tree has no neutrino counterpart, so
+// the mesh force is [exp(-k^2 r_s^2) + M - 1] F_Newton, not M exp(-k^2 r_s^2).
+void testLongRangeForceSplitWithMultiplier() {
+  constexpr double two_pi = 6.283185307179586476925286766559;
+  constexpr double multiplier = 1.07;
+  const cosmosim::gravity::PmGridShape shape{16, 8, 8};
+  cosmosim::gravity::PmGridStorage plain(shape), split(shape);
+  cosmosim::gravity::PmSolver solver(shape);
+  cosmosim::gravity::PmSolveOptions options;
+  options.box_size_mpc_comoving = 1.0;
+  options.scale_factor = 0.5;
+  const double k = 2.0 * two_pi;
+  for (std::size_t ix = 0; ix < shape.nx; ++ix) {
+    const double x = (static_cast<double>(ix) + 0.5) / static_cast<double>(shape.nx);
+    for (std::size_t iy = 0; iy < shape.ny; ++iy) {
+      for (std::size_t iz = 0; iz < shape.nz; ++iz) {
+        plain.density()[plain.linearIndex(ix, iy, iz)] = std::sin(k * x);
+        split.density()[split.linearIndex(ix, iy, iz)] = std::sin(k * x);
+      }
+    }
+  }
+  solver.solvePoissonPeriodic(plain, options, nullptr);
+  CapturingHook hook(multiplier, 4U, two_pi, two_pi * 4.0);
+  options.spectral_source_hook = &hook;
+  options.tree_pm_split_scale_comoving = 0.08;
+  solver.solvePoissonPeriodic(split, options, nullptr);
+  const double expected = std::exp(-k * k * 0.08 * 0.08) + multiplier - 1.0;
+  double largest = 0.0;
+  for (const double f : plain.force_x()) largest = std::max(largest, std::abs(f));
+  CHUI_REQUIRE(largest > 0.0);
+  for (std::size_t i = 0; i < plain.force_x().size(); ++i) {
+    CHUI_REQUIRE(std::abs(split.force_x()[i] - expected * plain.force_x()[i]) <= 1.0e-12 * largest);
+  }
+}
+
 void testSpeciesSpectra() {
   const std::size_t n = 16;
   nu::SpeciesMesh mesh;
@@ -595,7 +764,293 @@ void testTransactionScopeAllMethodsAndSafeRestore() {
   }
 }
 
-int main() {
+std::string workflowDeck(const std::filesystem::path& root, const std::string& masses,
+                         const std::vector<double>& delta_ratio, const std::string& run_name) {
+  std::string paths;
+  std::string hashes;
+  for (const double z : {10.0, 8.0}) {
+    const std::filesystem::path path = root / (run_name + "_z" + std::to_string(static_cast<int>(z)) + "_tk.dat");
+    const std::string bytes = classText(z, delta_ratio);
+    std::ofstream(path, std::ios::binary) << bytes;
+    paths += (paths.empty() ? "" : ", ") + path.string();
+    hashes += (hashes.empty() ? "" : ", ") + c::internal::sha256Hex(bytes);
+  }
+  return "schema_version = 1\n[mode]\nmode = cosmo_cube\nic_file = generated\n"
+         "[cosmology]\nomega_matter = 0.315\nomega_lambda = 0.68494556227208325\nomega_baryon = 0.049\n"
+         "hubble_param = 0.674\nradiation_background = photons_neutrinos\nt_cmb0_k = 2.7255\nn_ur = 0.0\n"
+         "ncdm_masses_ev = " + masses + "\nncdm_temperature_ratio = 0.71611\nbox_size = 500.0\n"
+         "[numerics]\na_begin = 0.1\na_end = 0.11\n"
+         "max_global_steps = 4\nhierarchical_max_rung = 2\ntreepm_pm_grid = 16\ntreepm_update_cadence_steps = 2\ntreepm_pm_reuse_policy = multirate_outer_kick\n"
+         "[physics]\nenable_cooling = false\nenable_star_formation = false\nenable_feedback = false\n"
+         "enable_stellar_evolution = false\n"
+         "[neutrinos]\nmethod = linear_response\ntable_format = class_tk\ntable_gauge = newtonian\n"
+         "table_paths = " + paths + "\ntable_sha256 = " + hashes + "\ntable_redshifts = 10, 8\n"
+         "response_k_bins = 8\nresponse_history_capacity = 64\nresponse_max_mean_velocity_c = 0.1\n"
+         "response_k_min_h_mpc = 0.005\nresponse_k_max_h_mpc = 3.0\n"
+         "[output]\nrun_name = " + run_name + "\noutput_directory = " + root.string() + "\n"
+         "output_stem = snapshot\nrestart_stem = restart\nsnapshot_interval_steps = 1\nwrite_restarts = true\n";
+}
+
+// 64 dark-matter particles with a smooth displacement (hierarchical KDK needs a
+// collisionless population).
+c::SimulationState particleState() {
+  c::SimulationState state;
+  state.resizeParticles(64U);
+  for (std::uint32_t i = 0; i < 64U; ++i) {
+    const double x = (static_cast<double>(i % 4U) + 0.5) * 125.0;
+    state.particle_sidecar.particle_id[i] = 1001U + i;
+    state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(c::ParticleSpecies::kDarkMatter);
+    state.particle_sidecar.owning_rank[i] = 0U;
+    state.particles.position_x_comoving[i] = x + 3.0 * std::sin(2.0 * k::k_pi * x / 500.0);
+    state.particles.position_y_comoving[i] = (static_cast<double>((i / 4U) % 4U) + 0.5) * 125.0;
+    state.particles.position_z_comoving[i] = (static_cast<double>(i / 16U) + 0.5) * 125.0;
+    state.particles.mass_code[i] = 1.0e5;
+  }
+  state.species.count_by_species[static_cast<std::size_t>(c::ParticleSpecies::kDarkMatter)] = 64U;
+  state.rebuildSpeciesIndex();
+  return state;
+}
+
+const c::ModuleSidecarBlock& historyBlock(const cosmosim::io::RestartReadResult& restart) {
+  const c::ModuleSidecarBlock* block = restart.state.sidecars.find(nu::k_neutrino_response_module);
+  CHUI_REQUIRE(block != nullptr);
+  return *block;
+}
+
+// A8: a real workflow run with a linear-response source. Restart continuation
+// is bit for bit, a well-formed but older history is refused (EXP-A06-03) and
+// the species spectra of every accepted PM refresh are written (EXP-N05-a).
+void testWorkflowRestartAndSpectra(const std::string& masses, const std::vector<double>& delta_ratio,
+                                   const std::string& label, std::uint32_t expected_schema) {
+  namespace wf = cosmosim::workflows;
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / ("chui_a8_" + label);
+  fs::remove_all(root);
+  fs::create_directories(root);
+  const c::FrozenConfig frozen =
+      c::loadFrozenConfigFromString(workflowDeck(root, masses, delta_ratio, label), "a8_workflow");
+  const wf::ReferenceWorkflowRunner runner(frozen);
+  const c::SimulationState initial = particleState();
+  const auto run = [&](const std::string& out, const cosmosim::io::RestartReadResult* restart, std::uint64_t steps) {
+    wf::ReferenceWorkflowOptions options;
+    options.initial_state_override = restart == nullptr ? &initial : nullptr;
+    options.restart_state_override = restart;
+    options.max_steps_override = steps;
+    const auto report = runner.run(root / out, options);
+    CHUI_REQUIRE(report.restart_roundtrip_ok);
+    return std::pair{report, cosmosim::io::readRestartCheckpointHdf5(report.restart_path)};
+  };
+  const auto full = run("full", nullptr, 4U);
+  const auto first = run("first", nullptr, 2U);
+  const auto resumed = run("resumed", &first.second, 2U);
+  CHUI_REQUIRE(historyBlock(full.second).schema_version == expected_schema);
+  CHUI_REQUIRE(historyBlock(resumed.second).payload == historyBlock(full.second).payload);
+
+  std::size_t spectra = 0U;
+  for (const auto& entry : fs::recursive_directory_iterator(root / "full")) {
+    if (entry.path().filename().string().rfind("species_power_spectrum_pm", 0) != 0U) continue;
+    ++spectra;
+    std::ifstream input(entry.path());
+    std::string line;
+    bool has_rows = false;
+    while (std::getline(input, line)) has_rows = has_rows || (!line.empty() && line[0] != '#' && line[0] != 'k');
+    CHUI_REQUIRE(has_rows);
+  }
+  CHUI_REQUIRE(spectra >= 2U);
+
+  // Drop the newest history entry: still well formed, but older than the
+  // accepted PM field of the checkpoint.
+  cosmosim::io::RestartReadResult stale = first.second;
+  const auto source = nu::NeutrinoSpectralSource::fromConfig(frozen.config, nullptr, nullptr);
+  source->restore(historyBlock(stale));
+  const double last = source->lastHistoryScaleFactor();
+  const std::size_t entries = source->historySize();
+  CHUI_REQUIRE(entries >= 2U);
+  source->beginSolve(last);  // replay drops entries at a >= last
+  CHUI_REQUIRE(source->historySize() == entries - 1U);
+  source->storeTo(stale.state.sidecars);
+  std::string reason;
+  try {
+    static_cast<void>(run("stale", &stale, 1U));
+  } catch (const std::exception& error) {
+    reason = error.what();
+  }
+  CHUI_REQUIRE(reason.find("stale sidecar") != std::string::npos);
+  fs::remove_all(root);
+}
+
+// A8: rebuilding the mesh of an accepted field after a rejected step is not a
+// new epoch, whatever the positions look like by then.
+void testRebuildKeepsHistory() {
+  const c::LambdaCdmBackground bg(neutrinoBackground(1.0));
+  nu::NeutrinoSourceSettings settings;
+  settings.method = c::NeutrinoMethodConfig::kLinearResponse;
+  settings.k_bins = 8;
+  settings.history_capacity = 64;
+  settings.k_min_h_mpc = 1.0e-4;
+  settings.k_max_h_mpc = 1.0e-3;
+  settings.hubble_param = 0.674;
+  settings.omega_baryon = 0.05;
+  nu::NeutrinoSpectralSource source(bg, syntheticSet(bg, 49.0, 9.0, 1.0, 0.0), settings, nullptr, nullptr);
+  const std::vector<double> modes(8, 1.0);
+  for (const double a : {0.03, 0.04}) {
+    source.beginSolve(a);
+    source.finalizeObservation(std::vector<double>(8, a * a), modes);
+  }
+  const c::ModuleSidecarBlock accepted = source.serialize();
+  source.markNextSolveAsRebuild();
+  source.beginSolve(0.04);
+  CHUI_REQUIRE(!source.needsObservation());
+  source.finalizeObservation({}, {});
+  CHUI_REQUIRE(source.serialize().payload == accepted.payload);
+  source.beginSolve(0.05);
+  CHUI_REQUIRE(source.needsObservation());
+  source.finalizeObservation(std::vector<double>(8, 1.0), modes);
+  CHUI_REQUIRE(source.historySize() == 3U);
+}
+
+// A8: two masses that differ by 1e-9 form two groups but must reproduce the
+// degenerate answer, with free streaming and self-gravity both active. This
+// checks the per-group kernel, the shared potential and the density weights.
+void testMassGroupsReduceToDegenerate() {
+  const auto response = [](const std::vector<double>& masses) {
+    auto config = neutrinoBackground(0.2);
+    config.radiation_species.ncdm_masses_ev = masses;
+    const c::LambdaCdmBackground bg(config);
+    nu::NeutrinoSourceSettings settings;
+    settings.method = c::NeutrinoMethodConfig::kLinearResponse;
+    settings.k_bins = 8;
+    settings.history_capacity = 64;
+    settings.k_min_h_mpc = 1.0e-2;
+    settings.k_max_h_mpc = 0.5;
+    settings.hubble_param = 0.674;
+    settings.omega_baryon = 0.05;
+    nu::NeutrinoSpectralSource source(bg, classSet(bg, 19.0, 1.0, {0.4, 0.4}, 0.0), settings, nullptr, nullptr);
+    const std::vector<double> modes(8, 1.0);
+    for (int i = 0; i <= 30; ++i) {
+      const double a = 0.1 + 0.01 * i;
+      source.beginSolve(a);
+      source.finalizeObservation(std::vector<double>(8, a * a * 100.0), modes);
+    }
+    return std::vector<double>(source.responseRatio().begin(), source.responseRatio().end());
+  };
+  const auto one = response({0.2, 0.2});
+  const auto two = response({0.2, 0.2 * (1.0 + 1.0e-9)});
+  for (std::size_t b = 0; b < one.size(); ++b) CHUI_REQUIRE(std::abs(one[b] - two[b]) < 1.0e-7);
+  CHUI_REQUIRE(std::abs(one.front() - one.back()) > 1.0e-2);  // free streaming is active
+  const auto split = response({0.1, 0.3});
+  CHUI_REQUIRE(std::abs(split.back() - one.back()) > 1.0e-3);
+}
+
+// 24^3 gas cells filling the box as one root patch, beside the particles.
+c::SimulationState magnetizedState() {
+  constexpr std::uint32_t n = 16U;
+  constexpr std::uint32_t cells = n * n * n;
+  const double dx = 500.0 / n;
+  c::SimulationState state = particleState();
+  state.resizeCells(cells);
+  state.resizePatches(1U);
+  state.patches.patch_id[0] = 9101U;
+  state.patches.cell_count[0] = cells;
+  state.patches.extent_x_comoving[0] = 500.0;
+  state.patches.extent_y_comoving[0] = 500.0;
+  state.patches.extent_z_comoving[0] = 500.0;
+  state.patches.cell_dim_x[0] = n;
+  state.patches.cell_dim_y[0] = n;
+  state.patches.cell_dim_z[0] = n;
+  std::vector<c::GasCellIdentityRecord> ids;
+  for (std::uint32_t row = 0; row < cells; ++row) {
+    state.cells.center_x_comoving[row] = (row % n + 0.5) * dx;
+    state.cells.center_y_comoving[row] = ((row / n) % n + 0.5) * dx;
+    state.cells.center_z_comoving[row] = (row / (n * n) + 0.5) * dx;
+    const double density = 1.0e-3 * (1.0 + 0.1 * std::sin(2.0 * k::k_pi * state.cells.center_x_comoving[row] / 500.0));
+    state.cells.mass_code[row] = density * dx * dx * dx;
+    state.cells.patch_index[row] = 0U;
+    state.gas_cells.gas_cell_id[row] = 9301U + row;
+    state.gas_cells.density_code[row] = density;
+    state.gas_cells.pressure_code[row] = 1.0e-1;
+    state.gas_cells.internal_energy_code[row] = 150.0;
+    state.gas_cells.temperature_code[row] = 1.0e4;
+    state.gas_cells.sound_speed_code[row] = 13.0;
+    ids.push_back({.gas_cell_id = 9301U + row, .parent_particle_id = std::nullopt, .owning_patch_id = 9101U,
+                   .local_cell_row = row});
+  }
+  state.replaceGasCellIdentityRecords(std::move(ids));
+  state.rebuildSpeciesIndex();
+  return state;
+}
+
+// A8: MHD with a linear-response source. A rejected global step leaves no trace
+// in the response history: it equals a restart that takes half the step.
+void testMagnetizedRetryWithLinearResponse() {
+  namespace wf = cosmosim::workflows;
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / "chui_a8_mhd";
+  fs::remove_all(root);
+  fs::create_directories(root);
+  std::string deck = workflowDeck(root, "0.1, 0.1, 0.1", {0.5, 0.5, 0.5}, "mhd");
+  const auto replace = [&](const std::string& from, const std::string& to) {
+    deck.replace(deck.find(from), from.size(), to);
+  };
+  replace("hierarchical_max_rung = 2\n", "hierarchical_max_rung = 0\nglobal_step_max_retries = 1\n");
+  replace("treepm_update_cadence_steps = 2\ntreepm_pm_reuse_policy = multirate_outer_kick\n",
+          "treepm_update_cadence_steps = 1\n");
+  replace("enable_cooling = false\n", "enable_cooling = false\nenable_black_hole_agn = false\n");
+  deck += "[mhd]\nenabled = true\n[mhd_io]\ninitial_field_seed = uniform\n"
+          "initial_field_uniform_b_x_comoving = 0.001\n";
+  const c::FrozenConfig frozen = c::loadFrozenConfigFromString(deck, "a8_mhd");
+  const wf::ReferenceWorkflowRunner runner(frozen);
+  const c::SimulationState initial = magnetizedState();
+  constexpr double k_dt = 2.0e-6;
+  const auto opening = runner.run(root / "opening", {.dt_time_code = k_dt, .write_outputs = true,
+                                                     .initial_state_override = &initial, .max_steps_override = 1});
+  const auto opening_read = cosmosim::io::readRestartCheckpointHdf5(opening.restart_path);
+  const auto clean = runner.run(root / "clean", {.dt_time_code = 0.5 * k_dt, .write_outputs = true,
+                                                 .restart_state_override = &opening_read, .max_steps_override = 1});
+  const auto retried = runner.run(
+      root / "retried", {.dt_time_code = k_dt, .write_outputs = true, .initial_state_override = &initial,
+                         .max_steps_override = 2,
+                         .global_step_test_reject_point = wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf,
+                         .global_step_test_reject_step = 1U});
+  const auto a = cosmosim::io::readRestartCheckpointHdf5(retried.restart_path);
+  const auto b = cosmosim::io::readRestartCheckpointHdf5(clean.restart_path);
+  CHUI_REQUIRE(a.integrator_state.current_time_code == b.integrator_state.current_time_code);
+  CHUI_REQUIRE(a.state.gas_cells.density_code.size() == b.state.gas_cells.density_code.size());
+  for (std::size_t i = 0; i < a.state.gas_cells.density_code.size(); ++i) {
+    CHUI_REQUIRE(a.state.gas_cells.density_code[i] == b.state.gas_cells.density_code[i]);
+  }
+  CHUI_REQUIRE(historyBlock(a).payload == historyBlock(b).payload);
+  fs::remove_all(root);
+}
+
+int main(int argc, char** argv) {
+#if COSMOSIM_ENABLE_MPI
+  MPI_Init(&argc, &argv);
+#endif
+  // Optional single-case selector for the fail-first runs.
+  const std::string only = argc > 1 ? argv[1] : "";
+  if (only == "workflow_equal" || only.empty()) {
+    testWorkflowRestartAndSpectra("0.1, 0.1, 0.1", {0.5, 0.5, 0.5}, "equal", 3U);
+  }
+  if (only == "workflow_unequal" || only.empty()) {
+    testWorkflowRestartAndSpectra("0.06, 0.06, 0.12", {0.3, 0.3, 0.7}, "unequal", 4U);
+  }
+  if (only == "mhd" || only.empty()) testMagnetizedRetryWithLinearResponse();
+  if (only == "pm" || only.empty()) {
+    testCapturedSpectrumMatchesMeshEstimator();
+    testLongRangeForceSplitWithMultiplier();
+  }
+  if (only == "groups" || only.empty()) {
+    testLinearResponseColdLimit({1.0, 2.0});
+    testMassGroupsReduceToDegenerate();
+    testRebuildKeepsHistory();
+  }
+  if (!only.empty()) {
+#if COSMOSIM_ENABLE_MPI
+    MPI_Finalize();
+#endif
+    return 0;
+  }
   testCharacteristicFunction();
   testSuperconformalTime();
   testTransferRatio();
@@ -606,5 +1061,8 @@ int main() {
   testRestoreSemanticValidation();
   testParticleKernels();
   testSpeciesSpectra();
+#if COSMOSIM_ENABLE_MPI
+  MPI_Finalize();
+#endif
   return 0;
 }

@@ -465,11 +465,13 @@ void validateNeutrinos(const SimulationConfig& config) {
     require(nu.table_gauge == BoltzmannGaugeConfig::kNewtonian,
             "neutrinos.method=linear_response requires Newtonian-gauge tables (the response equation and its "
             "initial theta are Newtonian-gauge quantities)");
-    for (const double m : species.ncdm_masses_ev) {
-      require(std::abs(m - species.ncdm_masses_ev.front()) <= 1.0e-12 * species.ncdm_masses_ev.front(),
-              "neutrinos.method=linear_response supports degenerate eigenstate masses only (one Fermi-Dirac "
-              "velocity scale); use transfer_ratio for non-degenerate hierarchies");
-    }
+    const bool unequal_masses = std::any_of(
+        species.ncdm_masses_ev.begin(), species.ncdm_masses_ev.end(), [&](double m) {
+          return std::abs(m - species.ncdm_masses_ev.front()) > 1.0e-12 * species.ncdm_masses_ev.front();
+        });
+    require(!unequal_masses || nu.table_format == BoltzmannTableFormatConfig::kClassTk,
+            "neutrinos.method=linear_response with unequal masses needs the per-eigenstate d_ncdm[i] / t_ncdm[i] "
+            "initial values, which only neutrinos.table_format = class_tk carries");
   }
   require(buildModePolicy(config.mode).gravity_boundary == GravityBoundaryModel::kPeriodicPoisson,
           "neutrinos.method=" + neutrinoMethodConfigToString(nu.method) +

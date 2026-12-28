@@ -618,6 +618,11 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_neutrino_source = neutrinos::NeutrinoSpectralSource::fromConfig(
         config, &services.mpi_context, services.memory_governor);
     m_tree_pm_options.pm_options.spectral_source_hook = m_neutrino_source.get();
+    // A8 (EXP-N05-a): species spectra come from the PM mesh pass, so they are
+    // exact on any rank count.
+    if (m_neutrino_source != nullptr && config.analysis.enable_diagnostics) {
+      m_neutrino_source->enableSpectrumCapture();
+    }
     if (m_runtime_topology.usesCuda()) {
       m_pm_backend += "+cuda_cic";
     }
@@ -679,6 +684,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
     if (m_neutrino_source != nullptr) {
       m_neutrino_source->commitTransaction();
     }
+    publishPendingSpeciesSpectra();
     // Publish the journal in order through the same bounded window the
     // non-transactional path uses (oldest accepted records are evicted only
     // by newer accepted records).
@@ -769,7 +775,60 @@ class GravityRuntimeImpl final : public GravityRuntime {
   }
 
  private:
+  // A8: species spectra of accepted PM refreshes. A rejected attempt is never
+  // written. A write failure cannot undo the accepted step, so it is reported.
+  void publishPendingSpeciesSpectra() noexcept {
+    if (m_pending_species_spectra.empty()) return;
+    try {
+      if (m_services.mpi_context.isRoot()) {
+        const std::filesystem::path directory =
+            std::filesystem::path(m_config.output.output_directory) / m_config.output.run_name / "diagnostics";
+        std::filesystem::create_directories(directory);
+        for (const auto& [name, text] : m_pending_species_spectra) {
+          std::ofstream out(directory / name, std::ios::trunc);
+          out << text;
+          out.close();
+          if (!out) throw std::runtime_error("cannot write " + (directory / name).string());
+        }
+      }
+    } catch (const std::exception& error) {
+      try {
+        m_services.profiler.recordEvent(core::RuntimeEvent{
+            .event_kind = "analysis.species_power_spectrum_write_failed",
+            .severity = core::RuntimeEventSeverity::kWarning,
+            .subsystem = "gravity.neutrino",
+            .message = error.what(),
+            .payload = {}});
+      } catch (...) {
+      }
+    }
+    m_pending_species_spectra.clear();
+  }
+
+  // Collective (every rank calls it once per refreshing PM solve).
+  void stageSpeciesSpectrum(std::span<const double> local_mass_code, std::uint64_t field_version) {
+    if (m_neutrino_source == nullptr || !m_neutrino_source->needsSpectrum()) return;
+    std::vector<double> sums(2U, 0.0);
+    for (const double mass : local_mass_code) {
+      sums[0] += mass;
+      sums[1] += mass * mass;
+    }
+    if (m_services.mpi_context.isEnabled() && m_services.mpi_context.worldSize() > 1) {
+      m_services.mpi_context.allreduceSumDoublesInPlace(sums);
+    }
+    const double h = m_config.cosmology.hubble_param;
+    const double volume = m_config.cosmology.box_size_x_mpc_comoving * m_config.cosmology.box_size_y_mpc_comoving *
+        m_config.cosmology.box_size_z_mpc_comoving * h * h * h;
+    const double shot_noise = sums[0] > 0.0 ? volume * sums[1] / (sums[0] * sums[0]) : 0.0;
+    std::ostringstream name;
+    name << "species_power_spectrum_pm" << std::setw(8) << std::setfill('0') << field_version << ".csv";
+    m_pending_species_spectra.emplace_back(
+        name.str(), neutrinos::formatSpeciesSpectrumCsv(m_neutrino_source->latestSpectrum(), shot_noise));
+    if (!m_cycle_transaction_open) publishPendingSpeciesSpectra();
+  }
+
   void discardRejectedAttempt() {
+    m_pending_species_spectra.clear();
     // 2. Diagnostics: the attempt's trajectory counts move to execution cost.
     m_long_range_refresh_count -= m_pending_long_range_refreshes;
     m_long_range_reuse_count -= m_pending_long_range_reuses;
@@ -853,6 +912,18 @@ class GravityRuntimeImpl final : public GravityRuntime {
       if (!(a_now > 0.0) || a_last > a_now * (1.0 + 1.0e-12)) {
         throw std::runtime_error(
             "neutrino history extends beyond the restored accepted scale factor (future/stale sidecar; refused)");
+      }
+    }
+    // EXP-A06-03: every accepted PM refresh appends one history entry at the
+    // scheduler's field-build scale factor, so the two must agree exactly. A
+    // well-formed but older sidecar is refused here.
+    if (history_required) {
+      const double a_history = m_neutrino_source->lastHistoryScaleFactor();
+      const double a_field = integrator.pm_sync_state.lastRefreshScaleFactor();
+      if (std::abs(a_history - a_field) > 1.0e-12 * a_field) {
+        throw std::runtime_error(
+            "neutrino history ends at a = " + std::to_string(a_history) + " but the accepted PM field was built at a = " +
+            std::to_string(a_field) + " (stale sidecar; refused)");
       }
     }
     m_neutrino_source_restored = true;
@@ -2536,6 +2607,9 @@ class GravityRuntimeImpl final : public GravityRuntime {
     // sources), so it is not a cadence refresh and counts as the planned reuse.
     const bool solve_long_range_mesh = decision.refresh_long_range_field ||
         (m_rebuild_long_range_mesh && !m_tree_pm_options.short_range_only);
+    if (m_neutrino_source != nullptr && solve_long_range_mesh && !decision.refresh_long_range_field) {
+      m_neutrino_source->markNextSolveAsRebuild();
+    }
     m_tree_pm_coordinator.solveActiveSetWithPmCadence(
         source_snapshot.pos_x_comoving,
         source_snapshot.pos_y_comoving,
@@ -2592,6 +2666,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
         allow_heavy_reference_checks);
 
     if (decision.refresh_long_range_field) {
+      stageSpeciesSpectrum(source_snapshot.mass_code, decision.field_version);
       // N03: persist the response history produced by this PM solve so the
       // next checkpoint carries it (restart equivalence).
       if (m_neutrino_source != nullptr &&
@@ -4225,6 +4300,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
   std::string m_pm_backend = "unknown";
   // CHUI-EXT-PHYS-REF-v1 N03 neutrino long-range source (null when disabled).
   std::unique_ptr<neutrinos::NeutrinoSpectralSource> m_neutrino_source;
+  std::vector<std::pair<std::string, std::string>> m_pending_species_spectra;
   bool m_neutrino_source_restored = false;
   bool m_neutrino_restored_at_open = false;
   mutable gravity::TreePmCoordinator m_tree_pm_coordinator;

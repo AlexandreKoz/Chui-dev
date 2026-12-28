@@ -58,6 +58,11 @@ struct BoltzmannTransferEpoch {
   std::vector<double> delta_ncdm;
   std::vector<double> theta_cb;    // empty when not provided
   std::vector<double> theta_ncdm;  // empty when not provided
+  // Per-eigenstate columns in configured-mass order, filled by class_tk only
+  // (chui_v1 and camb_transfer carry the massive-neutrino total). Linear
+  // response with unequal masses needs them; theta is empty without t_ncdm[i].
+  std::vector<std::vector<double>> delta_ncdm_species;
+  std::vector<std::vector<double>> theta_ncdm_species;
   [[nodiscard]] bool hasVelocities() const noexcept { return !theta_cb.empty() && !theta_ncdm.empty(); }
   [[nodiscard]] double kMin() const { return k_h_mpc.front(); }
   [[nodiscard]] double kMax() const { return k_h_mpc.back(); }
@@ -104,13 +109,19 @@ class BoltzmannTransferSet {
   // theta_X / delta_cb in 1/Mpc (conformal-time CLASS units); requires velocities.
   [[nodiscard]] double thetaNcdmOverDeltaCold(double k_h_mpc, double scale_factor) const;
   [[nodiscard]] double thetaColdOverDeltaCold(double k_h_mpc, double scale_factor) const;
+  // Per-eigenstate counterparts of the two neutrino queries; throw when an
+  // epoch carries no column for `species`.
+  [[nodiscard]] double speciesToColdRatio(std::size_t species, double k_h_mpc, double scale_factor) const;
+  [[nodiscard]] double thetaSpeciesOverDeltaCold(std::size_t species, double k_h_mpc, double scale_factor) const;
   // Canonical text digest of all epochs' provenance (paths excluded, hashes included).
   [[nodiscard]] std::string provenanceDigest() const;
 
  private:
-  enum class Quantity : unsigned char { kNcdmRatio, kThetaNcdm, kThetaCold };
-  [[nodiscard]] double epochValue(const BoltzmannTransferEpoch& epoch, Quantity quantity, double k_h_mpc) const;
-  [[nodiscard]] double interpolate(Quantity quantity, double k_h_mpc, double scale_factor) const;
+  enum class Quantity : unsigned char { kNcdmRatio, kThetaNcdm, kThetaCold, kSpeciesRatio, kThetaSpecies };
+  [[nodiscard]] double epochValue(const BoltzmannTransferEpoch& epoch, Quantity quantity, double k_h_mpc,
+                                  std::size_t species) const;
+  [[nodiscard]] double interpolate(Quantity quantity, double k_h_mpc, double scale_factor,
+                                   std::size_t species = 0U) const;
   std::vector<BoltzmannTransferEpoch> m_epochs;
   double m_k_min = 0.0;
   double m_k_max = 0.0;

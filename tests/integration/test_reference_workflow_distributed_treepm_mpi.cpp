@@ -1,15 +1,20 @@
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <span>
 #include <string_view>
 #include <vector>
 
+#include "../../src/core/internal/sha256.hpp"
 #include "../support/multirank_snapshot_layout.hpp"
+#include "../support/test_require.hpp"
 #include "cosmosim/cosmosim.hpp"
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/workflows/runtime_module_registry.hpp"
@@ -88,6 +93,249 @@ std::string buildConfigText(
   stream << "decomposition_runtime_rebalance_enabled = " << (rebalance_enabled ? "true" : "false") << "\n";
   return stream.str();
 }
+
+#if COSMOSIM_ENABLE_MPI
+// Sums captured spectrum bins of the deposited density; multiplier one.
+class SpectrumCaptureHook final : public cosmosim::gravity::PmSpectralSourceHook {
+ public:
+  static constexpr std::size_t k_bins = 4U;
+  void beginSolve(double) override {}
+  bool needsObservation() const noexcept override { return false; }
+  std::size_t binCount() const noexcept override { return k_bins; }
+  std::size_t binIndex(double k) const noexcept override {
+    return std::min(static_cast<std::size_t>(k / 15.0), k_bins - 1U);
+  }
+  void finalizeObservation(std::span<const double>, std::span<const double>) override {}
+  bool needsSpectrum() const noexcept override { return true; }
+  void recordSpectrum(std::span<const double> p, std::span<const double> m) override {
+    power.assign(p.begin(), p.end());
+    modes.assign(m.begin(), m.end());
+  }
+  void requireWavenumberDomain(double, double) const override {}
+  double multiplier(double) const noexcept override { return 1.0; }
+  std::uint64_t fingerprint() const noexcept override { return 7U; }
+  std::vector<double> power;
+  std::vector<double> modes;
+};
+
+// A8: the rank-local captured bins of a slab-decomposed solve sum to the bins
+// of a full-domain serial solve of the same particles.
+void checkDistributedSpectrumCapture(int world_size, int world_rank) {
+  const cosmosim::gravity::PmGridShape shape{16, 16, 16};
+  std::vector<double> x, y, z, mass, local_x, local_y, local_z, local_mass;
+  for (int i = 0; i < 97; ++i) {
+    x.push_back(std::fmod(0.137 * i + 0.011, 1.0));
+    y.push_back(std::fmod(0.291 * i + 0.053, 1.0));
+    z.push_back(std::fmod(0.419 * i + 0.007, 1.0));
+    mass.push_back(1.0 + 0.01 * i);
+    if (i % world_size == world_rank) {
+      local_x.push_back(x.back());
+      local_y.push_back(y.back());
+      local_z.push_back(z.back());
+      local_mass.push_back(mass.back());
+    }
+  }
+  cosmosim::gravity::PmSolveOptions options;
+  options.box_size_mpc_comoving = 1.0;
+  SpectrumCaptureHook distributed, serial;
+
+  cosmosim::gravity::PmGridStorage local_grid(
+      shape, cosmosim::parallel::makePmSlabLayout(16, 16, 16, world_size, world_rank));
+  cosmosim::gravity::PmSolver local_solver(shape);
+  options.spectral_source_hook = &distributed;
+  local_solver.assignDensity(local_grid, local_x, local_y, local_z, local_mass, options, nullptr);
+  local_solver.solvePoissonPeriodic(local_grid, options, nullptr);
+
+  cosmosim::gravity::PmGridStorage full_grid(shape);
+  cosmosim::gravity::PmSolver full_solver(shape);
+  options.spectral_source_hook = &serial;
+  full_solver.assignDensity(full_grid, x, y, z, mass, options, nullptr);
+  full_solver.solvePoissonPeriodic(full_grid, options, nullptr);
+
+  std::vector<double> power(SpectrumCaptureHook::k_bins), modes(SpectrumCaptureHook::k_bins);
+  MPI_Allreduce(distributed.power.data(), power.data(), static_cast<int>(power.size()), MPI_DOUBLE, MPI_SUM,
+                MPI_COMM_WORLD);
+  MPI_Allreduce(distributed.modes.data(), modes.data(), static_cast<int>(modes.size()), MPI_DOUBLE, MPI_SUM,
+                MPI_COMM_WORLD);
+  for (std::size_t i = 0; i < power.size(); ++i) {
+    CHUI_REQUIRE(serial.modes[i] > 0.0);
+    CHUI_REQUIRE(modes[i] == serial.modes[i]);
+    CHUI_REQUIRE(std::abs(power[i] - serial.power[i]) <= 1.0e-10 * serial.power[i]);
+  }
+}
+
+// A linear-response deck whose synthetic transfer tables rank zero writes into
+// `root`. `numerics` completes the [numerics] section; `extra` is appended.
+std::string neutrinoDeck(const std::filesystem::path& root, int world_rank, int world_size,
+                         const std::string& numerics, const std::string& extra) {
+  namespace fs = std::filesystem;
+  std::string paths, hashes;
+  for (const int redshift : {10, 8}) {
+    std::ostringstream table;
+    table << "# z=" << redshift << "\n# 1:k (h/Mpc)  2:d_cdm  3:d_b  4:d_ncdm[0]  5:t_cdm  6:t_b  7:t_ncdm[0]\n";
+    for (const double k : {1.0e-5, 1.0e-4, 1.0e-3, 1.0e-2, 1.0e-1, 1.0, 10.0}) table << k << " 1 1 0.5 0 0 0\n";
+    const fs::path path = root / ("z" + std::to_string(redshift) + "_tk.dat");
+    if (world_rank == 0) std::ofstream(path, std::ios::binary) << table.str();
+    paths += (paths.empty() ? "" : ", ") + path.string();
+    hashes += (hashes.empty() ? "" : ", ") + cosmosim::core::internal::sha256Hex(table.str());
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+  const std::string deck =
+      "schema_version = 1\n[mode]\nmode = cosmo_cube\nic_file = generated\n"
+      "[cosmology]\nomega_matter = 0.315\nomega_lambda = 0.68492043034618089\nomega_baryon = 0.049\n"
+      "hubble_param = 0.674\nradiation_background = photons_neutrinos\nt_cmb0_k = 2.7255\nn_ur = 2.0328\n"
+      "ncdm_masses_ev = 0.1\nncdm_temperature_ratio = 0.71611\nbox_size = 500.0\n"
+      "[numerics]\na_begin = 0.1\na_end = 0.101\nhierarchical_max_rung = 0\n"
+      "treepm_pm_grid = 16\n" + numerics +
+      "[physics]\nenable_cooling = false\nenable_star_formation = false\nenable_feedback = false\n"
+      "enable_stellar_evolution = false\n"
+      "[neutrinos]\nmethod = linear_response\ntable_format = class_tk\ntable_gauge = newtonian\n"
+      "table_paths = " + paths + "\ntable_sha256 = " + hashes + "\ntable_redshifts = 10, 8\n"
+      "response_k_bins = 8\nresponse_history_capacity = 64\nresponse_max_mean_velocity_c = 0.1\n"
+      "response_k_min_h_mpc = 0.005\nresponse_k_max_h_mpc = 3.0\n"
+      "[output]\n" + std::string(cosmosim::test_support::k_multirank_snapshot_layout) +
+      "run_name = a8_np2\noutput_directory = " + root.string() + "\noutput_stem = snapshot\n"
+      "restart_stem = restart\nsnapshot_interval_steps = 1\nwrite_restarts = false\n"
+      "[parallel]\nmpi_ranks_expected = " + std::to_string(world_size) + "\nomp_threads = 1\ngpu_devices = 0\n" + extra;
+  return deck;
+}
+
+// A8: a two-rank linear-response run completes (the spectra stage is collective)
+// and writes the species spectra. The transfer table is synthetic.
+void checkDistributedNeutrinoSpectraRun(int world_rank, int world_size) {
+  namespace fs = std::filesystem;
+  const auto workspace = cosmosim::test_support::createMpiSharedWorkspace("a8_neutrino_np2");
+  const fs::path root = workspace.root();
+  const std::string deck = neutrinoDeck(root, world_rank, world_size, "max_global_steps = 2\n", "");
+  const auto frozen = cosmosim::core::loadFrozenConfigFromString(deck, "a8_neutrino_np2");
+  cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
+  const auto report = runner.run(root / "run", cosmosim::workflows::ReferenceWorkflowOptions{});
+  CHUI_REQUIRE(report.completed_steps == 2);
+  MPI_Barrier(MPI_COMM_WORLD);
+  std::size_t spectra = 0U;
+  for (const auto& entry : fs::recursive_directory_iterator(root)) {
+    if (entry.path().filename().string().rfind("species_power_spectrum_pm", 0) == 0U) ++spectra;
+  }
+  CHUI_REQUIRE(spectra >= 2U);
+  MPI_Barrier(MPI_COMM_WORLD);
+}
+// One gas z-slab patch of 16 x 16 x (16 / ranks) cells per rank beside 64
+// dark-matter particles. Every rank passes the same global state.
+cosmosim::core::SimulationState magnetizedSlabState(int world_size) {
+  namespace c = cosmosim::core;
+  constexpr std::uint32_t n = 16U;
+  const std::uint32_t slab = n / static_cast<std::uint32_t>(world_size);
+  const std::uint32_t per_rank = n * n * slab;
+  constexpr double box = 500.0;
+  const double dx = box / n;
+  c::SimulationState state;
+  state.resizeParticles(64U);
+  for (std::uint32_t i = 0; i < 64U; ++i) {
+    const double z = (i / 16U + 0.5) * 125.0;
+    state.particle_sidecar.particle_id[i] = 1001U + i;
+    state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(c::ParticleSpecies::kDarkMatter);
+    state.particle_sidecar.owning_rank[i] = static_cast<std::uint32_t>(z / (box / world_size));
+    state.particles.position_x_comoving[i] = (i % 4U + 0.5) * 125.0 + 3.0 * std::sin(1.5707963267948966 * (i % 4U));
+    state.particles.position_y_comoving[i] = ((i / 4U) % 4U + 0.5) * 125.0;
+    state.particles.position_z_comoving[i] = z;
+    state.particles.mass_code[i] = 1.0e5;
+  }
+  state.species.count_by_species[static_cast<std::size_t>(c::ParticleSpecies::kDarkMatter)] = 64U;
+  const std::uint32_t cells = per_rank * static_cast<std::uint32_t>(world_size);
+  state.resizeCells(cells);
+  state.resizePatches(static_cast<std::size_t>(world_size));
+  for (std::uint32_t p = 0; p < static_cast<std::uint32_t>(world_size); ++p) {
+    state.patches.patch_id[p] = 9101U + p;
+    state.patches.morton_key[p] = 9101U + p;
+    state.patches.owning_rank[p] = p;
+    state.patches.first_cell[p] = p * per_rank;
+    state.patches.cell_count[p] = per_rank;
+    state.patches.origin_z_comoving[p] = p * box / world_size;
+    state.patches.extent_x_comoving[p] = box;
+    state.patches.extent_y_comoving[p] = box;
+    state.patches.extent_z_comoving[p] = box / world_size;
+    state.patches.cell_dim_x[p] = n;
+    state.patches.cell_dim_y[p] = n;
+    state.patches.cell_dim_z[p] = slab;
+  }
+  std::vector<c::GasCellIdentityRecord> ids;
+  for (std::uint32_t row = 0; row < cells; ++row) {
+    state.cells.center_x_comoving[row] = (row % n + 0.5) * dx;
+    state.cells.center_y_comoving[row] = ((row / n) % n + 0.5) * dx;
+    state.cells.center_z_comoving[row] = (row / (n * n) + 0.5) * dx;
+    const double density = 1.0e-3 * (1.0 + 0.1 * std::sin(6.283185307179586 * state.cells.center_x_comoving[row] / box));
+    state.cells.mass_code[row] = density * dx * dx * dx;
+    state.cells.patch_index[row] = row / per_rank;
+    state.gas_cells.gas_cell_id[row] = 9301U + row;
+    state.gas_cells.density_code[row] = density;
+    state.gas_cells.pressure_code[row] = 1.0e-1;
+    state.gas_cells.internal_energy_code[row] = 150.0;
+    state.gas_cells.temperature_code[row] = 1.0e4;
+    state.gas_cells.sound_speed_code[row] = 13.0;
+    ids.push_back({.gas_cell_id = 9301U + row, .parent_particle_id = std::nullopt,
+                   .owning_patch_id = 9101U + row / per_rank, .local_cell_row = row});
+  }
+  state.replaceGasCellIdentityRecords(std::move(ids));
+  state.rebuildSpeciesIndex();
+  return state;
+}
+
+// A8: MHD with a linear-response source on two ranks. A restart continues bit
+// for bit and a rejected global step equals a restart that takes half the step.
+void checkDistributedMagnetizedRestartAndRetry(int world_rank, int world_size) {
+  namespace wf = cosmosim::workflows;
+  namespace fs = std::filesystem;
+  const auto workspace = cosmosim::test_support::createMpiSharedWorkspace("a8_neutrino_mhd_np2");
+  const fs::path root = workspace.root();
+  const std::string deck = neutrinoDeck(
+      root, world_rank, world_size, "max_global_steps = 4\nglobal_step_max_retries = 1\n",
+      "[mhd]\nenabled = true\n[mhd_io]\ninitial_field_seed = uniform\ninitial_field_uniform_b_x_comoving = 0.001\n");
+  std::string mhd_deck = deck;
+  const std::string agn_anchor = "enable_cooling = false\n";
+  mhd_deck.replace(mhd_deck.find(agn_anchor), agn_anchor.size(), agn_anchor + "enable_black_hole_agn = false\n");
+  const std::string restarts_off = "write_restarts = false\n";
+  mhd_deck.replace(mhd_deck.find(restarts_off), restarts_off.size(), "write_restarts = true\n");
+  const auto frozen = cosmosim::core::loadFrozenConfigFromString(mhd_deck, "a8_neutrino_mhd_np2");
+  const wf::ReferenceWorkflowRunner runner(frozen);
+  const auto initial = magnetizedSlabState(world_size);
+  constexpr double k_dt = 2.0e-6;
+
+  const auto run = [&](const std::string& out, double dt, const cosmosim::io::RestartReadResult* restart,
+                       std::uint64_t steps, bool reject) {
+    wf::ReferenceWorkflowOptions options;
+    options.dt_time_code = dt;
+    options.write_outputs = true;
+    options.initial_state_override = restart == nullptr ? &initial : nullptr;
+    options.restart_state_override = restart;
+    options.max_steps_override = steps;
+    if (reject) {
+      options.global_step_test_reject_point = wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf;
+      options.global_step_test_reject_step = 1U;
+    }
+    const auto report = runner.run(root / out, options);
+    CHUI_REQUIRE(report.restart_roundtrip_ok);
+    MPI_Barrier(MPI_COMM_WORLD);
+    return cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
+  };
+  const auto same = [](const cosmosim::io::RestartReadResult& a, const cosmosim::io::RestartReadResult& b) {
+    CHUI_REQUIRE(a.integrator_state.current_time_code == b.integrator_state.current_time_code);
+    CHUI_REQUIRE(!a.state.gas_cells.density_code.empty());
+    CHUI_REQUIRE(a.state.gas_cells.density_code.size() == b.state.gas_cells.density_code.size());
+    for (std::size_t i = 0; i < a.state.gas_cells.density_code.size(); ++i) {
+      CHUI_REQUIRE(a.state.gas_cells.density_code[i] == b.state.gas_cells.density_code[i]);
+    }
+    const auto* left = a.state.sidecars.find("chui_neutrino_response_v1");
+    const auto* right = b.state.sidecars.find("chui_neutrino_response_v1");
+    CHUI_REQUIRE(left != nullptr && right != nullptr);
+    CHUI_REQUIRE(left->payload == right->payload);
+  };
+  const auto opening = run("opening", k_dt, nullptr, 1U, false);
+  same(run("full", k_dt, nullptr, 2U, false), run("resumed", k_dt, &opening, 1U, false));
+  same(run("retried", k_dt, nullptr, 2U, true), run("half", 0.5 * k_dt, &opening, 1U, false));
+  MPI_Barrier(MPI_COMM_WORLD);
+}
+
+#endif
 
 }  // namespace
 
@@ -556,6 +804,10 @@ int main() {
     MPI_Barrier(MPI_COMM_WORLD);
   }
 #endif
+
+  checkDistributedSpectrumCapture(world_size, world_rank);
+  checkDistributedNeutrinoSpectraRun(world_rank, world_size);
+  checkDistributedMagnetizedRestartAndRetry(world_rank, world_size);
 
   MPI_Finalize();
 #endif

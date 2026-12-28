@@ -2558,7 +2558,8 @@ class PmSolver::Impl {
       PlanResources& plan,
       const BoxLengths& lengths,
       const PmSolveOptions& options,
-      const PmGridShape& shape) {
+      const PmGridShape& shape,
+      double mean_density) {
     const bool rebuilt = ensureSpectralAxisMetadata(plan, lengths, options, shape);
     auto fourier = fourierGrid();
     if (fourier.size() != plan.allocated_local_complex_cells ||
@@ -2609,6 +2610,36 @@ class PmSolver::Impl {
             });
       }
       hook->finalizeObservation(bin_power, bin_modes);
+      if (hook->needsSpectrum()) {
+        bin_power.assign(hook->binCount(), 0.0);
+        bin_modes.assign(hook->binCount(), 0.0);
+        // delta_k = rho_k / (N^3 rho_bar); P = V |delta_k|^2 / W^2.
+        const double norm = mean_density > 0.0
+            ? lengths.lx * lengths.ly * lengths.lz /
+                  std::pow(static_cast<double>(shape.cellCount()) * mean_density, 2)
+            : 0.0;
+        const int window_exponent = assignmentWindowExponent(options.assignment_scheme);
+        const auto axis_window = [window_exponent](double k, double length, std::size_t n) {
+          return std::pow(sinc(0.5 * k * length / static_cast<double>(n)), static_cast<double>(window_exponent));
+        };
+        const std::size_t nz_complex = shape.nz / 2U + 1U;
+        const bool nz_even = (shape.nz % 2U) == 0U;
+        forEachLogicalSpectralModeSerial(
+            plan, shape,
+            [&](std::size_t index, std::size_t, std::size_t, std::size_t iz, double kx, double ky, double kz) {
+              const double k2 = kx * kx + ky * ky + kz * kz;
+              if (k2 == 0.0) return;
+              const std::size_t bin = hook->binIndex(std::sqrt(k2));
+              if (bin == PmSpectralSourceHook::k_no_bin) return;
+              const double window = axis_window(kx, lengths.lx, shape.nx) * axis_window(ky, lengths.ly, shape.ny) *
+                  axis_window(kz, lengths.lz, shape.nz);
+              const double multiplicity = (iz == 0U || (nz_even && iz == nz_complex - 1U)) ? 1.0 : 2.0;
+              bin_power[bin] += multiplicity * norm * std::norm(fourier[index]) /
+                  std::max(window * window, 1.0e-12);
+              bin_modes[bin] += multiplicity;
+            });
+        hook->recordSpectrum(bin_power, bin_modes);
+      }
     }
     forEachLogicalSpectralMode(
         plan, shape,
@@ -4722,7 +4753,7 @@ void PmSolver::solvePoissonPeriodicImpl(
   const auto poisson_start = std::chrono::steady_clock::now();
   const BoxLengths lengths = effectiveBoxLengths(options);
   const bool spectral_operator_rebuilt =
-      m_impl->applyDerivedPoissonOperator(plan, lengths, options, m_shape);
+      m_impl->applyDerivedPoissonOperator(plan, lengths, options, m_shape, mean_density);
   if (profile != nullptr && spectral_operator_rebuilt) {
     ++profile->spectral_operator_rebuilds;
   }
