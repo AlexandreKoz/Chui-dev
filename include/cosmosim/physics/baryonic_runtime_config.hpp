@@ -43,8 +43,8 @@ bool ensureGasCompositionInitialized(core::SimulationState& state, const core::P
 struct GasCompositionInitialization {
   bool required = false;     // a built sidecar is waiting for publication
   bool initialized = false;  // fresh creation (not a restart restore)
+  core::MemoryReservation persistent;  // declared before the storage it covers, so it outlives it
   core::GasCompositionSidecar sidecar;
-  core::MemoryReservation persistent;
 };
 [[nodiscard]] GasCompositionInitialization prepareGasCompositionInitialization(
     const core::SimulationState& state, const core::PhysicsConfig& physics, core::MemoryGovernor* governor);

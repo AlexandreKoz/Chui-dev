@@ -472,14 +472,32 @@ T readPod(const std::vector<std::byte>& in, std::size_t& offset) {
 }
 }  // namespace
 
-void packGasCompositionIntoModuleSidecar(core::SimulationState& state) {
+void packGasCompositionIntoModuleSidecar(core::SimulationState& state, core::MemoryGovernor* governor) {
   const auto& sidecar = state.gas_composition;
   if (!sidecar.enabled()) return;
   sidecar.requireAlignedWith(state.gas_cells.gas_cell_id, "packGasCompositionIntoModuleSidecar");
+  const auto& d = sidecar.descriptor();
+  // Header (version, signature, lane count, row count), then id + packed row.
+  constexpr std::uint64_t k_header_bytes =
+      sizeof(d.layout_version) + sizeof(d.layout_signature) + sizeof(d.lane_count) + sizeof(std::uint64_t);
+  constexpr const char* k_context = "gas composition restart image";
+  const std::uint64_t row_values_bytes =
+      core::checkedMemoryBytesMultiply(sidecar.packedRowWidth(), sizeof(double), k_context);
+  const std::uint64_t image_bytes = core::checkedMemoryBytesAdd(
+      k_header_bytes,
+      core::checkedMemoryBytesMultiply(sidecar.rowCount(), sizeof(std::uint64_t) + row_values_bytes, k_context),
+      k_context);
+  const core::ModuleSidecarBlock* previous = state.sidecars.find(k_gas_composition_module);
+  const std::uint64_t previous_bytes = previous != nullptr ? previous->payload.capacity() : 0U;
+  // The new image coexists with the previous one until upsert replaces it.
+  const core::MemoryReservation row_scratch = reserveCommitted(
+      governor, core::MemoryClass::kScratchArena, row_values_bytes, "physics.gas_composition.restart_row");
+  core::MemoryReservation image = reserveCommitted(
+      governor, core::MemoryClass::kPersistentCache, image_bytes, "physics.gas_composition.restart_image");
   core::ModuleSidecarBlock block;
   block.module_name = k_gas_composition_module;
   block.schema_version = k_gas_composition_schema;
-  const auto& d = sidecar.descriptor();
+  block.payload.reserve(image_bytes);
   appendPod(block.payload, d.layout_version);
   appendPod(block.payload, d.layout_signature);
   appendPod(block.payload, d.lane_count);
@@ -489,6 +507,13 @@ void packGasCompositionIntoModuleSidecar(core::SimulationState& state) {
     for (const double v : sidecar.packRow(row)) appendPod(block.payload, v);
   }
   state.sidecars.upsert(std::move(block));
+  if (governor != nullptr) {
+    // The baseline now carries the new image instead of the previous one.
+    std::uint64_t baseline = governor->snapshot().baseline_owned_bytes;
+    baseline -= std::min(previous_bytes, baseline);
+    image.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(
+        baseline, state.sidecars.find(k_gas_composition_module)->payload.capacity(), k_context));
+  }
 }
 
 std::optional<AdmittedGasComposition> buildRestoredGasComposition(

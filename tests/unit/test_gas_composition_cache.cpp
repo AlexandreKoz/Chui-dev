@@ -281,9 +281,45 @@ void testCompositionAdmissionCases() {
   CHUI_REQUIRE(governor.snapshot().peak_reserved_bytes == 0U && !state.gas_composition.enabled());
 }
 
+// BAR-B04: the composition image written for a restart is admitted before it
+// is allocated, and the governor baseline follows its replacement.
+void testRestartImageAdmission() {
+  const core::PhysicsConfig physics = physicsFor(core::ThermochemistryBackendMode::kFixedHybrid);
+  core::SimulationState state = makeBareState(4096U);
+  (void)ph::ensureGasCompositionInitialized(state, physics);
+  const std::uint64_t width = state.gas_composition.packedRowWidth();
+  const std::uint64_t image_bytes = 24U + 4096U * (sizeof(std::uint64_t) + width * sizeof(double));
+  const auto image = [&state] { return state.sidecars.find(ph::k_gas_composition_module); };
+
+  core::MemoryGovernor small(core::MemoryGovernorPolicy{.hard_limit_bytes = image_bytes - 1U});
+  bool refused = false;
+  try {
+    ph::packGasCompositionIntoModuleSidecar(state, &small);
+  } catch (const core::MemoryAdmissionError&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused && image() == nullptr);
+  CHUI_REQUIRE(small.snapshot().reserved_bytes == 0U && small.snapshot().committed_bytes == 0U);
+
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{.hard_limit_bytes = 1U << 26U});
+  governor.setBaselineOwnedBytes(1000U);
+  ph::packGasCompositionIntoModuleSidecar(state, &governor);
+  CHUI_REQUIRE(image() != nullptr && image()->payload.size() == image_bytes);
+  CHUI_REQUIRE(image()->payload.capacity() == image_bytes);
+  CHUI_REQUIRE(governor.snapshot().baseline_owned_bytes == 1000U + image_bytes);
+  // The next checkpoint replaces the image: old and new coexist while it is
+  // built, and only the new one stays in the baseline.
+  ph::packGasCompositionIntoModuleSidecar(state, &governor);
+  const auto snapshot = governor.snapshot();
+  CHUI_REQUIRE(snapshot.baseline_owned_bytes == 1000U + image_bytes);
+  CHUI_REQUIRE(snapshot.peak_accounted_bytes >= 1000U + 2U * image_bytes);
+  CHUI_REQUIRE(snapshot.reserved_bytes == 0U && snapshot.committed_bytes == 0U);
+}
+
 }  // namespace
 
 int main() {
+  testRestartImageAdmission();
   testCompositionAdmissionCases();
   testRefreshRederivesMuBeforeTemperature();
   testLayoutEventsRederiveExactly();
