@@ -1666,3 +1666,15 @@ the arena during the hydro step.
 The MHD leases are recognised by owner label. If the governor has pooled live bytes under `<other>`, the whole
 communication class is counted, as before. A new MHD communication label must be added to the list in
 `HydroAmrRuntime`.
+
+## 2026-12-25 — MHD particle closure for equilibrium chemistry
+
+Decision (owner): with `equilibrium_primordial`, each MHD stage solves temperature from the cell's thermal energy
+together with its ionization equilibrium and takes the mean molecular weight from that solution, using the chemistry
+solver's own root finder, rates, UV background and self-shielding at the stage redshift. No new rates or coefficients.
+
+Interface change (additive): `mhd::MhdLevelAdvanceOptions::particle_closure_inverse_mu`, an optional callback
+`(index, cell, density, pressure, scale_factor) -> 1/mu`. Unset keeps the previous behavior. The root find moved from
+`thermochemistry.cpp` into `physics/equilibrium_particle_closure.hpp` with identical arithmetic. No config, restart or
+snapshot schema changes.
+
