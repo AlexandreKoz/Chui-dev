@@ -76,6 +76,11 @@ struct ThermochemistryConfig {
   const UvBackgroundTable* uv_background = nullptr;  // null => no UVB
   bool self_shielding = true;
   double isrf_g0_habing = 0.0;
+  // Order C5: true in runs with transported ionizing radiation, where the
+  // radiation solve owns H/He ionization, recombination, their cooling and
+  // heating (UV background included) and Compton exchange. advanceCell then
+  // leaves those alone; molecules, metals and dust stay here.
+  bool h_he_owned_by_radiation = false;
   double shielding_length_max_cm = 3.0857e20;  // 100 pc cap on the Jeans length
   // Metals.
   MetalCoolingMode metal_mode = MetalCoolingMode::kNone;
@@ -173,7 +178,8 @@ class ThermochemistrySolver {
                                             double temperature_k) const;
   // Volumetric net heating-cooling for diagnostics/tests.
   [[nodiscard]] CoolingHeatingTerms coolingHeating(const ThermochemistryCellInput& input,
-                                                   const NetworkState& n, double temperature_k) const;
+                                                   const NetworkState& n, double temperature_k,
+                                                   bool atomic_h_he_terms = true) const;
   // C02 ladder kernel bound to this solver's dataset (null without ions).
   [[nodiscard]] const MetalIonLadderSolver* metalIonSolver() const noexcept {
     return m_metal_ion_solver.get();
