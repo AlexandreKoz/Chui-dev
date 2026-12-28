@@ -22,20 +22,20 @@ Tallies of the rows below. Source written, by table:
 
 | Table | Rows | yes | partial | no |
 | --- | --- | --- | --- | --- |
-| Baryonic families | 24 | 17 | 7 | 0 |
+| Baryonic families | 24 | 16 | 8 | 0 |
 | MHD work items | 10 | 3 | 7 | 0 |
 | MHD general, ideal and non-ideal gates | 27 | 0 | 27 | 0 |
 | MHD performance gates | 12 | 0 | 12 | 0 |
 | MHD workload gates | 10 | 0 | 4 | 6 |
 | Radiation, black hole, AGN and RMHD capabilities | 39 | 4 | 27 | 8 |
 | Expanded physics | 56 | 2 | 47 | 7 |
-| **All** | 178 | 26 | 131 | 21 |
+| **All** | 178 | 25 | 132 | 21 |
 
 All 178 rows, by column:
 
 | Column | yes | partial | no | refused | not mapped |
 | --- | --- | --- | --- | --- | --- |
-| Source written | 26 | 131 | 21 | - | - |
+| Source written | 25 | 132 | 21 | - | - |
 | Reachable | 81 | 41 | 33 | 23 | - |
 | Tested | - | 82 | 44 | - | 52 |
 
@@ -170,7 +170,7 @@ From `bar_baryonic_audit_20261223.md` section 3. The plan places orders by findi
 | `BAR-A04` | Predictive and cost-aware AMR (`B07`) | A7 | yes | yes | partial | no | no |
 | `BAR-G01` | TreePM and KDK | A1, A2, A11 | yes | yes | partial | no | no |
 | `BAR-T01` | Time authority (`B02`) | A2 | yes | partial | partial | no | no |
-| `BAR-T02` | Multirate stepping | A1, A2 | yes | partial | not mapped | no | no |
+| `BAR-T02` | Multirate stepping, including hierarchical steps for gas runs (required, owner, 28 December 2026) | A1, A2, A12 | partial | partial | not mapped | no | no |
 | `BAR-M01` | Memory governance (`B04`, `B05`) | A3 | partial | partial | partial | no | no |
 | `BAR-M02` | CPU execution | A7 | yes | yes | not mapped | no | no |
 | `BAR-V01` | Science and QA, four modes | A11 | partial | partial | not mapped | no | no |

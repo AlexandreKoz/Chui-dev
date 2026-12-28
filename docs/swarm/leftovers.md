@@ -108,14 +108,17 @@ source files reverted the mixed case stops again with the same message.
 ## Physics audit findings (not leftovers of a merged pull request)
 
 From the [CHUI physics correctness audit](https://claude.ai/artifact/FyRjYNYeP94nqFCn1Zmo5y) at `6f2d9b07`. Kept
-separate because they were not listed by any merged pull request. Only finding 1 has a reserved order.
+separate because they were not listed by any merged pull request. Orders other than `A13` are proposed, not approved.
 
 | # | Finding | Order |
 | --- | --- | --- |
 | 1 | Star-forming equation of state is almost flat | `A13` (reserved) |
-| 2 | Cosmological gas starts fully neutral | none yet |
-| 3 | Default cooling backend is a one-line power law | none yet |
-| 4 | Unresolved supernovae use the shell-formation momentum | none yet |
-| 5 | Unresolved supernovae also deposit leftover energy as heat | none yet |
-| 6 | C II and O I cooling ignore the CMB | none yet |
-| 7 | Cosmic-ray pressure force is wrong for an oblique field | none yet |
+| 2 | Cosmological gas starts fully neutral | `A18` |
+| 3 | Default cooling backend is a one-line power law | `A16` |
+| 4 | Unresolved supernovae use the shell-formation momentum | `A19` |
+| 5 | Unresolved supernovae also deposit leftover energy as heat | `A19` |
+| 6 | C II and O I cooling ignore the CMB | `A18` |
+| 7 | Cosmic-ray pressure force is wrong for an oblique field | `D10` |
+
+Two items from the gravity and time stepping audit go to `A20` (proposed): the first global step ignores the gravity
+timestep limit, and the growth tests would pass with gravity 30% wrong.
