@@ -61,6 +61,10 @@ class MpiBhSupportExchange final : public physics::BhSupportExchange {
       std::span<const physics::BhSupportReply> replies) override;
   [[nodiscard]] bool allAgree(bool local_ok) override;
   [[nodiscard]] std::uint32_t worldRank() const noexcept override;
+  [[nodiscard]] std::uint32_t worldSize() const noexcept override;
+  [[nodiscard]] std::vector<std::vector<std::uint8_t>> exchangeBytes(
+      std::vector<std::vector<std::uint8_t>> send) override;
+  [[nodiscard]] std::vector<std::uint8_t> allgatherBytes(std::span<const std::uint8_t> local) override;
 
  private:
   [[nodiscard]] bool sphereIntersectsRank(const physics::BhSupportQuery& q, int rank) const;

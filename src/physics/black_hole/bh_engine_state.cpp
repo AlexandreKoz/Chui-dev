@@ -16,6 +16,9 @@ static_assert(std::is_standard_layout_v<BlackHoleEngineRecord>, "offsetof-based 
 static_assert(k_bh_engine_record_v1_bytes < k_bh_engine_record_v2_bytes &&
                   k_bh_engine_record_v2_bytes < sizeof(BlackHoleEngineRecord),
               "schema-3 fields must be strictly appended to the schema-2 row");
+static_assert(k_bh_engine_record_v2_bytes < k_bh_engine_record_v3_bytes &&
+                  k_bh_engine_record_v3_bytes < sizeof(BlackHoleEngineRecord),
+              "schema-4 fields must be strictly appended to the schema-3 row");
 static_assert(k_bh_engine_record_v1_bytes % alignof(double) == 0U && k_bh_engine_record_v1_bytes < sizeof(BlackHoleEngineRecord),
               "schema-2 fields must be strictly appended to the schema-1 row");
 
@@ -48,12 +51,14 @@ void validateBlackHoleEngineRecord(const BlackHoleEngineRecord& r, double g, dou
 BlackHoleEngineStore::BlackHoleEngineStore(const core::SimulationState& state) {
   const core::ModuleSidecarBlock* block = state.sidecars.find(k_bh_engine_module);
   if (block == nullptr) return;
-  // Schema 3 (current), or schema 2 / 1 (zero-extended on load: cursors, birth
-  // epoch and loss ledgers start at "none"). Any other schema/stride pair is
+  // Schema 4 (current), or schema 3 / 2 / 1 (zero-extended on load: cursors,
+  // birth epoch, loss and captured-composition ledgers start at "none"). Any other schema/stride pair is
   // refused (foreign bytes are never reinterpreted).
   std::size_t bytes_per_row = 0U;
   if (block->schema_version == k_bh_engine_schema && block->row_stride_bytes == sizeof(BlackHoleEngineRecord)) {
     bytes_per_row = sizeof(BlackHoleEngineRecord);
+  } else if (block->schema_version == k_bh_engine_schema_v3 && block->row_stride_bytes == k_bh_engine_record_v3_bytes) {
+    bytes_per_row = k_bh_engine_record_v3_bytes;
   } else if (block->schema_version == k_bh_engine_schema_v2 && block->row_stride_bytes == k_bh_engine_record_v2_bytes) {
     bytes_per_row = k_bh_engine_record_v2_bytes;
   } else if (block->schema_version == k_bh_engine_schema_v1 && block->row_stride_bytes == k_bh_engine_record_v1_bytes) {

@@ -1275,6 +1275,26 @@ struct ParticleMigrationCommit {
   // so a batched application stamps the same single epoch as one commit.
   std::optional<bool> destination_softening_expectation;
   bool advance_particle_generations = true;
+  // Module blocks that replace (or add to) the local ones as part of this
+  // commit, so rows for arriving particles and dropped rows of departing ones
+  // publish together with the particle tables (order C6).
+  std::vector<ModuleSidecarBlock> replaced_module_blocks;
+};
+
+// A fully built, not yet published particle migration (order C6). Only
+// commits with preserve_gas_cell_state can be staged: gas state is not part
+// of it. Callers may edit the staged particle and sidecar tables before they
+// publish.
+struct PreparedParticleMigration {
+  ParticleSoa particles;
+  ParticleSidecar particle_sidecar;
+  StarParticleSidecar star_particles;
+  BlackHoleParticleSidecar black_holes;
+  TracerParticleSidecar tracers;
+  ModuleSidecarRegistry sidecars;
+  ParticleSpeciesIndex particle_species_index;
+  std::array<std::uint64_t, k_particle_species_count> count_by_species{};
+  bool advance_particle_generations = true;
 };
 
 struct ParticleIdValidationResult {
@@ -1455,6 +1475,12 @@ class SimulationState {
       std::span<const std::uint32_t> local_indices,
       const HierarchicalTimeBinScheduler& scheduler) const;
   void commitParticleMigration(const ParticleMigrationCommit& commit);
+  // Two-phase form of commitParticleMigration for transactions that vote
+  // across ranks: every fallible step happens in prepare, which changes
+  // nothing; publish only moves the staged tables in. Nothing may change the
+  // particle tables or module blocks between the two.
+  [[nodiscard]] PreparedParticleMigration prepareParticleMigration(const ParticleMigrationCommit& commit);
+  void publishParticleMigration(PreparedParticleMigration&& prepared) noexcept;
   [[nodiscard]] std::vector<GasCellMigrationRecord> packGasCellMigrationRecords(
       std::span<const std::uint32_t> local_cell_rows,
       std::uint64_t ghost_hydro_epoch = 0) const;
@@ -1525,6 +1551,7 @@ class SimulationState {
   double m_common_last_drift_time_code = 0.0;
   double m_common_last_drift_scale_factor = 1.0;
   void bumpParticleIdentityGeneration() noexcept;
+  void migrateParticles(const ParticleMigrationCommit& commit, PreparedParticleMigration* prepared);
 
   std::uint64_t m_particle_index_generation = 0;
   std::uint64_t m_particle_mass_generation = 1;

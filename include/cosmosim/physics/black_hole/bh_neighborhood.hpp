@@ -19,6 +19,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <optional>
 #include <span>
@@ -58,6 +59,7 @@ enum class BhSupportRound : std::uint32_t {
   kRtAgnDeposit = 7,
   kRtStellarLocate = 8,
   kRtStellarDeposit = 9,
+  kSeedDonor = 10,  // order C6: densest owned gas cell of a halo
 };
 
 inline constexpr std::size_t k_bh_query_parameter_count = 32U;  // pass 02: +8 AGN slots (A05/A11/A14)
@@ -109,6 +111,19 @@ class BhSupportExchange {
   // Unanimous vote (logical AND over all ranks).
   [[nodiscard]] virtual bool allAgree(bool local_ok) = 0;
   [[nodiscard]] virtual std::uint32_t worldRank() const noexcept = 0;
+  // Order C6: collective variable-size exchanges for the records that do not
+  // fit a support query (particle samples, halo members, merger partners).
+  // exchangeBytes takes one payload per destination rank and returns one per
+  // source rank; allgatherBytes concatenates every rank's payload in rank
+  // order. The defaults are the single-rank identity.
+  [[nodiscard]] virtual std::uint32_t worldSize() const noexcept { return 1U; }
+  [[nodiscard]] virtual std::vector<std::vector<std::uint8_t>> exchangeBytes(
+      std::vector<std::vector<std::uint8_t>> send) {
+    return send;
+  }
+  [[nodiscard]] virtual std::vector<std::uint8_t> allgatherBytes(std::span<const std::uint8_t> local) {
+    return {local.begin(), local.end()};
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -212,6 +227,64 @@ auto collectiveStage(BhSupportExchange& exchange, std::string_view phase, Fn&& f
     return std::move(*result);
   }
 }
+
+// Collective: record lists by destination rank in, by source rank out.
+// Packing and decoding run as agreed stages named `phase`.
+template <typename T>
+[[nodiscard]] std::vector<std::vector<T>> exchangeRecords(BhSupportExchange& exchange, std::string_view phase,
+                                                          const std::vector<std::vector<T>>& send) {
+  static_assert(std::is_trivially_copyable_v<T>, "exchanged records are copied bytewise");
+  auto packed = collectiveStage(exchange, phase, [&] {
+    if (send.size() != exchange.worldSize()) throw std::logic_error("exchangeRecords: one list per rank required");
+    std::vector<std::vector<std::uint8_t>> out(send.size());
+    for (std::size_t r = 0; r < send.size(); ++r) {
+      out[r].resize(send[r].size() * sizeof(T));
+      if (!send[r].empty()) std::memcpy(out[r].data(), send[r].data(), out[r].size());
+    }
+    return out;
+  });
+  const auto received = exchange.exchangeBytes(std::move(packed));
+  return collectiveStage(exchange, phase, [&] {
+    std::vector<std::vector<T>> out(received.size());
+    for (std::size_t r = 0; r < received.size(); ++r) {
+      if (received[r].size() % sizeof(T) != 0U) throw std::runtime_error("exchangeRecords: truncated payload");
+      out[r].resize(received[r].size() / sizeof(T));
+      if (!out[r].empty()) std::memcpy(out[r].data(), received[r].data(), received[r].size());
+    }
+    return out;
+  });
+}
+
+// Collective: one record from every rank, in rank order.
+template <typename T>
+[[nodiscard]] std::vector<T> allgatherRecord(BhSupportExchange& exchange, const T& local) {
+  static_assert(std::is_trivially_copyable_v<T>, "exchanged records are copied bytewise");
+  std::array<std::uint8_t, sizeof(T)> bytes{};
+  std::memcpy(bytes.data(), &local, sizeof(T));
+  const auto all = exchange.allgatherBytes(bytes);
+  return collectiveStage(exchange, "support.record.allgather", [&] {
+    if (all.size() != sizeof(T) * exchange.worldSize()) throw std::runtime_error("allgatherRecord: size mismatch");
+    std::vector<T> out(exchange.worldSize());
+    std::memcpy(out.data(), all.data(), all.size());
+    return out;
+  });
+}
+
+// Axis-aligned box of the points a rank holds (stored coordinates).
+struct BhRankBox {
+  std::array<double, 3> lo{};
+  std::array<double, 3> hi{};
+  std::uint32_t occupied = 0U;
+  void add(const std::array<double, 3>& p) noexcept {
+    for (std::size_t a = 0; a < 3; ++a) {
+      lo[a] = occupied == 0U || p[a] < lo[a] ? p[a] : lo[a];
+      hi[a] = occupied == 0U || p[a] > hi[a] ? p[a] : hi[a];
+    }
+    occupied = 1U;
+  }
+};
+[[nodiscard]] bool bhSphereIntersectsBox(const std::array<double, 3>& center, double radius, const BhRankBox& box,
+                                         const PeriodicBox& domain) noexcept;
 
 // Bounded spatial bucket lookup of query spheres (stored coordinates).
 class BhProximityFilter {

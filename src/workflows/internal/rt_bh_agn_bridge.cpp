@@ -194,6 +194,19 @@ std::uint32_t MpiBhSupportExchange::worldRank() const noexcept {
   return static_cast<std::uint32_t>(m_mpi.worldRank());
 }
 
+std::uint32_t MpiBhSupportExchange::worldSize() const noexcept {
+  return static_cast<std::uint32_t>(m_mpi.worldSize());
+}
+
+std::vector<std::vector<std::uint8_t>> MpiBhSupportExchange::exchangeBytes(
+    std::vector<std::vector<std::uint8_t>> send) {
+  return parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
+}
+
+std::vector<std::uint8_t> MpiBhSupportExchange::allgatherBytes(std::span<const std::uint8_t> local) {
+  return m_mpi.allgatherBytesBounded(local);
+}
+
 RtBhAgnSourceBridge::RtBhAgnSourceBridge(const core::SimulationConfig& config, const core::UnitSystem& units,
                                          const parallel::MpiContext& mpi, std::array<double, 3> box, bool periodic)
     : m_config(config), m_units(units), m_mpi(mpi) {

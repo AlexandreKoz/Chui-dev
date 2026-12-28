@@ -17,6 +17,8 @@
 #include <span>
 #include <vector>
 
+#include "cosmosim/core/simulation_state.hpp"
+
 namespace cosmosim::core {
 class SimulationState;
 }
@@ -31,6 +33,8 @@ inline constexpr std::uint32_t k_bh_retired_ids_schema = 1U;
 
 // Append retired IDs (duplicates of an already retired ID are refused: a
 // particle is retired exactly once). The ledger stays sorted.
+[[nodiscard]] core::ModuleSidecarBlock buildRetiredParticleIdBlock(const core::SimulationState& state,
+                                                                   std::span<const std::uint64_t> added);
 void appendRetiredParticleIds(core::SimulationState& state, std::span<const std::uint64_t> ids);
 
 }  // namespace cosmosim::physics

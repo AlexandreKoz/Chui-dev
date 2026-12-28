@@ -63,6 +63,24 @@ struct BhMergerCriteria {
                                                                   const ProperFrameContext& frame,
                                                                   const PeriodicBox& box);
 
+// Order C6: the same selection when the candidates are spread over ranks.
+// Each rank passes the BHs it owns; candidates go only to ranks whose BH box
+// lies within the merge radius. A pair is accepted when each is the other's
+// best remaining partner, which repeated to exhaustion yields the set that
+// selectDisjointMergerPairs gives on the whole population. Collective; the
+// result holds one entry per LOCAL BH that merges.
+struct BhDistributedMergerMatch {
+  std::uint64_t local_id = 0U;
+  std::uint64_t partner_id = 0U;
+  std::uint32_t local_index = 0U;  // into the local candidate span
+  std::uint32_t partner_rank = 0U;
+  bool local_survives = false;
+};
+class BhSupportExchange;
+[[nodiscard]] std::vector<BhDistributedMergerMatch> selectDistributedMergerPairs(
+    std::span<const BhMergerCandidate> local, const BhMergerCriteria& criteria, const ProperFrameContext& frame,
+    const PeriodicBox& box, BhSupportExchange& exchange);
+
 // Combine engine records (survivor receives everything; extensive sums).
 [[nodiscard]] BlackHoleEngineRecord mergeBlackHoleEngineRecords(const BlackHoleEngineRecord& survivor,
                                                                 const BlackHoleEngineRecord& absorbed,
