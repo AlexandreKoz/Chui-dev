@@ -1,0 +1,106 @@
+# Leftovers from merged pull requests
+
+Built on 28 December 2026 from the bodies and reviews of every pull request merged into `swarm/integration` up to
+`01cb8f61` (#224). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
+`B9`, `B10`, `D9`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
+
+"Data" marks an item that also waits for a table or reference that is not in the repository. "Choice" marks one that
+also waits for the owner's physics choice.
+
+## Leftovers by order
+
+| Leftover | From | Order |
+| --- | --- | --- |
+| A rejected step cannot be retried with `treepm_pm_reuse_policy = stale_within_cadence` (refusal) | #187 | A15 |
+| No registered retry test for black holes, AGN, radiation, tracers or cooling; module sidecars not compared | #202 | A15 |
+| No test makes the governor refuse the rollback reservation; ledgers and diagnostics are not all compared on retry | #187 | A15 |
+| A fresh radiation state is moved into place before the commit vote | #214 | A15 |
+| The accretion owner check cannot see a reply lost between ranks; the radiation seal's hashing cost is unmeasured | #214 review | A15 |
+| `total.horizon_mass_increment_code` in `bh_engine.cpp` reads zero | #214 | A15 |
+| The radiation-bridge row reservation has no allocation test | #214 | A15 |
+| Restart after particle migration is equal only to round-off (also on 5 and 8 ranks) | #220, #223 | A15 |
+| Refine-and-merge results depend on rank count (about 1e-5) when the step is above the gravity limit; cause unknown | #177 review | A15 |
+| The flux-register check accepts a negative area on a side with no faces | #177 review | A15 |
+| Gas parent particles of separated cells are stale inside a step | #195 | A15 |
+| Single-file multi-rank snapshot verification does not check ID uniqueness; written snapshots are not repaired | #205 | A15 |
+| Particle IDs next to 2^63 push new cell IDs into the reserved half without error; old duplicated IDs resume silently | #205 review | A15 |
+| No registered test runs a whole TreePM solve with a rank without mesh planes | #223 review | A15 |
+| Generated-IC hybrid chemistry deck stops with "gas mass exceeds the element+dust mass"; cause unknown | #173 | A15 |
+| `EXP-I04`: radiation exchange and observables tables are not admitted | #210, #217 | A14 |
+| The non-MHD AMR donor ID list is uncapped | #208 | A14 |
+| Checkpoint manifest metadata is not reserved | #208 | A14 |
+| The generic controller's non-production donor callbacks have no pre-allocation bound | audit C20-02, #224 review | A14 |
+| Time-step row maps (8 B per cell) are outside the governor | #186 review | A14 |
+| Each closing kick reserves 96 B per particle even when no map is built | #195 review | A14 |
+| Collision table and topology reservations (`EXP-A06-07`) | #172, #179 | A14 |
+| No committed test for a one-rank refusal of the restart composition image | #217 | A14 |
+| Composition transport still gets one child ID for a mixed ISM ghost | #188 | A16 |
+| Older cooling code cools neutral gas far below 1e4 K and reads neutral temperature about half | #204 | A16 |
+| H2 critical density with exactly zero helium fraction goes through 0/0 | #204 | A16 |
+| The dual-energy neighbour switch can lose shock heat in fast bulk flows; about 1% of cells still differ. Choice | #204, #215 | A16 |
+| At AMR reflux the neighbour test sees only the coarse cell's own patch | #215 | A16 |
+| Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A6 |
+| Hot long-step cells still run out of chemistry substeps | #211 | A7 |
+| No real metal-ion rate table was tested. Data | #211 | A7 |
+| AGN refinement balance buffers: cost grows with patch count, not profiled | #185 | A7 |
+| Unequal masses are tested only with synthetic tables; the CLASS P(k) 1% comparison was not run. Data | #172, #221 | A17 |
+| Zoom runs with neutrinos are refused. Choice | #221 | A17 |
+| MHD with `linear_response` is untested on refined grids and face values are not compared | #221 | A17 |
+| No registered test runs `transfer_ratio` with species spectra | #221 | A17 |
+| `stale_within_cadence` with moving particles rejects the neutrino run; not investigated | #221 | A17 |
+| `d_ncdm[i]` column order cannot be verified against `ncdm_masses_ev` | #221 | A17 |
+| Neutrino phase sampling of the initial conditions (`EXP-N02`). Choice | #172, #221 | A9 |
+| Derefinement with composition on several ranks is untested | #222 (open) | B9 |
+| Dust, molecules and electron particle counts under MHD; feedback coupling | #222 (open) | B9 |
+| No real MHD coefficient table. Data | #222 (open) | B9 |
+| Open-boundary 16^3 non-ideal admission, and wall and multi-patch tiling, have no committed test | #178 | B9 |
+| MHD composition path not run with z-fastest rows or open boundaries | #200, #203 | B9 |
+| Mixed refine and coarsen of magnetic fields is untested | #191 | B10 |
+| A linear field picks up a false current at patch edges when the parent patch is alone | #191 | B10 |
+| Gravity and cooling work terms of the MHD energy budget; expansion work is not exported | #189, #192 | B10 |
+| Coarse-fine EMF authority | #189 | B10 |
+| `cube_mhd_ref_v01` stops with `MHD_NONPOSITIVE_STATE`. Choice: the dual-energy contract in draft #212 | #198, #204 | B10 |
+| `MHD-N06` manufactured solution needs a forcing interface | #192 | B7 |
+| The MHD communication budget counts a fixed label list; governor label-pool overflow is untested | #213 | B7 |
+| UV background and stellar and AGN source wiring; `photoionization` is still refused (refusal) | #175, #218 | C5 |
+| Stellar and AGN sources together with spectrum tables stay refused; no spectral table. Data | #218 | C5 |
+| Joint solve untested on 2 and 4 ranks, empty rank, expansion with Compton and mid-run restart | #218 review | C5 |
+| He III factor 2 not checked against Hummer 1994; He+ fit used outside its range | #218 | C5 |
+| No momentum gate on the photoionization path; long exponential-tail runs are refused | #182, #184 | C5 |
+| Grey thermal path has no row-order test | #194 | C7 |
+| Multi-rank single-file radiation output is refused (refusal) | #170 | A10 |
+| GPU and CUDA presets never built or run (blocked: no GPU) | #170, #184 | C9 |
+| Black hole gas drag, friction limiting the timestep, recoil, delayed binaries | #220 | C8 |
+| Merger local tidal context has no formula. Choice | #220 | C8 |
+| Merger drops the absorbed hole's feedback-energy and duty-cycle counters | #220 review | C8 |
+| Bondi and torque supply have no dedicated torque rank test | #220 | C8 |
+| Low accretion is not flagged with the spin model off; `held_inflow_mass_code` counts held mass again each interval | #174 | C8 |
+| Refined AGN support: no restart test, no split-gas rank test, a source with no pending budget drops its request | #185 | C8 |
+| Downstream AGN refinement (`RBA-K30`) needs thresholds. Choice | #185 | C8 |
+| MHD observables are refused (refusal); Ly-alpha coupling fixed at zero | #173 | D6 |
+| Polarized HI is zero; `traceStraightRay` and `traceOwnedRay` differ for rays lying in a face | #173, #183 | D7 |
+| OSKAR itself was never run on the export | #183 | D8 |
+| Lightcone with MHD and with hierarchical steps is refused (refusal); no HEALPix | #216 | D9 |
+| Resume from an older lightcone checkpoint needs a manual copy; a finished summary is not checked against its maps | #216 review | D9 |
+| Cosmic-ray electron losses take the CMB energy density with no runtime caller | #179 | D3 |
+| CMB primary data and atomic constants. Data | #172 | D6 |
+| RMHD decks need 3D initial conditions with a seed; RT deck fails the momentum ledger at high subcycles; zoom RMHD initial conditions missing | #180 | Lead |
+| Zoom and isolated initial conditions; final cube decks need the SSP yield table. Data | #198, #204 | Lead |
+| One `asan-debug` test runs past the 1800 s limit under ctest | #170 | Lead |
+| Documentation and ledger text from #220, #221 and other merged PRs is not yet added; #222 and `swarm/a9` change those files | #216, #220, #221 | Lead |
+| `python-debug` change #176 was never independently reviewed | #176 | Lead |
+
+## Physics audit findings (not leftovers of a merged pull request)
+
+From the [CHUI physics correctness audit](https://claude.ai/artifact/FyRjYNYeP94nqFCn1Zmo5y) at `6f2d9b07`. Kept
+separate because they were not listed by any merged pull request. Only finding 1 has a reserved order.
+
+| # | Finding | Order |
+| --- | --- | --- |
+| 1 | Star-forming equation of state is almost flat | `A13` (reserved) |
+| 2 | Cosmological gas starts fully neutral | none yet |
+| 3 | Default cooling backend is a one-line power law | none yet |
+| 4 | Unresolved supernovae use the shell-formation momentum | none yet |
+| 5 | Unresolved supernovae also deposit leftover energy as heat | none yet |
+| 6 | C II and O I cooling ignore the CMB | none yet |
+| 7 | Cosmic-ray pressure force is wrong for an oblique field | none yet |
