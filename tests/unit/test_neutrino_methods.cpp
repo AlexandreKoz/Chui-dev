@@ -691,6 +691,7 @@ c::SimulationState particleState() {
     state.particles.position_z_comoving[i] = (static_cast<double>(i / 16U) + 0.5) * 125.0;
     state.particles.mass_code[i] = 1.0e5;
   }
+  state.species.count_by_species[static_cast<std::size_t>(c::ParticleSpecies::kDarkMatter)] = 64U;
   state.rebuildSpeciesIndex();
   return state;
 }
@@ -826,6 +827,87 @@ void testMassGroupsReduceToDegenerate() {
   CHUI_REQUIRE(std::abs(split.back() - one.back()) > 1.0e-3);
 }
 
+// 24^3 gas cells filling the box as one root patch, beside the particles.
+c::SimulationState magnetizedState() {
+  constexpr std::uint32_t n = 24U;
+  constexpr std::uint32_t cells = n * n * n;
+  const double dx = 500.0 / n;
+  c::SimulationState state = particleState();
+  state.resizeCells(cells);
+  state.resizePatches(1U);
+  state.patches.patch_id[0] = 9101U;
+  state.patches.cell_count[0] = cells;
+  state.patches.extent_x_comoving[0] = 500.0;
+  state.patches.extent_y_comoving[0] = 500.0;
+  state.patches.extent_z_comoving[0] = 500.0;
+  state.patches.cell_dim_x[0] = n;
+  state.patches.cell_dim_y[0] = n;
+  state.patches.cell_dim_z[0] = n;
+  std::vector<c::GasCellIdentityRecord> ids;
+  for (std::uint32_t row = 0; row < cells; ++row) {
+    state.cells.center_x_comoving[row] = (row % n + 0.5) * dx;
+    state.cells.center_y_comoving[row] = ((row / n) % n + 0.5) * dx;
+    state.cells.center_z_comoving[row] = (row / (n * n) + 0.5) * dx;
+    const double density = 1.0e-3 * (1.0 + 0.1 * std::sin(2.0 * k::k_pi * state.cells.center_x_comoving[row] / 500.0));
+    state.cells.mass_code[row] = density * dx * dx * dx;
+    state.cells.patch_index[row] = 0U;
+    state.gas_cells.gas_cell_id[row] = 9301U + row;
+    state.gas_cells.density_code[row] = density;
+    state.gas_cells.pressure_code[row] = 1.0e-1;
+    state.gas_cells.internal_energy_code[row] = 150.0;
+    state.gas_cells.temperature_code[row] = 1.0e4;
+    state.gas_cells.sound_speed_code[row] = 13.0;
+    ids.push_back({.gas_cell_id = 9301U + row, .parent_particle_id = std::nullopt, .owning_patch_id = 9101U,
+                   .local_cell_row = row});
+  }
+  state.replaceGasCellIdentityRecords(std::move(ids));
+  state.rebuildSpeciesIndex();
+  return state;
+}
+
+// A8: MHD with a linear-response source. A rejected global step leaves no trace
+// in the response history: it equals a restart that takes half the step.
+void testMagnetizedRetryWithLinearResponse() {
+  namespace wf = cosmosim::workflows;
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / "chui_a8_mhd";
+  fs::remove_all(root);
+  fs::create_directories(root);
+  std::string deck = workflowDeck(root, "0.1, 0.1, 0.1", {0.5, 0.5, 0.5}, "mhd");
+  const auto replace = [&](const std::string& from, const std::string& to) {
+    deck.replace(deck.find(from), from.size(), to);
+  };
+  replace("hierarchical_max_rung = 2\n", "hierarchical_max_rung = 0\nglobal_step_max_retries = 1\n");
+  replace("treepm_update_cadence_steps = 2\ntreepm_pm_reuse_policy = multirate_outer_kick\n",
+          "treepm_update_cadence_steps = 1\n");
+  replace("enable_cooling = false\n", "enable_cooling = false\nenable_black_hole_agn = false\n");
+  deck += "[mhd]\nenabled = true\n[mhd_io]\ninitial_field_seed = uniform\n"
+          "initial_field_uniform_b_x_comoving = 0.001\n";
+  const c::FrozenConfig frozen = c::loadFrozenConfigFromString(deck, "a8_mhd");
+  const wf::ReferenceWorkflowRunner runner(frozen);
+  const c::SimulationState initial = magnetizedState();
+  constexpr double k_dt = 2.0e-6;
+  const auto opening = runner.run(root / "opening", {.dt_time_code = k_dt, .write_outputs = true,
+                                                     .initial_state_override = &initial, .max_steps_override = 1});
+  const auto opening_read = cosmosim::io::readRestartCheckpointHdf5(opening.restart_path);
+  const auto clean = runner.run(root / "clean", {.dt_time_code = 0.5 * k_dt, .write_outputs = true,
+                                                 .restart_state_override = &opening_read, .max_steps_override = 1});
+  const auto retried = runner.run(
+      root / "retried", {.dt_time_code = k_dt, .write_outputs = true, .initial_state_override = &initial,
+                         .max_steps_override = 2,
+                         .global_step_test_reject_point = wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf,
+                         .global_step_test_reject_step = 1U});
+  const auto a = cosmosim::io::readRestartCheckpointHdf5(retried.restart_path);
+  const auto b = cosmosim::io::readRestartCheckpointHdf5(clean.restart_path);
+  CHUI_REQUIRE(a.integrator_state.current_time_code == b.integrator_state.current_time_code);
+  CHUI_REQUIRE(a.state.gas_cells.density_code.size() == b.state.gas_cells.density_code.size());
+  for (std::size_t i = 0; i < a.state.gas_cells.density_code.size(); ++i) {
+    CHUI_REQUIRE(a.state.gas_cells.density_code[i] == b.state.gas_cells.density_code[i]);
+  }
+  CHUI_REQUIRE(historyBlock(a).payload == historyBlock(b).payload);
+  fs::remove_all(root);
+}
+
 int main(int argc, char** argv) {
 #if COSMOSIM_ENABLE_MPI
   MPI_Init(&argc, &argv);
@@ -838,6 +920,7 @@ int main(int argc, char** argv) {
   if (only == "workflow_unequal" || only.empty()) {
     testWorkflowRestartAndSpectra("0.06, 0.06, 0.12", {0.3, 0.3, 0.7}, "unequal", 4U);
   }
+  if (only == "mhd" || only.empty()) testMagnetizedRetryWithLinearResponse();
   if (only == "groups" || only.empty()) {
     testLinearResponseColdLimit({1.0, 2.0});
     testMassGroupsReduceToDegenerate();

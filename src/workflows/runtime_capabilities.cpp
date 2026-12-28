@@ -482,15 +482,6 @@ std::string mhdProductionDispatchRefusal(const core::SimulationConfig& config,
            "contract yet; species composition itself is transported by the magnetized update "
            "(pass 06) and accepted-epoch publication is owned by the analysis runtime";
   }
-  // Pass 04 (M04-01): MHD requires global-step retries; the time-dependent
-  // linear-response neutrino history is a live stateful PM hook whose
-  // rollback is verified only for the shared gravity cycle transaction added
-  // in pass 04 and remains unvalidated for the combined path.
-  if (config.extended.neutrinos.method == core::NeutrinoMethodConfig::kLinearResponse) {
-    return "extended.neutrinos.method=linear_response with MHD is refused: the combined "
-           "global-step retry of the spectral response history is not yet validated "
-           "(pass-04 M04-01); background_only and transfer_ratio are stateless and admitted";
-  }
 #if !COSMOSIM_ENABLE_HDF5
   return "MHD requires an HDF5-enabled build: cosmosim_restart_v26 and snapshot v7 are the only "
          "magnetic restart/output authorities";
