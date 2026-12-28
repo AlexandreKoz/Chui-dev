@@ -25,6 +25,14 @@ Full list of open items, with the order that takes each: `docs/swarm/leftovers.m
   neutrino force. Open: AMR gas lifecycle and memory admission, the refused combinations, cross-method and
   free-streaming checks (A21), phase sampling (A22), reference comparisons and CUDA.
 
+## 2026-12-28 — early-universe gas chemistry and HEALPix lightcone, PRs #236, #238 (MERGED; items OPEN)
+
+- **D9 (#236, PARTIAL, NOT_QUALIFIED).** Full-sky HEALPix RING maps and a stronger force-free MHD leak test. Open:
+  hierarchical steps, MHD with AMR regrid.
+- **A18 (#238, PARTIAL).** Fresh `cosmo_cube` and `zoom_in` compositions start with residual free electrons, and C II
+  and O I fine-structure cooling includes the CMB. Open: no committed test through the two workflow call sites; ladder
+  and element-table C II and O I losses get no CMB term (A16).
+
 ## 2026-12-25 — B3 (MHD-21B): chemistry with MHD on several ranks (IN REVIEW; items OPEN)
 
 Admitted: a coefficient table with gas composition on several ranks (`fixed_hybrid`, `fixed_detailed`, adaptive

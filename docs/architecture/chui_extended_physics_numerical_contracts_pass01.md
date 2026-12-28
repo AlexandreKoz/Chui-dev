@@ -372,7 +372,7 @@ crossing-beam M1 vs VET comparison, MPI/regrid RT, RT–MHD coupling.
   `(F − F_eq)_a / (3 κ_n)` is not the force. Each face takes
   `f_a = b_a (b·H)/(3 κ_∥) − [∂_a P − b_a (b·∇P)]`, `H = F − F_eq` (substep average): flux-based along the field, full
   pressure gradient across it, with central transverse differences and the four-face mean for the transverse
-  components of `H`. On a one-cell axis `H` is the relaxed diffusive flux. `κ_∥ = 0` gives `−∇P`; weak-field faces use
+  components of `H`. The spectral solver also multiplies the along-field term by the face's `φ_b`. On a one-cell axis `H` is the relaxed diffusive flux. `κ_∥ = 0` gives `−∇P`; weak-field faces use
   `H_a/(3 κ_iso)`. The energy exchange is `(u + v_st)` times this impulse.
 * **CR04 spectra (recalled leads: Girichidis et al. 2020; Miniati 2001).** p̃ = p/(mc) bins; fixed-bin
   reference (number only, f constant per bin) and piecewise power law (number + energy conserved,
