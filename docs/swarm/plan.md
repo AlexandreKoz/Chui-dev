@@ -186,8 +186,8 @@ date never makes partial work complete.
 A12, B8 and C10 remain mandatory.
 
 The days are estimates. An order starts only when what it needs is merged, and never beside an order that shares a
-file. The owner merges every morning and evening, 1 January included. Two choices are still open: A6's evidence limit
-(per interval or per stage) and whether A16 moves nine more decks. B10 and A13 have no order files yet, so check their
+file. The owner merges every morning and evening, 1 January included. One choice is still open: A6's evidence limit
+(per interval or per stage). A16's deck list is decided (`orders/a16.md`). B10 and A13 have no order files yet, so check their
 files against the other running orders before starting them, B10 against A18 in particular.
 
 | Day | Start or finish | Full run covering the batch |
