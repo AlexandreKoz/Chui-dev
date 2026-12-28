@@ -1059,12 +1059,15 @@ void mhdWorkflowCases(const par::MpiContext& mpi, const fs::path& base) {
     rest.gas_cells.velocity_y_peculiar[row] = 0.0;
     rest.gas_cells.pressure_code[row] = (2.0 / 3.0) * 6.0e9 * 150.0;
   }
-  for (const auto& [name, b_x] : {std::pair<const char*, double>{"rest_weak", 1.0e-8}, {"rest_strong", k_strong_b}}) {
+  for (const auto& [name, b_x] : {std::pair<const char*, double>{"rest_weak", 1.0e-8}, {"rest_unit", 1.0}, {"rest_strong", k_strong_b}}) {
     (void)wf::ReferenceWorkflowRunner(
         core::loadFrozenConfigFromString(deck("run", size, 1, mhdSections(b_x)), name))
         .run(base / name, options(rest));
   }
   if (g_rank == 0) {
+    // All four maps, between two fields far below the thermal energy.
+    compareMaps(base / "rest_weak" / "run", base / "rest_unit" / "run", 1.0e-9,
+                "MHD: maps independent of a weak force-free field");
     compareMaps(base / "rest_weak" / "run", base / "rest_strong" / "run", 1.0e-9,
                 "MHD: maps independent of a force-free field", k_pixels * k_pixels, false);
     // kSZ is zero for gas at rest; what is left is round-off, so it is bounded
