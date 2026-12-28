@@ -3823,7 +3823,8 @@ std::string restartConfigurationCompatibilityRecord(
   if (restart.normalized_config_hash_hex == current.provenance.config_hash_hex) {
     if (restart.normalized_config_text != current.normalized_text) fail("hash agrees but normalized text differs");
     // Preserve a previous migration record across subsequent exact resumes.
-    for (const std::string revision : {"treepm_normalized_defaults_v2", "treepm_normalized_defaults_v1"}) {
+    for (const std::string revision : {"inert_added_keys_v1", "treepm_normalized_defaults_v2",
+                                       "treepm_normalized_defaults_v1"}) {
       const std::string historical_begin = "restart_config_compatibility_begin="+revision+"\n";
       const std::string historical_end = "restart_config_compatibility_end="+revision+"\n";
       const auto begin = restart.provenance.derived_runtime_state.find(historical_begin);
@@ -3833,6 +3834,27 @@ std::string restartConfigurationCompatibilityRecord(
       return restart.provenance.derived_runtime_state.substr(begin,end+historical_end.size()-begin);
     }
     return {};
+  }
+  // A key added without changing this run: the checkpoint lacks it, the current
+  // value cannot act (or is the historical behaviour) and nothing else differs.
+  if (restart.payload_integrity_verified &&
+      restart.normalized_config_text.find("\nhydro_dual_energy_neighbor_eta = ") == std::string::npos) {
+    std::string without = current.normalized_text;
+    const auto position = without.find("\nhydro_dual_energy_neighbor_eta = ");
+    if (position != std::string::npos) {
+      without.erase(position, without.find('\n', position + 1U) - position);
+      if (without == restart.normalized_config_text) {
+        if (current.config.numerics.hydro_dual_energy != core::HydroDualEnergyConfigMode::kOff &&
+            current.config.numerics.hydro_dual_energy_neighbor_eta != 0.0) {
+          fail("checkpoint predates numerics.hydro_dual_energy_neighbor_eta; set it to 0 to resume");
+        }
+        return "restart_config_compatibility_begin=inert_added_keys_v1\n"
+               "added_key=numerics.hydro_dual_energy_neighbor_eta\n"
+               "original_normalized_hash_hex=" + restart.normalized_config_hash_hex + "\n"
+               "derived_normalized_hash_hex=" + current.provenance.config_hash_hex + "\n"
+               "restart_config_compatibility_end=inert_added_keys_v1\n";
+      }
+    }
   }
   // This exact historical default projection is also valid for the current
   // fully verified v24 checkpoint. v24 adds output-cadence integrity but does
@@ -4043,6 +4065,12 @@ std::string restartConfigurationCompatibilityRecord(
     removeKeyLines({"hydro_reconstruction", "hydro_slope_limiter", "hydro_integration_scheme",
         "hydro_riemann_solver", "hydro_dual_energy", "hydro_dual_energy_eta",
         "node_memory_admission", "node_memory_budget_bytes", "node_memory_reserve_bytes"});
+  }
+  // Neighbourhood dual-energy threshold: inert here, because this migration
+  // path already requires numerics.hydro_dual_energy = off.
+  if (projected.find("\nhydro_dual_energy_neighbor_eta = ") != std::string::npos &&
+      restart.normalized_config_text.find("\nhydro_dual_energy_neighbor_eta = ") == std::string::npos) {
+    removeKeyLines({"hydro_dual_energy_neighbor_eta"});
   }
   // Patch 52 key (T02 event publication-lag bound). A checkpoint written
   // before it carries no value; only the default (0 = no extra clip, lag
