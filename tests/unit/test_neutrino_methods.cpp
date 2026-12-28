@@ -1029,13 +1029,17 @@ int main(int argc, char** argv) {
 #endif
   // Optional single-case selector for the fail-first runs.
   const std::string only = argc > 1 ? argv[1] : "";
-  if (only == "workflow_equal" || only.empty()) {
+  // The TreePM workflow cases need the production FFT backend. A build without
+  // FFTW skips these cases only.
+  const bool tree_pm = cosmosim::gravity::treePmSupportedByBuild();
+  if (!tree_pm) std::cout << "skipping TreePM workflow cases: no production FFT backend\n";
+  if (tree_pm && (only == "workflow_equal" || only.empty())) {
     testWorkflowRestartAndSpectra("0.1, 0.1, 0.1", {0.5, 0.5, 0.5}, "equal", 3U);
   }
-  if (only == "workflow_unequal" || only.empty()) {
+  if (tree_pm && (only == "workflow_unequal" || only.empty())) {
     testWorkflowRestartAndSpectra("0.06, 0.06, 0.12", {0.3, 0.3, 0.7}, "unequal", 4U);
   }
-  if (only == "mhd" || only.empty()) testMagnetizedRetryWithLinearResponse();
+  if (tree_pm && (only == "mhd" || only.empty())) testMagnetizedRetryWithLinearResponse();
   if (only == "pm" || only.empty()) {
     testCapturedSpectrumMatchesMeshEstimator();
     testLongRangeForceSplitWithMultiplier();
