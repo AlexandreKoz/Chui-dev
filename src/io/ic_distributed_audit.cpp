@@ -606,15 +606,15 @@ void validateDistributedTotals(
     const parallel::MpiContext& mpi_context,
     const core::SimulationState& state,
     const IcManifest& manifest,
-    const std::array<double, 5>& local_source_mass) {
+    const std::array<double, core::k_particle_species_count>& local_source_mass) {
   struct LocalTotals {
-    std::array<std::uint64_t, 5> counts{};
-    std::array<double, 5> masses{};
+    std::array<std::uint64_t, core::k_particle_species_count> counts{};
+    std::array<double, core::k_particle_species_count> masses{};
   };
   const LocalTotals local = runCollectivePhase<LocalTotals>(
       mpi_context, "IC distributed local totals", [&]() {
         LocalTotals totals;
-        std::array<CompensatedMassAccumulator, 5> mass_accumulators{};
+        std::array<CompensatedMassAccumulator, core::k_particle_species_count> mass_accumulators{};
         for (std::size_t index = 0; index < state.particles.size(); ++index) {
           const std::uint32_t species =
               state.particle_sidecar.species_tag[index];
@@ -636,35 +636,35 @@ void validateDistributedTotals(
         return totals;
       });
 
-  std::array<std::uint64_t, 5> global_counts{};
+  std::array<std::uint64_t, core::k_particle_species_count> global_counts{};
   mpiAllreduce(
-      local.counts.data(), global_counts.data(), 5, MPI_UINT64_T, MPI_SUM,
+      local.counts.data(), global_counts.data(), static_cast<int>(core::k_particle_species_count), MPI_UINT64_T, MPI_SUM,
       MPI_COMM_WORLD);
 
   // Source and final totals are reduced in the same collective and lane order
   // after compensated local accumulation. This intentionally avoids comparing
   // totals produced by different MPI reduction trees. The scientific contract
   // remains tolerance equivalence rather than bitwise rank-count invariance.
-  std::array<double, 10> local_mass_lanes{};
-  std::array<double, 10> global_mass_lanes{};
-  for (std::size_t species = 0; species < 5U; ++species) {
+  std::array<double, 2U * core::k_particle_species_count> local_mass_lanes{};
+  std::array<double, 2U * core::k_particle_species_count> global_mass_lanes{};
+  for (std::size_t species = 0; species < core::k_particle_species_count; ++species) {
     local_mass_lanes[species] = local.masses[species];
-    local_mass_lanes[5U + species] = local_source_mass[species];
+    local_mass_lanes[core::k_particle_species_count + species] = local_source_mass[species];
   }
   mpiAllreduce(
       local_mass_lanes.data(), global_mass_lanes.data(),
       static_cast<int>(global_mass_lanes.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-  std::array<double, 5> global_final_mass{};
-  std::array<double, 5> global_source_mass{};
-  for (std::size_t species = 0; species < 5U; ++species) {
+  std::array<double, core::k_particle_species_count> global_final_mass{};
+  std::array<double, core::k_particle_species_count> global_source_mass{};
+  for (std::size_t species = 0; species < core::k_particle_species_count; ++species) {
     global_final_mass[species] = global_mass_lanes[species];
-    global_source_mass[species] = global_mass_lanes[5U + species];
+    global_source_mass[species] = global_mass_lanes[core::k_particle_species_count + species];
   }
 
-  const std::array<std::uint64_t, 5> expected_counts =
-      runCollectivePhase<std::array<std::uint64_t, 5>>(
+  const std::array<std::uint64_t, core::k_particle_species_count> expected_counts =
+      runCollectivePhase<std::array<std::uint64_t, core::k_particle_species_count>>(
           mpi_context, "IC distributed expected totals", [&]() {
-            std::array<std::uint64_t, 5> expected{};
+            std::array<std::uint64_t, core::k_particle_species_count> expected{};
             for (std::size_t type = 0; type < kParticleTypeCount; ++type) {
               if (manifest.num_part_total[type] == 0U) {
                 continue;

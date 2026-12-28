@@ -7,8 +7,14 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <cstdio>
 
 #include <hdf5.h>
+
+#include "cosmosim/core/build_config.hpp"
+#if COSMOSIM_ENABLE_MPI
+#include <mpi.h>
+#endif
 
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/cosmology.hpp"
@@ -381,7 +387,70 @@ void writeManifestRuntimeConfig(
 
 }  // namespace
 
-int main() {
+#if COSMOSIM_ENABLE_MPI
+// Run by hand under mpiexec (no multi-rank CTest entry yet): the neutrino run
+// with stop and resume on several ranks.
+int runNeutrinoRanks(int world_size, int world_rank) {
+  namespace core = cosmosim::core;
+  const std::filesystem::path root =
+      std::filesystem::current_path() / ("manifest_runtime_ranks_tmp_np" + std::to_string(world_size));
+  if (world_rank == 0) {
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+  for (const std::string method : {"particles", "delta_f"}) {
+    const std::filesystem::path source = root / ("nu_" + method + ".hdf5");
+    std::string text = neutrinoConfigText(source, root, method);
+    text += "[parallel]\nmpi_ranks_expected = " + std::to_string(world_size) + "\n";
+    const auto frozen = core::loadFrozenConfigFromString(text, "nu_" + method);
+    if (world_rank == 0) writeNeutrinoSource(source, frozen.config);
+    MPI_Barrier(MPI_COMM_WORLD);
+    const cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
+    const auto full = runner.run(root / ("run_" + method), cosmosim::workflows::ReferenceWorkflowOptions{});
+    assert(full.completed_steps == 2U && full.global_particle_count == 128U);
+    assert(full.restart_roundtrip_ok && full.snapshot_roundtrip_ok);
+
+    cosmosim::workflows::ReferenceWorkflowOptions one_step;
+    one_step.max_steps_override = 1U;
+    const auto first = runner.run(root / ("first_" + method), one_step);
+    const auto checkpoint = cosmosim::io::readRestartCheckpointHdf5(first.restart_path);
+    one_step.restart_state_override = &checkpoint;
+    const auto resumed = runner.run(root / ("resumed_" + method), one_step);
+    assert(resumed.final_state_digest == full.final_state_digest);
+
+    // A rejected first step is rolled back and retried at half the interval,
+    // with every neutrino particle and its lane intact.
+    const auto retry_frozen = core::loadFrozenConfigFromString(
+        text + "[numerics]\nglobal_step_max_retries = 1\n", "nu_retry_" + method);
+    cosmosim::workflows::ReferenceWorkflowOptions reject;
+    reject.global_step_test_reject_point =
+        cosmosim::workflows::GlobalStepTestRejectPoint::kAfterSecondSourceHalf;
+    const auto retried = cosmosim::workflows::ReferenceWorkflowRunner(retry_frozen).run(root / ("retry_" + method), reject);
+    assert(retried.completed_steps == 2U && retried.global_particle_count == 128U);
+    assert(retried.final_time_code < full.final_time_code);  // the first step was halved
+    assert(retried.restart_roundtrip_ok);
+    if (world_rank == 0) {
+      std::printf("np=%d method=%s final_state_digest=%llu\n", world_size, method.c_str(),
+                  static_cast<unsigned long long>(full.final_state_digest));
+    }
+  }
+  return 0;
+}
+
+#endif
+
+int main(int argc, char**) {
+#if COSMOSIM_ENABLE_MPI
+  MPI_Init(nullptr, nullptr);
+  struct MpiGuard { ~MpiGuard() { MPI_Finalize(); } } mpi_guard;
+  int world_size = 1;
+  int world_rank = 0;
+  MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+  MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
+  // Any argument selects the rank run on one rank too.
+  if (world_size > 1 || argc > 1) return runNeutrinoRanks(world_size, world_rank);
+#endif
   const std::filesystem::path root =
       std::filesystem::current_path() / "manifest_runtime_test_tmp";
   std::filesystem::remove_all(root);
@@ -465,6 +534,11 @@ int main() {
   assert(conflict_rejected);
 
   checkNeutrinoParticles(root, services);
+#if COSMOSIM_ENABLE_MPI
+  // Stop and resume plus a rejected, retried step (the rank run on one rank).
+  runNeutrinoRanks(1, 0);
+  std::filesystem::remove_all("manifest_runtime_ranks_tmp_np1");
+#endif
 
   std::filesystem::remove_all(root);
   return 0;

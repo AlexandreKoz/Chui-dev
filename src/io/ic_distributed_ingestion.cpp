@@ -962,8 +962,8 @@ IcReadResult readDistributedGadgetArepoHdf5Ic(
           });
 
   std::set<std::size_t> assigned_files;
-  std::array<double, 5> local_source_mass{};
-  std::array<distributed_audit_internal::CompensatedMassAccumulator, 5>
+  std::array<double, core::k_particle_species_count> local_source_mass{};
+  std::array<distributed_audit_internal::CompensatedMassAccumulator, core::k_particle_species_count>
       local_source_mass_accumulators{};
   std::unordered_map<std::size_t, IcReaderSession> reader_sessions;
   for (std::size_t file_index = 0;
