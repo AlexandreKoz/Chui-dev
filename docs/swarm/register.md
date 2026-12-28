@@ -60,7 +60,7 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | B2 | DELIVERED | Donor cap before allocation and readback verification (#208, #213) | A14 (leftovers) |
 | B4 | PARTIAL | Mixed refine and coarsen untested; false current at patch edges (#191) | B10 |
 | B5 | PARTIAL | Gravity and cooling work terms open; `MHD-N06` moved to B7 (#189, #192) | B10, B7 |
-| C1 | DELIVERED | Faults around every rename and sync on 1, 2 and 4 ranks (#171). No multi-node filesystem | none |
+| C1 | DELIVERED | Faults around every rename and sync on 1, 2 and 4 ranks (#171). No multi-node filesystem | A15 (leftovers) |
 | C2 | DELIVERED | Budgets close as vectors; old checkpoints load (#174) | C8 (leftovers) |
 | C3 | DELIVERED | Gross and net photons, energy ledger, collective rank failures (#175, #181) | C5 (leftovers) |
 | C4 | DELIVERED | Every cell found and target width kept (#185) | C8 (leftovers) |
@@ -112,31 +112,32 @@ none of the five on record.
 | `MHD-MP03` | met | label overflow and long regrid run untested | counted labels only | part | part | `integration_global_step_gas_retry_mhd_mpi_np4` | #213 | no |
 | `MHD-MP05` | met | not measured beyond the tiled cases | met | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no |
 | `RBA-K02` | met | fresh radiation state moved before the vote | met | part | part | `unit_source_transaction` | #175, #181, #214 | no |
-| `RBA-K04` | met | no black hole deck run on several ranks in #174 | not shown | part | part | `unit_bh_agn_numerics` | #174 | no |
+| `RBA-K04` | met | no checkpoint round trip of a populated vector-disk block | not shown | part | part | `integration_bh_engine_interval` | #174 | no |
 | `RBA-K05` | met | retry injection and HDF5 restart shown; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no |
 | `RBA-K07` | met | tidal context not evaluated | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #174, #220 | no |
 | `RBA-K08` | met | whole row not shown | met | part | part | `unit_rt_bh_agn_pass02` | #214 | no |
 | `RBA-K10` | met | no restart or split-gas test of a refined support | not shown | part | met | `unit_rt_bh_agn_pass03`, `integration_bh_engine_interval` | #185 | no |
-| `RBA-K11` | met | grey row-order path untested | not shown | part | part | `unit_rmhd_integration` | #194, #199 | no |
-| `RBA-K12` | partial | no RMHD deck runs | not shown | part | part | `unit_rmhd_integration` | #182 | no |
+| `RBA-K11` | met | grey row-order path untested | not shown | part | part | `unit_rt_photochemistry_runtime`, `unit_rmhd_integration` | #194, #199 | no |
+| `RBA-K12` | partial | no RMHD deck runs | not shown | part | part | `unit_rt_bh_agn_pass02` | #182 | no |
 | `RBA-K13` | refused | stage 2 missing; joint solve untested on several ranks | stage lanes admitted | part | part | `unit_rt_photochemistry_runtime` | #175, #184, #218 | no |
 | `RBA-K18` | met | whole row not shown | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #185, #194 | no |
 | `RBA-K20` | partial | whole row not shown | EXP-I04 open | part | part | `unit_memory_governor_best_effort` | #210 | no |
-| `RBA-K22` | met | no populated black hole restart round trip in #174 | not shown | part | part | `unit_bh_agn_numerics` | #174 | no |
-| `RBA-K23` | partial | thick state missing | not shown | part | part | `unit_black_hole_agn` | #174 | no |
-| `RBA-K24` | partial | no parameter-file run of the jet | not shown | part | part | `unit_black_hole_agn` | #174 | no |
-| `RBA-K25` | partial | recoil off | not shown | part | part | `unit_rt_bh_agn_pass02` | #174 | no |
-| `EXP-S01` | met | consumer proof for cosmic rays missing | not shown | part | part | `unit_thermochemistry_backends`, `unit_cosmological_background` | #172, #179 | no |
+| `RBA-K22` | met | no populated black hole restart round trip in #174 | not shown | part | part | `integration_bh_engine_interval` | #174 | no |
+| `RBA-K23` | partial | thick state missing | not shown | part | part | `integration_bh_engine_interval` | #174 | no |
+| `RBA-K24` | partial | no parameter-file run of the jet | not shown | part | part | `integration_bh_engine_interval` | #174 | no |
+| `RBA-K25` | partial | recoil off | not shown | part | part | `integration_bh_engine_interval` | #174 | no |
+| `EXP-S01` | met | consumer proof for cosmic rays missing | not shown | part | part | `unit_thermochemistry_backends` | #172, #179 | no |
 | `EXP-S02` | partial | CMB data and constants missing | not shown | part | part | `unit_spectral_data` | #172, #179 | no |
 | `EXP-S03-a` | met | MPI and output shown; restart and AMR output not shown | collision table not reserved | met | part | `integration_distributed_rays_mpi_np4` | #173, #183, #190 | no |
 | `EXP-S03-b` | partial | MHD and hierarchical steps refused | met | part | part | `integration_lightcone_mpi_np4` | #216 | no |
-| `EXP-N01` | met | CLASS comparison not run | not shown | part | part | `unit_cosmological_background` | #172 | no |
-| `EXP-N02` | partial | phase sampling open | not shown | part | part | `unit_neutrino_methods` | #172 | no |
+| `EXP-N01` | met | CLASS comparison not run | not shown | no test added by a merged PR | part | `unit_cosmological_background` (not changed by #172) | #172 | no |
+| `EXP-N02` | partial | phase sampling open | not shown | part | part | `unit_spectral_data` | #172 | no |
 | `EXP-N03` | met | zoom refused; refined MHD untested; CLASS gate not run | not shown | part | part | `unit_neutrino_methods`, `integration_reference_workflow_distributed_treepm_mpi_two_rank` | #221 | no |
 | `EXP-N05-a` | partial | transfer_ratio spectra untested | not shown | part | part | `unit_neutrino_methods` | #221 | no |
 | `EXP-R01` | partial | stage 2 missing | stage lanes admitted | part | part | `unit_rt_photochemistry_runtime` | #218 | no |
 | `EXP-R02-a` | refused | photoionization refused at startup | not shown | part | part | `unit_rt_photochemistry_runtime` | #175, #181, #184 | no |
+| `EXP-I05` | partial | not every shipped deck runs | not shown | part | part | `integration_config_examples`, `python_monofonic_ics` | #180, #198, #204 | no |
 
 ## Closed by PR #169 (`2d3f359`)
 
