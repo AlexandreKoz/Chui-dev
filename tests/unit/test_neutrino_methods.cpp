@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -536,6 +537,120 @@ void testParticleKernels() {
 }
 
 // EXT-N05-T01: a single cosine mode on the mesh and noise normalizations.
+// A constant multiplier with the spectrum capture switched on, binned exactly
+// like neutrinos::crossPowerSpectrum so the two can be compared bin by bin.
+class CapturingHook final : public cosmosim::gravity::PmSpectralSourceHook {
+ public:
+  CapturingHook(double multiplier, std::size_t bins, double k_fundamental, double k_nyquist)
+      : power(bins, 0.0), modes(bins, 0.0), m_multiplier(multiplier), m_kf(k_fundamental), m_kn(k_nyquist) {}
+  void beginSolve(double) override {}
+  bool needsObservation() const noexcept override { return false; }
+  std::size_t binCount() const noexcept override { return power.size(); }
+  std::size_t binIndex(double k) const noexcept override {
+    if (k > m_kn) return k_no_bin;
+    const auto bin = static_cast<std::size_t>((k - 0.5 * m_kf) / (m_kn - 0.5 * m_kf) * static_cast<double>(power.size()));
+    return std::min(bin, power.size() - 1U);
+  }
+  void finalizeObservation(std::span<const double>, std::span<const double>) override {}
+  bool needsSpectrum() const noexcept override { return true; }
+  void recordSpectrum(std::span<const double> p, std::span<const double> m) override {
+    power.assign(p.begin(), p.end());
+    modes.assign(m.begin(), m.end());
+  }
+  void requireWavenumberDomain(double, double) const override {}
+  double multiplier(double) const noexcept override { return m_multiplier; }
+  std::uint64_t fingerprint() const noexcept override { return 1U; }
+
+  std::vector<double> power;
+  std::vector<double> modes;
+
+ private:
+  double m_multiplier;
+  double m_kf;
+  double m_kn;
+};
+
+// The captured deposited-density spectrum against the independent mesh estimator.
+void testCapturedSpectrumMatchesMeshEstimator() {
+  constexpr std::size_t n = 16U;
+  constexpr std::size_t bins = 6U;
+  constexpr double box = 100.0;
+  constexpr double two_pi = 6.283185307179586476925286766559;
+  std::vector<double> x, y, z, mass;
+  std::vector<std::array<double, 3>> positions;
+  std::uint64_t seed = 12345U;
+  const auto uniform = [&seed]() {
+    seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<double>(seed >> 11U) / 9007199254740992.0;
+  };
+  double total_mass = 0.0;
+  for (std::size_t i = 0; i < 500U; ++i) {
+    positions.push_back({box * uniform(), box * uniform(), box * uniform()});
+    x.push_back(positions.back()[0]);
+    y.push_back(positions.back()[1]);
+    z.push_back(positions.back()[2]);
+    mass.push_back(1.0 + uniform());
+    total_mass += mass.back();
+  }
+  const cosmosim::gravity::PmGridShape shape{n, n, n};
+  cosmosim::gravity::PmGridStorage grid(shape);
+  cosmosim::gravity::PmSolver solver(shape);
+  CapturingHook hook(1.0, bins, two_pi / box, two_pi / box * static_cast<double>(n / 2U));
+  cosmosim::gravity::PmSolveOptions options;
+  options.box_size_mpc_comoving = box;
+  options.spectral_source_hook = &hook;
+  solver.assignDensity(grid, x, y, z, mass, options, nullptr);
+  solver.solvePoissonPeriodic(grid, options, nullptr);
+  // The estimator's mesh is cell centred and the PM mesh is node centred.
+  for (auto& position : positions) {
+    for (double& component : position) component += 0.5 * box / static_cast<double>(n);
+  }
+  const nu::SpeciesMesh mesh =
+      nu::depositCloudInCell(positions, mass, n, box, total_mass / (box * box * box));
+  const auto expected = nu::crossPowerSpectrum(mesh, mesh, bins, true);
+  for (std::size_t i = 0; i < bins; ++i) {
+    CHUI_REQUIRE(hook.modes[i] == static_cast<double>(expected[i].modes));
+    const double got = hook.power[i] / hook.modes[i];
+    CHUI_REQUIRE(std::abs(got - expected[i].power) <= 1.0e-10 * std::abs(expected[i].power));
+  }
+}
+
+// One Fourier mode through the TreePM long-range operator. The Gaussian split
+// filters the cold source only, because the tree has no neutrino counterpart, so
+// the mesh force is [exp(-k^2 r_s^2) + M - 1] F_Newton, not M exp(-k^2 r_s^2).
+void testLongRangeForceSplitWithMultiplier() {
+  constexpr double two_pi = 6.283185307179586476925286766559;
+  constexpr double multiplier = 1.07;
+  const cosmosim::gravity::PmGridShape shape{16, 8, 8};
+  cosmosim::gravity::PmGridStorage plain(shape), split(shape);
+  cosmosim::gravity::PmSolver solver(shape);
+  cosmosim::gravity::PmSolveOptions options;
+  options.box_size_mpc_comoving = 1.0;
+  options.scale_factor = 0.5;
+  const double k = 2.0 * two_pi;
+  for (std::size_t ix = 0; ix < shape.nx; ++ix) {
+    const double x = (static_cast<double>(ix) + 0.5) / static_cast<double>(shape.nx);
+    for (std::size_t iy = 0; iy < shape.ny; ++iy) {
+      for (std::size_t iz = 0; iz < shape.nz; ++iz) {
+        plain.density()[plain.linearIndex(ix, iy, iz)] = std::sin(k * x);
+        split.density()[split.linearIndex(ix, iy, iz)] = std::sin(k * x);
+      }
+    }
+  }
+  solver.solvePoissonPeriodic(plain, options, nullptr);
+  CapturingHook hook(multiplier, 4U, two_pi, two_pi * 4.0);
+  options.spectral_source_hook = &hook;
+  options.tree_pm_split_scale_comoving = 0.08;
+  solver.solvePoissonPeriodic(split, options, nullptr);
+  const double expected = std::exp(-k * k * 0.08 * 0.08) + multiplier - 1.0;
+  double largest = 0.0;
+  for (const double f : plain.force_x()) largest = std::max(largest, std::abs(f));
+  CHUI_REQUIRE(largest > 0.0);
+  for (std::size_t i = 0; i < plain.force_x().size(); ++i) {
+    CHUI_REQUIRE(std::abs(split.force_x()[i] - expected * plain.force_x()[i]) <= 1.0e-12 * largest);
+  }
+}
+
 void testSpeciesSpectra() {
   const std::size_t n = 16;
   nu::SpeciesMesh mesh;
@@ -921,6 +1036,10 @@ int main(int argc, char** argv) {
     testWorkflowRestartAndSpectra("0.06, 0.06, 0.12", {0.3, 0.3, 0.7}, "unequal", 4U);
   }
   if (only == "mhd" || only.empty()) testMagnetizedRetryWithLinearResponse();
+  if (only == "pm" || only.empty()) {
+    testCapturedSpectrumMatchesMeshEstimator();
+    testLongRangeForceSplitWithMultiplier();
+  }
   if (only == "groups" || only.empty()) {
     testLinearResponseColdLimit({1.0, 2.0});
     testMassGroupsReduceToDegenerate();

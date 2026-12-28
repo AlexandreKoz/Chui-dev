@@ -6,17 +6,17 @@
 // linear-response models) contribute to the long-range potential without a
 // duplicate PM engine:
 //
-//   Psi_k = -4 pi G W(k)^-2 S_split(k) M(|k|) delta_rho_cb,k / k^2,   k != 0,
+//   Psi_k = -4 pi G W(k)^-2 M(|k|) delta_rho_cb,k / k^2   (no split),   k != 0,
 //   M(|k|) = 1 + (rho_bar_nu / rho_bar_cb) R(|k|),  R = delta_nu / delta_cb.
 //
 // Contract:
 //   * The deposited density is the cold (CDM + baryon) density only; the hook
 //     multiplies the already mean-subtracted mode, so k = 0 stays exactly 0
 //     and the neutrino mean density enters only H(a) (S01 authority).
-//   * The multiplier commutes with the assignment-window deconvolution and
-//     the TreePM Gaussian long-range split; short-range tree forces carry no
-//     neutrino contribution (the model's declared scale limit: the error is
-//     bounded by M(k_split) - 1, reported by the hook).
+//   * The TreePM Gaussian long-range split filters the cold source only: the
+//     mesh operator is proportional to S_split + (M - 1), because the neutrino
+//     term has no short-range tree counterpart. Neutrino power above the mesh
+//     Nyquist wavenumber is omitted (bound reported by the hook).
 //   * beginSolve/finalizeObservation are COLLECTIVE: every rank of the PM
 //     communicator calls them exactly once per periodic Poisson solve, in the
 //     same order, including ranks that own no spectral modes.
