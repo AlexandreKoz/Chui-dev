@@ -63,7 +63,6 @@ class DriftRuntime final {
     const std::uint32_t world_rank =
         static_cast<std::uint32_t>(m_services.mpi_context.worldRank());
     for (const std::uint32_t particle_index : context.active_set.particle_indices) {
-      double species_drift_factor = drift_factor;
       if (particle_index >= context.state.particles.size()) {
         throw std::out_of_range("drift task active particle index out of range");
       }

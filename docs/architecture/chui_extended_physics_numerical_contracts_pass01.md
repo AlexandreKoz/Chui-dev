@@ -175,6 +175,14 @@ Lagrangian `L = −mca√((1+2Ψ)c² − (1−2Φ)v²)`, Φ = Ψ, first order: `
 * **δf weight.** `w = 1 − f_ref(q)/((1+δ_i) f_ref(q_thermal))`, signed and never clipped. `δ_i` is the initial
   neutrino density contrast at the particle, read from `PartType2/CHUI_NeutrinoDensityContrast` (required) and
   carried through migration and snapshots. (**Recalled lead**: Elbers et al. 2021, MNRAS 507, 2614.)
+* **δf phase-space measure (IC requirement).** Every marker has the same rest mass per eigenstate and samples
+  the actual initial distribution `f_i = (1+δ_i) f_ref(q_thermal)`: the IC file must place neutrino markers
+  with number density proportional to `1 + δ_i`. Then `Σ m w / V = ρ̄ δ`. Uniformly placed markers with a
+  non-zero contrast column give `ρ̄ δ/(1+δ)` instead, which is wrong at second order in δ. CHUI cannot detect
+  this and does not move markers.
+* **Momentum epoch.** The weight uses `q = m a u` with the scale factor the momenta belong to: `a_begin` before
+  the first half kick, `a_mid` from there to the second half kick (although positions are then at `a_end`).
+  Each solve records it in the `gravity.neutrino_weights` operational event with the largest `|w|`.
 * **Step limit.** `neutrinos.particle_max_drift_cells` (required, no default): the rank-global rms neutrino
   comoving move `|u/γ| Δt / a` per step is at most that many of the smallest PM cell width.
 * **Admission.** Refused (temporary guards) with hierarchical rungs, zoom correction, non-periodic boundaries,
@@ -185,6 +193,10 @@ Lagrangian `L = −mca√((1+2Ψ)c² − (1−2Φ)v²)`, Φ = Ψ, first order: `
   (`m γ`, times `w` for δf) with no Gaussian split, and its force is added to the cold mesh force. Their tree
   source mass is zero. The force is therefore limited to the PM resolution. `PmSolveOptions::allow_signed_mass`
   (default false) admits negative deposits for that solve only.
+* **Momentum consequence.** The two directions of the cold–neutrino force use different operators: neutrinos
+  feel cold matter through PM plus tree, cold matter feels neutrinos through the unfiltered mesh only. Below a
+  few PM cells the pair force is therefore not equal and opposite, and total momentum is not conserved to
+  solver accuracy there.
 
 ### Halo neutrino profiles (N05, order A9)
 When `analysis.enable_diagnostics = true` and `neutrinos.profile_bins > 0`, at the science light interval the

@@ -1032,6 +1032,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
     active("gravity_runtime.source_y", m_local_source_y);
     active("gravity_runtime.source_z", m_local_source_z);
     active("gravity_runtime.source_mass", m_local_source_mass);
+    active("gravity_runtime.neutrino_x", m_neutrino_x);
+    active("gravity_runtime.neutrino_y", m_neutrino_y);
+    active("gravity_runtime.neutrino_z", m_neutrino_z);
+    active("gravity_runtime.neutrino_mass", m_neutrino_mass);
     active("gravity_runtime.source_species", m_local_source_species_tag);
     active("gravity_runtime.source_softening", m_local_source_softening_comoving);
     active("gravity_runtime.source_softening_mask", m_local_source_softening_override_mask);
@@ -2216,6 +2220,25 @@ class GravityRuntimeImpl final : public GravityRuntime {
         force_target_particles,
         source_prediction_epoch,
         context.active_set.particle_indices);
+    if (m_neutrino_model.has_value() && context.profiler_session != nullptr &&
+        m_config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF) {
+      // Rank-local record of the delta-f weights this force solve deposits.
+      std::ostringstream scale_text;
+      std::ostringstream weight_text;
+      scale_text << std::setprecision(17) << m_neutrino_momentum_scale_factor;
+      weight_text << std::setprecision(17) << m_neutrino_max_abs_weight;
+      context.profiler_session->recordEvent(core::RuntimeEvent{
+          .event_kind = "gravity.neutrino_weights",
+          .severity = core::RuntimeEventSeverity::kInfo,
+          .subsystem = "gravity.neutrino",
+          .step_index = context.integrator_state.step_index,
+          .simulation_time_code = context.integrator_state.current_time_code,
+          .scale_factor = context.integrator_state.current_scale_factor,
+          .message = "delta-f weights used by the gravity solve",
+          .payload = {{"momentum_scale_factor", scale_text.str()},
+                      {"max_abs_weight", weight_text.str()}},
+      });
+    }
     // Refresh derived top-domain leaf bounds against the source snapshot this
     // solve will evaluate (post-prediction compact sources). Cached-kick
     // paths returned earlier, so this O(N) scan never runs on a pure cache hit.
@@ -3829,6 +3852,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
     releaseVectorCapacity(m_local_source_y);
     releaseVectorCapacity(m_local_source_z);
     releaseVectorCapacity(m_local_source_mass);
+    releaseVectorCapacity(m_neutrino_x);
+    releaseVectorCapacity(m_neutrino_y);
+    releaseVectorCapacity(m_neutrino_z);
+    releaseVectorCapacity(m_neutrino_mass);
     releaseVectorCapacity(m_local_source_species_tag);
     releaseVectorCapacity(m_local_source_softening_comoving);
     releaseVectorCapacity(m_local_source_softening_override_mask);
@@ -3959,10 +3986,13 @@ class GravityRuntimeImpl final : public GravityRuntime {
 
     m_source_representation =
         gravity::GravitySourceRepresentation::kMaterializedGeneric;
-    // Scale factor of the positions and momenta read here, for delta-f weights.
+    // Scale factor of the momenta read here, for delta-f weights: q = m a u. It
+    // is not the force epoch. Before the first half kick u belongs to a_begin;
+    // after it, up to the second half kick, u belongs to a_mid although the
+    // positions are already at a_end and the step is not yet committed.
     const double neutrino_scale_factor = !m_mode_policy.cosmological_comoving_frame ? 1.0
-        : prediction_epoch == SourcePredictionEpoch::kStepEnd ? context.timeline_step.scale_factor_end
-                                                              : context.integrator_state.current_scale_factor;
+        : context.stage == core::IntegrationStage::kGravityKickPre ? context.integrator_state.current_scale_factor
+                                                                   : context.timeline_step.scale_factor_midpoint;
     m_borrowed_particle_index_generation = 0U;
     m_borrowed_gravity_source_generation = 0U;
     state.requireGasCellIdentityMapCoversDenseRows(
@@ -3982,6 +4012,8 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_neutrino_y.clear();
     m_neutrino_z.clear();
     m_neutrino_mass.clear();
+    m_neutrino_max_abs_weight = 0.0;
+    m_neutrino_momentum_scale_factor = neutrino_scale_factor;
     m_local_source_species_tag.clear();
     m_local_source_softening_comoving.clear();
     m_local_source_softening_override_mask.clear();
@@ -4240,9 +4272,11 @@ class GravityRuntimeImpl final : public GravityRuntime {
         double gravitating = tree_source_mass *
             neutrinos::relativisticGamma(u_squared, m_neutrino_light_speed_code);
         if (m_config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF) {
-          gravitating *= m_neutrino_model->weight(
+          const double weight = m_neutrino_model->weight(
               state.particle_sidecar.particle_id[global_index], u_squared, neutrino_scale_factor,
               state.particle_sidecar.neutrino_density_contrast.at(global_index));
+          m_neutrino_max_abs_weight = std::max(m_neutrino_max_abs_weight, std::abs(weight));
+          gravitating *= weight;
         }
         m_neutrino_x.push_back(periodic_sources ? wrapPeriodicPosition(source_x, box_size_x) : source_x);
         m_neutrino_y.push_back(periodic_sources ? wrapPeriodicPosition(source_y, box_size_y) : source_y);
@@ -4397,6 +4431,8 @@ class GravityRuntimeImpl final : public GravityRuntime {
   std::vector<double> m_neutrino_y;
   std::vector<double> m_neutrino_z;
   std::vector<double> m_neutrino_mass;
+  double m_neutrino_max_abs_weight = 0.0;
+  double m_neutrino_momentum_scale_factor = 1.0;
   std::vector<std::uint32_t> m_local_source_species_tag;
   std::vector<double> m_local_source_softening_comoving;
   std::vector<std::uint8_t> m_local_source_softening_override_mask;

@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <cstdio>
+#include <iterator>
 
 #include <hdf5.h>
 
@@ -213,7 +214,10 @@ std::string neutrinoConfigText(const std::filesystem::path& source, const std::f
       "\nsnapshot_interval_steps = 1\nwrite_restarts = true\n";
 }
 
-void writeNeutrinoSource(const std::filesystem::path& path, const cosmosim::core::SimulationConfig& config) {
+// uniform: both lattices undisturbed and zero contrast, so no force acts and
+// every delta-f weight is exactly zero.
+void writeNeutrinoSource(const std::filesystem::path& path, const cosmosim::core::SimulationConfig& config,
+                         bool uniform = false) {
   namespace core = cosmosim::core;
   const core::LambdaCdmBackground background(core::cosmologyBackgroundConfigFromSimulation(config));
   const core::UnitSystem units = core::makeUnitSystem(
@@ -258,7 +262,7 @@ void writeNeutrinoSource(const std::filesystem::path& path, const cosmosim::core
       positions[3U * i + 1U] = (static_cast<double>((i / 4U) % 4U) + offset) * k_nu_box_mpc / 4.0;
       positions[3U * i + 2U] = (static_cast<double>(i / 16U) + offset) * k_nu_box_mpc / 4.0;
       // Half of the dark matter forms one tight clump, so there is a halo.
-      if (type == 1 && i < 32U) {
+      if (!uniform && type == 1 && i < 32U) {
         for (std::size_t axis = 0; axis < 3U; ++axis) {
           positions[3U * i + axis] = 25.0 + 0.4 * static_cast<double>((i >> (2U * axis)) % 4U);
         }
@@ -278,7 +282,7 @@ void writeNeutrinoSource(const std::filesystem::path& path, const cosmosim::core
     writeDataset1d(group.get(), "ParticleIDs", H5T_STD_U64LE, H5T_NATIVE_UINT64, ids.data(), 64U);
     if (type == 2) {
       std::array<double, 64> contrast{};
-      contrast.fill(0.25);
+      contrast.fill(uniform ? 0.0 : 0.25);
       writeDataset1d(group.get(), "CHUI_NeutrinoDensityContrast", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE,
                      contrast.data(), 64U);
     }
@@ -287,6 +291,33 @@ void writeNeutrinoSource(const std::filesystem::path& path, const cosmosim::core
 
 // The thermal velocities are added once at start, the delta-f lane is read only
 // for delta_f, and a full run takes its steps.
+// The delta-f weights the gravity solve really deposits (read back from the
+// operational events of a run). With no perturbation they are zero at every
+// force evaluation of the first step: kick, force refresh and second kick.
+void checkUniformDeltaFWeights(const std::filesystem::path& root) {
+  namespace core = cosmosim::core;
+  const std::filesystem::path source = root / "nu_uniform.hdf5";
+  std::string text = neutrinoConfigText(source, root, "delta_f");
+  const auto name = text.find("run_name = nu_delta_f");
+  text.replace(name, std::string("run_name = nu_delta_f").size(), "run_name = nu_uniform");
+  const auto frozen = core::loadFrozenConfigFromString(text, "nu_uniform");
+  writeNeutrinoSource(source, frozen.config, true);
+  cosmosim::workflows::ReferenceWorkflowOptions one_step;
+  one_step.max_steps_override = 1U;
+  const auto report = cosmosim::workflows::ReferenceWorkflowRunner(frozen).run(root / "uniform", one_step);
+  std::ifstream events(report.operational_report_json_path);
+  const std::string json((std::istreambuf_iterator<char>(events)), std::istreambuf_iterator<char>());
+  const std::string key = "\"max_abs_weight\": \"";
+  std::size_t solves = 0U;
+  for (std::size_t at = json.find(key); at != std::string::npos; at = json.find(key, at + 1U)) {
+    const double weight = std::stod(json.substr(at + key.size()));
+    std::printf("uniform delta_f solve %zu max_abs_weight=%.3e\n", solves, weight);
+    assert(weight < 1.0e-12);
+    ++solves;
+  }
+  assert(solves >= 2U);
+}
+
 void checkNeutrinoParticles(const std::filesystem::path& root,
                             const cosmosim::workflows::RuntimeServices& services) {
   namespace core = cosmosim::core;
@@ -538,6 +569,7 @@ int main(int argc, char**) {
 
   // Neutrino runs need the TreePM backend; a build without FFTW skips them.
   if (cosmosim::gravity::treePmSupportedByBuild()) {
+    checkUniformDeltaFWeights(root);
     checkNeutrinoParticles(root, services);
 #if COSMOSIM_ENABLE_MPI
     // Stop and resume plus a rejected, retried step (the rank run on one rank).

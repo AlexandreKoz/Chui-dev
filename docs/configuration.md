@@ -1195,7 +1195,12 @@ masses. Both PM models: periodic host PM only (`parallel.gpu_devices = 0`).
 `particles` and `delta_f` (order A9) take neutrino particles from the IC file as `PartType2` (position, bulk
 velocity, rest mass, ID; `delta_f` also `CHUI_NeutrinoDensityContrast`). They use no `table_*` or `response_*`
 keys. Their own gravity acts through the PM mesh only (no Gaussian split, never the tree), so it is limited to
-the mesh resolution.
+the mesh resolution. Neutrinos still feel cold matter through PM plus tree, so the two forces are not equal and
+opposite below a few PM cells.
+
+For `delta_f` the IC file must place the neutrino markers with number density proportional to `1 + delta_i`,
+where `delta_i` is the `CHUI_NeutrinoDensityContrast` value, at equal rest mass per eigenstate. Uniformly placed
+markers with a non-zero contrast give `delta/(1+delta)` instead of `delta`. CHUI does not check or correct this.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
