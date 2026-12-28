@@ -147,6 +147,28 @@ struct Row {
       }
     }
   }
+  // Dual energy: the same flow with thermal energy at about 1e-6 of the total,
+  // and the entropy lane rho s = p rho^(1 - gamma).
+  void makeColdDualEnergy() {
+    constexpr double cold_pressure = 6.0e-7;
+    for (std::size_t p = 0; p < patches.size(); ++p) {
+      const MhdPatchGeometry g = faces[p].geometry();
+      gas[p].resize(g.cellCount(), true);
+      for (std::size_t k = 0; k < g.nz; ++k) {
+        for (std::size_t j = 0; j < g.ny; ++j) {
+          for (std::size_t i = 0; i < g.nx; ++i) {
+            const std::array<double, 3> x{g.origin_x_comoving + (i + 0.5) * g.dx_comoving,
+                                          g.origin_y_comoving + (j + 0.5) * g.dy_comoving,
+                                          g.origin_z_comoving + (k + 0.5) * g.dz_comoving};
+            const std::size_t cell = g.cellIndex(i, j, k);
+            gas[p].totalEnergy()[cell] += (cold_pressure - profile(x).pressure) / (k_gamma - 1.0);
+            gas[p].entropy()[cell] =
+                cold_pressure * std::pow(gas[p].rho()[cell], 1.0 - k_gamma);
+          }
+        }
+      }
+    }
+  }
   [[nodiscard]] std::vector<MhdLevelPatchBinding> bindings(std::int32_t rank, bool all = false) {
     std::vector<MhdLevelPatchBinding> out;
     for (std::size_t p = 0; p < patches.size(); ++p) {
@@ -179,7 +201,7 @@ struct Row {
   }
   [[nodiscard]] std::vector<double> leaf(std::size_t p) const {
     std::vector<double> out;
-    for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+    for (std::size_t lane = 0; lane < gas[p].laneCount(); ++lane) {
       const auto values = gas[p].lane(lane);
       out.insert(out.end(), values.begin(), values.end());
     }
@@ -299,6 +321,63 @@ void testBudgets(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool mix
     governor.setBaselineOwnedBytes(0U);
     requireAll(mpi, governor.snapshot().accounted_bytes == 0U, "stepper leaked reservations");
   }
+}
+
+// Dual-energy contract acceptance 7: ranks and refinement give the serial
+// answer, within the admitted memory, and the ledger closes the total energy.
+void testDualEnergy(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool mixed) {
+  const int rank = transport.rank();
+  const auto owners = ownersFor(transport.size());
+  MhdLevelStepperConfig serial_config{};
+  serial_config.dual_energy = MhdDualEnergyThresholds{};
+  Row reference(owners, mixed);
+  reference.makeColdDualEnergy();
+  MhdLevelStepper serial(MhdNumericsPolicy{}, reference.domain, reference.bindings(0, true), {},
+                         serial_config);
+  MemoryGovernor governor(MemoryGovernorPolicy{.hard_limit_bytes = k_governor_limit});
+  {
+    Row row(owners, mixed);
+    row.makeColdDualEnergy();
+    auto config = configFor(transport, governor, k_mhd_default_comm_budget_bytes_per_rank);
+    config.dual_energy = MhdDualEnergyThresholds{};
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, row.domain, row.bindings(rank), row.remote(rank),
+                            config);
+    stepper.admitMemory(governor, {});
+    const double dt =
+        0.25 * serial.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), {});
+    const double energy_begin = serial.levelBudget(1.0).energy_total;
+    double booked = 0.0;
+    std::uint64_t entropy_cells = 0U;
+    for (int step = 0; step < 3; ++step) {
+      const auto interval = cosmosim::mhd::test::isolatedInterval(step * dt, dt);
+      const auto expected = serial.advance(interval, {});
+      const auto result = stepper.advance(interval, {});
+      requireAll(mpi, expected.accepted && result.accepted, "dual-energy interval not accepted");
+      const double scale = std::abs(expected.dual_energy.absolute_kinetic_dominated);
+      requireAll(mpi,
+                 result.dual_energy.entropy_cells == expected.dual_energy.entropy_cells &&
+                     std::abs(result.dual_energy.signed_kinetic_dominated -
+                              expected.dual_energy.signed_kinetic_dominated) <= 1.0e-8 * scale,
+                 "dual-energy ledger differs from serial");
+      booked += result.dual_energy.signed_kinetic_dominated +
+          result.dual_energy.signed_magnetic_dominated;
+      entropy_cells += result.dual_energy.entropy_cells;
+    }
+    requireAll(mpi, entropy_cells > 0U, "cold flow never selected the entropy");
+    // Cold flow amplifies round-off by about 1 / (thermal / E).
+    requireAll(mpi, localDifference(row, reference, rank) <= 1.0e-8,
+               "dual-energy owned-leaf difference from serial exceeds 1e-8");
+    const double energy_end = stepper.levelBudget(1.0).energy_total;
+    const double drift = energy_end - energy_begin;
+    if (rank == 0) {
+      std::cout << "dual energy mixed=" << mixed << " drift " << drift << " booked " << booked
+                << " total " << energy_begin << '\n';
+    }
+    requireAll(mpi, std::abs(drift - booked) <= 1.0e-11 * energy_begin,
+               "total energy does not close with the dual-energy ledger");
+  }
+  governor.setBaselineOwnedBytes(0U);
+  requireAll(mpi, governor.snapshot().accounted_bytes == 0U, "stepper leaked reservations");
 }
 
 void testRefusalAndRetry(const MpiContext& mpi, MpiMhdHaloTransport& transport) {
@@ -863,6 +942,8 @@ int main(int argc, char** argv) {
     try {
       testBudgets(mpi, transport, false);
       testBudgets(mpi, transport, true);
+      testDualEnergy(mpi, transport, false);
+      testDualEnergy(mpi, transport, true);
       testRefusalAndRetry(mpi, transport);
       testClosureLane(mpi, transport, false);
       testClosureLane(mpi, transport, true);
