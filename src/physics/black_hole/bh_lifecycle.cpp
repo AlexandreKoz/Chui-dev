@@ -23,8 +23,8 @@ std::vector<std::uint64_t> retiredParticleIds(const core::SimulationState& state
   return ids;
 }
 
-void appendRetiredParticleIds(core::SimulationState& state, std::span<const std::uint64_t> added) {
-  if (added.empty()) return;
+core::ModuleSidecarBlock buildRetiredParticleIdBlock(const core::SimulationState& state,
+                                                     std::span<const std::uint64_t> added) {
   std::vector<std::uint64_t> ids = retiredParticleIds(state);
   ids.reserve(ids.size() + added.size());
   for (const std::uint64_t id : added) {
@@ -40,8 +40,13 @@ void appendRetiredParticleIds(core::SimulationState& state, std::span<const std:
   block.schema_version = k_bh_retired_ids_schema;
   block.particle_indexed = false;
   block.payload.resize(ids.size() * sizeof(std::uint64_t));
-  std::memcpy(block.payload.data(), ids.data(), block.payload.size());
-  state.sidecars.upsert(std::move(block));
+  if (!ids.empty()) std::memcpy(block.payload.data(), ids.data(), block.payload.size());
+  return block;
+}
+
+void appendRetiredParticleIds(core::SimulationState& state, std::span<const std::uint64_t> added) {
+  if (added.empty()) return;
+  state.sidecars.upsert(buildRetiredParticleIdBlock(state, added));
 }
 
 }  // namespace cosmosim::physics

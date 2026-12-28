@@ -1,11 +1,15 @@
 #include "cosmosim/physics/black_hole/bh_merger.hpp"
 
+#include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
+
 #include "cosmosim/physics/black_hole/bh_spin.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace cosmosim::physics {
 
@@ -78,6 +82,133 @@ std::vector<BhMergerPair> selectDisjointMergerPairs(std::span<const BhMergerCand
   return chosen;
 }
 
+std::vector<BhDistributedMergerMatch> selectDistributedMergerPairs(std::span<const BhMergerCandidate> local,
+                                                                   const BhMergerCriteria& criteria,
+                                                                   const ProperFrameContext& frame,
+                                                                   const PeriodicBox& box,
+                                                                   BhSupportExchange& exchange) {
+  struct Matched {
+    std::uint64_t id = 0U;
+  };
+  struct Proposal {
+    std::uint64_t from = 0U;
+    std::uint64_t to = 0U;
+  };
+  struct Edge {
+    double energy = 0.0;
+    std::uint64_t partner_id = 0U;
+    std::uint32_t partner_rank = 0U;
+    bool local_survives = false;
+  };
+  const std::uint32_t rank = exchange.worldRank();
+  const std::uint32_t world = exchange.worldSize();
+  BhRankBox mine;
+  for (const BhMergerCandidate& c : local) mine.add(c.position_stored);
+  const std::vector<BhRankBox> boxes = allgatherRecord(exchange, mine);
+
+  std::vector<std::vector<BhMergerCandidate>> outgoing(world);
+  std::vector<std::vector<std::uint32_t>> sent_to(local.size());
+  collectiveStage(exchange, "bh.merger.route", [&] {
+    for (std::size_t i = 0; i < local.size(); ++i) {
+      // Slightly wider than the eligibility test, which decides.
+      const double radius = criteria.radius_softening_factor * frame.storedLength(local[i].softening_proper) *
+          (1.0 + 1.0e-9);
+      for (std::uint32_t r = 0; r < world; ++r) {
+        if (r == rank || !bhSphereIntersectsBox(local[i].position_stored, radius, boxes[r], box)) continue;
+        outgoing[r].push_back(local[i]);
+        sent_to[i].push_back(r);
+      }
+    }
+  });
+  const auto incoming = exchangeRecords(exchange, "bh.merger.candidates", outgoing);
+
+  std::vector<std::vector<Edge>> edges(local.size());
+  collectiveStage(exchange, "bh.merger.edges", [&] {
+    std::vector<BhMergerCandidate> pool(local.begin(), local.end());
+    for (std::uint32_t r = 0; r < world; ++r) {
+      for (BhMergerCandidate c : incoming[r]) {
+        c.owner_rank = r;
+        pool.push_back(c);
+      }
+    }
+    for (std::size_t i = 0; i < local.size(); ++i) {
+      for (std::size_t j = 0; j < pool.size(); ++j) {
+        const BhMergerCandidate& a = local[i];
+        const BhMergerCandidate& b = pool[j];
+        if (a.particle_id == b.particle_id) continue;
+        const bool a_first = a.particle_id < b.particle_id;
+        double energy = 0.0;
+        if (!bhPairMergeEligible(a_first ? a : b, a_first ? b : a, criteria, frame, box, &energy, nullptr)) continue;
+        const bool survives = a.dynamical_mass_code > b.dynamical_mass_code ||
+            (a.dynamical_mass_code == b.dynamical_mass_code && a.particle_id < b.particle_id);
+        edges[i].push_back(Edge{energy, b.particle_id, j < local.size() ? rank : b.owner_rank, survives});
+      }
+      const std::uint64_t id = local[i].particle_id;
+      std::sort(edges[i].begin(), edges[i].end(), [id](const Edge& x, const Edge& y) {
+        return std::make_tuple(x.energy, std::min(id, x.partner_id), std::max(id, x.partner_id)) <
+            std::make_tuple(y.energy, std::min(id, y.partner_id), std::max(id, y.partner_id));
+      });
+    }
+  });
+
+  std::vector<BhDistributedMergerMatch> matches;
+  std::unordered_set<std::uint64_t> taken;
+  std::vector<std::uint8_t> done(local.size(), 0U);
+  for (;;) {
+    std::vector<std::vector<Proposal>> proposals(world);
+    std::vector<const Edge*> best(local.size(), nullptr);
+    collectiveStage(exchange, "bh.merger.propose", [&] {
+      for (std::size_t i = 0; i < local.size(); ++i) {
+        if (done[i] != 0U) continue;
+        for (const Edge& e : edges[i]) {
+          if (taken.contains(e.partner_id)) continue;
+          best[i] = &e;
+          proposals[e.partner_rank].push_back(Proposal{local[i].particle_id, e.partner_id});
+          break;
+        }
+      }
+    });
+    const auto received = exchangeRecords(exchange, "bh.merger.proposals", proposals);
+    std::vector<std::vector<Matched>> notices(world);
+    bool progressed = false;
+    collectiveStage(exchange, "bh.merger.accept", [&] {
+      std::unordered_set<std::uint64_t> mutual;  // local ids proposed to by their own choice
+      std::unordered_map<std::uint64_t, std::size_t> index;
+      for (std::size_t i = 0; i < local.size(); ++i) index.emplace(local[i].particle_id, i);
+      for (const auto& list : received) {
+        for (const Proposal& p : list) {
+          const auto at = index.find(p.to);
+          if (at != index.end() && best[at->second] != nullptr && best[at->second]->partner_id == p.from) {
+            mutual.insert(p.to);
+          }
+        }
+      }
+      for (std::size_t i = 0; i < local.size(); ++i) {
+        if (!mutual.contains(local[i].particle_id)) continue;
+        const Edge& e = *best[i];
+        matches.push_back(BhDistributedMergerMatch{local[i].particle_id, e.partner_id, static_cast<std::uint32_t>(i),
+                                                   e.partner_rank, e.local_survives});
+        done[i] = 1U;
+        taken.insert(local[i].particle_id);
+        taken.insert(e.partner_id);
+        for (const std::uint32_t r : sent_to[i]) notices[r].push_back(Matched{local[i].particle_id});
+        progressed = true;
+      }
+    });
+    const auto matched = exchangeRecords(exchange, "bh.merger.notices", notices);
+    collectiveStage(exchange, "bh.merger.taken", [&] {
+      for (const auto& list : matched) {
+        for (const Matched& m : list) taken.insert(m.id);
+      }
+    });
+    if (exchange.allAgree(!progressed)) break;  // no rank matched a pair this round
+  }
+  std::sort(matches.begin(), matches.end(), [](const auto& a, const auto& b) {
+    return std::min(a.local_id, a.partner_id) < std::min(b.local_id, b.partner_id);
+  });
+  return matches;
+}
+
 BlackHoleEngineRecord mergeBlackHoleEngineRecords(const BlackHoleEngineRecord& s, const BlackHoleEngineRecord& a,
                                                   std::uint64_t absorbed_id) {
   BlackHoleEngineRecord m = s;
@@ -88,7 +219,9 @@ BlackHoleEngineRecord mergeBlackHoleEngineRecords(const BlackHoleEngineRecord& s
   for (std::size_t e = 0; e < m.disk_element_mass_code.size(); ++e) {
     m.disk_element_mass_code[e] += a.disk_element_mass_code[e];
     m.pending_wind_element_mass_code[e] += a.pending_wind_element_mass_code[e];
+    m.captured_element_mass_code[e] += a.captured_element_mass_code[e];
   }
+  m.captured_metal_mass_code += a.captured_metal_mass_code;
   // Internal angular momenta of the components; the ORBITAL angular momentum
   // of the pair is NOT added to the horizon spin (that needs an NR remnant
   // fit; P1). It is accounted in the merger diagnostic by the caller.

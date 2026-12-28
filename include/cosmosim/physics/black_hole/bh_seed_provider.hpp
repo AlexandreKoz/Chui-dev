@@ -17,23 +17,25 @@
 // SourceTransactionBatch; IDs come from the existing particle-ID precommit
 // registry; new BHs are scheduled for the next legal tick by the caller.
 //
-// Providers: `halo_fof_serial` (workflows, single rank, FofHaloFinder on the
-// local state). Distributed seeding has no bounded authoritative provider and
-// remains FAIL_CLOSED at admission (root-global FoF is inadmissible).
+// Providers (workflows bridge): `halo_fof` (distributed friends-of-friends,
+// any rank count) and `halo_fof_serial` (single rank, FofHaloFinder on the
+// local state, the comparison reference).
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
+#include "cosmosim/core/simulation_state.hpp"
+#include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
-
-namespace cosmosim::core {
-class SimulationState;
-}
+#include "cosmosim/physics/source_transaction.hpp"
 
 namespace cosmosim::physics {
 
+class BhSupportExchange;
 class ParticleIdPrecommit;
 
 struct BhHaloSeedCandidate {
@@ -67,7 +69,37 @@ struct BhSeedingReport {
   std::vector<std::uint32_t> touched_gas_rows;
 };
 
-// Applies the reference seeding rule to provider candidates (local rank).
+// Releases the ID precommit lease when the seeding event ends.
+struct BhPrecommitLeaseRelease {
+  void operator()(ParticleIdPrecommit* registry) const noexcept;
+};
+
+// A fully staged seeding event on this rank; nothing is published yet.
+struct PreparedHaloSeeding {
+  BhSeedingReport report;
+  std::unique_ptr<ParticleIdPrecommit, BhPrecommitLeaseRelease> lease;
+  std::optional<SourceTransactionBatch> gas;
+  std::optional<core::PreparedParticleMigration> particles;
+  std::optional<core::HierarchicalTimeBinScheduler> scheduler;
+};
+
+// Collective over `exchange` (every rank calls it, with or without
+// candidates). Each candidate must be given on the rank that owns its donor
+// cell. Every fallible step happens here and the ranks vote on it; on failure
+// every rank throws and no state has changed. `scheduler` may be null.
+[[nodiscard]] PreparedHaloSeeding prepareHaloSeeding(core::SimulationState& state,
+                                                     std::span<const BhHaloSeedCandidate> candidates,
+                                                     const BhSeedingParameters& parameters, std::uint64_t step_index,
+                                                     std::uint64_t interval_index, double event_time_code,
+                                                     ParticleIdPrecommit& id_precommit, BhSupportExchange& exchange,
+                                                     const core::HierarchicalTimeBinScheduler* scheduler);
+
+// Publishes a prepared event: gas withdrawal, new particles and BH records,
+// and (if staged) the scheduler with the new elements. Cannot fail.
+void publishHaloSeeding(core::SimulationState& state, PreparedHaloSeeding& prepared,
+                        core::HierarchicalTimeBinScheduler* scheduler) noexcept;
+
+// Serial convenience: prepare and publish without a scheduler.
 [[nodiscard]] BhSeedingReport applyHaloSeeding(core::SimulationState& state,
                                                std::span<const BhHaloSeedCandidate> candidates,
                                                const BhSeedingParameters& parameters, std::uint64_t step_index,

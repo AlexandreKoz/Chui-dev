@@ -120,9 +120,10 @@ inline constexpr std::array<RtBhAgnChoice<BhMergerModelConfig>, 2> k_bh_merger_m
     {"none", BhMergerModelConfig::kNone},
     {"bound_pair", BhMergerModelConfig::kBoundPair},
 }};
-inline constexpr std::array<RtBhAgnChoice<BhSeedModelConfig>, 2> k_bh_seed_model_config_names{{
+inline constexpr std::array<RtBhAgnChoice<BhSeedModelConfig>, 3> k_bh_seed_model_config_names{{
     {"none", BhSeedModelConfig::kNone},
     {"halo_fof_serial", BhSeedModelConfig::kHaloFofSerial},
+    {"halo_fof", BhSeedModelConfig::kHaloFof},
 }};
 inline constexpr std::array<RtBhAgnChoice<BhSpinModelConfig>, 2> k_bh_spin_model_config_names{{
     {"none", BhSpinModelConfig::kNone},

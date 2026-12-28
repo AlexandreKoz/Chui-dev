@@ -115,7 +115,7 @@ enum class BhMassLedgerConfig : std::uint8_t { kLegacyNewtonian = 0, kRelativist
 enum class BhEddingtonCapConfig : std::uint8_t { kNone = 0, kReferenceRate = 1 };
 enum class BhDynamicsModelConfig : std::uint8_t { kNone = 0, kUnresolvedChandrasekhar = 1 };
 enum class BhMergerModelConfig : std::uint8_t { kNone = 0, kBoundPair = 1 };
-enum class BhSeedModelConfig : std::uint8_t { kNone = 0, kHaloFofSerial = 1 };
+enum class BhSeedModelConfig : std::uint8_t { kNone = 0, kHaloFofSerial = 1, kHaloFof = 2 };
 enum class BhSpinModelConfig : std::uint8_t { kNone = 0, kKerrThinDisk = 1 };  // P1: rejected
 // kThickThinSlim stays refused (no pinned published thick-regime efficiency).
 // Pass 03: kThinSlimMadau2014 is the admitted (unqualified, opt-in) thin +

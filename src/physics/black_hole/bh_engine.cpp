@@ -9,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -428,6 +429,36 @@ void mergeReplies(std::vector<LocalBh>& bhs, std::span<const BhSupportReply> rep
         throw std::logic_error("BlackHoleEngine: unexpected support round");
     }
   }
+}
+
+// Order C6 friction records. Candidates come from every rank that holds
+// matching particles; the owner keeps the nearest (ties by particle ID).
+struct FrictionQuery {
+  std::uint64_t slot = 0U;
+  Vec3 position{};
+};
+struct FrictionSample {
+  std::uint64_t particle_id = 0U;
+  std::uint32_t slot = 0U;
+  std::uint32_t species = 0U;  // 0 dark matter, 1 stars
+  double r = 0.0;
+  double mass = 0.0;
+  Vec3 velocity{};
+};
+struct FrictionKick {
+  std::uint64_t particle_id = 0U;
+  std::uint64_t bh_id = 0U;
+  std::uint64_t slot = 0U;
+  Vec3 dv{};
+};
+struct FrictionShare {
+  std::uint64_t particle_id = 0U;
+  std::uint64_t slot = 0U;
+  double energy = 0.0;
+};
+
+[[nodiscard]] bool sampleNearer(double ra, std::uint64_t ia, double rb, std::uint64_t ib) noexcept {
+  return ra != rb ? ra < rb : ia < ib;
 }
 
 }  // namespace
@@ -1011,113 +1042,233 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     bh.velocity = v_new;
   }
 
-  // Dynamical friction (local DM/star background; reaction on the sampled
-  // particles conserves momentum exactly; the energy residual is a named
-  // unresolved reservoir).
-  if (M.dynamics_model == core::BhDynamicsModelConfig::kUnresolvedChandrasekhar && !bhs.empty()) {
-    const double eps_proper = ctx.frame.properLength(P.bh_softening_stored_code);
-    struct Sample {
-      std::uint32_t row;
-      double r;
-    };
-    // One bounded pass over local particles: candidate samples per BH from
-    // the proximity filter (no N_BH x N_particle scan).
-    std::vector<BhSupportQuery> df_queries;
-    df_queries.reserve(bhs.size());
-    for (std::size_t i = 0; i < bhs.size(); ++i) {
-      BhSupportQuery q = makeQuery(bhs[i], i, rank, BhSupportRound::kKernelStatistics);
-      q.support_radius_stored = 16.0 * P.bh_softening_stored_code;
-      df_queries.push_back(q);
-    }
-    std::vector<std::vector<Sample>> dm_by_bh(bhs.size());
-    std::vector<std::vector<Sample>> star_by_bh(bhs.size());
-    {
-      const BhProximityFilter df_filter(df_queries, P.box);
-      std::vector<std::uint32_t> hits;
-      for (std::size_t p = 0; p < state.particles.size(); ++p) {
-        const auto species = static_cast<core::ParticleSpecies>(state.particleSpeciesTag(p));
-        if (species != core::ParticleSpecies::kDarkMatter && species != core::ParticleSpecies::kStar) continue;
-        const Vec3 x = particlePosition(state, p);
-        df_filter.matches(x, hits);
-        for (const std::uint32_t qi : hits) {
-          const double r = norm(properOffset(ctx.frame, P.box.delta(bhs[qi].position, x)));
-          (species == core::ParticleSpecies::kDarkMatter ? dm_by_bh[qi] : star_by_bh[qi])
-              .push_back(Sample{static_cast<std::uint32_t>(p), r});
-        }
-      }
-    }
-    for (std::size_t bi = 0; bi < bhs.size(); ++bi) {
-      LocalBh& bh = bhs[bi];
-      std::vector<Sample>& dm_samples = dm_by_bh[bi];
-      std::vector<Sample>& star_samples = star_by_bh[bi];
-      auto background = [&](std::vector<Sample>& samples, std::vector<std::uint32_t>& used) {
-        BhFrictionBackground bg;
-        std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) {
-          return a.r != b.r ? a.r < b.r : a.row < b.row;
-        });
-        const std::size_t k = std::min<std::size_t>(samples.size(), M.df_neighbor_count);
-        if (k < M.df_neighbor_count || k == 0U) return bg;  // inadequate sampling: no correction
-        double mass = 0.0;
-        Vec3 mom{};
-        for (std::size_t i = 0; i < k; ++i) {
-          const std::uint32_t p = samples[i].row;
-          const double m = stagedMass(p);
-          const Vec3 v = stagedVelocity(p);
-          mass += m;
-          for (std::size_t a = 0; a < 3; ++a) mom[a] += m * v[a];
-          used.push_back(p);
-        }
-        const double r_k = samples[k - 1U].r;
-        if (!(mass > 0.0) || !(r_k > 0.0)) return bg;
-        for (std::size_t a = 0; a < 3; ++a) bg.bulk_velocity[a] = mom[a] / mass;
-        double s2 = 0.0;
-        for (std::size_t i = 0; i < k; ++i) {
-          const std::uint32_t p = samples[i].row;
-          const Vec3 v = stagedVelocity(p);
-          const Vec3 dv{v[0] - bg.bulk_velocity[0], v[1] - bg.bulk_velocity[1], v[2] - bg.bulk_velocity[2]};
-          s2 += stagedMass(p) * dot(dv, dv);
-        }
-        bg.sigma_1d = std::sqrt(s2 / (3.0 * mass));
-        bg.density_proper = mass / (4.0 / 3.0 * core::constants::k_pi * r_k * r_k * r_k);
-        bg.samples = k;
-        return bg;
-      };
-      std::vector<std::uint32_t> used;
-      const BhFrictionBackground dm = background(dm_samples, used);
-      const BhFrictionBackground st = background(star_samples, used);
-      BhFrictionInputs fin;
-      fin.bh_mass_code = bh.record.horizon_mass_code;
-      fin.newton_g_code = ctx.frame.newtonGCode();
-      fin.softening_proper = eps_proper;
-      fin.timestep_eta = M.df_timestep_eta;
-      const BhFrictionResult fr = integrateDynamicalFriction(bh.velocity, dm, st, fin, dt);
-      if (!fr.applied || used.empty()) continue;
-      const std::size_t p = bh.particle_row;
-      const double m_bh = stagedMass(p);
-      const Vec3 dp{m_bh * fr.velocity_change[0], m_bh * fr.velocity_change[1], m_bh * fr.velocity_change[2]};
-      double m_bg = 0.0;
-      for (const std::uint32_t q : used) m_bg += stagedMass(q);
-      if (!(m_bg > 0.0)) continue;
-      double dke = 0.5 * m_bh * (dot(Vec3{bh.velocity[0] + fr.velocity_change[0], bh.velocity[1] + fr.velocity_change[1],
-                                          bh.velocity[2] + fr.velocity_change[2]},
-                                     Vec3{bh.velocity[0] + fr.velocity_change[0], bh.velocity[1] + fr.velocity_change[1],
-                                          bh.velocity[2] + fr.velocity_change[2]}) -
-                                 dot(bh.velocity, bh.velocity));
-      const Vec3 dv_bg{-dp[0] / m_bg, -dp[1] / m_bg, -dp[2] / m_bg};
-      for (const std::uint32_t q : used) {
-        const Vec3 v = stagedVelocity(q);
-        const Vec3 v2{v[0] + dv_bg[0], v[1] + dv_bg[1], v[2] + dv_bg[2]};
-        dke += 0.5 * stagedMass(q) * (dot(v2, v2) - dot(v, v));
-        velocity_overlay[q] = v2;
-      }
-      for (std::size_t a = 0; a < 3; ++a) bh.velocity[a] += fr.velocity_change[a];
-      velocity_overlay[static_cast<std::uint32_t>(p)] = bh.velocity;
-      bh.record.cumulative_df_reservoir_energy_code += -dke;  // dissipated into the unresolved background
-      report.df_reservoir_energy_code += -dke;
-      ++report.df_applied;
-    }
+  } catch (const std::exception& e) {
+    owner_ok = false;
+    owner_failure = e.what();
   }
 
+  // Dynamical friction (BH02). The DM and stellar background is sampled over
+  // every rank; all BHs see the same pre-friction particles and their
+  // reactions add (order C6). Momentum is conserved exactly; the energy
+  // residual is a named unresolved reservoir.
+  if (M.dynamics_model == core::BhDynamicsModelConfig::kUnresolvedChandrasekhar) {
+    // The rounds below are collective, so a failed owner update is agreed first.
+    if (!exchange.allAgree(withdrawal_ok && owner_ok)) {
+      const std::string why = !withdrawal_failure.empty() ? withdrawal_failure : owner_failure;
+      throw BhCollectiveFailure("bh.withdrawal.owner_vote", !(withdrawal_ok && owner_ok), why);
+    }
+    const double eps_proper = ctx.frame.properLength(P.bh_softening_stored_code);
+    const double radius = 16.0 * P.bh_softening_stored_code;
+    const std::uint32_t world = exchange.worldSize();
+    const auto owned_species = [&](std::size_t p, std::uint32_t& which) {
+      if (state.particleOwningRank(p) != rank) return false;
+      const auto species = static_cast<core::ParticleSpecies>(state.particleSpeciesTag(p));
+      which = species == core::ParticleSpecies::kStar ? 1U : 0U;
+      return species == core::ParticleSpecies::kDarkMatter || species == core::ParticleSpecies::kStar;
+    };
+    BhRankBox mine;
+    collectiveStage(exchange, "bh.friction.box", [&] {
+      for (std::size_t p = 0; p < state.particles.size(); ++p) {
+        std::uint32_t which = 0U;
+        if (owned_species(p, which)) mine.add(particlePosition(state, p));
+      }
+    });
+    const std::vector<BhRankBox> boxes = allgatherRecord(exchange, mine);
+    std::vector<std::vector<FrictionQuery>> ask(world);
+    collectiveStage(exchange, "bh.friction.route", [&] {
+      for (std::size_t i = 0; i < bhs.size(); ++i) {
+        for (std::uint32_t r = 0; r < world; ++r) {
+          if (bhSphereIntersectsBox(bhs[i].position, radius, boxes[r], P.box)) {
+            ask[r].push_back(FrictionQuery{i, bhs[i].position});
+          }
+        }
+      }
+    });
+    const auto asked = exchangeRecords(exchange, "bh.friction.queries", ask);
+
+    std::vector<std::vector<FrictionSample>> answer(world);
+    collectiveStage(exchange, "bh.friction.sample", [&] {
+      std::vector<BhSupportQuery> spheres;
+      std::vector<std::pair<std::uint32_t, std::uint32_t>> origin;  // rank, slot
+      for (std::uint32_t r = 0; r < world; ++r) {
+        for (const FrictionQuery& q : asked[r]) {
+          BhSupportQuery sphere;
+          sphere.position_stored = q.position;
+          sphere.support_radius_stored = radius;
+          spheres.push_back(sphere);
+          origin.emplace_back(r, static_cast<std::uint32_t>(q.slot));
+        }
+      }
+      if (spheres.empty()) return;
+      std::vector<std::array<std::vector<FrictionSample>, 2>> found(spheres.size());
+      const BhProximityFilter filter(spheres, P.box);
+      std::vector<std::uint32_t> hits;
+      for (std::size_t p = 0; p < state.particles.size(); ++p) {
+        std::uint32_t which = 0U;
+        if (!owned_species(p, which)) continue;
+        const Vec3 x = particlePosition(state, p);
+        filter.matches(x, hits);
+        for (const std::uint32_t qi : hits) {
+          FrictionSample sample;
+          sample.particle_id = state.particle_sidecar.particle_id[p];
+          sample.slot = origin[qi].second;
+          sample.species = which;
+          sample.r = norm(properOffset(ctx.frame, P.box.delta(spheres[qi].position_stored, x)));
+          sample.mass = stagedMass(p);
+          sample.velocity = stagedVelocity(p);
+          found[qi][which].push_back(sample);
+        }
+      }
+      for (std::size_t qi = 0; qi < found.size(); ++qi) {
+        for (std::vector<FrictionSample>& list : found[qi]) {
+          const std::size_t k = std::min<std::size_t>(list.size(), M.df_neighbor_count);
+          std::partial_sort(list.begin(), list.begin() + static_cast<std::ptrdiff_t>(k), list.end(),
+                            [](const FrictionSample& a, const FrictionSample& b) {
+                              return sampleNearer(a.r, a.particle_id, b.r, b.particle_id);
+                            });
+          answer[origin[qi].first].insert(answer[origin[qi].first].end(), list.begin(),
+                                          list.begin() + static_cast<std::ptrdiff_t>(k));
+        }
+      }
+    });
+    const auto answered = exchangeRecords(exchange, "bh.friction.samples", answer);
+
+    std::vector<std::vector<FrictionKick>> kicks(world);
+    std::vector<double> bh_kinetic_change(bhs.size(), 0.0);
+    std::vector<std::uint8_t> kicked(bhs.size(), 0U);
+    collectiveStage(exchange, "bh.friction.kick", [&] {
+      struct Ranked {
+        FrictionSample sample;
+        std::uint32_t owner = 0U;
+      };
+      std::vector<std::array<std::vector<Ranked>, 2>> samples(bhs.size());
+      for (std::uint32_t r = 0; r < world; ++r) {
+        for (const FrictionSample& s : answered[r]) {
+          if (s.slot >= bhs.size() || s.species > 1U) throw std::runtime_error("BlackHoleEngine: bad friction sample");
+          samples[s.slot][s.species].push_back(Ranked{s, r});
+        }
+      }
+      for (std::size_t bi = 0; bi < bhs.size(); ++bi) {
+        LocalBh& bh = bhs[bi];
+        std::vector<const Ranked*> used;
+        auto background = [&](std::vector<Ranked>& list) {
+          BhFrictionBackground bg;
+          std::sort(list.begin(), list.end(), [](const Ranked& a, const Ranked& b) {
+            return sampleNearer(a.sample.r, a.sample.particle_id, b.sample.r, b.sample.particle_id);
+          });
+          const std::size_t k = std::min<std::size_t>(list.size(), M.df_neighbor_count);
+          if (k < M.df_neighbor_count || k == 0U) return bg;  // inadequate sampling: no correction
+          double mass = 0.0;
+          Vec3 mom{};
+          for (std::size_t i = 0; i < k; ++i) {
+            const FrictionSample& s = list[i].sample;
+            mass += s.mass;
+            for (std::size_t a = 0; a < 3; ++a) mom[a] += s.mass * s.velocity[a];
+            used.push_back(&list[i]);
+          }
+          const double r_k = list[k - 1U].sample.r;
+          if (!(mass > 0.0) || !(r_k > 0.0)) return bg;
+          for (std::size_t a = 0; a < 3; ++a) bg.bulk_velocity[a] = mom[a] / mass;
+          double s2 = 0.0;
+          for (std::size_t i = 0; i < k; ++i) {
+            const FrictionSample& s = list[i].sample;
+            const Vec3 dv{s.velocity[0] - bg.bulk_velocity[0], s.velocity[1] - bg.bulk_velocity[1],
+                          s.velocity[2] - bg.bulk_velocity[2]};
+            s2 += s.mass * dot(dv, dv);
+          }
+          bg.sigma_1d = std::sqrt(s2 / (3.0 * mass));
+          bg.density_proper = mass / (4.0 / 3.0 * core::constants::k_pi * r_k * r_k * r_k);
+          bg.samples = k;
+          return bg;
+        };
+        const BhFrictionBackground dm = background(samples[bi][0]);
+        const BhFrictionBackground st = background(samples[bi][1]);
+        BhFrictionInputs fin;
+        fin.bh_mass_code = bh.record.horizon_mass_code;
+        fin.newton_g_code = ctx.frame.newtonGCode();
+        fin.softening_proper = eps_proper;
+        fin.timestep_eta = M.df_timestep_eta;
+        const BhFrictionResult fr = integrateDynamicalFriction(bh.velocity, dm, st, fin, dt);
+        if (!fr.applied || used.empty()) continue;
+        const std::size_t p = bh.particle_row;
+        const double m_bh = stagedMass(p);
+        double m_bg = 0.0;
+        for (const Ranked* q : used) m_bg += q->sample.mass;
+        if (!(m_bg > 0.0)) continue;
+        const Vec3 v_new{bh.velocity[0] + fr.velocity_change[0], bh.velocity[1] + fr.velocity_change[1],
+                         bh.velocity[2] + fr.velocity_change[2]};
+        bh_kinetic_change[bi] = 0.5 * m_bh * (dot(v_new, v_new) - dot(bh.velocity, bh.velocity));
+        const Vec3 dv_bg{-m_bh * fr.velocity_change[0] / m_bg, -m_bh * fr.velocity_change[1] / m_bg,
+                         -m_bh * fr.velocity_change[2] / m_bg};
+        for (const Ranked* q : used) kicks[q->owner].push_back(FrictionKick{q->sample.particle_id, bh.id, bi, dv_bg});
+        bh.velocity = v_new;
+        velocity_overlay[static_cast<std::uint32_t>(p)] = v_new;
+        kicked[bi] = 1U;
+        ++report.df_applied;
+      }
+    });
+    const auto received_kicks = exchangeRecords(exchange, "bh.friction.kicks", kicks);
+
+    std::vector<std::vector<FrictionShare>> shares(world);
+    collectiveStage(exchange, "bh.friction.react", [&] {
+      struct Incoming {
+        FrictionKick kick;
+        std::uint32_t origin = 0U;
+      };
+      std::vector<Incoming> all;
+      for (std::uint32_t r = 0; r < world; ++r) {
+        for (const FrictionKick& k : received_kicks[r]) all.push_back(Incoming{k, r});
+      }
+      if (all.empty()) return;
+      std::sort(all.begin(), all.end(), [](const Incoming& a, const Incoming& b) {
+        return std::tie(a.kick.particle_id, a.kick.bh_id) < std::tie(b.kick.particle_id, b.kick.bh_id);
+      });
+      std::unordered_map<std::uint64_t, std::size_t> row_of;
+      for (const Incoming& in : all) row_of.emplace(in.kick.particle_id, state.particles.size());
+      for (std::size_t p = 0; p < state.particles.size(); ++p) {
+        std::uint32_t which = 0U;
+        const auto at = row_of.find(state.particle_sidecar.particle_id[p]);
+        if (at != row_of.end() && owned_species(p, which)) at->second = p;
+      }
+      for (std::size_t i = 0; i < all.size();) {
+        std::size_t j = i;
+        Vec3 total{};
+        while (j < all.size() && all[j].kick.particle_id == all[i].kick.particle_id) {
+          for (std::size_t a = 0; a < 3; ++a) total[a] += all[j].kick.dv[a];
+          ++j;
+        }
+        const std::size_t p = row_of.at(all[i].kick.particle_id);
+        if (p >= state.particles.size()) throw std::runtime_error("BlackHoleEngine: friction kick for a foreign particle");
+        const Vec3 v = stagedVelocity(p);
+        const double m = stagedMass(p);
+        for (std::size_t n = i; n < j; ++n) {
+          const Vec3& dv = all[n].kick.dv;
+          shares[all[n].origin].push_back(
+              FrictionShare{all[i].kick.particle_id, all[n].kick.slot, m * (dot(v, dv) + 0.5 * dot(dv, total))});
+        }
+        velocity_overlay[static_cast<std::uint32_t>(p)] = Vec3{v[0] + total[0], v[1] + total[1], v[2] + total[2]};
+        i = j;
+      }
+    });
+    const auto received_shares = exchangeRecords(exchange, "bh.friction.shares", shares);
+    collectiveStage(exchange, "bh.friction.ledger", [&] {
+      std::vector<FrictionShare> all;
+      for (const auto& list : received_shares) all.insert(all.end(), list.begin(), list.end());
+      std::sort(all.begin(), all.end(), [](const FrictionShare& a, const FrictionShare& b) {
+        return std::tie(a.slot, a.particle_id) < std::tie(b.slot, b.particle_id);
+      });
+      std::vector<double> background(bhs.size(), 0.0);
+      for (const FrictionShare& share : all) background.at(share.slot) += share.energy;
+      for (std::size_t bi = 0; bi < bhs.size(); ++bi) {
+        if (kicked[bi] == 0U) continue;
+        const double reservoir = -(bh_kinetic_change[bi] + background[bi]);  // dissipated, unresolved
+        bhs[bi].record.cumulative_df_reservoir_energy_code += reservoir;
+        report.df_reservoir_energy_code += reservoir;
+      }
+    });
+  }
+
+  try {
   for (const LocalBh& bh : bhs) store.put(bh.id, bh.record);
   prepared_sidecar = state.sidecars.prepare(store.buildBlock(state));
   // The publication below must not allocate: size the row list before the vote.
@@ -1161,123 +1312,176 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
   }
   state.sidecars.publish(prepared_sidecar);
 
-  // Bound-pair mergers among local BHs (cross-rank pairs are not evaluated
-  // in pass 01; recorded gap).
-  core::ModuleSidecarRegistry::PreparedBlock merger_sidecar;
-  bool merger_prepared = false;
-  if (M.merger_model == core::BhMergerModelConfig::kBoundPair && bhs.size() > 1U) {
+  // Bound-pair mergers (BH07). Order C6: pairs are selected over all ranks,
+  // the absorbed record travels to the survivor's owner, every rank stages its
+  // particle tables, and one vote precedes the publication.
+  if (M.merger_model == core::BhMergerModelConfig::kBoundPair) {
     std::vector<BhMergerCandidate> cand;
-    cand.reserve(bhs.size());
-    for (const LocalBh& bh : bhs) {
-      BhMergerCandidate c;
-      c.particle_id = bh.id;
-      c.local_bh_row = bh.bh_row;
-      c.owner_rank = rank;
-      c.position_stored = bh.position;
-      c.velocity_peculiar = bh.velocity;
-      c.dynamical_mass_code = state.particles.mass_code[bh.particle_row];
-      c.softening_proper = ctx.frame.properLength(P.bh_softening_stored_code);
-      cand.push_back(c);
-    }
+    collectiveStage(exchange, "bh.merger.candidates.local", [&] {
+      cand.reserve(bhs.size());
+      for (const LocalBh& bh : bhs) {
+        BhMergerCandidate c;
+        c.particle_id = bh.id;
+        c.local_bh_row = bh.bh_row;
+        c.owner_rank = rank;
+        c.position_stored = bh.position;
+        c.velocity_peculiar = bh.velocity;
+        c.dynamical_mass_code = state.particles.mass_code[bh.particle_row];
+        c.softening_proper = ctx.frame.properLength(P.bh_softening_stored_code);
+        cand.push_back(c);
+      }
+    });
     const BhMergerCriteria crit{M.merger_radius_softening_factor, ctx.frame.newtonGCode()};
-    const std::vector<BhMergerPair> pairs = selectDisjointMergerPairs(cand, crit, ctx.frame, P.box);
-    if (!pairs.empty()) {
-      std::vector<std::uint32_t> outbound;
-      // Order C2: validate and compute every remnant first, so invalid input is
-      // refused before any particle or record changes.
-      struct StagedMerger {
+    const auto matches = selectDistributedMergerPairs(cand, crit, ctx.frame, P.box, exchange);
+
+    struct AbsorbedBh {
+      std::uint64_t id = 0U;
+      std::uint64_t survivor_id = 0U;
+      double mass = 0.0;
+      double cumulative_accreted = 0.0;
+      Vec3 position{};
+      Vec3 velocity{};
+      BlackHoleEngineRecord record{};
+    };
+    std::vector<std::vector<AbsorbedBh>> send(exchange.worldSize());
+    collectiveStage(exchange, "bh.merger.pack", [&] {
+      for (const BhDistributedMergerMatch& match : matches) {
+        if (match.local_survives) continue;
+        const LocalBh& a = bhs[match.local_index];
+        send[match.partner_rank].push_back(AbsorbedBh{
+            a.id, match.partner_id, state.particles.mass_code[a.particle_row],
+            state.black_holes.cumulative_accreted_mass_code[a.bh_row], a.position, a.velocity, store.get(a.id)});
+      }
+    });
+    const auto received = exchangeRecords(exchange, "bh.merger.absorbed", send);
+
+    struct StagedMergers {
+      std::optional<core::PreparedParticleMigration> particles;
+      std::optional<core::HierarchicalTimeBinScheduler> scheduler;
+      std::vector<std::uint64_t> removed;
+      std::uint64_t mergers = 0U;
+      std::uint64_t nr_remnants = 0U;
+      double radiated_energy_code = 0.0;
+    };
+    StagedMergers staged = collectiveStage(exchange, "bh.merger.stage", [&] {
+      StagedMergers out;
+      if (matches.empty()) return out;
+      std::unordered_map<std::uint64_t, const AbsorbedBh*> absorbed_by_survivor;
+      for (const auto& list : received) {
+        for (const AbsorbedBh& a : list) absorbed_by_survivor.emplace(a.survivor_id, &a);
+      }
+      struct Survivor {
+        std::uint64_t id = 0U;
+        std::uint32_t bh_row = 0U;
+        double mass = 0.0;
+        double horizon_mass = 0.0;
+        double accreted = 0.0;
         Vec3 position{};
         Vec3 velocity{};
-        BhBinaryMergerResult result{};
       };
-      std::vector<StagedMerger> staged;
-      staged.reserve(pairs.size());
-      for (const BhMergerPair& pair : pairs) {
-        const LocalBh& s = bhs[pair.survivor_index];
-        const LocalBh& a = bhs[pair.absorbed_index];
+      std::vector<Survivor> survivors;
+      core::ParticleMigrationCommit commit;
+      commit.world_rank = static_cast<int>(rank);
+      commit.preserve_gas_cell_state = true;
+      // Order C2: invalid input is refused before anything changes.
+      for (const BhDistributedMergerMatch& match : matches) {
+        const LocalBh& s = bhs[match.local_index];
+        if (!match.local_survives) {
+          commit.outbound_local_indices.push_back(s.particle_row);
+          out.removed.push_back(s.id);
+          continue;
+        }
+        const auto found = absorbed_by_survivor.find(s.id);
+        if (found == absorbed_by_survivor.end() || found->second->id != match.partner_id) {
+          throw std::runtime_error("BlackHoleEngine: merger partner did not arrive (protocol violation)");
+        }
+        const AbsorbedBh& a = *found->second;
         const double ms = state.particles.mass_code[s.particle_row];
-        const double ma = state.particles.mass_code[a.particle_row];
+        const double ma = a.mass;
         const double mt = ms + ma;
         const Vec3 d = P.box.delta(s.position, a.position);
-        StagedMerger out;
-        out.position = P.box.wrap(
+        Survivor next;
+        next.id = s.id;
+        next.bh_row = s.bh_row;
+        next.position = P.box.wrap(
             Vec3{s.position[0] + d[0] * ma / mt, s.position[1] + d[1] * ma / mt, s.position[2] + d[2] * ma / mt});
         BhBinaryMergerInputs in;
         in.survivor = store.get(s.id);
-        in.absorbed = store.get(a.id);
+        in.absorbed = a.record;
         in.absorbed_id = a.id;
         in.survivor_mass_code = ms;
         in.absorbed_mass_code = ma;
         in.relative_position_proper = properOffset(ctx.frame, d);
         for (std::size_t q = 0; q < 3; ++q) {
-          out.velocity[q] = (ms * s.velocity[q] + ma * a.velocity[q]) / mt;
+          next.velocity[q] = (ms * s.velocity[q] + ma * a.velocity[q]) / mt;
           in.relative_velocity[q] = a.velocity[q] - s.velocity[q];
         }
-        in.centre_of_mass_velocity = out.velocity;
+        in.centre_of_mass_velocity = next.velocity;
         in.newton_g_code = ctx.frame.newtonGCode();
         in.speed_of_light_code = ctx.frame.speedOfLightCode();
         in.apply_remnant_fit = M.spin_model == core::BhSpinModelConfig::kKerrThinDisk;
-        out.result = mergeBlackHoleBinary(in);
-        staged.push_back(out);
-      }
-      for (std::size_t k = 0; k < pairs.size(); ++k) {
-        const BhMergerPair& pair = pairs[k];
-        const LocalBh& s = bhs[pair.survivor_index];
-        const LocalBh& a = bhs[pair.absorbed_index];
-        const BlackHoleEngineRecord& merged = staged[k].result.record;
-        const Vec3& pos = staged[k].position;
-        const Vec3& vel = staged[k].velocity;
-        if (staged[k].result.nr_remnant) {
-          report.merger_radiated_energy_code += staged[k].result.radiated_energy_code;
-          ++report.nr_remnants;
+        const BhBinaryMergerResult result = mergeBlackHoleBinary(in);
+        store.put(s.id, result.record);
+        next.mass = result.record.dynamicalMassCode();
+        next.horizon_mass = result.record.horizon_mass_code;
+        next.accreted = state.black_holes.cumulative_accreted_mass_code[s.bh_row] + a.cumulative_accreted;
+        survivors.push_back(next);
+        ++out.mergers;
+        if (result.nr_remnant) {
+          ++out.nr_remnants;
+          out.radiated_energy_code += result.radiated_energy_code;
         }
-        store.put(s.id, merged);
-        store.erase(a.id);
-        const std::size_t ps = s.particle_row;
-        state.particles.position_x_comoving[ps] = pos[0];
-        state.particles.position_y_comoving[ps] = pos[1];
-        state.particles.position_z_comoving[ps] = pos[2];
-        state.particles.velocity_x_peculiar[ps] = vel[0];
-        state.particles.velocity_y_peculiar[ps] = vel[1];
-        state.particles.velocity_z_peculiar[ps] = vel[2];
-        state.particles.mass_code[ps] = merged.dynamicalMassCode();
-        state.black_holes.subgrid_mass_code[s.bh_row] = merged.horizon_mass_code;
-        state.black_holes.cumulative_accreted_mass_code[s.bh_row] +=
-            state.black_holes.cumulative_accreted_mass_code[a.bh_row];
-        outbound.push_back(a.particle_row);
-        report.removed_particle_ids.push_back(a.id);
-        ++report.mergers;
       }
-      // Remove absorbed particles through the existing migration commit (a
-      // local outbound with no destination), then remap scheduler lanes by ID.
-      std::vector<std::uint64_t> ids_before(state.particle_sidecar.particle_id.begin(),
-                                            state.particle_sidecar.particle_id.end());
-      std::sort(outbound.begin(), outbound.end());
-      // Pass 03 (E03): the merged sidecar is prepared (fallible) before the
-      // particle removal and published after it. commitParticleMigration
-      // itself is the residual fallible step of the merger transaction
-      // (recorded in the status ledger, E03 PARTIAL for mergers).
-      std::vector<std::uint64_t> retired_sorted = report.removed_particle_ids;
-      std::sort(retired_sorted.begin(), retired_sorted.end());
-      merger_sidecar = state.sidecars.prepare(store.buildBlock(state, {}, retired_sorted));
-      merger_prepared = true;
-      core::ParticleMigrationCommit commit;
-      commit.world_rank = static_cast<int>(rank);
-      commit.outbound_local_indices = outbound;
-      commit.preserve_gas_cell_state = true;
-      state.commitParticleMigration(commit);
-      if (ctx.particle_scheduler != nullptr) {
-        std::vector<std::uint64_t> ids_after(state.particle_sidecar.particle_id.begin(),
-                                             state.particle_sidecar.particle_id.end());
-        core::remapSchedulerByParticleId(*ctx.particle_scheduler, ids_before, ids_after);
+      std::sort(out.removed.begin(), out.removed.end());
+      for (const std::uint64_t id : out.removed) store.erase(id);
+      std::sort(commit.outbound_local_indices.begin(), commit.outbound_local_indices.end());
+      commit.replaced_module_blocks.push_back(store.buildBlock(state, {}, out.removed));
+      if (!out.removed.empty()) {
+        commit.replaced_module_blocks.push_back(buildRetiredParticleIdBlock(state, out.removed));
       }
-    }
+      out.particles.emplace(state.prepareParticleMigration(commit));
+      core::PreparedParticleMigration& next_state = *out.particles;
+      std::unordered_map<std::uint64_t, std::uint32_t> new_row;
+      for (std::size_t p = 0; p < next_state.particle_sidecar.particle_id.size(); ++p) {
+        new_row.emplace(next_state.particle_sidecar.particle_id[p], static_cast<std::uint32_t>(p));
+      }
+      for (const Survivor& s : survivors) {
+        const std::uint32_t p = new_row.at(s.id);
+        next_state.particles.position_x_comoving[p] = s.position[0];
+        next_state.particles.position_y_comoving[p] = s.position[1];
+        next_state.particles.position_z_comoving[p] = s.position[2];
+        next_state.particles.velocity_x_peculiar[p] = s.velocity[0];
+        next_state.particles.velocity_y_peculiar[p] = s.velocity[1];
+        next_state.particles.velocity_z_peculiar[p] = s.velocity[2];
+        next_state.particles.mass_code[p] = s.mass;
+        for (std::size_t b = 0; b < next_state.black_holes.size(); ++b) {
+          if (next_state.black_holes.particle_index[b] != p) continue;
+          next_state.black_holes.subgrid_mass_code[b] = s.horizon_mass;
+          next_state.black_holes.cumulative_accreted_mass_code[b] = s.accreted;
+        }
+      }
+      // Absorbed particles leave the scheduler with their lanes.
+      if (ctx.particle_scheduler != nullptr && !out.removed.empty()) {
+        out.scheduler.emplace(*ctx.particle_scheduler);
+        core::remapSchedulerByParticleId(*out.scheduler, state.particle_sidecar.particle_id,
+                                         next_state.particle_sidecar.particle_id);
+        out.scheduler->resumeOpenSubstep(*ctx.particle_scheduler);
+      }
+      report.removed_particle_ids.reserve(out.removed.size());
+      return out;
+    });
+    // Publication: nothing below allocates or fails.
+    if (staged.particles.has_value()) state.publishParticleMigration(std::move(*staged.particles));
+    if (staged.scheduler.has_value()) ctx.particle_scheduler->publishStaged(std::move(*staged.scheduler));
+    for (const std::uint64_t id : staged.removed) report.removed_particle_ids.push_back(id);
+    report.mergers += staged.mergers;
+    report.nr_remnants += staged.nr_remnants;
+    report.merger_radiated_energy_code += staged.radiated_energy_code;
+    if (!staged.removed.empty() || staged.mergers > 0U) report.particle_mass_mutated = true;
   }
-  if (merger_prepared) state.sidecars.publish(merger_sidecar);
   // Pass 02 (A03): mergers retire the absorbed IDs as population events; the
-  // lineage ledger keeps them occupied in the ID registry (never reused) and
-  // the workflow removes them from the expected-ID ledger exactly once.
-  if (!report.removed_particle_ids.empty()) appendRetiredParticleIds(state, report.removed_particle_ids);
+  // lineage ledger (published with the particle tables) keeps them occupied in
+  // the ID registry and the workflow removes them from the expected-ID ledger.
   if (report.particle_mass_mutated || report.mergers > 0U) state.notifyParticleMassMutation();
   std::sort(report.touched_gas_rows.begin(), report.touched_gas_rows.end());
   report.touched_gas_rows.erase(std::unique(report.touched_gas_rows.begin(), report.touched_gas_rows.end()),

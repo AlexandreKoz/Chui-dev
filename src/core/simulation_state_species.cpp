@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1136,6 +1137,48 @@ ParticleMigrationRecord ParticleMigrationSource::record(std::uint32_t local_inde
 }
 
 void SimulationState::commitParticleMigration(const ParticleMigrationCommit& commit) {
+  migrateParticles(commit, nullptr);
+}
+
+PreparedParticleMigration SimulationState::prepareParticleMigration(const ParticleMigrationCommit& commit) {
+  if (!commit.preserve_gas_cell_state || hasHomogeneousDmoMetadata()) {
+    throw std::invalid_argument(
+        "prepareParticleMigration: staged commits keep gas state and need materialized particle metadata");
+  }
+  PreparedParticleMigration prepared;
+  migrateParticles(commit, &prepared);
+  return prepared;
+}
+
+void SimulationState::publishParticleMigration(PreparedParticleMigration&& prepared) noexcept {
+  static_assert(std::is_nothrow_move_assignable_v<ParticleSoa> && std::is_nothrow_move_assignable_v<ParticleSidecar> &&
+                std::is_nothrow_move_assignable_v<StarParticleSidecar> &&
+                std::is_nothrow_move_assignable_v<BlackHoleParticleSidecar> &&
+                std::is_nothrow_move_assignable_v<TracerParticleSidecar> &&
+                std::is_nothrow_move_assignable_v<ParticleSpeciesIndex>);
+  particles = std::move(prepared.particles);
+  particle_sidecar = std::move(prepared.particle_sidecar);
+  star_particles = std::move(prepared.star_particles);
+  black_holes = std::move(prepared.black_holes);
+  tracers = std::move(prepared.tracers);
+  sidecars = std::move(prepared.sidecars);
+  particle_species_index = std::move(prepared.particle_species_index);
+  species.count_by_species = prepared.count_by_species;
+  if (prepared.advance_particle_generations) {
+    bumpParticleIdentityGeneration();
+  }
+  m_particle_identity_validation_certificate = ParticleIdentityValidationCertificate{
+      .identity_generation = m_particle_identity_generation,
+      .particle_count = particle_sidecar.particle_id.size(),
+      .local_uniqueness_proven = true,
+      .nonzero_ids_proven = true,
+  };
+  if (prepared.advance_particle_generations) {
+    bumpParticleIndexGeneration();
+  }
+}
+
+void SimulationState::migrateParticles(const ParticleMigrationCommit& commit, PreparedParticleMigration* prepared) {
   if (commit.world_rank < 0) {
     throw std::invalid_argument("commitParticleMigration: world_rank must be non-negative");
   }
@@ -1781,7 +1824,18 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
     }
   };
 
-  for (const ModuleSidecarBlock* block : sidecars.blocksSortedByName()) {
+  std::vector<const ModuleSidecarBlock*> source_blocks = sidecars.blocksSortedByName();
+  for (const ModuleSidecarBlock& replacement : commit.replaced_module_blocks) {
+    const auto at = std::find_if(source_blocks.begin(), source_blocks.end(), [&](const ModuleSidecarBlock* block) {
+      return block->module_name == replacement.module_name;
+    });
+    if (at != source_blocks.end()) {
+      *at = &replacement;
+    } else {
+      source_blocks.push_back(&replacement);
+    }
+  }
+  for (const ModuleSidecarBlock* block : source_blocks) {
     if (!block->isParticleIndexed()) {
       rebuilt_module_sidecars.upsert(*block);
       rebuilt_module_names.insert(block->module_name);
@@ -1833,6 +1887,24 @@ void SimulationState::commitParticleMigration(const ParticleMigrationCommit& com
     }
     rebuilt_module_sidecars.upsert(std::move(rebuilt_block));
     rebuilt_module_names.insert(module_name);
+  }
+
+  if (prepared != nullptr) {
+    for (const auto tag : new_sidecar.species_tag) {
+      if (!isValidParticleSpeciesTag(tag)) {
+        throw std::invalid_argument("commitParticleMigration: invalid species tag in rebuilt sidecar");
+      }
+      ++prepared->count_by_species[tag];
+    }
+    prepared->particle_species_index.rebuild(new_sidecar);
+    prepared->particles = std::move(new_particles);
+    prepared->particle_sidecar = std::move(new_sidecar);
+    prepared->star_particles = std::move(rebuilt_star);
+    prepared->black_holes = std::move(rebuilt_black_holes);
+    prepared->tracers = std::move(rebuilt_tracers);
+    prepared->sidecars = std::move(rebuilt_module_sidecars);
+    prepared->advance_particle_generations = commit.advance_particle_generations;
+    return;
   }
 
   particles = std::move(new_particles);

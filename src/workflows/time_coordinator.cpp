@@ -1453,7 +1453,7 @@ void TimeCoordinator::runRungZeroSegment(
     integrator_state.dt_time_code = accepted_dt;
     const double accepted_dt_time_code_for_console = accepted_dt;
 
-    const std::span<const std::uint32_t> active_particles =
+    std::span<const std::uint32_t> active_particles =
         particle_scheduler.beginSubstep();
     std::span<const std::uint32_t> active_cells =
         gas_cell_scheduler.beginSubstep();
@@ -1635,7 +1635,9 @@ void TimeCoordinator::runRungZeroSegment(
       global_step_retries = 0U;
       global_step_retry_dt_limit = 0.0;
     }
-    // A regrid during the step replaced the gas rows (and the scheduler's set).
+    // A regrid during the step replaced the gas rows (and the scheduler's set),
+    // and a black hole merger does the same for the particle rows.
+    active_particles = particle_scheduler.activeElements();
     active_cells = gas_cell_scheduler.activeElements();
     if (cosmology_background != nullptr) {
       const double a_next = integrator_state.current_scale_factor;
