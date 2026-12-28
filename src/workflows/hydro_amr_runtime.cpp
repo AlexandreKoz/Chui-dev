@@ -4872,10 +4872,22 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     };
     const std::uint64_t sequence = context.integrator_state.step_index;
     std::exception_ptr failure;
+    // The donor list, the requests and the donor table get a counted limit of
+    // their own, the same as the MHD composition buffers (owner, 28 December
+    // 2026). The lease outlives the storage it covers.
+    core::MemoryReservation donor_list_reservation;
     std::vector<parallel::CompositionDonorRequestRecord> requests;
     try {
       if (composition_flux != nullptr) {
-        for (const std::uint64_t id : composition_flux->requiredRemoteDonorIds()) {
+        const std::size_t lanes = context.state.gas_composition.laneCount();
+        donor_list_reservation = composition_flux->admitRemoteDonorList(
+            remote_cell_owner.size(), lanes, sizeof(parallel::CompositionDonorRequestRecord),
+            internal::mhdCompositionLimitBytes(lanes, context.state.cells.size(), remote_cell_owner.size()),
+            m_memory_governor);
+        const std::vector<std::uint64_t> donor_ids =
+            composition_flux->requiredRemoteDonorIds(remote_cell_owner.size());
+        requests.reserve(donor_ids.size());
+        for (const std::uint64_t id : donor_ids) {
           requests.push_back(parallel::CompositionDonorRequestRecord{
               .gas_cell_id = id, .requester_rank = rank, .owner_rank = ownerOf(id)});
         }
@@ -5026,6 +5038,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     if (composition_flux != nullptr) {
       m_last_composition_transport = composition_flux->commit(context.state);
       refreshCommittedCompositionCaches(context.state);
+      // The donor table is dead after the commit; free it before its lease.
+      composition_flux->releaseRemoteStorage();
     }
   }
 
@@ -5123,12 +5137,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     failure = nullptr;
     try {
       if (m_memory_governor != nullptr) {
-        // Gathered bytes and typed copies coexist; descriptors, goals,
-        // selected IDs and forced rows are bounded by the counts below.
-        const std::uint64_t total = 2U * request_bytes +
-            patch_count * (3U * sizeof(physics::AgnRefinementPatch) + sizeof(amr::PatchDescriptor) +
-                           sizeof(int) + sizeof(std::uint64_t)) +
-            context.state.cells.size() * sizeof(std::uint32_t);
+        const std::uint64_t total = agnRefinementAdmissionBytes(
+            request_bytes, patch_count, context.state.cells.size(),
+            m_mpi_context.isEnabled() ? parallel::mpiTransportRoundLimitBytes() : 0U);
         reservation = m_memory_governor->reserve(
             core::MemoryClass::kScratchArena, total, "hydro.amr_regrid.agn_refinement");
         reservation.commit();
@@ -5138,6 +5149,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       if (context.state.cells.size() != 0U) {
         descriptors = amr::buildProductionAmrPatchDescriptors(context.state);
       }
+      local_patches.reserve(descriptors.size());
       for (const amr::PatchDescriptor& patch : descriptors) {
         physics::AgnRefinementPatch out{};
         out.patch_id = patch.patch_id;
@@ -6422,29 +6434,19 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
 }  // namespace
 
 std::uint64_t agnRefinementAdmissionBytes(std::uint64_t request_bytes, std::uint64_t patch_count,
-                                          std::uint64_t cell_count, std::uint64_t) {
-  return 2U * request_bytes +
-      patch_count * (3U * sizeof(physics::AgnRefinementPatch) + sizeof(amr::PatchDescriptor) +
-                     sizeof(int) + sizeof(std::uint64_t)) +
-      cell_count * sizeof(std::uint32_t);
-}
-
-std::unique_ptr<HydroAmrRuntime> makeHydroAmrRuntime(
-    const core::SimulationConfig& config,
-    const core::ModePolicy& mode_policy,
-    const RuntimeServices& services,
-    std::shared_ptr<const physics::EffectiveMultiphaseEosTable> effective_eos_table) {
-  // Defense in depth for callers that bypass ReferenceWorkflow capability
-  // admission: the magnetized dispatch is constructed only for a
-  // configuration whose every MHD predicate is source-supported.
-  if (config.mhd.enabled) {
-    const std::string refusal = mhdProductionDispatchRefusal(config, mode_policy);
-    if (!refusal.empty()) {
-      throw std::invalid_argument("MHD_UNSUPPORTED_PHYSICS: " + refusal);
-    }
-  }
-  return std::make_unique<HydroAmrRuntimeImpl>(
-      config, mode_policy, services, std::move(effective_eos_table));
+                                          std::uint64_t cell_count, std::uint64_t round_limit_bytes) {
+  constexpr const char* k_what = "AGN refinement admission";
+  const auto mul = [](std::uint64_t a, std::uint64_t b) { return core::checkedMemoryBytesMultiply(a, b, k_what); };
+  const auto add = [](std::uint64_t a, std::uint64_t b) { return core::checkedMemoryBytesAdd(a, b, k_what); };
+  // Gathered bytes and typed copies coexist; descriptors, goals, selected IDs
+  // and forced rows are bounded by the counts.
+  std::uint64_t total = add(mul(2U, request_bytes),
+                            mul(patch_count, 3U * sizeof(physics::AgnRefinementPatch) + sizeof(amr::PatchDescriptor) +
+                                                 sizeof(int) + sizeof(std::uint64_t)));
+  total = add(total, mul(cell_count, sizeof(std::uint32_t)));
+  // Each all-gather also owns a receive buffer of at most one transport round.
+  return add(total, std::min(std::max(request_bytes, mul(patch_count, sizeof(physics::AgnRefinementPatch))),
+                             round_limit_bytes));
 }
 
 }  // namespace cosmosim::workflows

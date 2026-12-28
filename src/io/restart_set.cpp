@@ -9,6 +9,7 @@
 #include <system_error>
 
 #include "core/internal/sha256.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "io/internal/transactional_file.hpp"
 
 namespace cosmosim::io {
@@ -271,8 +272,18 @@ std::optional<RestartSetDeclaration> parseRestartSetDeclaration(std::string_view
   return declaration;
 }
 
-std::uint64_t restartSetMetadataBytes(std::uint32_t, std::uint64_t) {
-  return 0U;
+std::uint64_t restartSetMetadataBytes(std::uint32_t member_count, std::uint64_t max_offer_bytes) {
+  constexpr const char* k_what = "restart set manifest metadata";
+  const auto mul = [](std::uint64_t a, std::uint64_t b) { return core::checkedMemoryBytesMultiply(a, b, k_what); };
+  const auto add = [](std::uint64_t a, std::uint64_t b) { return core::checkedMemoryBytesAdd(a, b, k_what); };
+  const std::uint64_t offers = mul(member_count, max_offer_bytes);
+  // A member's marker lines repeat its offer's values behind their keys.
+  const std::uint64_t marker = add(mul(member_count, add(max_offer_bytes, 256U)), 512U);
+  // Offers: gathered, round buffer, decoder's text copy and two manifests'
+  // strings. Marker: body, written copy, read-back, digest copy and key map.
+  // Per member: two manifest records, the parsers' strings and map nodes.
+  return add(add(mul(5U, offers), mul(5U, marker)),
+             add(mul(member_count, 2U * sizeof(RestartSetMemberRecord) + 1024U), 4096U));
 }
 
 void writeRestartSetMarker(
