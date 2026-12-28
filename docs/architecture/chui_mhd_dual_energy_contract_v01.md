@@ -89,6 +89,18 @@ Follow-up chosen by the owner, one fixed smooth flow sampled at all three resolu
 | worst deficit in one cell | 2.2e-7 | 2.6e-7 | 6.0e-7 |
 | `u` range (exact about 0.1218) | 0.1215 to 0.1222 | 0.1217 to 0.1218 | 0.1217 to 0.1218 |
 
-The typical error and the spread of `u` fall with resolution. The worst single cell does not: it stays below 1e-6
-and rises. It is about 60 times smaller than with the cosmological initial conditions at 64. No cell was rejected.
-The owner has not yet said whether this settles condition 1.
+Trace of the rising worst cell (same flow, gravity off, same time): the rise comes from the denominator of
+`(u - u_exact) / E`, not from the solver. The worst cell sits where the flow is nearly at rest, and a finer grid samples
+closer to that point, so its `E = u + v^2/2` shrinks faster than its error. The error relative to `u` itself falls at
+about second order.
+
+| cells per side | 16 | 32 | 64 |
+|---|---|---|---|
+| speed in the worst cell (km/s) | 44 | 21 | 4.8 |
+| largest `abs(u - u_exact) / u` in any cell | 3.2e-3 | 6.7e-4 | 1.7e-4 |
+| rms of `(u - u_exact) / u` | 1.0e-3 | 2.3e-4 | 5.7e-5 |
+| worst deficit `/E`, cells faster than 50 km/s only | 9.0e-8 | 4.3e-8 | 1.3e-8 |
+
+This does not bear on the thresholds: here `u / E` is far below `eta`, so those cells use the entropy value either way.
+It does not show that the deficit with cosmological initial conditions converges, because each finer set of those adds
+new structure at the grid scale. No cell was rejected. The owner has not yet said whether this settles condition 1.
