@@ -82,9 +82,9 @@ Phase 0 is five jobs for the lead alone:
 
 ## First launch: five work orders
 
-Since 28 December 2026 the owner allows several orders at once, as long as they share no files. A test registration line
-in `CMakeLists.txt` does not count as sharing a file. Each order except A1 begins with a test
-that fails on the current code.
+Since 28 December 2026 the owner allows several orders at once, as long as they share no files. A test registration
+line in `CMakeLists.txt` does not count as sharing a file. Each order except A1 begins with a test that fails on the
+current code.
 
 ### A1: Finish the regrid fix (`BAR-B01`, `MHD-C20-03`)
 
@@ -197,9 +197,9 @@ Make the full test suite faster after 3 January.
 
 ## Follow-up orders
 
-Added on 28 December 2026 for leftovers that no order above covers. D9 is issued, A14 has an approved order
-file and waits for A18, and no other is
-issued. The item list for each is in [leftovers.md](leftovers.md). `A13` is reserved for the star-forming gas pressure fix.
+Added on 28 December 2026 for leftovers that no order above covers. D9 is issued, A14 has an approved order file
+and waits for A18, and no other is issued. The item list for each is in [leftovers.md](leftovers.md). `A13` is
+reserved for the star-forming gas pressure fix.
 
 | Order | Work | Lane | Needs |
 | --- | --- | --- | --- |
@@ -212,7 +212,7 @@ issued. The item list for each is in [leftovers.md](leftovers.md). `A13` is rese
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
 
 Added on 28 December 2026 for the physics audit findings. The owner approved each plan and its choices in `orders/`
-that day; none is issued yet. A16 also takes finding 3. D10 comes first, because D3 must not enable cosmic rays before it.
+that day. A19 and D10 are issued; the others are not yet. A16 also takes finding 3. D10 comes first, because D3 must not enable cosmic rays before it.
 
 | Order | Work | Lane | Needs |
 | --- | --- | --- | --- |
