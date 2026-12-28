@@ -135,11 +135,30 @@ struct InstrumentsConfig {
   bool operator==(const InstrumentsConfig&) const = default;
 };
 
+// ---------------------------------------------------------------- lightcone
+// Evolving lightcone accumulated during the run (observables/lightcone_product.hpp):
+// radial rays over a square field of view from one observer at numerics.a_end.
+struct LightconeConfig {
+  bool enabled = false;
+  double observer_x_mpc_comoving = 0.0;
+  double observer_y_mpc_comoving = 0.0;
+  double observer_z_mpc_comoving = 0.0;
+  double axis_theta_deg = 0.0;  // field-of-view centre, angle from +z
+  double axis_phi_deg = 0.0;    // angle from +x toward +y
+  double field_of_view_deg = 0.0;  // full side of the square field, (0, 120]
+  std::uint32_t pixels_per_side = 0U;
+  double max_redshift = 0.0;  // emission redshift limit, seen from z = 0
+  std::string output_stem = "lightcone";
+  std::uint32_t max_product_mib = 65536U;
+  bool operator==(const LightconeConfig&) const = default;
+};
+
 struct ExtendedPhysicsConfig {
   NeutrinoPerturbationConfig neutrinos;
   CosmicRayConfig cosmic_rays;
   ObservablesConfig observables;
   InstrumentsConfig instruments;
+  LightconeConfig lightcone;
   bool operator==(const ExtendedPhysicsConfig&) const = default;
 };
 

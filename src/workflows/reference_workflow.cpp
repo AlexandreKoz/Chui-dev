@@ -1021,6 +1021,7 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
         std::move(runtime_composition.execution_plan),
         migration_balance,
         std::move(effective_eos_table));
+    time_coordinator.setAcceptedStateObserver(*runtime_composition.analysis);
     traceRuntimePhase("time_coordinator_begin");
     time_coordinator.runRungZeroSegment(
         config,
