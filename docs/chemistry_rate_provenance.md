@@ -97,6 +97,35 @@ H⁺/e⁻ pair (1e-10 per H, binding energy debited from the thermal energy): ev
 collisional channel is ∝ n_e, so neutral gas could otherwise never ionize. Metal electrons enter the
 detailed network only through C⁺; other donors are omitted and named.
 
+### Case B set for transported radiation (order C5, owner decision of 2026-12-28)
+
+Read from Hui & Gnedin 1997 (MNRAS 292, 27; arXiv:astro-ph/9612232), appendix A.
+T_H = 157807 K, T_HeI = 285335 K, T_HeII = 631515 K, lambda = 2 T_i / T.
+Used only by the joint radiation solve; other runs keep the KWH96 rates above.
+
+| Quantity | Fit | Stated accuracy |
+|---|---|---|
+| alpha_B H+ | 2.753e-14 lambda_H^1.500 / (1 + (lambda_H/2.740)^0.407)^2.242 | 0.7%, 1 to 1e9 K |
+| alpha_B He+ | 1.26e-14 lambda_HeI^0.750 (Burgess & Seaton 1960), plus the KWH96 dielectronic term | 10%, 5e3 to 5e5 K |
+| alpha_B He++ | 2 x 2.753e-14 lambda_HeII^1.500 / (1 + (lambda_HeII/2.740)^0.407)^2.242 | 2% |
+| Cooling H+ | 3.435e-30 T lambda_H^1.970 / (1 + (lambda_H/2.250)^0.376)^3.720 | 2% |
+| Cooling He+ | k_B T alpha_B He+ | 10% |
+| Cooling He++ | 2 x 3.435e-30 T lambda_HeII^1.970 / (1 + (lambda_HeII/2.250)^0.376)^3.720 (derived, see below) | 2% of the H fit it is scaled from |
+
+He++ cooling departs from the printed formula (owner decision of 2026-12-28).
+The paper prints 8 x the hydrogen expression in T and lambda_HeII. He++ is
+hydrogenic, so beta_Z(T) = Z^3 beta_H(T / Z^2): 8 times the hydrogen fit at T/4
+is 2 T times the same function of lambda_HeII. The printed 8 gives 3.0 kT per
+recombination at 1e4 K (H+: 0.66 kT), the scaled 2 gives 0.76 kT. This is our
+derivation, not a published correction: no paper calling the 8 an error was
+found. Open check: Hummer 1994 (MNRAS 268, 109) tabulates the case B
+coefficients in T/Z^2, and the number has not been checked against that table.
+Grackle keeps the 8, so comparisons with it differ in this channel.
+
+Regime limits: recombination photons are absorbed where they are made (He
+recombination photons that would ionize H are not followed). The He+ fit is
+evaluated outside its stated range without clamping.
+
 ### Photo-rates R07–R09 (data + Rahmati 2013, primary)
 
 Γ and the photoheating per ion come from the user TREECOOL table. The
