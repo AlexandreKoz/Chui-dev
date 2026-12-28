@@ -165,6 +165,21 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 | A12 | **Proposed, not started:** hierarchical time steps for gas runs (`orders/a12.md`) | extends `BAR-T02`; owner decides whether mandatory | A2, A3, A4, owner's go-ahead |
 | Lead | Configuration, example decks, CMake and capability table | `EXP-I02`, `I05`, `I06` | Every order |
 
+## Follow-up orders
+
+Added on 28 December 2026 for leftovers that no order above covers. None is issued yet. The item list for each is in
+[leftovers.md](leftovers.md). `A13` is reserved for the star-forming gas pressure fix.
+
+| Order | Work | Lane | Needs |
+| --- | --- | --- | --- |
+| A14 | Memory admission follow-up: `EXP-I04`, donor lists, manifest metadata, row maps and reservations | A | A3 |
+| A15 | Retry, restart, rank and ID gaps left by A1, A2, A4 and the step-end fixes | A | A2, A4 |
+| A16 | Cooling, dual-energy and mixed ISM ghost leftovers | A | A5 |
+| A17 | Neutrino response follow-up: `EXP-N03`, `N05-a` | A | A8 |
+| B9 | Pass 21B remainder: derefinement with composition, dust, molecules and electron counts under MHD, feedback coupling, a real coefficient table | B | B3 |
+| B10 | Passes 23A and 23B remainder: `MHD-F1` to `F3`, and the MHD reference deck stop | B | B4, B5; the owner's decision on draft #212 |
+| D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
+
 ## Merge, test and machine rules
 
 ### Life of a work order

@@ -23,6 +23,22 @@ Audits are evidence to check, not instructions. The frozen specifications in `do
    push. In a cloud thread, push your order's branch and open a draft pull request into `swarm/integration`.
 7. Finish with the response `AGENTS.md` section 12 requires, plus ledger text for the lead. Then message `lead`.
 
+## Saying "closes"
+
+A pull request may say it **closes** an order or a requirement only when all five source-complete conditions in
+`plan.md` hold for it, each with its evidence:
+
+1. A real run reaches it from a `.param.txt` file.
+2. It works through the lifecycle its specification requires: AMR, MPI, retry, restart and output.
+3. Its memory is admitted before allocation.
+4. A registered test covers it and passes. Name the test.
+5. An independent reviewer has accepted it. This one is pending when the pull request opens, so the author writes
+   **partial** until the review verdict is in.
+
+Otherwise it says **partial**, lists the conditions not met, and names the order that finishes them. If no order fits,
+ask for a new one. A condition that is unclear or untested counts as not met. A startup refusal counts as not met.
+The reviewer rejects a "closes" claim that lacks any of the five.
+
 ## Stop and report when
 
 - You need a physics choice that the specification leaves open.
