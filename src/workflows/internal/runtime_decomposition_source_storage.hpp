@@ -260,7 +260,7 @@ class RuntimeDecompositionSourceStorage {
    std::vector<std::uint32_t> m_gas_patch_indices;
 
   std::vector<std::uint32_t> m_compact_patch_indices;
-   std::array<std::uint64_t, 5U> m_particle_memory_bytes_by_species{};
+   std::array<std::uint64_t, core::k_particle_species_count> m_particle_memory_bytes_by_species{};
 
   std::uint64_t m_source_scratch_bytes = 0U;
 };

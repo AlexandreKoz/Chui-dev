@@ -1,3 +1,4 @@
+#include "cosmosim/neutrinos/neutrino_particles.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
 #include "cosmosim/workflows/gravity_runtime.hpp"
 #include "cosmosim/workflows/gravity_source_ownership.hpp"
@@ -667,7 +668,9 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
     // selects source representations during composition; compacting afterward is
     // too late and can leave ranks on different MPI protocols when some ranks own
     // zero particles.  report.global_cell_count is already a collective result.
-    if (report.global_cell_count == 0U) {
+    // Neutrino particles make the population mixed (A9); the deck decides, so
+    // every rank agrees.
+    if (report.global_cell_count == 0U && !neutrinos::usesNeutrinoParticles(config)) {
       std::exception_ptr local_dmo_compaction_failure;
       try {
         if (!state.hasHomogeneousDmoMetadata() &&

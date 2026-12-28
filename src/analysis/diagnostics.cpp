@@ -1156,6 +1156,7 @@ AngularMomentumBudget DiagnosticsEngine::computeAngularMomentumBudget(const Part
         target = &budget.black_hole_l_code;
         break;
       case core::ParticleSpecies::kTracer:
+      case core::ParticleSpecies::kNeutrino:  // no baryonic/dark budget lane
         break;
     }
     if (target != nullptr) {

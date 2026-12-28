@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -10,6 +11,10 @@
 #include <hdf5.h>
 
 #include "cosmosim/core/config.hpp"
+#include "cosmosim/core/cosmology.hpp"
+#include "cosmosim/core/units.hpp"
+#include "cosmosim/neutrinos/neutrino_particles.hpp"
+#include "cosmosim/workflows/reference_workflow.hpp"
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/io/ic_reader.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
@@ -177,6 +182,141 @@ std::string directConfigText(const std::filesystem::path& source) {
       "ic_gas_density_value_code = 7.5\n";
 }
 
+// A9 (EXP-N04): 64 dark-matter particles and 64 neutrino particles at rest on
+// two interleaved lattices, with the background density of each component.
+constexpr double k_nu_box_mpc = 50.0;
+constexpr double k_nu_a_begin = 0.02;
+
+std::string neutrinoConfigText(const std::filesystem::path& source, const std::filesystem::path& root,
+                               const std::string& method) {
+  std::string text = directConfigText(source);
+  text.replace(text.find("mode = zoom_in"), 14U, "mode = cosmo_cube");
+  return text +
+      "[cosmology]\nomega_matter = 0.315\nomega_lambda = 0.684920430346181\nomega_baryon = 0.049\n"
+      "hubble_param = 0.674\nradiation_background = photons_neutrinos\nt_cmb0_k = 2.7255\nn_ur = 2.0328\n"
+      "ncdm_masses_ev = 0.06\nncdm_temperature_ratio = 0.71611\nbox_size = 50.0\n"
+      "[numerics]\na_begin = 0.02\na_end = 1.0\nmax_global_steps = 2\ntreepm_pm_grid = 16\n"
+      "[physics]\nenable_cooling = false\nenable_star_formation = false\nenable_feedback = false\n"
+      "enable_stellar_evolution = false\n"
+      "[neutrinos]\nmethod = " + method + "\nparticle_max_drift_cells = 0.5\n"
+      "[output]\nrun_name = nu_" + method + "\noutput_directory = " + root.string() +
+      "\nwrite_restarts = false\n";
+}
+
+void writeNeutrinoSource(const std::filesystem::path& path, const cosmosim::core::SimulationConfig& config) {
+  namespace core = cosmosim::core;
+  const core::LambdaCdmBackground background(core::cosmologyBackgroundConfigFromSimulation(config));
+  const core::UnitSystem units = core::makeUnitSystem(
+      config.units.length_unit, config.units.mass_unit, config.units.velocity_unit);
+  const double box_m = k_nu_box_mpc * 3.0856775814913673e22;
+  const double volume = box_m * box_m * box_m;
+  // Source units are 1.98847e30 kg.
+  const double cold_mass =
+      background.coldMatterDensityParameter0() * background.criticalDensity0Si() * volume / 64.0 / 1.98847e30;
+  const double nu_mass = cosmosim::neutrinos::neutrinoRestMassDensitySi(
+      0.06, config.cosmology.radiation_species.ncdm_temperature_ratio * 2.7255) * volume / 64.0 / 1.98847e30;
+
+  Hdf5Handle file(H5Fcreate(path.string().c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT));
+  Hdf5Handle header(H5Gcreate2(file.get(), "/Header", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+  const std::array<std::int32_t, 6> local{0, 64, 64, 0, 0, 0};
+  const std::array<std::uint32_t, 6> total{0, 64, 64, 0, 0, 0};
+  const std::array<std::uint32_t, 6> high{};
+  const std::array<double, 6> mass_table{};
+  writeAttributeArray6(header.get(), "NumPart_ThisFile", H5T_STD_I32LE, H5T_NATIVE_INT32, local);
+  writeAttributeArray6(header.get(), "NumPart_Total", H5T_STD_U32LE, H5T_NATIVE_UINT32, total);
+  writeAttributeArray6(header.get(), "NumPart_Total_HighWord", H5T_STD_U32LE, H5T_NATIVE_UINT32, high);
+  writeAttributeArray6(header.get(), "MassTable", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, mass_table);
+  const std::array<std::pair<const char*, double>, 6> scalars{{{"Time", k_nu_a_begin},
+      {"Redshift", 1.0 / k_nu_a_begin - 1.0}, {"BoxSize", k_nu_box_mpc}, {"Omega0", 0.315},
+      {"OmegaLambda", 0.684920430346181}, {"HubbleParam", 0.674}}};
+  for (const auto& [name, value] : scalars) {
+    writeAttributeScalar(header.get(), name, H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, value);
+  }
+  const std::int32_t file_count = 1;
+  writeAttributeScalar(header.get(), "NumFilesPerSnapshot", H5T_STD_I32LE, H5T_NATIVE_INT32, file_count);
+
+  for (int type = 1; type <= 2; ++type) {
+    const std::string group_name = "/PartType" + std::to_string(type);
+    Hdf5Handle group(H5Gcreate2(file.get(), group_name.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    std::array<double, 192> positions{};
+    const std::array<double, 192> velocities{};
+    std::array<double, 64> masses{};
+    std::array<std::uint64_t, 64> ids{};
+    for (std::size_t i = 0; i < 64U; ++i) {
+      const double offset = type == 1 ? 0.25 : 0.75;
+      positions[3U * i] = (static_cast<double>(i % 4U) + offset) * k_nu_box_mpc / 4.0;
+      positions[3U * i + 1U] = (static_cast<double>((i / 4U) % 4U) + offset) * k_nu_box_mpc / 4.0;
+      positions[3U * i + 2U] = (static_cast<double>(i / 16U) + offset) * k_nu_box_mpc / 4.0;
+      masses[i] = type == 1 ? cold_mass : nu_mass;
+      ids[i] = static_cast<std::uint64_t>(type) * 1000U + i;
+    }
+    const hsize_t dims[2]{64U, 3U};
+    Hdf5Handle space(H5Screate_simple(2, dims, nullptr));
+    Hdf5Handle position(H5Dcreate2(group.get(), "Coordinates", H5T_IEEE_F64LE, space.get(),
+                                   H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    Hdf5Handle velocity(H5Dcreate2(group.get(), "Velocities", H5T_IEEE_F64LE, space.get(),
+                                   H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    assert(H5Dwrite(position.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, positions.data()) >= 0);
+    assert(H5Dwrite(velocity.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, velocities.data()) >= 0);
+    writeDataset1d(group.get(), "Masses", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, masses.data(), 64U);
+    writeDataset1d(group.get(), "ParticleIDs", H5T_STD_U64LE, H5T_NATIVE_UINT64, ids.data(), 64U);
+    if (type == 2) {
+      std::array<double, 64> contrast{};
+      contrast.fill(0.25);
+      writeDataset1d(group.get(), "CHUI_NeutrinoDensityContrast", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE,
+                     contrast.data(), 64U);
+    }
+  }
+}
+
+// The thermal velocities are added once at start, the delta-f lane is read only
+// for delta_f, and a full run takes its steps.
+void checkNeutrinoParticles(const std::filesystem::path& root,
+                            const cosmosim::workflows::RuntimeServices& services) {
+  namespace core = cosmosim::core;
+  for (const std::string method : {"particles", "delta_f"}) {
+    const std::filesystem::path source = root / ("nu_" + method + ".hdf5");
+    const std::string text = neutrinoConfigText(source, root, method);
+    const auto frozen = core::loadFrozenConfigFromString(text, "nu_" + method);
+    writeNeutrinoSource(source, frozen.config);
+    const cosmosim::workflows::internal::InitialConditionRuntime runtime(frozen, services);
+    const std::filesystem::path run_directory = root / ("nu_materialize_" + method);
+    std::filesystem::create_directories(run_directory);
+    const auto started = runtime.materialize(cosmosim::workflows::ReferenceWorkflowOptions{}, run_directory);
+    const core::SimulationState& state = started.state;
+    assert(state.particles.size() == 128U);
+    const auto model = cosmosim::neutrinos::makeNeutrinoParticleModel(frozen.config);
+    std::size_t neutrino_count = 0U;
+    for (std::size_t i = 0; i < state.particles.size(); ++i) {
+      const bool neutrino = state.particle_sidecar.species_tag[i] ==
+          static_cast<std::uint32_t>(core::ParticleSpecies::kNeutrino);
+      const double ux = state.particles.velocity_x_peculiar[i];
+      const double uy = state.particles.velocity_y_peculiar[i];
+      const double uz = state.particles.velocity_z_peculiar[i];
+      if (!neutrino) {
+        assert(ux == 0.0 && uy == 0.0 && uz == 0.0);
+        continue;
+      }
+      ++neutrino_count;
+      const std::uint64_t id = state.particle_sidecar.particle_id[i];
+      const auto thermal = model.thermalVelocityCode(id, k_nu_a_begin);
+      assert(ux == thermal[0] && uy == thermal[1] && uz == thermal[2]);
+      if (method == "delta_f") {
+        assert(state.particle_sidecar.neutrino_density_contrast.at(i) == 0.25);
+        const double weight = model.weight(id, ux * ux + uy * uy + uz * uz, k_nu_a_begin, 0.25);
+        assert(std::abs(weight - 0.2) < 1.0e-12);
+      }
+    }
+    assert(neutrino_count == 64U);
+    assert(method == "delta_f" || state.particle_sidecar.neutrino_density_contrast.empty());
+
+    const cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
+    const auto report = runner.run(root / ("nu_run_" + method), cosmosim::workflows::ReferenceWorkflowOptions{});
+    assert(report.completed_steps == 2U);
+    assert(report.global_particle_count == 128U);
+  }
+}
+
 void writeManifestRuntimeConfig(
     const std::filesystem::path& path,
     std::string_view optional_ic_file = {}) {
@@ -275,6 +415,8 @@ int main() {
         std::string::npos;
   }
   assert(conflict_rejected);
+
+  checkNeutrinoParticles(root, services);
 
   std::filesystem::remove_all(root);
   return 0;
