@@ -1855,6 +1855,197 @@ void runScientificValidation(const ParallelRuntime& runtime, const std::filesyst
 }
 #endif
 
+#if COSMOSIM_ENABLE_HDF5
+void replaceConfigLine(std::string& config, std::string_view before, std::string_view after) {
+  const auto position = config.find(before);
+  requireOrThrow(position != std::string::npos, "DMO config is missing line: " + std::string(before));
+  config.replace(position, before.size(), after);
+}
+
+// The first step of a fresh run obeys the gravity limit, which needs forces
+// before the step is chosen (BAR-G01). Under a limit that binds from step one the
+// accepted interval is proportional to gravity_timestep_eta.
+void runFirstStepGravityLimit(const ParallelRuntime& runtime, const std::filesystem::path& root) {
+  const cosmosim::core::SimulationState initial_state = makeZeldovichState();
+  const auto run_segment = [&](double eta, std::string_view name, std::uint64_t steps,
+                               const cosmosim::io::RestartReadResult* restart) {
+    std::string config = configText(runtime.world_size, "dmo_first_step_gravity_limit");
+    std::ostringstream numerics;
+    numerics.precision(17);
+    numerics << "gravity_timestep_eta = " << eta << "\nhierarchical_max_rung = 0\n";
+    replaceConfigLine(config, "hierarchical_max_rung = 0\n", numerics.str());
+    replaceConfigLine(config, "max_global_steps = 2", "max_global_steps = 8");
+    const cosmosim::core::FrozenConfig frozen = cosmosim::core::loadFrozenConfigFromString(
+        config, "test_dmo_first_step_gravity_limit");
+    const cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
+    const auto report = runner.run(
+        root / std::string(name),
+        cosmosim::workflows::ReferenceWorkflowOptions{
+            .step_index = 0U,
+            .write_outputs = true,
+            .initial_state_override = restart == nullptr ? &initial_state : nullptr,
+            .restart_state_override = restart,
+            .initial_particle_scheduler_identity_records = {},
+            .max_steps_override = steps,
+        });
+    requireOrThrow(report.completed_steps == steps, "gravity-limit DMO segment was incomplete");
+    requireOrThrow(report.restart_roundtrip_ok, "gravity-limit DMO restart did not round-trip");
+    return cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
+  };
+
+  // t_code_begin is zero, so the time after one step is the first step itself.
+  constexpr double k_tight_eta = 1.0e-4;
+  const double loose_dt = run_segment(1.0, "loose", 1U, nullptr).integrator_state.current_time_code;
+  const double tight_dt = run_segment(k_tight_eta, "tight", 1U, nullptr).integrator_state.current_time_code;
+  const double half_dt = run_segment(0.5 * k_tight_eta, "half", 1U, nullptr).integrator_state.current_time_code;
+  if (runtime.world_rank == 0) {
+    std::cout << std::setprecision(17) << "first_step_dt loose=" << loose_dt << " tight=" << tight_dt
+              << " half_eta=" << half_dt << '\n';
+  }
+  requireOrThrow(tight_dt < 0.5 * loose_dt,
+      "the first step ignored the gravity timestep limit: dt_loose=" + std::to_string(loose_dt) +
+          " dt_tight=" + std::to_string(tight_dt));
+  requireOrThrow(std::abs(half_dt / tight_dt - 0.5) <= 1.0e-12,
+      "the first step is not proportional to gravity_timestep_eta");
+
+  const auto uninterrupted = run_segment(k_tight_eta, "uninterrupted", 3U, nullptr);
+  const auto first = run_segment(k_tight_eta, "first", 2U, nullptr);
+  const auto resumed = run_segment(k_tight_eta, "resumed", 1U, &first);
+  const auto artifact = [&](const cosmosim::io::RestartReadResult& result) {
+    return PhysicalStateArtifact{
+        .execution_backend = std::string(currentExecutionBackend()),
+        .world_size = runtime.world_size,
+        .current_time_code = result.integrator_state.current_time_code,
+        .current_scale_factor = result.integrator_state.current_scale_factor,
+        .step_index = result.integrator_state.step_index,
+        .state = gatherParticlesByStableId(result.state, runtime, true),
+    };
+  };
+  const PhysicalStateArtifact reference = artifact(uninterrupted);
+  const PhysicalStateArtifact candidate = artifact(resumed);
+  if (runtime.world_rank == 0) {
+    static_cast<void>(requirePhysicalStateEquivalent(reference, candidate, "gravity-limit restart"));
+  }
+}
+
+// Linear growth factor of flat matter plus Lambda, D(a) = H(a) int_0^a da / (a H)^3
+// (arbitrary normalization).
+[[nodiscard]] double linearGrowthFactor(double scale_factor) {
+  constexpr double omega_matter = 0.315;
+  constexpr double omega_lambda = 0.685;
+  constexpr std::size_t intervals = 200000U;
+  const auto e_factor = [](double a) { return std::sqrt(omega_matter / (a * a * a) + omega_lambda); };
+  const double width = scale_factor / static_cast<double>(intervals);
+  double integral = 0.0;
+  for (std::size_t i = 0; i < intervals; ++i) {
+    const double a = (static_cast<double>(i) + 0.5) * width;
+    const double a_e = a * e_factor(a);
+    integral += width / (a_e * a_e * a_e);
+  }
+  return e_factor(scale_factor) * integral;
+}
+
+// A 16^3 Zel'dovich plane wave grows with the linear factor D(a) until shells
+// cross, so its displacement mode measures the gravity force directly (BAR-G01).
+void runPlaneWaveLinearGrowth(const ParallelRuntime& runtime, const std::filesystem::path& root) {
+  namespace core = cosmosim::core;
+  constexpr std::size_t lattice_n = 16U;
+  constexpr std::size_t count = lattice_n * lattice_n * lattice_n;
+  constexpr double a_begin = 0.02;
+  constexpr double a_end = 0.5;
+  constexpr double density_amplitude = 0.01;  // about 0.24 at a_end: no shell crossing
+  constexpr double tolerance = 0.01;          // owner's decision, 2026-12-28
+  const double spacing = k_box_size_mpc_comoving / static_cast<double>(lattice_n);
+  const double wave_number = 2.0 * k_pi / k_box_size_mpc_comoving;
+  const double displacement_amplitude = density_amplitude / wave_number;
+  const auto lagrangian_x = [&](std::size_t row) {
+    return (static_cast<double>(row / (lattice_n * lattice_n)) + 0.5) * spacing;
+  };
+
+  const core::UnitSystem units = core::makeUnitSystem("mpc", "msun", "km_s");
+  const core::LambdaCdmBackground background(core::CosmologyBackgroundConfig{
+      .hubble_param = 0.674,
+      .omega_matter = 0.315,
+      .omega_lambda = 0.685,
+  });
+  const double hubble_code = background.hubbleSi(a_begin) * units.timeSiPerCode();
+  const double growth_rate =
+      (std::log(linearGrowthFactor(a_begin * 1.001)) - std::log(linearGrowthFactor(a_begin * 0.999))) /
+      (std::log(1.001) - std::log(0.999));
+
+  core::SimulationState state;
+  state.resizeParticles(count);
+  state.metadata.run_name = "dmo_plane_wave_growth";
+  state.metadata.scale_factor = a_begin;
+  state.metadata.snapshot_stem = "snapshot";
+  state.metadata.restart_stem = "restart";
+  state.species.count_by_species.fill(0U);
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kDarkMatter)] = count;
+  for (std::size_t row = 0; row < count; ++row) {
+    const double qx = lagrangian_x(row);
+    const double displacement = displacement_amplitude * std::sin(wave_number * qx);
+    state.particles.position_x_comoving[row] = wrapPeriodic(qx + displacement, k_box_size_mpc_comoving);
+    state.particles.position_y_comoving[row] =
+        (static_cast<double>((row / lattice_n) % lattice_n) + 0.5) * spacing;
+    state.particles.position_z_comoving[row] = (static_cast<double>(row % lattice_n) + 0.5) * spacing;
+    // u = a H f Psi.
+    state.particles.velocity_x_peculiar[row] = a_begin * hubble_code * growth_rate * displacement;
+    state.particles.mass_code[row] = initialTotalMassCode() / static_cast<double>(count);
+    state.particle_sidecar.particle_id[row] = row + 1U;
+    state.particle_sidecar.sfc_key[row] = row;
+    state.particle_sidecar.species_tag[row] =
+        static_cast<std::uint32_t>(core::ParticleSpecies::kDarkMatter);
+    state.particle_sidecar.owning_rank[row] = 0U;
+  }
+  state.rebuildSpeciesIndex();
+
+  std::string config = configText(runtime.world_size, "dmo_plane_wave_growth");
+  replaceConfigLine(config, "a_begin = 0.10000000000000001\n", "a_begin = 0.02\n");
+  replaceConfigLine(config, "a_end = 0.2\n", "a_end = 0.5\n");
+  replaceConfigLine(config, "max_global_steps = 2", "max_global_steps = 2000");
+  replaceConfigLine(config, "gravity_softening = 0.5 kpc", "gravity_softening = 2.0 kpc");
+  // Two mesh cells per particle spacing. A 16^3 mesh under 16^3 particles grows
+  // this wave 1.6% too fast, which is mesh resolution and not the force law.
+  for (const std::string_view axis : {"nx", "ny", "nz"}) {
+    const std::string key = "treepm_pm_grid_" + std::string(axis) + " = ";
+    replaceConfigLine(config, key + "16", key + "32");
+  }
+  const core::FrozenConfig frozen =
+      core::loadFrozenConfigFromString(config, "test_dmo_plane_wave_growth");
+  const cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
+  const auto report = runner.run(
+      root / "plane_wave",
+      cosmosim::workflows::ReferenceWorkflowOptions{
+          .step_index = 0U,
+          .write_outputs = true,
+          .initial_state_override = &state,
+          .restart_state_override = nullptr,
+          .initial_particle_scheduler_identity_records = {},
+      });
+  requireOrThrow(std::abs(report.final_scale_factor - a_end) <= 1.0e-10,
+      "plane-wave run did not reach a = 0.5");
+  const auto final_restart = cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
+  const core::SimulationState& final_state = final_restart.state;
+  requireOrThrow(final_state.particles.size() == count, "plane-wave run changed the particle count");
+  double projection = 0.0;
+  for (std::size_t row = 0; row < final_state.particles.size(); ++row) {
+    const double qx = lagrangian_x(final_state.particle_sidecar.particle_id[row] - 1U);
+    projection += minimumImage(
+                      final_state.particles.position_x_comoving[row] - qx, k_box_size_mpc_comoving) *
+        std::sin(wave_number * qx);
+  }
+  const double measured = 2.0 * projection / static_cast<double>(count) / displacement_amplitude;
+  const double expected = linearGrowthFactor(a_end) / linearGrowthFactor(a_begin);
+  const double error = measured / expected - 1.0;
+  std::cout << std::setprecision(17) << "plane_wave_growth measured=" << measured
+            << " expected=" << expected << " relative_error=" << error
+            << " steps=" << report.completed_steps << '\n';
+  requireOrThrow(std::abs(error) <= tolerance,
+      "plane-wave growth differs from linear theory: measured=" + std::to_string(measured) +
+          " expected=" + std::to_string(expected));
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1916,6 +2107,37 @@ int main(int argc, char** argv) {
       auto smoke_workspace = cosmosim::test_support::TestTempWorkspace::createProcessLocal(
           "dmo_config_driven_firstlight_smoke_" + std::string(currentExecutionBackend()));
       runConfigDrivenFirstLightSmoke(runtime, smoke_workspace.root());
+#if COSMOSIM_ENABLE_MPI
+      MPI_Finalize();
+#endif
+      return 0;
+    }
+    if (argc == 2 && (std::string_view(argv[1]) == "--first-step-gravity-limit" ||
+        std::string_view(argv[1]) == "--plane-wave-growth")) {
+#if COSMOSIM_ENABLE_HDF5
+      const bool growth = std::string_view(argv[1]) == "--plane-wave-growth";
+      requireOrThrow(!growth || runtime.world_size == 1, "plane-wave growth runs on one rank");
+      std::uint64_t run_token = 0U;
+      if (runtime.world_rank == 0) {
+        run_token = cosmosim::test_support::TestTempWorkspace::uniqueRunToken();
+      }
+#if COSMOSIM_ENABLE_MPI
+      MPI_Bcast(&run_token, 1, MPI_UINT64_T, 0, MPI_COMM_WORLD);
+#endif
+      auto workspace = cosmosim::test_support::TestTempWorkspace::createMpiShared(
+          std::string(growth ? "dmo_plane_wave_growth_" : "dmo_first_step_gravity_limit_") +
+              std::string(currentExecutionBackend()) + "_np" + std::to_string(runtime.world_size),
+          run_token, runtime.world_rank == 0);
+      barrier();
+      if (growth) {
+        runPlaneWaveLinearGrowth(runtime, workspace.root());
+      } else {
+        runFirstStepGravityLimit(runtime, workspace.root());
+      }
+      barrier();
+#else
+      throw std::runtime_error("this DMO validation requires COSMOSIM_ENABLE_HDF5=ON");
+#endif
 #if COSMOSIM_ENABLE_MPI
       MPI_Finalize();
 #endif
