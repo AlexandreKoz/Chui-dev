@@ -44,10 +44,11 @@ std::string configText(const std::string& name, int world_size, std::uint32_t st
   s << "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
        "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
        "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
+       "[cosmology]\nbox_size_x = 0.004\nbox_size_y = 0.001\nbox_size_z = 0.001\n\n"
        "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.001\nmax_global_steps = 4\n"
        "hierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
        "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
-       "global_step_max_retries = 1\n\n"
+       "gravity_softening = 0.00001 kpc\nglobal_step_max_retries = 1\n\n"
        "[physics]\nenable_star_formation = false\nenable_stellar_evolution = false\nenable_feedback = false\n"
        "enable_black_hole_agn = false\nenable_tracers = false\nenable_cooling = true\n"
        "thermochemistry_backend = fixed_detailed\nchemistry_adaptive_selection = local_v1\n"
@@ -66,59 +67,52 @@ std::string configText(const std::string& name, int world_size, std::uint32_t st
   return s.str();
 }
 
-// A row of warm, diffuse gas cells in four patches; with more than one rank the
-// last patch is on rank 1. The controller starts at bias 2, so that learning
-// from agreement (-0.25) or disagreement (+0.5) is visible.
+// Warm, diffuse gas in four patches along x, eight cells each. The patches are
+// shared out evenly, so 2 and 4 ranks each hold part of the cells. The
+// controller starts at bias 2, so that learning from agreement (-0.25) or
+// disagreement (+0.5) is visible.
+constexpr double L = 0.001;
+constexpr std::size_t k_patches = 4U;
+
 co::SimulationState makeState(int world_size) {
+  constexpr std::uint32_t n = 2U;
+  const double dx = L / n;
+  const std::size_t per_patch = k_cells / k_patches;
   co::SimulationState state;
-  state.resizeParticles(k_cells);
   state.resizeCells(k_cells);
-  const std::size_t per_patch = k_cells / 4U;
-  state.resizePatches(4);
-  for (std::size_t k = 0; k < 4U; ++k) {
-    state.patches.patch_id[k] = 7001 + k;
+  state.resizePatches(k_patches);
+  std::vector<co::GasCellIdentityRecord> ids;
+  for (std::size_t k = 0; k < k_patches; ++k) {
+    state.patches.patch_id[k] = 9101U + k;
     state.patches.first_cell[k] = static_cast<std::uint32_t>(k * per_patch);
     state.patches.cell_count[k] = static_cast<std::uint32_t>(per_patch);
-    state.patches.owning_rank[k] = world_size > 1 && k == 3U ? 1U : 0U;
-    state.patches.origin_x_comoving[k] = 0.001 * static_cast<double>(k * per_patch);
-    state.patches.extent_x_comoving[k] = 0.001 * static_cast<double>(per_patch);
-    state.patches.extent_y_comoving[k] = 0.001;
-    state.patches.extent_z_comoving[k] = 0.001;
-    state.patches.cell_dim_x[k] = static_cast<std::uint16_t>(per_patch);
-    state.patches.cell_dim_y[k] = 1;
-    state.patches.cell_dim_z[k] = 1;
+    state.patches.owning_rank[k] = static_cast<std::uint32_t>(k * static_cast<std::size_t>(world_size) / k_patches);
+    state.patches.origin_x_comoving[k] = static_cast<double>(k) * L;
+    state.patches.extent_x_comoving[k] = L;
+    state.patches.extent_y_comoving[k] = L;
+    state.patches.extent_z_comoving[k] = L;
+    state.patches.cell_dim_x[k] = n;
+    state.patches.cell_dim_y[k] = n;
+    state.patches.cell_dim_z[k] = n;
+    for (std::uint32_t c = 0; c < per_patch; ++c) {
+      const auto row = static_cast<std::uint32_t>(k * per_patch + c);
+      const double mass = 1.0e7 * dx * dx * dx;
+      state.cells.center_x_comoving[row] = static_cast<double>(k) * L + (c % n + 0.5) * dx;
+      state.cells.center_y_comoving[row] = ((c / n) % n + 0.5) * dx;
+      state.cells.center_z_comoving[row] = (c / (n * n) + 0.5) * dx;
+      state.cells.mass_code[row] = mass;
+      state.cells.patch_index[row] = static_cast<std::uint32_t>(k);
+      state.gas_cells.gas_cell_id[row] = k_first_cell_id + row;
+      state.gas_cells.density_code[row] = 1.0e7;
+      state.gas_cells.pressure_code[row] = 6.0e8;
+      state.gas_cells.internal_energy_code[row] = 100.0;
+      state.gas_cells.temperature_code[row] = 1.0e4;
+      state.gas_cells.sound_speed_code[row] = 10.0;
+      state.gas_cells.metal_mass_code[row] = 0.0134 * mass;
+      ids.push_back({.gas_cell_id = k_first_cell_id + row, .parent_particle_id = std::nullopt,
+                     .owning_patch_id = 9101U + k, .local_cell_row = row});
+    }
   }
-  std::vector<co::GasCellIdentityRecord> ids;
-  for (std::size_t row = 0; row < k_cells; ++row) {
-    const std::uint64_t particle_id = 5001 + row;
-    const double x = 0.0005 + 0.001 * static_cast<double>(row);
-    state.particles.position_x_comoving[row] = x;
-    state.particles.position_y_comoving[row] = 0.0005;
-    state.particles.position_z_comoving[row] = 0.0005;
-    state.particles.mass_code[row] = 1.0e-2;
-    state.particle_sidecar.particle_id[row] = particle_id;
-    state.particle_sidecar.sfc_key[row] = particle_id;
-    state.particle_sidecar.species_tag[row] = static_cast<std::uint32_t>(co::ParticleSpecies::kGas);
-    state.cells.center_x_comoving[row] = x;
-    state.cells.center_y_comoving[row] = 0.0005;
-    state.cells.center_z_comoving[row] = 0.0005;
-    state.cells.mass_code[row] = 1.0e-2;
-    state.cells.patch_index[row] = static_cast<std::uint32_t>(row / per_patch);
-    state.particle_sidecar.owning_rank[row] = state.patches.owning_rank[row / per_patch];
-    state.gas_cells.gas_cell_id[row] = k_first_cell_id + row;
-    state.gas_cells.parent_particle_id[row] = particle_id;
-    state.gas_cells.density_code[row] = 1.0e7;
-    state.gas_cells.pressure_code[row] = 6.0e8;
-    state.gas_cells.internal_energy_code[row] = 100.0;
-    state.gas_cells.temperature_code[row] = 1.0e4;
-    state.gas_cells.sound_speed_code[row] = 10.0;
-    state.gas_cells.metal_mass_code[row] = 1.34e-4;
-    ids.push_back({.gas_cell_id = k_first_cell_id + row, .parent_particle_id = particle_id,
-                   .owning_patch_id = 7001 + row / per_patch, .local_cell_row = static_cast<std::uint32_t>(row)});
-  }
-  state.species.count_by_species.fill(0);
-  state.species.count_by_species[static_cast<std::size_t>(co::ParticleSpecies::kGas)] = k_cells;
-  state.rebuildSpeciesIndex();
   state.replaceGasCellIdentityRecords(std::move(ids));
   const std::string payload = "module=chui_adaptive_chemistry_control\npromotion_bias=2\n";
   co::ModuleSidecarBlock block;
@@ -127,6 +121,17 @@ co::SimulationState makeState(int world_size) {
   for (const char c : payload) block.payload.push_back(static_cast<std::byte>(c));
   state.sidecars.upsert(std::move(block));
   return state;
+}
+
+// The cases only mean something if the cells stay spread over the ranks.
+void requireSpread(const cosmosim::io::RestartReadResult& read, int world_size) {
+  const std::uint64_t local = read.state.cells.size();
+  std::uint64_t fewest = 0U;
+  std::uint64_t total = 0U;
+  MPI_Allreduce(&local, &fewest, 1, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+  MPI_Allreduce(&local, &total, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+  CHUI_REQUIRE(total == k_cells);
+  CHUI_REQUIRE(fewest == k_cells / static_cast<std::uint64_t>(world_size));
 }
 
 struct Run {
@@ -146,7 +151,9 @@ struct Run {
     options.write_outputs = true;
     if (options.restart_state_override == nullptr) options.initial_state_override = &initial;
     const auto report = wf::ReferenceWorkflowRunner(frozen).run(root / name, options);
-    return cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
+    const auto read = cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
+    requireSpread(read, world_size);
+    return read;
   }
 };
 

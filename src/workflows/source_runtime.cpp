@@ -1571,6 +1571,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
     // open interval; the checkpoint was taken at the step rollback point, so
     // restoring it also discards every partial shadow/adaptive observation.
     m_source_interval = c.source_interval;
+    // The checkpoint is taken between intervals, so no sample survives.
+    if (m_source_interval.shadow_sample_ids.empty()) m_shadow_sample_lease.release();
     resetInterfaceFaceLedger();  // the restored interval holds no open split
     m_last_skipped_effective_rows = c.last_skipped_effective_rows;
     m_last_element_diffusion = c.last_element_diffusion;
@@ -3009,10 +3011,9 @@ class SourceRuntimeImpl final : public SourceRuntime {
       if (m_memory_governor != nullptr && keep != 0U) {
         scratch = m_memory_governor->reserve(
             core::MemoryClass::kPhaseResident,
-            core::checkedSizeMultiply(keep,
-                sizeof(std::pair<std::uint64_t, std::uint64_t>) + sizeof(std::uint64_t) + sizeof(std::uint8_t),
-                "chemistry shadow evidence sample"),
-            "sources.chemistry_shadow.evidence_sample");
+            core::checkedSizeMultiply(keep, sizeof(std::pair<std::uint64_t, std::uint64_t>),
+                                      "chemistry shadow evidence candidates"),
+            "sources.chemistry_shadow.evidence_candidates");
       }
       lowest.reserve(keep);
       const auto& regime = state.gas_composition.ism_regime_tag;
@@ -3058,9 +3059,21 @@ class SourceRuntimeImpl final : public SourceRuntime {
       threshold = low;
     }
     try {
-      for (const auto& [key, id] : lowest) {
-        if (key <= threshold) m_source_interval.shadow_sample_ids.push_back(id);
+      const auto chosen = static_cast<std::size_t>(std::upper_bound(
+          lowest.begin(), lowest.end(),
+          std::pair<std::uint64_t, std::uint64_t>{threshold, std::numeric_limits<std::uint64_t>::max()}) -
+          lowest.begin());
+      // Held until the interval closes, so the lease lives beside the sample.
+      if (m_memory_governor != nullptr && chosen != 0U) {
+        m_shadow_sample_lease = m_memory_governor->reserve(
+            core::MemoryClass::kPhaseResident,
+            core::checkedSizeMultiply(chosen, sizeof(std::uint64_t) + sizeof(std::uint8_t),
+                                      "chemistry shadow evidence sample"),
+            "sources.chemistry_shadow.evidence_sample");
+        m_shadow_sample_lease.commit();
       }
+      m_source_interval.shadow_sample_ids.reserve(chosen);
+      for (std::size_t i = 0; i < chosen; ++i) m_source_interval.shadow_sample_ids.push_back(lowest[i].second);
       std::sort(m_source_interval.shadow_sample_ids.begin(), m_source_interval.shadow_sample_ids.end());
       m_source_interval.shadow_sample_evaluated.assign(m_source_interval.shadow_sample_ids.size(), 0U);
     } catch (...) {
@@ -3175,6 +3188,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     std::vector<std::uint64_t>().swap(m_source_interval.shadow_sample_ids);
     std::vector<std::uint8_t>().swap(m_source_interval.shadow_sample_evaluated);
     m_source_interval.shadow_chosen_global = 0U;
+    m_shadow_sample_lease.release();
   }
 
   struct ChemistryEvidenceTotals {
@@ -5937,6 +5951,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
   std::vector<CanonicalInterfaceFace> m_last_coarse_fine_faces;
   std::exception_ptr m_face_ledger_failure;
   std::vector<core::MemoryReservation> m_interface_face_ledger_leases;  // per level, covers pending_interface_faces
+  core::MemoryReservation m_shadow_sample_lease;  // covers the open interval's shadow sample
   std::uint32_t m_world_rank = 0;
   core::CoordinateFrame m_coordinate_frame = core::CoordinateFrame::kComoving;
   core::BoundaryCondition m_hydro_boundary = core::BoundaryCondition::kOpen;
