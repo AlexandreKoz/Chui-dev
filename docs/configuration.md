@@ -857,11 +857,11 @@ Handoff: `docs/repair/chui_part2_thermochemistry_stellar_physics_20261103.md`.
 `legacy_cooling` stays the default, but it is a one-line power law with a fixed heating term. A load that would use it
 (`enable_cooling = true`) prints a warning and records it in the provenance warnings. The shipped gas decks select
 `equilibrium_primordial` (cosmological decks with the FG20 TREECOOL table, fetched by
-`tools/chui_data/fetch_and_convert.sh`; isolated decks without a UV background). The smoke and test decks and
+`tools/chui_data/fetch_and_convert.sh chui_data`; isolated decks without a UV background). The smoke and test decks and
 `legacy/star_formation_legacy_threshold_v01` keep `legacy_cooling`.
 
-Additional rule: `enable_metal_diffusion = true` is refused with a Part 2
-backend (element-resolved diffusion not implemented).
+With a Part 2 backend, `enable_metal_diffusion = true` selects the element-resolved mixing operator
+(see the metal diffusion section below).
 
 ## CHUI Part 3 — automatic AMR regrid (`numerics.*`)
 
