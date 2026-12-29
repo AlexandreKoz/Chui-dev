@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -126,10 +128,79 @@ double gasMass(const lc::Record& record) {
   return mass;
 }
 
+// One value of one product of one run is changed, on rank 0 (on every cell for
+// the faults that scale a field).
+struct Damage {
+  const char* fault;
+  const char* label;  // the run whose product is changed
+  void (*apply)(cosmosim::io::RestartReadResult&, cosmosim::io::SnapshotReadResult&);
+};
+
+template <class Lane>
+void scale(Lane& lane, double factor) {
+  for (auto& value : lane) value *= factor;
+}
+
+using Checkpoint = cosmosim::io::RestartReadResult;
+using Snapshot = cosmosim::io::SnapshotReadResult;
+
+const std::array k_damage{
+    Damage{"break_restart", "restart_opening",
+           [](Checkpoint& c, Snapshot&) { c.state.gas_cells.density_code.at(0) *= 1.0 + 1.0e-9; }},
+    Damage{"break_restart_energy", "restart_resumed",
+           [](Checkpoint& c, Snapshot&) { scale(c.state.gas_cells.internal_energy_code, 1.0 + 1.0e-9); }},
+    Damage{"break_restart_force", "restart_resumed",
+           [](Checkpoint& c, Snapshot&) { c.gravity_force_cache.cell_accel_y_comoving.at(0) += 1.0; }},
+    Damage{"break_restart_scheduler", "restart_resumed",
+           [](Checkpoint& c, Snapshot&) { c.scheduler_state.current_tick += 1U; }},
+    Damage{"break_retry_cell_velocity", "retry_after_hydro",
+           [](Checkpoint& c, Snapshot&) { scale(c.state.gas_cells.velocity_x_peculiar, 1.0 + 1.0e-9); }},
+    Damage{"break_retry_particle_velocity", "retry_after_sources",
+           [](Checkpoint& c, Snapshot&) { scale(c.state.particles.velocity_x_peculiar, 1.0 + 1.0e-9); }},
+    Damage{"break_retry_temperature", "retry_after_sources",
+           [](Checkpoint& c, Snapshot&) { c.state.gas_cells.temperature_code.at(0) += 1.0; }},
+    Damage{"break_readback", "direct",
+           [](Checkpoint&, Snapshot& s) {
+             double& value = s.state.gas_cells.density_code.at(0);
+             value = std::nextafter(value, 2.0 * value);
+           }},
+    Damage{"break_readback_velocity", "direct",
+           [](Checkpoint&, Snapshot& s) { scale(s.state.gas_cells.velocity_x_peculiar, 2.0); }},
+    Damage{"break_readback_pressure", "direct",
+           [](Checkpoint&, Snapshot& s) { scale(s.state.gas_cells.pressure_code, 3.0); }},
+    Damage{"break_readback_metals", "direct",
+           [](Checkpoint&, Snapshot& s) {
+             for (std::size_t row = 0; row < s.state.cells.size(); ++row) {
+               s.state.gas_cells.metal_mass_code[row] = 0.5 * s.state.cells.mass_code[row];
+             }
+           }},
+    Damage{"break_readback_sound_speed", "direct",
+           [](Checkpoint&, Snapshot& s) { scale(s.state.gas_cells.sound_speed_code, 1.0 + 1.0e-9); }},
+    Damage{"break_regrid_momentum", "regrid_refined",
+           [](Checkpoint& c, Snapshot&) { scale(c.state.gas_cells.velocity_x_peculiar, 1.5); }},
+    Damage{"break_regrid_energy", "regrid_refined",
+           [](Checkpoint& c, Snapshot&) { scale(c.state.gas_cells.internal_energy_code, 1.001); }},
+};
+
+std::function<void(const std::string&, int, Checkpoint&, Snapshot&)> damage(const std::string& fault) {
+  for (const Damage& entry : k_damage) {
+    if (fault != entry.fault) continue;
+    return [entry](const std::string& label, int /*world_size*/, Checkpoint& checkpoint, Snapshot& snapshot) {
+      int rank = 0;
+      MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+      if (rank == 0 && label == entry.label) entry.apply(checkpoint, snapshot);
+    };
+  }
+  throw std::runtime_error("unknown self test " + fault);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string fault = argc > 2 && std::string(argv[2]) != "compare" ? argv[2] : "";
+  // <exe> <work dir> [fault] or <exe> <work dir> compare [fault]
+  const bool comparing = argc > 2 && std::string(argv[2]) == "compare";
+  const int at = comparing ? 3 : 2;
+  const std::string fault = argc > at ? argv[at] : "";
 
   lc::LifecycleCase test_case;
   test_case.name = "lifecycle_amr_gas";
@@ -141,7 +212,52 @@ int main(int argc, char** argv) {
   test_case.retry_step = 1;  // the step that regrids
   // Rank counts change the order of reductions and FFT sums, so values agree to
   // round-off, not bit for bit (largest measured difference 3.3e-12).
-  test_case.ranks.fallback.relative = 1.0e-11;
+  test_case.regrid_dt_time_code = 1.0e-24;
+  test_case.regrid.fallback = {.relative = 1.0e-12, .reason = "round-off of the AMR transfer sums"};
+  for (const char* axis : {"conserved.momentum_x", "conserved.momentum_y", "conserved.momentum_z"}) {
+    test_case.regrid.fields[axis] = {.relative = 1.0e-12, .absolute = 1.0e-6,
+                                     .reason = "round-off; y and z momentum are zero in the initial gas"};
+  }
+  test_case.ranks.fallback = {.relative = 1.0e-11,
+                              .reason = "rank counts change the order of reductions and FFT sums"};
+  // What the science snapshot and its reader do not carry.
+  const std::string no_patches = "the snapshot stores no AMR patch table; OwningPatchIDs is compared as a dataset";
+  const std::string derived = "a derived diagnostic the reader does not load; star formation is off in this deck";
+  test_case.readback_omits = {
+      {"patch.*", no_patches},
+      {"cell.level", no_patches},
+      {"cell.patch_index", no_patches},
+      {"gas_mirror.*",
+       "gas is written from the cells and compared as cell.*; the particle rows that mirror it are not written"},
+      {"cell.identity_local_row", "the merged snapshot numbers cell rows over all ranks"},
+      {"particle.owning_rank", "the merged snapshot reader puts every particle on rank 0"},
+      {"species.count_1", "the reader counts one gas particle for every cell"},
+      {"particle.last_drift_time", "the snapshot does not store drift epochs"},
+      {"metadata.config_hash*", "the reader keeps the configuration hash in its provenance, not in the state"},
+      {"metadata.step_index", "the reader does not restore the step index into the state"},
+      {"dataset:PartType0/StarFormationRate", derived},
+      {"dataset:PartType0/ColdCloudMassFraction", derived},
+      {"dataset:PartType0/EffectivePressure", derived},
+      {"dataset:PartType0/EffectiveInternalEnergy", derived},
+      {"dataset:PartType0/IsOnEffectiveEos", derived},
+  };
+  // What depends on the rank count by design. Every other field is compared.
+  const std::string own_patches = "each rank builds its own root patches, so the patch layout follows the rank count";
+  const std::string placement = "which rank holds an item depends on the rank count";
+  test_case.rank_omits = {
+      {"cell.gas_cell_id", "gas cell IDs come from per-rank ID windows"},
+      {"cell.identity_local_row", "a row number is local to its rank"},
+      {"cell.identity_patch_id", own_patches},
+      {"cell.patch_index", own_patches},
+      {"patch.*", own_patches},
+      {"gas_mirror.owning_rank", placement},
+      {"particle.owning_rank", placement},
+      {"gravity_state.owning_rank_by_item", placement},
+      {"gravity_state.slab_begin", "the PM slabs divide the grid among the ranks"},
+      {"gravity_state.slab_end", "the PM slabs divide the grid among the ranks"},
+      {"gravity_state.world_size", "it is the rank count"},
+      {"metadata.config_hash*", "the deck states mpi_ranks_expected, so its hash differs"},
+  };
   test_case.refusals.push_back({.name = "memory_budget",
                                 .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"}},
                                 .message = "memory reservation rejected"});
@@ -152,11 +268,12 @@ int main(int argc, char** argv) {
     CHUI_REQUIRE(std::abs(mass - initial_mass) <= 1.0e-6 * initial_mass);
   };
 
-  // Breaking a stage on purpose: each of these must fail.
+  // Breaking a stage or the case on purpose: each of these must fail.
   if (fault == "break_regrid") {
     test_case.overrides.push_back({"numerics", "amr_regrid_mode", "off"});
   } else if (fault == "break_retry") {
     test_case.retry_points = {cosmosim::workflows::GlobalStepTestRejectPoint::kAfterStarFormation};
+    test_case.retry_points_reason = "self test";
   } else if (fault == "break_ranks") {
     // A result that depends on the rank count. Every run at one rank count
     // agrees with itself, so only the comparison of rank counts can see it.
@@ -167,22 +284,24 @@ int main(int argc, char** argv) {
       MPI_Comm_size(MPI_COMM_WORLD, &size);
       if (rank == 0) record[{"self_test.rank_count", "run"}] = size;  // one entry per run
     };
+  } else if (fault == "weak_level") {
+    test_case.min_amr_level = 0;
+  } else if (fault == "weak_tolerance") {
+    test_case.restart.fallback.relative = 1.0e30;
+  } else if (fault == "weak_omission") {
+    test_case.rank_omits.push_back({"cell.density", ""});
+  } else if (fault == "weak_unknown_omission") {
+    test_case.restart_omits.push_back({"cell.no_such_field", "self test"});
+  } else if (fault == "weak_refusals") {
+    test_case.refusals.clear();
+  } else if (fault == "weak_check") {
+    test_case.check = {};
+  } else if (fault == "weak_retry_point") {
+    test_case.retry_points = {cosmosim::workflows::GlobalStepTestRejectPoint::kAfterHydro};
+  } else if (fault == "stale_records") {
+    test_case.overrides.push_back({"numerics", "amr_regrid_max_operations", "63"});
   } else if (!fault.empty()) {
-    // One value of one product is moved, on rank 0.
-    test_case.damage_for_self_test = [fault](const std::string& label, int /*world_size*/,
-                                             cosmosim::io::RestartReadResult& checkpoint,
-                                             cosmosim::io::SnapshotReadResult& snapshot) {
-      int rank = 0;
-      MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-      if (rank != 0) return;
-      const auto nudge = [](double& value) { value = std::nextafter(value, 2.0 * value); };
-      // The resume must start from a different conserved state.
-      if (fault == "break_restart" && label == "restart_opening") {
-        checkpoint.state.gas_cells.density_code.at(0) *= 1.0 + 1.0e-9;
-      } else if (fault == "break_readback" && label == "direct") {
-        nudge(snapshot.state.gas_cells.density_code.at(0));
-      }
-    };
+    test_case.damage_for_self_test = damage(fault);
   }
   return lc::runLifecycle(test_case, argc, argv);
 }

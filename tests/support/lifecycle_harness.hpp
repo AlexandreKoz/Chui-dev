@@ -19,6 +19,7 @@
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/io/snapshot_hdf5.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
+#include "lifecycle_record.hpp"
 
 namespace cosmosim::test_support::lifecycle {
 
@@ -43,13 +44,15 @@ struct DeckOverride {
 };
 
 // A value passes when |a - b| <= absolute + relative * max(|a|, |b|).
-// The default is exact equality.
+// The default is exact equality. A wider tolerance needs a reason, and both are
+// printed. Counts, IDs and digests are always exact.
 struct Tolerance {
   double relative = 0.0;
   double absolute = 0.0;
+  std::string reason{};
 };
 
-// Per field (the names of Record below); `fallback` covers fields not listed.
+// Per field (the names of Record); `fallback` covers fields not listed.
 struct Tolerances {
   Tolerance fallback{};
   std::map<std::string, Tolerance> fields{};
@@ -59,12 +62,13 @@ struct Tolerances {
   }
 };
 
-// Named values of one run over all ranks. A key names one physical entity: a
-// particle by its ID, a gas cell or a magnetic face by its centre, a patch by
-// level and origin.
-// `field` lets one check or tolerance cover every entity.
-using Key = std::pair<std::string, std::string>;  // {field, entity}
-using Record = std::map<Key, double>;
+// A field a comparison leaves out: a name, or a prefix ending in '*'. The
+// reason is required and printed. A name that matches nothing fails the run.
+struct Omission {
+  std::string field;
+  std::string reason;
+};
+using Omissions = std::vector<Omission>;
 
 struct StageView {
   Stage stage;
@@ -114,19 +118,31 @@ struct LifecycleCase {
       workflows::GlobalStepTestRejectPoint::kAfterHydro,
       workflows::GlobalStepTestRejectPoint::kAfterSecondSourceHalf};
 
-  // Regrid stage: the direct run must end with patches up to at least this
-  // level.
-  int min_amr_level = 1;
+  // Regrid stage: the step (1-based) at which the deck refines. The run must
+  // hold a finer level after it than before it, reach at least min_amr_level,
+  // and conserve mass, momentum, total energy, metals and composition in every
+  // cell that was refined, against the same step with regrid off.
+  std::uint64_t regrid_step = 2;
+  // The step of the two runs the conservation sums come from; 0: dt_time_code.
+  // A very small one leaves only the refinement between them: forces act on
+  // fine and coarse cells differently over a finite step.
+  double regrid_dt_time_code = 0.0;
+  int min_amr_level = 1;  // at least 1
+  // Required when retry_points leaves out AfterHydro or AfterSecondSourceHalf.
+  std::string retry_points_reason{};
 
+  // Every stored field is compared unless it is named here.
+  Omissions regrid_omits{};  // conserved sums: "conserved.*"
+  Omissions restart_omits{};
+  Omissions retry_omits{};
+  Omissions readback_omits{};
+  Omissions rank_omits{};
+
+  Tolerances regrid{};
   Tolerances restart{};
   Tolerances retry{};
   Tolerances readback{};
   Tolerances ranks{};
-  // Fields that depend on the rank count by design: IDs come from per-rank
-  // windows, and each rank's root patches follow the decomposition. Cell
-  // levels, values and face fluxes are still compared.
-  std::vector<std::string> rank_dependent_fields{"cell.gas_cell_id", "patch.patch_id", "patch.level",
-                                                 "patch.cell_count"};
 
   std::vector<Refusal> refusals;
 
@@ -139,6 +155,8 @@ struct LifecycleCase {
   std::function<void(const io::RestartReadResult&, Record&)> record_extra;
   // Budgets and fields. Called after each run of each stage; throw to fail.
   std::function<void(const StageView&)> check;
+  // Required when `check` is not set.
+  std::string no_check_reason{};
 
   // Only for showing that a stage can fail: changes what a run produced, after
   // it is read from disk and before it is compared or resumed from.
@@ -153,7 +171,7 @@ struct LifecycleCase {
 int runLifecycle(const LifecycleCase& test_case, int argc, char** argv);
 
 // Fails with the first differences, naming field and entity. Exposed so a case
-// can compare its own records.
+// can compare its own records. Omissions are applied by the caller's stage.
 void requireSameRecords(const Record& expected, const Record& actual, const Tolerances& tolerances,
                         const std::string& label);
 

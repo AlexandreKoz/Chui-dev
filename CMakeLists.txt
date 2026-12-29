@@ -2133,34 +2133,7 @@ if(COSMOSIM_ENABLE_TESTS)
     if(COSMOSIM_ENABLE_HDF5)
       include(tests/support/lifecycle_test.cmake)
       chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
-      # The harness must fail when a stage is broken on purpose.
-      foreach(chui_break IN ITEMS regrid retry restart readback ranks)
-        if(chui_break STREQUAL "ranks")
-          set(chui_break_command ${CMAKE_COMMAND} -DCHUI_TEST=$<TARGET_FILE:test_integration_lifecycle_amr_gas>
-            -DCHUI_MPIEXEC=${MPIEXEC_EXECUTABLE} -DCHUI_NP_FLAG=${MPIEXEC_NUMPROC_FLAG}
-            -DCHUI_WORK=${CMAKE_CURRENT_BINARY_DIR}/lifecycle/break_ranks
-            -P ${PROJECT_SOURCE_DIR}/tests/support/lifecycle_break_ranks.cmake)
-        else()
-          set(chui_break_command ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1 ${MPIEXEC_PREFLAGS}
-            $<TARGET_FILE:test_integration_lifecycle_amr_gas> ${MPIEXEC_POSTFLAGS}
-            ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/break_${chui_break} break_${chui_break})
-        endif()
-        add_test(NAME integration_lifecycle_break_${chui_break} COMMAND ${chui_break_command})
-      endforeach()
-      set_tests_properties(integration_lifecycle_break_regrid PROPERTIES
-        PASS_REGULAR_EXPRESSION "regrid: no patch reached level")
-      set_tests_properties(integration_lifecycle_break_retry PROPERTIES
-        PASS_REGULAR_EXPRESSION "the step was not rejected")
-      set_tests_properties(integration_lifecycle_break_restart PROPERTIES
-        PASS_REGULAR_EXPRESSION "lifecycle: restart: [0-9]+ differences")
-      set_tests_properties(integration_lifecycle_break_readback PROPERTIES
-        PASS_REGULAR_EXPRESSION "lifecycle: readback: [0-9]+ differences")
-      set_tests_properties(integration_lifecycle_break_ranks PROPERTIES
-        PASS_REGULAR_EXPRESSION "lifecycle: ranks 1 vs 2: [0-9]+ differences")
-      foreach(chui_break IN ITEMS regrid retry restart readback ranks)
-        set_tests_properties(integration_lifecycle_break_${chui_break} PROPERTIES
-          LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 600)
-      endforeach()
+      chui_add_lifecycle_break_tests(lifecycle_amr_gas)
     endif()
     # A15: one ParticleIDs set across ranks, at snapshot write and at resume.
     add_executable(test_integration_snapshot_identity_mpi tests/integration/test_snapshot_identity_mpi.cpp)
