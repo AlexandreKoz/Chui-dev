@@ -228,6 +228,71 @@ std::vector<std::uint64_t> CompositionFluxAccumulator::requiredRemoteDonorIds() 
   return ids;
 }
 
+std::vector<std::uint64_t> CompositionFluxAccumulator::requiredRemoteDonorIds(
+    std::size_t remote_cell_count) const {
+  const std::size_t references = remoteDonorReferenceCount();
+  const std::size_t capacity = std::min(references, core::checkedSizeMultiply(2U, remote_cell_count,
+                                                                              "composition donor list"));
+  std::vector<std::uint64_t> ids;
+  ids.reserve(capacity);
+  const auto compact = [&]() {
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (ids.size() > remote_cell_count) {
+      throw std::runtime_error("composition transport: face records name more remote donors than remote cells");
+    }
+  };
+  for (const Record& record : m_records) {
+    for (const std::uint64_t id : {record.owner_remote_id, record.neighbor_remote_id}) {
+      if (id == 0U) continue;
+      if (ids.size() == capacity) {
+        compact();
+        if (ids.size() == capacity) {
+          throw std::runtime_error("composition transport: face records name more remote donors than remote cells");
+        }
+      }
+      ids.push_back(id);
+    }
+  }
+  compact();
+  return ids;
+}
+
+std::uint64_t CompositionFluxAccumulator::remoteDonorListBytes(std::size_t references, std::size_t remote_cell_count,
+                                                               std::size_t lanes, std::size_t request_record_bytes) {
+  if (references == 0U) return 0U;
+  constexpr const char* k_what = "composition donor list bytes";
+  const std::uint64_t donors = std::min<std::uint64_t>(references, remote_cell_count);
+  const std::uint64_t entries =
+      std::min<std::uint64_t>(references, core::checkedMemoryBytesMultiply(2U, remote_cell_count, k_what));
+  return core::checkedMemoryBytesAdd(
+      core::checkedMemoryBytesMultiply(entries, sizeof(std::uint64_t), k_what),
+      core::checkedMemoryBytesAdd(
+          core::checkedMemoryBytesMultiply(
+              donors, core::checkedMemoryBytesAdd(request_record_bytes, remoteCellBytes(lanes), k_what), k_what),
+          laneScratchBytes(lanes), k_what),
+      k_what);
+}
+
+core::MemoryReservation CompositionFluxAccumulator::admitRemoteDonorList(
+    std::size_t remote_cell_count, std::size_t lanes, std::size_t request_record_bytes, std::uint64_t limit_bytes,
+    core::MemoryGovernor* governor) const {
+  const std::uint64_t need =
+      remoteDonorListBytes(remoteDonorReferenceCount(), remote_cell_count, lanes, request_record_bytes);
+  if (need > limit_bytes) {
+    throw std::runtime_error("composition transport donor list: need " + std::to_string(need) + " > limit " +
+                             std::to_string(limit_bytes) + " bytes (remote cells " +
+                             std::to_string(remote_cell_count) + ", lanes " + std::to_string(lanes) + ")");
+  }
+  core::MemoryReservation reservation;
+  if (governor != nullptr && need != 0U) {
+    reservation = governor->reserve(core::MemoryClass::kCommunication, need,
+                                    "hydro.distributed_amr.composition_donor_list");
+    reservation.commit();
+  }
+  return reservation;
+}
+
 void CompositionFluxAccumulator::setRemoteDonorFractions(
     std::span<const std::uint64_t> sorted_ids, std::span<const double> fractions_row_major, std::size_t lanes) {
   if (!std::is_sorted(sorted_ids.begin(), sorted_ids.end()) ||
