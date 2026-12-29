@@ -202,6 +202,10 @@ void testProductionAmrGeometryScatterAndRefluxPath() {
       .pressure_floor = 1.0e-12};
 
   cosmosim::tests::declareAmrHierarchyDomain(state, options);
+  cosmosim::core::MemoryGovernor sweep_governor{cosmosim::core::MemoryGovernorPolicy{}};
+  sweep_governor.setBaselineOwnedBytes(cosmosim::core::memoryReportBaselineOwnedBytes(
+      cosmosim::core::collectSimulationMemoryReport(state)));
+  options.regrid_memory_governor = &sweep_governor;
   const auto diagnostics = cosmosim::amr::advanceProductionAmrHydro(
       state,
       active_rows,
@@ -216,6 +220,13 @@ void testProductionAmrGeometryScatterAndRefluxPath() {
   assert(diagnostics.advanced_patch_count == 2U);
   assert(diagnostics.ghost_fill.same_level_ghosts_filled + diagnostics.ghost_fill.coarse_to_fine_ghosts_filled + diagnostics.ghost_fill.fine_to_coarse_ghosts_filled > 0U);
   assert(diagnostics.flux_register_entry_count > 0U);
+  // BAR-H01: the register entry lists of the sweep are admitted.
+  std::uint64_t register_list_bytes = 0U;
+  for (const auto& owner : sweep_governor.ownerTelemetry()) {
+    if (owner.label == "amr.flux_registers.entry_vectors") register_list_bytes = owner.peak_live_bytes;
+  }
+  assert(register_list_bytes >=
+         diagnostics.flux_register_entry_count * sizeof(cosmosim::amr::FluxRegisterEntry));
   assert(diagnostics.reflux.corrected_cells > 0U);
   assert(diagnostics.reflux.corrected_mass_code >= 0.0);
   assert(diagnostics.reflux.corrected_momentum_x_code >= 0.0);
