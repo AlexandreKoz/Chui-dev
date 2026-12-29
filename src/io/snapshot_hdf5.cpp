@@ -1255,7 +1255,7 @@ void writeScienceSnapshotHdf5(
   const core::SimulationState* state_ptr = payload.state;
   const core::SimulationConfig* config_ptr = payload.config;
   std::optional<MhdSnapshotFieldSampler> mhd_sampler;
-  std::optional<physics::EffectiveMultiphaseEosTable> effective_eos_table;
+  std::shared_ptr<const physics::EffectiveMultiphaseEosTable> effective_eos_table;
   std::optional<core::GovernedScratchArena> sidecar_lookup_arena;
   std::optional<internal::SidecarRowLookup> star_row_by_particle;
   std::optional<internal::SidecarRowLookup> tracer_row_by_particle;
@@ -1347,10 +1347,11 @@ void writeScienceSnapshotHdf5(
           core::StarFormationModelKind::kEffectiveMultiphaseTngLike) {
     const core::UnitSystem units = core::makeUnitSystem(
         config.units.length_unit, config.units.mass_unit, config.units.velocity_unit);
-    effective_eos_table.emplace(
+    effective_eos_table = physics::makeAdmittedEffectiveMultiphaseEosTable(
         physics::makeEffectiveMultiphaseEosConfig(config.physics),
         units,
-        physics::makeEffectiveIsmReferenceCoolingProvider(config.physics));
+        physics::makeEffectiveIsmReferenceCoolingProvider(config.physics),
+        payload.memory_governor);
   }
   state.requireGasCellIdentityMapCoversDenseRows("snapshot writer");
   if (state.cells.size() != state.gas_cells.size()) {
@@ -2199,7 +2200,7 @@ void writeScienceSnapshotHdf5(
           const double density_phys = config.units.coordinate_frame == core::CoordinateFrame::kComoving
               ? state.gas_cells.density_code[gas_row] / (a * a * a)
               : state.gas_cells.density_code[gas_row];
-          if (effective_eos_table.has_value()) {
+          if (effective_eos_table != nullptr) {
             const auto equilibrium = effective_eos_table->lookup(density_phys);
             if (equilibrium.above_threshold && equilibrium.valid &&
                 state.gas_cells.internal_energy_code[gas_row] <=
@@ -2637,15 +2638,29 @@ void verifyScienceSnapshotMagneticOutputHdf5(
       shared ? payload.set_member.global_part_count[0] : cells;
   const std::uint64_t cell_base = shared ? payload.collective_file_row_offset[0] : 0U;
 
+  // The sampler's index cannot be split, so it is admitted before the chunk
+  // buffers take what memory is left.
+  std::optional<MhdSnapshotFieldSampler> sampler;
+  if (cells != 0U) sampler.emplace(state, payload.memory_governor);
   // Chunk buffers (ids, B, pressure; face table rows or one flux lane) are
-  // admitted before they exist; the sampler admits its own index.
+  // admitted before they exist. Like the other output buffers they shrink
+  // under memory pressure; the chunk size changes no result.
+  std::size_t chunk_rows = k_magnetic_readback_rows;
   core::MemoryReservation lease;
   if (payload.memory_governor != nullptr) {
-    lease = payload.memory_governor->reserve(
-        core::MemoryClass::kDiagnostic,
-        k_magnetic_readback_rows * (5U * sizeof(double) + 3U * sizeof(std::uint64_t)),
-        "io.snapshot.magnetic_readback");
-    lease.commit();
+    for (;;) {
+      try {
+        lease = payload.memory_governor->reserve(
+            core::MemoryClass::kDiagnostic,
+            chunk_rows * (5U * sizeof(double) + 3U * sizeof(std::uint64_t)),
+            "io.snapshot.magnetic_readback");
+        lease.commit();
+        break;
+      } catch (const core::MemoryAdmissionError&) {
+        if (chunk_rows == 1U) throw;
+        chunk_rows /= 2U;
+      }
+    }
   }
 
   Hdf5Handle file(H5Fopen(input_path.string().c_str(), H5F_ACC_RDONLY, H5P_DEFAULT));
@@ -2670,13 +2685,12 @@ void verifyScienceSnapshotMagneticOutputHdf5(
       requireMagneticString(field.get(), "Frame", "Comoving");
       requireMagneticString(field.get(), "MagneticUnit", "Code");
     }
-    const MhdSnapshotFieldSampler sampler(state, payload.memory_governor);
     const std::string id_name(scienceSnapshotSchemaMap().particle_ids.canonical_name);
     std::vector<std::uint64_t> ids;
     std::vector<double> field;
     std::vector<double> pressure;
-    for (std::uint64_t begin = 0U; begin < cells; begin += k_magnetic_readback_rows) {
-      const std::uint64_t count = std::min<std::uint64_t>(k_magnetic_readback_rows, cells - begin);
+    for (std::uint64_t begin = 0U; begin < cells; begin += chunk_rows) {
+      const std::uint64_t count = std::min<std::uint64_t>(chunk_rows, cells - begin);
       readMagneticRows(gas.get(), id_name.c_str(), H5T_NATIVE_UINT64, file_cells, 1U, cell_base + begin,
                        count, ids);
       readMagneticRows(gas.get(), "MagneticField", H5T_NATIVE_DOUBLE, file_cells, 3U, cell_base + begin,
@@ -2690,7 +2704,7 @@ void verifyScienceSnapshotMagneticOutputHdf5(
         if (identity == nullptr || ids[j] != identity->gas_cell_id) {
           magneticReadbackMismatch("gas ParticleIDs order");
         }
-        const std::array<double, 3> b = sampler.cellField(state, row);
+        const std::array<double, 3> b = sampler->cellField(state, row);
         if (field[3U * j] != b[0] || field[3U * j + 1U] != b[1] || field[3U * j + 2U] != b[2]) {
           magneticReadbackMismatch("MagneticField at gas_cell_id " + std::to_string(ids[j]));
         }
@@ -2728,8 +2742,8 @@ void verifyScienceSnapshotMagneticOutputHdf5(
   std::vector<std::uint32_t> u32;
   std::vector<std::uint8_t> u8;
   std::vector<double> f64;
-  for (std::uint64_t begin = 0U; begin < local_patches; begin += k_magnetic_readback_rows) {
-    const std::uint64_t count = std::min<std::uint64_t>(k_magnetic_readback_rows, local_patches - begin);
+  for (std::uint64_t begin = 0U; begin < local_patches; begin += chunk_rows) {
+    const std::uint64_t count = std::min<std::uint64_t>(chunk_rows, local_patches - begin);
     const std::uint64_t at = patch_base + begin;
     const auto record = [&](std::uint64_t j) -> const core::MagneticFacePatchRecord& {
       return faces.patches[static_cast<std::size_t>(begin + j)];
@@ -2780,8 +2794,8 @@ void verifyScienceSnapshotMagneticOutputHdf5(
     readMagneticRows(group.get(), offset_names[axis], H5T_NATIVE_UINT64, patches + 1U, 1U, patches, 1U, u64);
     if (u64[0] != file_faces[axis]) magneticReadbackMismatch(offset_names[axis]);
     const std::uint64_t local_faces = lanes[axis]->size();
-    for (std::uint64_t begin = 0U; begin < local_faces; begin += k_magnetic_readback_rows) {
-      const std::uint64_t count = std::min<std::uint64_t>(k_magnetic_readback_rows, local_faces - begin);
+    for (std::uint64_t begin = 0U; begin < local_faces; begin += chunk_rows) {
+      const std::uint64_t count = std::min<std::uint64_t>(chunk_rows, local_faces - begin);
       readMagneticRows(group.get(), flux_names[axis], H5T_NATIVE_DOUBLE, file_faces[axis], 1U,
                        face_base[axis] + begin, count, f64);
       // Bit comparison: these are the authoritative lanes, not derived values.

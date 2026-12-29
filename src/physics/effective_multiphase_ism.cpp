@@ -8,6 +8,7 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -346,6 +347,31 @@ std::string EffectiveMultiphaseEosTable::tableHashHex() const {
 
 std::string EffectiveMultiphaseEosTable::coolingReferenceDescription() const {
   return "primordial_collisional_equilibrium_kwh96_z0_metallicity0_uv=none";
+}
+
+std::uint64_t effectiveMultiphaseEosTableBytes(std::uint32_t table_bins) {
+  return core::checkedMemoryBytesAdd(
+      core::checkedMemoryBytesMultiply(table_bins, sizeof(EffectiveMultiphaseEosEntry), "effective ISM table"),
+      sizeof(EffectiveMultiphaseEosTable), "effective ISM table");
+}
+
+std::shared_ptr<const EffectiveMultiphaseEosTable> makeAdmittedEffectiveMultiphaseEosTable(
+    EffectiveMultiphaseEosConfig config, core::UnitSystem units, CoolingRateProvider cooling_provider,
+    core::MemoryGovernor* governor) {
+  struct Admitted {
+    core::MemoryReservation reservation;  // declared first: released after the table
+    std::optional<EffectiveMultiphaseEosTable> table;
+  };
+  auto admitted = std::make_shared<Admitted>();
+  if (governor != nullptr) {
+    admitted->reservation = governor->reserve(core::MemoryClass::kPersistentCache,
+                                              effectiveMultiphaseEosTableBytes(config.table_bins),
+                                              "physics.effective_multiphase_ism.table");
+    admitted->reservation.commit();
+  }
+  admitted->table.emplace(std::move(config), std::move(units), std::move(cooling_provider));
+  const EffectiveMultiphaseEosTable* table = &*admitted->table;
+  return {std::move(admitted), table};
 }
 
 EffectiveIsmThermodynamicClosure::EffectiveIsmThermodynamicClosure(

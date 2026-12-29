@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "cosmosim/core/config.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/hydro/hydro_core_solver.hpp"
 #include "cosmosim/physics/cooling_heating.hpp"
@@ -105,6 +106,17 @@ class EffectiveMultiphaseEosTable {
   std::vector<EffectiveMultiphaseEosEntry> m_entries;
   std::uint64_t m_table_hash = 0;
 };
+
+// Bytes a table with `table_bins` rows retains.
+[[nodiscard]] std::uint64_t effectiveMultiphaseEosTableBytes(std::uint32_t table_bins);
+
+// Reserves those bytes from `governor` (may be null; must outlive the table)
+// before the table is built. The lease lives as long as the last owner.
+[[nodiscard]] std::shared_ptr<const EffectiveMultiphaseEosTable> makeAdmittedEffectiveMultiphaseEosTable(
+    EffectiveMultiphaseEosConfig config,
+    core::UnitSystem units,
+    CoolingRateProvider cooling_provider,
+    core::MemoryGovernor* governor);
 
 class EffectiveIsmThermodynamicClosure final : public hydro::HydroThermodynamicClosure {
  public:

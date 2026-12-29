@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <string>
 
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/build_config.hpp"
 #if COSMOSIM_ENABLE_MPI
 #include <mpi.h>
@@ -185,6 +186,33 @@ int run(const parallel::MpiContext& mpi) {
       std::fprintf(stderr, "rank %d member %s: %s (FAIL)\n", me, dataset == nullptr ? "clean" : dataset,
                    rejected ? "rejected" : "accepted");
     }
+  }
+  // A14: the readback chunk buffers shrink under memory pressure, like the
+  // other output buffers. 1 KiB is far below the 256 KiB of a full chunk, so
+  // the columns are read in several pieces and tampering is still found.
+  for (const char* dataset : {static_cast<const char*>(nullptr), "/PartType0/MagneticField",
+                              "/MHD/FaceFlux/face_flux_z_comoving"}) {
+    io::writeScienceSnapshotHdf5(member_path, member);
+    if (dataset != nullptr && me < leaves) tamperDataset(member_path, dataset);
+    core::MemoryGovernor governor{core::MemoryGovernorPolicy{.hard_limit_bytes = 1024U}};
+    io::SnapshotWritePayload tight = member;
+    tight.memory_governor = &governor;
+    std::string message;
+    try {
+      io::verifyScienceSnapshotMagneticOutputHdf5(member_path, tight);
+    } catch (const std::exception& error) {
+      message = error.what();
+    }
+    const bool expected = dataset != nullptr && me < leaves;
+    const bool found = message.find("readback mismatch") != std::string::npos;
+    const auto snapshot = governor.snapshot();
+    if (found != expected || (!expected && !message.empty()) || snapshot.reserved_bytes != 0U ||
+        snapshot.committed_bytes != 0U) {
+      ++failures;
+      std::fprintf(stderr, "rank %d tight member %s: '%s' (FAIL)\n", me, dataset == nullptr ? "clean" : dataset,
+                   message.c_str());
+    }
+    MPI_Barrier(MPI_COMM_WORLD);
   }
   failures = static_cast<int>(mpi.allreduceSumUint64(static_cast<std::uint64_t>(failures)));
   std::filesystem::remove(table.path);
