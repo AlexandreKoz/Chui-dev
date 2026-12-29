@@ -37,7 +37,6 @@
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/io/snapshot_hdf5.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
-#include "workflows/internal/output_restart_runtime.hpp"
 #include "workflows/internal/output_verification.hpp"
 #include "workflows/internal/restart_set_commit.hpp"
 #include "workflows/internal/snapshot_identity.hpp"
