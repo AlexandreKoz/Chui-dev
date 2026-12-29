@@ -119,6 +119,9 @@ The direct executable remains fully supported:
 ./build/<preset>/cosmosim_harness CONFIG
 ```
 
+`./chui run CONFIG --resume PATH` continues from a checkpoint; see "Resuming from the command line" in
+`docs/restart_checkpointing.md`.
+
 `./chui --help` and `./chui run --help` document the complete launcher surface. The root launcher is currently POSIX/Linux/WSL-first; platforms that do not support it can invoke `cosmosim_harness` directly. External `chui_telemetry.py` process telemetry remains optional diagnostic tooling and is never launched implicitly.
 
 ## HDF5 path
