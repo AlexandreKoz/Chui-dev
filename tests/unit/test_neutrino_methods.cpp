@@ -652,6 +652,69 @@ void testLongRangeForceSplitWithMultiplier() {
   }
 }
 
+// A17: zoom runs take the neutrino term from the global mesh only. The term the
+// hook adds must be the same with and without the focused zoom correction, so
+// nothing is counted twice, and the hook still sees all cold matter.
+void testZoomKeepsNeutrinoTermGlobal() {
+  namespace g = cosmosim::gravity;
+  const std::vector<double> x{0.49, 0.52, 0.51, 0.20, 0.80}, y{0.50, 0.50, 0.53, 0.20, 0.80};
+  const std::vector<double> z{0.50, 0.50, 0.47, 0.20, 0.80}, mass{1.0, 1.1, 0.9, 2.0, 2.5};
+  const std::vector<std::uint8_t> high_res{1, 1, 1, 0, 0};
+  const std::vector<std::uint32_t> active{0, 1, 2, 3, 4};
+  const std::size_t n = x.size();
+
+  g::TreePmOptions options;
+  options.pm_options.box_size_mpc_comoving = 1.0;
+  options.pm_options.gravitational_constant_code = 1.0;
+  options.tree_options.gravitational_constant_code = 1.0;
+  options.tree_options.softening.epsilon_comoving = 1.0e-3;
+  options.split_policy = g::makeTreePmSplitPolicyFromMeshSpacing(1.25, 3.0, 1.0 / 16.0);
+  options.zoom_focused_pm_shape = {16, 16, 16};
+  options.source_is_high_res = high_res;
+  options.active_is_high_res = high_res;
+  options.zoom_region_center_x_comoving = 0.5;
+  options.zoom_region_center_y_comoving = 0.5;
+  options.zoom_region_center_z_comoving = 0.5;
+  options.zoom_region_radius_comoving = 0.1;
+  options.zoom_contamination_radius_comoving = 0.15;
+
+  struct Result {
+    std::vector<double> a, power;
+  };
+  const auto solve = [&](bool zoom, bool neutrinos) {
+    constexpr double two_pi = 6.283185307179586476925286766559;
+    CapturingHook hook(1.5, 4U, two_pi, two_pi * 8.0);
+    g::TreePmOptions local = options;
+    local.enable_zoom_long_range_correction = zoom;
+    local.pm_options.spectral_source_hook = neutrinos ? &hook : nullptr;
+    std::vector<double> ax(n, 0.0), ay(n, 0.0), az(n, 0.0);
+    g::TreePmForceAccumulatorView accumulator{active, ax, ay, az, {}};
+    g::TreePmCoordinator coordinator(g::PmGridShape{16, 16, 16});
+    coordinator.solveActiveSet(x, y, z, mass, accumulator, local);
+    Result result{ax, hook.power};
+    result.a.insert(result.a.end(), ay.begin(), ay.end());
+    result.a.insert(result.a.end(), az.begin(), az.end());
+    return result;
+  };
+
+  const Result zoom_cold = solve(true, false);
+  const Result zoom_nu = solve(true, true);
+  const Result flat_cold = solve(false, false);
+  const Result flat_nu = solve(false, true);
+  double scale = 0.0, correction = 0.0, term = 0.0;
+  for (std::size_t i = 0; i < 3U * n; ++i) {
+    scale = std::max(scale, std::abs(flat_nu.a[i]));
+    correction = std::max(correction, std::abs(zoom_cold.a[i] - flat_cold.a[i]));
+    term = std::max(term, std::abs(flat_nu.a[i] - flat_cold.a[i]));
+  }
+  CHUI_REQUIRE(correction > 1.0e-5 * scale);  // the focused correction acts
+  CHUI_REQUIRE(term > 1.0e-5 * scale);        // and so does the neutrino term
+  for (std::size_t i = 0; i < 3U * n; ++i) {
+    CHUI_REQUIRE(std::abs((zoom_nu.a[i] - zoom_cold.a[i]) - (flat_nu.a[i] - flat_cold.a[i])) <= 1.0e-12 * scale);
+  }
+  CHUI_REQUIRE(zoom_nu.power == flat_nu.power);
+}
+
 // A9 (EXP-N04): the stateless particle model, relativistic factors and step limit.
 void testRunParticleModel() {
   nu::NeutrinoParticleModel model;
@@ -1078,6 +1141,84 @@ c::SimulationState magnetizedState() {
   return state;
 }
 
+// A17: a real transfer_ratio run writes the species spectra of its accepted PM
+// refreshes, with the neutrino columns given by the table ratio (0.5 here).
+void testTransferRatioSpectra() {
+  namespace wf = cosmosim::workflows;
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / "chui_a17_transfer";
+  fs::remove_all(root);
+  fs::create_directories(root);
+  std::string deck = workflowDeck(root, "0.1, 0.1, 0.1", {0.5, 0.5, 0.5}, "transfer");
+  deck.replace(deck.find("method = linear_response"), std::string("method = linear_response").size(),
+               "method = transfer_ratio");
+  for (const std::string key : {"response_history_capacity = 64\n", "response_max_mean_velocity_c = 0.1\n"}) {
+    deck.erase(deck.find(key), key.size());
+  }
+  const c::FrozenConfig frozen = c::loadFrozenConfigFromString(deck, "a17_transfer");
+  const c::SimulationState initial = particleState();
+  wf::ReferenceWorkflowOptions options;
+  options.initial_state_override = &initial;
+  options.max_steps_override = 2;
+  const auto report = wf::ReferenceWorkflowRunner(frozen).run(root / "run", options);
+  CHUI_REQUIRE(report.restart_roundtrip_ok);
+
+  std::size_t rows = 0U;
+  for (const auto& entry : fs::recursive_directory_iterator(root / "run")) {
+    if (entry.path().filename().string().rfind("species_power_spectrum_pm", 0) != 0U) continue;
+    std::ifstream input(entry.path());
+    std::string line;
+    while (std::getline(input, line)) {
+      if (line.empty() || line[0] == '#' || line[0] == 'k') continue;
+      std::vector<double> value;
+      std::istringstream fields(line);
+      std::string field;
+      while (std::getline(fields, field, ',')) value.push_back(std::stod(field));
+      CHUI_REQUIRE(value.size() == 7U);
+      CHUI_REQUIRE(value[2] >= 0.0);
+      CHUI_REQUIRE(closeRel(value[6], 0.5, 1.0e-12));
+      CHUI_REQUIRE(closeRel(value[3], 0.5 * value[2], 1.0e-12));
+      CHUI_REQUIRE(closeRel(value[4], 0.25 * value[2], 1.0e-12));
+      ++rows;
+    }
+  }
+  CHUI_REQUIRE(rows > 0U);
+  fs::remove_all(root);
+}
+
+// A17: class_tk columns are matched to ncdm_masses_ev by position and the file
+// carries no masses. A heavier eigenstate that clusters less than a lighter one
+// means the columns are in the wrong order.
+void testSwappedSpeciesColumnsRefused() {
+  const auto build = [](const std::vector<double>& masses, const std::vector<double>& delta_ratio) {
+    auto config = neutrinoBackground(0.1);
+    config.radiation_species.ncdm_masses_ev = masses;
+    const c::LambdaCdmBackground bg(config);
+    nu::NeutrinoSourceSettings settings;
+    settings.method = c::NeutrinoMethodConfig::kLinearResponse;
+    settings.k_bins = 8;
+    settings.history_capacity = 64;
+    settings.k_min_h_mpc = 1.0e-2;
+    settings.k_max_h_mpc = 0.5;
+    settings.hubble_param = 0.674;
+    settings.omega_baryon = 0.05;
+    nu::NeutrinoSpectralSource source(bg, classSet(bg, 19.0, 1.0, delta_ratio, 0.0), settings, nullptr, nullptr);
+  };
+  build({0.06, 0.12}, {0.3, 0.7});
+  build({0.12, 0.06}, {0.7, 0.3});
+  build({0.06, 0.06, 0.12}, {0.3, 0.3, 0.7});
+  for (const bool reversed : {false, true}) {
+    std::string reason;
+    try {
+      build(reversed ? std::vector<double>{0.12, 0.06} : std::vector<double>{0.06, 0.12},
+            reversed ? std::vector<double>{0.3, 0.7} : std::vector<double>{0.7, 0.3});
+    } catch (const std::invalid_argument& error) {
+      reason = error.what();
+    }
+    CHUI_REQUIRE(reason.find("column order") != std::string::npos);
+  }
+}
+
 // A8: MHD with a linear-response source. A rejected global step leaves no trace
 // in the response history: it equals a restart that takes half the step.
 void testMagnetizedRetryWithLinearResponse() {
@@ -1121,6 +1262,133 @@ void testMagnetizedRetryWithLinearResponse() {
   fs::remove_all(root);
 }
 
+// A17: two 16^3 root patches filling a 500 x 250 x 250 box beside the particles,
+// with one half dense enough to refine. Smaller patches exceed the MHD memory
+// limit per active cell.
+c::SimulationState magnetizedOctantState() {
+  constexpr std::uint32_t n = 16U, roots = 2U, cells = n * n * n;
+  const double extent = 250.0;
+  const double dx = extent / n;
+  c::SimulationState state = particleState();
+  for (std::size_t i = 0; i < state.particles.size(); ++i) {  // the box is 500 x 250 x 250 here
+    state.particles.position_y_comoving[i] *= 0.5;
+    state.particles.position_z_comoving[i] *= 0.5;
+  }
+  state.resizeCells(roots * cells);
+  state.resizePatches(roots);
+  std::vector<c::GasCellIdentityRecord> ids;
+  for (std::uint32_t p = 0; p < roots; ++p) {
+    const double x0 = p * extent, y0 = 0.0, z0 = 0.0;
+    state.patches.patch_id[p] = 9101U + p;
+    state.patches.first_cell[p] = p * cells;
+    state.patches.cell_count[p] = cells;
+    state.patches.origin_x_comoving[p] = x0;
+    state.patches.origin_y_comoving[p] = y0;
+    state.patches.origin_z_comoving[p] = z0;
+    state.patches.extent_x_comoving[p] = extent;
+    state.patches.extent_y_comoving[p] = extent;
+    state.patches.extent_z_comoving[p] = extent;
+    state.patches.cell_dim_x[p] = n;
+    state.patches.cell_dim_y[p] = n;
+    state.patches.cell_dim_z[p] = n;
+    const double density = p == 0U ? 4.0e-3 : 1.0e-3;
+    for (std::uint32_t local = 0; local < cells; ++local) {
+      const std::uint32_t row = p * cells + local;
+      state.cells.center_x_comoving[row] = x0 + (local % n + 0.5) * dx;
+      state.cells.center_y_comoving[row] = y0 + ((local / n) % n + 0.5) * dx;
+      state.cells.center_z_comoving[row] = z0 + (local / (n * n) + 0.5) * dx;
+      state.cells.mass_code[row] = density * dx * dx * dx;
+      state.cells.patch_index[row] = p;
+      state.gas_cells.gas_cell_id[row] = 9301U + row;
+      state.gas_cells.density_code[row] = density;
+      state.gas_cells.pressure_code[row] = 1.0e-1;
+      state.gas_cells.internal_energy_code[row] = 150.0;
+      state.gas_cells.temperature_code[row] = 1.0e4;
+      state.gas_cells.sound_speed_code[row] = 13.0;
+      ids.push_back({.gas_cell_id = 9301U + row, .parent_particle_id = std::nullopt, .owning_patch_id = 9101U + p,
+                     .local_cell_row = row});
+    }
+  }
+  state.replaceGasCellIdentityRecords(std::move(ids));
+  state.rebuildSpeciesIndex();
+  return state;
+}
+
+// Everything the gas, the field and the response publish, bit for bit.
+void requireSameMagnetizedState(const cosmosim::io::RestartReadResult& a, const cosmosim::io::RestartReadResult& b) {
+  const auto same = [](const auto& x, const auto& y) {
+    CHUI_REQUIRE(x.size() == y.size());
+    for (std::size_t i = 0; i < x.size(); ++i) CHUI_REQUIRE(x[i] == y[i]);
+  };
+  CHUI_REQUIRE(a.integrator_state.current_time_code == b.integrator_state.current_time_code);
+  same(a.state.patches.patch_id, b.state.patches.patch_id);
+  same(a.state.patches.level, b.state.patches.level);
+  same(a.state.gas_cells.density_code, b.state.gas_cells.density_code);
+  same(a.state.gas_cells.internal_energy_code, b.state.gas_cells.internal_energy_code);
+  same(a.state.gas_cells.velocity_x_peculiar, b.state.gas_cells.velocity_x_peculiar);
+  CHUI_REQUIRE(!a.state.magnetic_faces.face_flux_x_comoving.empty());
+  same(a.state.magnetic_faces.face_flux_x_comoving, b.state.magnetic_faces.face_flux_x_comoving);
+  same(a.state.magnetic_faces.face_flux_y_comoving, b.state.magnetic_faces.face_flux_y_comoving);
+  same(a.state.magnetic_faces.face_flux_z_comoving, b.state.magnetic_faces.face_flux_z_comoving);
+  CHUI_REQUIRE(historyBlock(a).payload == historyBlock(b).payload);
+}
+
+// A8 leftover (A17): MHD with a linear-response source on a refined grid. A
+// restart continuation and a rejected step both reproduce gas, magnetic face
+// fluxes and response history bit for bit.
+void testRefinedMagnetizedLinearResponse() {
+  namespace wf = cosmosim::workflows;
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / "chui_a17_mhd_amr";
+  fs::remove_all(root);
+  fs::create_directories(root);
+  std::string deck = workflowDeck(root, "0.1, 0.1, 0.1", {0.5, 0.5, 0.5}, "mhd_amr");
+  const auto replace = [&](const std::string& from, const std::string& to) {
+    deck.replace(deck.find(from), from.size(), to);
+  };
+  // 4e-3 * 15.625^3 is about 15.3 per cell in the dense patch, 3.8 in the other.
+  replace("hierarchical_max_rung = 2\n",
+          "hierarchical_max_rung = 0\nglobal_step_max_retries = 1\namr_regrid_mode = automatic\n"
+          "amr_regrid_interval_steps = 1\namr_max_level = 1\namr_refine_jeans_cells = 0\n"
+          "amr_refine_cell_mass_code = 8\namr_derefine_hysteresis = 0.01\n");
+  replace("treepm_update_cadence_steps = 2\ntreepm_pm_reuse_policy = multirate_outer_kick\n",
+          "treepm_update_cadence_steps = 1\n");
+  replace("enable_cooling = false\n", "enable_cooling = false\nenable_black_hole_agn = false\n");
+  replace("box_size = 500.0\n", "box_size_x = 500.0\nbox_size_y = 250.0\nbox_size_z = 250.0\n");
+  replace("treepm_pm_grid = 16\n", "treepm_pm_grid_nx = 32\ntreepm_pm_grid_ny = 16\ntreepm_pm_grid_nz = 16\n");
+  deck += "[mhd]\nenabled = true\n[mhd_io]\ninitial_field_seed = uniform\n"
+          "initial_field_uniform_b_x_comoving = 0.001\n";
+  const c::FrozenConfig frozen = c::loadFrozenConfigFromString(deck, "a17_mhd_amr");
+  const wf::ReferenceWorkflowRunner runner(frozen);
+  const c::SimulationState initial = magnetizedOctantState();
+  constexpr double k_dt = 2.0e-6;
+  const auto run = [&](const std::string& out, const cosmosim::io::RestartReadResult* restart, std::uint64_t steps,
+                       double dt, std::uint64_t reject_step) {
+    wf::ReferenceWorkflowOptions options{.dt_time_code = dt, .write_outputs = true,
+                                         .initial_state_override = restart == nullptr ? &initial : nullptr,
+                                         .restart_state_override = restart, .max_steps_override = steps};
+    if (reject_step != 0U) {
+      options.global_step_test_reject_point = wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf;
+      options.global_step_test_reject_step = reject_step;
+    }
+    const auto report = runner.run(root / out, options);
+    return cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
+  };
+  const auto opening = run("opening", nullptr, 1U, k_dt, 0U);
+  CHUI_REQUIRE(opening.state.patches.size() > 8U);  // the dense patch refined, the other did not
+  const auto levels = std::minmax_element(opening.state.patches.level.begin(), opening.state.patches.level.end());
+  CHUI_REQUIRE(*levels.first == 0 && *levels.second == 1);
+
+  const auto full = run("full", nullptr, 2U, k_dt, 0U);
+  const auto resumed = run("resumed", &opening, 1U, k_dt, 0U);
+  requireSameMagnetizedState(full, resumed);
+
+  const auto clean = run("clean", &opening, 1U, 0.5 * k_dt, 0U);
+  const auto retried = run("retried", nullptr, 2U, k_dt, 1U);
+  requireSameMagnetizedState(retried, clean);
+  fs::remove_all(root);
+}
+
 int main(int argc, char** argv) {
 #if COSMOSIM_ENABLE_MPI
   MPI_Init(&argc, &argv);
@@ -1138,13 +1406,17 @@ int main(int argc, char** argv) {
     testWorkflowRestartAndSpectra("0.06, 0.06, 0.12", {0.3, 0.3, 0.7}, "unequal", 4U);
   }
   if (tree_pm && (only == "mhd" || only.empty())) testMagnetizedRetryWithLinearResponse();
+  if (tree_pm && (only == "transfer" || only.empty())) testTransferRatioSpectra();
+  if (tree_pm && only == "mhd_amr") testRefinedMagnetizedLinearResponse();
   if (only == "pm" || only.empty()) {
     testCapturedSpectrumMatchesMeshEstimator();
     testLongRangeForceSplitWithMultiplier();
   }
+  if (tree_pm && (only == "zoom" || only.empty())) testZoomKeepsNeutrinoTermGlobal();
   if (only == "groups" || only.empty()) {
     testLinearResponseColdLimit({1.0, 2.0});
     testMassGroupsReduceToDegenerate();
+    testSwappedSpeciesColumnsRefused();
     testRebuildKeepsHistory();
   }
   if (!only.empty()) {

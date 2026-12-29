@@ -1072,7 +1072,9 @@ Ledger: `docs/architecture/chui_extended_physics_corrective_pass04_state.md`.
 | `unit_observables_kernels` | memory plan (row batching, refusal, overflow), channel-integrated narrow line EW conservation, common-mean forest power/permutation/undefined zero mean, kSZ screening, correlated T/Q/U + PSD admission, streamed FITS byte equality and partial removal | A01-02/05/06/13 |
 | `unit_instrument_rime` | streamed vs resident RIME (1e-12), exact channel-batch invariance, multichannel OSKAR single-file refusal, per-channel spectral export with disjoint lines | A01-02/03 |
 | `unit_neutrino_methods` | restore refusals (zero amplitude, NaN ratio, decreasing a/s, negative multiplier, identity mismatch, missing initial row) leave live state unchanged; schema-2 round trip | A02-02 |
-| `unit_extended_physics_config` | `observables.max_product_mib` refusal; neutrino hook + focused zoom refusal | A01-02, A01-08 |
+| `unit_extended_physics_config` | `observables.max_product_mib` refusal; neutrino hook + focused zoom admission | A01-02, A01-08 |
+| `unit_neutrino_methods` | focused zoom leaves the neutrino term on the global mesh (1e-12); `transfer_ratio` run writes species spectra; swapped `d_ncdm[i]` columns refused | A17 |
+| `unit_neutrino_methods_mhd_amr` | `linear_response` MHD on a refined grid: restart and rejected step bit for bit, magnetic faces included | A17 |
 | `unit_cosmic_ray_transport` | bin realizability, exact out-of-range slope reconstruction, spectral two-moment per-bin conservation, momentum-dependent diffusion ordering, momentum remap ledger and drift preservation, 32 GiB canonical arithmetic | A01-12 |
 
 ## CHUI-RT-BH-AGN-REF-v1 + RMHD corrective pass 02 (sources written, NOT RUN)
