@@ -1440,6 +1440,16 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS})
       set_tests_properties(integration_mhd_level_stepper_mpi_${cosmosim_mhd_mpi_ranks}_rank
         PROPERTIES LABELS "mhd;mpi;integration")
+      foreach(cosmosim_mhd_dual_case IN ITEMS ideal nonideal)
+        add_test(
+          NAME integration_mhd_level_stepper_dual_${cosmosim_mhd_dual_case}_mpi_${cosmosim_mhd_mpi_ranks}_rank
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_mhd_mpi_ranks} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS}
+                  dual-${cosmosim_mhd_dual_case})
+        set_tests_properties(
+          integration_mhd_level_stepper_dual_${cosmosim_mhd_dual_case}_mpi_${cosmosim_mhd_mpi_ranks}_rank
+          PROPERTIES LABELS "mhd;mpi;integration")
+      endforeach()
     endforeach()
     # Pass 11 (M10-01/M10-05): governed + streaming bounded all-to-all
     # (cap, asymmetric headroom, agreed consumer failure, zero-work rank).
@@ -1784,6 +1794,11 @@ if(COSMOSIM_ENABLE_TESTS)
   endif()
 
   # Pass 04 (NOT_RUN): R-UCT face-consistent edge EMF (M03-08).
+  add_executable(test_unit_mhd_dual_energy tests/unit/mhd/test_mhd_dual_energy.cpp)
+  target_link_libraries(test_unit_mhd_dual_energy PRIVATE cosmosim_mhd cosmosim_hydro)
+  add_test(NAME unit_mhd_dual_energy COMMAND test_unit_mhd_dual_energy)
+  set_tests_properties(unit_mhd_dual_energy PROPERTIES LABELS "mhd;unit")
+
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
   target_link_libraries(test_unit_mhd_uct_face_consistency PRIVATE cosmosim_mhd)
   add_test(NAME unit_mhd_uct_face_consistency COMMAND test_unit_mhd_uct_face_consistency)
