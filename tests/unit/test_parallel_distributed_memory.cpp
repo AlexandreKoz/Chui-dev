@@ -1597,6 +1597,39 @@ void testLocalOwnershipIdentitySummaryDetectsReplicationAndDuplicates() {
 }
 
 
+// Order A15: a side that contributed no faces still may not carry a negative or
+// non-finite area.
+void testFluxRegisterPayloadRefusesNegativeAreaOnEmptySide() {
+  cosmosim::parallel::AmrFluxRegisterPayloadRecord record;
+  record.register_key = 1U;
+  record.coarse_patch_id = 2U;
+  record.coarse_gas_cell_id = 3U;
+  record.source_rank = 0;
+  record.owner_rank = 0;
+  record.coarse_face_count = 1U;
+  record.coarse_area_comov = 1.0;
+  record.face_area_comov = 1.0;
+  record.dt_code = 1.0;
+  cosmosim::parallel::validateAmrFluxRegisterPayloadRecord(record);
+  const auto refused = [](const cosmosim::parallel::AmrFluxRegisterPayloadRecord& r) {
+    try {
+      cosmosim::parallel::validateAmrFluxRegisterPayloadRecord(r);
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  auto fine_side = record;
+  fine_side.fine_area_comov = -1.0;
+  assert(refused(fine_side));
+  auto coarse_side = record;
+  coarse_side.coarse_face_count = 0U;
+  coarse_side.coarse_area_comov = -1.0;
+  coarse_side.fine_face_count = 1U;
+  coarse_side.fine_area_comov = 1.0;
+  assert(refused(coarse_side));
+}
+
 void testBlockingGhostRefreshResultCommitsIntoIndexedGhostSlots() {
   const cosmosim::parallel::GhostLayerEpoch epoch{
       .decomposition_epoch = 8, .ghost_sync_epoch = 3, .particle_index_generation = 5};
@@ -2749,6 +2782,7 @@ int main() {
   testRuntimeRebalancePlanProducesParticleAndPatchIntent();
   testRuntimeRebalanceUsesCurrentOwnershipImbalance();
   testLocalOwnershipIdentitySummaryDetectsReplicationAndDuplicates();
+  testFluxRegisterPayloadRefusesNegativeAreaOnEmptySide();
   testGhostBufferPayloadShapeValidation();
   testMpiContextContractValidation();
   testDistributedExecutionTopologyCpuOnly();
