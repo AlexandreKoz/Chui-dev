@@ -1,3 +1,4 @@
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/io/snapshot_hdf5.hpp"
 
 #include <algorithm>
@@ -412,11 +413,17 @@ SnapshotValidationReport validateSnapshotSetHdf5(
         options.require_ids ||
         report.inspection.dialect == SnapshotDialect::kChuiNative ||
         report.inspection.schema_name.rfind("chui_science_snapshot_", 0U) == 0U);
+    core::MemoryReservation id_lease;  // outlives ids
     std::vector<std::uint64_t> ids;
     if (validate_ids) {
       const std::uint64_t id_bytes = checkedMul(expected_particles, sizeof(std::uint64_t), "global ID buffer");
       if (id_bytes > options.budget.max_validation_id_bytes) {
         throw std::length_error("snapshot validator: uniqueness proof exceeds max_validation_id_bytes");
+      }
+      if (options.memory_governor != nullptr) {
+        id_lease = options.memory_governor->reserve(
+            core::MemoryClass::kDiagnostic, id_bytes, "io.snapshot.validation_ids");
+        id_lease.commit();
       }
       ids.reserve(static_cast<std::size_t>(expected_particles));
     }
