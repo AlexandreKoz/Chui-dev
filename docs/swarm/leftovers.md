@@ -12,6 +12,10 @@ row 82 exceeds ..."), with the cause not found. It is not a leftover: #193 fixes
 review's one-rank probe on `01cb8f61`: it completes, with mixed and with uniform cell regimes, and with #193's two
 source files reverted the mixed case stops again with the same message.
 
+`A14` rows that its issued order file excludes or does not list (ID maps, row maps, radiation exchange and topology
+tables, controller callbacks, composition face records, the restart-set marker, the equilibrium closure's copy, the
+multiphase table) stay with `A14`. The order file for that remaining part is not written yet.
+
 ## Leftovers by order
 
 | Leftover | From | Order |
