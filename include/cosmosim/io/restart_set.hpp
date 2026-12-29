@@ -83,6 +83,12 @@ struct RestartSetReceipt {
 [[nodiscard]] std::optional<RestartSetDeclaration> parseRestartSetDeclaration(
     std::string_view derived_runtime_state);
 
+// Upper bound of the manifest metadata one rank holds while it commits a set
+// of member_count members whose longest member offer is max_offer_bytes:
+// gathered offers and their round buffer, the decoded manifest, the marker
+// text and the acceptance check's parse of it.
+[[nodiscard]] std::uint64_t restartSetMetadataBytes(std::uint32_t member_count, std::uint64_t max_offer_bytes);
+
 // Transactionally publishes the marker. Refuses an incomplete or inconsistent
 // manifest; does not check the member files (see verifyRestartSetMember).
 void writeRestartSetMarker(

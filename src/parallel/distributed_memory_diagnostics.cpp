@@ -100,20 +100,23 @@ ExactOwnershipPartitionReport validateExactGlobalOwnershipPartition(
     const MpiContext& mpi_context,
     std::span<const std::uint64_t> local_owned_particle_ids,
     std::span<const std::uint64_t> expected_local_reference_particle_ids,
-    core::MemoryGovernor* memory_governor) {
+    core::MemoryGovernor* memory_governor,
+    std::uint64_t workspace_bytes) {
+  if (workspace_bytes < k_exact_ownership_min_workspace_bytes ||
+      workspace_bytes > k_exact_ownership_validation_workspace_limit_bytes) {
+    throw std::invalid_argument("exact ownership validation workspace is outside its supported range");
+  }
   ExactOwnershipPartitionReport report;
   report.global_owned_count = mpi_context.allreduceSumUint64(
       static_cast<std::uint64_t>(local_owned_particle_ids.size()));
 
-  constexpr std::uint64_t k_workspace = k_exact_ownership_validation_workspace_limit_bytes;
-  constexpr std::uint64_t k_comparison_storage_bytes = 24ULL * 1024ULL * 1024ULL;
-  constexpr std::uint64_t k_send_stage_bytes = 15ULL * 1024ULL * 1024ULL;
-  constexpr std::uint64_t k_receive_stage_bytes = 15ULL * 1024ULL * 1024ULL;
-  constexpr std::uint64_t k_metadata_bytes = 2ULL * 1024ULL * 1024ULL;
-  constexpr std::uint64_t k_reserved_slack_bytes =
-      k_workspace - k_comparison_storage_bytes - k_send_stage_bytes -
-      k_receive_stage_bytes - k_metadata_bytes;
-  static_assert(k_reserved_slack_bytes == 8ULL * 1024ULL * 1024ULL);
+  // Fixed shares of the workspace; the remaining eighth is slack. At the default
+  // size: 24 MiB comparison, 15 MiB per stage, 2 MiB metadata.
+  const std::uint64_t k_workspace = workspace_bytes;
+  const std::uint64_t k_comparison_storage_bytes = k_workspace / 64ULL * 24ULL;
+  const std::uint64_t k_send_stage_bytes = k_workspace / 64ULL * 15ULL;
+  const std::uint64_t k_receive_stage_bytes = k_workspace / 64ULL * 15ULL;
+  const std::uint64_t k_metadata_bytes = k_workspace / 64ULL * 2ULL;
 
   core::MemoryReservation validation_reservation;
   std::exception_ptr local_admission_failure;

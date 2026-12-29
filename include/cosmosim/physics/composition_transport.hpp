@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "cosmosim/core/gas_composition_sidecar.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/hydro/hydro_core_solver.hpp"
 
 namespace cosmosim::core {
@@ -153,6 +154,22 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   // allocating: the exact capacity requiredRemoteDonorIds() reserves, so a
   // caller can admit that memory first.
   [[nodiscard]] std::size_t remoteDonorReferenceCount() const noexcept;
+  // A14: the same ids in a list that never holds more than
+  // min(references, 2 x remote_cell_count) entries. Face records repeat an id
+  // once per stage and subcycle, so the reference count is not bounded by the
+  // geometry; the distinct remote cells are. Throws if the records name more
+  // distinct ids than remote_cell_count.
+  [[nodiscard]] std::vector<std::uint64_t> requiredRemoteDonorIds(std::size_t remote_cell_count) const;
+  // Bytes of that list plus, per distinct donor, one request record of
+  // request_record_bytes and the retained remote rows (remoteCellBytes).
+  [[nodiscard]] static std::uint64_t remoteDonorListBytes(std::size_t references, std::size_t remote_cell_count,
+                                                          std::size_t lanes, std::size_t request_record_bytes);
+  // Admits remoteDonorListBytes() before any of it is allocated: refused
+  // (std::runtime_error) above limit_bytes, and reserved from the governor.
+  [[nodiscard]] core::MemoryReservation admitRemoteDonorList(std::size_t remote_cell_count, std::size_t lanes,
+                                                             std::size_t request_record_bytes,
+                                                             std::uint64_t limit_bytes,
+                                                             core::MemoryGovernor* governor) const;
   // Remote donor lane mass fractions (row-major, `lanes` per id, ids sorted
   // unique). Must cover every id returned by requiredRemoteDonorIds() whose
   // side is a donor; a missing donor fails closed in prepare.

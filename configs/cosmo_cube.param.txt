@@ -60,6 +60,17 @@ enable_star_formation = true
 star_formation_model = effective_multiphase_tng_like
 enable_feedback = true
 reionization_model = hm12
+# Cooling: equilibrium primordial network (order A16). Its rates are not yet
+# verified against their publications (docs/chemistry_rate_provenance.md).
+thermochemistry_backend = equilibrium_primordial
+thermochemistry_allow_unqualified_rates = true
+metal_species_mode = core_elements
+ism_regime_model = effective_or_resolved
+# FG20 table: fetch it with tools/chui_data/fetch_and_convert.sh chui_data
+# before running.
+uv_background_model = treecool_table
+uv_background_table_path = chui_data/fg20_treecool_eff_rescaled_heating_rates_068.dat
+uv_background_table_sha256 = 4bfc5d9bd6f0541addd01256ac20b5e6bc8a7aa5fc8849b9cbdf34cb0882b313
 
 [output]
 run_name = cosmo_cube_reference

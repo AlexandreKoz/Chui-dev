@@ -1,3 +1,5 @@
+#include "cosmosim/core/units.hpp"
+#include "cosmosim/core/constants.hpp"
 #include <cassert>
 #include <algorithm>
 #include <array>
@@ -291,6 +293,23 @@ void testGeneratedIsolatedIcSpeciesAndOwnership() {
          5);
   assert(result.state.species.count_by_species[static_cast<std::size_t>(cosmosim::core::ParticleSpecies::kGas)] == 3);
   assert(result.state.validateOwnershipInvariants());
+
+  // The three gas cells tile the box along x, so density times cell volume must
+  // give back each cell's mass, and P = (2/3) rho u must hold for gamma = 5/3.
+  const auto units = cosmosim::core::makeUnitSystem(
+      config.units.length_unit, config.units.mass_unit, config.units.velocity_unit);
+  double cell_volume_code = 1.0 / 3.0;
+  for (const double box_mpc : {config.cosmology.box_size_x_mpc_comoving, config.cosmology.box_size_y_mpc_comoving,
+                               config.cosmology.box_size_z_mpc_comoving}) {
+    cell_volume_code *= units.lengthSiToCode(box_mpc * cosmosim::core::constants::k_megaparsec_si);
+  }
+  for (std::size_t cell = 0; cell < 3U; ++cell) {
+    const double mass = result.state.cells.mass_code[cell];
+    const double density = result.state.gas_cells.density_code[cell];
+    assert(std::abs(density * cell_volume_code - mass) <= 1.0e-12 * mass);
+    const double pressure = (2.0 / 3.0) * density * result.state.gas_cells.internal_energy_code[cell];
+    assert(std::abs(result.state.gas_cells.pressure_code[cell] - pressure) <= 1.0e-12 * pressure);
+  }
 }
 
 void testGeneratedConverterDefaultAudit() {

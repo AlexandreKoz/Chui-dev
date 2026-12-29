@@ -36,6 +36,12 @@ agn_radiation_coupling = none
 # this deck has no AMR controller, so refinement requests are disabled here.
 agn_refinement_enabled = false
 agn_refinement_injection_cells = 8
+# Cooling: equilibrium primordial network (order A16). Its rates are not yet
+# verified against their publications (docs/chemistry_rate_provenance.md).
+thermochemistry_backend = equilibrium_primordial
+thermochemistry_allow_unqualified_rates = true
+metal_species_mode = core_elements
+uv_background_model = none
 
 [numerics]
 # Isolated/open gravity has no periodic assignment window (docs/configuration.md,

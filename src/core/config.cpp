@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iomanip>
 #include <initializer_list>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <set>
@@ -6480,6 +6481,15 @@ using internal::roundTripDoubleToString;
   }
 
   validateConfig(frozen.config);
+  if (frozen.config.physics.enable_cooling &&
+      frozen.config.physics.thermochemistry_backend == ThermochemistryBackendMode::kLegacyCooling) {
+    // A16 (owner's decision): the default stays, and using it is announced.
+    const std::string warning =
+        "physics.thermochemistry_backend=legacy_cooling is a one-line power law with a fixed heating term; "
+        "use equilibrium_primordial or a network backend for science runs";
+    frozen.provenance.deprecation_warnings.push_back(warning);
+    std::cerr << "warning: " << source_name << ": " << warning << '\n';
+  }
 
   std::vector<std::string> unknown;
   std::set<std::string> known_keys;

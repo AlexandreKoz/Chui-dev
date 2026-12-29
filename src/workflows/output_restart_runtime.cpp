@@ -37,6 +37,7 @@
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/io/snapshot_hdf5.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "workflows/internal/output_restart_runtime.hpp"
 #include "workflows/internal/output_verification.hpp"
 #include "workflows/internal/restart_set_commit.hpp"
 
@@ -669,6 +670,13 @@ bool maybeWriteOutputs(
     snapshot_policy.durable_publication = false;
     snapshot_policy.caller_managed_publication = collective_single_file;
 
+    // Each rank verifies only its own rows of a shared file, so a repeated ID
+    // between ranks is looked for here, before anything is written.
+    if (collective_single_file) {
+      requireUniqueSnapshotParticleIds(
+          state, services.mpi_context, services.memory_governor, "science snapshot refused");
+    }
+
     std::exception_ptr local_snapshot_write_failure;
     try {
       io::writeScienceSnapshotHdf5(
@@ -1290,6 +1298,55 @@ void validateRestartResumeTopologyOrThrow(
     const parallel::MpiContext& mpi_context) {
   validateRestartResumeTopologyOrThrowImpl(
       restart, config, frozen_config, mpi_context);
+}
+
+void requireUniqueSnapshotParticleIds(
+    const core::SimulationState& state,
+    const parallel::MpiContext& mpi_context,
+    core::MemoryGovernor* memory_governor,
+    std::string_view context) {
+  std::vector<std::uint64_t> ids;
+  core::MemoryReservation ids_reservation;
+  std::exception_ptr failure;
+  try {
+    const std::size_t capacity = state.cells.size() + state.particles.size();
+    if (memory_governor != nullptr && capacity != 0U) {
+      ids_reservation = memory_governor->reserve(
+          core::MemoryClass::kDiagnostic, capacity * sizeof(std::uint64_t),
+          "workflow.output.snapshot_particle_ids");
+      ids_reservation.commit();
+    }
+    ids.reserve(capacity);
+    ids.assign(state.gas_cells.gas_cell_id.begin(), state.gas_cells.gas_cell_id.end());
+    for (std::size_t row = 0; row < state.particles.size(); ++row) {
+      // A single-species rank keeps no species lane.
+      if (state.particleSpeciesTag(row) !=
+          static_cast<std::uint32_t>(core::ParticleSpecies::kGas)) {
+        ids.push_back(state.particle_sidecar.particle_id[row]);
+      }
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  mpi_context.rethrowCollectivePreparationFailure(failure, "snapshot ParticleIDs gathering");
+  // Sized to the IDs: a small run does not need the 64 MiB default, which a
+  // tight memory budget may refuse.
+  const std::uint64_t global_ids = mpi_context.allreduceSumUint64(static_cast<std::uint64_t>(ids.size()));
+  const std::uint64_t workspace_bytes = std::clamp<std::uint64_t>(
+      std::min<std::uint64_t>(global_ids, parallel::k_exact_ownership_validation_workspace_limit_bytes / 64U) * 64U,
+      // One thirty-second of the workspace holds the per-rank counters.
+      std::max<std::uint64_t>(
+          parallel::k_exact_ownership_min_workspace_bytes,
+          32U * (64U * static_cast<std::uint64_t>(mpi_context.worldSize()) + 4096U)),
+      parallel::k_exact_ownership_validation_workspace_limit_bytes);
+  const parallel::ExactOwnershipPartitionReport report =
+      parallel::validateExactGlobalOwnershipPartition(mpi_context, ids, ids, memory_governor, workspace_bytes);
+  if (report.duplicate_count != 0U) {
+    // The count is reduced over all ranks, so every rank throws here.
+    throw std::runtime_error(
+        std::string(context) + ": " + std::to_string(report.duplicate_count) +
+        " ParticleIDs are repeated between gas cells and particles");
+  }
 }
 
 bool writeRuntimeOutputs(
