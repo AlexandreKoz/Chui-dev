@@ -192,6 +192,52 @@ requirement yet, so none lacks fewer than one.
 | `BAR-M02` | proof | 4 | met | not shown | not shown | none | no | No load, communication or scaling measurement |
 | `BAR-V01` | code | 5 | part | not shown | not shown | part | no | Final decks and restart for all four modes are not all there |
 | `BAR-V02` | proof | 4 | met | not shown | not shown | part | no | Coupled controller compared with matched fixed runs; estimator scope |
+| `MHD-G01` | proof | 4 | met | not shown | not shown | part | no | Same analytic order at least 1.8 with zero field, and legacy-off regressions |
+| `MHD-G02` | proof | 4 | met | not shown | not shown | part | no | Open, reflective and nested AMR cases across ranks |
+| `MHD-G03` | proof | 4 | met | not shown | not shown | part | no | 1,000 accepted dynamic AMR and MPI intervals |
+| `MHD-G04` | proof | 4 | met | not shown | not shown | part | no | Total budgets with sources subtracted, to 1e-9 |
+| `MHD-G05` | proof | 4 | met | not shown | not shown | part | no | Floor energy and fallback fraction measured over the decks; B10 test 1 fails |
+| `MHD-G06` | proof | 4 | met | not shown | not shown | part | no | Evolved run compared over 1, 2 and 4 ranks and restart |
+| `MHD-G07` | proof | 4 | met | not shown | not shown | part | no | Ratio-2 cycles with real derefinement and failure before authority |
+| `MHD-G08` | proof | 4 | met | not shown | not shown | part | no | Evolved round trip through snapshot and restart |
+| `MHD-G09` | proof | 4 | met | not shown | not shown | part | no | Ceiling and zero arrays when off, over a whole run |
+| `MHD-I01` | proof | 4 | met | not shown | not shown | part | no | 32, 64 and 128 cells per wavelength, axial and oblique, order at least 1.8 |
+| `MHD-I02` | proof | 4 | met | not shown | not shown | none | no | Fast, slow and entropy eigenmode tests are not written |
+| `MHD-I03` | data | 4 | met | not shown | not shown | part | no | Independent high-resolution Brio-Wu reference |
+| `MHD-I04` | proof | 4 | met | not shown | not shown | none | no | Orszag-Tang energy, shape and spectra convergence |
+| `MHD-I05` | proof | 4 | met | not shown | not shown | part | no | Translating loop, out-of-plane field and Galilean error |
+| `MHD-I06` | proof | 4 | met | not shown | not shown | part | no | Rotor, blast and current sheet positivity and conservation |
+| `MHD-I07` | data | 4 | met | not shown | not shown | none | no | Dynamo comparison across resolutions and codes |
+| `MHD-I08` | proof | 4 | met | not shown | not shown | part | no | Shock and loop through real AMR and MPI boundaries |
+| `MHD-I09` | proof | 4 | met | not shown | not shown | part | no | Comoving invariance to 1e-12 and both scaling laws in one test |
+| `MHD-I10` | data | 4 | met | not shown | not shown | none | no | Independent reference for cosmological waves with gravity |
+| `MHD-N01` | proof | 4 | met | not shown | not shown | part | no | Ohmic decay within 1% at 128 with its order |
+| `MHD-N02` | proof | 4 | met | not shown | not shown | none | no | Ambipolar wave and C-shock tests are not written |
+| `MHD-N03` | proof | 4 | met | not shown | not shown | part | no | Whistler phase at 128, convergence and sign reversal |
+| `MHD-N04` | proof | 4 | met | not shown | not shown | part | no | Hall-only energy residual to 1e-9 |
+| `MHD-N05` | data | 4 | met | not shown | not shown | none | no | Real coefficient tables (B9 adds the reader) |
+| `MHD-N06` | proof | 4 | met | not shown | not shown | none | no | Variable-coefficient manufactured solution is not written |
+| `MHD-N07` | proof | 4 | met | not shown | not shown | part | no | RKL2 against explicit at matched accuracy |
+| `MHD-N08` | data | 4 | met | not shown | not shown | none | no | Independent comparator for magnetised collapse |
+| `MHD-MP01` | proof | 4 | met | not shown | not shown | none | no | Owned face and edge bytes not measured against geometry |
+| `MHD-MP04` | data | 4 | met | not shown | not shown | none | no | Needs a 48 GiB workstation; this machine has 16 GB |
+| `MHD-MP06` | proof | 4 | met | not shown | not shown | part | no | Real coarsening and shared node stress |
+| `MHD-MP07` | proof | 4 | met | not shown | not shown | none | no | No comparison with the pre-MHD baseline for memory and time |
+| `MHD-MP08` | proof | 4 | met | not shown | not shown | part | no | Staging measured on a real run with metadata |
+| `MHD-MP09` | proof | 4 | met | not shown | not shown | part | no | Full plateau probe at 16, 32 and 64 cubed |
+| `MHD-MP10` | data | 4 | met | not shown | not shown | none | no | No GPU here |
+| `MHD-MP11` | proof | 4 | met | not shown | not shown | none | no | No campaign enforces a finite hard limit |
+| `MHD-MP12` | proof | 4 | met | not shown | not shown | part | no | Process and node high water and untracked bytes reported |
+| `MHD-BP01` | data | 5 | no | not shown | not shown | part | no | Matched external reference run |
+| `MHD-BP02` | code | 5 | no | not shown | not shown | none | no | The benchmark reports it as not evaluated |
+| `MHD-BP03` | code | 5 | no | not shown | not shown | none | no | The benchmark reports it as not evaluated |
+| `MHD-BP04` | code | 5 | no | not shown | not shown | part | no | The benchmark has no AMR reflux path |
+| `MHD-BP05` | data | 5 | no | not shown | not shown | part | no | Matched external reference run |
+| `MHD-BP06` | code | 5 | no | not shown | not shown | none | no | The benchmark reports it as not evaluated |
+| `MHD-BP07` | code | 5 | no | not shown | not shown | none | no | The benchmark reports it as not evaluated; real tables also needed |
+| `MHD-BP08` | code | 5 | no | not shown | not shown | none | no | The benchmark reports it as not evaluated |
+| `MHD-BP09` | code | 5 | no | not shown | not shown | none | no | The benchmark reports it as not evaluated |
+| `MHD-BP10` | code | 5 | no | not shown | not shown | none | no | The benchmark is a memory model only, with no process memory reading |
 
 ## Closed by PR #169 (`2d3f359`)
 
