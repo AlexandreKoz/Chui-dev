@@ -54,6 +54,11 @@ class UvBackgroundTable {
   [[nodiscard]] UvBackgroundRates ratesAtRedshift(double redshift) const;
   [[nodiscard]] const UvBackgroundTableProvenance& provenance() const noexcept { return m_provenance; }
   [[nodiscard]] bool empty() const noexcept { return m_log10_one_plus_z.empty(); }
+  // Heap bytes the loaded table retains, for memory admission.
+  [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept {
+    return m_log10_one_plus_z.capacity() * sizeof(double) + m_rows.capacity() * sizeof(UvBackgroundRates) +
+        m_provenance.source_path.capacity() + m_provenance.sha256_hex.capacity();
+  }
 
  private:
   UvBackgroundTableProvenance m_provenance;

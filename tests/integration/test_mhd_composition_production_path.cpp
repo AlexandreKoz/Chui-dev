@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -488,6 +489,35 @@ void testEquilibriumPrimordialAdmitted(const TableSpec& table) {
   requireConservedAndConsistent(initial, run.state, frozen.config, true);
 }
 
+// B9, MHD-21B condition 3: the equilibrium closure's UV background data is
+// admitted before the mode is published, not held outside the governor.
+void testEquilibriumDataAdmitted(const TableSpec& table) {
+  const std::filesystem::path uv = std::filesystem::temp_directory_path() / "chui_b9_treecool.txt";
+  constexpr std::size_t k_rows = 4000U;
+  {
+    std::ofstream file(uv);
+    for (std::size_t i = 0; i < k_rows; ++i) {
+      file << 0.001 * static_cast<double>(i) << " 1e-13 1e-13 1e-15 1e-24 1e-24 1e-26\n";
+    }
+  }
+  const core::FrozenConfig frozen = makeConfig(Backend::kEquilibriumPrimordial, Provider::kTable, table.path,
+                                               table.eta_ref_cgs, {}, false, uv);
+  const cosmosim::parallel::MpiContext mpi;
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{});
+  const core::UnitSystem units{};
+  wi::MhdRuntimeBridge bridge(frozen.config, mpi, &governor, units);
+  const std::uint64_t before = governor.snapshot().committed_bytes;
+  bridge.setCompositionTransport(true);
+  const std::uint64_t held = governor.snapshot().committed_bytes - before;
+  // Seven doubles per row are retained.
+  std::printf("equilibrium closure: %llu B admitted for %zu UV rows\n", static_cast<unsigned long long>(held), k_rows);
+  CHUI_REQUIRE(held >= k_rows * 7U * sizeof(double));
+  CHUI_REQUIRE(governor.snapshot().reserved_bytes == 0U);
+  bridge.setCompositionTransport(false);
+  CHUI_REQUIRE(governor.snapshot().committed_bytes == before);
+  std::filesystem::remove(uv);
+}
+
 #endif
 
 }  // namespace
@@ -506,6 +536,7 @@ int main(int argc, char** argv) {
   if (mode.empty()) {
     // Code diffusivity ~1e-2 at T_ref: a measurable Ohmic change per interval.
     const TableSpec table = writeTable(core::UnitSystem{}, 1.0e-2);
+    testEquilibriumDataAdmitted(table);
     testEquilibriumPrimordialAdmitted(table);
     testTableLaneContact(table);
     testUniformFractionInvariance(table);

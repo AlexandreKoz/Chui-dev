@@ -113,10 +113,14 @@ inline std::string backendName(Backend backend) {
 
 inline core::FrozenConfig makeConfig(Backend backend, Provider provider, const std::filesystem::path& table,
                               double eta_constant_cgs, const std::string& extra = {},
-                              bool all_nonideal_terms = false) {
+                              bool all_nonideal_terms = false,
+                              const std::filesystem::path& uv_table = {}) {
   std::string text(k_base_config);
   text += "\n[physics]\nthermochemistry_backend = " + backendName(backend) +
-      "\nmetal_species_mode = core_elements\nenable_cooling = true\nuv_background_model = none\n";
+      "\nmetal_species_mode = core_elements\nenable_cooling = true\nuv_background_model = " +
+      (uv_table.empty() ? std::string("none") : "treecool_table\nuv_background_table_path = " + uv_table.string() +
+                                "\nuv_background_table_sha256 = " + ph::sha256FileHex(uv_table.string())) +
+      "\n";
   // Part-2 network backends require the explicit unqualified-rates opt-in
   // (config validation): this fixture is a numerical-coupling test, not a
   // chemistry qualification.
