@@ -204,7 +204,7 @@ exist yet.
 | `BAR-F02` | data | 4 | met | not shown | not shown | part | no | Chabrier-consistent multi-metallicity wind table; no budget counted twice and no invented event time |
 | `BAR-A03` | proof | 4 | met | not shown | not shown | part | no | Every indicator family, the mandatory refusal and unit consistency shown; error at fixed resources |
 | `BAR-T02` | code | 5 | part | not shown | not shown | part | no | Hierarchical steps for gas runs are not in the program (A12); accuracy against cost and stochastic-event separation |
-| `BAR-M02` | code | 4 | met | not shown | not shown | none | no | No OpenMP in hydro or physics kernels; scalar equivalence, work-aware balance and rank or node measurements |
+| `BAR-M02` | code | 4 | met | not shown | not shown | none | no | No OpenMP in hydro or physics kernels; scalar, SIMD, OpenMP and MPI equivalence; work-aware balance; rank or node load, communication and scaling measurements |
 | `BAR-V01` | code | 5 | part | not shown | not shown | part | no | Each of the four modes end to end on CPU with restart and MPI, with its own evidence (v10 section 6) |
 | `BAR-V02` | proof | 4 | met | not shown | not shown | part | no | Adaptive against fixed reference comparisons; local estimators not presented as global error; negative results reportable |
 | `MHD-G01` | proof | 4 | met | not shown | not shown | part | no | Same analytic order at least 1.8 with zero field, and legacy-off regressions |
