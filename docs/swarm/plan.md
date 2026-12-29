@@ -224,7 +224,7 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A21 | Neutrino particle follow-up: what A9 leaves open under `EXP-N04`, `N05-b` (`orders/a21.md`) | A | A9; A12 for hierarchical steps; after 3 January |
 | A22 | Neutrino phase sampling: `EXP-N02` (`orders/a22.md`) | A | A9; after 3 January |
 | C11 | Bright source into dense gas: the abort in the first-order transport step (`orders/c11.md`) | C | C5; no date |
-| C12 | Stellar and black hole spectral tables, `RBA-K14` (`orders/c12.md`) | C | C5, and the owner's choice of source; no date |
+| C12 | Stellar and black hole spectral tables, `RBA-K14` (`orders/c12.md`) | C | C5; no date |
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
 | D11 | Cosmic rays from AGN jets (the jet part of `EXP-CR05-a`); not issued | D | D3 |
 | D12 | Shock finder and shock injection (the shock part of `EXP-CR05-a`); not issued | D | D3 |

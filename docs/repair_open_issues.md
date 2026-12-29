@@ -15,8 +15,8 @@ order. The tolerance must not be loosened.
 
 Open items of each pull request, with the order that takes it: `docs/swarm/leftovers.md`. New orders, both without a
 date: **C11**, a bright source into dense gas aborts fail-closed in the first-order transport step; **C12**, no stellar
-or black hole spectral table (`RBA-K14`), whose source is the owner's choice and must agree with the most advanced
-literature available. The AMR reflux neighbour check moves to A23. Neutrino zoom runs with `transfer_ratio` or
+or black hole spectral table (`RBA-K14`); the owner chose BPASS for stars and the FG20 quasar spectrum for black holes,
+and the tables must agree with the most advanced literature available. The AMR reflux neighbour check moves to A23. Neutrino zoom runs with `transfer_ratio` or
 `linear_response` are admitted (#248); the CLASS 1% gate is `NOT_RUN` for lack of reference data. No source-complete
 claim is made.
 

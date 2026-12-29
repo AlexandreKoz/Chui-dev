@@ -92,7 +92,7 @@ placement.
 | The MHD communication budget counts a fixed label list; governor label-pool overflow is untested | #213 | B7 |
 | Recombination light and the representation term are not independently checked; a mismatch under the round-off floor is not detected | #181 | C11 (placed here by the register) |
 | Stellar and AGN sources are wired into ionizing runs but no `.param.txt` run with them is shown, and nothing is validated | #245 | C12 |
-| Stellar and AGN sources together with spectrum tables stay refused; no spectral table (`RBA-K14`). Data and choice of source | #218, #245 | C12 |
+| Stellar and AGN sources together with spectrum tables stay refused; no spectral table (`RBA-K14`). Data; source chosen by the owner on 29 December | #218, #245 | C12 |
 | Joint solve: no case with an empty rank; expansion with Compton cooling not shown | #218 review, #245 | C11 (placed here by the register) |
 | A bright source shining into dense gas aborts the run, fail-closed, in the first-order transport step (`radiation_transport.cpp`): about `n_H` 1e3 cm^-3 with 125 pc cells at full light speed, the default | #245 review | C11 |
 | A grey run without ionization on very opaque cells stops at `rt_c_fraction` 0.1 and 0.01, in the local solve; not investigated | #245 review | C11 (placed here by the register) |
