@@ -2151,6 +2151,12 @@ if(COSMOSIM_ENABLE_TESTS)
           LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
       endforeach()
     endforeach()
+    # Reusable lifecycle test (docs/lifecycle_test.md).
+    if(COSMOSIM_ENABLE_HDF5)
+      include(tests/support/lifecycle_test.cmake)
+      chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
+      chui_add_lifecycle_break_tests(lifecycle_amr_gas)
+    endif()
     # A15: one ParticleIDs set across ranks, at snapshot write and at resume.
     add_executable(test_integration_snapshot_identity_mpi tests/integration/test_snapshot_identity_mpi.cpp)
     target_link_libraries(test_integration_snapshot_identity_mpi PRIVATE cosmosim_all)
