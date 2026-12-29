@@ -47,7 +47,7 @@ Conditions lacking, over all 178 requirements:
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 2 | 1 | 7 | 75 | 93 |
+| 0 | 0 | 3 | 3 | 78 | 94 |
 
 ## Order delivery
 
@@ -108,7 +108,10 @@ means there is evidence. Anything else is **not met**, and the cell says why. "n
 or review shows it. "part" means the test or the review covers only part of the requirement; each review accepted its
 pull request, not the whole requirement. Tests up to #249 passed in the full run at
 `8564f3e7` (575 of 575). Tests added or changed by #212, #251, #253 and #255 are **pending** a later run. "pending"
-counts as not met, and so does a row marked "part". **Lacks** counts the conditions not met. Requirements no
+counts as not met, and so does a row marked "part". **Condition 3 and shared memory (owner, 29 December 2026):** the particle, gas and
+initial-condition memory every run shares is not admitted, so condition 3 is not met for any requirement until it is
+(order A24). **Restart (owner, 29 December 2026):** restart conditions are checked through a resume option
+of the `chui` command. It does not exist yet, so no lifecycle that includes restart is met. **Lacks** counts the conditions not met. Requirements no
 merged pull request worked on are in the next table.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete | Lacks |
@@ -124,21 +127,21 @@ merged pull request worked on are in the next table.
 | `BAR-A04` | met | whole row not shown | not shown | part | part | `integration_amr_predictive_empty_rank_mpi_np4` | #201 | no | 4 |
 | `BAR-G01` | met | particle copies stale inside a step | not shown | part | part | `integration_gas_particle_mirror_mpi_np4`, `unit_pm_solver`, `integration_dmo_first_step_gravity_limit_mpi_np4`, `validation_dmo_plane_wave_linear_growth` | #195, #202, #223, #239, #243 | no | 4 |
 | `BAR-T01` | partial | stale_within_cadence retry refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_hydro_mpi_np4` | #187, #202 | no | 5 |
-| `MHD-C20-01` | met | met | commit protocol metadata reserved; the restart writer does not reserve | met | met | `integration_mhd_output_set_mpi_np4` | #171 | no | 1 |
-| `MHD-C20-02` | met | met | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no | 1 |
+| `MHD-C20-01` | met | part: `chui` has no resume option yet, so restart is not shown | commit protocol metadata reserved; the restart writer does not reserve | met | met | `integration_mhd_output_set_mpi_np4` | #171 | no | 2 |
+| `MHD-C20-02` | met | part: `chui` has no resume option yet, so restart is not shown | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no | 2 |
 | `MHD-C20-03` | partial | whole row not shown (retry limits) | not shown | part | part | `integration_amr_regrid_kick_mhd_mpi_np4` | #177, #187 | no | 5 |
 | `MHD-C20-04` | met | readback on refined grids not shown | restart manifest reserved; snapshot set marker and validator ID list are not | met | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247 | no | 2 |
-| `MHD-21A` | partial | retry and restart over tiled composition not shown in the PR; open-boundary admission untested | met | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208 | no | 3 |
+| `MHD-21A` | partial | retry and restart over tiled composition not shown in the PR; open-boundary admission untested | part: own buffers admitted; shared state and initial conditions are not | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208 | no | 4 |
 | `MHD-F1` | partial | mixed refine/coarsen untested | not shown | pending | part | `unit_mhd_composite_prolongation` | #191, #200, #212 | no | 5 |
 | `MHD-F2` | met | coarse-fine EMF authority open | not shown | part | part | `unit_mhd_tiled_edge_consistency` | #189 | no | 4 |
 | `MHD-F3` | met | gravity and cooling work terms open | not shown | part | part | `unit_mhd_boundary_energy_budget`, `unit_mhd_expanding_energy_budget` | #189, #192 | no | 4 |
 | `MHD-F8` | partial | stale_within_cadence refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_mhd_mpi_np4`, `integration_mhd_composition_chemistry_hybrid_mpi_np4` | #187, #222 | no | 5 |
-| `MHD-MP02` | met | open-boundary 16^3 non-ideal untested | met | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208 | no | 3 |
+| `MHD-MP02` | met | open-boundary 16^3 non-ideal untested | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208 | no | 4 |
 | `MHD-MP03` | met | label overflow and long regrid run untested | counted labels only | part | part | `integration_global_step_gas_retry_mhd_mpi_np4` | #213 | no | 4 |
-| `MHD-MP05` | met | not measured beyond the tiled cases | met | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no | 3 |
-| `RBA-K02` | met | fresh radiation state moved before the vote | met | part | part | `unit_source_transaction` | #175, #181, #214 | no | 3 |
+| `MHD-MP05` | met | not measured beyond the tiled cases | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no | 4 |
+| `RBA-K02` | met | fresh radiation state moved before the vote | part: own buffers admitted; shared state and initial conditions are not | part | part | `unit_source_transaction` | #175, #181, #214 | no | 4 |
 | `RBA-K04` | met | no checkpoint round trip of a populated vector-disk block | not shown | part | part | `integration_bh_engine_interval` | #174 | no | 4 |
-| `RBA-K05` | met | retry injection and HDF5 restart shown; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no | 3 |
+| `RBA-K05` | met | retry injection shown; HDF5 restart shown only by the test route, not through `chui`; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no | 3 |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no | 4 |
 | `RBA-K07` | met | tidal context not evaluated | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #174, #220 | no | 4 |
 | `RBA-K08` | met | whole row not shown | part: AGN and black-hole support exchange not reserved | part | part | `unit_rt_bh_agn_pass02` | #214 | no | 4 |
@@ -156,7 +159,7 @@ merged pull request worked on are in the next table.
 | `EXP-S01` | met | consumer proof for cosmic rays missing | not shown | pending | part | `unit_thermochemistry_backends` | #172, #179 | no | 4 |
 | `EXP-S02` | partial | CMB data and constants missing | not shown | part | part | `unit_spectral_data` | #172, #179 | no | 5 |
 | `EXP-S03-a` | met | MPI and output shown; restart and AMR output not shown | collision table reserved; other buffers not audited | met | part | `integration_distributed_rays_mpi_np4` | #173, #183, #190 | no | 3 |
-| `EXP-S03-b` | hierarchical steps refused | MHD with AMR regrid not run through the workflow | met | part | part | `integration_lightcone_mpi_np4` | #216, #231, #236 | no | 4 |
+| `EXP-S03-b` | hierarchical steps refused | MHD with AMR regrid not run through the workflow | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_lightcone_mpi_np4` | #216, #231, #236 | no | 5 |
 | `EXP-N01` | met | CLASS comparison not run | not shown | no test added by a merged PR | part | `unit_cosmological_background` (not changed by #172) | #172 | no | 4 |
 | `EXP-N02` | partial | phase sampling open | not shown | part | part | `unit_spectral_data` | #172 | no | 5 |
 | `EXP-N03` | met | no registered end-to-end or multi-rank zoom test; refined MHD on one rank; CLASS gate not run | not shown | part | part | `unit_neutrino_methods`, `integration_reference_workflow_distributed_treepm_mpi_two_rank`, `unit_neutrino_methods_mhd_amr` | #221, #248 | no | 4 |
@@ -186,8 +189,8 @@ registered tests at `3bbe39e8`. **Needs** is the first thing in the way:
 **Lacks** counts the conditions that are not met, out of five. `part` counts as not met. `not shown` means no
 registered test or review was found that shows it, not that it was tried and failed. No row has a review of the whole
 requirement yet, so none lacks fewer than one. No row names its test, so a `part` in the test column cannot be
-checked from this table. Restart cells here and above wait on an open choice of the owner: nothing outside the tests can
-resume a run from a checkpoint today.
+checked from this table. Restart is checked through a resume option of `chui` (owner, 29 December 2026), which does not
+exist yet.
 
 | ID | Needs | Lacks | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | What is missing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
