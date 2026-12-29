@@ -40,6 +40,9 @@ Readback compares the state with what the snapshot reader loads. The composition
 
 Counts, IDs and digests are always exact.
 
+Two things are not covered. Regrid conservation does not check magnetic flux, magnetic energy or radiation, so a case
+that holds them must check them in `check`. Readback does not compare HDF5 attributes.
+
 ## Leaving something out
 
 Every one of these needs a reason, and the log prints it at the start and again before `PASS`:
