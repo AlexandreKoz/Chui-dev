@@ -1,5 +1,6 @@
 #include "cosmosim/io/ic_reader.hpp"
 #include "io/internal/ic_file_set_common.hpp"
+#include "io/internal/ic_memory_admission.hpp"
 
 #include <algorithm>
 #include <array>
@@ -762,16 +763,39 @@ void appendTracerRecord(
 
 }  // namespace
 
+// Upper bound per gas cell for the identity records, their two hash indexes and
+// the temporary maps built beside them.
+constexpr std::uint64_t k_ic_identity_bytes_per_cell = 320U;
+
 void appendRecords(
     core::SimulationState& state,
     const std::vector<ParticleRecord>& records,
-    std::uint32_t owner_rank) {
+    std::uint32_t owner_rank,
+    core::MemoryGovernor* governor,
+    std::size_t expected_particles,
+    std::size_t expected_gas) {
   const std::size_t old_particles = state.particles.size();
   const std::size_t old_gas = state.cells.size();
   const std::size_t old_stars = state.star_particles.size();
   const std::size_t old_black_holes = state.black_holes.size();
   const std::size_t old_tracers = state.tracers.size();
   const AppendSpeciesCounts counts = countAppendSpecies(records);
+
+  if (governor != nullptr) {
+    const bool contrast = !state.particle_sidecar.neutrino_density_contrast.empty() ||
+        std::any_of(records.begin(), records.end(), [](const ParticleRecord& record) {
+          return record.neutrino_density_contrast != 0.0;
+        });
+    admitIcStateCapacity(
+        state, *governor,
+        IcStateTargets{.particles = old_particles + records.size(),
+                       .gas = old_gas + counts.gas,
+                       .stars = old_stars + counts.stars,
+                       .black_holes = old_black_holes + counts.black_holes,
+                       .tracers = old_tracers + counts.tracers,
+                       .neutrino_contrast = contrast},
+        IcStateTargets{.particles = expected_particles, .gas = expected_gas});
+  }
 
   state.resizeParticles(old_particles + records.size());
   state.resizeCells(old_gas + counts.gas);
@@ -842,10 +866,34 @@ void appendRecords(
 void finalizeImportedState(
     core::SimulationState& state,
     const IcManifest& manifest,
-    const core::SimulationConfig& config) {
+    const core::SimulationConfig& config,
+    core::MemoryGovernor* governor) {
   state.metadata.run_name = config.output.run_name;
   state.metadata.scale_factor = manifest.scale_factor;
-  if (config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF) {
+  const bool delta_f = config.extended.neutrinos.method == core::NeutrinoMethodConfig::kDeltaF;
+  // The species index, gas identity map, tracer host map and the validation
+  // workspace are reserved together, then the retained part moves to the
+  // baseline.
+  core::MemoryReservation derived;
+  std::uint64_t owned_before = 0U;
+  if (governor != nullptr) {
+    if (delta_f) {
+      admitIcStateCapacity(state, *governor,
+          IcStateTargets{.particles = state.particles.size(), .neutrino_contrast = true}, {});
+    }
+    owned_before = icStateOwnedBytes(state);
+    const std::uint64_t particles = state.particles.size();
+    const std::uint64_t gas = state.cells.size();
+    derived = reserveIcMemory(governor,
+        core::checkedMemoryBytesAdd(
+            core::checkedMemoryBytesMultiply(particles, 2U * sizeof(std::uint32_t), "IC species index"),
+            core::checkedMemoryBytesAdd(
+                core::checkedMemoryBytesMultiply(gas, k_ic_identity_bytes_per_cell, "IC gas identity"),
+                icIdWorkspaceBytes(state), "IC derived structures"),
+            "IC derived structures"),
+        "io.ic.derived_structures");
+  }
+  if (delta_f) {
     state.particle_sidecar.neutrino_density_contrast.resize(state.particles.size(), 0.0);
   }
   state.species.count_by_species = {};
@@ -856,6 +904,13 @@ void finalizeImportedState(
           "IC import produced an out-of-range species tag");
     }
     ++state.species.count_by_species[species_tag];
+  }
+  if (governor != nullptr) {
+    for (std::size_t tag = 0U; tag < state.species.count_by_species.size(); ++tag) {
+      state.particle_species_index.global_index_by_species[tag].reserve(
+          static_cast<std::size_t>(state.species.count_by_species[tag]));
+    }
+    state.particle_species_index.local_index_by_global.reserve(state.particles.size());
   }
   state.rebuildSpeciesIndex();
   if (state.cells.size() > 0U) {
@@ -892,6 +947,11 @@ void finalizeImportedState(
   if (!state.validateOwnershipInvariants()) {
     throw std::runtime_error(
         "IC import produced invalid species/sidecar/ownership invariants");
+  }
+  if (governor != nullptr && derived.valid()) {
+    derived.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(
+        governor->snapshot().baseline_owned_bytes, icStateOwnedBytes(state) - owned_before,
+        "IC derived structures baseline"));
   }
 }
 

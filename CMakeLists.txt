@@ -2840,6 +2840,18 @@ if(COSMOSIM_ENABLE_TESTS)
       endforeach()
     endif()
 
+    add_executable(test_integration_ic_memory_admission_mpi
+      tests/integration/test_ic_memory_admission_mpi.cpp)
+    target_link_libraries(test_integration_ic_memory_admission_mpi PRIVATE cosmosim_all)
+    target_compile_options(test_integration_ic_memory_admission_mpi PRIVATE -UNDEBUG)
+    foreach(rank_count IN ITEMS 1 2 4)
+      add_test(NAME integration_ic_memory_admission_mpi_np${rank_count}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${rank_count} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_ic_memory_admission_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_ic_memory_admission_mpi_np${rank_count}
+        PROPERTIES PROCESSORS ${rank_count} TIMEOUT 90 LABELS "mpi;hdf5;distributed;ic;memory")
+    endforeach()
+
     add_executable(test_integration_distributed_ic_reader_mpi
       tests/integration/test_distributed_ic_reader_mpi.cpp)
     target_link_libraries(test_integration_distributed_ic_reader_mpi PRIVATE cosmosim_all)

@@ -115,11 +115,15 @@ void validateRecordScientificState(
 void appendRecords(
     core::SimulationState& state,
     const std::vector<ParticleRecord>& records,
-    std::uint32_t owner_rank);
+    std::uint32_t owner_rank,
+    core::MemoryGovernor* governor = nullptr,
+    std::size_t expected_particles = 0U,
+    std::size_t expected_gas = 0U);
 void finalizeImportedState(
     core::SimulationState& state,
     const IcManifest& manifest,
-    const core::SimulationConfig& config);
+    const core::SimulationConfig& config,
+    core::MemoryGovernor* governor = nullptr);
 [[nodiscard]] double convertedBoxSizeCode(
     const IcManifest& manifest,
     const core::SimulationConfig& config);
