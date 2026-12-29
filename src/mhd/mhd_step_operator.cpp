@@ -369,9 +369,12 @@ bool mhdApplyDualEnergyCell(double rho, double kinetic, double magnetic, double 
                             double neighbourhood_energy, double gamma,
                             const MhdDualEnergyThresholds& thresholds, double volume,
                             double& total_energy, double& entropy_density,
-                            MhdDualEnergyLedger& ledger) noexcept {
+                            MhdDualEnergyLedger& ledger, bool compressing) noexcept {
   const double from_total = total_energy_before - kinetic - magnetic;
-  if (mhdUsesTotalEnergy(from_total, total_energy_before, neighbourhood_energy, thresholds)) {
+  const bool shock_heat = compressing && from_total > 0.0 &&
+      from_total > entropy_density * std::pow(rho, gamma - 1.0) / (gamma - 1.0);
+  if (shock_heat ||
+      mhdUsesTotalEnergy(from_total, total_energy_before, neighbourhood_energy, thresholds)) {
     total_energy = total_energy_before;
     entropy_density = mhdEntropyDensityFromThermal(rho, from_total, gamma);
     return true;

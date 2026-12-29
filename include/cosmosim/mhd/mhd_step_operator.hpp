@@ -162,7 +162,8 @@ struct MhdDualEnergyLedger {
                                       const MhdDualEnergyThresholds& thresholds) noexcept;
 // rho s, s = p / rho^gamma, for a thermal energy density p / (gamma - 1).
 [[nodiscard]] double mhdEntropyDensityFromThermal(double rho, double thermal, double gamma) noexcept;
-// Selection for one cell after a stage. Either resets rho s from E (E kept), or
+// Selection for one cell after a stage. A compressing cell also keeps E when its
+// thermal energy is above the tracer's (shock heat). Either resets rho s from E, or
 // rebuilds E from rho s and books the difference times `volume`. Returns false,
 // leaving both untouched, when the entropy energy is not finite and positive.
 [[nodiscard]] bool mhdApplyDualEnergyCell(double rho, double kinetic, double magnetic,
@@ -170,7 +171,8 @@ struct MhdDualEnergyLedger {
                                           double gamma, const MhdDualEnergyThresholds& thresholds,
                                           double volume, double& total_energy,
                                           double& entropy_density,
-                                          MhdDualEnergyLedger& ledger) noexcept;
+                                          MhdDualEnergyLedger& ledger,
+                                          bool compressing = false) noexcept;
 
 struct MhdStageCounters {
   std::uint64_t faces_solved = 0U;

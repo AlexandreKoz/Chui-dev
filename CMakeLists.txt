@@ -1772,6 +1772,8 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_mhd_dual_energy PRIVATE cosmosim_mhd cosmosim_hydro)
   add_test(NAME unit_mhd_dual_energy COMMAND test_unit_mhd_dual_energy)
   set_tests_properties(unit_mhd_dual_energy PROPERTIES LABELS "mhd;unit")
+  add_test(NAME unit_mhd_dual_energy_shock COMMAND test_unit_mhd_dual_energy shock)
+  set_tests_properties(unit_mhd_dual_energy_shock PROPERTIES LABELS "mhd;unit")
 
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
   target_link_libraries(test_unit_mhd_uct_face_consistency PRIVATE cosmosim_mhd)

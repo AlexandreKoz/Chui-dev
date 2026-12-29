@@ -64,6 +64,20 @@ void testSelectionRule() {
   double e = kinetic - 1.0;
   CHUI_REQUIRE(!mhdApplyDualEnergyCell(rho, kinetic, 0.0, e, e, k_gamma, {k_eta, k_eta2}, 0.25, e,
                                        negative, ledger));
+
+  // Compressing faster than sound: E is kept below the thresholds when its
+  // thermal energy is above the tracer's, and only then.
+  rho_s = mhdEntropyDensityFromThermal(rho, thermal_entropy, k_gamma);
+  energy = kinetic + magnetic + 0.5;  // below eta E
+  CHUI_REQUIRE(mhdApplyDualEnergyCell(rho, kinetic, magnetic, energy, 200.0, k_gamma,
+                                      {k_eta, k_eta2}, 0.25, energy, rho_s, ledger, true));
+  CHUI_REQUIRE(energy == kinetic + magnetic + 0.5);
+  CHUI_REQUIRE(std::abs(rho_s - mhdEntropyDensityFromThermal(rho, 0.5, k_gamma)) < 1e-12);
+  rho_s = mhdEntropyDensityFromThermal(rho, thermal_entropy, k_gamma);
+  energy = kinetic + magnetic + 0.5 * thermal_entropy;  // below the tracer
+  CHUI_REQUIRE(mhdApplyDualEnergyCell(rho, kinetic, magnetic, energy, 200.0, k_gamma,
+                                      {k_eta, k_eta2}, 0.25, energy, rho_s, ledger, true));
+  CHUI_REQUIRE(std::abs(energy - (kinetic + magnetic + thermal_entropy)) < 1e-12);
 }
 
 // E_max over the cell and its face neighbours, from the states before selection.
@@ -90,10 +104,25 @@ bool applyPeriodicSelection(const MhdPatchGeometry& g, const MhdFaceFluxView& fa
                                       gas.momentumZ()[c] * gas.momentumZ()[c]) / rho;
         const std::array<double, 3> b = MhdStepOperator::cellFieldFromFaces(g, faces.phi_x, faces.phi_y, faces.phi_z, i, j, k);
         const double magnetic = 0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+        const std::array<std::span<const double>, 3> momentum{
+            std::as_const(gas).momentumX(), std::as_const(gas).momentumY(),
+            std::as_const(gas).momentumZ()};
+        double closing = 0.0;
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          for (const std::size_t step : {std::size_t{1}, n[axis] - 1U}) {
+            std::array<std::size_t, 3> at{i, j, k};
+            at[axis] = (at[axis] + step) % n[axis];
+            const std::size_t other = g.cellIndex(at[0], at[1], at[2]);
+            closing += (step == 1U ? -0.5 : 0.5) * momentum[axis][other] / gas.rho()[other];
+          }
+        }
+        const bool compressing = closing > 0.0 &&
+            closing * closing > k_gamma * gas.entropy()[c] * std::pow(rho, k_gamma - 2.0);
         ok = mhdApplyDualEnergyCell(rho, kinetic, magnetic, before[c], e_max, k_gamma,
                                     {},
                                     g.dx_comoving * g.dy_comoving * g.dz_comoving,
-                                    gas.totalEnergy()[c], gas.entropy()[c], ledger) && ok;
+                                    gas.totalEnergy()[c], gas.entropy()[c], ledger,
+                                    compressing) && ok;
       }
     }
   }
@@ -237,9 +266,11 @@ struct LevelRun {
 // The cold flow of testColdAdvection on the level stepper, with a weak uniform
 // field, carried diagonally so it crosses x, y and z patch faces.
 LevelRun coldLevel(bool dual_energy, std::array<std::int64_t, 3> patch_cells,
-                   std::uint32_t tile_cells = 0U) {
-  constexpr std::array<std::int64_t, 3> cells{16, 8, 8};
-  constexpr std::array<double, 3> spacing{1.0 / 16.0, 1.0 / 8.0, 1.0 / 8.0};
+                   std::uint32_t tile_cells = 0U,
+                   std::array<std::int64_t, 3> cells = {16, 8, 8}) {
+  const std::array<double, 3> spacing{1.0 / static_cast<double>(cells[0]),
+                                      1.0 / static_cast<double>(cells[1]),
+                                      1.0 / static_cast<double>(cells[2])};
   constexpr double pressure = 6.0e-7;
   constexpr std::array<double, 3> field{6.0e-4, 8.0e-4, 0.0};
   const auto profile = [](const std::array<double, 3>& x) {
@@ -266,7 +297,8 @@ LevelRun coldLevel(bool dual_energy, std::array<std::int64_t, 3> patch_cells,
   MhdLevelStepper stepper = level.makeStepper(policy, config);
   LevelRun run{};
   const double dt = 0.15 * spacing[0];
-  for (int step = 0; step < 16; ++step) {
+  const int step_count = static_cast<int>(cells[0]);  // to t = 0.15
+  for (int step = 0; step < step_count; ++step) {
     try {
       const MhdLevelAdvanceResult result =
           stepper.advance(cosmosim::mhd::test::isolatedInterval(step * dt, dt), {});
@@ -542,7 +574,7 @@ Streams samplePostShock(double bulk, Pressure pressure) {
   return out;
 }
 
-Streams mhdStreams(double bulk, bool dual) {
+Streams mhdStreams(double bulk, bool dual, double step_factor = 0.3) {
   const auto profile = [bulk](const std::array<double, 3>& x) {
     cosmosim::mhd::test::GasPrimitive w{};
     w.velocity = {streamVelocity(static_cast<std::size_t>(x[0]), bulk), 0.0, 0.0};
@@ -561,7 +593,7 @@ Streams mhdStreams(double bulk, bool dual) {
     config.dual_energy = MhdDualEnergyThresholds{};
   }
   MhdLevelStepper stepper = level.makeStepper(policy, config);
-  const double dt = 0.3 / (std::abs(bulk) + 2.5);
+  const double dt = step_factor / (std::abs(bulk) + 2.5);
   const int steps = static_cast<int>(std::ceil(k_stream_time / dt));
   const double exact_dt = k_stream_time / steps;
   try {
@@ -662,6 +694,21 @@ Streams hydroStreams(double bulk, bool dual, double eta = MhdDualEnergyThreshold
   });
 }
 
+// Shock heat must not depend on the time step: real runs take steps far below the
+// MHD limit when gravity or expansion sets them. entropy_v1 currently fails this
+// (p/exact 0.00 at the smallest step); the mode off passes it.
+void testShockHeatAtSmallSteps() {
+  for (const double step_factor : {0.3, 0.1, 0.03}) {
+    const Streams off = mhdStreams(10.0, false, step_factor);
+    const Streams on = mhdStreams(10.0, true, step_factor);
+    std::printf("shock heat U=10 step %g p/exact: off %.4f, entropy_v1 %.4f\n", step_factor,
+                off.heat, on.heat);
+    std::fflush(stdout);
+    CHUI_REQUIRE(!off.refused && std::abs(off.heat - 1.0) < 0.05);
+    CHUI_REQUIRE(!on.refused && std::abs(on.heat - 1.0) < 0.05);
+  }
+}
+
 void testStreamsAgainstExactAndHydro() {
   const double exact = exactPostShockPressure();
   std::printf("streams: exact post-shock p %.6f\n", exact);
@@ -746,7 +793,94 @@ void testLowBetaDissipationLoss(double pressure) {
 
 }  // namespace
 
+// A cold smooth flow that compresses and forms no shock before the end time: the
+// gas stays isentropic, so any pressure above p0 (rho / rho0)^gamma is false
+// heating. u = sin(2 pi x), ended at half the time of the first caustic.
+void measureColdCompression() {
+  constexpr double p0 = 1.0e-6;
+  const double end_time = 0.25 / std::numbers::pi;
+  for (const std::size_t n : {32U, 64U, 128U}) {
+    for (const bool dual : {false, true}) {
+      const auto profile = [](const std::array<double, 3>& x) {
+        cosmosim::mhd::test::GasPrimitive w{};
+        w.velocity = {std::sin(2.0 * std::numbers::pi * x[0]), 0.0, 0.0};
+        w.pressure = p0;
+        return w;
+      };
+      cosmosim::mhd::test::TestLevel level({static_cast<std::int64_t>(n), 4, 4},
+                                           {static_cast<std::int64_t>(n), 4, 4},
+                                           {1.0 / static_cast<double>(n), 0.25, 0.25},
+                                           cosmosim::mhd::test::periodicDomain());
+      level.initialize(profile, {0.0, 0.0, 0.0},
+                       [](MhdAxis, std::array<double, 3>, double) { return 0.0; }, 1.0, k_gamma);
+      MhdNumericsPolicy policy{};
+      policy.gamma_adiabatic = k_gamma;
+      MhdLevelStepperConfig config{};
+      if (dual) {
+        level.enableEntropy(profile, k_gamma);
+        config.dual_energy = MhdDualEnergyThresholds{};
+      }
+      MhdLevelStepper stepper = level.makeStepper(policy, config);
+      const int steps = static_cast<int>(std::ceil(end_time * static_cast<double>(n) / 0.15));
+      const double dt = end_time / steps;
+      bool refused = false;
+      try {
+        for (int step = 0; step < steps; ++step) {
+          if (!stepper.advance(cosmosim::mhd::test::isolatedInterval(step * dt, dt), {}).accepted) {
+            refused = true;
+            break;
+          }
+        }
+      } catch (const MhdError&) {
+        refused = true;
+      }
+      double worst = 0.0;
+      double mean = 0.0;
+      if (!refused) {
+        const MhdGasStateSoa& gas = level.gas(0);
+        const MhdPatchGeometry& g = level.binding(0).geometry;
+        for (std::size_t i = 0; i < n; ++i) {
+          const std::size_t c = g.cellIndex(i, 0, 0);
+          const double rho = gas.rho()[c];
+          const double p = dual ? gas.entropy()[c] * std::pow(rho, k_gamma - 1.0)
+                                : (k_gamma - 1.0) * (gas.totalEnergy()[c] -
+                                      0.5 * gas.momentumX()[c] * gas.momentumX()[c] / rho);
+          const double error = p / (p0 * std::pow(rho, k_gamma)) - 1.0;
+          worst = std::max(worst, std::abs(error));
+          mean += error / static_cast<double>(n);
+        }
+      }
+      std::printf("cold compression N=%zu %s: refused=%d worst=%.3e mean=%.3e\n", n,
+                  dual ? "entropy_v1" : "off", refused ? 1 : 0, worst, mean);
+      std::fflush(stdout);
+    }
+  }
+}
+
+void measureColdCubic() {
+  for (const std::int64_t n : {8, 12, 16, 24}) {
+    const std::array<std::int64_t, 3> cells{n, n, n};
+    const LevelRun on = coldLevel(true, cells, 0U, cells);
+    std::printf("level cold cubic N=%lld: refused=%d err=%.3e\n", static_cast<long long>(n),
+                on.refused ? 1 : 0, on.worst_pressure_error);
+    std::fflush(stdout);
+  }
+}
+
 int main(int argc, char** argv) {
+  if (argc > 1 && std::string_view(argv[1]) == "streams") {
+    testStreamsAgainstExactAndHydro();
+    return 0;
+  }
+  if (argc > 1 && std::string_view(argv[1]) == "cold") {
+    measureColdCompression();
+    measureColdCubic();
+    return 0;
+  }
+  if (argc > 1 && std::string_view(argv[1]) == "shock") {
+    testShockHeatAtSmallSteps();
+    return 0;
+  }
   testSelectionRule();
   testColdAdvection();
   testExpansionFactor();
