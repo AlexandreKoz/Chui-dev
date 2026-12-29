@@ -123,8 +123,8 @@ void testMonotonicity() {
   std::vector<double> a = e;
   std::vector<double> b = e;
   for (int s = 0; s < 20; ++s) cr::diffuseExplicit(grid, a, m.view(), model, dt, ledger);
-  const std::int32_t stages = cr::diffuseRkl2(grid, b, m.view(), model, 20.0 * dt, 0.4, ledger);
-  CHUI_REQUIRE(stages >= 2);
+  const cr::CrRkl2Report report = cr::diffuseRkl2(grid, b, m.view(), model, 20.0 * dt, 0.4, ledger);
+  CHUI_REQUIRE(report.stages >= 2);
   double diff = 0.0;
   double norm = 0.0;
   for (std::size_t c = 0; c < a.size(); ++c) {
@@ -133,6 +133,46 @@ void testMonotonicity() {
   }
   CHUI_REQUIRE(std::sqrt(diff / norm) < 1.0e-3);
   CHUI_REQUIRE(closeRel(sum(b), sum(a), 1.0e-12));
+}
+
+// A hot cell on an empty background with an oblique field drives one large RKL2
+// super-step negative. The step is then retried in halves; nothing is clipped,
+// energy is conserved, and the accept decision is the one all ranks agree on.
+void testRkl2Positivity() {
+  cr::CrGrid grid;
+  grid.n = {32, 32, 1};
+  grid.dx = {1.0 / 32.0, 1.0 / 32.0, 1.0};
+  Medium m(grid.cells());
+  for (std::size_t c = 0; c < grid.cells(); ++c) {
+    m.bx[c] = std::cos(0.5236);
+    m.by[c] = std::sin(0.5236);
+  }
+  cr::CrDiffusionModel model;
+  model.kappa_parallel = 1.0;
+  const double dt_explicit = cr::diffusionExplicitTimestep(grid, model, 0.4);
+  for (const double background : {0.0, 1.0e-6}) {
+    for (const double ratio : {10.0, 20.0, 100.0, 1000.0}) {
+      std::vector<double> e(grid.cells(), background);
+      e[grid.index(16, 16, 0)] = 1.0;
+      const double total0 = sum(e);
+      cr::CrStepLedger ledger;
+      const cr::CrRkl2Report report =
+          cr::diffuseRkl2(grid, e, m.view(), model, ratio * dt_explicit, 0.4, ledger);
+      std::printf("rkl2 background=%g ratio=%g: super_steps=%d retries=%d stages=%d min=%.3e\n", background, ratio,
+                  report.super_steps, report.retries, report.stages, *std::min_element(e.begin(), e.end()));
+      CHUI_REQUIRE(*std::min_element(e.begin(), e.end()) >= 0.0);
+      CHUI_REQUIRE(closeRel(sum(e), total0, 1.0e-12));
+      CHUI_REQUIRE(std::abs(ledger.cr_energy_change) <= 1.0e-12 * total0 * grid.cellVolume());
+    }
+  }
+  // Another rank refusing the first attempt makes this one retry as well.
+  std::vector<double> smooth(grid.cells(), 1.0);
+  smooth[grid.index(16, 16, 0)] = 1.1;
+  int asked = 0;
+  cr::CrStepLedger ledger;
+  const cr::CrRkl2Report report = cr::diffuseRkl2(grid, smooth, m.view(), model, 20.0 * dt_explicit, 0.4, ledger,
+                                                  [&asked](bool local) { return ++asked > 1 && local; });
+  CHUI_REQUIRE(report.retries == 1 && report.super_steps == 2 && asked == 3);
 }
 
 // EXT-CR02-T04: streaming heats the gas by exactly what the CR lose (periodic).
@@ -795,6 +835,7 @@ int main() {
   testAdvection();
   testFieldAlignedDiffusion();
   testMonotonicity();
+  testRkl2Positivity();
   testStreaming();
   testTwoMoment();
   testReconstruction();

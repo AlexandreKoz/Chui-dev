@@ -320,21 +320,13 @@ void diffuseExplicit(const CrGrid& grid, std::vector<double>& e, const CrMediumV
   ledger.boundary_flux_out += dt * out_rate;
 }
 
-std::int32_t diffuseRkl2(const CrGrid& grid, std::vector<double>& e, const CrMediumView& m,
-                         const CrDiffusionModel& model, double dt, double cfl, CrStepLedger& ledger) {
-  const double dt_explicit = diffusionExplicitTimestep(grid, model, cfl);
-  const double ratio = dt / dt_explicit;
-  if (ratio <= 1.0) {
-    diffuseExplicit(grid, e, m, model, dt, ledger);
-    return 1;
-  }
-  const std::int32_t stages = mhd::selectRkl2StageCount(ratio, 4096);
-  if (stages <= 0 || stages > 4096) {
-    throw std::runtime_error("CR RKL2: required stage count exceeds 4096 (split the interval)");
-  }
+namespace {
+
+// One RKL2 super-step of y0 into y; returns the stage count.
+std::int32_t rkl2SuperStep(const CrGrid& grid, const std::vector<double>& y0, std::vector<double>& y,
+                           const CrMediumView& m, const CrDiffusionModel& model, double dt, std::int32_t stages) {
   const mhd::MhdRkl2Coefficients co = mhd::makeRkl2Coefficients(stages);
-  const std::size_t n = e.size();
-  std::vector<double> y0 = e;
+  const std::size_t n = y0.size();
   std::vector<double> l0;
   double out0 = 0.0;
   anisotropicDiffusionRate(grid, y0, m, model, l0, &out0);
@@ -354,19 +346,73 @@ std::int32_t diffuseRkl2(const CrGrid& grid, std::vector<double>& e, const CrMed
     ym2 = std::move(ym1);
     ym1 = std::move(yj);
   }
-  const double volume = grid.cellVolume();
-  double before = 0.0;
-  double after = 0.0;
-  for (std::size_t c = 0; c < n; ++c) {
-    before += e[c];
-    after += ym1[c];
-  }
-  e = std::move(ym1);
-  ledger.cr_energy_change += (after - before) * volume;
-  // RKL2 conserves the discrete total exactly for periodic/reflecting grids;
-  // with outflow faces the loss is the total change.
-  ledger.boundary_flux_out += grid.boundary == CrBoundary::kOutflow ? -(after - before) * volume : 0.0;
+  y = std::move(ym1);
   return stages;
+}
+
+}  // namespace
+
+CrRkl2Report diffuseRkl2(const CrGrid& grid, std::vector<double>& e, const CrMediumView& m,
+                         const CrDiffusionModel& model, double dt, double cfl, CrStepLedger& ledger,
+                         const std::function<bool(bool)>& all_ranks_accept) {
+  const auto nonNegative = [](const std::vector<double>& v) {
+    return std::all_of(v.begin(), v.end(), [](double x) { return x >= 0.0; });
+  };
+  const auto agreed = [&](bool local) { return all_ranks_accept ? all_ranks_accept(local) : local; };
+  if (!nonNegative(e)) throw std::invalid_argument("CR RKL2: negative energy on entry");
+  const double dt_explicit = diffusionExplicitTimestep(grid, model, cfl);
+  CrRkl2Report report;
+  std::vector<double> current = e;
+  std::vector<double> trial;
+  CrStepLedger pending = ledger;
+  // dt is cut into `parts` equal steps; `done` of them have been accepted.
+  std::int64_t parts = 1;
+  std::int64_t done = 0;
+  while (done < parts) {
+    const double h = dt / static_cast<double>(parts);
+    const double ratio = h / dt_explicit;
+    const bool explicit_step = ratio <= 1.0;
+    if (explicit_step) {
+      trial = current;
+      CrStepLedger step = pending;
+      diffuseExplicit(grid, trial, m, model, h, step);
+      report.stages += 1;
+      if (agreed(nonNegative(trial))) {
+        pending = step;
+      } else {
+        throw std::runtime_error("CR RKL2: the explicit step gives negative energy (lower the CFL factor)");
+      }
+    } else {
+      const std::int32_t stages = mhd::selectRkl2StageCount(ratio, 4096);
+      if (stages <= 0 || stages > 4096) {
+        throw std::runtime_error("CR RKL2: required stage count exceeds 4096 (split the interval)");
+      }
+      report.stages += rkl2SuperStep(grid, current, trial, m, model, h, stages);
+      if (!agreed(nonNegative(trial))) {
+        ++report.retries;
+        parts *= 2;
+        done *= 2;
+        continue;
+      }
+      double before = 0.0;
+      double after = 0.0;
+      for (std::size_t c = 0; c < current.size(); ++c) {
+        before += current[c];
+        after += trial[c];
+      }
+      const double change = (after - before) * grid.cellVolume();
+      pending.cr_energy_change += change;
+      // RKL2 conserves the discrete total exactly for periodic/reflecting grids;
+      // with outflow faces the loss is the total change.
+      if (grid.boundary == CrBoundary::kOutflow) pending.boundary_flux_out -= change;
+    }
+    current.swap(trial);
+    ++report.super_steps;
+    ++done;
+  }
+  e = std::move(current);
+  ledger = pending;
+  return report;
 }
 
 double streamingTimestep(const CrGrid& grid, const CrMediumView& m, double l_reg, double cfl) {
