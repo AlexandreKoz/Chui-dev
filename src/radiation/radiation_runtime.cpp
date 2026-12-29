@@ -1062,6 +1062,13 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         capped_solves += res.capped_absorbers;
         for (std::uint32_t g = 0; g < ng; ++g) {
           const std::size_t vi = value_index(r, g, c0);
+          // The solve works in cgs. An energy below the smallest normal double
+          // there has lost its digits, E and F each on its own, and can end
+          // outside the light cone at any step size: it is zero.
+          if (sc_e[g] * m_settings.coupling.energy_density_cgs_per_code < std::numeric_limits<double>::min()) {
+            w.e[vi] = w.gx[vi] = w.gy[vi] = w.gz[vi] = 0.0;
+            continue;
+          }
           w.e[vi] = sc_e[g] * a4;
           w.gx[vi] = sc_g[g][0] * a4;
           w.gy[vi] = sc_g[g][1] * a4;

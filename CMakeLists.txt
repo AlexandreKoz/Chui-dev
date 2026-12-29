@@ -1224,6 +1224,21 @@ if(COSMOSIM_ENABLE_TESTS)
         PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration")
     endforeach()
     # C5: joint ionization solve through production paths on 1, 2 and 4 ranks.
+    add_executable(test_integration_rt_dense_front_mpi tests/integration/test_rt_dense_front_mpi.cpp)
+    target_link_libraries(test_integration_rt_dense_front_mpi PRIVATE cosmosim_all)
+    # Order C11: a black hole lighting dense gas, at the densities and light
+    # speeds that used to abort (n_H in cm^-3, rt_c_fraction, interval in Myr).
+    foreach(chui_front_np IN ITEMS 1 2 4)
+      foreach(chui_front_case IN ITEMS "1000;1;0.1" "10000;0.1;3" "100000;0.01;30")
+        list(GET chui_front_case 0 chui_front_nh)
+        add_test(
+          NAME integration_rt_dense_front_n${chui_front_nh}_mpi_np${chui_front_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_front_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_rt_dense_front_mpi> ${chui_front_case} ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(integration_rt_dense_front_n${chui_front_nh}_mpi_np${chui_front_np}
+          PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration;restart")
+      endforeach()
+    endforeach()
     add_executable(test_integration_rt_ionization_mpi tests/integration/test_rt_ionization_mpi.cpp)
     target_link_libraries(test_integration_rt_ionization_mpi PRIVATE cosmosim_all)
     foreach(chui_ion_np IN ITEMS 1 2 4)
