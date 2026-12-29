@@ -25,6 +25,13 @@ enable_star_formation = true
 star_formation_model = effective_multiphase_tng_like
 enable_feedback = true
 enable_black_hole_agn = false
+# Cooling: equilibrium primordial network (order A16). Its rates are not yet
+# verified against their publications (docs/chemistry_rate_provenance.md).
+thermochemistry_backend = equilibrium_primordial
+thermochemistry_allow_unqualified_rates = true
+metal_species_mode = core_elements
+ism_regime_model = effective_or_resolved
+uv_background_model = none
 
 [analysis]
 enable_diagnostics = true

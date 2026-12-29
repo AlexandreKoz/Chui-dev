@@ -1121,6 +1121,14 @@ if(COSMOSIM_ENABLE_TESTS)
     restart scheduler hydro gas workflow geometry integration)
 
   add_executable(
+    test_integration_reference_workflow_cosmological_composition
+    tests/integration/test_reference_workflow_cosmological_composition.cpp)
+  target_link_libraries(test_integration_reference_workflow_cosmological_composition PRIVATE cosmosim_all)
+  add_test(
+    NAME integration_reference_workflow_cosmological_composition
+    COMMAND test_integration_reference_workflow_cosmological_composition)
+
+  add_executable(
     test_integration_restart_equivalence_reference_workflow_hydro
     tests/integration/test_restart_equivalence_reference_workflow_hydro.cpp)
   target_link_libraries(test_integration_restart_equivalence_reference_workflow_hydro PRIVATE cosmosim_all)

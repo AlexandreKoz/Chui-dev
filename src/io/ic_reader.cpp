@@ -99,6 +99,11 @@ IcReadResult buildGeneratedIsolatedIc(
         static_cast<double>(count);
   };
 
+  // The gas cells tile the box along x, so each one fills this volume. Density
+  // must be mass over volume: the hydro update conserves density times volume.
+  const double gas_cell_volume_code = gas_particle_count == 0U
+      ? 0.0
+      : box_x_code * box_y_code * box_z_code / static_cast<double>(gas_particle_count);
   std::size_t global_index = 0;
   for (std::size_t i = 0; i < gas_particle_count; ++i, ++global_index) {
     const double x = centeredCoordinate(i, gas_particle_count, box_x_code);
@@ -120,8 +125,10 @@ IcReadResult buildGeneratedIsolatedIc(
     result.state.cells.mass_code[i] = result.state.particles.mass_code[global_index];
     result.state.cells.time_bin[i] = 0;
     result.state.cells.patch_index[i] = 0;
-    result.state.gas_cells.density_code[i] = 1.0;
-    result.state.gas_cells.pressure_code[i] = 1.0;
+    const double density_code = result.state.cells.mass_code[i] / gas_cell_volume_code;
+    result.state.gas_cells.density_code[i] = density_code;
+    // P = (gamma - 1) rho u with gamma = 5/3 and u = 1.5.
+    result.state.gas_cells.pressure_code[i] = density_code;
     result.state.gas_cells.internal_energy_code[i] = 1.5;
     result.state.gas_cells.metal_mass_code[i] = 0.0;
     result.state.gas_cells.temperature_code[i] = 1.0e4;

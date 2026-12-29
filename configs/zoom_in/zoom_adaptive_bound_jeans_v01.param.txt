@@ -66,7 +66,6 @@ enable_star_formation = true
 star_formation_model = adaptive_bound_jeans
 enable_feedback = true
 reionization_model = hm12
-uv_background_model = hm12
 self_shielding_model = none
 cooling_model = primordial
 temperature_floor_k = 100.0
@@ -77,6 +76,16 @@ sf_epsilon_ff = 0.01
 sf_min_star_particle_mass_code = 0.1
 sf_stochastic_spawning = true
 sf_random_seed = 123456789
+# Cooling: equilibrium primordial network (order A16). Its rates are not yet
+# verified against their publications (docs/chemistry_rate_provenance.md).
+thermochemistry_backend = equilibrium_primordial
+thermochemistry_allow_unqualified_rates = true
+metal_species_mode = core_elements
+# FG20 table: fetch it with tools/chui_data/fetch_and_convert.sh chui_data
+# before running.
+uv_background_model = treecool_table
+uv_background_table_path = chui_data/fg20_treecool_eff_rescaled_heating_rates_068.dat
+uv_background_table_sha256 = 4bfc5d9bd6f0541addd01256ac20b5e6bc8a7aa5fc8849b9cbdf34cb0882b313
 
 [output]
 run_name = zoom_in_reference
