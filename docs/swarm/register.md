@@ -55,7 +55,7 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | A1 | DELIVERED | Kicks checked by cell ID on 1, 2 and 4 ranks, restart, MHD on and off (#177) | A23 (leftovers) |
 | A2 | PARTIAL | Retry with `stale_within_cadence` is refused; `MHD-F8` stays partial; rollback admission refusal untested | A23 |
 | A3 | PARTIAL | `EXP-I04` is in the order's row and is not admitted (#210, #217) | A14 |
-| A4 | PARTIAL | A fresh radiation state is still written before the commit vote (#214) | C11 |
+| A4 | PARTIAL | A fresh radiation state is still written before the commit vote (#214) | C13 |
 | A5 | DELIVERED | Mixed ghosts average donor pressures, the owner's choice (#188) | A7 (leftovers) |
 | A8 | PARTIAL | CLASS gate not run; no registered end-to-end zoom test; refined MHD with response tested on one rank (#221, #248) | A17 |
 | B1 | DELIVERED | Tiled execution within 512 B as counted; composition buffers counted by B2 (#178, #208) | B9 (leftovers) |
@@ -64,7 +64,7 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | B5 | PARTIAL | Gravity and cooling work terms open; `MHD-N06` moved to B7 (#189, #192) | B11, B7 |
 | C1 | DELIVERED | Faults around every rename and sync on 1, 2 and 4 ranks (#171). No multi-node filesystem | A23 (leftovers) |
 | C2 | DELIVERED | Budgets close as vectors; old checkpoints load (#174) | C8 (leftovers) |
-| C3 | DELIVERED | Gross and net photons, energy ledger, collective rank failures (#175, #181) | C11 (leftovers) |
+| C3 | DELIVERED | Gross and net photons, energy ledger, collective rank failures (#175, #181) | C13 (leftovers) |
 | C4 | DELIVERED | Every cell found and target width kept (#185) | C8 (leftovers) |
 | C5 | PARTIAL | Photoionization is admitted without MHD (#218, #245, #255). Table sources only partly shown; refused with MHD | C13, C7 |
 | C6 | PARTIAL | Gas drag, friction timestep limit and tidal context missing (#220) | C8 |

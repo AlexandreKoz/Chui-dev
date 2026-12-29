@@ -52,6 +52,7 @@ placement.
 | C II and O I losses of the metal-ion ladder data get no CMB term; checked by #251: element tables already include the CMB, and the ladder term matters only at high redshift | #238, #251 | Lead |
 | The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 did not change them | #251 | A7 |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
+| Composition transport still gets one child ID for a mixed ISM ghost | #188 | A7 (placed here by the register) |
 | Hot long-step cells still run out of chemistry substeps | #211 | A7 |
 | No real metal-ion rate table was tested. Data | #211 | A7 |
 | AGN refinement balance buffers: cost grows with patch count, not profiled | #185 | A7 |
@@ -79,6 +80,7 @@ placement.
 | Acceptance test 1 fails: 4.39% of faces fall back from HLLD to HLLE on `cube_mhd_ref_v01`, limit 0.1% | #212 | B12 |
 | `entropy_v1` loses shock heat at small time steps; not for science runs. A shock check was tried and stopped by the owner | #212 | B12 (placed here by the register) |
 | Cold flow is wrong on coarse cubic grids, and cold smooth compression is heated falsely | #212 | B12 (placed here by the register) |
+| The tracer resume was not done through a checkpoint file | #212 | B12 (placed here by the register) |
 | A 24^3 composition and non-ideal setup is refused for memory with `entropy_v1` on (refusal) | #212 | B12 (placed here by the register) |
 | Streams at bulk speed 30 are refused; `cube_mhd_ref_v01` finishes only with star formation and feedback off | #212 | B12 (placed here by the register) |
 | The dual-energy contract header still says "no code yet"; a damaged ledger value would terminate the run (read from code) | #212 review | Lead |

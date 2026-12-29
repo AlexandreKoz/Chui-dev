@@ -21,7 +21,8 @@ These rules come first. Where an older part of this plan differs, they win.
    quoted reason from the specification and the reviewer's agreement. It is never used to skip something hard.
 6. **The reviewer judges the whole requirement,** not only the pull request.
 7. **Every order names the requirements it will close.** An order that closes none says what it unblocks.
-8. **The register carries a condition row for every requirement,** each marked needs code, needs proof or needs data.
+8. **The register is to carry a condition row for every requirement,** each marked needs code, needs proof or needs
+   data. Until that table is filled, the daily report says how many are unassessed.
 9. **A daily report** gives the requirements source complete, one condition away and two away. No tolerance or
    condition is loosened.
 
