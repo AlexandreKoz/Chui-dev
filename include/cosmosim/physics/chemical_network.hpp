@@ -89,6 +89,9 @@ struct RateEnvironment {
   // Order C5: runs with transported radiation use case B (on-the-spot)
   // recombination rates and cooling (Hui & Gnedin 1997) in cooling::primordial.
   bool case_b_recombination = false;
+  // False: cooling::primordial leaves out the atomic H/He terms (and Compton),
+  // which the radiation solve accounts for; H2 terms remain.
+  bool atomic_h_he_terms = true;
 };
 
 using NetworkState = std::array<double, k_chemical_species_count>;

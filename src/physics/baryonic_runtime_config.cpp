@@ -210,6 +210,10 @@ ThermochemistryOperatorConfig makeThermochemistryOperatorConfig(
   s.metal_ion_elements = MetalIonElementSet::parse(p.chemistry_metal_ion_elements);
   s.allow_unqualified_rates = p.thermochemistry_allow_unqualified_rates;
   s.cosmological = cosmologicalThermochemistry(config);
+  // Order C5: with transported ionizing radiation the joint radiation solve
+  // owns atomic H/He (UV background included).
+  s.h_he_owned_by_radiation =
+      p.rt.enabled && p.rt.opacity_model == core::RtOpacityModelConfig::kPhotoionization;
   // S01: a declared CMB background is the single temperature authority.
   if (config.cosmology.radiation_species.enabled) s.t_cmb0_k = config.cosmology.radiation_species.t_cmb0_k;
   op.units.velocity_code_to_cm_s = units.velocity_si_per_code * 100.0;

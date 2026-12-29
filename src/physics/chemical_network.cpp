@@ -646,37 +646,39 @@ CoolingHeatingTerms primordial(const RateEnvironment& env, const NetworkState& n
   const double sqrt_t = std::sqrt(t);
   const double hi = n[idx(S::kHI)], hii = n[idx(S::kHII)];
   const double hei = n[idx(S::kHeI)], heii = n[idx(S::kHeII)], heiii = n[idx(S::kHeIII)];
-  // Collisional ionization: energy goes into the ionization (chemical) reservoir.
-  terms.chemical_cooling += k_chi_hi * rates::collisionalIonizationHI(t) * hi * n_e;
-  terms.chemical_cooling += k_chi_hei * rates::collisionalIonizationHeI(t) * hei * n_e;
-  terms.chemical_cooling += k_chi_heii * rates::collisionalIonizationHeII(t) * heii * n_e;
-  // KWH96 radiative terms.
   double rad = 0.0;
-  // (The Cen 1992 He 2^3S n_e^2 n_He+ term is NOT part of KWH96 Table 1 and
-  // was removed in Part 2.5; see omitted_channels.)
-  const double t3 = std::pow(t / 1.0e3, -0.2) / (1.0 + std::pow(t / 1.0e6, 0.7));
-  if (env.case_b_recombination) {
-    rad += rates::recombinationCoolingHIICaseB(t) * n_e * hii;
-    rad += rates::recombinationCoolingHeIICaseB(t) * n_e * heii;
-    rad += rates::recombinationCoolingHeIIICaseB(t) * n_e * heiii;
-  } else {
-    rad += 8.70e-27 * sqrt_t * t3 * n_e * hii;
-    rad += 1.55e-26 * std::pow(t, 0.3647) * n_e * heii;
-    rad += 3.48e-26 * sqrt_t * t3 * n_e * heiii;
+  if (env.atomic_h_he_terms) {
+    // Collisional ionization: energy goes into the ionization (chemical) reservoir.
+    terms.chemical_cooling += k_chi_hi * rates::collisionalIonizationHI(t) * hi * n_e;
+    terms.chemical_cooling += k_chi_hei * rates::collisionalIonizationHeI(t) * hei * n_e;
+    terms.chemical_cooling += k_chi_heii * rates::collisionalIonizationHeII(t) * heii * n_e;
+    // KWH96 radiative terms.
+    // (The Cen 1992 He 2^3S n_e^2 n_He+ term is NOT part of KWH96 Table 1 and
+    // was removed in Part 2.5; see omitted_channels.)
+    const double t3 = std::pow(t / 1.0e3, -0.2) / (1.0 + std::pow(t / 1.0e6, 0.7));
+    if (env.case_b_recombination) {
+      rad += rates::recombinationCoolingHIICaseB(t) * n_e * hii;
+      rad += rates::recombinationCoolingHeIICaseB(t) * n_e * heii;
+      rad += rates::recombinationCoolingHeIIICaseB(t) * n_e * heiii;
+    } else {
+      rad += 8.70e-27 * sqrt_t * t3 * n_e * hii;
+      rad += 1.55e-26 * std::pow(t, 0.3647) * n_e * heii;
+      rad += 3.48e-26 * sqrt_t * t3 * n_e * heiii;
+    }
+    rad += 1.24e-13 * std::pow(t, -1.5) * std::exp(-470000.0 / t) * (1.0 + 0.3 * std::exp(-94000.0 / t)) *
+        n_e * heii;
+    rad += 7.50e-19 * f5 * std::exp(-118348.0 / t) * n_e * hi;
+    rad += 5.54e-17 * std::pow(t, -0.397) * f5 * std::exp(-473638.0 / t) * n_e * heii;
+    const double lt = std::log10(t);
+    const double gaunt = 1.1 + 0.34 * std::exp(-(5.5 - lt) * (5.5 - lt) / 3.0);
+    rad += 1.42e-27 * gaunt * sqrt_t * (hii + heii + 4.0 * heiii) * n_e;
+    // Compton exchange with the CMB (signed: heats gas below T_CMB).
+    const double t_gamma = env.t_cmb0_k * (1.0 + std::max(env.redshift, 0.0));
+    const double compton = comptonCoolingCoefficient(env.redshift, env.t_cmb0_k) * (t - t_gamma) * n_e;
+    if (compton >= 0.0) rad += compton; else terms.heating -= compton;
+    // Photoheating from the (shielded) UVB.
+    terms.heating += hi * env.heat_hi_erg_s + hei * env.heat_hei_erg_s + heii * env.heat_heii_erg_s;
   }
-  rad += 1.24e-13 * std::pow(t, -1.5) * std::exp(-470000.0 / t) * (1.0 + 0.3 * std::exp(-94000.0 / t)) *
-      n_e * heii;
-  rad += 7.50e-19 * f5 * std::exp(-118348.0 / t) * n_e * hi;
-  rad += 5.54e-17 * std::pow(t, -0.397) * f5 * std::exp(-473638.0 / t) * n_e * heii;
-  const double lt = std::log10(t);
-  const double gaunt = 1.1 + 0.34 * std::exp(-(5.5 - lt) * (5.5 - lt) / 3.0);
-  rad += 1.42e-27 * gaunt * sqrt_t * (hii + heii + 4.0 * heiii) * n_e;
-  // Compton exchange with the CMB (signed: heats gas below T_CMB).
-  const double t_gamma = env.t_cmb0_k * (1.0 + std::max(env.redshift, 0.0));
-  const double compton = comptonCoolingCoefficient(env.redshift, env.t_cmb0_k) * (t - t_gamma) * n_e;
-  if (compton >= 0.0) rad += compton; else terms.heating -= compton;
-  // Photoheating from the (shielded) UVB.
-  terms.heating += hi * env.heat_hi_erg_s + hei * env.heat_hei_erg_s + heii * env.heat_heii_erg_s;
   // H2 rovibrational cooling, critical-density interpolation.
   if (species_count > idx(S::kH2) && n[idx(S::kH2)] > 0.0) {
     const double t3k = t / 1.0e3;

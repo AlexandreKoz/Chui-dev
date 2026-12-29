@@ -761,9 +761,43 @@ void testSteadySourceReachesCaseBEquilibrium() {
   CHUI_REQUIRE(std::abs(balance - rate) <= 0.02 * rate);
 }
 
+// Order C5: the UV background is not transported; the joint solve applies it,
+// its ionizations enter the species ledger and its energy the energy ledger
+// (both gated inside advanceInterval), and the steady state balances
+// recombinations against background plus collisional ionizations.
+void testUvBackgroundInJointSolve() {
+  core::SimulationState state = makeState();
+  r::RadiationRuntimeSettings s = settings(1.0);
+  s.joint_recombination = true;
+  s.config.max_retries = 16U;
+  const r::RadiationRuntime rt(s);
+  r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = 0.5;
+  in.background = {1.0e-12, 6.0e-13, 2.0e-15, 4.0e-24, 5.0e-24, 3.0e-26};
+  r::RadiationIntervalReport rep;
+  for (std::uint64_t n = 1U; n <= 40U; ++n) {
+    in.interval_index = n;
+    rep = rt.advanceInterval(state, in);
+    if (n == 1U) {
+      CHUI_REQUIRE(rep.photo_background_ionizations_count > 0.0);
+      CHUI_REQUIRE(rep.photo_background_energy_erg > 0.0);
+    }
+  }
+  CHUI_REQUIRE(rep.photons_absorbed_count == 0.0);
+  const double ionized = rep.photo_background_ionizations_count + rep.photo_collisional_ionizations_count;
+  CHUI_REQUIRE(std::abs(rep.photo_recombinations_count / ionized - 1.0) <= 0.02);
+  const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
+  const double hi = state.gas_composition.value(layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHI)), 0U);
+  const double hii =
+      state.gas_composition.value(layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHII)), 0U);
+  CHUI_REQUIRE(hii > 0.5 * (hi + hii));  // neutral gas was ionized by the background alone
+}
+
 }  // namespace
 
 int main() {
+  testUvBackgroundInJointSolve();
   testSteadySourceReachesCaseBEquilibrium();
   testStaleCandidateIsNeverPublished();
   testRowOrderIndependence();
