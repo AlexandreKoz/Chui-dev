@@ -1,3 +1,4 @@
+#include <iostream>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -343,36 +344,48 @@ int main() {
   assert(tsc_report.treepm_long_range_reuse_count == 0);
 
   // The composed process-memory model is a real production gate, not a test-only
-  // utility. A deliberately impossible process budget must fail before gravity
-  // materializes its large staging/tree/PM workspaces.
-  {
-    std::string budget_config =
-        buildConfigText(1, "reference_integration_process_budget_reject", "cic");
-    budget_config += "\n[parallel]\nprocess_memory_budget_bytes = 1\n";
+  // utility. A deliberately impossible process budget must fail before anything
+  // is allocated: the first governed allocation is the generated initial state.
+  const auto refusalForBudget = [&](const std::string& run_name, std::uint64_t budget_bytes) {
+    std::string budget_config = buildConfigText(1, run_name, "cic");
+    budget_config += "\n[parallel]\nprocess_memory_budget_bytes = " +
+        std::to_string(budget_bytes) + "\n";
     const auto budget_frozen = cosmosim::core::loadFrozenConfigFromString(
         budget_config, "test_reference_workflow_process_memory_budget");
     cosmosim::workflows::ReferenceWorkflowRunner budget_runner(budget_frozen);
-    bool rejected = false;
     try {
       (void)budget_runner.run(
           output_dir, cosmosim::workflows::ReferenceWorkflowOptions{.write_outputs = false});
     } catch (const std::runtime_error& ex) {
-      const std::string_view message(ex.what());
-      // The first governed admission to execute may reject first. Since the
-      // P4 startup decomposition closure the startup seed/top-domain
-      // reservation fires before any gravity-stage reservation, so the
-      // rejection owner is not necessarily gravity-owned. Either the DMO
-      // process preflight or a MemoryGovernor reservation rejection pinned to
-      // the 1-byte hard limit proves the run failed closed before
-      // materializing large staging/tree/PM workspaces.
-      rejected =
-          message.find("DMO process memory preflight requires") != std::string_view::npos ||
-          (message.find("memory reservation rejected") != std::string_view::npos &&
-           message.find("hard_limit_bytes=1") != std::string_view::npos &&
-           (message.find("owner=parallel.") != std::string_view::npos ||
-            message.find("owner=gravity.") != std::string_view::npos));
+      std::cout << "budget " << budget_bytes << ": " << ex.what() << '\n';
+      return std::string(ex.what());
     }
-    assert(rejected);
+    return std::string();
+  };
+  {
+    const std::string message =
+        refusalForBudget("reference_integration_process_budget_reject", 1U);
+    assert(message.find("memory reservation rejected") != std::string::npos);
+    assert(message.find("hard_limit_bytes=1 ") != std::string::npos);
+    assert(message.find("owner=workflow.generated_ic ") != std::string::npos);
+  }
+  // A budget that admits the generated initial state still fails closed before
+  // gravity materializes its staging, tree and PM workspaces.
+  {
+    const std::string message =
+        refusalForBudget("reference_integration_process_budget_reject_after_ic", 400000U);
+    // The first governed admission to execute may reject first. Since the
+    // P4 startup decomposition closure the startup seed/top-domain
+    // reservation fires before any gravity-stage reservation, so the
+    // rejection owner is not necessarily gravity-owned. Either the DMO
+    // process preflight or a MemoryGovernor reservation rejection pinned to
+    // the hard limit proves the run failed closed before materializing large
+    // staging/tree/PM workspaces.
+    assert(message.find("DMO process memory preflight requires") != std::string::npos ||
+           (message.find("memory reservation rejected") != std::string::npos &&
+            message.find("hard_limit_bytes=400000 ") != std::string::npos &&
+            (message.find("owner=parallel.") != std::string::npos ||
+             message.find("owner=gravity.") != std::string::npos)));
   }
 
   // Red pressure may postpone optional science diagnostics, but it must not

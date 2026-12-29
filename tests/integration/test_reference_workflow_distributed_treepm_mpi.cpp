@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -630,35 +631,42 @@ int main() {
     assert(incoming_remote_pairs > 0ULL);
   }
 
-  // P5 startup planner admission: with world_size > 1 the compact startup
-  // planner's transient live set is the first governed admission, so a
-  // 1-byte process budget must reject collectively with the production owner
-  // tag before any planner population is allocated.
+  // Startup admission under an impossible budget is collective on every rank.
+  // At one byte the generated initial state is the first governed allocation.
+  // With room for it, the compact startup planner's transient live set (P5) is
+  // next, and must reject with the production owner tag before any planner
+  // population is allocated.
   {
-    std::string budget_config =
-        buildConfigText(/*cadence_steps=*/1, world_size,
-                        "treepm_mpi_startup_planner_budget_reject");
-    budget_config += "process_memory_budget_bytes = 1\n";
-    const cosmosim::core::FrozenConfig budget_frozen =
-        cosmosim::core::loadFrozenConfigFromString(
-            budget_config, "test_reference_workflow_treepm_mpi_startup_budget");
-    cosmosim::workflows::ReferenceWorkflowRunner budget_runner(budget_frozen);
-    cosmosim::workflows::ReferenceWorkflowOptions budget_options;
-    budget_options.write_outputs = false;
-    budget_options.initial_particle_scheduler_identity_records =
-        schedulerSeedForRank(world_rank);
-    bool rejected = false;
-    try {
-      (void)budget_runner.run(budget_options);
-    } catch (const std::runtime_error& ex) {
-      const std::string_view message(ex.what());
-      rejected =
-          message.find("memory reservation rejected") != std::string_view::npos &&
-          message.find("hard_limit_bytes=1") != std::string_view::npos &&
-          message.find("owner=parallel.decomposition.startup_planner") !=
-              std::string_view::npos;
-    }
-    assert(rejected);
+    const auto refusalForBudget = [&](std::uint64_t budget_bytes) {
+      std::string budget_config =
+          buildConfigText(/*cadence_steps=*/1, world_size,
+                          "treepm_mpi_startup_planner_budget_reject");
+      budget_config += "process_memory_budget_bytes = " + std::to_string(budget_bytes) + "\n";
+      const cosmosim::core::FrozenConfig budget_frozen =
+          cosmosim::core::loadFrozenConfigFromString(
+              budget_config, "test_reference_workflow_treepm_mpi_startup_budget");
+      cosmosim::workflows::ReferenceWorkflowRunner budget_runner(budget_frozen);
+      cosmosim::workflows::ReferenceWorkflowOptions budget_options;
+      budget_options.write_outputs = false;
+      budget_options.initial_particle_scheduler_identity_records =
+          schedulerSeedForRank(world_rank);
+      try {
+        (void)budget_runner.run(budget_options);
+      } catch (const std::runtime_error& ex) {
+        std::cout << "budget " << budget_bytes << ": " << ex.what() << std::endl;
+        return std::string(ex.what());
+      }
+      return std::string();
+    };
+    const std::string at_one_byte = refusalForBudget(1U);
+    assert(at_one_byte.find("memory reservation rejected") != std::string::npos);
+    assert(at_one_byte.find("hard_limit_bytes=1 ") != std::string::npos);
+    assert(at_one_byte.find("owner=workflow.generated_ic ") != std::string::npos);
+    const std::string after_ic = refusalForBudget(48000U);
+    assert(after_ic.find("memory reservation rejected") != std::string::npos);
+    assert(after_ic.find("hard_limit_bytes=48000 ") != std::string::npos);
+    assert(after_ic.find("owner=parallel.decomposition.startup_planner") !=
+           std::string::npos);
   }
 
 #if COSMOSIM_ENABLE_HDF5
