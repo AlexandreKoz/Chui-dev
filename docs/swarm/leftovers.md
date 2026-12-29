@@ -122,7 +122,7 @@ source files reverted the mixed case stops again with the same message.
 | RMHD decks need 3D initial conditions with a seed; zoom RMHD initial conditions are missing | #180 | Lead |
 | Zoom and isolated initial conditions; final cube decks need the SSP yield table. Data | #198, #204 | Lead |
 | One `asan-debug` test runs past the 1800 s limit under ctest | #170 | Lead |
-| `docs/configuration.md` text from #220, #222, #231 and #236 waits for A13; the `docs/output_schema.md` paragraphs for lightcone summary version 2 and HEALPix (#231, #236) are not added | #220, #222, #231, #236 | Lead |
+| The `[lightcone]` HEALPix text in `docs/configuration.md` (#236) and the `docs/output_schema.md` paragraphs for lightcone summary version 2 and HEALPix (#231, #236) are not added | #231, #236 | Lead |
 
 ## Physics audit findings (not leftovers of a merged pull request)
 
