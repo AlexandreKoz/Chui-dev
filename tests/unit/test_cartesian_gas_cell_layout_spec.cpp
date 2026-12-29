@@ -42,7 +42,9 @@ int main() {
     state.gas_cells.parent_particle_id[row] = 0U;
   }
   state.refreshGasCellIdentityMapFromSidecarLanes();
-  const cosmosim::core::SimulationConfig config;
+  const auto frozen = cosmosim::core::loadFrozenConfigFromString(
+      "schema_version = 1\n\n[mode]\nmode = isolated_galaxy\n\n[numerics]\ntreepm_enable_window_deconvolution = false\n", "layout_spec");
+  const cosmosim::core::SimulationConfig& config = frozen.config;
 
   const auto full = buildCartesianGasCellRowLayout(state, config);
   assert(full.ok());
