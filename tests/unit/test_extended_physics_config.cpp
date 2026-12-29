@@ -81,13 +81,15 @@ void testRefusals() {
   CHUI_REQUIRE(rejects(big + "observables.hi_cube = true\nobservables.hi_channels = 65536\n"
                              "observables.hi_velocity_half_width_km_s = 100\n",
                        "max_product_mib"));
-  // Corrective pass 04 (A01-08): neutrino PM response + focused zoom PM is
-  // refused (by the neutrino guard, or earlier by zoom admission of this DMO
-  // deck; never admitted).
-  const std::string neutrino_deck = readFile(k_decks / "neutrino_linear_response_dmo.param.txt");
-  const std::string focused = neutrino_deck +
-      "\nmode.zoom_long_range_strategy = global_coarse_plus_focused_highres_correction\n";
-  CHUI_REQUIRE(rejects(focused, "focused") || rejects(focused, "zoom"));
+  // A17 (owner's choice, 2026-12-29): neutrino PM response with the focused
+  // zoom correction is admitted; the neutrino term stays on the global mesh.
+  std::string focused = readFile(k_decks / "neutrino_linear_response_dmo.param.txt");
+  focused.replace(focused.find("mode = cosmo_cube"), std::string("mode = cosmo_cube").size(),
+                  "mode = zoom_in\nzoom_high_res_region = true\nzoom_region_file = zoom_region.dat\nzoom_region_radius = 1.0\n"
+                  "zoom_long_range_strategy = global_coarse_plus_focused_highres_correction\n"
+                  "zoom_focused_pm_grid_nx = 16\nzoom_focused_pm_grid_ny = 16\nzoom_focused_pm_grid_nz = 16");
+  CHUI_REQUIRE(c::loadFrozenConfigFromString(focused, "zoom_neutrinos").config.mode.zoom_long_range_strategy ==
+               c::ZoomLongRangeStrategy::kGlobalCoarsePlusFocusedHighResCorrection);
 }
 
 // A9 (EXP-N04): neutrino particle and delta-f methods are admitted from a deck,

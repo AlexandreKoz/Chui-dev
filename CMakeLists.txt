@@ -1971,6 +1971,10 @@ if(COSMOSIM_ENABLE_TESTS)
     add_test(NAME unit_${cosmosim_ext_phys_unit} COMMAND test_unit_${cosmosim_ext_phys_unit})
     cosmosim_append_test_labels(unit_${cosmosim_ext_phys_unit} ext_phys unit)
   endforeach()
+  # A17: linear-response MHD on a refined grid. Several minutes in a debug build.
+  add_test(NAME unit_neutrino_methods_mhd_amr COMMAND test_unit_neutrino_methods mhd_amr)
+  set_tests_properties(unit_neutrino_methods_mhd_amr PROPERTIES TIMEOUT 1800)
+  cosmosim_append_test_labels(unit_neutrino_methods_mhd_amr ext_phys mhd integration)
 
   foreach(cosmosim_rt_bh_agn_unit IN ITEMS rt_bh_agn_config source_transaction bh_agn_numerics radiation_core
                                        rt_photochemistry_runtime rt_bh_agn_pass02 rt_bh_agn_pass03)

@@ -2984,6 +2984,12 @@ void TreePmCoordinator::solveActiveSetWithPmCadence(
       // Interpolate the coarse contribution while its grid is live and release
       // it before allocating the focused grid so peak memory is bounded by one
       // correction mesh rather than their sum.
+      // A17: a spectral source hook (massive-neutrino response) acts on the
+      // global periodic solve only, sourced by all cold matter. Both halves of
+      // this correction refine the high-resolution cold matter alone, so the
+      // hook term is neither counted twice nor observed on a subset.
+      PmSolveOptions cold_pm_options = pm_options;
+      cold_pm_options.spectral_source_hook = nullptr;
       {
         PmGridStorage high_res_coarse_grid(m_shape);
         m_pm_solver.assignDensity(
@@ -2992,14 +2998,14 @@ void TreePmCoordinator::solveActiveSetWithPmCadence(
             high_res_source_y,
             high_res_source_z,
             high_res_source_mass,
-            pm_options,
+            cold_pm_options,
             profile != nullptr ? &profile->pm_profile : nullptr);
         if (pm_options.boundary_condition == PmBoundaryCondition::kPeriodic) {
           m_pm_solver.solvePoissonPeriodicForcesOnly(
-              high_res_coarse_grid, pm_options, profile != nullptr ? &profile->pm_profile : nullptr);
+              high_res_coarse_grid, cold_pm_options, profile != nullptr ? &profile->pm_profile : nullptr);
         } else {
           m_pm_solver.solvePoissonIsolatedOpen(
-              high_res_coarse_grid, pm_options, profile != nullptr ? &profile->pm_profile : nullptr);
+              high_res_coarse_grid, cold_pm_options, profile != nullptr ? &profile->pm_profile : nullptr);
         }
         m_pm_solver.interpolateForces(
             high_res_coarse_grid,
@@ -3022,7 +3028,7 @@ void TreePmCoordinator::solveActiveSetWithPmCadence(
                     ? std::span<const TreeLocalIndex>{}
                     : accumulator.active_particle_index,
             },
-            pm_options,
+            cold_pm_options,
             profile != nullptr ? &profile->pm_profile : nullptr);
       }
 
@@ -3031,16 +3037,7 @@ void TreePmCoordinator::solveActiveSetWithPmCadence(
           options.zoom_region_radius_comoving,
           options.zoom_contamination_radius_comoving,
           options.split_policy.cutoff_radius_comoving});
-      PmSolveOptions zoom_pm_options = pm_options;
-      // Corrective pass 04 (A01-08): a spectral source hook (massive-neutrino
-      // response) is defined on the periodic host operator only; it must
-      // never be copied into the isolated focused correction (admission
-      // refuses the combination; this is the owner-side guard).
-      if (zoom_pm_options.spectral_source_hook != nullptr) {
-        throw std::invalid_argument(
-            "focused zoom PM correction cannot apply a periodic spectral source hook (neutrino response); "
-            "the combination is refused at admission");
-      }
+      PmSolveOptions zoom_pm_options = cold_pm_options;
       zoom_pm_options.boundary_condition = PmBoundaryCondition::kIsolatedOpen;
       // The focused correction is an isolated/open convolution. Assignment-
       // window deconvolution is currently certified only for the periodic
