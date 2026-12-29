@@ -1716,7 +1716,8 @@ if(COSMOSIM_ENABLE_TESTS)
   add_test(NAME integration_mhd_composition_production_path COMMAND test_integration_mhd_composition_production_path)
   set_tests_properties(integration_mhd_composition_production_path PROPERTIES SKIP_RETURN_CODE 77 LABELS "mhd;integration")
   # B1 (MHD-21A): 32^3 tiled execution, one case per run so each has its own budget.
-  foreach(chui_b1_case IN ITEMS match-ideal match-nonideal memory-ideal memory-nonideal)
+  foreach(chui_b1_case IN ITEMS match-ideal match-nonideal memory-ideal memory-nonideal
+      boundary-open boundary-wall multi-patch)
     string(REPLACE "-" "_" chui_b1_name ${chui_b1_case})
     add_test(NAME integration_mhd_composition_tiled_${chui_b1_name}
       COMMAND test_integration_mhd_composition_production_path ${chui_b1_case})

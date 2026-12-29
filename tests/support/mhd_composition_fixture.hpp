@@ -255,37 +255,45 @@ inline TableSpec writeTable(const core::UnitSystem& units, double eta_code_targe
 // kUniform: the ionized (left) state everywhere; kUniformNeutral: the right one.
 enum class CompositionPattern { kContact, kUniform, kUniformNeutral };
 
-// One n^3 leaf on [slab, slab + 1] x [0,1]^2 owned by `rank`; the default is
-// the single-rank unit cube.
+// n^3 leaves on [slab, slab + slabs] x [0,1]^2 owned by `rank`; the default is
+// the single-rank unit cube. `z_fastest` orders each leaf's rows with z as the
+// fastest index instead of x.
 inline core::SimulationState makeState(const core::SimulationConfig& config, CompositionPattern pattern,
                                        std::uint32_t slab = 0U, std::uint32_t rank = 0U,
-                                       std::uint32_t n = k_n) {
+                                       std::uint32_t n = k_n, bool z_fastest = false, std::uint32_t slabs = 1U) {
   const std::uint64_t first_id = 1000U + static_cast<std::uint64_t>(slab) * n * n * n;
-  const std::uint64_t patch_id = 1U + slab;
-  const std::uint32_t cells = n * n * n;
+  const std::uint32_t patch_cells = n * n * n;
+  const std::uint32_t cells = slabs * patch_cells;
   const auto side = static_cast<std::uint16_t>(n);
   core::SimulationState state;
   state.resizeCells(cells);
-  state.resizePatches(1U);
-  const amr::PatchDescriptor root{.patch_id = patch_id, .parent_patch_id = 0U, .level = 0U, .morton_key = patch_id,
-                                  .origin_comov = {static_cast<double>(slab), 0.0, 0.0}, .extent_comov = {1.0, 1.0, 1.0},
-                                  .cell_dims = {side, side, side}};
-  amr::writePatchDescriptorToStateRow(state, 0U, root);
-  state.patches.first_cell[0] = 0U;
-  state.patches.cell_count[0] = cells;
-  state.patches.owning_rank[0] = rank;
+  state.resizePatches(slabs);
+  for (std::uint32_t p = 0; p < slabs; ++p) {
+    const std::uint64_t patch_id = 1U + slab + p;
+    const amr::PatchDescriptor root{.patch_id = patch_id, .parent_patch_id = 0U, .level = 0U, .morton_key = patch_id,
+                                    .origin_comov = {static_cast<double>(slab + p), 0.0, 0.0},
+                                    .extent_comov = {1.0, 1.0, 1.0}, .cell_dims = {side, side, side}};
+    amr::writePatchDescriptorToStateRow(state, p, root);
+    state.patches.first_cell[p] = p * patch_cells;
+    state.patches.cell_count[p] = patch_cells;
+    state.patches.owning_rank[p] = rank;
+  }
   const double width = 1.0 / static_cast<double>(n);
   const double volume = width * width * width;
   std::vector<core::GasCellIdentityRecord> records;
   records.reserve(cells);
   for (std::uint32_t row = 0; row < cells; ++row) {
-    const std::uint32_t i = row % n;
-    const std::uint32_t j = (row / n) % n;
-    const std::uint32_t k = row / (n * n);
-    state.cells.center_x_comoving[row] = static_cast<double>(slab) + (static_cast<double>(i) + 0.5) * width;
+    const std::uint32_t p = row / patch_cells;
+    const std::uint32_t local = row % patch_cells;
+    const std::uint32_t fast = local % n;
+    const std::uint32_t slow = local / (n * n);
+    const std::uint32_t i = z_fastest ? slow : fast;
+    const std::uint32_t j = (local / n) % n;
+    const std::uint32_t k = z_fastest ? fast : slow;
+    state.cells.center_x_comoving[row] = static_cast<double>(slab + p) + (static_cast<double>(i) + 0.5) * width;
     state.cells.center_y_comoving[row] = (static_cast<double>(j) + 0.5) * width;
     state.cells.center_z_comoving[row] = (static_cast<double>(k) + 0.5) * width;
-    state.cells.patch_index[row] = 0U;
+    state.cells.patch_index[row] = p;
     state.cells.mass_code[row] = k_rho * volume;
     state.gas_cells.gas_cell_id[row] = first_id + row;
     state.gas_cells.density_code[row] = k_rho;
@@ -294,7 +302,7 @@ inline core::SimulationState makeState(const core::SimulationConfig& config, Com
     state.gas_cells.velocity_x_peculiar[row] = k_vx;
     state.gas_cells.sound_speed_code[row] = std::sqrt(k_gamma * k_pressure / k_rho);
     records.push_back(core::GasCellIdentityRecord{.gas_cell_id = first_id + row, .parent_particle_id = std::nullopt,
-                                                  .owning_patch_id = patch_id, .local_cell_row = row});
+                                                  .owning_patch_id = 1U + slab + p, .local_cell_row = row});
   }
   state.gas_cell_identity.assign(std::move(records));
   const ph::CompositionLayout layout =
@@ -305,7 +313,8 @@ inline core::SimulationState makeState(const core::SimulationConfig& config, Com
     for (std::size_t l = 0; l < sidecar.laneCount(); ++l) sidecar.setValue(l, row, 0.0);
     const double m = state.cells.mass_code[row];
     const bool left = pattern == CompositionPattern::kUniform ||
-        (pattern == CompositionPattern::kContact && (row % n) < n / 2U);
+        (pattern == CompositionPattern::kContact &&
+         (z_fastest ? (row % patch_cells) / (n * n) : row % n) < n / 2U);
     // left: ionized hydrogen-rich (mu ~ 0.6); right: neutral helium-rich (mu ~ 2.3).
     const double hii = left ? 0.70 : 0.05;
     const double hi = left ? 0.02 : 0.25;
