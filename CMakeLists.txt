@@ -1935,6 +1935,11 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_hydro_reconstruction PRIVATE cosmosim_all)
   add_test(NAME unit_hydro_reconstruction COMMAND test_unit_hydro_reconstruction)
 
+  add_executable(test_unit_cartesian_gas_cell_layout_spec tests/unit/test_cartesian_gas_cell_layout_spec.cpp)
+  target_link_libraries(test_unit_cartesian_gas_cell_layout_spec PRIVATE cosmosim_all)
+  target_include_directories(test_unit_cartesian_gas_cell_layout_spec PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  add_test(NAME unit_cartesian_gas_cell_layout_spec COMMAND test_unit_cartesian_gas_cell_layout_spec)
+
   add_executable(test_unit_hydro_boundary_conditions tests/unit/test_hydro_boundary_conditions.cpp)
   target_link_libraries(test_unit_hydro_boundary_conditions PRIVATE cosmosim_hydro)
   add_test(NAME unit_hydro_boundary_conditions COMMAND test_unit_hydro_boundary_conditions)

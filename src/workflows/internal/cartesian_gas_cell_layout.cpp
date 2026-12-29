@@ -36,14 +36,16 @@ constexpr std::uint32_t k_invalid_row = std::numeric_limits<std::uint32_t>::max(
     return std::nullopt;
   }
   std::sort(sorted.begin(), sorted.end());
-  std::vector<double> unique;
-  unique.reserve(sorted.size());
+  // Compact in place against the last kept value, then release the tail.
+  std::size_t kept = 0U;
   for (const double value : sorted) {
-    if (unique.empty() || !nearlyEqual(unique.back(), value)) {
-      unique.push_back(value);
+    if (kept == 0U || !nearlyEqual(sorted[kept - 1U], value)) {
+      sorted[kept++] = value;
     }
   }
-  return unique;
+  sorted.resize(kept);
+  sorted.shrink_to_fit();
+  return sorted;
 }
 
 [[nodiscard]] std::optional<std::size_t> uniqueCoordinateIndex(
@@ -194,7 +196,9 @@ void mixSignature(std::uint64_t* signature, std::uint64_t value) {
 
 CartesianGasCellLayoutBuildResult buildCartesianGasCellRowLayout(
     const core::SimulationState& state,
-    const core::SimulationConfig& config) {
+    const core::SimulationConfig& config,
+    CartesianGasCellLayoutContent content) {
+  const bool build_row_maps = content == CartesianGasCellLayoutContent::kSpecAndRowMaps;
   CartesianGasCellLayoutBuildResult result;
   const std::size_t cell_count = state.cells.size();
   if (cell_count == 0U) {
@@ -241,16 +245,16 @@ CartesianGasCellLayoutBuildResult buildCartesianGasCellRowLayout(
   if (explicit_spec.has_value()) {
     spec = *explicit_spec;
   } else {
-    const auto x_axis = sortedUniqueCoordinates(state.cells.center_x_comoving, &diagnostic);
-    const auto y_axis = sortedUniqueCoordinates(state.cells.center_y_comoving, &diagnostic);
-    const auto z_axis = sortedUniqueCoordinates(state.cells.center_z_comoving, &diagnostic);
+    auto x_axis = sortedUniqueCoordinates(state.cells.center_x_comoving, &diagnostic);
+    auto y_axis = sortedUniqueCoordinates(state.cells.center_y_comoving, &diagnostic);
+    auto z_axis = sortedUniqueCoordinates(state.cells.center_z_comoving, &diagnostic);
     if (!x_axis.has_value() || !y_axis.has_value() || !z_axis.has_value()) {
       result.diagnostic = std::move(diagnostic);
       return result;
     }
-    x_coordinates = *x_axis;
-    y_coordinates = *y_axis;
-    z_coordinates = *z_axis;
+    x_coordinates = std::move(*x_axis);
+    y_coordinates = std::move(*y_axis);
+    z_coordinates = std::move(*z_axis);
     if (x_coordinates.size() > std::numeric_limits<std::size_t>::max() / y_coordinates.size() ||
         x_coordinates.size() * y_coordinates.size() > std::numeric_limits<std::size_t>::max() / z_coordinates.size() ||
         x_coordinates.size() * y_coordinates.size() * z_coordinates.size() != cell_count) {
@@ -274,21 +278,27 @@ CartesianGasCellLayoutBuildResult buildCartesianGasCellRowLayout(
         .cell_width_z_comoving = *dz};
   }
 
-  hydro::HydroPatchGeometry geometry;
   try {
-    geometry = hydro::makeCartesianPatchGeometry(spec);
+    // One cell with the same origin and widths passes through the same
+    // specification checks without allocating a face per cell.
+    hydro::HydroCartesianPatchSpec probe = spec;
+    probe.nx = probe.ny = probe.nz = 1U;
+    (void)hydro::makeCartesianPatchGeometry(probe);
   } catch (const std::exception& exception) {
     result.diagnostic = std::string("invalid fixed Cartesian patch specification: ") + exception.what();
     return result;
   }
-  if (geometry.cellCount() != cell_count) {
+  if (core::checkedSizeProduct3(spec.nx, spec.ny, spec.nz, "fixed Cartesian patch") != cell_count) {
     result.diagnostic = "fixed Cartesian patch cell count disagrees with dense gas-cell coverage";
     return result;
   }
 
   result.layout.spec = spec;
-  result.layout.dense_row_by_geometry_row.assign(cell_count, k_invalid_row);
-  result.layout.geometry_row_by_dense_row.assign(cell_count, k_invalid_row);
+  std::vector<bool> occupied(cell_count, false);
+  if (build_row_maps) {
+    result.layout.dense_row_by_geometry_row.assign(cell_count, k_invalid_row);
+    result.layout.geometry_row_by_dense_row.assign(cell_count, k_invalid_row);
+  }
   std::unordered_map<std::uint64_t, std::size_t> patch_index_by_id;
   patch_index_by_id.reserve(state.patches.size());
   for (std::size_t patch_index = 0; patch_index < state.patches.size(); ++patch_index) {
@@ -338,17 +348,20 @@ CartesianGasCellLayoutBuildResult buildCartesianGasCellRowLayout(
       result.diagnostic = diagnostic.empty() ? "failed to locate a gas-cell center on the Cartesian lattice" : diagnostic;
       return result;
     }
-    const std::size_t geometry_row = geometry.linearCellIndex((*indices)[0], (*indices)[1], (*indices)[2]);
-    if (result.layout.dense_row_by_geometry_row[geometry_row] != k_invalid_row) {
+    const std::size_t geometry_row =
+        ((*indices)[2] * spec.ny + (*indices)[1]) * spec.nx + (*indices)[0];
+    if (occupied.at(geometry_row)) {
       result.diagnostic = "duplicate physical Cartesian occupancy while mapping dense gas-cell rows";
       return result;
     }
-    result.layout.dense_row_by_geometry_row[geometry_row] = dense_row;
-    result.layout.geometry_row_by_dense_row[dense_row] = static_cast<std::uint32_t>(geometry_row);
+    occupied[geometry_row] = true;
+    if (build_row_maps) {
+      result.layout.dense_row_by_geometry_row[geometry_row] = dense_row;
+      result.layout.geometry_row_by_dense_row[dense_row] = static_cast<std::uint32_t>(geometry_row);
+    }
   }
-  if (std::any_of(result.layout.dense_row_by_geometry_row.begin(), result.layout.dense_row_by_geometry_row.end(),
-                  [](std::uint32_t row) { return row == k_invalid_row; })) {
-    result.diagnostic = "missing physical Cartesian cell after mapping dense gas-cell rows";
+  // cell_count distinct rows in cell_count slots leave no slot empty.
+  if (!build_row_maps) {
     return result;
   }
 
