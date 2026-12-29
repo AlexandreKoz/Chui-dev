@@ -6,10 +6,10 @@ run) and this lane's reading. The reviewer checks them and must agree to every "
 ## Common to all eight
 
 - **Restart is not reachable from `chui`.** `src/core/harness_main.cpp` has no resume option. Only
-  `ReferenceWorkflowOptions::restart_state_override` resumes, and only tests set it. Whether condition 2 needs a
-  command-line resume is an open owner decision.
-- **Frozen baryonic v10 specification is not in the repository** (`docs/repair/*` cite it as supplied by the owner).
-  `BAR-H01` and `BAR-C02` use the baryonic audit instead.
+  `ReferenceWorkflowOptions::restart_state_override` resumes, and only tests set it. The owner decided on 29 December that
+  condition 2 needs it; draft PR 264 adds `--resume`.
+- The baryonic v10 specification is not in the repository. The owner supplied it on 29 December; `BAR-H01` and
+  `BAR-C02` quote it.
 
 ## Order, nearest done first
 
@@ -136,29 +136,50 @@ Lacks: the most. Admission of all of the above and a whole-row lifecycle test. T
 
 ## BAR-H01: Godunov hydrodynamics
 
-Audit: "MUSCL-Hancock, CTU/PPM/linear, HLLC/HLLE retained ... Qualify multi-axis, oblique shocks, passive mass flux,
-positivity/order and AMR."
+Specification: v10 final route consolidation (supplied by the owner, not in the repository). Section 2: "Corrected
+MUSCL–Hancock fast path; multidimensional unsplit CTU; PPM and linear reconstruction; HLLC with HLLE safety
+fallback", evidence "Multi-axis, positivity, convergence, conserved passive fields, CPU performance". Section 4.1:
+"Tests must compare valid combinations" with "correct predictor signs and temporal centering; exact declared comoving
+scale-factor factors; ... transverse terms; fallback flux for every advected scalar, chemistry and dust species;
+positivity; contact/high-Mach and shock treatment; correct Riemann-to-reflux flux registries across AMR levels." and
+"CTU/PPM batch/ghost storage stays scratch-scoped." Section 7: F1 "signed manufactured advection in x/y/z; at a ≠ 1;
+measured smooth convergence"; F3 "Every wave branch transports all enabled fields consistently with mass flux".
 
 | Stage | Required |
 | --- | --- |
-| Reach | Each reconstruction and Riemann solver from a `.param.txt` file |
-| AMR | Refluxed, conservative runs |
+| Reach | Every valid pair of integrator (`muscl_hancock`, `ctu`), reconstruction (linear, PPM) and solver (HLLC, with the HLLE fallback) from a `.param.txt` file |
+| Numerics | F1 and F3 tests as quoted; multi-axis and oblique shocks; positivity; contact and high Mach |
+| AMR | Refluxed, conservative across levels, passive fields included |
 | MPI | 1, 2, 4 ranks |
-| Retry, restart, output | Forced retry, resume and snapshot readback on the AMR deck |
-| Memory | Uniform path geometry, row maps, face lookup, conserved state, ghost snapshot and face records are not admitted |
+| Retry | A rejected step restores the previous state exactly, flux registers included |
+| Restart | Resume equals the direct run |
+| Output | Snapshot readback of gas and passive fields |
+| Modes | Section 6 and 9: each of the four modes runs CPU only, with restart and MPI |
+| Memory | Section 5.1: "Reserve actual concurrent batches; no whole-mesh scratch mirror" |
 
-Lacks: uniform-path admission, a registered lifecycle test.
+Lacks: the only registered smooth convergence test is a 1D sine wave at a = 1 asking for order 0.15, so F1's
+evidence does not exist; no lifecycle test; uniform-path geometry, row maps, face lookup, conserved state, ghost
+snapshot and face records are not admitted. "CPU performance" is a measurement, which the plan leaves outside the
+3 January goal.
 
 ## BAR-C02: fixed reference chemistry
 
-Audit: "Analytic/equilibrium/fixed-detailed and selected C/O/Si/Fe ladder loaders present. Data: independently
-verified CI/RR/DR, photo-rates and energy closure within declared range; stiff reference convergence; B02/B04."
+Specification: v10 section 2: "Fixed equilibrium/analytic test backends and fixed detailed non-equilibrium reference
+including selected metal ions/molecules", ACCEPTED-SCOPE, evidence "Exact network inventory, reaction data, solver
+accuracy". Section 4.2: "Define a concrete reaction database, table dimensionality, interpolation, valid bounds,
+physical units ... before declaring any scientific model complete" and "A subcycle exhaustion is a rejection/retry,
+not a partially advanced physical source." Section 3.2: "commit a complete, conserved, correctly timed update or
+restore the previous legal state". Section 11 leaves the "Exact H/He/H₂, C/O/Si/Fe network and rates" open:
+"Define validated physics manifests with license/provenance and reference comparisons before claiming complete
+models".
 
 | Stage | Required |
 | --- | --- |
-| Reach | Each reference backend from a `.param.txt` file |
-| AMR, MPI, retry, restart, output | As `BAR-H01`, with species budgets |
+| Reach | `analytic_reference`, `equilibrium_primordial` and `fixed_detailed` with the ion ladders, from a `.param.txt` file |
+| AMR, MPI, retry, restart, output | As `BAR-H01`, with species, element, charge and energy budgets; all four modes |
 | Memory | Source-stage rows admitted; composition records shared with `BAR-H01` are not |
 
-Lacks: lifecycle test, the shared records. Verified rate data is missing (validation, not invented here). Its code is
-in files A6 is changing, so it waits for A6.
+State of the data: the networks and the ion-ladder loader are in the code. The ion dataset is not in the repository
+or this machine. The repository's own review of it says `verification unverified`, no metal photo-rates, no low
+temperature dielectronic resonances, range 1e4 to 1e8 K, licence unresolved. The hybrid and detailed rate sets need
+`thermochemistry_allow_unqualified_rates`. **Blocked on an owner choice and on data**; see the thread.
