@@ -238,6 +238,28 @@ requirement yet, so none lacks fewer than one.
 | `MHD-BP08` | code | 5 | no | not shown | not shown | none | no | The benchmark reports it as not evaluated |
 | `MHD-BP09` | code | 5 | no | not shown | not shown | none | no | The benchmark reports it as not evaluated |
 | `MHD-BP10` | code | 5 | no | not shown | not shown | none | no | The benchmark is a memory model only, with no process memory reading |
+| `RBA-K01` | code | 5 | part | not shown | not shown | part | no | No admitted capability matrix over output, backend and cross products |
+| `RBA-K03` | proof | 4 | met | not shown | not shown | part | no | Ownership, phase quadrature, coefficient ranges and conservative capture shown together |
+| `RBA-K09` | proof | 4 | met | not shown | not shown | part | no | Once-only radiant budget, frame and spectrum closure, memory |
+| `RBA-K15` | code | 5 | part | not shown | not shown | part | no | Cosmological redshift and expansion energy ledger is not complete |
+| `RBA-K16` | proof | 5 | part | not shown | not shown | part | no | Reduced light speed qualified on the isolated grey case only |
+| `RBA-K17` | code | 5 | part | not shown | not shown | part | no | The coupling order is first order, not symmetric (C7) |
+| `RBA-K19` | code | 5 | part | not shown | not shown | part | no | Radiation science output is refused in collective single-file mode; black hole catalogue |
+| `RBA-K21` | code | 5 | refused | not shown | not shown | none | no | Resolved inward supply is refused |
+| `RBA-K26` | code | 5 | no | not shown | not shown | none | no | Delayed binaries are not written |
+| `RBA-K27` | code | 5 | no | not shown | not shown | none | no | Alternative seeds are not written; thresholds also needed |
+| `RBA-K28` | code | 5 | refused | not shown | not shown | part | no | Magnetic jets are refused |
+| `RBA-K29` | code | 5 | refused | not shown | not shown | part | no | Resolved nozzle is refused |
+| `RBA-K30` | code | 5 | part | not shown | not shown | part | no | Refinement criteria and thresholds are missing |
+| `RBA-K31` | code | 5 | no | not shown | not shown | part | no | Direct rays are a kernel, not wired into a run |
+| `RBA-K32` | code | 5 | no | not shown | not shown | part | no | Variable Eddington tensor is a kernel, not wired into a run |
+| `RBA-K33` | code | 5 | no | not shown | not shown | part | no | Monte Carlo is a kernel, with no driver or output |
+| `RBA-K34` | code | 5 | refused | not shown | not shown | none | no | Hard AGN X-rays are refused; tables also needed |
+| `RBA-K35` | code | 5 | refused | not shown | not shown | none | no | UV, IR and dust are refused; tables also needed |
+| `RBA-K36` | code | 5 | no | not shown | not shown | none | no | No GPU radiation module, and no GPU here |
+| `RBA-K37` | code | 5 | refused | not shown | not shown | none | no | Non-ideal RMHD is refused (C10) |
+| `RBA-K38` | code | 5 | refused | not shown | not shown | none | no | Combined recursive stepping is refused (B8, C10) |
+| `RBA-K39` | code | 5 | refused | not shown | not shown | none | no | Cosmological reduced light speed is refused (C10) |
 
 ## Closed by PR #169 (`2d3f359`)
 
