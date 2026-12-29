@@ -729,7 +729,41 @@ void testFineStructureWithoutRadiationIsExact() {
   }
 }
 
+// A16: the energy ledger integrates the same combination of substep rates as the
+// accepted (extrapolated) state, so it closes on a strongly cooling hot cell.
+void testEnergyLedgerFollowsAcceptedState() {
+  ThermochemistryConfig config;
+  config.allow_unqualified_rates = true;
+  config.backend = ThermochemistryBackend::kFixedHybrid;
+  // Closure over dE leaves only the collisional-ionization work, which this
+  // balance does not list, so a converged run is the reference.
+  const auto closureRatio = [](const ThermochemistryConfig& solver_config) {
+    const ThermochemistrySolver solver(solver_config);
+    ThermochemistryCellInput input = primordialInput(1.0, uFromTemperature(1.0e7, 0.6));
+    input.species_cm3[idx(S::kHII)] = input.species_cm3[idx(S::kHI)];
+    input.species_cm3[idx(S::kHI)] = 0.0;
+    input.species_cm3[idx(S::kHeIII)] = input.species_cm3[idx(S::kHeI)];
+    input.species_cm3[idx(S::kHeI)] = 0.0;
+    ThermochemistryCellOutput out;
+    SourceLedger ledger;
+    solver.advanceCell(input, 1.0e14, out, ledger);
+    assert(out.status == SourceAdvanceStatus::kCompleted);
+    assert(out.temperature_k < 8.0e6);
+    return (ledger.thermal_energy_delta_erg -
+            (ledger.heating_gain_erg - ledger.radiative_loss_erg + ledger.floor_injection_erg)) /
+        ledger.thermal_energy_delta_erg;
+  };
+  ThermochemistryConfig converged = config;
+  converged.relative_tolerance = 1.0e-7;
+  converged.max_substeps = 1000000U;
+  const double at_default = closureRatio(config);
+  const double at_converged = closureRatio(converged);
+  std::fprintf(stderr, "A16 ledger: closure/dE default=%.4e converged=%.4e\n", at_default, at_converged);
+  assert(std::abs(at_default - at_converged) <= 1.0e-3);
+}
+
 int main() {
+  testEnergyLedgerFollowsAcceptedState();
   testAtomicHydrogenHeliumOwnedByRadiation();
   testFineStructureWithoutRadiationIsExact();
   testCosmologicalStartFormsH2();
