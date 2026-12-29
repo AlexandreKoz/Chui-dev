@@ -11,6 +11,15 @@ Known limitation (third review): a point-source ionization front into dense gas 
 step hands to the cell solver (`radiation_transport.cpp`, unchanged here), so retries cannot help. It needs its own
 order. The tolerance must not be loosened.
 
+## 2026-12-29 — register update: PRs #242, #243, #244, #245, #247, #248, #249 and two new orders (items OPEN)
+
+Open items of each pull request, with the order that takes it: `docs/swarm/leftovers.md`. New orders, both without a
+date: **C11**, a bright source into dense gas aborts fail-closed in the first-order transport step; **C12**, no stellar
+or black hole spectral table (`RBA-K14`), whose source is the owner's choice and must agree with the most advanced
+literature available. The AMR reflux neighbour check moves to A23. Neutrino zoom runs with `transfer_ratio` or
+`linear_response` are admitted (#248); the CLASS 1% gate is `NOT_RUN` for lack of reference data. No source-complete
+claim is made.
+
 ## 2026-12-28 — A13: star-forming equation of state (MERGED; items OPEN)
 
 Physics audit finding 1: the effective temperature now follows Springel & Hernquist (2003) Figure 1 within 0.1 dex at
