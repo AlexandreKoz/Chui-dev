@@ -1,4 +1,4 @@
-## 2026-12-28 — A13: star-forming equation of state (IN REVIEW; items OPEN)
+## 2026-12-28 — A13: star-forming equation of state (MERGED; items OPEN)
 
 Physics audit finding 1: the effective temperature now follows Springel & Hernquist (2003) Figure 1 within 0.1 dex at
 `q_EOS = 1` (`unit_effective_multiphase_ism`). Open: the primordial rate set is still gated as unqualified in the
@@ -32,6 +32,16 @@ Full list of open items, with the order that takes each: `docs/swarm/leftovers.m
 - **A18 (#238, PARTIAL).** Fresh `cosmo_cube` and `zoom_in` compositions start with residual free electrons, and C II
   and O I fine-structure cooling includes the CMB. Open: no committed test through the two workflow call sites; ladder
   and element-table C II and O I losses get no CMB term (A16).
+
+## 2026-12-29 — cosmic ray force, first-step gravity limit and memory admission, PRs #234, #239, #241 (MERGED; items OPEN)
+
+- **D3 (#234, PARTIAL).** The false sideways two-moment force next to a zero-field region is fixed. Cosmic rays stay
+  refused at startup.
+- **A20 (#239, PARTIAL).** The first global step of a fresh run obeys the gravity timestep limit, and a plane-wave
+  linear-growth test (1%) guards the gravity force. Open: AMR gas with the limit binding.
+- **A14 (#241, PARTIAL).** Admitted before allocation: the AGN gather receive buffer, the non-MHD AMR donor list (own
+  counted limit), restart-set manifest metadata and the 21 cm collision table. Open rows are in
+  `docs/swarm/leftovers.md`.
 
 ## 2026-12-25 — B3 (MHD-21B): chemistry with MHD on several ranks (IN REVIEW; items OPEN)
 
