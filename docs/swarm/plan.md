@@ -202,6 +202,24 @@ files against the other running orders before starting them, B10 against A18 in 
 
 Make the full test suite faster after 3 January.
 
+## Decisions of 29 December 2026
+
+1. **#212 (B10)** merges as partial, with the dual-energy mode off by default, after its related tests are rerun on the
+   current `swarm/integration`. It is not for science runs yet. The 0.1% fallback limit stays; acceptance test 1 stays
+   failed.
+2. **B10's next step** is a shock check in the selection rule: in cells compressing faster than the sound speed, keep
+   the total-energy value when it is positive and above the entropy value. Then repeat the colliding streams at bulk
+   speed 0 to 30, the cold flow, and a cold compressing flow with no shock; rerun `cube_mhd_ref_v01` and report how much
+   energy is removed inside and outside compressing cells; compare 16^3 and 32^3. If cold smooth flow heats up falsely,
+   stop and show the owner.
+3. **C11** is issued before C7. **C11, C12 and A6** are issued and start now.
+4. **A6** may share `docs/configuration.md`, `src/core/config.cpp` and `config.hpp` with open work. The branch that
+   merges later takes in the earlier one. This exception covers those files only.
+5. **A7** follows A6. **B9** starts after #212. Their order files are drafts awaiting approval.
+6. The full run on the current `swarm/integration`, including C5 stage 2, finishes before the next batch of merges. It
+   is split over four machines.
+7. Until 3 January, partial orders are finished before new ones are opened.
+
 ## Follow-up orders
 
 Added on 28 December 2026 for leftovers that no order above covers. D9 is issued, A14 has an approved order file
@@ -223,8 +241,8 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A23 | Retry, restart and rank follow-up: what A15 leaves open (`orders/a23.md`) | A | A15; after 3 January |
 | A21 | Neutrino particle follow-up: what A9 leaves open under `EXP-N04`, `N05-b` (`orders/a21.md`) | A | A9; A12 for hierarchical steps; after 3 January |
 | A22 | Neutrino phase sampling: `EXP-N02` (`orders/a22.md`) | A | A9; after 3 January |
-| C11 | Bright source into dense gas: the abort in the first-order transport step (`orders/c11.md`) | C | C5; no date |
-| C12 | Stellar and black hole spectral tables, `RBA-K14` (`orders/c12.md`) | C | C5; no date |
+| C11 | Bright source into dense gas: the abort in the first-order transport step (`orders/c11.md`) | C | C5; issued 29 December, before C7 |
+| C12 | Stellar and black hole spectral tables, `RBA-K14` (`orders/c12.md`) | C | C5; issued 29 December |
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
 | D11 | Cosmic rays from AGN jets (the jet part of `EXP-CR05-a`); not issued | D | D3 |
 | D12 | Shock finder and shock injection (the shock part of `EXP-CR05-a`); not issued | D | D3 |
