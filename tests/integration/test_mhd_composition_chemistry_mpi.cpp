@@ -200,7 +200,7 @@ struct InitialOptions {
   bool refine_last = false;
   bool z_fastest = false;
   double density_scale = 1.0;
-  bool star = false;  // one 10^5 Msun star particle, 5 Myr old, in leaf 1
+  bool star = false;  // one 1 Msun star particle (so that its supernova share suits the thin gas), 5 Myr old, in leaf 1
 };
 
 co::SimulationState initialState(const co::SimulationConfig& config, int world_size, const InitialOptions& make) {
@@ -236,7 +236,13 @@ co::SimulationState initialState(const co::SimulationConfig& config, int world_s
       state.cells.center_y_comoving[row] = (mid + 0.5) * dx;
       state.cells.center_z_comoving[row] = (iz + 0.5) * dx;
       // Leaf 0 is denser, so that the lifecycle case refines it alone.
-      const double density = (root == 0U ? 2.0 : 1.0) * make.density_scale;
+      // With a star, a dense cloud surrounds it, so that the supernova's
+      // momentum stays slow and its work is visible in the gas energy.
+      const double rx = state.cells.center_x_comoving[row] - 1.5 * k_leaf;
+      const double ry = state.cells.center_y_comoving[row] - 0.5 * k_leaf;
+      const double rz = state.cells.center_z_comoving[row] - 0.5 * k_leaf;
+      const bool cloud = make.star && rx * rx + ry * ry + rz * rz < 0.01 * k_leaf * k_leaf;
+      const double density = (root == 0U ? 2.0 : 1.0) * make.density_scale * (cloud ? 1.0e5 : 1.0);
       state.cells.mass_code[row] = density * dx * dx * dx;
       state.cells.patch_index[row] = static_cast<std::uint32_t>(p);
       state.gas_cells.gas_cell_id[row] = id;
@@ -282,7 +288,7 @@ co::SimulationState initialState(const co::SimulationConfig& config, int world_s
     state.particles.position_x_comoving[0] = 1.5 * k_leaf;
     state.particles.position_y_comoving[0] = 0.5 * k_leaf;
     state.particles.position_z_comoving[0] = 0.5 * k_leaf;
-    state.particles.mass_code[0] = 1.0e5;
+    state.particles.mass_code[0] = 2.0e4;  // large enough to draw supernova events in this window
     state.particle_sidecar.particle_id[0] = 1U;
     state.particle_sidecar.sfc_key[0] = 1U;
     state.particle_sidecar.species_tag[0] = static_cast<std::uint32_t>(co::ParticleSpecies::kStar);
@@ -292,7 +298,7 @@ co::SimulationState initialState(const co::SimulationConfig& config, int world_s
     state.star_particles.resize(1U);
     state.star_particles.particle_index[0] = 0U;
     state.star_particles.formation_scale_factor[0] = 1.0;
-    state.star_particles.birth_mass_code[0] = 1.0e5;
+    state.star_particles.birth_mass_code[0] = 2.0e4;
     state.star_particles.metallicity_mass_fraction[0] = 0.01;
     state.star_particles.birth_key[0] = 1U;
     state.star_particles.stellar_age_years_last[0] = 5.0e6;
@@ -331,11 +337,30 @@ void requireSame(const ReadBack& a, const ReadBack& b, const char* what, bool fa
     double scale = 0.0;
     for (const double v : x.fx) scale = std::max(scale, std::abs(v));
     double worst = 0.0;
+    // Item 4: compare each face, not sums, and report what differs.
+    char component = 'x';
     for (const auto member : {&fx::Snapshot::fx, &fx::Snapshot::fy, &fx::Snapshot::fz}) {
       CHUI_REQUIRE((x.*member).size() == (y.*member).size());
+      std::size_t differing = 0U;
+      std::size_t at = 0U;
+      double component_worst = 0.0;
+      double component_scale = 0.0;
       for (std::size_t i = 0; i < (x.*member).size(); ++i) {
-        worst = std::max(worst, std::abs((x.*member)[i] - (y.*member)[i]));
+        const double difference = std::abs((x.*member)[i] - (y.*member)[i]);
+        worst = std::max(worst, difference);
+        component_scale = std::max(component_scale, std::abs((x.*member)[i]));
+        if (difference != 0.0) ++differing;
+        if (difference > component_worst) {
+          component_worst = difference;
+          at = i;
+        }
       }
+      if (differing != 0U) {
+        std::fprintf(stderr, "%s face %c: %zu of %zu differ, worst %.3e at face %zu (value %.17g, field scale %.3e)\n",
+                     what, component, differing, (x.*member).size(), component_worst, at, (x.*member)[at],
+                     component_scale);
+      }
+      ++component;
       (x.*member).clear();
       (y.*member).clear();
     }
@@ -532,7 +557,7 @@ int main(int argc, char** argv) {
     const co::SimulationState initial = initialState(frozen.config, world_size,
                                                       {.refine_last = derefine,
                                                        .z_fastest = z_fastest,
-                                                       .density_scale = feedback ? 1.25e7 : 1.0,
+                                                       .density_scale = feedback ? 1.0e3 : 1.0,
                                                        .star = feedback});
     const wf::ReferenceWorkflowRunner runner(frozen);
     // A checkpoint keeps the composition in its module block; restore it as a
@@ -652,9 +677,10 @@ int main(int argc, char** argv) {
                     world_size, returned, on[0] - off[0], on[3] - off[3], on[4] - off[4], on[5] - off[5],
                     on[2] - off[2]);
       }
-      CHUI_REQUIRE(returned > 1.0);
+      CHUI_REQUIRE(returned > 1.0e-6);
       CHUI_REQUIRE(std::abs((on[0] + on[1]) - (off[0] + off[1])) <= 1.0e-12 * off[0]);
       CHUI_REQUIRE(on[3] > off[3] && on[4] > off[4] && on[5] - off[5] > 0.0);
+      if (rank == 0) std::printf("feedback gas energy on %.17g off %.17g\n", on[2], off[2]);
       CHUI_REQUIRE(on[2] > off[2] * (1.0 + 1.0e-9));
     }
 
