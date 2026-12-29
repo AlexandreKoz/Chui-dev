@@ -669,6 +669,17 @@ ProductionAmrRegridIdWindow rankStripedAmrRegridIdWindow(
     }
     return global_max + 1U + r * per_rank;
   };
+  // The upper half of the gas-cell range belongs to particles born during a run
+  // (stars, black holes). The whole window of every rank must stay below it, so
+  // every rank refuses the same plan.
+  constexpr std::uint64_t k_generated_id_tag = std::uint64_t{1} << 63U;
+  if (gas_cell_ids_per_rank != 0U && global_max_gas_cell_id < k_generated_id_tag &&
+      gas_cell_ids_per_rank >
+          (k_generated_id_tag - global_max_gas_cell_id - 1U) / static_cast<std::uint64_t>(world_size)) {
+    throw std::overflow_error(
+        "rankStripedAmrRegridIdWindow: new gas cell IDs would enter the upper half reserved for particles "
+        "born during a run");
+  }
   return ProductionAmrRegridIdWindow{
       .first_patch_id = stripe(global_max_patch_id, patch_ids_per_rank),
       .patch_id_count = patch_ids_per_rank,

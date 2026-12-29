@@ -158,17 +158,25 @@ spectral::ProviderValue CrLossProvider::gammaRayEmissivity() const {
   return spectral::ProviderValue::unavailable("gamma-ray emissivity needs pion-decay tables (not in pass 01)");
 }
 
-void applyGreyProtonLosses(std::vector<double>& e, std::span<const double> n_e, double dt, const CrLossProvider& provider,
+void applyGreyProtonLosses(std::vector<double>& e, std::span<const double> n_e, std::span<const double> n_nucleon,
+                           double dt, const CrLossProvider& provider,
                            std::vector<double>& gas_heating, double cell_volume, CrGreyLossLedger& ledger) {
   const double coulomb = provider.protonCoulombCoefficient().require("proton Coulomb loss");
   const double hadronic = provider.protonHadronicCoefficient().require("proton hadronic loss");
   const double f_th = provider.hadronicThermalizedFraction().require("hadronic thermalized fraction");
-  if (n_e.size() != e.size() || gas_heating.size() != e.size()) throw std::invalid_argument("CR loss array sizes differ");
-  const double total = coulomb + hadronic;
+  if (n_e.size() != e.size() || n_nucleon.size() != e.size() || gas_heating.size() != e.size()) {
+    throw std::invalid_argument("CR loss array sizes differ");
+  }
   for (std::size_t c = 0; c < e.size(); ++c) {
-    if (!(n_e[c] >= 0.0)) throw std::invalid_argument("electron density must be >= 0");
-    const double lost = e[c] * -std::expm1(-total * n_e[c] * dt);
-    const double to_gas = total > 0.0 ? lost * (coulomb + f_th * hadronic) / total : 0.0;
+    if (!(n_e[c] >= 0.0) || !(n_nucleon[c] >= 0.0)) {
+      throw std::invalid_argument("electron and nucleon densities must be >= 0");
+    }
+    // Coulomb losses act on free electrons; hadronic losses on all nucleons, neutral or ionized.
+    const double coulomb_rate = coulomb * n_e[c];
+    const double hadronic_rate = hadronic * n_nucleon[c];
+    const double total = coulomb_rate + hadronic_rate;
+    const double lost = e[c] * -std::expm1(-total * dt);
+    const double to_gas = total > 0.0 ? lost * (coulomb_rate + f_th * hadronic_rate) / total : 0.0;
     e[c] -= lost;
     gas_heating[c] += to_gas;
     ledger.cr_energy_lost += lost * cell_volume;

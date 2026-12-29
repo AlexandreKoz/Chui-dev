@@ -267,7 +267,7 @@ void testLosses() {
   cr::CrGreyLossLedger ledger;
   bool threw = false;
   try {
-    cr::applyGreyProtonLosses(e, n_e, 1.0, cr::CrLossProvider{}, heat, 1.0, ledger);
+    cr::applyGreyProtonLosses(e, n_e, n_e, 1.0, cr::CrLossProvider{}, heat, 1.0, ledger);
   } catch (const std::runtime_error&) {
     threw = true;
   }
@@ -276,11 +276,23 @@ void testLosses() {
       "# schema: chui_cr_loss_rates_v1\n# reference: synthetic test values (not physical)\n"
       "proton_coulomb_cm3_s 2.0e-3\nproton_hadronic_cm3_s 1.0e-3\nhadronic_thermalized_fraction 0.25\n",
       "synthetic");
-  cr::applyGreyProtonLosses(e, n_e, 100.0, cr::CrLossProvider(table), heat, 1.0, ledger);
+  cr::applyGreyProtonLosses(e, n_e, n_e, 100.0, cr::CrLossProvider(table), heat, 1.0, ledger);
   CHUI_REQUIRE(closeRel(e[0], std::exp(-3.0e-3 * 100.0), 1.0e-14));
   CHUI_REQUIRE(closeRel(ledger.cr_energy_lost, ledger.gas_heating + ledger.escaping, 1.0e-14));
   CHUI_REQUIRE(closeRel(ledger.escaping / ledger.cr_energy_lost, 0.75 / 3.0, 1.0e-12));
   CHUI_REQUIRE(!cr::CrLossProvider(table).secondaryElectronSource().known());
+
+  // Neutral gas: no free electrons, so no Coulomb loss, but every nucleon still takes hadronic losses.
+  std::vector<double> neutral_e(4, 1.0);
+  std::vector<double> neutral_heat(4, 0.0);
+  const std::vector<double> no_electrons(4, 0.0);
+  const std::vector<double> nucleons(4, 2.0);
+  cr::CrGreyLossLedger neutral;
+  cr::applyGreyProtonLosses(neutral_e, no_electrons, nucleons, 100.0, cr::CrLossProvider(table), neutral_heat, 1.0,
+                            neutral);
+  CHUI_REQUIRE(closeRel(neutral_e[0], std::exp(-1.0e-3 * 2.0 * 100.0), 1.0e-14));
+  CHUI_REQUIRE(closeRel(neutral.gas_heating, 0.25 * neutral.cr_energy_lost, 1.0e-12));
+  CHUI_REQUIRE(closeRel(neutral.escaping, 0.75 * neutral.cr_energy_lost, 1.0e-12));
 }
 
 // Corrective pass 04 (A01-12): realizability of bin moments; N = 0 with

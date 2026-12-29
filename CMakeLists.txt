@@ -1121,6 +1121,14 @@ if(COSMOSIM_ENABLE_TESTS)
     restart scheduler hydro gas workflow geometry integration)
 
   add_executable(
+    test_integration_reference_workflow_cosmological_composition
+    tests/integration/test_reference_workflow_cosmological_composition.cpp)
+  target_link_libraries(test_integration_reference_workflow_cosmological_composition PRIVATE cosmosim_all)
+  add_test(
+    NAME integration_reference_workflow_cosmological_composition
+    COMMAND test_integration_reference_workflow_cosmological_composition)
+
+  add_executable(
     test_integration_restart_equivalence_reference_workflow_hydro
     tests/integration/test_restart_equivalence_reference_workflow_hydro.cpp)
   target_link_libraries(test_integration_restart_equivalence_reference_workflow_hydro PRIVATE cosmosim_all)
@@ -2063,7 +2071,7 @@ if(COSMOSIM_ENABLE_TESTS)
     # A2: a rejected global step with gas is rolled back and retried.
     add_executable(test_integration_global_step_gas_retry_mpi tests/integration/test_global_step_gas_retry.cpp)
     target_link_libraries(test_integration_global_step_gas_retry_mpi PRIVATE cosmosim_all)
-    foreach(chui_retry_case IN ITEMS sources hydro regrid mhd)
+    foreach(chui_retry_case IN ITEMS sources hydro regrid mhd gravity)
       foreach(chui_retry_np IN ITEMS 1 2 4)
         set(chui_retry_test integration_global_step_gas_retry_${chui_retry_case}_mpi_np${chui_retry_np})
         add_test(
@@ -2073,6 +2081,18 @@ if(COSMOSIM_ENABLE_TESTS)
         set_tests_properties(${chui_retry_test} PROPERTIES
           LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
       endforeach()
+    endforeach()
+    # A15: one ParticleIDs set across ranks, at snapshot write and at resume.
+    add_executable(test_integration_snapshot_identity_mpi tests/integration/test_snapshot_identity_mpi.cpp)
+    target_link_libraries(test_integration_snapshot_identity_mpi PRIVATE cosmosim_all)
+    foreach(chui_identity_np IN ITEMS 1 2 4)
+      set(chui_identity_test integration_snapshot_identity_mpi_np${chui_identity_np})
+      add_test(
+        NAME ${chui_identity_test}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_identity_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_snapshot_identity_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(${chui_identity_test} PROPERTIES
+        LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 600)
     endforeach()
     # B3 (MHD-21B): table coefficients with gas composition on several ranks.
     # The one-rank run writes the reference that the 2- and 4-rank runs compare.

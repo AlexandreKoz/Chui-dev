@@ -52,7 +52,6 @@ treepm_update_cadence_steps = 1
 enable_stellar_evolution = true
 stellar_evolution_table_path = resources/stellar_evolution/test_synthetic_v2.txt
 stellar_evolution_require_production_table = false
-metal_species_mode = total_only
 enable_metal_diffusion = true
 metal_diffusion_model = smagorinsky
 metal_diffusion_time_integrator = rkl2
@@ -81,6 +80,13 @@ sf_min_remaining_gas_mass_code = 1 msun
 sf_temperature_safety_ceiling_k = 0.0
 sf_stochastic_spawning = true
 sf_random_seed = 123456789
+# Cooling: equilibrium primordial network (order A16). Its rates are not yet
+# verified against their publications (docs/chemistry_rate_provenance.md).
+thermochemistry_backend = equilibrium_primordial
+thermochemistry_allow_unqualified_rates = true
+# The new cooling tracks elements, so metal mixing is element-resolved here.
+metal_species_mode = core_elements
+uv_background_model = none
 
 [analysis]
 enable_diagnostics = true
