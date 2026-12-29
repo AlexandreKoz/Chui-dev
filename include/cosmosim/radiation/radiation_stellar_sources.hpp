@@ -19,7 +19,8 @@
 //   E_g = M_* int_{tau0}^{tau1} L_g(tau, Z) dtau,
 // where L_g is the table's piecewise-linear interpolant in age (exact
 // integral over the union of nodes) and linear in log10 Z between bracketing
-// metallicities. Ages beyond the table, Z outside the table, or group edges
+// metallicities. Z below k_ssp_metallicity_floor is evaluated at the floor and
+// counted. Ages beyond the table, any other Z outside the table, or group edges
 // that differ from the RT definition are REFUSED (no extrapolation, no
 // substituted spectrum). Emission is a pure function of age, so disjoint
 // accepted intervals emit each photon exactly once (no pending state).
@@ -45,6 +46,9 @@
 namespace cosmosim::radiation {
 
 inline constexpr const char* k_ssp_group_luminosity_schema = "chui_ssp_group_luminosity_v1";
+// Owner setting (2026-12-29, order C12): stars below this metallicity,
+// including Z = 0, use the values at it and are counted.
+inline constexpr double k_ssp_metallicity_floor = 1.0e-5;
 
 struct StellarLuminosityTable {
   std::string sha256;
@@ -74,6 +78,7 @@ void requireMatchingGroupEdges(const StellarLuminosityTable& table, const Radiat
 
 struct StellarRadiationSourceReport {
   std::uint64_t sources = 0U;
+  std::uint64_t metallicity_floored = 0U;  // stars evaluated at k_ssp_metallicity_floor
   double emitted_energy_code = 0.0;
   double table_photons = 0.0;          // sum of the table Q integrals (knot-exact, pass 02 N03)
   double transported_photon_equivalent = 0.0;  // sum E_g / <h nu>_g of the RT definition
