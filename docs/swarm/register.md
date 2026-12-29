@@ -47,7 +47,7 @@ Conditions lacking, over all 178 requirements:
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 2 | 1 | 8 | 74 | 93 |
+| 0 | 2 | 1 | 7 | 75 | 93 |
 
 ## Order delivery
 
@@ -124,10 +124,10 @@ merged pull request worked on are in the next table.
 | `BAR-A04` | met | whole row not shown | not shown | part | part | `integration_amr_predictive_empty_rank_mpi_np4` | #201 | no | 4 |
 | `BAR-G01` | met | particle copies stale inside a step | not shown | part | part | `integration_gas_particle_mirror_mpi_np4`, `unit_pm_solver`, `integration_dmo_first_step_gravity_limit_mpi_np4`, `validation_dmo_plane_wave_linear_growth` | #195, #202, #223, #239, #243 | no | 4 |
 | `BAR-T01` | partial | stale_within_cadence retry refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_hydro_mpi_np4` | #187, #202 | no | 5 |
-| `MHD-C20-01` | met | met | no admission recorded for the commit protocol | met | met | `integration_mhd_output_set_mpi_np4` | #171 | no | 1 |
+| `MHD-C20-01` | met | met | commit protocol metadata reserved; the restart writer does not reserve | met | met | `integration_mhd_output_set_mpi_np4` | #171 | no | 1 |
 | `MHD-C20-02` | met | met | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no | 1 |
 | `MHD-C20-03` | partial | whole row not shown (retry limits) | not shown | part | part | `integration_amr_regrid_kick_mhd_mpi_np4` | #177, #187 | no | 5 |
-| `MHD-C20-04` | met | readback on refined grids not shown | manifest metadata not reserved | met | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247 | no | 2 |
+| `MHD-C20-04` | met | readback on refined grids not shown | restart manifest reserved; snapshot set marker and validator ID list are not | met | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247 | no | 2 |
 | `MHD-21A` | partial | retry and restart over tiled composition not shown in the PR; open-boundary admission untested | met | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208 | no | 3 |
 | `MHD-F1` | partial | mixed refine/coarsen untested | not shown | pending | part | `unit_mhd_composite_prolongation` | #191, #200, #212 | no | 5 |
 | `MHD-F2` | met | coarse-fine EMF authority open | not shown | part | part | `unit_mhd_tiled_edge_consistency` | #189 | no | 4 |
@@ -141,7 +141,7 @@ merged pull request worked on are in the next table.
 | `RBA-K05` | met | retry injection and HDF5 restart shown; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no | 3 |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no | 4 |
 | `RBA-K07` | met | tidal context not evaluated | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #174, #220 | no | 4 |
-| `RBA-K08` | met | whole row not shown | met | part | part | `unit_rt_bh_agn_pass02` | #214 | no | 3 |
+| `RBA-K08` | met | whole row not shown | part: AGN and black-hole support exchange not reserved | part | part | `unit_rt_bh_agn_pass02` | #214 | no | 4 |
 | `RBA-K10` | met | no restart or split-gas test of a refined support | not shown | part | met | `unit_rt_bh_agn_pass03`, `integration_bh_engine_interval` | #185 | no | 3 |
 | `RBA-K11` | met | grey row-order path untested | not shown | part | part | `unit_rt_photochemistry_runtime`, `unit_rmhd_integration` | #194, #199 | no | 4 |
 | `RBA-K12` | partial | no RMHD deck runs | not shown | part | part | `unit_rt_bh_agn_pass02` | #182 | no | 5 |
@@ -155,7 +155,7 @@ merged pull request worked on are in the next table.
 | `RBA-K25` | partial | recoil off | not shown | part | part | `integration_bh_engine_interval` | #174 | no | 5 |
 | `EXP-S01` | met | consumer proof for cosmic rays missing | not shown | pending | part | `unit_thermochemistry_backends` | #172, #179 | no | 4 |
 | `EXP-S02` | partial | CMB data and constants missing | not shown | part | part | `unit_spectral_data` | #172, #179 | no | 5 |
-| `EXP-S03-a` | met | MPI and output shown; restart and AMR output not shown | collision table not reserved | met | part | `integration_distributed_rays_mpi_np4` | #173, #183, #190 | no | 3 |
+| `EXP-S03-a` | met | MPI and output shown; restart and AMR output not shown | collision table reserved; other buffers not audited | met | part | `integration_distributed_rays_mpi_np4` | #173, #183, #190 | no | 3 |
 | `EXP-S03-b` | hierarchical steps refused | MHD with AMR regrid not run through the workflow | met | part | part | `integration_lightcone_mpi_np4` | #216, #231, #236 | no | 4 |
 | `EXP-N01` | met | CLASS comparison not run | not shown | no test added by a merged PR | part | `unit_cosmological_background` (not changed by #172) | #172 | no | 4 |
 | `EXP-N02` | partial | phase sampling open | not shown | part | part | `unit_spectral_data` | #172 | no | 5 |
@@ -589,7 +589,7 @@ A row not listed here was not changed. No row is source complete.
 | #207 | none | accepted | none | Ledger note on possible speed-ups; no code |
 | #209 | none | accepted | none | Proposes order A12 (hierarchical time steps for gas runs). Not started |
 | #210 | A3 | accepted | `BAR-M01`, `C01` (`B04`, `B05`); `RBA-K20` | Gas composition is admitted before allocation and refused on all ranks; node memory band is atomic. `EXP-I04` unchanged |
-| #208 | B2 | accepted | `MHD-C20-02`, `C20-04` | Donor cap checked before allocation; magnetic output verified on readback; composition buffers under their own limit (owner's choice). Open: the non-MHD AMR donor list is uncapped; checkpoint manifest metadata is not reserved |
+| #208 | B2 | accepted | `MHD-C20-02`, `C20-04` | Donor cap checked before allocation; magnetic output verified on readback; composition buffers under their own limit (owner's choice). Open then: the non-MHD AMR donor list and checkpoint manifest metadata (both reserved since) |
 | #213 | B2 follow-up | accepted | `MHD-MP03` | Only MHD and composition traffic counts against the MHD communication budget. A new MHD communication label must be added to the list |
 | #214 | A4 | accepted | `RBA-K02`, `K08` (`F06`, `EXP-A06-06`) | Source transactions publish as a group with no allocation after the vote. `K02` stays partial |
 | #216 | D5 | accepted | `EXP-S03-b` | Evolving lightcone maps of y, optical depth, kSZ and dispersion measure. MHD and hierarchical steps are refused; no HEALPix. Full suite not run by the author |
