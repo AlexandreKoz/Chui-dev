@@ -44,6 +44,7 @@
 #include "cosmosim/physics/composition_particle_closure.hpp"
 #include "cosmosim/physics/composition_transport.hpp"
 #include "cosmosim/physics/metal_ion_network.hpp"
+#include "cosmosim/physics/radiation_background.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
 
 namespace {
@@ -166,13 +167,13 @@ void addMetals(co::SimulationState& state, const ph::CompositionLayout& layout, 
 // Synthetic C and O ladder rates (test values, not atomic data).
 std::string ladderTable() {
   std::string text = "schema chui_metal_ion_rates_v1\nprovenance synthetic B9 test fixture (not physical data)\n"
-                     "license test-only\nverification unverified\ntemperature_grid_log10_k 0 5 10\n";
+                     "license test-only\nverification unverified\ntemperature_grid_log10_k 2 1 9\n";
   for (const auto& [symbol, z] : {std::pair<const char*, int>{"C", 6}, std::pair<const char*, int>{"O", 8}}) {
     for (int k = 0; k <= z; ++k) {
       const std::string stage = std::string(symbol) + " " + std::to_string(k);
-      text += "rate " + stage + " collisional_ionization " + (k == z ? "-inf -inf -inf" : "-18 -18 -18") + "\n";
-      text += "rate " + stage + " recombination " + (k == 0 ? "-inf -inf -inf" : "-18 -18 -18") + "\n";
-      text += "rate " + stage + " cooling -35 -35 -35\n";
+      text += "rate " + stage + " collisional_ionization " + (k == z ? "-inf -inf" : "-18 -18") + "\n";
+      text += "rate " + stage + " recombination " + (k == 0 ? "-inf -inf" : "-18 -18") + "\n";
+      text += "rate " + stage + " cooling -35 -35\n";
     }
   }
   text += "energy_convention collisional_ionization_work_in_cooling\n";
@@ -463,7 +464,8 @@ int main(int argc, char** argv) {
       const std::filesystem::path rates = root / "ladder_rates.txt";
       if (rank == 0) std::ofstream(rates) << ladderTable();
       backend = "fixed_detailed\ndust_model = two_reservoir_v1\nchemistry_metal_ion_elements = C,O\n"
-                "metal_ion_rate_table_path = " + rates.string();
+                "metal_ion_rate_table_path = " + rates.string() + "\n"
+                "metal_ion_rate_table_sha256 = " + (MPI_Barrier(MPI_COMM_WORLD), ph::sha256FileHex(rates.string()));
     }
     const co::UnitSystem units = co::makeUnitSystem("kpc", "msun", "km_s");
     const fx::TableSpec table = fx::writeTable(
