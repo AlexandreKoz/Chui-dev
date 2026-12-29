@@ -53,6 +53,7 @@ placement.
 | The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 did not change them | #251 | A7 |
 | Shared particle, gas and initial-condition arrays are not admitted before allocation | #259 | A24 |
 | The restart writer reserves nothing | #259 | A24 (placed here by the register) |
+| `chui` cannot resume a run from a checkpoint | #258 review | Closing lane (owner, 29 December) |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
 | Composition transport still gets one child ID for a mixed ISM ghost | #188 | A7 (placed here by the register) |
 | Hot long-step cells still run out of chemistry substeps | #211 | A7 |

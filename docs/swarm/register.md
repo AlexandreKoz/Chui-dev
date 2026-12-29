@@ -47,7 +47,7 @@ Conditions lacking, over all 178 requirements:
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 2 | 1 | 3 | 78 | 94 |
+| 0 | 0 | 3 | 3 | 78 | 94 |
 
 ## Order delivery
 
@@ -110,7 +110,8 @@ pull request, not the whole requirement. Tests up to #249 passed in the full run
 `8564f3e7` (575 of 575). Tests added or changed by #212, #251, #253 and #255 are **pending** a later run. "pending"
 counts as not met, and so does a row marked "part". **Condition 3 and shared memory (owner, 29 December 2026):** the particle, gas and
 initial-condition memory every run shares is not admitted, so condition 3 is not met for any requirement until it is
-(order A24). **Lacks** counts the conditions not met. Requirements no
+(order A24). **Restart (owner, 29 December 2026):** restart conditions are checked through a resume option
+of the `chui` command. It does not exist yet, so no lifecycle that includes restart is met. **Lacks** counts the conditions not met. Requirements no
 merged pull request worked on are in the next table.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete | Lacks |
@@ -126,8 +127,8 @@ merged pull request worked on are in the next table.
 | `BAR-A04` | met | whole row not shown | not shown | part | part | `integration_amr_predictive_empty_rank_mpi_np4` | #201 | no | 4 |
 | `BAR-G01` | met | particle copies stale inside a step | not shown | part | part | `integration_gas_particle_mirror_mpi_np4`, `unit_pm_solver`, `integration_dmo_first_step_gravity_limit_mpi_np4`, `validation_dmo_plane_wave_linear_growth` | #195, #202, #223, #239, #243 | no | 4 |
 | `BAR-T01` | partial | stale_within_cadence retry refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_hydro_mpi_np4` | #187, #202 | no | 5 |
-| `MHD-C20-01` | met | met | commit protocol metadata reserved; the restart writer does not reserve | met | met | `integration_mhd_output_set_mpi_np4` | #171 | no | 1 |
-| `MHD-C20-02` | met | met | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no | 1 |
+| `MHD-C20-01` | met | part: `chui` has no resume option yet, so restart is not shown | commit protocol metadata reserved; the restart writer does not reserve | met | met | `integration_mhd_output_set_mpi_np4` | #171 | no | 2 |
+| `MHD-C20-02` | met | part: `chui` has no resume option yet, so restart is not shown | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no | 2 |
 | `MHD-C20-03` | partial | whole row not shown (retry limits) | not shown | part | part | `integration_amr_regrid_kick_mhd_mpi_np4` | #177, #187 | no | 5 |
 | `MHD-C20-04` | met | readback on refined grids not shown | restart manifest reserved; snapshot set marker and validator ID list are not | met | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247 | no | 2 |
 | `MHD-21A` | partial | retry and restart over tiled composition not shown in the PR; open-boundary admission untested | part: own buffers admitted; shared state and initial conditions are not | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208 | no | 4 |
@@ -188,8 +189,8 @@ registered tests at `3bbe39e8`. **Needs** is the first thing in the way:
 **Lacks** counts the conditions that are not met, out of five. `part` counts as not met. `not shown` means no
 registered test or review was found that shows it, not that it was tried and failed. No row has a review of the whole
 requirement yet, so none lacks fewer than one. No row names its test, so a `part` in the test column cannot be
-checked from this table. Restart cells here and above wait on an open choice of the owner: nothing outside the tests can
-resume a run from a checkpoint today.
+checked from this table. Restart is checked through a resume option of `chui` (owner, 29 December 2026), which does not
+exist yet.
 
 | ID | Needs | Lacks | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | What is missing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |

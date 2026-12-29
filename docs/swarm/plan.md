@@ -27,6 +27,8 @@ These rules come first. Where an older part of this plan differs, they win.
    condition is loosened.
 10. **Condition 3 includes the shared memory** (particle, gas and initial-condition arrays). Until it is admitted before
     allocation, no requirement is source complete (owner, 29 December 2026). The draft order is `orders/a24.md`.
+11. **Restart is checked through `chui`.** The closing lane adds a small resume option to the `chui` command, with its
+    test, and every restart condition is checked through it (owner, 29 December 2026).
 
 ## Goal and scope
 
