@@ -102,7 +102,8 @@ void collectively(const parallel::MpiContext* mpi, const char* phase, Fn&& fn) {
 
 }  // namespace
 
-ObservablePipeline::ObservablePipeline(const core::SimulationConfig& config, const parallel::MpiContext* mpi)
+ObservablePipeline::ObservablePipeline(const core::SimulationConfig& config, const parallel::MpiContext* mpi,
+                                       core::MemoryGovernor* governor)
     : m_mpi(mpi),
       m_config(config),
       m_units(core::makeUnitSystem(config.units.length_unit, config.units.mass_unit, config.units.velocity_unit)),
@@ -114,14 +115,45 @@ ObservablePipeline::ObservablePipeline(const core::SimulationConfig& config, con
   // A04-06 startup reconciliation runs at the first epoch, after the run
   // has claimed the output directory (A05-10 run isolation).
   if (o.hi_cube && o.hi_spin_model == core::HiSpinModelConfig::kCollisionalTable) {
-    std::ifstream input(o.hi_collision_table_path, std::ios::binary);
-    if (!input) throw std::runtime_error("cannot open 21 cm collision table '" + o.hi_collision_table_path + "'");
-    const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    if (core::internal::sha256Hex(bytes) != o.hi_collision_table_sha256) {
-      throw std::runtime_error("21 cm collision table SHA-256 mismatch");
-    }
-    m_collision_table =
-        std::make_unique<CollisionalCouplingTable>(parseCollisionalCouplingTable(bytes, o.hi_collision_table_path));
+    std::uint64_t file_bytes = 0U;
+    collectively(m_mpi, "observables.collision_table_admission", [&] {
+      std::error_code size_error;
+      const std::uintmax_t size = std::filesystem::file_size(o.hi_collision_table_path, size_error);
+      if (size_error) {
+        throw std::runtime_error("cannot open 21 cm collision table '" + o.hi_collision_table_path + "'");
+      }
+      file_bytes = size;
+      if (governor != nullptr) {
+        // File string, stream copy, one line buffer, and four double columns of
+        // at most 4 bytes per text byte while they grow.
+        m_collision_table_reservation = governor->reserve(
+            core::MemoryClass::kDiagnostic,
+            core::checkedMemoryBytesAdd(
+                core::checkedMemoryBytesMultiply(file_bytes, 16U, "21 cm collision table"), 4096U,
+                "21 cm collision table"),
+            "observables.collision_table");
+        m_collision_table_reservation.commit();
+      }
+    });
+    collectively(m_mpi, "observables.collision_table", [&] {
+      std::ifstream input(o.hi_collision_table_path, std::ios::binary);
+      if (!input) throw std::runtime_error("cannot open 21 cm collision table '" + o.hi_collision_table_path + "'");
+      std::string bytes(static_cast<std::size_t>(file_bytes), '\0');
+      if (!input.read(bytes.data(), static_cast<std::streamsize>(file_bytes)) || input.peek() != EOF) {
+        throw std::runtime_error("21 cm collision table changed while it was read");
+      }
+      if (core::internal::sha256Hex(bytes) != o.hi_collision_table_sha256) {
+        throw std::runtime_error("21 cm collision table SHA-256 mismatch");
+      }
+      m_collision_table =
+          std::make_unique<CollisionalCouplingTable>(parseCollisionalCouplingTable(bytes, o.hi_collision_table_path));
+    });
+    // Keep only what the parsed table retains.
+    const CollisionalCouplingTable& table = *m_collision_table;
+    m_collision_table_reservation.shrinkTo(
+        sizeof(table) + table.sha256.capacity() + table.reference.capacity() +
+        (table.temperature_k.capacity() + table.kappa_hh.capacity() + table.kappa_eh.capacity() +
+         table.kappa_ph.capacity()) * sizeof(double));
   }
 }
 

@@ -11,6 +11,7 @@
 #include <system_error>
 #include <vector>
 
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
@@ -141,6 +142,7 @@ RestartCommitResult commitRestartCheckpoint(const RestartCommitRequest& request)
   std::filesystem::path staged_marker_path;
   io::RestartSetDeclaration declaration;
   MemberOffer offer;
+  core::MemoryReservation metadata_reservation;  // outlives the manifest
   io::RestartSetManifest manifest;
   bool published = false;
 
@@ -247,6 +249,17 @@ RestartCommitResult commitRestartCheckpoint(const RestartCommitRequest& request)
     stage("restart_set_offer", [&]() {
       const std::string text = encodeOffer(offer);
       local_offer.assign(text.begin(), text.end());
+    });
+    // The gathered offers, the manifest and the marker grow with the world
+    // size; they are reserved before the gather, and a refusal is collective.
+    const std::uint64_t max_offer = mpi.allreduceMaxUint64(local_offer.size());
+    stage("restart_set_metadata_admission", [&]() {
+      if (services.memory_governor == nullptr) return;
+      metadata_reservation = services.memory_governor->reserve(
+          core::MemoryClass::kCommunication,
+          io::restartSetMetadataBytes(static_cast<std::uint32_t>(request.world_size), max_offer),
+          "restart.set_manifest_metadata");
+      metadata_reservation.commit();
     });
     try {
       gathered = mpi.allgatherBytesBounded(local_offer);

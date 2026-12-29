@@ -26,6 +26,8 @@
 #include "cosmosim/hydro/hydro_riemann.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/composition_transport.hpp"
+#include "cosmosim/physics/agn/agn_refinement_queue.hpp"
+#include "cosmosim/workflows/hydro_amr_runtime.hpp"
 #include "../support/test_require.hpp"
 
 namespace {
@@ -550,6 +552,69 @@ void testStrictConservationClassifiesZeroMassRows() {
   }
 }
 
+// A14: the remote donor list is bounded by the distinct remote cells, not by
+// the face references (which grow with stages and subcycles), and is admitted
+// before it is allocated.
+void testRemoteDonorListIsAdmitted() {
+  auto state = makeState();
+  ph::enableGasComposition(state, ph::CompositionLayout::make({}), {});
+  const std::size_t lanes = state.gas_composition.laneCount();
+  ph::CompositionFluxAccumulator accumulator(state);
+  using Side = ph::CompositionFluxAccumulator::ResolvedSide;
+  Side local;
+  local.row = 0U;
+  local.update = true;
+  Side remote;
+  remote.update = true;
+  for (std::uint32_t repeat = 0; repeat < 100U; ++repeat) {
+    remote.remote_id = 9001U + repeat % 2U;
+    accumulator.recordResolvedTransfer(local, remote, 1.0e-6);
+  }
+  CHUI_REQUIRE(accumulator.remoteDonorReferenceCount() == 100U);
+  const auto ids = accumulator.requiredRemoteDonorIds(2U);
+  CHUI_REQUIRE(ids == accumulator.requiredRemoteDonorIds());
+  CHUI_REQUIRE(ids.capacity() <= 4U);
+  bool threw = false;
+  try { (void)accumulator.requiredRemoteDonorIds(1U); } catch (const std::runtime_error&) { threw = true; }
+  CHUI_REQUIRE(threw);
+
+  constexpr std::size_t k_request = 16U;
+  const std::uint64_t need = ph::CompositionFluxAccumulator::remoteDonorListBytes(100U, 2U, lanes, k_request);
+  CHUI_REQUIRE(need >= 4U * sizeof(std::uint64_t) +
+                           2U * (k_request + ph::CompositionFluxAccumulator::remoteCellBytes(lanes)));
+  CHUI_REQUIRE(need == ph::CompositionFluxAccumulator::remoteDonorListBytes(100000U, 2U, lanes, k_request));
+  CHUI_REQUIRE(ph::CompositionFluxAccumulator::remoteDonorListBytes(0U, 2U, lanes, k_request) == 0U);
+
+  cosmosim::core::MemoryGovernor governor;
+  {
+    const auto lease = accumulator.admitRemoteDonorList(2U, lanes, k_request, need, &governor);
+    CHUI_REQUIRE(lease.bytes() == need);
+    CHUI_REQUIRE(governor.snapshot().reserved_bytes + governor.snapshot().committed_bytes == need);
+  }
+  threw = false;
+  try { (void)accumulator.admitRemoteDonorList(2U, lanes, k_request, need - 1U, &governor); }
+  catch (const std::runtime_error&) { threw = true; }
+  CHUI_REQUIRE(threw);
+  cosmosim::core::MemoryGovernor small{cosmosim::core::MemoryGovernorPolicy{.hard_limit_bytes = need - 1U}};
+  threw = false;
+  try { (void)accumulator.admitRemoteDonorList(2U, lanes, k_request, need, &small); }
+  catch (const cosmosim::core::MemoryAdmissionError&) { threw = true; }
+  CHUI_REQUIRE(threw);
+}
+
+// A14: the AGN refinement admission includes the bounded all-gather's round
+// receive buffer, which coexists with the gathered bytes.
+void testAgnRefinementAdmissionCountsReceiveBuffer() {
+  namespace wf = cosmosim::workflows;
+  constexpr std::uint64_t k_requests = 1000U;
+  constexpr std::uint64_t k_patches = 10U;
+  const std::uint64_t patch_bytes = k_patches * sizeof(ph::AgnRefinementPatch);
+  const std::uint64_t serial = wf::agnRefinementAdmissionBytes(k_requests, k_patches, 100U, 0U);
+  CHUI_REQUIRE(wf::agnRefinementAdmissionBytes(k_requests, k_patches, 100U, 1U << 20U) - serial ==
+               std::max<std::uint64_t>(k_requests, patch_bytes));
+  CHUI_REQUIRE(wf::agnRefinementAdmissionBytes(k_requests, k_patches, 100U, 256U) - serial == 256U);
+}
+
 }  // namespace
 
 int main() {
@@ -563,5 +628,7 @@ int main() {
   testRecordOrderIndependence();
   testResolvedTransfersFromMhdProducer();
   testStageConsistentCompositionWithFlowReversal();
+  testRemoteDonorListIsAdmitted();
+  testAgnRefinementAdmissionCountsReceiveBuffer();
   return 0;
 }
