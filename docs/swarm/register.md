@@ -141,7 +141,7 @@ merged pull request worked on are in the next table.
 | `MHD-MP05` | met | not measured beyond the tiled cases | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no | 4 |
 | `RBA-K02` | met | fresh radiation state moved before the vote | part: own buffers admitted; shared state and initial conditions are not | part | part | `unit_source_transaction` | #175, #181, #214 | no | 4 |
 | `RBA-K04` | met | no checkpoint round trip of a populated vector-disk block | not shown | part | part | `integration_bh_engine_interval` | #174 | no | 4 |
-| `RBA-K05` | met | retry injection and HDF5 restart shown; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no | 3 |
+| `RBA-K05` | met | retry injection shown; HDF5 restart shown only by the test route, not through `chui`; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no | 3 |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no | 4 |
 | `RBA-K07` | met | tidal context not evaluated | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #174, #220 | no | 4 |
 | `RBA-K08` | met | whole row not shown | part: AGN and black-hole support exchange not reserved | part | part | `unit_rt_bh_agn_pass02` | #214 | no | 4 |

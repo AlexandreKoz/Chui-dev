@@ -52,7 +52,7 @@ placement.
 | C II and O I losses of the metal-ion ladder data get no CMB term; checked by #251: element tables already include the CMB, and the ladder term matters only at high redshift | #238, #251 | Lead |
 | The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 did not change them | #251 | A7 |
 | Shared particle, gas and initial-condition arrays are not admitted before allocation | #259 | A24 |
-| The restart writer reserves nothing | #259 | A24 (placed here by the register) |
+| The restart writer reserves nothing | #259 | Closing lane |
 | `chui` cannot resume a run from a checkpoint | #258 review | Closing lane (owner, 29 December) |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
 | Composition transport still gets one child ID for a mixed ISM ghost | #188 | A7 (placed here by the register) |
