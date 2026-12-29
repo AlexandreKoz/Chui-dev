@@ -957,16 +957,23 @@ int main(int argc, char** argv) {
     const MpiContext mpi;
     MpiMhdHaloTransport transport(mpi);
     try {
-      testBudgets(mpi, transport, false);
-      testBudgets(mpi, transport, true);
-      for (const bool nonideal : {false, true}) {
+      // The dual-energy cases are separate ctest entries (same binary), so each
+      // stays inside the suite's per-test time limit.
+      const std::string_view selected = argc > 1 ? argv[1] : "";
+      if (selected == "dual-ideal" || selected == "dual-nonideal") {
+        const bool nonideal = selected == "dual-nonideal";
         testDualEnergy(mpi, transport, false, nonideal);
         testDualEnergy(mpi, transport, true, nonideal);
+      } else if (selected.empty()) {
+        testBudgets(mpi, transport, false);
+        testBudgets(mpi, transport, true);
+        testRefusalAndRetry(mpi, transport);
+        testClosureLane(mpi, transport, false);
+        testClosureLane(mpi, transport, true);
+        regrid::testNonCubicRegrid(mpi);
+      } else {
+        throw std::runtime_error("unknown test selection");
       }
-      testRefusalAndRetry(mpi, transport);
-      testClosureLane(mpi, transport, false);
-      testClosureLane(mpi, transport, true);
-      regrid::testNonCubicRegrid(mpi);
     } catch (const std::exception& error) {
       std::cerr << "rank " << transport.rank() << ": " << error.what() << '\n';
       exit_code = 1;

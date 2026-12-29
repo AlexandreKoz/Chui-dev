@@ -37,7 +37,7 @@ Add one conserved tracer per cell, `rho*s` with `s = p / rho^gamma` (name `MhdEn
 
 - `mhd.dual_energy = off | entropy_v1`, default `off`. `off` is bit-identical to today and allocates nothing.
   `numerics.hydro_dual_energy` stays refused with MHD. `eta` and `eta2` are new `mhd.` keys.
-- As implemented (B10): the tracer is not a second stored quantity. `rho s` is an exact function of the persisted
+- As implemented (B10; approved by the owner, 2026-12-28): the tracer is not a second stored quantity. `rho s` is an exact function of the persisted
   density and specific internal energy (`p = (gamma-1) rho u`), so it is rebuilt from them at the start of every
   interval and `u` is published from it. The checkpoint schema is unchanged. Restart refuses a mode or threshold
   mismatch through the normalized configuration, which names the three keys when the mode is on. The cumulative

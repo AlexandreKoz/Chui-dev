@@ -7,9 +7,16 @@
 #include <cstddef>
 #include <cstdio>
 #include <numbers>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "mhd_test_fixtures.hpp"
+#include "cosmosim/hydro/hydro_boundary_conditions.hpp"
+#include "cosmosim/hydro/hydro_cartesian_patch.hpp"
+#include "cosmosim/hydro/hydro_core_solver.hpp"
+#include "cosmosim/hydro/hydro_reconstruction.hpp"
+#include "cosmosim/hydro/hydro_riemann.hpp"
 #include "cosmosim/mhd/mhd_level_stepper.hpp"
 #include "cosmosim/mhd/mhd_step_operator.hpp"
 #include "cosmosim/core/units.hpp"
@@ -482,13 +489,278 @@ void testNonIdealHeating() {
   }
 }
 
+
+// Contract acceptance 3 and 4: B = 0 streams of speed 1 collide while the box
+// moves at bulk speed U. The exact post-shock pressure follows from the
+// two-shock solution. MHD (off and entropy_v1) and hydro with its dual energy
+// on use the same thresholds and time step. Measurement, not a gate.
+struct Streams {
+  double heat = 0.0;  // mean post-shock pressure / exact
+  double worst = 0.0;  // largest |pressure / exact - 1| in the sampled cells
+  bool refused = false;
+};
+
+constexpr std::size_t k_stream_cells = 64U;
+constexpr double k_stream_p0 = 1.0e-6;
+constexpr double k_stream_time = 18.0;
+
+double exactPostShockPressure() {
+  const double a = 2.0 / (k_gamma + 1.0);
+  const double b = (k_gamma - 1.0) / (k_gamma + 1.0) * k_stream_p0;
+  double lo = k_stream_p0;
+  double hi = 100.0;
+  for (int i = 0; i < 200; ++i) {
+    const double mid = 0.5 * (lo + hi);
+    ((mid - k_stream_p0) * std::sqrt(a / (mid + b)) > 1.0 ? hi : lo) = mid;
+  }
+  return 0.5 * (lo + hi);
+}
+
+double streamVelocity(std::size_t i, double bulk) {
+  return bulk + (i < k_stream_cells / 2U ? 1.0 : -1.0);
+}
+
+// Cells within 3 of the contact, which starts at cell face N/2 and moves at U.
+template <class Pressure>
+Streams samplePostShock(double bulk, Pressure pressure) {
+  Streams out{};
+  const double n = static_cast<double>(k_stream_cells);
+  const double contact = std::fmod(0.5 * n + bulk * k_stream_time, n);
+  const double exact = exactPostShockPressure();
+  int count = 0;
+  for (std::size_t i = 0; i < k_stream_cells; ++i) {
+    double d = std::abs(static_cast<double>(i) + 0.5 - contact);
+    d = std::min(d, n - d);
+    if (d < 3.0) {
+      const double r = pressure(i) / exact;
+      out.heat += r;
+      out.worst = std::max(out.worst, std::abs(r - 1.0));
+      ++count;
+    }
+  }
+  out.heat /= count;
+  return out;
+}
+
+Streams mhdStreams(double bulk, bool dual) {
+  const auto profile = [bulk](const std::array<double, 3>& x) {
+    cosmosim::mhd::test::GasPrimitive w{};
+    w.velocity = {streamVelocity(static_cast<std::size_t>(x[0]), bulk), 0.0, 0.0};
+    w.pressure = k_stream_p0;
+    return w;
+  };
+  cosmosim::mhd::test::TestLevel level({k_stream_cells, 4, 4}, {k_stream_cells, 4, 4},
+                                       {1.0, 1.0, 1.0}, cosmosim::mhd::test::periodicDomain());
+  level.initialize(profile, {0.0, 0.0, 0.0}, [](MhdAxis, std::array<double, 3>, double) { return 0.0; },
+                   1.0, k_gamma);
+  MhdNumericsPolicy policy{};
+  policy.gamma_adiabatic = k_gamma;
+  MhdLevelStepperConfig config{};
+  if (dual) {
+    level.enableEntropy(profile, k_gamma);
+    config.dual_energy = MhdDualEnergyThresholds{k_eta, k_eta2};
+  }
+  MhdLevelStepper stepper = level.makeStepper(policy, config);
+  const double dt = 0.3 / (std::abs(bulk) + 2.5);
+  const int steps = static_cast<int>(std::ceil(k_stream_time / dt));
+  const double exact_dt = k_stream_time / steps;
+  try {
+    for (int step = 0; step < steps; ++step) {
+      if (!stepper.advance(cosmosim::mhd::test::isolatedInterval(step * exact_dt, exact_dt), {}).accepted) {
+        return {0.0, 0.0, true};
+      }
+    }
+  } catch (const std::exception& error) {
+    std::printf("streams mhd U=%g refused: %.200s\n", bulk, error.what());
+    return {0.0, 0.0, true};
+  }
+  const MhdGasStateSoa& gas = level.gas(0);
+  const MhdPatchGeometry& g = level.binding(0).geometry;
+  return samplePostShock(bulk, [&](std::size_t i) {
+    const std::size_t c = g.cellIndex(i, 0, 0);
+    if (dual) {
+      return gas.entropy()[c] * std::pow(gas.rho()[c], k_gamma - 1.0);  // p = s rho^gamma
+    }
+    return (k_gamma - 1.0) *
+        (gas.totalEnergy()[c] - 0.5 * gas.momentumX()[c] * gas.momentumX()[c] / gas.rho()[c]);
+  });
+}
+
+Streams hydroStreams(double bulk, bool dual, double eta = k_eta) {
+  namespace hy = cosmosim::hydro;
+  hy::HydroPatchGeometry geometry = hy::makeCartesianPatchGeometry(hy::HydroCartesianPatchSpec{
+      .nx = k_stream_cells, .ny = 1, .nz = 1, .cell_width_x_comoving = 1.0,
+      .cell_width_y_comoving = 1.0, .cell_width_z_comoving = 1.0});
+  hy::appendCartesianBoundaryGhostFaces(geometry, hy::HydroBoundaryKind::kPeriodic);
+  (void)hy::completeReconstructionStencils(geometry);
+  hy::HydroConservedStateSoa conserved;
+  conserved.resize(geometry.totalCellStorageCount());
+  conserved.enableAuxiliaryInternalEnergy(dual);
+  std::vector<std::size_t> cells;
+  std::vector<std::size_t> faces;
+  for (std::size_t i = 0; i < k_stream_cells; ++i) {
+    hy::HydroPrimitiveState w;
+    w.rho_comoving = 1.0;
+    w.vel_x_peculiar = streamVelocity(i, bulk);
+    w.pressure_comoving = k_stream_p0;
+    conserved.storeCell(i, hy::HydroCoreSolver::conservedFromPrimitive(w, k_gamma));
+    if (dual) {
+      conserved.auxiliaryInternalEnergyDensityComoving()[i] = k_stream_p0 / (k_gamma - 1.0);
+    }
+    cells.push_back(i);
+  }
+  for (std::size_t face = 0; face < geometry.faces.size(); ++face) {
+    const hy::HydroFace& f = geometry.faces[face];
+    if (f.ghost_cell_slot != hy::k_invalid_ghost_cell_slot &&
+        geometry.ghost_cells[f.ghost_cell_slot].side == hy::HydroFaceSide::kLower) {
+      continue;
+    }
+    faces.push_back(face);
+  }
+  hy::HydroNumericsPolicy policy;
+  if (dual) {
+    policy.dual_energy.mode = hy::HydroDualEnergyMode::kThermalFraction;
+    policy.dual_energy.thermal_fraction_switch = eta;
+    policy.dual_energy.neighbor_energy_switch = k_eta2;
+  }
+  const hy::HydroCoreSolver solver(k_gamma, policy);
+  const double dt_guess = 0.3 / (std::abs(bulk) + 2.5);
+  const int steps = static_cast<int>(std::ceil(k_stream_time / dt_guess));
+  const double dt = k_stream_time / steps;
+  std::vector<double> thermal(k_stream_cells, 0.0);
+  hy::HydroScratchBuffers scratch;
+  try {
+    for (int n = 0; n < steps; ++n) {
+      hy::fillHydroBoundaryGhostCells(conserved, geometry, k_gamma);
+      if (dual) {
+        hy::fillHydroBoundaryGhostAuxiliaryInternalEnergy(conserved, geometry);
+      }
+      const hy::HydroUpdateContext update{.dt_code = dt, .scale_factor = 1.0};
+      const hy::HydroSourceContext sources{.update = update};
+      const auto courant = hy::hydroTransportCourantFactors(dt, 1.0, 1.0, 1.0, 1.0);
+      const hy::MusclHancockReconstruction plm(hy::HydroReconstructionPolicy{
+          .dt_over_dx_code = courant[0], .dt_over_cell_width_code = courant,
+          .rho_floor = 1.0e-30, .pressure_floor = 1.0e-30, .adiabatic_index = k_gamma});
+      hy::HllcRiemannSolver riemann;
+      hy::HydroProfileEvent profile;
+      solver.advancePatchActiveSetWithScratch(
+          conserved, geometry, hy::HydroActiveSetView{.active_cells = cells, .active_faces = faces},
+          update, plm, riemann, {}, sources, scratch, nullptr, &profile);
+    }
+  } catch (const std::exception&) {
+    return {0.0, 0.0, true};
+  }
+  return samplePostShock(bulk, [&](std::size_t i) {
+    const auto u = conserved.loadCell(i);
+    if (dual) {
+      // The thermal energy the hydro selection hands to the canonical state.
+      return (k_gamma - 1.0) * conserved.auxiliaryInternalEnergyDensityComoving()[i];
+    }
+    return (k_gamma - 1.0) * (u.total_energy_density_comoving -
+                              0.5 * u.momentum_density_x_comoving * u.momentum_density_x_comoving /
+                                  u.mass_density_comoving);
+  });
+}
+
+void testStreamsAgainstExactAndHydro() {
+  const double exact = exactPostShockPressure();
+  std::printf("streams: exact post-shock p %.6f\n", exact);
+  for (const double bulk : {0.0, 3.0, 10.0, 30.0}) {
+    const Streams mhd_dual = mhdStreams(bulk, true);
+    const Streams mhd_off = mhdStreams(bulk, false);
+    const Streams hydro_dual = hydroStreams(bulk, true);
+    const Streams hydro_default = hydroStreams(bulk, true, 1.0e-3);  // hydro's default eta
+    const auto show = [](const Streams& r) {
+      char text[64];
+      std::snprintf(text, sizeof(text), "%.4f (worst %.3f)", r.heat, r.worst);
+      return r.refused ? std::string("refused") : std::string(text);
+    };
+    std::printf("streams U=%g p/exact: mhd entropy_v1 %s | mhd off %s | hydro dual %s | hydro dual eta=1e-3 %s\n",
+                bulk, show(mhd_dual).c_str(), show(mhd_off).c_str(), show(hydro_dual).c_str(),
+                show(hydro_default).c_str());
+    std::fflush(stdout);
+  }
+}
+
+// Contract acceptance 9: a cold, magnetically dominated wave (beta about 2e-3)
+// with no resistivity. B_y = sin(2 pi x) is not in pressure balance, so it
+// drives flow and sheets where the scheme dissipates. The heat that total
+// energy keeps (off) is compared with what the tracer keeps.
+void testLowBetaDissipationLoss(double pressure) {
+  const auto profile = [pressure](const std::array<double, 3>&) {
+    cosmosim::mhd::test::GasPrimitive w{};
+    w.pressure = pressure;
+    return w;
+  };
+  for (const bool dual : {false, true}) {
+    cosmosim::mhd::test::TestLevel level({64, 4, 4}, {64, 4, 4}, {1.0 / 64, 1.0 / 64, 1.0 / 64},
+                                         cosmosim::mhd::test::periodicDomain());
+    level.initialize(profile, {0.0, 0.0, 0.0},
+                     [](MhdAxis axis, std::array<double, 3> start, double length) {
+                       // B_y = -dA_z/dx = sin(2 pi x).
+                       constexpr double k = 2.0 * std::numbers::pi;
+                       return axis == MhdAxis::kZ ? std::cos(k * start[0]) / k * length : 0.0;
+                     },
+                     1.0, k_gamma);
+    MhdNumericsPolicy policy{};
+    policy.gamma_adiabatic = k_gamma;
+    MhdLevelStepperConfig config{};
+    if (dual) {
+      level.enableEntropy(profile, k_gamma);
+      config.dual_energy = MhdDualEnergyThresholds{k_eta, k_eta2};
+    }
+    MhdLevelStepper stepper = level.makeStepper(policy, config);
+    const MhdConservationBudget begin = stepper.levelBudget(1.0);
+    double booked = 0.0;
+    double t = 0.0;
+    bool refused = false;
+    MhdConservationBudget end = begin;
+    while (t < 1.2) {
+      const double dt = std::min(
+          1.2 - t + 1.0e-12,
+          0.5 * stepper.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(t, 1.0e-3), {}));
+      const auto result = stepper.advance(cosmosim::mhd::test::isolatedInterval(t, dt), {});
+      if (!result.accepted) {
+        std::printf("low beta p=%g %s refused at t=%g: %.120s\n", pressure, dual ? "entropy_v1" : "off", t,
+                    result.last_rejection.c_str());
+        refused = true;
+        break;
+      }
+      CHUI_REQUIRE(result.accepted);
+      t += dt;
+      booked += result.dual_energy.signed_kinetic_dominated +
+          result.dual_energy.signed_magnetic_dominated;
+      end = result.budget_end;
+    }
+    if (refused) {
+      continue;
+    }
+    const double lost_field = begin.energy_magnetic - end.energy_magnetic;
+    std::printf("low beta p=%g %s: field energy lost %.6e, thermal gain %.6e, kinetic gain %.6e, "
+                "ledger %.6e, heat kept / field lost %.3f\n",
+                pressure, dual ? "entropy_v1" : "off", lost_field, end.energy_thermal - begin.energy_thermal,
+                end.energy_kinetic - begin.energy_kinetic, booked,
+                (end.energy_thermal - begin.energy_thermal) / lost_field);
+    CHUI_REQUIRE(std::abs(end.energy_total - begin.energy_total - booked) <=
+                 1.0e-11 * begin.energy_total);
+  }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   testSelectionRule();
   testColdAdvection();
   testExpansionFactor();
   testLevelStepper();
   testNonIdealHeating();
+  // Acceptance measurements 3, 4 and 9: minutes long, run by hand with the
+  // argument "measure". They report and do not gate: entropy_v1 currently
+  // loses shock heat in fast bulk flow (see the B10 pull request).
+  if (argc > 1 && std::string_view(argv[1]) == "measure") {
+    testLowBetaDissipationLoss(5.0e-4);
+    testLowBetaDissipationLoss(3.0e-3);
+    testStreamsAgainstExactAndHydro();
+  }
   return 0;
 }
