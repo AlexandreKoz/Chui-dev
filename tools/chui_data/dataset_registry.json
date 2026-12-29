@@ -778,6 +778,75 @@
         "Z above 0.04 is refused; Z below 1e-5 uses 1e-5 at run time",
         "one spectral shape (Z = 0.002, 300 Myr steady star formation) for the within-group constants"
       ]
+    },
+    {
+      "id": "RT_fg20_intrinsic_agn_sed",
+      "subsystem": "RT",
+      "file": "fg20_intrinsic_agn_lb43p3_1um_2kev_chui_agn_sed_table_v1.txt",
+      "sha256": "e9b91d9b5e0b5e97f52f9ad3cce6259ed41ce70a7ca8007f2931f1bf5fbe9945",
+      "bytes": 10431,
+      "schema": "chui_agn_sed_table_v1",
+      "config": {
+        "physics.rt_agn_sed_table_path": "<data_dir>/fg20_intrinsic_agn_lb43p3_1um_2kev_chui_agn_sed_table_v1.txt",
+        "physics.rt_agn_sed_table_sha256": "e9b91d9b5e0b5e97f52f9ad3cce6259ed41ce70a7ca8007f2931f1bf5fbe9945"
+      },
+      "upstream": [
+        {
+          "url": "https://content.cld.iop.org/journals/0067-0049/206/1/4/revision1/apjs468686t2_mrt.txt",
+          "sha256": "f410a83387b9f8d928ee1baa6ec0aa1c0e32e4b1df5c49a6b5a408247966dcbb"
+        }
+      ],
+      "converter": "tools/chui_data/convert_fg20_agn.py (chui_fg20_agn_converter_v1)",
+      "citations": [
+        "Faucher-Giguere 2020 MNRAS 493 1614",
+        "Krawczyk et al. 2013 ApJS 206 4",
+        "Lusso et al. 2015 MNRAS 449 4204",
+        "Steffen et al. 2006 AJ 131 2826",
+        "Shen et al. 2020 MNRAS 495 3252"
+      ],
+      "licensing": {
+        "redistribution_status": "unresolved",
+        "evidence": [
+          {
+            "class": "publicly_available_scientific_data",
+            "subject": "Krawczyk et al. 2013 machine-readable Table 2",
+            "basis": "published with the paper by the journal"
+          },
+          {
+            "class": "unresolved_redistribution_permission",
+            "subject": "the CHUI-derived AGN spectrum",
+            "basis": "no data licence stated for the journal table"
+          }
+        ]
+      },
+      "distribution": {
+        "git_tracked": false,
+        "in_source_distributions": false,
+        "local_directory": "chui_data/",
+        "acquisition": {
+          "command": "python3 tools/chui_data/chui_data.py fetch chui_data",
+          "regeneration": "byte_identical_verified",
+          "verified_on": "2026-12-29",
+          "evidence": "the AGN step of fetch_and_convert.sh run into an empty directory reproduced the registered hash"
+        }
+      },
+      "facts": {
+        "bytes_present": true,
+        "schema_checked": true,
+        "provenance_recorded": true,
+        "source_independently_cross_checked": true,
+        "license_to_redistribute_confirmed": false,
+        "loader_connected": true,
+        "supported_by_configuration": true,
+        "scientifically_qualified": false,
+        "production_enabled": false
+      },
+      "evidence": "The same integration applied to the source table gives a 2500 A bolometric correction (1 um - 2 keV) of 3.19 against Krawczyk's published per-object mean 2.75 +- 0.40.",
+      "limitations": [
+        "owner settings 2026-12-29: L_B = 10^43.3 erg/s, range 1 um - 2 keV",
+        "unobscured intrinsic source; no dust re-emission, no X-ray reflection",
+        "one shape for every black hole mass and accretion rate"
+      ]
     }
   ]
 }

@@ -1236,6 +1236,17 @@ if(COSMOSIM_ENABLE_TESTS)
           PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration;restart")
       endforeach()
     endforeach()
+    # Order C12: a .param.txt run with an AGN spectrum table, on 1 and 2 ranks.
+    add_executable(test_integration_rt_source_tables_run tests/integration/test_rt_source_tables_run.cpp)
+    target_link_libraries(test_integration_rt_source_tables_run PRIVATE cosmosim_all)
+    foreach(chui_src_np IN ITEMS 1 2)
+      add_test(
+        NAME integration_rt_source_tables_run_mpi_np${chui_src_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_src_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_rt_source_tables_run> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_rt_source_tables_run_mpi_np${chui_src_np}
+        PROPERTIES LABELS "extended_physics;rt;rt_bh_agn;mpi;distributed;integration;restart")
+    endforeach()
     # Continuation v02 (A03-05/A04-08): collective regrid transaction (NOT RUN).
     add_executable(test_integration_collective_regrid_transaction_mpi
       tests/integration/test_collective_regrid_transaction_mpi.cpp)

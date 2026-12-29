@@ -59,6 +59,12 @@ fetch "https://zenodo.org/records/6338460/files/SSP_Spectra_BPASSv2.2.1_bin-imf_
 python3 -I "$HERE/convert_bpass_ssp.py" --input "$RAW/SSP_Spectra_BPASSv2.2.1_bin-imf_chab100.hdf5" \
   --luminosity-output "$OUT/bpass_v2.2.1_bin_chab100_chui_ssp_group_luminosity_v1.txt" \
   --sed-output "$OUT/bpass_v2.2.1_bin_chab100_z002_csf300myr_chui_ssp_sed_table_v1.txt"
+# Order C12: Krawczyk et al. 2013 mean quasar SED (journal machine-readable
+# table) for the FG20 intrinsic AGN spectrum (AGN RT source table).
+fetch https://content.cld.iop.org/journals/0067-0049/206/1/4/revision1/apjs468686t2_mrt.txt \
+  krawczyk2013_apjs468686t2_mrt.txt f410a83387b9f8d928ee1baa6ec0aa1c0e32e4b1df5c49a6b5a408247966dcbb
+python3 -I "$HERE/convert_fg20_agn.py" --mean-sed "$RAW/krawczyk2013_apjs468686t2_mrt.txt" \
+  --output "$OUT/fg20_intrinsic_agn_lb43p3_1um_2kev_chui_agn_sed_table_v1.txt"
 # D1 yields
 python3 -I "$HERE/convert_nugrid_yields.py" \
   --massive "$RAW/agb_and_massive_stars_nugrid_MESAonly_fryer12delay.txt" --ia "$RAW/sn1a_i99_W7.txt" \
