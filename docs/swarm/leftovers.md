@@ -1,8 +1,8 @@
 # Leftovers from merged pull requests
 
 Built on 28 December 2026 from the bodies and reviews of every pull request merged into `swarm/integration` up to
-`2b612203` (#236). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
-`B9`, `B10`, `D9`, `A21`, `A22`, `B11`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
+`97023f5c` (#234). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
+`B9`, `B10`, `D9`, `A21`, `A22`, `A23`, `B11`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
 
 "Data" marks an item that also waits for a table or reference that is not in the repository. "Choice" marks one that
 also waits for the owner's physics choice.
@@ -12,36 +12,39 @@ row 82 exceeds ..."), with the cause not found. It is not a leftover: #193 fixes
 review's one-rank probe on `01cb8f61`: it completes, with mixed and with uniform cell regimes, and with #193's two
 source files reverted the mixed case stops again with the same message.
 
+`A14` rows that its issued order file excludes or does not list (ID maps, row maps, radiation exchange and topology
+tables, controller callbacks, composition face records, the restart-set marker, the equilibrium closure's copy, the
+multiphase table) stay with `A14`. The order file for that remaining part is not written yet.
+
 ## Leftovers by order
 
 | Leftover | From | Order |
 | --- | --- | --- |
-| A rejected step cannot be retried with `treepm_pm_reuse_policy = stale_within_cadence` (refusal) | #187 | A15 |
-| No registered retry test for black holes, AGN, radiation, tracers or cooling; module sidecars not compared | #202 | A15 |
-| No test makes the governor refuse the rollback reservation; ledgers and diagnostics are not all compared on retry | #187 | A15 |
-| A fresh radiation state is moved into place before the commit vote | #214 | A15 |
-| The accretion owner check cannot see a reply lost between ranks; the radiation seal's hashing cost is unmeasured | #214 review | A15 |
+| A rejected step cannot be retried with `treepm_pm_reuse_policy = stale_within_cadence` (refusal) | #187 | A23 |
+| No registered retry test for black holes, AGN, radiation, tracers or cooling; module sidecars not compared | #202 | A23 |
+| No test makes the governor refuse the rollback reservation; ledgers and diagnostics are not all compared on retry | #187 | A23 |
+| A fresh radiation state is moved into place before the commit vote | #214 | C5 |
+| The accretion owner check cannot see a reply lost between ranks; the radiation seal's hashing cost is unmeasured | #214 review | C5 |
 | `total.horizon_mass_increment_code` in `bh_engine.cpp` reads zero | #214 | A15 |
-| The radiation-bridge row reservation has no allocation test | #214 | A15 |
-| Restart after particle migration is equal only to round-off (also on 5 and 8 ranks) | #220, #223 | A15 |
-| Refine-and-merge results depend on rank count (about 1e-5) when the step is above the gravity limit; cause unknown | #177 review | A15 |
+| The radiation-bridge row reservation has no allocation test | #214 | A23 |
+| Restart after particle migration is equal only to round-off (also on 5 and 8 ranks) | #220, #223 | A23 |
+| Refine-and-merge results depend on rank count (about 1e-5) when the step is above the gravity limit; cause unknown | #177 review | A23 |
 | The flux-register check accepts a negative area on a side with no faces | #177 review | A15 |
-| Gas parent particles of separated cells are stale inside a step | #195 | A15 |
+| Gas parent particles of separated cells are stale inside a step | #195 | A23 |
 | Single-file multi-rank snapshot verification does not check ID uniqueness; written snapshots are not repaired | #205 | A15 |
 | Particle IDs next to 2^63 push new cell IDs into the reserved half without error; old duplicated IDs resume silently | #205 review | A15 |
-| Entries of newly created parent directories are not synced; no test on a real multi-node filesystem | #171 | A15 |
-| No registered test runs a whole TreePM solve with a rank without mesh planes | #223 review | A15 |
-| Generated-IC hybrid chemistry deck stops with "gas mass exceeds the element+dust mass"; cause unknown | #173 | A15 |
-| AGN refinement reservation omits the all-gather receive buffer | #185 review | A14 |
+| Entries of newly created parent directories are not synced; no test on a real multi-node filesystem | #171 | A23 |
+| No registered test runs a whole TreePM solve with a rank without mesh planes | #223 review | A23 |
+| Generated-IC hybrid chemistry deck stops with "gas mass exceeds the element+dust mass"; cause unknown | #173 | A16 |
 | A rank with particles and no gas builds the particle ID map with no reservation | #195 review | A14 |
 | The equilibrium closure's own data and solver copy are not counted by the governor | #222 review | A14 |
-| `EXP-I04`: radiation exchange and observables tables are not admitted | #210, #217 | A14 |
-| The non-MHD AMR donor ID list is uncapped | #208 | A14 |
-| Checkpoint manifest metadata is not reserved | #208 | A14 |
+| `EXP-I04`: radiation exchange tables are not admitted | #210, #217 | A14 |
+| No run refuses at a small limit for the AGN gather buffer, and no one-rank refusal test on several ranks for the donor list or the 21 cm table | #241 | A14 |
+| Composition face records on the non-MHD AMR path and the restart-set marker read at restart load are not admitted | #241 | A14 |
 | The generic controller's non-production donor callbacks have no pre-allocation bound | audit C20-02, #224 review | A14 |
 | Time-step row maps (8 B per cell) are outside the governor | #186 review | A14 |
 | Each closing kick reserves 96 B per particle even when no map is built | #195 review | A14 |
-| Collision table and topology reservations (`EXP-A06-07`) | #172, #179 | A14 |
+| Topology reservations are not admitted (`EXP-A06-07`); the 21 cm collision table is, by #241 | #172, #179 | A14 |
 | No committed test for a one-rank refusal of the restart composition image | #217 | A14 |
 | Composition transport still gets one child ID for a mixed ISM ghost | #188 | A16 |
 | MHD with `legacy_cooling` is refused at startup (refusal; the owner decided to refuse it) | #170 | A16 |
@@ -76,12 +79,15 @@ source files reverted the mixed case stops again with the same message.
 | Open-boundary 16^3 non-ideal admission, and wall and multi-patch tiling, have no committed test | #178 | B9 |
 | MHD composition path not run with z-fastest rows or open boundaries | #200, #203 | B9 |
 | Mixed refine and coarsen of magnetic fields is untested | #191 | B11 |
-| A linear field picks up a false current at patch edges when the parent patch is alone | #191 | B11 |
+| A linear field picks up a false current at patch edges when the parent patch is alone | #191 | B10 |
 | Gravity and cooling work terms of the MHD energy budget; expansion work is not exported | #189, #192 | B11 |
 | Coarse-fine EMF authority | #189 | B11 |
 | `cube_mhd_ref_v01` stops with `MHD_NONPOSITIVE_STATE`. Choice: the dual-energy contract in draft #212 | #198, #204 | B10 |
-| `integration_mhd_output_set_mpi_np4` failed once in a combined-tree run; cause not found | #232 review | A15 |
-| No registered test runs mechanical feedback on several ranks, including retry and restart | #229 | A15 |
+| `integration_mhd_output_set_mpi_np4` failed once in a combined-tree run; cause not found | #232 review | A14 |
+| No registered test runs mechanical feedback on several ranks, including retry and restart | #229 | A23 |
+| No registered test has AMR gas with the gravity limit binding, for retry and restart. #243 (open) adds one | #239 | A15 |
+| With one mesh cell per particle spacing and split radius 1.25, a long wave grows 1.6% too fast | #239 review | Lead |
+| The multiphase table uses the primordial rates the thermochemistry module still gates as unqualified; TNG parameters are not offered | #237 | Lead |
 | `MHD-N06` manufactured solution needs a forcing interface | #192 | B7 |
 | The MHD communication budget counts a fixed label list; governor label-pool overflow is untested | #213 | B7 |
 | Recombination light and the representation term are not independently checked; a mismatch under the round-off floor is not detected | #181 | C5 |
@@ -112,7 +118,6 @@ source files reverted the mixed case stops again with the same message.
 | The lightcone refuses every thermochemistry backend except `fixed_hybrid` and `fixed_detailed` (refusal) | #216 | D9 |
 | Cosmic-ray electron losses take the CMB energy density with no runtime caller | #179 | D3 |
 | Cosmic ray force: 7.1% error with reflecting walls at 32 cells; 24 B per cell outside admission | #228 review | D3 |
-| Cosmic ray force: spurious sideways part next to a zero-field region when the weak-field coefficient is large. #234 (open) fixes it | #228 review | D3 |
 | No baryonic test deck shows an unresolved supernova receiving the final momentum and no heat from a `.param.txt` run | #229 | A11 |
 | The new effective multiphase table has no real `.param.txt` run, and AMR, retry and output are not exercised with it | #237 | A11 |
 | The effective multiphase table (256 rows) is outside memory admission | #237 | A14 |
@@ -121,7 +126,7 @@ source files reverted the mixed case stops again with the same message.
 | RMHD decks need 3D initial conditions with a seed; zoom RMHD initial conditions are missing | #180 | Lead |
 | Zoom and isolated initial conditions; final cube decks need the SSP yield table. Data | #198, #204 | Lead |
 | One `asan-debug` test runs past the 1800 s limit under ctest | #170 | Lead |
-| `docs/configuration.md` text from #220, #222, #231 and #236 waits for A13; the `docs/output_schema.md` paragraphs for lightcone summary version 2 and HEALPix (#231, #236) are not added | #220, #222, #231, #236 | Lead |
+| The `[lightcone]` HEALPix text in `docs/configuration.md` (#236) and the `docs/output_schema.md` paragraphs for lightcone summary version 2 and HEALPix (#231, #236) are not added | #231, #236 | Lead |
 
 ## Physics audit findings (not leftovers of a merged pull request)
 
