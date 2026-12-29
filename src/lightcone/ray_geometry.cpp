@@ -68,6 +68,7 @@ LeafGeometry::LeafGeometry(std::vector<LeafPatch> leaves, std::array<double, 3> 
       for (std::size_t i = 1; i <= total; ++i) counts[i] += counts[i - 1U];
       m_bucket_begin = counts;
       m_bucket_leaves.assign(counts.back(), 0U);
+      m_candidates.reserve(counts.back());
       std::fill(counts.begin(), counts.end(), 0U);
     }
     for (std::size_t l = 0; l < m_leaves.size(); ++l) {
@@ -136,7 +137,7 @@ std::uint64_t LeafGeometry::constructionBytes(const core::PatchSoa& patches, std
   const std::uint64_t total = mul(mul(buckets, buckets), buckets);
   std::uint64_t bytes = mul(mul(leaves, sizeof(LeafPatch)), 2U);            // built list + member
   bytes = add(bytes, mul(mul(total + 1U, sizeof(std::uint32_t)), 2U));     // counts + m_bucket_begin
-  bytes = add(bytes, mul(incidences, sizeof(std::uint32_t)));
+  bytes = add(bytes, mul(mul(incidences, sizeof(std::uint32_t)), 2U));  // bucket lists + tracing scratch
   bytes = add(bytes, mul(rows_end, sizeof(std::uint32_t)));
   return bytes;
 }
@@ -267,11 +268,11 @@ std::uint32_t LeafGeometry::rowOf(const LeafPatch& leaf, const std::array<std::u
 }
 
 std::uint64_t LeafGeometry::indexBytes() const noexcept {
-  return (m_bucket_begin.size() + m_bucket_leaves.size()) * sizeof(std::uint32_t) + m_leaves.size() * sizeof(LeafPatch) +
+  return (m_bucket_begin.size() + m_bucket_leaves.size() + m_candidates.capacity()) * sizeof(std::uint32_t) + m_leaves.size() * sizeof(LeafPatch) +
          m_rows.size() * sizeof(std::uint32_t);
 }
 
-std::vector<std::uint32_t> LeafGeometry::leavesAlong(const std::array<double, 3>& origin,
+std::span<const std::uint32_t> LeafGeometry::leavesAlong(const std::array<double, 3>& origin,
                                                      const std::array<double, 3>& d, const std::array<bool, 3>& parallel,
                                                      double s_begin, double s_end) const {
   const auto last = static_cast<std::int64_t>(m_buckets) - 1;
@@ -286,7 +287,10 @@ std::vector<std::uint32_t> LeafGeometry::leavesAlong(const std::array<double, 3>
       next[a] = (m_origin[a] + static_cast<double>(index[a] + (d[a] > 0.0 ? 1 : 0)) * width - origin[a]) / d[a];
     }
   }
-  std::vector<std::uint32_t> leaves;
+  // One straight piece crosses each bucket at most once, so it lists at most
+  // every bucket-leaf incidence: the capacity reserved at construction.
+  std::vector<std::uint32_t>& leaves = m_candidates;
+  leaves.clear();
   for (;;) {
     const auto b = static_cast<std::size_t>((index[0] * (last + 1) + index[1]) * (last + 1) + index[2]);
     leaves.insert(leaves.end(), m_bucket_leaves.begin() + m_bucket_begin[b],
@@ -319,6 +323,7 @@ std::vector<RaySegment> LeafGeometry::traceOwnedRay(const std::array<double, 3>&
     if (!periodic && (first[a] < m_origin[a] || first[a] >= m_origin[a] + m_extent[a])) return {};
   }
   std::vector<RaySegment> segments;
+  segments.reserve(max_segments);  // the caller's admitted capacity, never grown
   double s_begin = 0.0;
   while (s_begin < max_length) {
     // Position in the current image is origin + s d. A parallel axis is shifted
