@@ -1,8 +1,8 @@
 # Leftovers from merged pull requests
 
 Built on 28 December 2026 from the bodies and reviews of every pull request merged into `swarm/integration` up to
-`8564f3e7` (#245). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
-`B9`, `B10`, `C11`, `C12`, `D9`, `A21`, `A22`, `A23`, `B11`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
+`3bbe39e8` (#256). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
+`B9`, `B10`, `C11`, `C12`, `D9`, `A21`, `A22`, `A23`, `B11`, `B12`, `C13`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
 
 "Data" marks an item that also waits for a table or reference that is not in the repository. "Choice" marks one that
 also waits for the owner's physics choice.
@@ -26,8 +26,8 @@ placement.
 | A rejected step cannot be retried with `treepm_pm_reuse_policy = stale_within_cadence` (refusal) | #187 | A23 |
 | No registered retry test for black holes, AGN, radiation, tracers or cooling; module sidecars not compared | #202 | A23 |
 | No test makes the governor refuse the rollback reservation; ledgers and diagnostics are not all compared on retry | #187 | A23 |
-| A fresh radiation state is moved into place before the commit vote | #214 | C11 (placed here by the register) |
-| The accretion owner check cannot see a reply lost between ranks; the radiation seal's hashing cost is unmeasured | #214 review | C11 (placed here by the register) |
+| A fresh radiation state is moved into place before the commit vote | #214 | C13 (placed here by the register) |
+| The accretion owner check cannot see a reply lost between ranks; the radiation seal's hashing cost is unmeasured | #214 review | C13 (placed here by the register) |
 | The radiation-bridge row reservation has no allocation test | #214 | A23 |
 | Restart after particle migration is equal only to round-off (also on 5 and 8 ranks) | #220, #223 | A23 |
 | Refine-and-merge results depend on rank count (about 1e-5) when the step is above the gravity limit; cause unknown | #177 review | A23 |
@@ -45,17 +45,14 @@ placement.
 | Each closing kick reserves 96 B per particle even when no map is built | #195 review | A14 |
 | Topology reservations are not admitted (`EXP-A06-07`); the 21 cm collision table is, by #241 | #172, #179 | A14 |
 | No committed test for a one-rank refusal of the restart composition image | #217 | A14 |
-| Composition transport still gets one child ID for a mixed ISM ghost | #188 | A16 |
-| MHD with `legacy_cooling` is refused at startup (refusal; the owner decided to refuse it) | #170 | A16 |
-| Older cooling code cools neutral gas far below 1e4 K and reads neutral temperature about half | #204 | A16 |
-| H2 critical density with exactly zero helium fraction goes through 0/0 | #204 | A16 |
-| The moved cosmological decks run without self-shielding, unlike the final decks. A second A16 pull request is changing them | #242 review | A16 |
+| MHD with `legacy_cooling` is refused at startup (refusal; the owner decided to refuse it) | #170 | Lead |
+| Older cooling code cools neutral gas far below 1e4 K and reads neutral temperature about half | #204 | Lead (the owner kept it unchanged) |
 | The dual-energy neighbour switch can lose shock heat in fast bulk flows; about 1% of cells still differ. Choice | #204, #215 | A23 |
 | At AMR reflux the neighbour test sees only the coarse cell's own patch; needs a new exchange between ranks. Moved here by the owner on 29 December | #215 | A23 |
-| C II and O I losses of metal-ion ladder datasets and element cooling tables get no CMB term | #238 | A16 |
-| The thermochemistry energy ledger takes end-of-substep rates, so the energy budget can be off by a few percent at the default tolerance of 1e-4. Predates A18 | #238 | A16 |
-| The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 does not change them | #251 (open) | A7 |
-| Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A6 |
+| C II and O I losses of the metal-ion ladder data get no CMB term; checked by #251: element tables already include the CMB, and the ladder term matters only at high redshift | #238, #251 | Lead |
+| The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 did not change them | #251 | A7 |
+| Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
+| Composition transport still gets one child ID for a mixed ISM ghost | #188 | A7 (placed here by the register) |
 | Hot long-step cells still run out of chemistry substeps | #211 | A7 |
 | No real metal-ion rate table was tested. Data | #211 | A7 |
 | AGN refinement balance buffers: cost grows with patch count, not profiled | #185 | A7 |
@@ -78,10 +75,15 @@ placement.
 | Open-boundary 16^3 non-ideal admission, and wall and multi-patch tiling, have no committed test | #178 | B9 |
 | MHD composition path not run with z-fastest rows or open boundaries | #200, #203 | B9 |
 | Mixed refine and coarsen of magnetic fields is untested | #191 | B11 |
-| A linear field picks up a false current at patch edges when the parent patch is alone | #191 | B10 |
 | Gravity and cooling work terms of the MHD energy budget; expansion work is not exported | #189, #192 | B11 |
 | Coarse-fine EMF authority | #189 | B11 |
-| `cube_mhd_ref_v01` stops with `MHD_NONPOSITIVE_STATE`. Choice: the dual-energy contract in draft #212 | #198, #204 | B10 |
+| Acceptance test 1 fails: 4.39% of faces fall back from HLLD to HLLE on `cube_mhd_ref_v01`, limit 0.1% | #212 | B12 |
+| `entropy_v1` loses shock heat at small time steps; not for science runs. A shock check was tried and stopped by the owner | #212 | B12 (placed here by the register) |
+| Cold flow is wrong on coarse cubic grids, and cold smooth compression is heated falsely | #212 | B12 (placed here by the register) |
+| The tracer resume was not done through a checkpoint file | #212 | B12 (placed here by the register) |
+| A 24^3 composition and non-ideal setup is refused for memory with `entropy_v1` on (refusal) | #212 | B12 (placed here by the register) |
+| Streams at bulk speed 30 are refused; `cube_mhd_ref_v01` finishes only with star formation and feedback off | #212 | B12 (placed here by the register) |
+| The dual-energy contract header still says "no code yet"; a damaged ledger value would terminate the run (read from code) | #212 review | Lead |
 | With less than about 512 KiB of spare pool per rank, a 4-rank snapshot write can still be refused, mostly on the small `snapshot.mhd_field_sampler` reservation (clean refusal on all ranks) | #247 | A14 |
 | `source_runtime`, `hydro_amr_runtime` and `time_coordinator` can build the multiphase table without admission when no shared table is passed | #247 | A14 |
 | No registered test runs mechanical feedback on several ranks, including retry and restart | #229 | A23 |
@@ -91,17 +93,23 @@ placement.
 | The multiphase table uses the primordial rates the thermochemistry module still gates as unqualified; TNG parameters are not offered | #237 | Lead |
 | `MHD-N06` manufactured solution needs a forcing interface | #192 | B7 |
 | The MHD communication budget counts a fixed label list; governor label-pool overflow is untested | #213 | B7 |
-| Recombination light and the representation term are not independently checked; a mismatch under the round-off floor is not detected | #181 | C11 (placed here by the register) |
-| Stellar and AGN sources are wired into ionizing runs but no `.param.txt` run with them is shown, and nothing is validated | #245 | C12 |
-| Stellar and AGN sources together with spectrum tables stay refused; no spectral table (`RBA-K14`). Data; source chosen by the owner on 29 December | #218, #245 | C12 |
-| Joint solve: no case with an empty rank; expansion with Compton cooling not shown | #218 review, #245 | C11 (placed here by the register) |
-| A bright source shining into dense gas aborts the run, fail-closed, in the first-order transport step (`radiation_transport.cpp`): about `n_H` 1e3 cm^-3 with 125 pc cells at full light speed, the default | #245 review | C11 |
-| A grey run without ionization on very opaque cells stops at `rt_c_fraction` 0.1 and 0.01, in the local solve; not investigated | #245 review | C11 (placed here by the register) |
-| No convergence study in `rt_c_fraction` or resolution | #245 | C11 (placed here by the register) |
-| He III factor 2 not checked against Hummer 1994; He+ fit used outside its range | #218 | C11 (placed here by the register) |
-| Science output of ionizing runs is not checked; the front, expansion and UV background checks do not run from a deck | #245 | C11 (placed here by the register) |
+| Recombination light and the representation term are not independently checked; a mismatch under the round-off floor is not detected | #181 | C13 (placed here by the register) |
+| The spectral source tables are not shown in a run from a `.param.txt` alone (the test injects the cell, star and black hole) | #245, #253 | C13 |
+| Table sources: AMR regrid, retry, stellar resume and 4 ranks untested | #253 | C13 |
+| The spectral table loaders take no memory reservation | #253 | C13 |
+| The count of stars below the metallicity floor is not written to output; waits for A6 | #253 | C12 |
+| One AGN spectral shape for every mass and accretion rate, unobscured; redistribution terms of both source datasets unresolved | #253 | Lead |
+| `sed_table` with stellar and AGN sources in one run stays refused (refusal) | #218, #253 | C13 |
+| Joint solve: no case with an empty rank; expansion with Compton cooling not shown | #218 review, #245 | C13 (placed here by the register) |
+| No registered test of the coarse-fine first-order transport path | #255 | C13 |
+| The dense-front deck compares neither a resumed run with a direct one nor results across rank counts | #255 | C13 |
+| No front from accretion-fed light | #255 | C13 |
+| A grey run without ionization on very opaque cells stops at `rt_c_fraction` 0.1 and 0.01, in the local solve; not investigated | #245 review | C13 (placed here by the register) |
+| No convergence study in `rt_c_fraction` or resolution | #245 | C13 (placed here by the register) |
+| He III factor 2 not checked against Hummer 1994; He+ fit used outside its range | #218 | C13 (placed here by the register) |
+| Science output of ionizing runs is not checked; the front, expansion and UV background checks do not run from a deck | #245 | C13 (placed here by the register) |
 | MHD with ionizing radiation is refused (refusal) | #245 | C7 |
-| No momentum gate on the photoionization path; long exponential-tail runs are refused | #182, #184 | C11 (placed here by the register) |
+| No momentum gate on the photoionization path; long exponential-tail runs are refused | #182, #184 | C13 (placed here by the register) |
 | Grey thermal path has no row-order test | #194 | C7 |
 | Multi-rank single-file radiation output is refused (refusal) | #170 | A10 |
 | GPU and CUDA presets never built or run (blocked: no GPU) | #170, #184 | C9 |

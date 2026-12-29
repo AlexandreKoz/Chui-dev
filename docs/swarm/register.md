@@ -2,7 +2,7 @@
 
 One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
 It was not re-derived from the code, except where noted. Rows touched by pull requests merged into
-`swarm/integration` up to `8564f3e7` are updated from those pull requests and their reviews; see
+`swarm/integration` up to `3bbe39e8` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -36,8 +36,8 @@ All 178 rows, by column:
 | Column | yes | partial | no | refused | not mapped |
 | --- | --- | --- | --- | --- | --- |
 | Source written | 25 | 132 | 21 | - | - |
-| Reachable | 81 | 46 | 32 | 19 | - |
-| Tested | - | 90 | 40 | - | 48 |
+| Reachable | 81 | 47 | 32 | 18 | - |
+| Tested | - | 91 | 40 | - | 47 |
 
 No row is source complete, validated or performance measured.
 
@@ -53,18 +53,18 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | A1 | DELIVERED | Kicks checked by cell ID on 1, 2 and 4 ranks, restart, MHD on and off (#177) | A23 (leftovers) |
 | A2 | PARTIAL | Retry with `stale_within_cadence` is refused; `MHD-F8` stays partial; rollback admission refusal untested | A23 |
 | A3 | PARTIAL | `EXP-I04` is in the order's row and is not admitted (#210, #217) | A14 |
-| A4 | PARTIAL | A fresh radiation state is still written before the commit vote (#214) | C11 |
-| A5 | DELIVERED | Mixed ghosts average donor pressures, the owner's choice (#188) | A16 (leftovers) |
+| A4 | PARTIAL | A fresh radiation state is still written before the commit vote (#214) | C13 |
+| A5 | DELIVERED | Mixed ghosts average donor pressures, the owner's choice (#188) | A7 (leftovers) |
 | A8 | PARTIAL | CLASS gate not run; no registered end-to-end zoom test; refined MHD with response tested on one rank (#221, #248) | A17 |
 | B1 | DELIVERED | Tiled execution within 512 B as counted; composition buffers counted by B2 (#178, #208) | B9 (leftovers) |
 | B2 | DELIVERED | Donor cap before allocation and readback verification (#208, #213) | A14 (leftovers) |
-| B4 | PARTIAL | Mixed refine and coarsen untested; false current at patch edges (#191) | B11; B10 for the false current |
+| B4 | PARTIAL | Mixed refine and coarsen untested (#191); the false current at patch edges is fixed (#212) | B11 |
 | B5 | PARTIAL | Gravity and cooling work terms open; `MHD-N06` moved to B7 (#189, #192) | B11, B7 |
 | C1 | DELIVERED | Faults around every rename and sync on 1, 2 and 4 ranks (#171). No multi-node filesystem | A23 (leftovers) |
 | C2 | DELIVERED | Budgets close as vectors; old checkpoints load (#174) | C8 (leftovers) |
-| C3 | DELIVERED | Gross and net photons, energy ledger, collective rank failures (#175, #181) | C11 (leftovers) |
+| C3 | DELIVERED | Gross and net photons, energy ledger, collective rank failures (#175, #181) | C13 (leftovers) |
 | C4 | DELIVERED | Every cell found and target width kept (#185) | C8 (leftovers) |
-| C5 | PARTIAL | Photoionization is admitted without MHD (#218, #245). No spectral tables; a bright source into dense gas aborts; refused with MHD | C12, C11, C7 |
+| C5 | PARTIAL | Photoionization is admitted without MHD (#218, #245, #255). Table sources only partly shown; refused with MHD | C13, C7 |
 | C6 | PARTIAL | Gas drag, friction timestep limit and tidal context missing (#220) | C8 |
 | D1 | PARTIAL | `EXP-A06-09` stays partial: MHD observables refused, polarized HI zero | D6, D7 |
 | D2 | PARTIAL | `EXP-A06-07` reservations, neutrino phases, CMB data open (#172, #179) | A14, A22, D6 |
@@ -73,21 +73,24 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | D10 | DELIVERED | Force follows the pressure gradient at 45 degrees in both solvers (#228); CR03 contract text added with this update | D3 (leftovers) |
 | A19 | PARTIAL | No registered test on several ranks; no real deck with an unresolved supernova (#229) | A23, A11 |
 | D9 | PARTIAL | Hierarchical steps refused; MHD with AMR regrid not run (#231, #236) | D9, A12 (proposed) |
-| A18 | PARTIAL | No CMB term for ladder and table losses (#238; #242 added the workflow test) | A16 |
+| A18 | DELIVERED | Initial electrons and CMB terms (#238), workflow test (#242); #251 checked that the element tables already include the CMB | Lead (leftovers) |
 | A9 | PARTIAL | Refused combinations; AMR gas and admission not shown; no cross-method check (#232) | A21 |
 | D3 | PARTIAL | The two-moment force fix, the proton loss fix and the order file are merged; cosmic rays are still refused (#234, #244) | D3 |
 | A13 | PARTIAL | No real-deck run with the new table; AMR, retry and output not exercised (#237, #247) | A11 |
 | A20 | DELIVERED | #243 added the missing AMR gas test with the gravity limit binding (#239) | Lead (leftovers) |
 | A14 | PARTIAL | Four buffers, the readback buffer and the multiphase table admitted; the rest of its rows open (#241, #247) | A14 |
 | A15 | PARTIAL | Five defects fixed; retry, rank and stale-particle items open (#243, #249) | A23 |
-| A16 | PARTIAL | Decks moved off legacy cooling; mixed ghost, H2, CMB term, energy ledger and choices open (#242) | A16 |
+| A16 | PARTIAL | Decks, shielding, energy ledger and H2 done (#242, #251); MHD with legacy cooling refused; shock heat in fast bulk flows and ledger photoionization counts moved | A23, A7 |
 | A17 | PARTIAL | Zoom with neutrinos admitted; CLASS gate and end-to-end zoom test open (#248) | A17 (rest) |
+| B10 | PARTIAL | Merged with the mode off and not for science runs; acceptance test 1 fails; `MHD-F1` to `F3` open (#212) | B12, B11 |
+| C11 | PARTIAL | The dense-gas front abort is fixed; coarse-fine, comparison and accretion-front tests missing (#255) | C13 |
+| C12 | PARTIAL | Tables used in runs; no run from a deck alone, lifecycle and memory admission partly missing, output count waits for A6 (#253) | C13, C12 |
 
 | Total | Count |
 | --- | --- |
-| Merged orders | 33 |
-| Delivered | 11 |
-| Partial | 22 |
+| Merged orders | 36 |
+| Delivered | 12 |
+| Partial | 24 |
 | Requirements source complete (of 178) | 0 |
 
 ## Source-complete conditions
@@ -95,16 +98,15 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 The five conditions of `plan.md`, one column each, for every requirement row a merged pull request worked on. `met`
 means there is evidence. Anything else is **not met**, and the cell says why. "not shown" means no merged pull request
 or review shows it. "part" means the test or the review covers only part of the requirement; each review accepted its
-pull request, not the whole requirement. Tests up to #244 passed in the full runs at `2b612203` and
-`6483bb7f`, except the two failures listed under Full suite evidence, which no row names. Tests added or changed by #242,
-#245, #247 and #248 are **pending** a later run. "pending" counts as not met, and so does a row marked "part". Rows no
-merged pull request touched meet none of the five on record.
+pull request, not the whole requirement. Tests up to #249 passed in the full run at
+`8564f3e7` (575 of 575). Tests added or changed by #212, #251, #253 and #255 are **pending** a later run. "pending"
+counts as not met, and so does a row marked "part". Rows no merged pull request touched meet none of the five on record.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `BAR-H02` | met | reflux neighbour test stops at the patch edge | whole row not shown | part | part | `unit_hydro_dual_energy`, `unit_amr_reflux_thermodynamics` | #188, #215 | no |
-| `BAR-I01` | met | composition child ID for mixed ghosts not examined | whole row not shown | pending | part | `unit_ism_regime_gate`, `unit_effective_multiphase_ism` | #188, #237, #247 | no |
-| `BAR-C01` | met | hot long-step cells run out of substeps | composition admitted; whole row not shown | pending | part | `unit_thermochemistry_backends`, `unit_gas_composition_cache` | #204, #210, #211, #217, #238, #242, #245 | no |
+| `BAR-I01` | met | no registered test of mixed-ghost composition (checked by probe, #251) | whole row not shown | part | part | `unit_ism_regime_gate`, `unit_effective_multiphase_ism` | #188, #237, #247, #251 | no |
+| `BAR-C01` | met | hot long-step cells run out of substeps | composition admitted; whole row not shown | pending | part | `unit_thermochemistry_backends`, `unit_gas_composition_cache` | #204, #210, #211, #217, #238, #242, #245, #251 | no |
 | `BAR-M01` | partial | no registered test of the checkpoint-time refusal | EXP-I04 rows are open | part | part | `unit_gas_composition_cache`, `unit_memory_governor_best_effort`, `integration_mhd_output_set_mpi_np4` | #210, #217, #241 | no |
 | `BAR-D01` | met | whole row not shown | not shown | part | part | `integration_amr_metal_diffusion_row_order_mpi_np2`, `unit_composition_transport` | #186, #203 | no |
 | `BAR-S01` | met | whole row not shown | not shown | part | part | `integration_global_step_gas_retry_sources_mpi_np1` | #187 | no |
@@ -116,9 +118,9 @@ merged pull request touched meet none of the five on record.
 | `MHD-C20-01` | met | met | no admission recorded for the commit protocol | met | met | `integration_mhd_output_set_mpi_np4` | #171 | no |
 | `MHD-C20-02` | met | met | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no |
 | `MHD-C20-03` | partial | whole row not shown (retry limits) | not shown | part | part | `integration_amr_regrid_kick_mhd_mpi_np4` | #177, #187 | no |
-| `MHD-C20-04` | met | readback on refined grids not shown | manifest metadata not reserved | pending | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247 | no |
+| `MHD-C20-04` | met | readback on refined grids not shown | manifest metadata not reserved | met | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247 | no |
 | `MHD-21A` | partial | retry and restart over tiled composition not shown in the PR; open-boundary admission untested | met | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208 | no |
-| `MHD-F1` | partial | mixed refine/coarsen untested; false current at patch edges | not shown | part | part | `unit_mhd_composite_prolongation` | #191, #200 | no |
+| `MHD-F1` | partial | mixed refine/coarsen untested | not shown | pending | part | `unit_mhd_composite_prolongation` | #191, #200, #212 | no |
 | `MHD-F2` | met | coarse-fine EMF authority open | not shown | part | part | `unit_mhd_tiled_edge_consistency` | #189 | no |
 | `MHD-F3` | met | gravity and cooling work terms open | not shown | part | part | `unit_mhd_boundary_energy_budget`, `unit_mhd_expanding_energy_budget` | #189, #192 | no |
 | `MHD-F8` | partial | stale_within_cadence refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_mhd_mpi_np4`, `integration_mhd_composition_chemistry_hybrid_mpi_np4` | #187, #222 | no |
@@ -127,15 +129,15 @@ merged pull request touched meet none of the five on record.
 | `MHD-MP05` | met | not measured beyond the tiled cases | met | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no |
 | `RBA-K02` | met | fresh radiation state moved before the vote | met | part | part | `unit_source_transaction` | #175, #181, #214 | no |
 | `RBA-K04` | met | no checkpoint round trip of a populated vector-disk block | not shown | part | part | `integration_bh_engine_interval` | #174 | no |
-| `RBA-K05` | met | retry injection and HDF5 restart shown; output and AMR not shown | distributed halo finder under a small limit untested | pending | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no |
+| `RBA-K05` | met | retry injection and HDF5 restart shown; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no |
 | `RBA-K07` | met | tidal context not evaluated | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #174, #220 | no |
 | `RBA-K08` | met | whole row not shown | met | part | part | `unit_rt_bh_agn_pass02` | #214 | no |
 | `RBA-K10` | met | no restart or split-gas test of a refined support | not shown | part | met | `unit_rt_bh_agn_pass03`, `integration_bh_engine_interval` | #185 | no |
-| `RBA-K11` | met | grey row-order path untested | not shown | pending | part | `unit_rt_photochemistry_runtime`, `unit_rmhd_integration` | #194, #199 | no |
+| `RBA-K11` | met | grey row-order path untested | not shown | part | part | `unit_rt_photochemistry_runtime`, `unit_rmhd_integration` | #194, #199 | no |
 | `RBA-K12` | partial | no RMHD deck runs | not shown | part | part | `unit_rt_bh_agn_pass02` | #182 | no |
-| `RBA-K13` | partial | MHD refused (C7); no run with an empty rank | stage lanes admitted | pending | part | `unit_rt_photochemistry_runtime`, `integration_rt_ionization_workflow_mpi_np4`, `integration_rt_ionization_front_mpi_np4` | #175, #184, #218, #245 | no |
-| `RBA-K14` | refused | no spectral table (C12) | not shown | pending | part | `unit_rt_bh_agn_config` | #245 | no |
+| `RBA-K13` | partial | MHD refused (C7); no run with an empty rank | stage lanes admitted | pending | part | `unit_rt_photochemistry_runtime`, `integration_rt_ionization_workflow_mpi_np4`, `integration_rt_ionization_front_mpi_np4`, `unit_radiation_core`, `integration_rt_dense_front_n1000_mpi_np4` | #175, #184, #218, #245, #255 | no |
+| `RBA-K14` | partial | AMR regrid, retry, stellar resume and 4 ranks untested; both source types in one run refused (C13) | table loaders not admitted | pending | part | `unit_rt_source_tables`, `integration_rt_source_tables_run_mpi_np2` | #245, #253 | no |
 | `RBA-K18` | met | whole row not shown | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #185, #194 | no |
 | `RBA-K20` | partial | whole row not shown | EXP-I04 open | part | part | `unit_memory_governor_best_effort` | #210 | no |
 | `RBA-K22` | met | no populated black hole restart round trip in #174 | not shown | part | part | `integration_bh_engine_interval` | #174 | no |
@@ -148,15 +150,15 @@ merged pull request touched meet none of the five on record.
 | `EXP-S03-b` | hierarchical steps refused | MHD with AMR regrid not run through the workflow | met | part | part | `integration_lightcone_mpi_np4` | #216, #231, #236 | no |
 | `EXP-N01` | met | CLASS comparison not run | not shown | no test added by a merged PR | part | `unit_cosmological_background` (not changed by #172) | #172 | no |
 | `EXP-N02` | partial | phase sampling open | not shown | part | part | `unit_spectral_data` | #172 | no |
-| `EXP-N03` | met | no registered end-to-end or multi-rank zoom test; refined MHD on one rank; CLASS gate not run | not shown | pending | part | `unit_neutrino_methods`, `integration_reference_workflow_distributed_treepm_mpi_two_rank`, `unit_neutrino_methods_mhd_amr` | #221, #248 | no |
-| `EXP-N05-a` | partial | transfer_ratio spectra covered by a unit test only | not shown | pending | part | `unit_neutrino_methods` | #221, #248 | no |
-| `EXP-R01` | partial | MHD refused (C7); dense-gas abort (C11) | stage lanes admitted | pending | part | `unit_rt_photochemistry_runtime` | #218, #245 | no |
-| `EXP-R02-a` | partial | real run covers collisional ionization only; dense-gas abort (C11) | not shown | pending | part | `unit_rt_photochemistry_runtime`, `integration_rt_ionization_workflow_mpi_np4` | #175, #181, #184, #245 | no |
-| `EXP-I05` | partial | not every shipped deck runs | not shown | part | part | `integration_config_examples`, `python_monofonic_ics` | #180, #198, #204 | no |
+| `EXP-N03` | met | no registered end-to-end or multi-rank zoom test; refined MHD on one rank; CLASS gate not run | not shown | part | part | `unit_neutrino_methods`, `integration_reference_workflow_distributed_treepm_mpi_two_rank`, `unit_neutrino_methods_mhd_amr` | #221, #248 | no |
+| `EXP-N05-a` | partial | transfer_ratio spectra covered by a unit test only | not shown | part | part | `unit_neutrino_methods` | #221, #248 | no |
+| `EXP-R01` | partial | MHD refused (C7); coarse-fine first-order path untested (C13) | stage lanes admitted | pending | part | `unit_rt_photochemistry_runtime`, `unit_radiation_core`, `integration_rt_dense_front_n1000_mpi_np4` | #218, #245, #255 | no |
+| `EXP-R02-a` | partial | real runs cover collisional ionization and a black hole source only in part (C13) | not shown | pending | part | `unit_rt_photochemistry_runtime`, `integration_rt_ionization_workflow_mpi_np4`, `unit_radiation_core`, `integration_rt_dense_front_n1000_mpi_np4` | #175, #181, #184, #245, #255 | no |
+| `EXP-I05` | partial | not every shipped deck runs | not shown | pending | part | `integration_config_examples`, `python_monofonic_ics` | #180, #198, #204 | no |
 | `MHD-21B` | met | derefinement not tested | equilibrium closure's own data and solver copy not counted | part | part | `integration_mhd_composition_chemistry_lifecycle_mpi_np4`, `unit_equilibrium_particle_closure` | #222 | no |
 | `BAR-F01` | not shown | no registered test on several ranks | per-source scratch not admitted | part | part | `unit_stellar_population_feedback` | #229 | no |
 | `EXP-N04` | met | no run with AMR gas; no rejected step with gas | not shown for every new buffer | part | part | `integration_initial_condition_manifest_runtime`, `integration_neutrino_particles_runtime_mpi_np4` | #232 | no |
-| `EXP-N05-b` | met | no run with AMR gas | not shown for every new buffer | pending | part | `integration_neutrino_particles_runtime_mpi_np4`, `unit_neutrino_methods` | #232 | no |
+| `EXP-N05-b` | met | no run with AMR gas | not shown for every new buffer | part | part | `integration_neutrino_particles_runtime_mpi_np4`, `unit_neutrino_methods` | #232 | no |
 | `EXP-CR01` | refused at startup | no run calls the loss function; no lifecycle | not shown | part | part | `unit_cosmic_ray_transport` | #244 | no |
 | `EXP-CR03` | refused at startup | no lifecycle | 24 B per cell outside admission | part | part | `unit_cosmic_ray_transport` | #228, #234 | no |
 | `EXP-CR04-b` | refused at startup | no lifecycle | not shown | part | part | `unit_cosmic_ray_transport` | #228 | no |
@@ -312,7 +314,7 @@ Audit section 3, in its order. `RBA-K` numbers are new; findings `RBA-F01` to `F
 | `RBA-K11` | P0 M1 radiation | C7 | yes | yes | partial | no | no |
 | `RBA-K12` | P0 grey RHD and ideal grey RMHD | C7 | partial | partial | partial | no | no |
 | `RBA-K13` | P0 ionizing H and He (`F09`) | C5 | partial | partial | partial | no | no |
-| `RBA-K14` | P0 stellar and AGN spectral coupling | C12 | partial | refused | not mapped | no | no |
+| `RBA-K14` | P0 stellar and AGN spectral coupling | C12 | partial | partial | partial | no | no |
 | `RBA-K15` | P0 cosmological full light speed | C5 | partial | partial | not mapped | no | no |
 | `RBA-K16` | P0 reduced light speed | C10 | partial | partial | not mapped | no | no |
 | `RBA-K17` | P0 symmetric chronology | C7 | partial | partial | not mapped | no | no |
@@ -404,7 +406,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `8564f3e7`. #196, #206, #224, #225, #235, #240 and #246 are this register's own updates. "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `3bbe39e8`. #196, #206, #224, #225, #235, #240, #246, #250, #252 and #256 are this register's own updates. "Accepted" is the verdict of a separate review thread on
 the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 For the later pull requests, most are recorded only in their descriptions and in this table.
 A row not listed here was not changed. No row is source complete.
@@ -474,6 +476,10 @@ A row not listed here was not changed. No row is source complete.
 | #247 | A14 | accepted as partial | `BAR-I01`, `MHD-C20-04`, `EXP-I04` | Snapshot memory race fixed; multiphase table admitted |
 | #248 | A17 | accepted as partial | `EXP-N03`, `N05-a` | Zoom with neutrino response admitted, neutrino term on the global mesh only (owner's choice) |
 | #249 | A15 follow-up | accepted | none | Fixes the dependency guard that #243 broke |
+| #251 | A16 | accepted as partial | `BAR-C01`, `I01` | Moved cosmological decks shield dense gas; the energy ledger follows the accepted state; H2 without helium fixed |
+| #253 | C12 | accepted as partial | `RBA-K14` | BPASS stellar and FG20 quasar tables; AGN group fractions are now shares of the whole spectrum. Results with `sed_table` AGN sources change |
+| #255 | C11 | accepted as partial | `RBA-K13`, `EXP-R01`, `R02-a` | A light front into dense gas no longer aborts: two round-off causes fixed |
+| #212 | B10 | accepted as partial | `MHD-F1` | `mhd.dual_energy = entropy_v1`, off by default, not for science runs; false current at patch edges fixed |
 
 ### Full suite evidence
 
@@ -494,6 +500,7 @@ A row not listed here was not changed. No row is source complete.
 | `bdcae9ee` | #218, #222, #223, #228, #229, #231, #233 | 555 passed, 0 failed |
 | `2b612203` | #232, #235, #238, #236 | 557 passed, 0 failed |
 | `6483bb7f` | #234, #237, #239, #241, #243, #244 | 565 passed, 2 failed: the dependency guard (from #243, fixed by #249) and `mhd_level_stepper_mpi_4_rank` (timeout, not traced to a merge) |
+| `8564f3e7` | #242, #245, #247, #248, #249 | 575 passed, 0 failed |
 
-No full run covers #242, #245, #247, #248 or #249 yet; one is in progress. Branch runs, not counted here: #239 561 of
+No full run covers #212, #251, #253 or #255 yet; one is in progress. Branch runs, not counted here: #239 561 of
 561 at `c18e71b3`; #237 556 of 557 at `7f285f20`, the failure being the magnetic output memory race, which passed alone.
