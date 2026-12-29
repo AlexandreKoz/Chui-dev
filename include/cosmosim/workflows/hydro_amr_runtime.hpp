@@ -28,6 +28,14 @@ namespace cosmosim::workflows {
 struct RuntimeServices;
 class SourceRuntime;
 
+// Bytes the AGN refinement pass admits before its two bounded all-gathers:
+// request and patch counts are global, so every rank computes the same value.
+// round_limit_bytes is the transport's per-round receive buffer limit (0 when
+// there is no communicator and nothing is received).
+[[nodiscard]] std::uint64_t agnRefinementAdmissionBytes(std::uint64_t request_bytes, std::uint64_t patch_count,
+                                                        std::uint64_t cell_count,
+                                                        std::uint64_t round_limit_bytes);
+
 // Owner interface for the currently supported rung-zero hydro/AMR path.
 // Communication counters are exposed as values so callers cannot reach the
 // owner's ghost, patch, conserved-state, or geometry workspaces.

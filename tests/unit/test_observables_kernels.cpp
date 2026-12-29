@@ -513,9 +513,50 @@ void testObservableMemoryPlan() {
   CHUI_REQUIRE(with_resident.peak_bytes == unlimited.peak_bytes + 12345U);
 }
 
+// A14: the 21 cm collision table is admitted before it is read.
+void testCollisionTableIsAdmitted() {
+  const auto dir = std::filesystem::temp_directory_path() / "chui_obs_collision_admission";
+  std::filesystem::create_directories(dir);
+  const auto path = dir / "collision.txt";
+  std::ofstream(path, std::ios::binary) << "# schema: chui_21cm_collision_rates_v1\n"
+                                           "# reference: synthetic admission fixture, not physical rates\n"
+                                           "10.0 1.0e-11 1.0e-9 1.0e-10\n"
+                                           "100.0 2.0e-11 2.0e-9 2.0e-10\n";
+  auto config = cosmosim::core::makeUnvalidatedSimulationConfigForTests();
+  config.extended.observables.enabled = true;
+  config.extended.observables.hi_cube = true;
+  config.extended.observables.hi_spin_model = cosmosim::core::HiSpinModelConfig::kCollisionalTable;
+  config.extended.observables.hi_collision_table_path = path.string();
+  config.extended.observables.hi_collision_table_sha256 =
+      "dc8d612726a853dd7764b8986e0cde24bb161d4a480cab6b356321f11506f8d2";
+  const auto collisionOwner = [](const cosmosim::core::MemoryGovernor& governor) {
+    std::uint64_t live = 0U;
+    for (const auto& owner : governor.ownerTelemetry()) {
+      if (owner.label == "observables.collision_table") live += owner.live_bytes;
+    }
+    return live;
+  };
+  cosmosim::core::MemoryGovernor governor;
+  {
+    const o::ObservablePipeline pipeline(config, nullptr, &governor);
+    CHUI_REQUIRE(collisionOwner(governor) >= 2U * 4U * sizeof(double));
+  }
+  CHUI_REQUIRE(collisionOwner(governor) == 0U);
+  cosmosim::core::MemoryGovernor small{cosmosim::core::MemoryGovernorPolicy{.hard_limit_bytes = 64U}};
+  bool refused = false;
+  try {
+    const o::ObservablePipeline pipeline(config, nullptr, &small);
+  } catch (const cosmosim::core::MemoryAdmissionError&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
+  testCollisionTableIsAdmitted();
   testObservableMemoryPlan();
   testChannelIntegratedNarrowLine();
   testForestEnsembleEstimator();
