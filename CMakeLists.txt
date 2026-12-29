@@ -1199,6 +1199,16 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_distributed_rays_mpi_np${chui_rays_np}
         PROPERTIES LABELS "extended_physics;mpi;distributed;integration")
     endforeach()
+    add_executable(test_integration_bh_support_exchange_memory_mpi
+      tests/integration/test_bh_support_exchange_memory_mpi.cpp)
+    target_include_directories(test_integration_bh_support_exchange_memory_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_bh_support_exchange_memory_mpi PRIVATE cosmosim_all)
+    foreach(chui_bh_exchange_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_bh_support_exchange_memory_mpi_np${chui_bh_exchange_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_bh_exchange_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_bh_support_exchange_memory_mpi> ${MPIEXEC_POSTFLAGS})
+    endforeach()
     # D5 (EXP-S03-b): evolving lightcone, ranks, retry and restart.
     add_executable(test_integration_lightcone_mpi tests/integration/test_lightcone_mpi.cpp)
     target_include_directories(test_integration_lightcone_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
