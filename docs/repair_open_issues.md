@@ -5,6 +5,12 @@ table, so source coupling is wired but not validated, and stellar/AGN sources to
 refused (`RBA-K14` partial); hard X-rays and secondary ionization (C9); no convergence study in `rt_c_fraction` or
 resolution; the ionization-front check runs through `RadiationRuntime`, not from a `.param.txt` source; GPU not run.
 
+Known limitation (third review): a point-source ionization front into dense gas still aborts fail-closed
+(`substep failed after 16 retries`) with 125 pc cells at about `n_H` 1e3 cm^-3 at full c (the default), 1e4 at
+`rt_c_fraction` 0.1 and 1e5 at 0.01. The flux excess over `c_hat E` is already in the state the first-order transport
+step hands to the cell solver (`radiation_transport.cpp`, unchanged here), so retries cannot help. It needs its own
+order. The tolerance must not be loosened.
+
 ## 2026-12-28 — A13: star-forming equation of state (MERGED; items OPEN)
 
 Physics audit finding 1: the effective temperature now follows Springel & Hernquist (2003) Figure 1 within 0.1 dex at
