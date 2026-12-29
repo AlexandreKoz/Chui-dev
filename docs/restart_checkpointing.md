@@ -234,8 +234,9 @@ Compatibility and limits:
 
 Gas cell IDs and the IDs of every non-gas particle are written as one `ParticleIDs` set. A run refuses to resume a
 checkpoint in which one repeats on any rank (old refinement code could write such files), and refuses a multi-rank
-single-file snapshot before writing it. The check is collective and reserves its 64 MiB workspace from the memory
-governor. No schema changes, and accepted files are unchanged.
+single-file snapshot before writing it. The check is collective. It reserves 8 bytes per local ID and a workspace of
+64 bytes per ID of the run (256 KiB to 64 MiB) from the memory governor. No schema changes, and accepted files are
+unchanged.
 
 ## Integrity and provenance
 

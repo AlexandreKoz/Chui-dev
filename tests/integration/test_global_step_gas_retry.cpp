@@ -390,6 +390,19 @@ void runPatchCase(const std::filesystem::path& root, const std::string& name, in
                                   {.dt_time_code = k_patch_dt, .write_outputs = true,
                                    .initial_state_override = &initial, .max_steps_override = steps - 1U});
   const auto opening_read = cosmosim::io::readRestartCheckpointHdf5(opening.restart_path);
+  if (gravity_limited) {
+    // The first step of a fresh run obeys the limit too (A20), and the five-step
+    // case resumes from a state that has already been refined.
+    const auto first = runner.run(root / (name + "_first"),
+                                  {.dt_time_code = k_patch_dt, .write_outputs = true,
+                                   .initial_state_override = &initial, .max_steps_override = 1});
+    const double first_dt =
+        cosmosim::io::readRestartCheckpointHdf5(first.restart_path).integrator_state.dt_time_code;
+    CHUI_REQUIRE(first_dt > 0.0 && first_dt < 0.5 * k_patch_dt);
+    int patches = static_cast<int>(opening_read.state.patches.size());
+    MPI_Allreduce(MPI_IN_PLACE, &patches, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    CHUI_REQUIRE(steps < 5U || patches > 4);
+  }
   double clean_dt = 0.5 * k_patch_dt;
   if (gravity_limited) {
     const auto probe = runner.run(root / (name + "_probe"),
@@ -445,7 +458,7 @@ int main(int argc, char** argv) {
       } else if (mode == "gravity") {
         // Refined gas with the gravity limit binding, rejected at the regrid
         // step, after a restart-resumed clean reference.
-        runPatchCase(workspace.root(), "gravity_regrid", rank, world_size, false, 3U,
+        runPatchCase(workspace.root(), "gravity_regrid", rank, world_size, false, 5U,
                      wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf, false, /*gravity_limited=*/true);
         runPatchCase(workspace.root(), "gravity_hydro", rank, world_size, false, 2U,
                      wf::GlobalStepTestRejectPoint::kAfterHydro, false, /*gravity_limited=*/true);

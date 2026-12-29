@@ -1057,6 +1057,7 @@ struct ExactOwnershipPartitionReport {
 
 inline constexpr std::uint64_t k_exact_ownership_validation_workspace_limit_bytes =
     64ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint64_t k_exact_ownership_min_workspace_bytes = 256ULL * 1024ULL;
 
 [[nodiscard]] LocalOwnershipIdentitySummary summarizeLocalOwnedParticleIds(
     std::span<const std::uint64_t> local_particle_ids);
@@ -1068,7 +1069,11 @@ inline constexpr std::uint64_t k_exact_ownership_validation_workspace_limit_byte
     const MpiContext& mpi_context,
     std::span<const std::uint64_t> local_owned_particle_ids,
     std::span<const std::uint64_t> expected_local_reference_particle_ids,
-    core::MemoryGovernor* memory_governor = nullptr);
+    core::MemoryGovernor* memory_governor = nullptr,
+    // Reserved and used by the check, the same on every rank, in
+    // [k_exact_ownership_min_workspace_bytes, the default]. A smaller workspace
+    // compares the IDs in more passes.
+    std::uint64_t workspace_bytes = k_exact_ownership_validation_workspace_limit_bytes);
 
 [[nodiscard]] bool partitionIdentityMatchesGeneratedSet(
     const LocalOwnershipIdentitySummary& reduced_global_summary,

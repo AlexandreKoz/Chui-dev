@@ -1329,8 +1329,18 @@ void requireUniqueSnapshotParticleIds(
     failure = std::current_exception();
   }
   mpi_context.rethrowCollectivePreparationFailure(failure, "snapshot ParticleIDs gathering");
+  // Sized to the IDs: a small run does not need the 64 MiB default, which a
+  // tight memory budget may refuse.
+  const std::uint64_t global_ids = mpi_context.allreduceSumUint64(static_cast<std::uint64_t>(ids.size()));
+  const std::uint64_t workspace_bytes = std::clamp<std::uint64_t>(
+      std::min<std::uint64_t>(global_ids, parallel::k_exact_ownership_validation_workspace_limit_bytes / 64U) * 64U,
+      // One thirty-second of the workspace holds the per-rank counters.
+      std::max<std::uint64_t>(
+          parallel::k_exact_ownership_min_workspace_bytes,
+          32U * (64U * static_cast<std::uint64_t>(mpi_context.worldSize()) + 4096U)),
+      parallel::k_exact_ownership_validation_workspace_limit_bytes);
   const parallel::ExactOwnershipPartitionReport report =
-      parallel::validateExactGlobalOwnershipPartition(mpi_context, ids, ids, memory_governor);
+      parallel::validateExactGlobalOwnershipPartition(mpi_context, ids, ids, memory_governor, workspace_bytes);
   if (report.duplicate_count != 0U) {
     // The count is reduced over all ranks, so every rank throws here.
     throw std::runtime_error(
