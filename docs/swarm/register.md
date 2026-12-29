@@ -47,7 +47,7 @@ Conditions lacking, over all 178 requirements:
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 0 | 3 | 3 | 78 | 94 |
+| 0 | 0 | 3 | 3 | 76 | 96 |
 
 ## Order delivery
 
@@ -194,8 +194,8 @@ exist yet.
 
 | ID | Needs | Lacks | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | What is missing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `BAR-H01` | proof | 4 | met | not shown | not shown | part | no | Multi-axis, oblique shock, positivity and AMR qualification |
-| `BAR-C02` | proof | 4 | met | not shown | not shown | part | no | Rates checked against independent sources over the declared range; stiff convergence |
+| `BAR-H01` | code | 5 | not shown | not shown | not shown | part | no | Signed x, y, z smooth convergence at a other than 1 (audit F1); passive flux on the HLLE fallback (F3); uniform path memory admission; four-mode lifecycle |
+| `BAR-C02` | data | 5 | not shown | not shown | not shown | part | no | Ion rate table not in the repository and unverified; no metal photo-rates or low-temperature recombination; lifecycle |
 | `BAR-C03` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; matched error and cost against the detailed network; history kept through switching and restart |
 | `BAR-C04` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; no change to committed state and bounded cost shown; rank layouts and stepping modes |
 | `BAR-I02` | proof | 4 | met | not shown | not shown | part | no | Production, advection, transfer and dissipation budget; refine and derefine response; closure calibration |
