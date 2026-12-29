@@ -317,12 +317,24 @@ InitialConditionStartupResult InitialConditionRuntime::materialize(
   const auto ingestion_start = std::chrono::steady_clock::now();
   io::IcReadResult ic_result;
   const bool restoring = options.restart_state_override != nullptr;
+  // A restart or caller-supplied state is copied: reserve the copy first, and
+  // refuse on every rank together.
+  const auto copyState = [&](const core::SimulationState& source) {
+    std::exception_ptr copy_failure;
+    try {
+      buildUnderReservation(ic_result.state, m_services.memory_governor, stateOwnedBytes(source),
+                            "workflow.startup_state_copy", [&] { ic_result.state = source; });
+    } catch (...) {
+      copy_failure = std::current_exception();
+    }
+    m_services.mpi_context.rethrowCollectivePreparationFailure(copy_failure, "startup state copy");
+  };
   if (restoring) {
-    ic_result.state = options.restart_state_override->state;
+    copyState(options.restart_state_override->state);
     ic_result.report.defaulted_fields.push_back(
         "restart_state_override=checkpoint_payload");
   } else if (options.initial_state_override != nullptr) {
-    ic_result.state = *options.initial_state_override;
+    copyState(*options.initial_state_override);
     ic_result.report.defaulted_fields.push_back(
         "initial_state_override=caller_supplied");
   } else {

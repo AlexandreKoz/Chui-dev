@@ -4522,8 +4522,24 @@ class GravityRuntimeImpl final : public GravityRuntime {
 
 void initializeGravityState(
     core::SimulationState& state,
-    const core::SimulationConfig& config) {
+    const core::SimulationConfig& config,
+    core::MemoryGovernor* memory_governor) {
+  core::MemoryReservation softening_lane;
+  if (memory_governor != nullptr && state.particle_sidecar.gravity_softening_comoving.empty() &&
+      hasSpeciesSpecificSoftening(config)) {
+    softening_lane = memory_governor->reserve(
+        core::MemoryClass::kCanonicalPersistent,
+        core::checkedMemoryBytesMultiply(state.particles.size(), sizeof(double), "species softening lane"),
+        "gravity.species_softening_lane");
+    softening_lane.commit();
+  }
   maybeInitializeParticleSofteningFromSpeciesPolicy(state, config);
+  if (softening_lane.valid()) {
+    softening_lane.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(
+        memory_governor->snapshot().baseline_owned_bytes,
+        state.particle_sidecar.gravity_softening_comoving.capacity() * sizeof(double),
+        "species softening lane baseline"));
+  }
 }
 
 void assignSpeciesSoftening(

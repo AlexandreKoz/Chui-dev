@@ -645,6 +645,11 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
         profiler.retainedEventMemoryReport()};
     core::MemoryReport startup_memory_report_value =
         core::mergeMemoryReports(initial_memory_reports);
+    // What loading reserved, beside what the loaded state measures.
+    const std::uint64_t admitted_baseline_bytes = memory_governor.snapshot().baseline_owned_bytes;
+    const std::uint64_t measured_state_bytes =
+        core::memoryReportBaselineOwnedBytes(initial_memory_reports[0]) -
+        core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(core::SimulationState{}));
     memory_governor.setBaselineOwnedBytes(
         core::memoryReportBaselineOwnedBytes(startup_memory_report_value));
     core::attachMemoryGovernorSnapshot(
@@ -666,10 +671,18 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
           .message = "startup memory accounting snapshot from owned host buffers",
           .payload = {{"persistent_total_bytes", std::to_string(startup_memory_report->totals.persistent_total_bytes)},
                       {"transient_total_bytes", std::to_string(startup_memory_report->totals.transient_total_bytes)},
+                      {"admitted_baseline_bytes", std::to_string(admitted_baseline_bytes)},
+                      {"measured_state_bytes", std::to_string(measured_state_bytes)},
                       {"unknown_external_allocations", "true"}},
       });
     }
-    initializeGravityState(state, config);
+    std::exception_ptr softening_failure;
+    try {
+      initializeGravityState(state, config, &memory_governor);
+    } catch (...) {
+      softening_failure = std::current_exception();
+    }
+    failure_coordinator.rethrowCollectiveFailure(softening_failure, "species softening lane admission");
     const bool restoring_from_restart = startup.restoring_from_restart;
     if (restoring_from_restart) {
       std::exception_ptr local_restart_validation_failure;

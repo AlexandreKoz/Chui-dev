@@ -2859,7 +2859,13 @@ if(COSMOSIM_ENABLE_TESTS)
         PROPERTIES PROCESSORS ${rank_count} TIMEOUT 90 LABELS "mpi;hdf5;distributed;ic;memory")
     endforeach()
 
-    add_executable(test_integration_distributed_ic_reader_mpi
+    add_executable(test_integration_startup_memory_admission tests/integration/test_startup_memory_admission.cpp)
+target_link_libraries(test_integration_startup_memory_admission PRIVATE cosmosim_all)
+target_compile_options(test_integration_startup_memory_admission PRIVATE -UNDEBUG)
+add_test(NAME integration_startup_memory_admission COMMAND test_integration_startup_memory_admission)
+set_tests_properties(integration_startup_memory_admission PROPERTIES TIMEOUT 90 LABELS "integration;memory")
+
+add_executable(test_integration_distributed_ic_reader_mpi
       tests/integration/test_distributed_ic_reader_mpi.cpp)
     target_link_libraries(test_integration_distributed_ic_reader_mpi PRIVATE cosmosim_all)
     foreach(rank_count IN ITEMS 1 2 3 4 8)
