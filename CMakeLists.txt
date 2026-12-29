@@ -1871,6 +1871,13 @@ if(COSMOSIM_ENABLE_TESTS)
     add_test(
       NAME integration_chui_launcher
       COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_chui_launcher.py ${PROJECT_SOURCE_DIR}/chui)
+    if(COSMOSIM_ENABLE_HDF5 AND COSMOSIM_ENABLE_FFTW)
+      add_test(
+        NAME integration_harness_resume
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_harness_resume.py
+          $<TARGET_FILE:cosmosim_harness>)
+      set_tests_properties(integration_harness_resume PROPERTIES LABELS "integration;restart")
+    endif()
   endif()
 
   if(Python3_Interpreter_FOUND AND Python3_VERSION VERSION_GREATER_EQUAL "3.8")
