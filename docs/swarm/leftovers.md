@@ -2,7 +2,7 @@
 
 Built on 28 December 2026 from the bodies and reviews of every pull request merged into `swarm/integration` up to
 `3bbe39e8` (#256). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
-`B9`, `B10`, `C11`, `C12`, `D9`, `A21`, `A22`, `A23`, `B11`, `B12`, `C13`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
+`B9`, `B10`, `C11`, `C12`, `D9`, `A21`, `A22`, `A23`, `B11`, `B12`, `C13`, `A24`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
 
 "Data" marks an item that also waits for a table or reference that is not in the repository. "Choice" marks one that
 also waits for the owner's physics choice.
@@ -51,6 +51,8 @@ placement.
 | At AMR reflux the neighbour test sees only the coarse cell's own patch; needs a new exchange between ranks. Moved here by the owner on 29 December | #215 | A23 |
 | C II and O I losses of the metal-ion ladder data get no CMB term; checked by #251: element tables already include the CMB, and the ladder term matters only at high redshift | #238, #251 | Lead |
 | The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 did not change them | #251 | A7 |
+| Shared particle, gas and initial-condition arrays are not admitted before allocation | #259 | A24 |
+| The restart writer reserves nothing | #259 | A24 (placed here by the register) |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
 | Composition transport still gets one child ID for a mixed ISM ghost | #188 | A7 (placed here by the register) |
 | Hot long-step cells still run out of chemistry substeps | #211 | A7 |
