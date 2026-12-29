@@ -72,6 +72,8 @@ science runs.
 - Shock heat depends on the time step. Colliding streams at bulk speed 10 keep 0.99, 0.92 and 0.00 of the exact
   post-shock pressure at step factors 0.3, 0.1 and 0.03: each step's heat is below `eta` and is dropped.
 - Cold flow on a cubic grid is wrong by a factor of thousands at 8 to 12 cells per wave (under 1% at 16).
+- A cold smooth compressing flow with no shock (`u = sin 2 pi x`, `p0 = 1e-6`, half the caustic time) is heated
+  falsely: mean `p / (p0 rho^gamma) - 1` is 160, 21 and 2.6 at 32, 64 and 128 cells (mode off refuses the run).
 - One composition plus non-ideal setup with `24^3` patches is refused at startup with the mode on and accepted with it
   off.
 
