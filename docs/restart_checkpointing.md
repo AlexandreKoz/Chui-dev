@@ -218,6 +218,9 @@ holds the receipt. Resume validation then requires all ranks to hold the same se
 `member_count == world size`, or none to hold a receipt. `RestartReadPolicy::require_accepted_set = false` reads an
 unaccepted member for inspection only; it carries no receipt and must not be resumed from.
 
+`verifyRestartSetMember` takes an optional `MemoryGovernor`. With one, the completion marker is reserved before it is
+read, under `restart.set_marker_read`. `readRestartCheckpointHdf5` does not pass its governor on yet.
+
 Compatibility and limits:
 
 - Serial checkpoints are unchanged (no declaration, no marker, same-step overwrite allowed). The file is now staged and

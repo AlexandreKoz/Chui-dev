@@ -1,5 +1,7 @@
 #include "cosmosim/io/restart_set.hpp"
 
+#include <array>
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <fstream>
@@ -103,7 +105,19 @@ struct ReadMarker {
   std::string digest_hex;
 };
 
-[[nodiscard]] ReadMarker readMarker(const std::filesystem::path& path) {
+// The marker grows with the world size. A caller with a governor reserves the
+// text and then its parse before either exists; `leases` keeps them charged for
+// as long as the returned manifest lives.
+[[nodiscard]] ReadMarker readMarker(
+    const std::filesystem::path& path,
+    core::MemoryGovernor* governor = nullptr,
+    std::array<core::MemoryReservation, 2>* leases = nullptr) {
+  const auto admit = [&](std::size_t lane, std::uint64_t bytes) {
+    if (governor == nullptr || leases == nullptr) return;
+    (*leases)[lane] =
+        governor->reserve(core::MemoryClass::kCommunication, bytes, "restart.set_marker_read");
+    (*leases)[lane].commit();
+  };
   std::error_code error;
   if (!std::filesystem::is_regular_file(path, error) || error) {
     reject("RESTART_SET_NOT_ACCEPTED",
@@ -113,11 +127,15 @@ struct ReadMarker {
   if (error || size == 0U || size > k_marker_bytes_per_member * k_max_members) {
     reject("RESTART_SET_MALFORMED", "unreadable completion marker '" + path.string() + "'");
   }
+  admit(0U, size + 4096U);
   std::string text(static_cast<std::size_t>(size), '\0');
   std::ifstream input(path, std::ios::binary);
   if (!input.read(text.data(), static_cast<std::streamsize>(size))) {
     reject("RESTART_SET_MALFORMED", "failed to read completion marker '" + path.string() + "'");
   }
+  // Body copy, key map (one node and two strings per line) and manifest.
+  const auto lines = static_cast<std::uint64_t>(std::count(text.begin(), text.end(), '\n'));
+  admit(1U, 3U * size + lines * (128U + sizeof(RestartSetMemberRecord)) + 4096U);
   const std::size_t digest_at = text.rfind(k_digest_key);
   if (digest_at == std::string::npos) reject("RESTART_SET_MALFORMED", "completion marker has no digest");
   const std::string_view body = std::string_view(text).substr(0U, digest_at);
@@ -137,6 +155,9 @@ struct ReadMarker {
   manifest.member_count = narrow32(parseUnsigned(field(values, "member_count"), "member_count"), "member_count");
   if (manifest.member_count == 0U || manifest.member_count > k_max_members) {
     reject("RESTART_SET_MALFORMED", "implausible member_count");
+  }
+  if (manifest.member_count > lines) {
+    reject("RESTART_SET_MALFORMED", "member_count exceeds the marker's lines");
   }
   manifest.step_index = parseUnsigned(field(values, "step_index"), "step_index");
   manifest.time_code_bits = parseUnsigned(field(values, "time_code_bits"), "time_code_bits");
@@ -165,12 +186,14 @@ struct ReadMarker {
     std::string_view schema_name,
     std::uint32_t schema_version,
     std::string_view config_hash_hex,
-    std::uint64_t step_index) {
+    std::uint64_t step_index,
+    core::MemoryGovernor* governor = nullptr) {
   const std::filesystem::path member = std::filesystem::absolute(member_path).lexically_normal();
   std::filesystem::path marker_path =
       (member.parent_path() / declaration.marker_relative_path).lexically_normal();
   marker_path += marker_suffix;
-  const ReadMarker marker = readMarker(marker_path);
+  std::array<core::MemoryReservation, 2> leases;  // outlive the marker
+  const ReadMarker marker = readMarker(marker_path, governor, &leases);
   const RestartSetManifest& manifest = marker.manifest;
   if (manifest.generation_id != declaration.generation_id ||
       manifest.member_count != declaration.member_count) {
@@ -319,9 +342,11 @@ RestartSetReceipt verifyRestartSetMember(
     std::string_view schema_name,
     std::uint32_t schema_version,
     std::string_view config_hash_hex,
-    std::uint64_t step_index) {
+    std::uint64_t step_index,
+    core::MemoryGovernor* governor) {
   return verifyMemberAgainstMarker(
-      {}, member_path, declaration, payload_sha256_hex, schema_name, schema_version, config_hash_hex, step_index);
+      {}, member_path, declaration, payload_sha256_hex, schema_name, schema_version, config_hash_hex, step_index,
+      governor);
 }
 
 RestartSetReceipt verifyStagedRestartSetMember(

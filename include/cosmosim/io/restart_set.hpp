@@ -30,6 +30,10 @@
 #include <string_view>
 #include <vector>
 
+namespace cosmosim::core {
+class MemoryGovernor;
+}
+
 namespace cosmosim::io {
 
 inline constexpr std::string_view k_restart_set_contract = "chui_restart_set_v1";
@@ -100,6 +104,7 @@ void writeRestartSetMarker(
 // the marker is intact and agrees with the declaration and with this file, and
 // every listed member exists with its listed size. Throws RESTART_SET_* on any
 // disagreement. Other members' payloads are verified by whoever reads them.
+// With a governor the marker is reserved before it is read.
 [[nodiscard]] RestartSetReceipt verifyRestartSetMember(
     const std::filesystem::path& member_path,
     const RestartSetDeclaration& declaration,
@@ -107,7 +112,8 @@ void writeRestartSetMarker(
     std::string_view schema_name,
     std::uint32_t schema_version,
     std::string_view config_hash_hex,
-    std::uint64_t step_index);
+    std::uint64_t step_index,
+    core::MemoryGovernor* governor = nullptr);
 
 // The same check against the marker staged at `<declared marker>.staged`: the
 // writer's last check of its member before the set is committed. The receipt is
