@@ -11,6 +11,12 @@ Known limitation (third review): a point-source ionization front into dense gas 
 step hands to the cell solver (`radiation_transport.cpp`, unchanged here), so retries cannot help. It needs its own
 order. The tolerance must not be loosened.
 
+## 2026-12-29 — owner decisions on #212, C11, C12, A6, A7 and B9 (recorded; items OPEN)
+
+The decisions are listed in `docs/swarm/plan.md`. In short: #212 merges as partial with the dual-energy mode off and is
+not for science runs; B10 next adds a shock check; C11 goes before C7; A6, C11 and C12 are issued; A7 follows A6 and B9
+follows #212, both still drafts; partial orders come first until 3 January. No source-complete claim is made.
+
 ## 2026-12-29 — register update: PRs #242, #243, #244, #245, #247, #248, #249 and two new orders (items OPEN)
 
 Open items of each pull request, with the order that takes it: `docs/swarm/leftovers.md`. New orders, both without a
