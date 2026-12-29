@@ -196,16 +196,16 @@ exist yet.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `BAR-H01` | proof | 4 | met | not shown | not shown | part | no | Multi-axis, oblique shock, positivity and AMR qualification |
 | `BAR-C02` | proof | 4 | met | not shown | not shown | part | no | Rates checked against independent sources over the declared range; stiff convergence |
-| `BAR-C03` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged: the evidence rule is per stage, not per interval |
-| `BAR-C04` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; private reference coverage across rank layouts and stepping modes |
-| `BAR-I02` | proof | 4 | met | not shown | not shown | part | no | Calibration, redistribution on refine and derefine, no double energy |
-| `BAR-S02` | data | 4 | met | not shown | not shown | part | no | Full mass and metallicity yield tables, type Ia included |
-| `BAR-F02` | data | 4 | met | not shown | not shown | part | no | Chabrier-consistent multi-metallicity wind table |
-| `BAR-A03` | proof | 4 | met | not shown | not shown | part | no | Refusal of missing mandatory criteria and unit consistency shown together |
-| `BAR-T02` | code | 5 | part | not shown | not shown | part | no | Hierarchical steps for gas runs are not in the program (A12) |
-| `BAR-M02` | proof | 4 | met | not shown | not shown | none | no | No load, communication or scaling measurement |
-| `BAR-V01` | code | 5 | part | not shown | not shown | part | no | Final decks and restart for all four modes are not all there |
-| `BAR-V02` | proof | 4 | met | not shown | not shown | part | no | Coupled controller compared with matched fixed runs; estimator scope |
+| `BAR-C03` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; matched error and cost against the detailed network; history kept through switching and restart |
+| `BAR-C04` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; no change to committed state and bounded cost shown; rank layouts and stepping modes |
+| `BAR-I02` | proof | 4 | met | not shown | not shown | part | no | Production, advection, transfer and dissipation budget; refine and derefine response; closure calibration |
+| `BAR-S02` | data | 4 | met | not shown | not shown | part | no | Licensed, reproducible mass and metallicity yield tables, type Ia included; event chronology over restart; age zero at birth (audit F5) |
+| `BAR-F02` | data | 4 | met | not shown | not shown | part | no | Chabrier-consistent multi-metallicity wind table; no budget counted twice and no invented event time |
+| `BAR-A03` | proof | 4 | met | not shown | not shown | part | no | Every indicator family and the mandatory refusal shown; error at fixed resources |
+| `BAR-T02` | code | 5 | part | not shown | not shown | part | no | Hierarchical steps for gas runs are not in the program (A12); accuracy against cost and stochastic-event separation |
+| `BAR-M02` | proof | 4 | met | not shown | not shown | none | no | Scalar, SIMD, OpenMP and MPI equivalence, work-aware balance and rank or node measurements |
+| `BAR-V01` | code | 5 | part | not shown | not shown | part | no | Each of the four modes end to end on CPU with restart and MPI, with its own evidence (v10 section 6) |
+| `BAR-V02` | proof | 4 | met | not shown | not shown | part | no | Adaptive against fixed reference comparisons; local estimators not presented as global error; negative results reportable |
 | `MHD-G01` | proof | 4 | met | not shown | not shown | part | no | Same analytic order at least 1.8 with zero field, and legacy-off regressions |
 | `MHD-G02` | proof | 4 | met | not shown | not shown | part | no | Open, reflective and nested AMR cases across ranks |
 | `MHD-G03` | proof | 4 | met | not shown | not shown | part | no | 1,000 accepted dynamic AMR and MPI intervals |
@@ -313,6 +313,42 @@ exist yet.
 | `EXP-I02` | code | 5 | part | not shown | not shown | part | no | Guards still refuse required combinations |
 | `EXP-I03` | code | 5 | part | not shown | not shown | part | no | No cosmic-ray or packet state to migrate and save |
 | `EXP-I06` | proof | 4 | met | not shown | not shown | none | no | Ledgers and capability documents are not current |
+
+### What v10 asks of the `BAR-` rows
+
+The `BAR-` requirements are defined by the owner's v10 route (`chui_final_implementation_route_consolidation_v10`,
+not committed here), checked on 29 December 2026. For every row, "lifecycle" includes: refine and derefine with
+recursive subcycling where the row touches gas, MPI, collective reject and retry, restart, output, and a CPU-only run
+in each mode that uses the row (v10 sections 6 and 9.1). Budgets close to stated, problem-specific tolerances. Memory
+admission covers the whole node across ranks and the old and new state together (sections 5.2 and 9.1). Rows v10 marks
+**research** must work, but need not beat the reference.
+
+| ID | What v10 asks beyond that |
+| --- | --- |
+| `BAR-H01` | MUSCL-Hancock and CTU, PPM and linear, HLLC with HLLE fallback; multi-axis, positivity, convergence, passive fields, CPU performance; audit F1 and F3 |
+| `BAR-H02` | Dual energy, equation of state and comoving flux and step limit; a sweep over Mach number and regime |
+| `BAR-C01` | Non-equilibrium light species, tabulated element cooling consistent with free electrons, cold gas heating and shielding; reference rates, equilibrium and transient histories; audit F2 |
+| `BAR-C02` | Equilibrium, analytic and detailed non-equilibrium references with selected metal ions and molecules; exact network inventory and accuracy |
+| `BAR-C03` | Research. Conservative, hysteretic switching; never by temperature alone |
+| `BAR-C04` | Research. Sampled references that do not change the run, at bounded cost |
+| `BAR-I01` | Separate effective and resolved regimes; no double cooling or pressure support; audit F7 |
+| `BAR-I02` | Research. Optional turbulent energy reservoir and mixing |
+| `BAR-S01` | Eligibility across patches, levels and ranks; conservative stochastic births; independent of layout |
+| `BAR-S02` | Returns and yields by mass, age and metallicity, event timeline, optional associations (research) |
+| `BAR-F01` | Mechanical supernova deposit with mass, vector momentum, energy and metals; resolution and MPI tests; audit F4 |
+| `BAR-F02` | Winds and pre-supernova channels; refinement ahead of events (research) |
+| `BAR-D01` | Element inventories, diffusion, live dust and molecules; partition across patches, levels and ranks |
+| `BAR-A01` | A production run that really refines and derefines; audit F6 |
+| `BAR-A02` | General distributed recursive subcycling and a synchronized reference; audit F6 |
+| `BAR-A03` | Jeans, shock, cooling, chemistry, feedback and force resolution indicators; mandatory ones outrank optional |
+| `BAR-A04` | Research. Same physics at a fixed budget |
+| `BAR-G01` | Consistent force accuracy on every enabled level, with a correction where tests require it |
+| `BAR-T01` | One time authority, Strang reference, full-interval stiff integration, event order; coupled convergence |
+| `BAR-T02` | Recursive multirate particles, levels and sources; MPI synchronization |
+| `BAR-M01` | One canonical state; node-wide reservations; actual capacities and resident memory |
+| `BAR-M02` | CPU for all mandatory science; GPU optional |
+| `BAR-V01` | Ledgers, complete mode tests, reproducible restart and provenance |
+| `BAR-V02` | Research. Error and resource coordination with validated comparisons |
 
 ## Closed by PR #169 (`2d3f359`)
 
