@@ -6,6 +6,7 @@
 // NOT RUN in pass 01.
 #include "../support/test_require.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -20,6 +21,7 @@
 #include "cosmosim/radiation/radiation_matter_coupling.hpp"
 #include "cosmosim/radiation/radiation_runtime.hpp"
 #include "cosmosim/radiation/radiation_spectrum.hpp"
+#include "cosmosim/radiation/radiation_transport.hpp"
 
 namespace r = cosmosim::radiation;
 namespace c = cosmosim::core;
@@ -372,9 +374,58 @@ void testThickCellKeepsFluxInsideLightCone() {
   }
 }
 
+// Order C11: a faint cell beside a bright one whose beam leaves it. The
+// first-order step used to subtract the two and keep the bright cell's
+// round-off, far outside the light cone at any step size.
+void testFaintCellBesideLeavingBeam() {
+  constexpr std::uint32_t n = 4U;
+  const double c_hat = 306.60139378555056;
+  auto s = makeRadiationState(n, 1.0);
+  r::SpectralShape flat;
+  const auto spectrum = r::buildRadiationSpectralDefinition("grey", 0.0, flat);
+  r::allocateRadiationState(s, spectrum, 1.0, 1.0, 0U);
+  r::RadiationTransportSettings transport;
+  transport.boundary = c::RtBoundaryConfig::kPeriodic;
+  transport.domain_extent_comoving = {1.0, 1.0, 1.0};
+  transport.c_hat_code = c_hat;
+  const r::RadiationTopology topology(s.radiation, transport);
+  const r::RadiationLevelSolver solver(s.radiation, topology, transport);
+  const double h = solver.stableTimeStep(0.3, 1.0);
+  for (int axis = 0; axis < 3; ++axis) {
+    for (int side : {-1, 1}) {
+      // The bright cell is the faint cell's neighbour at `side` along `axis`.
+      for (int step = 0; step < 40; ++step) {
+        r::RadiationWorkState state;
+        state.resize(n * n * n);
+        std::fill(state.e.begin(), state.e.end(), 1.0e-83);
+        const std::uint32_t stride = axis == 0 ? 1U : (axis == 1 ? n : n * n);
+        const std::uint32_t faint = 1U + n * (1U + n);
+        const std::uint32_t bright = side > 0 ? faint + stride : faint - stride;
+        const double energy = 6.40293682663592824e-59 * (1.0 + 0.0137 * step);
+        state.e[bright] = energy;
+        std::array<double*, 3> g{&state.gx[bright], &state.gy[bright], &state.gz[bright]};
+        for (int d = 0; d < 3; ++d) *g[static_cast<std::size_t>(d)] = 1.0e-6 * (d + 1) * c_hat * energy;
+        *g[static_cast<std::size_t>(axis)] = side * c_hat * energy * (1.0 - 1.0e-11);
+        r::RadiationWorkState rate;
+        r::RadiationStageDiagnostics diag;
+        CHUI_REQUIRE(solver.transportRate(state, 1.0, true, rate, diag));
+        for (std::size_t i = 0; i < state.size(); ++i) {
+          state.e[i] += h * rate.e[i];
+          state.gx[i] += h * rate.gx[i];
+          state.gy[i] += h * rate.gy[i];
+          state.gz[i] += h * rate.gz[i];
+        }
+        std::uint64_t bad = 0U;
+        CHUI_REQUIRE(solver.admissible(state, bad));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
+  testFaintCellBesideLeavingBeam();
   testThickCellKeepsFluxInsideLightCone();
   testCoupledPhotochemistryCounterexample();
   testCoupledPhotochemistrySaturation();
