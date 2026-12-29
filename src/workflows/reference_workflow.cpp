@@ -12,6 +12,7 @@
 #include "cosmosim/workflows/migration_balance_runtime.hpp"
 #include "workflows/internal/output_restart_runtime.hpp"
 #include "workflows/internal/reference_runtime_composition.hpp"
+#include "workflows/internal/snapshot_identity.hpp"
 
 #include <algorithm>
 #include <array>
