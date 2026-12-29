@@ -19,9 +19,12 @@
 //  * protons (grey): Coulomb and hadronic loss coefficients, and the
 //    thermalized hadronic fraction, come ONLY from a versioned table
 //    `chui_cr_loss_rates_v1` (no coefficient is hard-coded):
-//      de/dt = -(Lambda_C + Lambda_h) n_e e,  gas heating = Lambda_C n_e e +
-//      f_th Lambda_h n_e e,  escaping (gamma rays / secondaries / neutrinos)
-//      = (1 - f_th) Lambda_h n_e e  (explicitly ledgered).
+//      de/dt = -(Lambda_C n_e + Lambda_h n_N) e,  gas heating = (Lambda_C n_e +
+//      f_th Lambda_h n_N) e,  escaping (gamma rays / secondaries / neutrinos)
+//      = (1 - f_th) Lambda_h n_N e  (explicitly ledgered),
+//    with n_e the free electron density and n_N the nucleon density. Lambda_h
+//    is per target nucleon; a rate quoted per electron for ionized gas must be
+//    converted before it goes into a table.
 //    Missing table -> ProviderStatus::kUnavailable -> the kernel refuses;
 //    a missing provider is never a zero loss.
 //  * secondary e+- production, gamma-ray emissivity, CR ionization: need
@@ -91,8 +94,8 @@ struct CrGreyLossLedger {
 
 // Exact exponential grey proton losses over dt for electron density n_e [cm^-3];
 // throws if the provider is unavailable.
-void applyGreyProtonLosses(std::vector<double>& e, std::span<const double> electron_density_cm3, double dt_s,
-                           const CrLossProvider& provider, std::vector<double>& gas_heating, double cell_volume,
-                           CrGreyLossLedger& ledger);
+void applyGreyProtonLosses(std::vector<double>& e, std::span<const double> electron_density_cm3,
+                           std::span<const double> nucleon_density_cm3, double dt_s, const CrLossProvider& provider,
+                           std::vector<double>& gas_heating, double cell_volume, CrGreyLossLedger& ledger);
 
 }  // namespace cosmosim::cosmic_rays
