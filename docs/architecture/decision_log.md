@@ -1691,3 +1691,13 @@ The table calls the equilibrium solve and the primordial rates directly, without
 Consequences: results of every effective multiphase run change. Table schema 2; a checkpoint that evolved gas with
 schema 1 is refused. Runs without the model resume across the three changed defaults.
 
+
+## 2026-12-29 — Joint H/He ionization in transported radiation (C5)
+
+Decisions (owner): runs with transported radiation use case B (on-the-spot) recombination; the He III case B cooling
+coefficient is 2 x 3.435e-30, not the printed 8 (`docs/chemistry_rate_provenance.md`); matter receives the full-c
+ionization and heating rate under a reduced light speed, as the radiation specification states. The last one changes
+one assertion in `unit_radiation_core`: removed photons x c/c_hat == ionizations.
+
+Consequences: results of every ionizing run with `rt_c_fraction < 1` differ from pass 04 (which was not admitted in
+production). The photoionization startup refusal is lifted except with MHD.

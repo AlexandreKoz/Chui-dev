@@ -1025,11 +1025,14 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
           };
           using Sp = physics::ChemicalSpecies;
           cell.joint_recombination = true;
-          cell.hydrogen_total_cm3 = number(Sp::kHI) + number(Sp::kHII);
-          cell.helium_total_cm3 = number(Sp::kHeI) + number(Sp::kHeII) + number(Sp::kHeIII);
-          const double n_hm = number(Sp::kHm);
-          const double n_h2p = number(Sp::kH2p);
-          cell.other_particles_cm3 = number(Sp::kH2) + n_h2p + n_hm;
+          // The absorbers are comoving counts seen at this stage's a; the
+          // composition-derived totals are at the end of the interval.
+          const double to_stage = a_end3 / a3;
+          cell.hydrogen_total_cm3 = (number(Sp::kHI) + number(Sp::kHII)) * to_stage;
+          cell.helium_total_cm3 = (number(Sp::kHeI) + number(Sp::kHeII) + number(Sp::kHeIII)) * to_stage;
+          const double n_hm = number(Sp::kHm) * to_stage;
+          const double n_h2p = number(Sp::kH2p) * to_stage;
+          cell.other_particles_cm3 = number(Sp::kH2) * to_stage + n_h2p + n_hm;
           cell.extra_electron_cm3 = std::max(n_h2p - n_hm, 0.0);
           // Thermal energy of the stage right-hand side, proper at this a.
           cell.thermal_energy_erg_cm3 =

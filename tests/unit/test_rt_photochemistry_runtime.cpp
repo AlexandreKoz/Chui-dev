@@ -761,111 +761,6 @@ void testSteadySourceReachesCaseBEquilibrium() {
   CHUI_REQUIRE(std::abs(balance - rate) <= 0.02 * rate);
 }
 
-// Order C5: ionization front of a central source in uniform neutral hydrogen
-// (case B, on the spot): the ionized volume follows
-// V(t) = Q / (alpha_B n_H) / n_H x (1 - exp(-t alpha_B n_H)).
-void testStromgrenFront() {
-  constexpr std::uint32_t k_n = 12U;
-  constexpr std::uint32_t k_cells = k_n * k_n * k_n;
-  r::RadiationRuntimeSettings s = settings(1.0);
-  s.joint_recombination = true;
-  s.config.max_subcycles = 1000000U;
-  s.config.max_retries = 16U;
-  s.coupling.relative_tolerance = 1.0e-10;
-  const double l = s.coupling.length_cm_per_code;
-  s.coupling.c_code = 2.99792458e10 * s.coupling.time_s_per_code / l;
-  s.coupling.c_hat_code = 0.01 * s.coupling.c_code;
-  s.transport.c_hat_code = s.coupling.c_hat_code;
-  constexpr double k_density_code = 0.22;
-
-  core::SimulationState state;
-  state.resizeCells(k_cells);
-  state.resizePatches(1U);
-  const amr::PatchDescriptor root{.patch_id = 1U, .parent_patch_id = 0U, .level = 0U, .morton_key = 1U,
-                                  .origin_comov = {0.0, 0.0, 0.0}, .extent_comov = {1.0, 1.0, 1.0},
-                                  .cell_dims = {k_n, k_n, k_n}};
-  amr::writePatchDescriptorToStateRow(state, 0U, root);
-  state.patches.first_cell[0] = 0U;
-  state.patches.cell_count[0] = k_cells;
-  state.patches.owning_rank[0] = 0;
-  std::vector<core::GasCellIdentityRecord> records;
-  const double dx = 1.0 / k_n;
-  for (std::uint32_t row = 0; row < k_cells; ++row) {
-    state.cells.center_x_comoving[row] = (row % k_n + 0.5) * dx;
-    state.cells.center_y_comoving[row] = ((row / k_n) % k_n + 0.5) * dx;
-    state.cells.center_z_comoving[row] = (row / (k_n * k_n) + 0.5) * dx;
-    state.cells.patch_index[row] = 0U;
-    state.cells.mass_code[row] = k_density_code * dx * dx * dx;
-    state.gas_cells.gas_cell_id[row] = 100U + row;
-    state.gas_cells.density_code[row] = k_density_code;
-    state.gas_cells.internal_energy_code[row] = 1.0e-3;
-    state.gas_cells.temperature_code[row] = 100.0;
-    state.gas_cells.pressure_code[row] = (2.0 / 3.0) * k_density_code * 1.0e-3;
-    records.push_back(core::GasCellIdentityRecord{.gas_cell_id = 100U + row, .parent_particle_id = std::nullopt,
-                                                  .owning_patch_id = 1U, .local_cell_row = row});
-  }
-  state.gas_cell_identity.assign(std::move(records));
-  ph::enableGasComposition(state, ph::CompositionLayout::make({.network = ph::CompositionNetworkKind::kHybridLight}),
-                           {});
-  const auto layout = ph::CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
-  const std::size_t h_lane = layout.elementLane(ph::ChemicalElement::kH);
-  const std::size_t hi_lane = layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHI));
-  const std::size_t hii_lane = layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHII));
-  for (std::uint32_t row = 0; row < k_cells; ++row) {
-    const double h = state.gas_composition.value(h_lane, row);
-    for (std::size_t sp = 0; sp < ph::k_hybrid_species_count; ++sp) {
-      state.gas_composition.setValue(layout.speciesLane(sp), row, 0.0);
-    }
-    state.gas_composition.setValue(hi_lane, row, h);
-    state.gas_composition.setValue(layout.speciesLane(static_cast<std::size_t>(ph::ChemicalSpecies::kHeI)), row,
-                                   state.gas_composition.value(layout.elementLane(ph::ChemicalElement::kHe), row));
-  }
-  const r::RadiationRuntime rt(s);
-  r::allocateRadiationState(state, s.spectrum, 1.0, 1.0, 0U);
-
-  const double n_h = state.gas_composition.value(h_lane, 0U) / ph::compositionGasMass(state.gas_composition, 0U) *
-                     k_density_code * s.coupling.density_cgs_per_code /
-                     (ph::chemicalSpeciesInfo(ph::ChemicalSpecies::kHI).mass_amu * ph::k_amu_g);
-  const double cell_cm3 = std::pow(dx * l, 3.0);
-  const double eps = s.spectrum.groups[0].mean_photon_energy_ev * r::k_ev_erg;
-  constexpr double k_q = 5.0e48;  // ionizing photons per second
-  // Eight cells around the box center share the source; only the hydrogen group.
-  const double luminosity = k_q * eps * s.coupling.time_s_per_code /
-                            (8.0 * cell_cm3 * s.coupling.energy_density_cgs_per_code);
-  r::RadiationIntervalInputs in;
-  for (std::uint32_t k = k_n / 2U - 1U; k <= k_n / 2U; ++k) {
-    for (std::uint32_t j = k_n / 2U - 1U; j <= k_n / 2U; ++j) {
-      for (std::uint32_t i = k_n / 2U - 1U; i <= k_n / 2U; ++i) in.sources.push_back({0U, i + k_n * (j + k_n * k), 0U, luminosity});
-    }
-  }
-  in.dt_proper_code = 0.6;  // Myr; t_rec is about 1.2 Myr
-  double t_s = 0.0;
-  for (std::uint64_t step = 1U; step <= 4U; ++step) {
-    in.interval_index = step;
-    rt.advanceInterval(state, in);
-    t_s += in.dt_proper_code * s.coupling.time_s_per_code;
-    double volume = 0.0;
-    double t_volume = 0.0;  // volume-weighted temperature of the ionized gas
-    for (std::uint32_t row = 0; row < k_cells; ++row) {
-      const double hi = state.gas_composition.value(hi_lane, row);
-      const double hii = state.gas_composition.value(hii_lane, row);
-      const double x = hii / (hi + hii);
-      const double particles = n_h * (1.0 + x) / 1.0;
-      const double t = (2.0 / 3.0) * k_density_code * state.gas_cells.internal_energy_code[row] *
-                       s.coupling.energy_density_cgs_per_code / (ph::k_boltzmann_erg_per_k * particles * 1.0795);
-      volume += x * cell_cm3;
-      t_volume += x * cell_cm3 * t;
-    }
-    const double t_ion = t_volume / volume;
-    const double alpha_b = ph::rates::recombinationHIICaseBFerland1992(t_ion);
-    const double expected = k_q / (alpha_b * n_h * n_h) * (1.0 - std::exp(-t_s * alpha_b * n_h));
-    std::fprintf(stderr, "stromgren: t %.3e s, T %.0f K, R %.4f, expected R %.4f (box units)\n", t_s, t_ion,
-                 std::cbrt(volume * 3.0 / (4.0 * 3.141592653589793)) / l,
-                 std::cbrt(expected * 3.0 / (4.0 * 3.141592653589793)) / l);
-    CHUI_REQUIRE(std::abs(std::cbrt(volume / expected) - 1.0) <= 0.05);
-  }
-}
-
 // Order C5: the UV background is not transported; the joint solve applies it,
 // its ionizations enter the species ledger and its energy the energy ledger
 // (both gated inside advanceInterval), and the steady state balances
@@ -902,7 +797,6 @@ void testUvBackgroundInJointSolve() {
 }  // namespace
 
 int main() {
-  testStromgrenFront();
   testUvBackgroundInJointSolve();
   testSteadySourceReachesCaseBEquilibrium();
   testStaleCandidateIsNeverPublished();

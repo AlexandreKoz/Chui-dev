@@ -1141,7 +1141,7 @@ live in `[physics]`. Full key table, units and refusal reasons:
 * Admission refuses (with the reason in the error): P1 backends/models
   (`rt_transport != m1`, `bh_supply_model = resolved_flux`, `bh_spin_model`,
   `bh_accretion_state_model`, `agn_magnetic_injection`, `agn_nozzle`),
-  `rt_opacity_model = photoionization` (reconciliation not wired),
+  `rt_opacity_model = photoionization` with `mhd.enabled = true` (admitted without MHD since order C5, below),
   `rt_stellar_sources` (superseded 2026-11-27: now requires `rt_stellar_luminosity_table_*`, see the extended-physics section), `broad_uv_ir`/`agn_hard`
   profiles, RT with MPI > 1 / regrid / recursive subcycling / MHD, reduced c
   in cosmological modes, torque supply without an explicit `bh_torque_epsilon`,
@@ -1299,6 +1299,16 @@ dump; full rationale in `docs/architecture/chui_rt_bh_agn_compatibility_amendmen
 | `agn_jet_model` | `momentum_entrainment` | `momentum_entrainment`, `mass_loaded_disk` | `agn_jet_efficiency > 0` | A11: energy-constrained entrainment jet (speed derived; `agn_jet_velocity_km_s` must be 0) or velocity-constrained mass-loaded jet (requires `agn_jet_velocity_km_s > 0`, `bh_disk_wind_loading > 0`, `agn_wind_efficiency = 0`) |
 | `agn_unresolved_policy` | `inject_unresolved_volumetric` | `inject_unresolved_volumetric`, `hold_until_resolved` | `agn_refinement_enabled = true` | A14: named unresolved closure vs retaining every mechanical budget until the support is resolved |
 
+Ionizing radiation (order C5, 2026-12-29): `rt_opacity_model = photoionization` is admitted. It needs
+`spectral_profile` `ionizing3` and species-evolving thermochemistry, and is refused with `mhd.enabled = true`.
+
+* One implicit radiation solve owns the H and He ionization state, its recombination (case B, on the spot) and the
+  H/He line, recombination and collisional cooling. The chemistry operator keeps metals, molecules and dust.
+* The UV background of `uv_background_model` is applied inside that solve, with the configured self-shielding.
+* With `rt_c_fraction < 1` matter absorbs at the physical speed of light (`E_gas + (c/c_hat) E_rad`). Long reduced-c
+  substeps are first order in time; check convergence in `rt_c_fraction` for front speeds and ion fractions.
+* Stellar and AGN spectrum tables are not shipped. Nothing here is scientifically validated.
+
 Changed admission (pass 02):
 
 * **A01** — `bh_epsilon_f` / `bh_feedback_coupling_efficiency` are dumped only for `bh_engine_model = legacy_host_cell`;
@@ -1307,7 +1317,7 @@ Changed admission (pass 02):
   lines; its config hash differs from the pass-02 hash of the same deck (restart admission compares hashes).
 * **A02** — `rt_opacity_model = constant_reference` is grey-only (`rtMatterCouplingCapability`); `ionizing3` +
   `constant_reference` is refused (it previously transported radiation through transparent gas). Consequently stellar
-  RT sources (which require `ionizing3`) have no admissible opacity until photoionization is admitted.
+  RT sources (which require `ionizing3`) had no admissible opacity until photoionization was admitted (order C5).
 * **A11** — pass-01 decks that set `agn_jet_velocity_km_s` with a jet must either remove it (default energy-constrained
   model; the normalized text gains `agn_jet_model = momentum_entrainment`) or select `agn_jet_model = mass_loaded_disk`.
 * **A14** — `agn_refinement_enabled = true` requires `numerics.amr_regrid_mode = automatic` (requests are consumed by

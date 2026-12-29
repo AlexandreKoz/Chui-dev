@@ -1214,6 +1214,19 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_rt_distributed_halo_mpi_np${chui_rt_np}
         PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration")
     endforeach()
+    # C5: joint ionization solve through production paths on 1, 2 and 4 ranks.
+    add_executable(test_integration_rt_ionization_mpi tests/integration/test_rt_ionization_mpi.cpp)
+    target_link_libraries(test_integration_rt_ionization_mpi PRIVATE cosmosim_all)
+    foreach(chui_ion_np IN ITEMS 1 2 4)
+      foreach(chui_ion_part IN ITEMS workflow front)
+        add_test(
+          NAME integration_rt_ionization_${chui_ion_part}_mpi_np${chui_ion_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_ion_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_rt_ionization_mpi> ${chui_ion_part} ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(integration_rt_ionization_${chui_ion_part}_mpi_np${chui_ion_np}
+          PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration;restart")
+      endforeach()
+    endforeach()
     # Continuation v02 (A03-05/A04-08): collective regrid transaction (NOT RUN).
     add_executable(test_integration_collective_regrid_transaction_mpi
       tests/integration/test_collective_regrid_transaction_mpi.cpp)
