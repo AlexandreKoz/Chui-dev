@@ -169,7 +169,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 ## Scope to 3 January 2027
 
 3 January is the first milestone. The owner suggested on 28 December that everything could be finished by "the 27th",
-read as 27 January 2027: the target for the code of 39 orders: the 32 that were undelivered on 28 December; A21, A22, B11 (split from B10) and D11 to D13, added that day; and A23, added on 29 December. Check that date
+read as 27 January 2027: the target for the code of 39 orders: the 32 that were undelivered on 28 December; A21, A22, B11 (split from B10) and D11 to D13, added that day; and A23, added on 29 December. C11 and C12, added later on 29 December, have no date and are not counted in these 39. Check that date
 again after 3 January against how long the 10 committed orders really took.
 
 The owner approved the groups of orders below on 28 December 2026. The goal for that date is code and its tests, not
@@ -206,7 +206,7 @@ Make the full test suite faster after 3 January.
 
 Added on 28 December 2026 for leftovers that no order above covers. D9 is issued, A14 has an approved order file
 and waits for A18, and no other is issued. The owner approved A21 and A22 on 28 December, and A23 on
-29 December, for after 3 January. The item list for each is in [leftovers.md](leftovers.md). `A13` is
+29 December, for after 3 January. The owner approved C11 and C12 on 29 December, with no date. The item list for each is in [leftovers.md](leftovers.md). `A13` is
 reserved for the star-forming gas pressure fix.
 
 Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labelled unqualified (owner, 28 December).
@@ -223,6 +223,8 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A23 | Retry, restart and rank follow-up: what A15 leaves open (`orders/a23.md`) | A | A15; after 3 January |
 | A21 | Neutrino particle follow-up: what A9 leaves open under `EXP-N04`, `N05-b` (`orders/a21.md`) | A | A9; A12 for hierarchical steps; after 3 January |
 | A22 | Neutrino phase sampling: `EXP-N02` (`orders/a22.md`) | A | A9; after 3 January |
+| C11 | Bright source into dense gas: the abort in the first-order transport step (`orders/c11.md`) | C | C5; no date |
+| C12 | Stellar and black hole spectral tables, `RBA-K14` (`orders/c12.md`) | C | C5; no date |
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
 | D11 | Cosmic rays from AGN jets (the jet part of `EXP-CR05-a`); not issued | D | D3 |
 | D12 | Shock finder and shock injection (the shock part of `EXP-CR05-a`); not issued | D | D3 |
