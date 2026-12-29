@@ -5,8 +5,6 @@ table, so source coupling is wired but not validated, and stellar/AGN sources to
 refused (`RBA-K14` partial); hard X-rays and secondary ionization (C9); no convergence study in `rt_c_fraction` or
 resolution; the ionization-front check runs through `RadiationRuntime`, not from a `.param.txt` source; GPU not run.
 
-## 2026-12-28 — A13: star-forming equation of state (IN REVIEW; items OPEN)
-
 ## 2026-12-28 — A13: star-forming equation of state (MERGED; items OPEN)
 
 Physics audit finding 1: the effective temperature now follows Springel & Hernquist (2003) Figure 1 within 0.1 dex at
