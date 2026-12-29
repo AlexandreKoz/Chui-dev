@@ -814,6 +814,7 @@ add_library(cosmosim_workflows STATIC
   src/workflows/migration_balance_runtime.cpp
   src/workflows/output_restart_runtime.cpp
   src/workflows/internal/restart_set_commit.cpp
+  src/workflows/internal/snapshot_identity.cpp
   src/workflows/particle_ghost_runtime.cpp
   src/workflows/reference_runtime_composition.cpp
   src/workflows/restart_verification.cpp
