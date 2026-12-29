@@ -670,6 +670,64 @@ void testGreyObliqueForce() {
   }
 }
 
+// D10 review finding 1: next to a region with no field, the weak-field
+// diffusivity must not leak into the force of the field-aligned faces. The field
+// is zero in y >= 0.5 and oblique below; the gas force is still minus the CR
+// pressure gradient whatever the weak-field diffusivity is.
+void testGreyForceNextToZeroField() {
+  cr::CrGrid grid;
+  grid.n = {32, 32, 1};
+  grid.dx = {1.0 / 32.0, 1.0 / 32.0, 1.0};
+  // Small enough that the field-free half relaxes and barely evolves at 100x.
+  const double kappa = 1.0e-4;
+  Medium m(grid.cells());
+  for (std::size_t c = 0; c < grid.cells(); ++c) {
+    const double b = c / grid.n[0] < grid.n[1] / 2U ? 1.0 / std::sqrt(2.0) : 0.0;
+    m.bx[c] = b;
+    m.by[c] = b;
+  }
+  for (const double weak_over_parallel : {0.0, 1.0, 100.0}) {
+    cr::CrTwoMomentSettings settings;
+    settings.reduced_speed = 50.0;
+    settings.diffusion.kappa_parallel = kappa;
+    settings.diffusion.kappa_isotropic_weak = weak_over_parallel * kappa;
+    cr::CrTwoMomentState state;
+    state.e.resize(grid.cells());
+    state.f.assign(grid.cells(), {0.0, 0.0, 0.0});
+    for (std::size_t c = 0; c < grid.cells(); ++c) state.e[c] = 1.0 + 0.1 * std::sin(waveAt(grid, c, 0.0));
+    cr::CrTwoMomentReport report;
+    cr::CrGasExchange gas;
+    // Relax the flux (3 kappa / c^2 <= 1.2e-5), then measure one short call.
+    for (int call = 0; call < 10; ++call) {
+      CHUI_REQUIRE(cr::advanceTwoMoment(grid, state, m.view(), settings, 1.0e-3, report, &gas));
+    }
+    const std::vector<double> e = state.e;
+    const double dt = 1.0e-4;
+    CHUI_REQUIRE(cr::advanceTwoMoment(grid, state, m.view(), settings, dt, report, &gas));
+    const double p_per_e = settings.gamma_cr - 1.0;
+    double diff = 0.0;
+    double norm = 0.0;
+    for (std::size_t j = 0; j < grid.n[1]; ++j) {
+      for (std::size_t i = 0; i < grid.n[0]; ++i) {
+        const std::size_t c = grid.index(i, j, 0);
+        const double gx = p_per_e * (e[grid.index((i + 1U) % grid.n[0], j, 0)] -
+                                     e[grid.index((i + grid.n[0] - 1U) % grid.n[0], j, 0)]) /
+                          (2.0 * grid.dx[0]);
+        const double gy = p_per_e * (e[grid.index(i, (j + 1U) % grid.n[1], 0)] -
+                                     e[grid.index(i, (j + grid.n[1] - 1U) % grid.n[1], 0)]) /
+                          (2.0 * grid.dx[1]);
+        const double ex = gas.momentum_x[c] + gx * dt;
+        const double ey = gas.momentum_y[c] + gy * dt;
+        diff += ex * ex + ey * ey;
+        norm += (gx * gx + gy * gy) * dt * dt;
+      }
+    }
+    const double error = std::sqrt(diff / norm);
+    std::printf("grey zero-field half, kweak/kpar=%.0f: force error %.4f\n", weak_over_parallel, error);
+    CHUI_REQUIRE(error < 0.05);
+  }
+}
+
 void testSpectralObliqueForce() {
   const cr::CrGrid grid = obliqueGrid();
   const std::array<double, 3> u{0.02, 0.01, 0.0};
@@ -715,6 +773,7 @@ void testSpectralObliqueForce() {
 int main() {
   testGreyObliqueForce();
   testSpectralObliqueForce();
+  testGreyForceNextToZeroField();
   testBinRealizability();
   testSpectralCoupledExchange();
   testSpectralSpatialConservation();

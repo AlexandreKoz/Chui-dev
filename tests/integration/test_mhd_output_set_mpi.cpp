@@ -35,6 +35,7 @@
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
+#include "cosmosim/core/node_memory_admission.hpp"
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/core/provenance.hpp"
 #include "cosmosim/core/time_integration.hpp"
@@ -839,6 +840,27 @@ void testPublicationFaults(
   }
 }
 
+// A14: refuses one acquisition size, so that only the manifest metadata
+// reservation of one rank can fail.
+class RefusingSizePool final : public core::NodeMemoryPool {
+ public:
+  explicit RefusingSizePool(std::uint64_t refused) : m_inner(std::uint64_t{1} << 62U), m_refused(refused) {}
+  [[nodiscard]] bool tryAcquire(std::uint64_t bytes) noexcept override {
+    return bytes != m_refused && m_inner.tryAcquire(bytes);
+  }
+  [[nodiscard]] bool tryAcquireBelow(std::uint64_t bytes, std::uint64_t limit) noexcept override {
+    return bytes != m_refused && m_inner.tryAcquireBelow(bytes, limit);
+  }
+  void forceAcquire(std::uint64_t bytes) noexcept override { m_inner.forceAcquire(bytes); }
+  void release(std::uint64_t bytes) noexcept override { m_inner.release(bytes); }
+  [[nodiscard]] std::uint64_t capacityBytes() const noexcept override { return m_inner.capacityBytes(); }
+  [[nodiscard]] std::uint64_t usedBytes() const noexcept override { return m_inner.usedBytes(); }
+
+ private:
+  core::ProcessLocalNodeMemoryPool m_inner;
+  std::uint64_t m_refused = 0U;
+};
+
 void testRestartSetFaults(
     const std::filesystem::path& root,
     const std::filesystem::path& table,
@@ -869,6 +891,27 @@ void testRestartSetFaults(
     const io::RestartReadResult restart = io::readRestartCheckpointHdf5(prior.member);
     CHUI_REQUIRE(restart.restart_set.has_value() == distributed);
   };
+
+  // 0. A14: the manifest metadata is reserved before the offers are gathered;
+  // a refusal on one rank fails every rank and publishes nothing.
+  if (distributed) {
+    std::uint64_t metadata_bytes = 0U;
+    for (const core::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+      if (owner.label == "restart.set_manifest_metadata") metadata_bytes = owner.peak_live_bytes;
+    }
+    CHUI_REQUIRE(metadata_bytes > prior_marker.size());
+    const SetPaths refused_paths = setPaths(directory, k_step + 1U, g_rank);
+    RefusingSizePool pool(g_rank == g_size - 1 ? metadata_bytes : 0U);
+    governor.attachNodePool(&pool);
+    const std::string message = checkpoint(k_step + 1U);
+    governor.detachNodePool();
+    CHUI_REQUIRE(allRanks(!message.empty()));
+    CHUI_REQUIRE(allRanks(!std::filesystem::exists(refused_paths.member)));
+    CHUI_REQUIRE(allRanks(!std::filesystem::exists(refused_paths.staged)));
+    CHUI_REQUIRE(allRanks(!std::filesystem::exists(refused_paths.marker)));
+    requirePriorIntact();
+    barrier();
+  }
 
   // 1. One-rank failure at every commit phase: every rank throws, nothing of
   // the attempt remains, the earlier checkpoint is untouched, retry succeeds.
