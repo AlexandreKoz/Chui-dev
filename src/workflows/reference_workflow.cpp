@@ -307,6 +307,22 @@ void fnv1aMix(std::uint64_t& hash, std::uint64_t value) { fnv1aMix(hash, &value,
   return keys;
 }
 
+// A resumed run writes its own records under the same names; the earlier
+// segment's are renamed first, never replaced.
+void keepEarlierRunRecords(const std::filesystem::path& run_directory, std::uint64_t resumed_step) {
+  for (const std::string_view name :
+       {"normalized_config.param.txt", "operational_events.json", "profile.csv", "profile.json"}) {
+    const std::filesystem::path current = run_directory / name;
+    if (!std::filesystem::exists(current)) continue;
+    const std::string stem = current.stem().string() + ".until_step_" + std::to_string(resumed_step);
+    std::filesystem::path kept = run_directory / (stem + current.extension().string());
+    for (int copy = 2; std::filesystem::exists(kept); ++copy) {
+      kept = run_directory / (stem + "." + std::to_string(copy) + current.extension().string());
+    }
+    std::filesystem::rename(current, kept);
+  }
+}
+
 void ensureRunDirectory(const std::filesystem::path& run_directory) {
   std::filesystem::create_directories(run_directory);
 }
@@ -515,6 +531,12 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
           std::string(error.what()) + (keys.empty() ? "" : "; settings that differ from the checkpoint: " + keys)));
     }
     mpi_context.rethrowCollectivePreparationFailure(resume_failure, "resume compatibility");
+    try {
+      keepEarlierRunRecords(report.run_directory, resumed_checkpoint->integrator_state.step_index);
+    } catch (...) {
+      resume_failure = std::current_exception();
+    }
+    mpi_context.rethrowCollectivePreparationFailure(resume_failure, "keeping earlier run records");
   }
   const RuntimeServices runtime_services{
       .mpi_context = mpi_context,

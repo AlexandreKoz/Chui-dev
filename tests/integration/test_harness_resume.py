@@ -61,10 +61,20 @@ def main() -> int:
         checkpoints = sorted(root.glob("out/**/restart_001*.hdf5"))
         require(len(checkpoints) == 1, f"expected one step-1 checkpoint, got {checkpoints}")
 
+        run_directory = checkpoints[0].parent
+        first_records = {name: (run_directory / name).read_bytes()
+                         for name in ("normalized_config.param.txt", "operational_events.json",
+                                      "profile.csv", "profile.json")}
+
         resumed = run("--resume", str(checkpoints[0]))
         require(resumed.returncode == 0, "resume failed:\n" + resumed.stdout + resumed.stderr)
         require(len(list(root.glob("out/**/restart_002*.hdf5"))) == 1,
                 "the resumed run must continue at step 2:\n" + resumed.stdout)
+        # The records of the segment that wrote the checkpoint are kept.
+        for name, content in first_records.items():
+            stem, suffix = name.rsplit(".", 1)
+            kept = run_directory / f"{stem}.until_step_1.{suffix}"
+            require(kept.is_file() and kept.read_bytes() == content, f"resume lost the first segment's {name}")
 
         def records() -> dict[str, str]:
             return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()

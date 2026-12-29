@@ -1040,3 +1040,7 @@ No restart schema number changes.
 A checkpoint the deck cannot continue (a changed setting, rank count or topology) is refused before anything is
 written, so the run directory keeps the records of the run that made the checkpoint. The message lists the settings
 that differ.
+
+A resumed run first renames the run records it would replace (`normalized_config.param.txt`,
+`operational_events.json`, `profile.csv`, `profile.json`) to `<name>.until_step_<N>.<extension>`, so the records of
+the earlier segment are kept. `N` is the step of the checkpoint.
