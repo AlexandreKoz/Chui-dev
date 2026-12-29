@@ -11,6 +11,12 @@ Known limitation (third review): a point-source ionization front into dense gas 
 step hands to the cell solver (`radiation_transport.cpp`, unchanged here), so retries cannot help. It needs its own
 order. The tolerance must not be loosened.
 
+## 2026-12-29 — owner approvals: A7, B9, A16 leftovers and C13 (recorded; items OPEN)
+
+A7 and B9 are approved and not issued; D3 goes before A7. B10's shock check is stopped. A16's two leftovers go to A23
+(dual-energy shock heat without MHD) and A7 (transported photoionization counts). C13, after 3 January, takes what C12
+leaves open. #251, #253 and #255 are not recorded as merged here.
+
 ## 2026-12-29 — owner decisions on #212, C11, C12, A6, A7 and B9 (recorded; items OPEN)
 
 The decisions are listed in `docs/swarm/plan.md`. In short: #212 merges as partial with the dual-energy mode off and is
