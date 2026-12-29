@@ -163,8 +163,14 @@ convergence in x, y and z, at a ≠ 1; the integrator, reconstruction and solver
 and oblique shock convergence; CPU performance. The only registered smooth test is a 1D sine wave at a = 1 asking
 for order 0.15, which shows none of them.
 
-Lacks (code): no lifecycle test; uniform-path geometry, row maps, face lookup, conserved state, ghost snapshot and
-face records are not admitted; a short test of the F1 predictor sign and scale factor was not found; the shared
+**The fixed Cartesian (uniform) path needs no work.** The memory audit lists its allocations as unadmitted, but no
+`.param.txt` run reaches it: `materializeRootHydroPatchIfMissing` (initial_condition_runtime.cpp) gives every gas
+state with a Cartesian layout a root patch, and the path's own layout check is the same function, so it only accepts
+states that already have patches. A serial gas run without AMR keys took the production AMR path
+(`hydro.amr.geometry_retained` in its profile). The reviewer checks this.
+
+Lacks (code): no lifecycle test; on the AMR path, the flux register entry vectors (`amr_hydro_orchestrator.cpp`, memory
+audit) and the composition face records are not admitted, and many sweep sites are marked unverified; a short test of the F1 predictor sign and scale factor was not found; the shared
 particle and gas memory (A24) comes first for condition 3. The reviewer decides whether the "simplified" CTU in
 `docs/configuration.md` meets section 2's "multidimensional unsplit CTU".
 
