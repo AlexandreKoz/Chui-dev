@@ -14,6 +14,7 @@
 #include "cosmosim/core/governed_scratch_arena.hpp"
 #include "cosmosim/hydro/hydro_core_solver.hpp"
 #include "cosmosim/hydro/hydro_riemann.hpp"
+#include "cosmosim/physics/composition_transport.hpp"
 
 namespace {
 
@@ -206,11 +207,14 @@ void testProductionAmrGeometryScatterAndRefluxPath() {
   sweep_governor.setBaselineOwnedBytes(cosmosim::core::memoryReportBaselineOwnedBytes(
       cosmosim::core::collectSimulationMemoryReport(state)));
   options.regrid_memory_governor = &sweep_governor;
+  cosmosim::physics::CompositionFluxAccumulator face_records(state);
+  cosmosim::hydro::HydroSourceContext record_context = source_context;
+  record_context.face_mass_flux_sink = &face_records;
   const auto diagnostics = cosmosim::amr::advanceProductionAmrHydro(
       state,
       active_rows,
       update,
-      source_context,
+      record_context,
       solver,
       riemann,
       {},
@@ -227,6 +231,16 @@ void testProductionAmrGeometryScatterAndRefluxPath() {
   }
   assert(register_list_bytes >=
          diagnostics.flux_register_entry_count * sizeof(cosmosim::amr::FluxRegisterEntry));
+  // BAR-H01: the face records of the sweep are admitted before the sweep.
+  std::uint64_t face_record_bytes = 0U;
+  for (const auto& owner : sweep_governor.ownerTelemetry()) {
+    if (owner.label == "hydro.composition.face_records") face_record_bytes = owner.peak_live_bytes;
+  }
+  assert(face_record_bytes > 0U && face_record_bytes >= face_records.ownedCapacityBytes());
+  face_records.releaseRecordStorage();
+  for (const auto& owner : sweep_governor.ownerTelemetry()) {
+    if (owner.label == "hydro.composition.face_records") assert(owner.live_bytes == 0U);
+  }
   assert(diagnostics.reflux.corrected_cells > 0U);
   assert(diagnostics.reflux.corrected_mass_code >= 0.0);
   assert(diagnostics.reflux.corrected_momentum_x_code >= 0.0);
