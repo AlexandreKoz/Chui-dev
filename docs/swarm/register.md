@@ -3,7 +3,8 @@
 One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
 It was not re-derived from the code, except where noted. On 29 December 2026 the Reachable cell of `EXP-C01`, `C02-a`
 and `RA03-a` was set to `no` (those functions are kernels that no run calls) and of `EXP-F02` to `partial`
-(photoionization now runs without MHD). Rows touched by pull requests merged into
+(photoionization now runs without MHD). `BAR-H01` and `C02` were set to `partial`: the closing lane could not show that a
+run reaches everything the v10 route asks of them, and unclear counts as not met. Rows touched by pull requests merged into
 `swarm/integration` up to `3bbe39e8` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
@@ -38,7 +39,7 @@ All 178 rows, by column:
 | Column | yes | partial | no | refused | not mapped |
 | --- | --- | --- | --- | --- | --- |
 | Source written | 25 | 132 | 21 | - | - |
-| Reachable | 81 | 45 | 35 | 17 | - |
+| Reachable | 79 | 47 | 35 | 17 | - |
 | Tested | - | 91 | 40 | - | 47 |
 
 No row is source complete, validated or performance measured.
@@ -194,16 +195,16 @@ exist yet.
 
 | ID | Needs | Lacks | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | What is missing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `BAR-H01` | code | 5 | not shown | not shown | not shown | part | no | Signed x, y, z smooth convergence at a other than 1 (audit F1); passive flux on the HLLE fallback (F3); uniform path memory admission; four-mode lifecycle |
-| `BAR-C02` | data | 5 | not shown | not shown | not shown | part | no | Ion rate table not in the repository and unverified; no metal photo-rates or low-temperature recombination; lifecycle |
+| `BAR-H01` | code | 5 | part: a run is not shown to reach all the row asks | not shown | not shown | part | no | Signed x, y, z smooth convergence at a other than 1 (audit F1); oblique shock, AMR and positivity qualification; passive flux on the HLLE fallback (F3); uniform path memory admission; four-mode lifecycle |
+| `BAR-C02` | data | 5 | part: a run is not shown to reach all the row asks | not shown | not shown | part | no | Ion rate table not in the repository and unverified; no metal photo-rates or low-temperature recombination; stiff convergence over the declared range; lifecycle |
 | `BAR-C03` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; matched error and cost against the detailed network; history kept through switching and restart |
 | `BAR-C04` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; no change to committed state and bounded cost shown; rank layouts and stepping modes |
 | `BAR-I02` | proof | 4 | met | not shown | not shown | part | no | Production, advection, transfer and dissipation budget; refine and derefine response; closure calibration |
 | `BAR-S02` | data | 4 | met | not shown | not shown | part | no | Licensed, reproducible mass and metallicity yield tables, type Ia included; event chronology over restart; age zero at birth (audit F5) |
 | `BAR-F02` | data | 4 | met | not shown | not shown | part | no | Chabrier-consistent multi-metallicity wind table; no budget counted twice and no invented event time |
-| `BAR-A03` | proof | 4 | met | not shown | not shown | part | no | Every indicator family and the mandatory refusal shown; error at fixed resources |
+| `BAR-A03` | proof | 4 | met | not shown | not shown | part | no | Every indicator family, the mandatory refusal and unit consistency shown; error at fixed resources |
 | `BAR-T02` | code | 5 | part | not shown | not shown | part | no | Hierarchical steps for gas runs are not in the program (A12); accuracy against cost and stochastic-event separation |
-| `BAR-M02` | proof | 4 | met | not shown | not shown | none | no | Scalar, SIMD, OpenMP and MPI equivalence, work-aware balance and rank or node measurements |
+| `BAR-M02` | code | 4 | met | not shown | not shown | none | no | No OpenMP in hydro or physics kernels; scalar equivalence, work-aware balance and rank or node measurements |
 | `BAR-V01` | code | 5 | part | not shown | not shown | part | no | Each of the four modes end to end on CPU with restart and MPI, with its own evidence (v10 section 6) |
 | `BAR-V02` | proof | 4 | met | not shown | not shown | part | no | Adaptive against fixed reference comparisons; local estimators not presented as global error; negative results reportable |
 | `MHD-G01` | proof | 4 | met | not shown | not shown | part | no | Same analytic order at least 1.8 with zero field, and legacy-off regressions |
@@ -325,22 +326,22 @@ admission covers the whole node across ranks and the old and new state together 
 
 | ID | What v10 asks beyond that |
 | --- | --- |
-| `BAR-H01` | MUSCL-Hancock and CTU, PPM and linear, HLLC with HLLE fallback; multi-axis, positivity, convergence, passive fields, CPU performance; audit F1 and F3 |
-| `BAR-H02` | Dual energy, equation of state and comoving flux and step limit; a sweep over Mach number and regime |
-| `BAR-C01` | Non-equilibrium light species, tabulated element cooling consistent with free electrons, cold gas heating and shielding; reference rates, equilibrium and transient histories; audit F2 |
-| `BAR-C02` | Equilibrium, analytic and detailed non-equilibrium references with selected metal ions and molecules; exact network inventory and accuracy |
+| `BAR-H01` | MUSCL-Hancock and CTU, PPM and linear, HLLC with HLLE fallback; multi-axis, positivity, convergence, passive fields, CPU performance; audit F1 and F3; oblique shocks, AMR and a check of each valid combination |
+| `BAR-H02` | Dual energy, equation of state and comoving flux and step limit; a sweep over Mach number and regime; one pressure and energy authority; audit risk: high-Mach subtraction of kinetic from total energy |
+| `BAR-C01` | Non-equilibrium light species, tabulated element cooling consistent with free electrons, cold gas heating and shielding; reference rates, equilibrium and transient histories; audit F2; audit risks: cooling row mapping to canonical cells, double cooling in finite ISM relaxation |
+| `BAR-C02` | Equilibrium, analytic and detailed non-equilibrium references with selected metal ions and molecules; exact network inventory and accuracy; stiff trajectory convergence over the declared range |
 | `BAR-C03` | Research. Conservative, hysteretic switching; never by temperature alone |
 | `BAR-C04` | Research. Sampled references that do not change the run, at bounded cost |
-| `BAR-I01` | Separate effective and resolved regimes; no double cooling or pressure support; audit F7 |
+| `BAR-I01` | Separate effective and resolved regimes; no double cooling or pressure support; audit F7; audit risks: effective EOS table limits and derivatives, double cooling in finite relaxation |
 | `BAR-I02` | Research. Optional turbulent energy reservoir and mixing |
-| `BAR-S01` | Eligibility across patches, levels and ranks; conservative stochastic births; independent of layout |
+| `BAR-S01` | Eligibility across patches, levels and ranks; conservative stochastic births; independent of layout; durable birth time; audit risk: gradients at patch, coarse/fine, periodic and rank borders |
 | `BAR-S02` | Returns and yields by mass, age and metallicity, event timeline, optional associations (research) |
-| `BAR-F01` | Mechanical supernova deposit with mass, vector momentum, energy and metals; resolution and MPI tests; audit F4 |
+| `BAR-F01` | Mechanical supernova deposit with mass, vector momentum, energy and metals; resolution and MPI tests; audit F4; separate thermal and stochastic options, never added together |
 | `BAR-F02` | Winds and pre-supernova channels; refinement ahead of events (research) |
 | `BAR-D01` | Element inventories, diffusion, live dust and molecules; partition across patches, levels and ranks |
-| `BAR-A01` | A production run that really refines and derefines; audit F6 |
-| `BAR-A02` | General distributed recursive subcycling and a synchronized reference; audit F6 |
-| `BAR-A03` | Jeans, shock, cooling, chemistry, feedback and force resolution indicators; mandatory ones outrank optional |
+| `BAR-A01` | A production run that really refines and derefines; audit F6; conservative prolong, restrict, reflux and migration |
+| `BAR-A02` | General distributed recursive subcycling and a synchronized reference; audit F6; gravity synchronization |
+| `BAR-A03` | Jeans, shock, cooling, chemistry, feedback and force resolution indicators; mandatory ones outrank optional; consistent units and dimensions |
 | `BAR-A04` | Research. Same physics at a fixed budget |
 | `BAR-G01` | Consistent force accuracy on every enabled level, with a correction where tests require it |
 | `BAR-T01` | One time authority, Strang reference, full-interval stiff integration, event order; coupled convergence |
@@ -362,10 +363,10 @@ From `bar_baryonic_audit_20261223.md` section 3. The plan places orders by findi
 
 | ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `BAR-H01` | Godunov hydrodynamics | A11 | yes | yes | not mapped | no | no |
+| `BAR-H01` | Godunov hydrodynamics | A11 | yes | partial | not mapped | no | no |
 | `BAR-H02` | Dual energy and EOS (`B03`) | A5, A11 | partial | yes | partial | no | no |
 | `BAR-C01` | Hybrid chemistry (`B02`, `B04`, `B08`; rate data) | A3, A7, A11 | yes | yes | partial | no | no |
-| `BAR-C02` | Fixed reference chemistry (rate data) | A3, A11 | yes | yes | not mapped | no | no |
+| `BAR-C02` | Fixed reference chemistry (rate data) | A3, A11 | yes | partial | not mapped | no | no |
 | `BAR-C03` | Adaptive chemistry (`B06`) | A6 | yes | yes | not mapped | no | no |
 | `BAR-C04` | Shadow chemistry and hydro | A6 | yes | yes | not mapped | no | no |
 | `BAR-I01` | Effective and resolved ISM (`B03`) | A5 | partial | yes | partial | no | no |
