@@ -26,7 +26,7 @@ These rules come first. Where an older part of this plan differs, they win.
 9. **A daily report** gives the requirements source complete, one condition away and two away. No tolerance or
    condition is loosened.
 10. **Condition 3 includes the shared memory** (particle, gas and initial-condition arrays). Until it is admitted before
-    allocation, no requirement is source complete (owner, 29 December 2026). The draft order is `orders/a24.md`.
+    allocation, no requirement is source complete (owner, 29 December 2026). Order `orders/a24.md` is in design.
 11. **Restart is checked through `chui`.** The closing lane adds a small resume option to the `chui` command, with its
     test, and every restart condition is checked through it (owner, 29 December 2026).
 
@@ -280,7 +280,7 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | D11 | Cosmic rays from AGN jets (the jet part of `EXP-CR05-a`); not issued | D | D3 |
 | D12 | Shock finder and shock injection (the shock part of `EXP-CR05-a`); not issued | D | D3 |
 | D13 | Electron part of `EXP-CR01`; not issued | D | D3 |
-| A24 | Admit the shared particle, gas and initial-condition memory (`orders/a24.md`); draft, not approved or issued | A | A6 |
+| A24 | Admit the shared particle, gas and initial-condition memory (`orders/a24.md`); in design; files shared with A6 wait for its merge | A | A6 |
 
 Added on 28 December 2026 for the physics audit findings. The owner approved each plan and its choices in `orders/`
 that day. A19 and D10 are issued; the others are not yet. A16 also takes finding 3. D10 comes first, because D3 must not enable cosmic rays before it.
