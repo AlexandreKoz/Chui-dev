@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
   test_case.ranks.fallback.relative = 1.0e-11;
   test_case.refusals.push_back({.name = "memory_budget",
                                 .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"}},
-                                .message = "memory"});
+                                .message = "memory reservation rejected"});
   double initial_mass = 0.0;
   test_case.check = [&initial_mass](const lc::StageView& view) {
     const double mass = gasMass(view.global);
@@ -157,21 +157,30 @@ int main(int argc, char** argv) {
     test_case.overrides.push_back({"numerics", "amr_regrid_mode", "off"});
   } else if (fault == "break_retry") {
     test_case.retry_points = {cosmosim::workflows::GlobalStepTestRejectPoint::kAfterStarFormation};
+  } else if (fault == "break_ranks") {
+    // A result that depends on the rank count. Every run at one rank count
+    // agrees with itself, so only the comparison of rank counts can see it.
+    test_case.record_extra = [](const cosmosim::io::RestartReadResult&, lc::Record& record) {
+      int rank = 0;
+      int size = 0;
+      MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+      MPI_Comm_size(MPI_COMM_WORLD, &size);
+      if (rank == 0) record[{"self_test.rank_count", "run"}] = size;  // one entry per run
+    };
   } else if (!fault.empty()) {
-    // One value of one product is moved by the smallest amount, on rank 0.
-    test_case.damage_for_self_test = [fault](const std::string& label, int world_size,
+    // One value of one product is moved, on rank 0.
+    test_case.damage_for_self_test = [fault](const std::string& label, int /*world_size*/,
                                              cosmosim::io::RestartReadResult& checkpoint,
                                              cosmosim::io::SnapshotReadResult& snapshot) {
       int rank = 0;
       MPI_Comm_rank(MPI_COMM_WORLD, &rank);
       if (rank != 0) return;
       const auto nudge = [](double& value) { value = std::nextafter(value, 2.0 * value); };
+      // The resume must start from a different conserved state.
       if (fault == "break_restart" && label == "restart_opening") {
-        nudge(checkpoint.state.gas_cells.internal_energy_code.at(0));
+        checkpoint.state.gas_cells.density_code.at(0) *= 1.0 + 1.0e-9;
       } else if (fault == "break_readback" && label == "direct") {
         nudge(snapshot.state.gas_cells.density_code.at(0));
-      } else if (fault == "break_ranks" && label == "direct" && world_size == 2) {
-        nudge(checkpoint.state.gas_cells.density_code.at(0));
       }
     };
   }

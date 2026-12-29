@@ -134,7 +134,8 @@ struct LifecycleCase {
   // empty reason is an error. The reviewer must agree with each one.
   std::map<Stage, std::string> not_applicable;
 
-  // Extra state to compare in every stage (for example a module sidecar).
+  // Extra state to compare in every stage (for example a module sidecar). Each
+  // rank adds only the entities it owns: a key may come from one rank only.
   std::function<void(const io::RestartReadResult&, Record&)> record_extra;
   // Budgets and fields. Called after each run of each stage; throw to fail.
   std::function<void(const StageView&)> check;
