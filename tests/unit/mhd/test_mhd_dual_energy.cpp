@@ -669,15 +669,13 @@ void testStreamsAgainstExactAndHydro() {
     const Streams mhd_dual = mhdStreams(bulk, true);
     const Streams mhd_off = mhdStreams(bulk, false);
     const Streams hydro_dual = hydroStreams(bulk, true);
-    const Streams hydro_default = hydroStreams(bulk, true, 1.0e-3);  // hydro's default eta
     const auto show = [](const Streams& r) {
       char text[64];
       std::snprintf(text, sizeof(text), "%.4f (worst %.3f)", r.heat, r.worst);
       return r.refused ? std::string("refused") : std::string(text);
     };
-    std::printf("streams U=%g p/exact: mhd entropy_v1 %s | mhd off %s | hydro dual %s | hydro dual eta=1e-3 %s\n",
-                bulk, show(mhd_dual).c_str(), show(mhd_off).c_str(), show(hydro_dual).c_str(),
-                show(hydro_default).c_str());
+    std::printf("streams U=%g p/exact: mhd entropy_v1 %s | mhd off %s | hydro dual (same thresholds) %s\n",
+                bulk, show(mhd_dual).c_str(), show(mhd_off).c_str(), show(hydro_dual).c_str());
     std::fflush(stdout);
   }
 }
