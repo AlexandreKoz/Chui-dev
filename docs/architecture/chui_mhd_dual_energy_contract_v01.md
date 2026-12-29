@@ -66,6 +66,15 @@ wave with thermal/E about 1e-6 fails: truncation error passes the test and the p
 and the deck loses 9%. Two limits remain: bulk speed 30 is refused (`MHD_NONPOSITIVE_STATE`), and the margin to the
 failing cold case is only about 3, so finer or different problems may need the values raised again.
 
+Review findings at these thresholds (2026-12-29), open when B10 merged as partial with the mode off by default. Not for
+science runs.
+
+- Shock heat depends on the time step. Colliding streams at bulk speed 10 keep 0.99, 0.92 and 0.00 of the exact
+  post-shock pressure at step factors 0.3, 0.1 and 0.03: each step's heat is below `eta` and is dropped.
+- Cold flow on a cubic grid is wrong by a factor of thousands at 8 to 12 cells per wave (under 1% at 16).
+- One composition plus non-ideal setup with `24^3` patches is refused at startup with the mode on and accepted with it
+  off.
+
 ## 5. Acceptance tests (before any certification claim)
 
 1. `cube_mhd_ref_v01` completes its full step count with no fallback beyond the section 6.2 limits.
