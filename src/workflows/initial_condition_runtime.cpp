@@ -281,12 +281,13 @@ void finalizeStateMetadata(
   if (state.cells.size() == 0U || state.patches.size() != 0U) {
     return;
   }
-  // The layout build holds row maps and validation markers beside the patch
-  // row and the gas identity map: at most 256 bytes per cell.
+  // The layout build holds sorted coordinates, faces, row maps and validation
+  // markers beside the patch row and the gas identity map. Measured at about
+  // 290 bytes per cell; test_integration_root_patch_memory_admission checks it.
   buildUnderReservation(
       state, memory_governor,
       core::checkedMemoryBytesAdd(
-          core::checkedMemoryBytesMultiply(state.cells.size(), 256U, "root hydro patch"),
+          core::checkedMemoryBytesMultiply(state.cells.size(), 320U, "root hydro patch"),
           core::checkedMemoryBytesMultiply(state.particles.size(), 8U, "root hydro patch"),
           "root hydro patch") + 4096U,
       "workflow.root_hydro_patch",
