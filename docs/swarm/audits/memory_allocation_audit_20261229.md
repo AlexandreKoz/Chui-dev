@@ -9,7 +9,7 @@ unblocks condition 3 (memory admitted before allocation) for the closing lane an
 The full list is [`memory_allocation_sites_20261229.csv`](memory_allocation_sites_20261229.csv), one line per growth
 site: file, line, function, source text, what it scales with, admitted, reserve call, note, register rows.
 
-**For condition 3, only `yes` counts.** Read `partial`, `no`, `unverified` and `caller dependent` as not met.
+**For condition 3, `yes` is needed but is not enough**, because byte counts were not checked. Read `partial`, `no`, `unverified` and `caller dependent` as not met.
 
 "Admitted" means a `core::MemoryGovernor` reservation (or an arena or lease backed by one) is taken before the
 allocation. These do not count: `setBaselineOwnedBytes` (accounting after the fact), the module registry's
@@ -93,10 +93,10 @@ These count growth statements, not bytes. One `yes` can be a tiny push and one `
 | `observables` | 190 | 46 | 7 | 0 | 0 | 63 | 0 | 30 | 44 |
 | `parallel` | 399 | 51 | 15 | 0 | 0 | 33 | 300 | 0 | 0 |
 | `physics` | 422 | 17 | 9 | 35 | 205 | 65 | 0 | 4 | 87 |
-| `radiation` | 193 | 33 | 5 | 0 | 31 | 68 | 0 | 35 | 21 |
+| `radiation` | 193 | 30 | 5 | 3 | 31 | 68 | 0 | 35 | 21 |
 | `spectral` | 48 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 48 |
-| `workflows` | 1198 | 213 | 105 | 218 | 84 | 375 | 77 | 0 | 126 |
-| **Total** | 5148 | 520 | 182 | 491 | 692 | 1417 | 758 | 148 | 940 |
+| `workflows` | 1199 | 212 | 105 | 219 | 85 | 375 | 77 | 0 | 126 |
+| **Total** | 5149 | 516 | 182 | 495 | 693 | 1417 | 758 | 148 | 940 |
 
 ## Findings for the register
 
