@@ -3118,6 +3118,18 @@ struct AmrSynchronizedSweepWorkspace {
           key_scratch_bytes, "AMR flux-register preparation coexistence"),
       "amr.flux_registers.fixed_workspace");
   FluxRegisterAccumulator flux_registers(flux_arena.resource());
+  // The entry list and its local, remote and complete-local copies, built after
+  // the sweep. Admitted here so a refusal precedes the first cell update; the
+  // face count bounds the unique register keys.
+  core::MemoryReservation register_list_reservation;
+  if (options.regrid_memory_governor != nullptr && flux_face_count != 0U) {
+    register_list_reservation = options.regrid_memory_governor->reserve(
+        core::MemoryClass::kScratchArena,
+        core::checkedSizeMultiply(flux_face_count, 4U * sizeof(FluxRegisterEntry),
+                                  "AMR flux-register entry lists"),
+        "amr.flux_registers.entry_vectors");
+    register_list_reservation.commit();
+  }
   {
     std::pmr::vector<std::uint64_t> keys(flux_arena.resource());
     keys.reserve(flux_face_count);
@@ -3143,6 +3155,15 @@ struct AmrSynchronizedSweepWorkspace {
     std::sort(shadow_remote_patch_ids.begin(), shadow_remote_patch_ids.end());
   }
   AmrSynchronizedSweepWorkspace sweep_workspace(geometries, options);
+  if (global_source_context.face_mass_flux_sink != nullptr) {
+    std::size_t sweep_face_count = 0U;
+    for (const auto& geometry : geometries) {
+      sweep_face_count = core::checkedSizeAdd(sweep_face_count, geometry.geometry.faces.size(),
+                                              "AMR sweep face count");
+    }
+    global_source_context.face_mass_flux_sink->reserveFaceRecords(sweep_face_count,
+                                                                  options.regrid_memory_governor);
+  }
   // I01: per-solver-row ISM regime gate of the effective closure, rebuilt per
   // patch (patch storage size, capacity reused across patches; at most one
   // byte per real+ghost cell of the largest patch).

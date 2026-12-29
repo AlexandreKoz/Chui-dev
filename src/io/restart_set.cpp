@@ -336,6 +336,29 @@ RestartSetReceipt verifyStagedRestartSetMember(
       k_restart_set_staged_suffix, member_path, declaration, payload_sha256_hex, schema_name, schema_version, config_hash_hex, step_index);
 }
 
+std::filesystem::path restartSetMemberPath(
+    const std::filesystem::path& marker_path,
+    std::uint32_t member_index,
+    std::uint32_t world_size,
+    core::MemoryGovernor* governor) {
+  core::MemoryReservation lease;
+  std::error_code error;
+  const std::uint64_t size = std::filesystem::file_size(marker_path, error);
+  if (governor != nullptr && !error && size <= k_marker_bytes_per_member * k_max_members) {
+    // Text, body copy, key map and member records.
+    lease = governor->reserve(
+        core::MemoryClass::kCommunication, 8U * size + 4096U, "restart.set_marker_resume");
+    lease.commit();
+  }
+  const ReadMarker marker = readMarker(marker_path);
+  if (marker.manifest.member_count != world_size || member_index >= world_size) {
+    reject("RESTART_SET_MISMATCH", "the set was written by " +
+                                       std::to_string(marker.manifest.member_count) + " ranks, this run has " +
+                                       std::to_string(world_size));
+  }
+  return (marker_path.parent_path() / marker.manifest.members[member_index].relative_path).lexically_normal();
+}
+
 bool commitRestartSetMarker(
     const std::filesystem::path& marker_path,
     std::string* durability_error,

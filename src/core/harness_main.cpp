@@ -30,6 +30,11 @@ void requireMpiSuccess(int result, const char* operation) {
 void printUsage(std::ostream& out, const char* argv0) {
   out << "Usage: " << argv0 << " <config.param.txt> [options]\n"
       << "\n"
+      << "Restart:\n"
+      << "  --resume PATH           Continue from a checkpoint written with the same config: the\n"
+      << "                          .hdf5 file of a one-rank run, or the <stem>_<step>.complete\n"
+      << "                          marker of a multi-rank run with the same number of ranks.\n"
+      << "\n"
       << "Native CHUI console options:\n"
       << "  --quiet                 Suppress routine [CHUI] informational records.\n"
       << "  --status-every N        Emit a productive-step heartbeat every N steps\n"
@@ -38,8 +43,8 @@ void printUsage(std::ostream& out, const char* argv0) {
       << "                          output at a completed step boundary (0 disables; default 30).\n"
       << "  -h, --help              Show this help.\n"
       << "\n"
-      << "The simulation configuration remains authoritative; these flags affect only\n"
-      << "process-local console presentation.\n";
+      << "The simulation configuration remains authoritative; the console options affect only\n"
+      << "process-local presentation.\n";
 }
 
 [[nodiscard]] std::uint64_t parseUnsigned(
@@ -82,6 +87,7 @@ void printUsage(std::ostream& out, const char* argv0) {
 
 struct HarnessCliOptions {
   std::filesystem::path config_path;
+  std::filesystem::path resume_path;
   cosmosim::workflows::RuntimeConsoleOptions console;
   bool help = false;
 };
@@ -98,6 +104,22 @@ struct HarnessCliOptions {
     }
     if (arg == "--quiet") {
       parsed.console.quiet = true;
+      continue;
+    }
+    if (arg == "--resume" || arg.starts_with("--resume=")) {
+      std::string_view value;
+      if (arg == "--resume") {
+        if (i + 1 >= argc) {
+          throw std::invalid_argument("--resume requires PATH");
+        }
+        value = argv[++i];
+      } else {
+        value = arg.substr(std::string_view("--resume=").size());
+      }
+      if (value.empty()) {
+        throw std::invalid_argument("--resume requires PATH");
+      }
+      parsed.resume_path = std::filesystem::path(value);
       continue;
     }
     if (arg == "--status-every") {
@@ -306,6 +328,7 @@ int main(int argc, char** argv) {
       cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
       cosmosim::workflows::ReferenceWorkflowOptions workflow_options;
       workflow_options.console = cli.console;
+      workflow_options.resume_checkpoint_path = cli.resume_path;
       static_cast<void>(runner.run(workflow_options));
       return 0;
     } catch (const std::exception& ex) {

@@ -13,7 +13,8 @@ These rules come first. Where an older part of this plan differs, they win.
 2. **A permanent closing lane** adds no features. It takes one small group of requirements at a time and works until all
    five conditions hold, fixing any bug it finds.
 3. **First batch,** target 3 January: `MHD-C20-01`, `MHD-C20-02`, `MHD-C20-04`, `EXP-S03-a`, `RBA-K08`, `RBA-K10`,
-   `BAR-C02`, `BAR-H01`. A requirement that A12, B8 or C7 will rewrite is swapped out, with the reason.
+   `BAR-H01`. A requirement that A12, B8 or C7 will rewrite is swapped out, with the reason. `BAR-C02` was swapped out
+   by the owner on 29 December: it waits for verified rates, metal photo-rates and low-temperature data.
 4. **Two shared jobs come first,** because they help many rows: a memory audit that lists every allocation that grows
    with problem size and whether it is admitted first; and a reusable lifecycle test on a real deck (AMR regrid, 1, 2
    and 4 ranks, forced retry, restart, output readback).
@@ -29,6 +30,10 @@ These rules come first. Where an older part of this plan differs, they win.
     allocation, no requirement is source complete (owner, 29 December 2026). Order `orders/a24.md` is in design.
 11. **Restart is checked through `chui`.** The closing lane adds a small resume option to the `chui` command, with its
     test, and every restart condition is checked through it (owner, 29 December 2026).
+12. **Convergence studies are not run for now.** The owner wrote on 29 December 2026: "dont need to perform the
+    convergence tests worry more about code ok". They are validation (the `Validated` column, `no` everywhere) and stay
+    listed as still to do. No source-complete condition changes. A requirement that is itself a convergence result, such
+    as an MHD gate, stays open until it is run.
 
 ## Goal and scope
 

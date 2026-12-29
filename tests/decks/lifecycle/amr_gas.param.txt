@@ -1,0 +1,73 @@
+# Lifecycle test deck (docs/lifecycle_test.md): a periodic-free isolated gas box
+# that the production AMR refines once. ICs are an HDF5 file the test writes.
+schema_version = 1
+
+[units]
+length_unit = kpc
+mass_unit = msun
+velocity_unit = km_s
+coordinate_frame = physical
+
+[mode]
+mode = isolated_galaxy
+ic_file = amr_gas_ics.hdf5
+ic_convention = gadget_arepo_bridge_v1
+ic_bridge_source_length_unit_to_si = 3.0856775814913673e19
+ic_bridge_source_mass_unit_to_si = 1.98847e30
+ic_bridge_source_velocity_unit_to_si = 1000
+ic_bridge_coordinate_frame = comoving
+ic_bridge_velocity_convention = physical_peculiar
+ic_bridge_length_hubble_exponent = 0
+ic_bridge_length_scale_factor_exponent = 0
+ic_bridge_mass_hubble_exponent = 0
+ic_bridge_mass_scale_factor_exponent = 0
+ic_bridge_velocity_hubble_exponent = 0
+ic_bridge_velocity_scale_factor_exponent = 0
+zoom_high_res_region = false
+hydro_boundary = open
+gravity_boundary = isolated_monopole
+
+[cosmology]
+box_size = 0.002 kpc
+
+[numerics]
+time_begin_code = 0.0
+time_end_code = 0.00000001
+max_global_steps = 4
+hierarchical_max_rung = 0
+global_step_max_retries = 1
+treepm_pm_grid = 8
+treepm_enable_window_deconvolution = false
+treepm_update_cadence_steps = 1
+treepm_allow_diagnostic_naive_dft = true
+gravity_softening = 0.00001 kpc
+amr_regrid_mode = automatic
+amr_regrid_interval_steps = 2
+amr_max_level = 1
+amr_refine_jeans_cells = 0
+# Every root cell is above this, every child below it.
+amr_refine_cell_mass_code = 500000.0
+amr_derefine_hysteresis = 0.01
+
+[physics]
+enable_cooling = false
+enable_star_formation = false
+enable_stellar_evolution = false
+enable_feedback = false
+enable_black_hole_agn = false
+enable_tracers = false
+
+[output]
+run_name = lifecycle_amr_gas
+output_directory = out
+output_stem = snapshot
+restart_stem = restart
+snapshot_interval_steps = 1
+write_restarts = true
+
+[parallel]
+mpi_ranks_expected = 1
+omp_threads = 1
+gpu_devices = 0
+deterministic_reduction = true
+decomposition_runtime_rebalance_enabled = false

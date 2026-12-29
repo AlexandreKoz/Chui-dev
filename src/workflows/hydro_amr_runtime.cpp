@@ -1310,6 +1310,11 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     }
 
     context.state.requireGasCellIdentityMapCoversDenseRows("hydro callback");
+    // No parameter-file run gets here (every Cartesian gas state has a root
+    // patch); the counter lets integration_hydro_fixed_grid_gate prove it.
+    if (context.profiler_session != nullptr) {
+      context.profiler_session->counters().addCount("hydro_uniform_path_steps", 1U);
+    }
     const auto particle_row_by_id = internal::buildParticleRowById(context.state);
     std::vector<std::uint8_t> parent_mirror_updated(context.state.particles.size(), 0U);
 
