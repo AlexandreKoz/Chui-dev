@@ -50,10 +50,11 @@ placement.
 | Older cooling code cools neutral gas far below 1e4 K and reads neutral temperature about half | #204 | A16 |
 | H2 critical density with exactly zero helium fraction goes through 0/0 | #204 | A16 |
 | The moved cosmological decks run without self-shielding, unlike the final decks. A second A16 pull request is changing them | #242 review | A16 |
-| The dual-energy neighbour switch can lose shock heat in fast bulk flows; about 1% of cells still differ. Choice | #204, #215 | A16 |
+| The dual-energy neighbour switch can lose shock heat in fast bulk flows; about 1% of cells still differ. Choice | #204, #215 | A23 |
 | At AMR reflux the neighbour test sees only the coarse cell's own patch; needs a new exchange between ranks. Moved here by the owner on 29 December | #215 | A23 |
 | C II and O I losses of metal-ion ladder datasets and element cooling tables get no CMB term | #238 | A16 |
 | The thermochemistry energy ledger takes end-of-substep rates, so the energy budget can be off by a few percent at the default tolerance of 1e-4. Predates A18 | #238 | A16 |
+| The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 does not change them | #251 (open) | A7 |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A6 |
 | Hot long-step cells still run out of chemistry substeps | #211 | A7 |
 | No real metal-ion rate table was tested. Data | #211 | A7 |

@@ -263,15 +263,10 @@ StellarRadiationSourceReport buildStellarEmissionRequests(const core::Simulation
     const double a_start = std::max(a_form, in.scale_factor_begin);
     const double age0 = in.background->cosmicTimeIntervalSi(a_form, a_start) / year_s;
     const double age1 = in.background->cosmicTimeIntervalSi(a_form, in.scale_factor_end) / year_s;
-    const double z = state.star_particles.metallicity_mass_fraction[s];
-    // A01-11 Z = 0 policy: the SSP provider interpolates in log Z over its
-    // positive grid only; a zero-metallicity (Pop III) population has no
-    // provider and is refused explicitly, never clamped to the lowest Z.
-    if (!(z > 0.0)) {
-      throw std::runtime_error(
-          "stellar RT source with metallicity Z = 0: the SSP group table covers Z > 0 only (no Pop III provider); "
-          "refused");
-    }
+    double z = state.star_particles.metallicity_mass_fraction[s];
+    if (!(z >= 0.0)) throw std::runtime_error("stellar RT source with a negative or non-finite metallicity");
+    const bool floored = z < k_ssp_metallicity_floor;
+    if (floored) z = k_ssp_metallicity_floor;
     const double mass_msun = state.star_particles.birth_mass_code[s] * msun_per_code_mass;
     const std::uint32_t p = state.star_particles.particle_index[s];
     StellarEmissionRequest request;
@@ -294,6 +289,7 @@ StellarRadiationSourceReport buildStellarEmissionRequests(const core::Simulation
     }
     if (!any) continue;
     ++report.sources;
+    if (floored) ++report.metallicity_floored;
     requests.push_back(std::move(request));
   }
   return report;

@@ -516,6 +516,38 @@ void testConfigAndCapabilityAdmission() {
     }
     CHUI_REQUIRE(divergence_refused);
   }
+  // mhd.dual_energy (contract v01): off by default and absent from the
+  // normalized text; entropy_v1 carries its owner-approved thresholds.
+  {
+    CHUI_REQUIRE(supported.config.mhd.dual_energy == cosmosim::core::MhdDualEnergyConfigMode::kOff);
+    CHUI_REQUIRE(supported.normalized_text.find("\ndual_energy_eta") == std::string::npos);
+    CHUI_REQUIRE(supported.normalized_text.find("\ndual_energy = ") == std::string::npos);
+    const auto dual = cosmosim::core::loadFrozenConfigFromString(
+        supported_text + "dual_energy = entropy_v1\n", "mhd_dual");
+    CHUI_REQUIRE(dual.config.mhd.dual_energy == cosmosim::core::MhdDualEnergyConfigMode::kEntropyV1);
+    CHUI_REQUIRE(dual.config.mhd.dual_energy_eta == 1.0e-3);
+    CHUI_REQUIRE(dual.config.mhd.dual_energy_neighbor_eta == 1.0e-3);
+    CHUI_REQUIRE(dual.provenance.config_hash_hex != supported.provenance.config_hash_hex);
+    const auto again =
+        cosmosim::core::loadFrozenConfigFromString(dual.normalized_text, "mhd_dual_normalized");
+    CHUI_REQUIRE(again.config.mhd == dual.config.mhd);
+    CHUI_REQUIRE(again.normalized_text == dual.normalized_text);
+    for (const char* bad : {"dual_energy = on\n", "dual_energy_eta = 0.02\n",
+                            "dual_energy = entropy_v1\ndual_energy_eta = 0\n",
+                            "dual_energy = entropy_v1\ndual_energy_neighbor_eta = -1\n"}) {
+      bool refused = false;
+      try {
+        (void)cosmosim::core::loadFrozenConfigFromString(supported_text + bad, "mhd_dual_bad");
+      } catch (const std::exception&) {
+        refused = true;
+      }
+      CHUI_REQUIRE(refused);
+    }
+    CHUI_REQUIRE(cosmosim::core::loadFrozenConfigFromString(
+                     supported_text + "dual_energy = entropy_v1\ndual_energy_neighbor_eta = 0\n",
+                     "mhd_dual_no_neighbor")
+                     .config.mhd.dual_energy_neighbor_eta == 0.0);
+  }
   const auto off_report = cosmosim::workflows::buildRuntimeCapabilityReport(off.config);
   CHUI_REQUIRE(!off_report.require("mhd_production_dispatch").requested);
   CHUI_REQUIRE(off_report.require("mhd_production_dispatch").runtime_available);

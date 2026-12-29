@@ -435,11 +435,16 @@ void loadMhdGasFromState(const core::SimulationState& state,
                          std::span<const std::uint32_t> dense_row_by_patch_cell,
                          const MhdFaceFluxView& faces,
                          double scale_factor,
-                         MhdGasStateSoa& gas) {
+                         MhdGasStateSoa& gas,
+                         double gamma_adiabatic) {
   requireRowMap(state, geometry, dense_row_by_patch_cell);
   if (!faces.valid() || !(scale_factor > 0.0)) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    adapterContext("mhd_adapter", "invalid face view or scale factor on load"));
+  }
+  if (gas.hasEntropy() && !(gamma_adiabatic > 1.0)) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   adapterContext("mhd_adapter", "the dual-energy lane needs the EOS gamma"));
   }
   const std::size_t cell_count = geometry.cellCount();
   gas.resize(cell_count);
@@ -466,6 +471,9 @@ void loadMhdGasFromState(const core::SimulationState& state,
                      adapterContext("mhd_adapter", "canonical gas row is inadmissible on load"));
     }
     gas.storeGas(cell, conserved);
+    if (gas.hasEntropy()) {
+      gas.entropy()[cell] = mhdEntropyDensityFromThermal(rho, rho * internal, gamma_adiabatic);
+    }
   }
 }
 
@@ -494,6 +502,13 @@ struct PublishedGasRow {
       0.5 * row.rho * (row.vx * row.vx + row.vy * row.vy + row.vz * row.vz) -
       0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / scale_factor;
   return row;
+}
+
+// The thermal energy a dual-energy staging holds in its entropy lane.
+[[nodiscard]] double entropyThermal(const MhdGasStateSoa& gas, std::size_t cell,
+                                    double gamma_adiabatic) noexcept {
+  return gas.entropy()[cell] * std::pow(gas.rho()[cell], gamma_adiabatic - 1.0) /
+      (gamma_adiabatic - 1.0);
 }
 
 }  // namespace
@@ -534,11 +549,15 @@ void validateMhdGasPublication(const core::SimulationState& state,
     const double thermal = conserved.total_energy_density_comoving -
         (rho > 0.0 ? 0.5 * momentum2 / rho : 0.0) -
         0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / scale_factor;
-    bool admissible = rho > 0.0 && thermal > 0.0 && std::isfinite(thermal);
+    bool admissible = rho > 0.0 && std::isfinite(thermal) &&
+        (gas.hasEntropy() ? entropyThermal(gas, cell, gamma_adiabatic) > 0.0 : thermal > 0.0);
     if (admissible) {
       // The published values themselves (the two thermal expressions differ
       // by round-off) must be finite and positive as well.
-      const PublishedGasRow row = publishedGasRow(conserved, b, scale_factor);
+      PublishedGasRow row = publishedGasRow(conserved, b, scale_factor);
+      if (gas.hasEntropy()) {
+        row.thermal = entropyThermal(gas, cell, gamma_adiabatic);
+      }
       const double specific = row.thermal / row.rho;
       admissible = row.thermal > 0.0 && specific > 0.0 && std::isfinite(specific) &&
           std::isfinite((gamma_adiabatic - 1.0) * row.thermal) && std::isfinite(row.vx) &&
@@ -567,8 +586,11 @@ void publishValidatedMhdGas(core::SimulationState& state,
   for (std::size_t cell = 0; cell < dense_row_by_patch_cell.size(); ++cell) {
     const std::uint32_t row = dense_row_by_patch_cell[cell];
     const MhdConservedState conserved = gas.loadGas(cell);
-    const PublishedGasRow published =
+    PublishedGasRow published =
         publishedGasRow(conserved, cellFieldFromView(geometry, faces, cell), scale_factor);
+    if (gas.hasEntropy()) {
+      published.thermal = entropyThermal(gas, cell, gamma_adiabatic);
+    }
     state.gas_cells.density_code[row] = published.rho;
     state.gas_cells.velocity_x_peculiar[row] = published.vx;
     state.gas_cells.velocity_y_peculiar[row] = published.vy;

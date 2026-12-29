@@ -670,7 +670,7 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
   long double t_done = 0.0L;
   const long double t_request = static_cast<long double>(dt_seconds);
   std::uint32_t attempts = 0;
-  double radiative = 0.0, heating = 0.0, chemical = 0.0, floor_injection = 0.0;
+  double radiative = 0.0, heating = 0.0, floor_injection = 0.0;
   double max_error = 0.0;
   std::uint64_t accepted = 0, rejected = 0, floor_count = 0, metal_clamp_count = 0;
 
@@ -736,10 +736,11 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
       x_new[i] = 2.0 * x_half2[i] - x_full[i];
       if (x_new[i] < 0.0) richardson_ok = false;
     }
-    if (!richardson_ok || !(x_new[w_index] > 0.0)) x_new = x_half2;
+    const bool extrapolated = richardson_ok && x_new[w_index] > 0.0;
+    if (!extrapolated) x_new = x_half2;
     for (std::size_t i = 0; i < m; ++i) x_new[i] = std::max(x_new[i], 0.0);
 
-    // Ledger integrals (backward-Euler consistent: rates at the new state).
+    // Ledger integrals (rates at the substep states that build the new state).
     {
       NetworkState n{};
       double t = 0.0;
@@ -760,9 +761,26 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
       if (m_config.backend != ThermochemistryBackend::kAnalyticReference) {
         const CoolingHeatingTerms terms = coolingHeating(input, n, t, !radiation_owns);
         if (terms.metal_table_clamped) ++metal_clamp_count;  // once per accepted substep
-        radiative += h * terms.radiative_cooling;
-        heating += h * terms.heating;
-        chemical += h * terms.chemical_cooling;
+        // Weight the rates like the accepted state: two half steps, or
+        // 2 x (two half steps) - full step when it is extrapolated.
+        const auto add = [&](const Vec& at, double weight) {
+          NetworkState n_at{};
+          double t_at = 0.0;
+          const double u_at = at[w_index] * u_scale;
+          if (network) {
+            for (std::size_t s = 0; s < m_species_count; ++s) n_at[s] = std::max(at[s], 0.0) * n_h;
+            t_at = temperature_of(n_at, u_at);
+          } else {
+            t_at = equilibrium_temperature(u_at, n_at);
+          }
+          const CoolingHeatingTerms rates_at = coolingHeating(input, n_at, t_at, !radiation_owns);
+          radiative += weight * h * rates_at.radiative_cooling;
+          heating += weight * h * rates_at.heating;
+        };
+        const double half_weight = extrapolated ? 1.0 : 0.5;
+        add(x_half, half_weight);
+        add(x_half2, half_weight);
+        if (extrapolated) add(x_full, -1.0);
         // Temperature floor: physical lower bound of the model, applied only
         // after a successful step, ledgered as injected energy.
         if (t < m_config.temperature_floor_k && t > 0.0) {
@@ -847,7 +865,6 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
   ledger.max_error_estimate = std::max(ledger.max_error_estimate, max_error);
   ledger.max_newton_residual = std::max(ledger.max_newton_residual, max_newton_residual);
   (void)t_begin;
-  (void)chemical;
 }
 
 }  // namespace cosmosim::physics

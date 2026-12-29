@@ -6,6 +6,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -166,6 +167,10 @@ struct MhdLevelStepperConfig {
   // Production: advance()/estimateStableTimeStep() refuse to allocate before
   // admitMemory() succeeded.
   bool require_memory_admission = false;
+  // Dual-energy contract v01: thresholds when mhd.dual_energy = entropy_v1,
+  // empty when off. Every bound gas state must then carry the entropy lane
+  // (and must not otherwise), with the same setting on every rank.
+  std::optional<MhdDualEnergyThresholds> dual_energy{};
   // GLOBAL hierarchy epoch written into every exchange payload header and
   // checked by the receiver (MHD_MPI_EPOCH_MISMATCH on disagreement). Pass 04
   // (M03-01): the value MUST be identical on every rank of the hierarchy - a
@@ -312,6 +317,9 @@ struct MhdLevelAdvanceResult {
   std::uint64_t ideal_stage_evaluations_attempted = 0U;
   std::uint64_t ideal_stage_evaluations_accepted = 0U;
   std::uint64_t ghost_prolongation_slope_fallbacks = 0U;
+  // Dual-energy ledger of the accepted attempt, all ranks: each stage's entries
+  // weighted as that stage enters the final state (SSPRK2: 1/2, then 1).
+  MhdDualEnergyLedger dual_energy{};
   double fallback_fraction = 0.0;
   bool fallback_fraction_gate_exceeded = false;
   MhdConservationBudget budget_begin{};
@@ -620,6 +628,12 @@ class MhdLevelStepper {
   };
 
   // ---- Per-local-patch runtime -----------------------------------------
+  // Gas lanes per cell and per boundary-face record: 6, or 7 with rho s.
+  std::size_t m_gas_lanes = MhdGasStateSoa::k_lane_count;
+  // While set, halo cell values carry total energy in the pressure slot.
+  bool m_halo_energy_mode = false;
+  MhdDualEnergyLedger m_attempt_dual_energy{};
+
   struct PatchRuntime {
     MhdLevelPatchBinding binding{};
     MhdPatchBoundary boundary{};
@@ -641,6 +655,12 @@ class MhdLevelStepper {
     // Non-ideal level-resident lanes.
     MhdDoubleArray energy_rate;
     MhdBoundaryFaceEnergyFluxes energy_records{};
+    // Dual energy: rho s follows the same stage combination as the energy,
+    // with rate (gamma - 1) rho^(1 - gamma) J.E (all empty when off).
+    MhdDoubleArray stage0_entropy{};
+    MhdDoubleArray entropy_rate{};
+    MhdDoubleArray yjm2_entropy{};
+    MhdDoubleArray entropy_rate_y0{};
     std::array<MhdDoubleArray, 3> yjm2_faces{};
     MhdDoubleArray yjm2_energy;
     MhdDoubleArray energy_rate_y0;
@@ -777,6 +797,11 @@ class MhdLevelStepper {
   void computeItemValues(const Item& item, double scale_factor, std::span<std::byte> out) const;
   [[nodiscard]] static std::size_t itemElementCount(const Item& item);
   [[nodiscard]] std::size_t itemValueCount(const Item& item) const;
+  // Dual-energy selection on the current gas and face state (no-op when off).
+  void selectDualEnergy(double scale_factor, double ledger_weight);
+  // Largest total energy over each cell and its face neighbours, written into
+  // `patch.increment.totalEnergy()` (free between stages).
+  void neighbourhoodEnergy(std::size_t patch_index, BatchSlot& slot, double scale_factor);
 
   // Batch processing.
   template <class Fn>

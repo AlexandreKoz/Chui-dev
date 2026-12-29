@@ -66,9 +66,12 @@ treepm_update_cadence_steps = 1
 [physics]
 # Cooling is off until a Part 2 backend is chosen (orders B1 and B3): MHD never applies legacy_cooling.
 enable_cooling = false
-enable_star_formation = true
+# Off (owner, 2026-12-28): the deck has no cooling, and with the default threshold every cell spawned
+# 0.1 Msun stars each step, so the run could not finish. Stars with MHD need their own deck.
+enable_star_formation = false
 star_formation_model = legacy_schmidt_threshold
-enable_feedback = true
+# Feedback needs star formation (the config refuses it otherwise).
+enable_feedback = false
 reionization_model = hm12
 
 [output]

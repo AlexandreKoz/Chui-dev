@@ -100,12 +100,18 @@ struct MhdInsertedFacePatch {
 // energy is the single MHD authority
 //   E_c = rho_c e + rho_c |u|^2 / 2 + |B_c|^2 / (2 a),
 // with B_c derived from the authoritative face fluxes at scale factor a.
+// A staging with the dual-energy lane also gets rho s = p rho^(1-gamma) from
+// the same specific internal energy, which stays the one persisted authority;
+// gamma_adiabatic is required then. On publication such a staging gives e from
+// rho s, which every accepted stage keeps equal to the selected thermal energy
+// (E - K - M would lose it to round-off in cold flow).
 void loadMhdGasFromState(const core::SimulationState& state,
                          const MhdPatchGeometry& geometry,
                          std::span<const std::uint32_t> dense_row_by_patch_cell,
                          const MhdFaceFluxView& faces,
                          double scale_factor,
-                         MhdGasStateSoa& gas);
+                         MhdGasStateSoa& gas,
+                         double gamma_adiabatic = 0.0);
 
 // Scatter an accepted MHD patch state back to canonical gas rows. Specific
 // internal energy is recovered as e = (E_c - K_c - |B_c|^2/(2a)) / rho_c with

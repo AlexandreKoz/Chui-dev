@@ -1224,6 +1224,21 @@ if(COSMOSIM_ENABLE_TESTS)
         PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration")
     endforeach()
     # C5: joint ionization solve through production paths on 1, 2 and 4 ranks.
+    add_executable(test_integration_rt_dense_front_mpi tests/integration/test_rt_dense_front_mpi.cpp)
+    target_link_libraries(test_integration_rt_dense_front_mpi PRIVATE cosmosim_all)
+    # Order C11: a black hole lighting dense gas, at the densities and light
+    # speeds that used to abort (n_H in cm^-3, rt_c_fraction, interval in Myr).
+    foreach(chui_front_np IN ITEMS 1 2 4)
+      foreach(chui_front_case IN ITEMS "1000;1;0.1" "10000;0.1;3" "100000;0.01;30")
+        list(GET chui_front_case 0 chui_front_nh)
+        add_test(
+          NAME integration_rt_dense_front_n${chui_front_nh}_mpi_np${chui_front_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_front_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_rt_dense_front_mpi> ${chui_front_case} ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(integration_rt_dense_front_n${chui_front_nh}_mpi_np${chui_front_np}
+          PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration;restart")
+      endforeach()
+    endforeach()
     add_executable(test_integration_rt_ionization_mpi tests/integration/test_rt_ionization_mpi.cpp)
     target_link_libraries(test_integration_rt_ionization_mpi PRIVATE cosmosim_all)
     foreach(chui_ion_np IN ITEMS 1 2 4)
@@ -1235,6 +1250,17 @@ if(COSMOSIM_ENABLE_TESTS)
         set_tests_properties(integration_rt_ionization_${chui_ion_part}_mpi_np${chui_ion_np}
           PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration;restart")
       endforeach()
+    endforeach()
+    # Order C12: a .param.txt run with an AGN spectrum table, on 1 and 2 ranks.
+    add_executable(test_integration_rt_source_tables_run tests/integration/test_rt_source_tables_run.cpp)
+    target_link_libraries(test_integration_rt_source_tables_run PRIVATE cosmosim_all)
+    foreach(chui_src_np IN ITEMS 1 2)
+      add_test(
+        NAME integration_rt_source_tables_run_mpi_np${chui_src_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_src_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_rt_source_tables_run> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_rt_source_tables_run_mpi_np${chui_src_np}
+        PROPERTIES LABELS "extended_physics;rt;rt_bh_agn;mpi;distributed;integration;restart")
     endforeach()
     # Continuation v02 (A03-05/A04-08): collective regrid transaction (NOT RUN).
     add_executable(test_integration_collective_regrid_transaction_mpi
@@ -1414,6 +1440,16 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS})
       set_tests_properties(integration_mhd_level_stepper_mpi_${cosmosim_mhd_mpi_ranks}_rank
         PROPERTIES LABELS "mhd;mpi;integration")
+      foreach(cosmosim_mhd_dual_case IN ITEMS ideal nonideal)
+        add_test(
+          NAME integration_mhd_level_stepper_dual_${cosmosim_mhd_dual_case}_mpi_${cosmosim_mhd_mpi_ranks}_rank
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_mhd_mpi_ranks} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS}
+                  dual-${cosmosim_mhd_dual_case})
+        set_tests_properties(
+          integration_mhd_level_stepper_dual_${cosmosim_mhd_dual_case}_mpi_${cosmosim_mhd_mpi_ranks}_rank
+          PROPERTIES LABELS "mhd;mpi;integration")
+      endforeach()
     endforeach()
     # Pass 11 (M10-01/M10-05): governed + streaming bounded all-to-all
     # (cap, asymmetric headroom, agreed consumer failure, zero-work rank).
@@ -1758,6 +1794,11 @@ if(COSMOSIM_ENABLE_TESTS)
   endif()
 
   # Pass 04 (NOT_RUN): R-UCT face-consistent edge EMF (M03-08).
+  add_executable(test_unit_mhd_dual_energy tests/unit/mhd/test_mhd_dual_energy.cpp)
+  target_link_libraries(test_unit_mhd_dual_energy PRIVATE cosmosim_mhd cosmosim_hydro)
+  add_test(NAME unit_mhd_dual_energy COMMAND test_unit_mhd_dual_energy)
+  set_tests_properties(unit_mhd_dual_energy PROPERTIES LABELS "mhd;unit")
+
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
   target_link_libraries(test_unit_mhd_uct_face_consistency PRIVATE cosmosim_mhd)
   add_test(NAME unit_mhd_uct_face_consistency COMMAND test_unit_mhd_uct_face_consistency)
@@ -1978,7 +2019,8 @@ if(COSMOSIM_ENABLE_TESTS)
   cosmosim_append_test_labels(unit_neutrino_methods_mhd_amr ext_phys mhd integration)
 
   foreach(cosmosim_rt_bh_agn_unit IN ITEMS rt_bh_agn_config source_transaction bh_agn_numerics radiation_core
-                                       rt_photochemistry_runtime rt_bh_agn_pass02 rt_bh_agn_pass03)
+                                       rt_photochemistry_runtime rt_bh_agn_pass02 rt_bh_agn_pass03
+                                       rt_source_tables)
     add_executable(test_unit_${cosmosim_rt_bh_agn_unit} tests/unit/test_${cosmosim_rt_bh_agn_unit}.cpp)
     target_link_libraries(test_unit_${cosmosim_rt_bh_agn_unit} PRIVATE cosmosim_all)
     add_test(NAME unit_${cosmosim_rt_bh_agn_unit} COMMAND test_unit_${cosmosim_rt_bh_agn_unit})

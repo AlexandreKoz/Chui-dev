@@ -117,6 +117,26 @@ class TestLevel {
     }
   }
 
+  // Dual energy: adds rho s = p / rho^(gamma-1) to every initialized patch.
+  void enableEntropy(const GasProfile& gas, double gamma) {
+    for (std::size_t index = 0; index < m_bindings.size(); ++index) {
+      const MhdPatchGeometry& geometry = m_bindings[index].geometry;
+      m_gas[index].resize(geometry.cellCount(), true);
+      for (std::size_t k = 0; k < geometry.nz; ++k) {
+        for (std::size_t j = 0; j < geometry.ny; ++j) {
+          for (std::size_t i = 0; i < geometry.nx; ++i) {
+            const GasPrimitive w = gas({
+                geometry.origin_x_comoving + (static_cast<double>(i) + 0.5) * geometry.dx_comoving,
+                geometry.origin_y_comoving + (static_cast<double>(j) + 0.5) * geometry.dy_comoving,
+                geometry.origin_z_comoving + (static_cast<double>(k) + 0.5) * geometry.dz_comoving});
+            m_gas[index].entropy()[geometry.cellIndex(i, j, k)] =
+                w.pressure * std::pow(w.rho, 1.0 - gamma);
+          }
+        }
+      }
+    }
+  }
+
   // Guaranteed copy elision: MhdLevelStepper is neither copyable nor movable.
   [[nodiscard]] MhdLevelStepper makeStepper(const MhdNumericsPolicy& policy) const {
     return MhdLevelStepper(policy, m_domain, m_bindings);
@@ -164,6 +184,14 @@ class TestLevel {
 };
 
 [[nodiscard]] inline MhdLevelDomain periodicDomain() { return MhdLevelDomain{}; }
+
+[[nodiscard]] inline MhdPatchBoundary periodicPatchBoundary() {
+  MhdPatchBoundary boundary{};
+  boundary.lower = {MhdBoundaryKind::kPeriodic, MhdBoundaryKind::kPeriodic,
+                    MhdBoundaryKind::kPeriodic};
+  boundary.upper = boundary.lower;
+  return boundary;
+}
 
 [[nodiscard]] inline MhdLevelDomain uniformDomain(MhdBoundaryKind kind) {
   MhdLevelDomain domain{};

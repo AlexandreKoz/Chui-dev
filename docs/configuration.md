@@ -856,7 +856,8 @@ Handoff: `docs/repair/chui_part2_thermochemistry_stellar_physics_20261103.md`.
 
 `legacy_cooling` stays the default, but it is a one-line power law with a fixed heating term. A load that would use it
 (`enable_cooling = true`) prints a warning and records it in the provenance warnings. The shipped gas decks select
-`equilibrium_primordial` (cosmological decks with the FG20 TREECOOL table, fetched by
+`equilibrium_primordial` (cosmological decks with `self_shielding_model = rahmati13_like` and the FG20 TREECOOL
+table, fetched by
 `tools/chui_data/fetch_and_convert.sh chui_data`; isolated decks without a UV background). The smoke and test decks and
 `legacy/star_formation_legacy_threshold_v01` keep `legacy_cooling`.
 
@@ -1016,6 +1017,18 @@ reason. Required/refused combinations:
 The run also requires production AMR leaf coverage with explicit patch geometry
 (a single-level tiling is a valid hierarchy); the legacy fixed-Cartesian path is
 refused at the first `kHydroUpdate`. MHD never silently runs as ordinary hydro.
+
+Dual energy (`[mhd]`, `docs/architecture/chui_mhd_dual_energy_contract_v01.md`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `dual_energy` | `off` | `off` or `entropy_v1`. `entropy_v1` advects `rho s` and takes the thermal energy from it where `E - K - M` is unreliable; it adds one lane per cell to the MHD memory plan |
+| `dual_energy_eta` | `1.0e-3` | Use `E - K - M` only if it is at least this fraction of the cell total energy; `(0, 1)` |
+| `dual_energy_neighbor_eta` | `1.0e-3` | ... and at least this fraction of the largest total energy of the cell and its face neighbours; `[0, 1)`, `0` disables the neighbour test |
+
+The thresholds are refused with `dual_energy = off`, and the three keys appear in the normalized configuration only
+when it is on. A checkpoint therefore resumes only with the same mode and thresholds. Runs with `entropy_v1`,
+non-ideal MHD and AMR together are unqualified (order B11).
 
 Fresh-start magnetic seed (`[mhd_io]`, normalized only when `mhd.enabled`):
 

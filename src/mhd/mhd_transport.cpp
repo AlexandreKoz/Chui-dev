@@ -1091,7 +1091,12 @@ void MhdNonIdealRateOperator::computeEmf(MhdNonIdealOperatorKind kind,
                                          double scale_factor,
                                          const MhdNonIdealWorkspace& workspace,
                                          MhdEdgeEmfStorage& emf,
-                                         MhdTransportStageDiagnostics& diagnostics) const {
+                                         MhdTransportStageDiagnostics& diagnostics,
+                                         std::span<double> cell_heating) const {
+  if (!cell_heating.empty() && cell_heating.size() != geometry.cellCount()) {
+    throwInvalid("mhd_nonideal", "heating target does not match the patch");
+  }
+  std::fill(cell_heating.begin(), cell_heating.end(), 0.0);
   if (staggered.tangential_ghost < 2U || staggered.nx != geometry.nx ||
       staggered.ny != geometry.ny || staggered.nz != geometry.nz) {
     throwInvalid("mhd_nonideal", "staggered field cache does not match the patch");
@@ -1226,6 +1231,25 @@ void MhdNonIdealRateOperator::computeEmf(MhdNonIdealOperatorKind kind,
             electric = field_vector[c];
             diagnostics.joule_heating_integral +=
                 edge_weight * electric * current[c] * cell_volume / scale_factor;
+            if (!cell_heating.empty() && edge_weight != 0.0) {
+              for (int qa = -1; qa <= 0; ++qa) {
+                for (int qb = -1; qb <= 0; ++qb) {
+                  const std::ptrdiff_t ca = na + qa;
+                  const std::ptrdiff_t cb = nb + qb;
+                  if (ca < 0 || ca >= n[a] || cb < 0 || cb >= n[b]) {
+                    continue;
+                  }
+                  MhdIndex3 cell{};
+                  cell[a] = ca;
+                  cell[b] = cb;
+                  cell[c] = kc;
+                  cell_heating[geometry.cellIndex(static_cast<std::size_t>(cell[0]),
+                                                  static_cast<std::size_t>(cell[1]),
+                                                  static_cast<std::size_t>(cell[2]))] +=
+                      0.25 * electric * current[c] / scale_factor;
+                }
+              }
+            }
           } else {
             const std::array<double, 3> field_vector = nonIdealElectricField(
                 current, b_edge, 0.0, eta_h, 0.0, k_b_regularization_code);

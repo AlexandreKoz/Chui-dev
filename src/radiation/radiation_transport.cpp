@@ -71,6 +71,34 @@ void transverse(int a, int& u, int& v) noexcept {
       (static_cast<std::uint64_t>(axis) << 1U) | static_cast<std::uint64_t>(side);
 }
 
+// First-order (global Lax-Friedrichs, wave speed c) flux, split by the side
+// that sends it: flux = P(left) - M(right), with P, M = (c U +- A(U)) / 2 and
+// A the M1 physical flux. Both are admissible states for an admissible U, but
+// the subtraction can cancel almost completely (a beam leaving the receiver)
+// and leave only round-off of the sender in E and F independently, far outside
+// the light cone of a much fainter receiver. Put each half back on the cone:
+// it is a property of the sender alone, so both sides of the face see the same.
+[[nodiscard]] std::array<double, 4> firstOrderHalfFlux(const M1State& st, int axis, double c,
+                                                       double direction) noexcept {
+  const auto a = m1PhysicalFlux(st, axis, c);
+  const std::array<double, 4> u{st.energy, st.flux[0], st.flux[1], st.flux[2]};
+  std::array<double, 4> h{};
+  for (int q = 0; q < 4; ++q) h[q] = 0.5 * (c * u[q] + direction * a[q]);
+  if (h[0] <= 0.0) return {};
+  const double norm = std::hypot(h[1], h[2], h[3]);
+  const double limit = c * h[0];
+  if (norm > limit) {
+    for (int q = 1; q < 4; ++q) h[q] *= limit / norm;
+  }
+  return h;
+}
+
+// What a face adds to the cell on each side of it (per unit area over width).
+struct FaceGain {
+  std::array<double, 4> left{};
+  std::array<double, 4> right{};
+};
+
 }  // namespace
 
 RadiationTopology::BucketGrid RadiationTopology::bucketGrid(const core::RadiationMomentSoa& moments) {
@@ -925,7 +953,7 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
     const std::array<double, 4> ul{left.energy, left.flux[0], left.flux[1], left.flux[2]};
     const std::array<double, 4> ur{right.energy, right.flux[0], right.flux[1], right.flux[2]};
     std::array<double, 4> f{};
-    const bool use_hll = !first_order && m_settings.riemann == core::RtRiemannSolverConfig::kHll;
+    const bool use_hll = m_settings.riemann == core::RtRiemannSolverConfig::kHll;
     if (use_hll) {
       const M1WaveSpeeds sl = m1WaveSpeeds(left, a, c);
       const M1WaveSpeeds sr = m1WaveSpeeds(right, a, c);
@@ -947,17 +975,32 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
     }
     return f;
   };
-  // Face flux between signed cells (ia-1, ia) along a.
-  auto faceFlux = [&](std::uint32_t ri, std::uint32_t g, int a, std::int64_t ia, std::uint32_t iu, std::uint32_t iv,
+  // Face between signed cells (ia-1, ia) along a. Second order: one flux,
+  // leaving the left cell and entering the right one. First order: each cell
+  // gains its neighbour's half flux here, and loses c U once per axis (added
+  // after the face loop), so the update is a sum of admissible states and
+  // never a difference of large ones.
+  auto faceGain = [&](std::uint32_t ri, std::uint32_t g, int a, std::int64_t ia, std::uint32_t iu, std::uint32_t iv,
                       int ua, int va) {
-    const M1State lm2 = valueAlong(ri, g, a, ia - 2, iu, iv, ua, va);
     const M1State lm1 = valueAlong(ri, g, a, ia - 1, iu, iv, ua, va);
     const M1State l0 = valueAlong(ri, g, a, ia, iu, iv, ua, va);
+    FaceGain gain;
+    if (first_order) {
+      gain.left = firstOrderHalfFlux(l0, a, c, -1.0);
+      gain.right = firstOrderHalfFlux(lm1, a, c, 1.0);
+      for (int q = 0; q < 4; ++q) {
+        if (!std::isfinite(gain.left[q]) || !std::isfinite(gain.right[q])) finite = false;
+      }
+      return gain;
+    }
+    const M1State lm2 = valueAlong(ri, g, a, ia - 2, iu, iv, ua, va);
     const M1State lp1 = valueAlong(ri, g, a, ia + 1, iu, iv, ua, va);
     M1State left_minus, left_plus, right_minus, right_plus;
     reconstruct(lm2, lm1, l0, left_minus, left_plus);
     reconstruct(lm1, l0, lp1, right_minus, right_plus);
-    return riemann(left_plus, right_minus, a);
+    gain.right = riemann(left_plus, right_minus, a);
+    for (int q = 0; q < 4; ++q) gain.left[q] = -gain.right[q];
+    return gain;
   };
 
   // Pre-pass: fine fluxes on coarse/fine faces, accumulated into the coarse
@@ -996,7 +1039,9 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
                 const std::uint64_t coarse_patch = m_topology.recordAt(coarse_record).patch_id;
                 for (std::uint32_t g = 0; g < m_groups; ++g) {
                   const std::int64_t face = side == 0 ? 0 : static_cast<std::int64_t>(dim(r, a));
-                  const auto f = faceFlux(ri, g, a, face, iu, iv, ua, va);
+                  const FaceGain gain = faceGain(ri, g, a, face, iu, iv, ua, va);
+                  // The coarse cell lies below this face (side 0) or above it.
+                  const auto& f = side == 0 ? gain.left : gain.right;
                   auto& out = outbound.at(static_cast<std::size_t>(owner));
                   putPod(out, coarse_patch);
                   putPod(out, coarse_cell);
@@ -1010,7 +1055,8 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
               if (gs.kind != Kind::kCoarser) continue;
               for (std::uint32_t g = 0; g < m_groups; ++g) {
                 const std::int64_t face = side == 0 ? 0 : static_cast<std::int64_t>(dim(r, a));
-                const auto f = faceFlux(ri, g, a, face, iu, iv, ua, va);
+                const FaceGain gain = faceGain(ri, g, a, face, iu, iv, ua, va);
+                const auto& f = side == 0 ? gain.left : gain.right;
                 const auto key = std::make_pair(faceKey(gs.record, gs.cells[0], a, 1 - side), g);
                 auto& acc = reg[key];
                 for (int q = 0; q < 4; ++q) acc[q] += 0.25 * f[q];
@@ -1085,7 +1131,7 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
         for (std::uint32_t iu = 0; iu < dim(r, ua); ++iu) {
           for (std::uint32_t iv = 0; iv < dim(r, va); ++iv) {
             for (std::int64_t face = 0; face <= static_cast<std::int64_t>(dim(r, a)); ++face) {
-              std::array<double, 4> f{};
+              FaceGain gain;
               const int side = face == 0 ? 0 : 1;
               bool replaced = false;
               if (face == 0 || face == static_cast<std::int64_t>(dim(r, a))) {
@@ -1100,11 +1146,13 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
                     diag.exchange_rejected = true;
                     return false;  // missing register: never silently use the coarse flux
                   }
-                  for (int q = 0; q < 4; ++q) f[q] = it->second[q];
+                  // Only the coarse cell of this record takes it.
+                  (side == 0 ? gain.right : gain.left) = std::array<double, 4>{it->second[0], it->second[1], it->second[2],
+                                                          it->second[3]};
                   replaced = true;
                 }
               }
-              if (!replaced) f = faceFlux(ri, g, a, face, iu, iv, ua, va);
+              if (!replaced) gain = faceGain(ri, g, a, face, iu, iv, ua, va);
               if (face == 0 || face == static_cast<std::int64_t>(dim(r, a))) {
                 const auto& gs = m_topology.ghost(ri, a, side, 0, iu, iv);
                 if (gs.kind == Kind::kOutflow || gs.kind == Kind::kReflecting) {
@@ -1113,26 +1161,41 @@ bool RadiationLevelSolver::transportRate(const RadiationWorkState& st, double in
                   // inv_a f area (the former ledger omitted inv_a).
                   const double area = width(r, ua) * width(r, va) * inv_a;
                   const double sgn = side == 1 ? 1.0 : -1.0;
+                  // Net flux towards +axis.
+                  std::array<double, 4> f = gain.right;
+                  if (first_order) {
+                    for (int q = 0; q < 4; ++q) f[q] -= gain.left[q];
+                  }
                   diag.boundary_energy_outflow_code += sgn * f[0] * area;
                   for (int q = 0; q < 3; ++q) diag.boundary_flux_outflow_code[q] += sgn * f[q + 1] * area;
                 }
               }
-              auto apply = [&](std::int64_t cell_along, double sign) {
+              auto apply = [&](std::int64_t cell_along, const std::array<double, 4>& add) {
                 if (cell_along < 0 || cell_along >= static_cast<std::int64_t>(dim(r, a))) return;
                 std::uint32_t idx[3];
                 idx[a] = static_cast<std::uint32_t>(cell_along);
                 idx[ua] = iu;
                 idx[va] = iv;
                 const std::size_t k = base + cellIndex(r, idx[0], idx[1], idx[2]);
-                rate.e[k] += sign * factor * f[0];
-                rate.gx[k] += sign * factor * f[1];
-                rate.gy[k] += sign * factor * f[2];
-                rate.gz[k] += sign * factor * f[3];
+                rate.e[k] += factor * add[0];
+                rate.gx[k] += factor * add[1];
+                rate.gy[k] += factor * add[2];
+                rate.gz[k] += factor * add[3];
               };
-              apply(face - 1, -1.0);  // flux leaves the left cell
-              apply(face, +1.0);      // and enters the right cell
+              apply(face - 1, gain.left);
+              apply(face, gain.right);
             }
           }
+        }
+      }
+      if (first_order) {
+        // The cell's own two half fluxes per axis add up to c U exactly.
+        const double decay = c * inv_a * (1.0 / width(r, 0) + 1.0 / width(r, 1) + 1.0 / width(r, 2));
+        for (std::uint32_t c0 = 0; c0 < ncell(r); ++c0) {
+          rate.e[base + c0] -= decay * st.e[base + c0];
+          rate.gx[base + c0] -= decay * st.gx[base + c0];
+          rate.gy[base + c0] -= decay * st.gy[base + c0];
+          rate.gz[base + c0] -= decay * st.gz[base + c0];
         }
       }
     }

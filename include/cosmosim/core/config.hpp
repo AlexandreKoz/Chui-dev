@@ -106,6 +106,12 @@ enum class MhdPrecisionConfigMode {
   kFloat64,
 };
 
+// Dual-energy contract v01 (chui_mhd_dual_energy_contract_v01.md).
+enum class MhdDualEnergyConfigMode {
+  kOff,
+  kEntropyV1,
+};
+
 enum class MhdNonIdealIntegrationConfigMode {
   kStrangDhihd,
 };
@@ -196,6 +202,11 @@ struct MhdConfig {
   double fallback_fraction_limit = 1.0e-3;
   double floor_energy_fraction_limit = 1.0e-8;
   bool deterministic = true;
+  // Entropy tracer used where the thermal energy from the total is below
+  // eta E, or eta2 times the largest E of the cell and its face neighbours.
+  MhdDualEnergyConfigMode dual_energy = MhdDualEnergyConfigMode::kOff;
+  double dual_energy_eta = 1.0e-3;
+  double dual_energy_neighbor_eta = 1.0e-3;
 
   struct NonIdeal {
     bool enabled = false;
@@ -1409,6 +1420,7 @@ void writeNormalizedConfigSnapshot(
 [[nodiscard]] std::string mhdTimeIntegratorConfigModeToString(MhdTimeIntegratorConfigMode value);
 [[nodiscard]] std::string mhdDivergencePolicyConfigModeToString(MhdDivergencePolicyConfigMode value);
 [[nodiscard]] std::string mhdPrecisionConfigModeToString(MhdPrecisionConfigMode value);
+[[nodiscard]] std::string mhdDualEnergyConfigModeToString(MhdDualEnergyConfigMode value);
 [[nodiscard]] std::string mhdNonIdealIntegrationConfigModeToString(
     MhdNonIdealIntegrationConfigMode value);
 [[nodiscard]] std::string mhdDiffusionIntegratorConfigModeToString(
