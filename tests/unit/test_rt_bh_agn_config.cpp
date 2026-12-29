@@ -110,7 +110,10 @@ void testRadiationAdmission() {
   const std::string rt = k_base + "physics.rt_enabled = true\n";
   CHUI_REQUIRE(rejects(rt + "physics.rt_transport = vet\nphysics.rt_spectrum_upper_edge_ev = 100\n", "P1"));
   CHUI_REQUIRE(rejects(rt, "54.4"));  // ionizing3 needs an explicit upper edge
-  CHUI_REQUIRE(rejects(rt + "physics.rt_spectrum_upper_edge_ev = 100\n", "FAIL_CLOSED"));  // photoionization
+  // Order C5: photoionization is admitted, with a species-evolving backend and
+  // cooling; not yet together with MHD.
+  const std::string ionizing = rt + "physics.rt_spectrum_upper_edge_ev = 100\n";
+  CHUI_REQUIRE(rejects(ionizing, "species-evolving thermochemistry"));
   const std::string grey = k_base +
       "physics.enable_cooling = false\n"
       "physics.rt_enabled = true\n"

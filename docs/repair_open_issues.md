@@ -1,4 +1,26 @@
-## 2026-12-28 — A13: star-forming equation of state (IN REVIEW; items OPEN)
+## 2026-12-29 — C5: joint H/He chemistry with ionizing radiation (IN REVIEW; items OPEN)
+
+`rt_opacity_model = photoionization` is admitted. Open: MHD with ionizing radiation (C7); no stellar or AGN spectral
+table, so source coupling is wired but not validated, and stellar/AGN sources together with spectrum tables stay
+refused (`RBA-K14` partial); hard X-rays and secondary ionization (C9); no convergence study in `rt_c_fraction` or
+resolution; the ionization-front check runs through `RadiationRuntime`, not from a `.param.txt` source; GPU not run.
+
+Known limitation (third review): a point-source ionization front into dense gas still aborts fail-closed
+(`substep failed after 16 retries`) with 125 pc cells at about `n_H` 1e3 cm^-3 at full c (the default), 1e4 at
+`rt_c_fraction` 0.1 and 1e5 at 0.01. The flux excess over `c_hat E` is already in the state the first-order transport
+step hands to the cell solver (`radiation_transport.cpp`, unchanged here), so retries cannot help. It needs its own
+order. The tolerance must not be loosened.
+
+## 2026-12-29 — register update: PRs #242, #243, #244, #245, #247, #248, #249 and two new orders (items OPEN)
+
+Open items of each pull request, with the order that takes it: `docs/swarm/leftovers.md`. New orders, both without a
+date: **C11**, a bright source into dense gas aborts fail-closed in the first-order transport step; **C12**, no stellar
+or black hole spectral table (`RBA-K14`); the owner chose BPASS for stars and the FG20 quasar spectrum for black holes,
+and the tables must agree with the most advanced literature available. The AMR reflux neighbour check moves to A23. Neutrino zoom runs with `transfer_ratio` or
+`linear_response` are admitted (#248); the CLASS 1% gate is `NOT_RUN` for lack of reference data. No source-complete
+claim is made.
+
+## 2026-12-28 — A13: star-forming equation of state (MERGED; items OPEN)
 
 Physics audit finding 1: the effective temperature now follows Springel & Hernquist (2003) Figure 1 within 0.1 dex at
 `q_EOS = 1` (`unit_effective_multiphase_ism`). Open: the primordial rate set is still gated as unqualified in the
@@ -32,6 +54,16 @@ Full list of open items, with the order that takes each: `docs/swarm/leftovers.m
 - **A18 (#238, PARTIAL).** Fresh `cosmo_cube` and `zoom_in` compositions start with residual free electrons, and C II
   and O I fine-structure cooling includes the CMB. Open: no committed test through the two workflow call sites; ladder
   and element-table C II and O I losses get no CMB term (A16).
+
+## 2026-12-29 — cosmic ray force, first-step gravity limit and memory admission, PRs #234, #239, #241 (MERGED; items OPEN)
+
+- **D3 (#234, PARTIAL).** The false sideways two-moment force next to a zero-field region is fixed. Cosmic rays stay
+  refused at startup.
+- **A20 (#239, PARTIAL).** The first global step of a fresh run obeys the gravity timestep limit, and a plane-wave
+  linear-growth test (1%) guards the gravity force. Open: AMR gas with the limit binding.
+- **A14 (#241, PARTIAL).** Admitted before allocation: the AGN gather receive buffer, the non-MHD AMR donor list (own
+  counted limit), restart-set manifest metadata and the 21 cm collision table. Open rows are in
+  `docs/swarm/leftovers.md`.
 
 ## 2026-12-25 — B3 (MHD-21B): chemistry with MHD on several ranks (IN REVIEW; items OPEN)
 

@@ -284,6 +284,26 @@ NeutrinoSpectralSource::NeutrinoSpectralSource(const core::LambdaCdmBackground& 
               "linear_response with unequal masses needs per-eigenstate d_ncdm[i] and t_ncdm[i] columns "
               "(class_tk); table '" + epoch.path + "' has none");
         }
+        // The columns are matched to ncdm_masses_ev by position and the file
+        // carries no masses. A heavier eigenstate clusters at least as much as
+        // a lighter one, so the opposite means a wrong column order. Summed
+        // over the table so that a single noisy mode cannot decide.
+        std::vector<double> clustering(m_groups.size(), 0.0);
+        for (std::size_t g = 0; g < m_groups.size(); ++g) {
+          for (const double delta : epoch.delta_ncdm_species[m_groups[g].species.front()]) {
+            clustering[g] += std::abs(delta);
+          }
+        }
+        for (std::size_t g = 0; g < m_groups.size(); ++g) {
+          for (std::size_t h = 0; h < m_groups.size(); ++h) {
+            if (masses[m_groups[g].species.front()] > masses[m_groups[h].species.front()] &&
+                clustering[g] < clustering[h]) {
+              throw std::invalid_argument(
+                  "linear_response: table '" + epoch.path + "' has a heavier neutrino eigenstate clustering less "
+                  "than a lighter one; check the column order of d_ncdm[i] against cosmology.ncdm_masses_ev");
+            }
+          }
+        }
       }
     }
   } else {

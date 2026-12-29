@@ -369,12 +369,14 @@ NetworkState ThermochemistrySolver::equilibriumPrimordialState(double temperatur
 }
 
 CoolingHeatingTerms ThermochemistrySolver::coolingHeating(const ThermochemistryCellInput& input,
-                                                          const NetworkState& n, double temperature_k) const {
+                                                          const NetworkState& n, double temperature_k,
+                                                          bool atomic_h_he_terms) const {
   const std::size_t stored = std::max<std::size_t>(m_species_count, k_hybrid_species_count);
-  const RateEnvironment env = environment(input, n, temperature_k);
+  RateEnvironment env = environment(input, n, temperature_k);
+  env.atomic_h_he_terms = atomic_h_he_terms;
   const double n_e = totalElectronDensity(input, n);
   CoolingHeatingTerms terms = cooling::primordial(env, n, stored, n_e);
-  if (!m_config.cosmological) {
+  if (!m_config.cosmological && atomic_h_he_terms) {
     // Compton exchange with the CMB is a cosmological-frame term only.
     const double t_gamma = env.t_cmb0_k * (1.0 + std::max(env.redshift, 0.0));
     const double compton = cooling::comptonCoolingCoefficient(env.redshift, env.t_cmb0_k) *
@@ -511,6 +513,7 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
     return m_config.temperature_floor_k * k_boltzmann_erg_per_k / (gm1 * 1.22 * k_amu_g);
   }();
 
+  const bool radiation_owns = network && m_config.h_he_owned_by_radiation;
   bool rhs_failed = false;
   const auto rhs = [&](const Vec& x, Vec& f) {
     f.fill(0.0);
@@ -530,7 +533,7 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
     } else {
       t = equilibrium_temperature(u, n);
     }
-    const CoolingHeatingTerms terms = coolingHeating(input, n, t);
+    const CoolingHeatingTerms terms = coolingHeating(input, n, t, !radiation_owns);
     double du = terms.net();
     if (!network) du = terms.heating - terms.radiative_cooling - terms.chemical_cooling;
     f[w_index] = du / (rho * u_scale);
@@ -538,6 +541,8 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
       const RateEnvironment env = environment(input, n, t);
       const double ne = totalElectronDensity(input, n);
       for (const ReactionDefinition& reaction : m_manifest->reactions) {
+        // R01-R09: atomic H/He ionization and recombination.
+        if (radiation_owns && reaction.id >= "R01" && reaction.id <= "R09") continue;
         const double r = reaction.rate(env, n, ne);
         if (!std::isfinite(r)) { rhs_failed = true; return; }
         if (r == 0.0) continue;
@@ -753,7 +758,7 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
         ledger.transported_photoionizations[2] += h * input.transported_photo.gamma_heii_s * n[idx(S::kHeII)];
       }
       if (m_config.backend != ThermochemistryBackend::kAnalyticReference) {
-        const CoolingHeatingTerms terms = coolingHeating(input, n, t);
+        const CoolingHeatingTerms terms = coolingHeating(input, n, t, !radiation_owns);
         if (terms.metal_table_clamped) ++metal_clamp_count;  // once per accepted substep
         radiative += h * terms.radiative_cooling;
         heating += h * terms.heating;

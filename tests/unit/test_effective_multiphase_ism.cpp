@@ -195,6 +195,36 @@ void testDefaultModelFollowsSpringelHernquistFigure1() {
   assert(within);
 }
 
+// A14: the table is reserved before it is built and stays reserved while owned.
+void testTableIsAdmitted() {
+  cosmosim::core::PhysicsConfig physics;
+  const auto config = cosmosim::physics::makeEffectiveMultiphaseEosConfig(physics);
+  const auto units = cosmosim::core::makeUnitSystem("kpc", "msun", "km_s");
+  const auto provider = cosmosim::physics::makeEffectiveIsmReferenceCoolingProvider(physics);
+  const std::uint64_t bytes = cosmosim::physics::effectiveMultiphaseEosTableBytes(config.table_bins);
+  assert(bytes >= config.table_bins * sizeof(cosmosim::physics::EffectiveMultiphaseEosEntry));
+  const auto live = [](const cosmosim::core::MemoryGovernor& governor) {
+    const auto snapshot = governor.snapshot();
+    return snapshot.reserved_bytes + snapshot.committed_bytes;
+  };
+  cosmosim::core::MemoryGovernor governor;
+  auto table = cosmosim::physics::makeAdmittedEffectiveMultiphaseEosTable(config, units, provider, &governor);
+  auto second_owner = table;
+  table.reset();
+  assert(live(governor) == bytes);
+  assert(second_owner->entries().size() == config.table_bins);
+  second_owner.reset();
+  assert(live(governor) == 0U);
+  cosmosim::core::MemoryGovernor small{cosmosim::core::MemoryGovernorPolicy{.hard_limit_bytes = bytes - 1U}};
+  bool refused = false;
+  try {
+    (void)cosmosim::physics::makeAdmittedEffectiveMultiphaseEosTable(config, units, provider, &small);
+  } catch (const cosmosim::core::MemoryAdmissionError&) {
+    refused = true;
+  }
+  assert(refused);
+}
+
 }  // namespace
 
 int main() {
@@ -205,5 +235,6 @@ int main() {
   testQeosLimitsAndThresholdContinuity();
   testHydroClosureAndEnergyLedger();
   testClosureSharesReadOnlyTable();
+  testTableIsAdmitted();
   return 0;
 }

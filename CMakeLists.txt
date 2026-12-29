@@ -814,6 +814,7 @@ add_library(cosmosim_workflows STATIC
   src/workflows/migration_balance_runtime.cpp
   src/workflows/output_restart_runtime.cpp
   src/workflows/internal/restart_set_commit.cpp
+  src/workflows/internal/snapshot_identity.cpp
   src/workflows/particle_ghost_runtime.cpp
   src/workflows/reference_runtime_composition.cpp
   src/workflows/restart_verification.cpp
@@ -1221,6 +1222,19 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_rt_distributed_halo_mpi> ${MPIEXEC_POSTFLAGS})
       set_tests_properties(integration_rt_distributed_halo_mpi_np${chui_rt_np}
         PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration")
+    endforeach()
+    # C5: joint ionization solve through production paths on 1, 2 and 4 ranks.
+    add_executable(test_integration_rt_ionization_mpi tests/integration/test_rt_ionization_mpi.cpp)
+    target_link_libraries(test_integration_rt_ionization_mpi PRIVATE cosmosim_all)
+    foreach(chui_ion_np IN ITEMS 1 2 4)
+      foreach(chui_ion_part IN ITEMS workflow front)
+        add_test(
+          NAME integration_rt_ionization_${chui_ion_part}_mpi_np${chui_ion_np}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_ion_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_rt_ionization_mpi> ${chui_ion_part} ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(integration_rt_ionization_${chui_ion_part}_mpi_np${chui_ion_np}
+          PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration;restart")
+      endforeach()
     endforeach()
     # Continuation v02 (A03-05/A04-08): collective regrid transaction (NOT RUN).
     add_executable(test_integration_collective_regrid_transaction_mpi
@@ -1973,6 +1987,10 @@ if(COSMOSIM_ENABLE_TESTS)
     add_test(NAME unit_${cosmosim_ext_phys_unit} COMMAND test_unit_${cosmosim_ext_phys_unit})
     cosmosim_append_test_labels(unit_${cosmosim_ext_phys_unit} ext_phys unit)
   endforeach()
+  # A17: linear-response MHD on a refined grid. Several minutes in a debug build.
+  add_test(NAME unit_neutrino_methods_mhd_amr COMMAND test_unit_neutrino_methods mhd_amr)
+  set_tests_properties(unit_neutrino_methods_mhd_amr PROPERTIES TIMEOUT 1800)
+  cosmosim_append_test_labels(unit_neutrino_methods_mhd_amr ext_phys mhd integration)
 
   foreach(cosmosim_rt_bh_agn_unit IN ITEMS rt_bh_agn_config source_transaction bh_agn_numerics radiation_core
                                        rt_photochemistry_runtime rt_bh_agn_pass02 rt_bh_agn_pass03)

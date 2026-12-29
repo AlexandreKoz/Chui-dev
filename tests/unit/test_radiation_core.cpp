@@ -265,7 +265,7 @@ void testCoupledPhotochemistrySaturation() {
 }
 
 // H/He multigroup competition, reduced light speed, flux and energy ledger:
-// photons == events per stage, atoms and charge conserved, the radiation
+// c/c_hat x photons == events per stage, atoms and charge conserved, the radiation
 // energy removed == photoheating + ionization + representation exactly, the
 // impulse equals dG / c_hat^2 and its kinetic energy is part of the heating.
 void testCoupledPhotochemistryMultigroupLedger() {
@@ -290,6 +290,10 @@ void testCoupledPhotochemistryMultigroupLedger() {
     removed += n_before[i] - n_ph[i];
     removed_erg += (n_before[i] - n_ph[i]) * f.eps(i);
   }
+  // Reduced light speed: matter absorbs c/c_hat photons per photon the
+  // moments lose (RT specification, E_gas + (c/c_hat) E_rad).
+  removed *= k.c_code / k.c_hat_code;
+  removed_erg *= k.c_code / k.c_hat_code;
   const double events = res.events_cm3[0] + res.events_cm3[1] + res.events_cm3[2];
   CHUI_REQUIRE(events > 0.0 && std::abs(removed - events) <= 1.0e-12 * events);
   // The differences below cancel most digits of the stored totals; each bound
@@ -340,9 +344,38 @@ void testCoupledPhotochemistryConvergence() {
   CHUI_REQUIRE(e2 < e1 && e1 / e2 > 1.8 && e1 / e2 < 2.2);
 }
 
+// Optically thick cell with streaming radiation: absorption scales energy and
+// flux by the same small factor, so the output stays on the light cone. Forming
+// the flux by subtraction leaves a round-off error of the input flux instead.
+void testThickCellKeepsFluxInsideLightCone() {
+  PhotoFixture f;
+  r::RadiationCouplingConstants k = f.k;
+  const std::array<double, 3> dir{0.48, -0.6, 0.64};
+  const double sigma = f.def.groups[0].sigma_number_cm2[0];
+  for (double fraction : {1.0, 0.01}) {
+    k.c_hat_code = fraction;
+    for (int step = 0; step <= 8; ++step) {
+      r::PhotochemistryCell cell;
+      cell.absorber_cm3 = {1.0, 0.0, 0.0};
+      cell.density_code = 1.0;
+      std::vector<double> n_ph{1.0e-6, 0.0, 0.0};
+      std::vector<std::array<double, 3>> g(3, {0.0, 0.0, 0.0});
+      for (int i = 0; i < 3; ++i) g[0][i] = k.c_hat_code * n_ph[0] * f.eps(0) * dir[i];
+      // Optical depth of the stage from 1e4 to 1e12.
+      const double alpha = std::pow(10.0, 4.0 + step) / sigma;
+      const r::PhotochemistryResult res = runStage(f, cell, n_ph, g, alpha, k);
+      CHUI_REQUIRE(res.converged);
+      const double energy = n_ph[0] * f.eps(0);
+      CHUI_REQUIRE(energy > 0.0);
+      CHUI_REQUIRE(std::hypot(g[0][0], g[0][1], g[0][2]) <= k.c_hat_code * energy * (1.0 + 1.0e-12));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
+  testThickCellKeepsFluxInsideLightCone();
   testCoupledPhotochemistryCounterexample();
   testCoupledPhotochemistrySaturation();
   testCoupledPhotochemistryMultigroupLedger();

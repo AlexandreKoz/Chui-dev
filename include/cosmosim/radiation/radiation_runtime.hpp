@@ -35,6 +35,7 @@
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/physics/rt_bh_agn_frame.hpp"
+#include "cosmosim/physics/radiation_background.hpp"
 #include "cosmosim/radiation/radiation_matter_coupling.hpp"
 #include "cosmosim/radiation/radiation_spectrum.hpp"
 #include "cosmosim/radiation/radiation_transport.hpp"
@@ -107,6 +108,10 @@ struct RadiationIntervalInputs {
   std::uint64_t interval_index = 0U;
   physics::ProperFrameContext frame_end{};
   std::vector<RadiationSourceDeposit> sources;
+  // Joint mode: UV background at this interval (zero: none) and whether it is
+  // self-shielded. The transported groups must not contain it.
+  physics::UvBackgroundRates background{};
+  bool background_self_shielding = false;
 };
 
 struct RadiationIntervalReport {
@@ -136,6 +141,8 @@ struct RadiationIntervalReport {
   // numbers of photons/atoms), independent of AMR cell size and of a.
   double photo_events_count = 0.0;          // GROSS photo-ionizations of the accepted path
   double photo_recombinations_count = 0.0;  // gross recombinations (joint mode only)
+  double photo_background_ionizations_count = 0.0;  // by the UV background (joint mode)
+  double photo_background_energy_erg = 0.0;         // its heating plus ionization energy
   double photo_net_ionizations_count = 0.0; // from the committed composition deltas
   double photo_species_residual = 0.0;      // |net - (events - recombinations)| / (events + recombinations); 0 with no events
   double photo_recombination_emission_erg = 0.0;  // leaves the gas (case B in joint mode)
@@ -188,6 +195,7 @@ struct RadiationIntervalReport {
   double global_photo_recombinations_count = 0.0;
   double global_photo_net_ionizations_count = 0.0;
   double global_photo_collisional_ionizations_count = 0.0;
+  double global_photo_background_ionizations_count = 0.0;
   static constexpr double k_momentum_invariant_gate = 1.0e-9;
 };
 
@@ -281,6 +289,8 @@ class RadiationRuntime {
   // Terminates on a candidate that is not ready or not current.
   static void publishInterval(core::SimulationState& state, RadiationIntervalCandidate& candidate) noexcept;
   void setMemoryGovernor(core::MemoryGovernor* governor) noexcept { m_settings.governor = governor; }
+  // Joint mode: T_CMB(z=0) for Compton exchange, 0 in non-cosmological runs.
+  void setComptonCmbTemperature(double t_cmb0_k) noexcept { m_settings.compton_t_cmb0_k = t_cmb0_k; }
 
  private:
   RadiationRuntimeSettings m_settings;
