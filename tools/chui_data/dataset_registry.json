@@ -646,6 +646,138 @@
         "Verner 1996 fits truncated at their E_max = 50 keV"
       ],
       "blocked_reason": "scientific qualification pending; redistribution unconfirmed (not tracked by Git)"
+    },
+    {
+      "id": "RT_bpass_v221_bin_chab100_luminosity",
+      "subsystem": "RT",
+      "file": "bpass_v2.2.1_bin_chab100_chui_ssp_group_luminosity_v1.txt",
+      "sha256": "ab92321809bc31938d9e4991cb4fe10e31105862d8498097ba3e29ed1cabc7cd",
+      "bytes": 109291,
+      "schema": "chui_ssp_group_luminosity_v1",
+      "config": {
+        "physics.rt_stellar_luminosity_table_path": "<data_dir>/bpass_v2.2.1_bin_chab100_chui_ssp_group_luminosity_v1.txt",
+        "physics.rt_stellar_luminosity_table_sha256": "ab92321809bc31938d9e4991cb4fe10e31105862d8498097ba3e29ed1cabc7cd"
+      },
+      "upstream": [
+        {
+          "url": "https://zenodo.org/records/6338460/files/SSP_Spectra_BPASSv2.2.1_bin-imf_chab100.hdf5?download=1",
+          "sha256": "f2074c363e46b9ada87f1c59cc2fab20bbd65dc873a66cfbd16c520cc4a2a76c"
+        }
+      ],
+      "converter": "tools/chui_data/convert_bpass_ssp.py (chui_bpass_ssp_converter_v1)",
+      "citations": [
+        "Eldridge, Stanway et al. 2017 PASA 34 e058",
+        "Stanway & Eldridge 2018 MNRAS 479 75"
+      ],
+      "licensing": {
+        "redistribution_status": "unresolved",
+        "evidence": [
+          {
+            "class": "publicly_available_scientific_data",
+            "subject": "BPASS v2.2.1 SSP spectra",
+            "basis": "published with the cited papers; the Zenodo record 6338460 (a repackaging by A. Benson, not the BPASS team) states CC BY 4.0"
+          },
+          {
+            "class": "unresolved_redistribution_permission",
+            "subject": "the CHUI-derived table",
+            "basis": "a web search result reports the BPASS team's own terms as CC BY-NC 4.0, which conflicts with the repackaging's CC BY 4.0; the BPASS site could not be opened to check"
+          }
+        ]
+      },
+      "distribution": {
+        "git_tracked": false,
+        "in_source_distributions": false,
+        "local_directory": "chui_data/",
+        "acquisition": {
+          "command": "python3 tools/chui_data/chui_data.py fetch chui_data",
+          "regeneration": "byte_identical_verified",
+          "verified_on": "2026-12-29",
+          "evidence": "the BPASS step of fetch_and_convert.sh run into an empty directory reproduced the registered hash"
+        }
+      },
+      "facts": {
+        "bytes_present": true,
+        "schema_checked": true,
+        "provenance_recorded": true,
+        "source_independently_cross_checked": true,
+        "license_to_redistribute_confirmed": false,
+        "loader_connected": true,
+        "supported_by_configuration": true,
+        "scientifically_qualified": false,
+        "production_enabled": false
+      },
+      "evidence": "Band integration cross-checked against BPASS's own ionizing-bin-imf135_300 files (ages up to 30 Myr): within 0.011 dex at Z = 0.002 and 0.020, 0.051 dex at Z = 1e-5.",
+      "limitations": [
+        "ages 0 to 1 Myr use the 1 Myr values",
+        "Z above 0.04 is refused; Z below 1e-5 uses 1e-5 at run time",
+        "one spectral shape (Z = 0.002, 300 Myr steady star formation) for the within-group constants"
+      ]
+    },
+    {
+      "id": "RT_bpass_v221_bin_chab100_sed",
+      "subsystem": "RT",
+      "file": "bpass_v2.2.1_bin_chab100_z002_csf300myr_chui_ssp_sed_table_v1.txt",
+      "sha256": "42f1c2d13c88e2b82d5ecc08b927200dd00a662acad2e4dd9240c66972d6353d",
+      "bytes": 38690,
+      "schema": "chui_ssp_sed_table_v1",
+      "config": {
+        "physics.rt_stellar_sed_table_path": "<data_dir>/bpass_v2.2.1_bin_chab100_z002_csf300myr_chui_ssp_sed_table_v1.txt",
+        "physics.rt_stellar_sed_table_sha256": "42f1c2d13c88e2b82d5ecc08b927200dd00a662acad2e4dd9240c66972d6353d"
+      },
+      "upstream": [
+        {
+          "url": "https://zenodo.org/records/6338460/files/SSP_Spectra_BPASSv2.2.1_bin-imf_chab100.hdf5?download=1",
+          "sha256": "f2074c363e46b9ada87f1c59cc2fab20bbd65dc873a66cfbd16c520cc4a2a76c"
+        }
+      ],
+      "converter": "tools/chui_data/convert_bpass_ssp.py (chui_bpass_ssp_converter_v1)",
+      "citations": [
+        "Eldridge, Stanway et al. 2017 PASA 34 e058",
+        "Stanway & Eldridge 2018 MNRAS 479 75"
+      ],
+      "licensing": {
+        "redistribution_status": "unresolved",
+        "evidence": [
+          {
+            "class": "publicly_available_scientific_data",
+            "subject": "BPASS v2.2.1 SSP spectra",
+            "basis": "published with the cited papers; the Zenodo record 6338460 (a repackaging by A. Benson, not the BPASS team) states CC BY 4.0"
+          },
+          {
+            "class": "unresolved_redistribution_permission",
+            "subject": "the CHUI-derived table",
+            "basis": "a web search result reports the BPASS team's own terms as CC BY-NC 4.0, which conflicts with the repackaging's CC BY 4.0; the BPASS site could not be opened to check"
+          }
+        ]
+      },
+      "distribution": {
+        "git_tracked": false,
+        "in_source_distributions": false,
+        "local_directory": "chui_data/",
+        "acquisition": {
+          "command": "python3 tools/chui_data/chui_data.py fetch chui_data",
+          "regeneration": "byte_identical_verified",
+          "verified_on": "2026-12-29",
+          "evidence": "the BPASS step of fetch_and_convert.sh run into an empty directory reproduced the registered hash"
+        }
+      },
+      "facts": {
+        "bytes_present": true,
+        "schema_checked": true,
+        "provenance_recorded": true,
+        "source_independently_cross_checked": true,
+        "license_to_redistribute_confirmed": false,
+        "loader_connected": true,
+        "supported_by_configuration": true,
+        "scientifically_qualified": false,
+        "production_enabled": false
+      },
+      "evidence": "Band integration cross-checked against BPASS's own ionizing-bin-imf135_300 files (ages up to 30 Myr): within 0.011 dex at Z = 0.002 and 0.020, 0.051 dex at Z = 1e-5.",
+      "limitations": [
+        "ages 0 to 1 Myr use the 1 Myr values",
+        "Z above 0.04 is refused; Z below 1e-5 uses 1e-5 at run time",
+        "one spectral shape (Z = 0.002, 300 Myr steady star formation) for the within-group constants"
+      ]
     }
   ]
 }

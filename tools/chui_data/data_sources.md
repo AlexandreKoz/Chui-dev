@@ -367,3 +367,19 @@ series:
 The CLOUDY 07.02 licence text (`license.txt`, sha256 `3124faa1…d4dd`, zlib
 style) and the pyathena `LICENSE.md` (MIT, sha256 `33c607d3…b8ce`) are now
 pinned by the workflow as licence evidence, next to the NuPyCEE `LICENSE`.
+
+## Stellar RT source tables (order C12, 2026-12-29)
+
+Source: BPASS v2.2.1, binaries, `imf_chab100`, from
+`SSP_Spectra_BPASSv2.2.1_bin-imf_chab100.hdf5` (zenodo.org/records/6338460,
+sha256 `f2074c36…a76c`). Converter: `convert_bpass_ssp.py`.
+
+Owner settings (2026-12-29): ages 0 to 1 Myr use the 1 Myr values; top group
+edge 100 eV; one spectral shape at Z = 0.002 after 300 Myr of steady star
+formation. The runtime evaluates stars with Z < 1e-5 at 1e-5 and counts them.
+
+Check against BPASS's own ionizing-photon files (`ionizing-bin-imf135_300`,
+from the BPASS v2.2.1 starter kit, zenodo.org/records/7340797), using the same
+band integration on the `imf135_300` spectra, ages up to 30 Myr: largest
+difference 0.011 dex at Z = 0.002 and 0.020, and 0.051 dex at Z = 1e-5. The
+`chab100` table itself has no published counterpart available here.

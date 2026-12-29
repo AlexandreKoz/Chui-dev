@@ -52,6 +52,13 @@ SB=$RAW/pyathena/data/sb99/Z014_M1E6_GenevaV00_logdt_10Gyr
 echo "24aaa7b2f8bfca859a40cc11de7296c7fc5b34663b5d26c673c0be41a7e0397f  $SB/Z014_M1E6_GenevaV00_logdt_10Gyr.power1" | sha256sum -c --quiet -
 echo "33f661447dcf788e82e5cd4b700d073ecd615452580928877c1eb87b66bac854  $SB/Z014_M1E6_GenevaV00_logdt_10Gyr.input1" | sha256sum -c --quiet -
 
+# Order C12: BPASS v2.2.1 binary SSP spectra (stellar RT source tables). The
+# Zenodo record is a third-party HDF5 repackaging of the BPASS release.
+fetch "https://zenodo.org/records/6338460/files/SSP_Spectra_BPASSv2.2.1_bin-imf_chab100.hdf5?download=1" \
+  SSP_Spectra_BPASSv2.2.1_bin-imf_chab100.hdf5 f2074c363e46b9ada87f1c59cc2fab20bbd65dc873a66cfbd16c520cc4a2a76c
+python3 -I "$HERE/convert_bpass_ssp.py" --input "$RAW/SSP_Spectra_BPASSv2.2.1_bin-imf_chab100.hdf5" \
+  --luminosity-output "$OUT/bpass_v2.2.1_bin_chab100_chui_ssp_group_luminosity_v1.txt" \
+  --sed-output "$OUT/bpass_v2.2.1_bin_chab100_z002_csf300myr_chui_ssp_sed_table_v1.txt"
 # D1 yields
 python3 -I "$HERE/convert_nugrid_yields.py" \
   --massive "$RAW/agb_and_massive_stars_nugrid_MESAonly_fryer12delay.txt" --ia "$RAW/sn1a_i99_W7.txt" \
