@@ -29,6 +29,10 @@ These rules come first. Where an older part of this plan differs, they win.
     allocation, no requirement is source complete (owner, 29 December 2026). Order `orders/a24.md` is in design.
 11. **Restart is checked through `chui`.** The closing lane adds a small resume option to the `chui` command, with its
     test, and every restart condition is checked through it (owner, 29 December 2026).
+12. **Convergence studies are not run for now.** The owner wrote on 29 December 2026: "dont need to perform the
+    convergence tests worry more about code ok". They are validation (the `Validated` column, `no` everywhere) and stay
+    listed as still to do. No source-complete condition changes. A requirement that is itself a convergence result, such
+    as an MHD gate, stays open until it is run.
 
 ## Goal and scope
 
