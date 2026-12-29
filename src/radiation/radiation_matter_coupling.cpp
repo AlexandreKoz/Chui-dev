@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "cosmosim/physics/chemical_network.hpp"
+#include "cosmosim/physics/radiation_background.hpp"
 #include "cosmosim/radiation/radiation_closure.hpp"
 
 namespace cosmosim::radiation {
@@ -267,6 +268,14 @@ struct JointSystem {
   double n_particles_fixed = 0.0;  // particles other than electrons
   double relative_tolerance = 0.0;
   ReactionTerms reactions;
+  std::array<double, 3> background_gamma_s{};
+  bool background_self_shielding = false;
+
+  // Self-shielding factor of the UV background at temperature t.
+  [[nodiscard]] double backgroundShield(double t) const {
+    if (!background_self_shielding || !(background_gamma_s[0] > 0.0)) return 1.0;
+    return physics::rahmati2013ShieldingFactor(reactions.n_h, t, background_gamma_s[0]);
+  }
 
   // T and the rates use the electrons of x, or *held_ne when it is given (used
   // only while the electron density is being bracketed).
@@ -280,8 +289,9 @@ struct JointSystem {
     const double h = reactions.h_s;
     std::array<double, 3> ion{};   // out of HI, HeI, HeII
     std::array<double, 3> rec{};   // into HI, HeI, HeII, per parent ion
+    const double shield = backgroundShield(out.temperature_k);
     for (std::size_t a = 0; a < 3; ++a) {
-      ion[a] = gamma[a] + h * reactions.collisional[a] * ne;
+      ion[a] = gamma[a] + h * reactions.collisional[a] * ne + h * shield * background_gamma_s[a];
       rec[a] = h * reactions.recombination[a] * ne;
     }
     const double n_h = reactions.n_h;
@@ -299,14 +309,18 @@ struct JointSystem {
     out.residual[0] = x[0] * (1.0 + ion[0]) - b[0] - rec[0] * hii;
     out.residual[1] = x[1] * (1.0 + ion[1]) - b[1] - rec[1] * x[2];
     out.residual[2] = x[2] * (1.0 + ion[2] + rec[1]) - b[2] - ion[1] * x[1] - rec[2] * heiii;
-    // The tolerance is relative to the absorbers. In a stiff cell the terms of
-    // an equation are many orders larger than the absorbers and their double
-    // precision round-off exceeds that; the limit is never below it.
+    // The tolerance is relative to the smaller of the populations an equation
+    // connects (and never above the absorbers'): a change that is small next
+    // to the neutrals can be all of a trace ionization, which collisions then
+    // multiply over many substeps. In a stiff cell the terms of an equation are
+    // many orders larger and their double precision round-off exceeds that; the
+    // limit is never below it.
     constexpr double round_off = 64.0 * std::numeric_limits<double>::epsilon();
-    const double target = relative_tolerance * (b[0] + b[1] + b[2]);
-    out.limit[0] = std::max(target, round_off * (b[0] + x[0] * (1.0 + ion[0]) + rec[0] * n_h));
-    out.limit[1] = std::max(target, round_off * (b[1] + x[1] * (1.0 + ion[1]) + rec[1] * n_he));
-    out.limit[2] = std::max(target, round_off * (b[2] + x[2] * (1.0 + ion[2] + rec[1]) + ion[1] * x[1] +
+    const double absorbers = b[0] + b[1] + b[2];
+    auto target = [&](double p, double q) { return relative_tolerance * std::min({p, q, absorbers}); };
+    out.limit[0] = std::max(target(x[0], hii), round_off * (b[0] + x[0] * (1.0 + ion[0]) + rec[0] * n_h));
+    out.limit[1] = std::max(target(x[1], x[2]), round_off * (b[1] + x[1] * (1.0 + ion[1]) + rec[1] * n_he));
+    out.limit[2] = std::max(target(x[2], x[1] + heiii), round_off * (b[2] + x[2] * (1.0 + ion[2] + rec[1]) + ion[1] * x[1] +
                                                  rec[2] * n_he));
     return std::isfinite(out.fixed[0] + out.fixed[1] + out.fixed[2]) &&
         std::isfinite(out.residual[0] + out.residual[1] + out.residual[2]);
@@ -462,14 +476,20 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     throw std::invalid_argument("solvePhotochemistryImplicit: invalid stage constants");
   }
   std::span<double> n_rhs = scratch.subspan(0, ng);
-  std::span<double> removed = scratch.subspan(ng, ng);
+  std::span<double> kept = scratch.subspan(ng, ng);
+  const double matter_per_moment = k.c_code / k.c_hat_code;
   for (std::size_t g = 0; g < ng; ++g) {
     const double eps_erg = sp.groups[g].mean_photon_energy_ev * k_ev_erg;
     if (!(eps_erg > 0.0) || !(e_rad[g] >= 0.0) || !std::isfinite(e_rad[g])) {
       throw std::invalid_argument("solvePhotochemistryImplicit: invalid group energy or mean photon energy");
     }
-    n_rhs[g] = e_rad[g] * k.energy_density_cgs_per_code / eps_erg;
-    removed[g] = 0.0;
+    // Reduced light speed (spec: matter receives c G^0 while the radiation
+    // moments evolve with c_hat, invariant E_gas + (c/c_hat) E_rad). Sources
+    // credit (c_hat/c) of the emission, so each photon removed from a moment
+    // stands for c/c_hat photons absorbed by matter. The solve works in
+    // matter photons; the moments are converted back on exit.
+    n_rhs[g] = matter_per_moment * e_rad[g] * k.energy_density_cgs_per_code / eps_erg;
+    kept[g] = n_rhs[g];
   }
   const std::array<double, 3> b = cell.absorber_cm3;
   for (double v : b) {
@@ -556,6 +576,9 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     double pressure_work = 0.0;
     double cooling = 0.0;
     double collisional_energy = 0.0;
+    std::array<double, 3> background{};
+    double background_heat = 0.0;
+    double background_energy = 0.0;
   };
   const double rho = cell.density_code;
   const double ch2 = k.c_hat_code * k.c_hat_code;
@@ -585,7 +608,18 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
       const double heiii_old = std::max(reactions.n_he - b[1] - b[2], 0.0);
       const double heiii = std::max(reactions.n_he - x[1] - x[2], 0.0);
       // Recombinations minus collisional ionizations of each stage.
-      const std::array<double, 3> net{x[0] - b[0] + sink[0], x[1] - b[1] + sink[1], heiii_old - heiii + sink[2]};
+      // Ionizations by the UV background (external photons) are fixed by x.
+      const double shield = cell.background_self_shielding && cell.background_gamma_s[0] > 0.0
+          ? physics::rahmati2013ShieldingFactor(reactions.n_h, temperature_k, cell.background_gamma_s[0])
+          : 1.0;
+      for (std::size_t a = 0; a < 3; ++a) {
+        ex.background[a] = reactions.h_s * shield * cell.background_gamma_s[a] * x[a];
+        ex.background_heat += reactions.h_s * shield * cell.background_heat_erg_s[a] * x[a];
+        ex.background_energy += ex.background[a] * k_absorber_threshold_ev[a] * k_ev_erg;
+      }
+      const std::array<double, 3> net{x[0] - b[0] + sink[0] + ex.background[0],
+                                      x[1] - b[1] + sink[1] + ex.background[1],
+                                      heiii_old - heiii + sink[2] + ex.background[2]};
       for (std::size_t a = 0; a < 3; ++a) {
         ex.recombinations[a] = net[a] >= 0.0 ? coll[a] + net[a] : rec[a];
         ex.collisions[a] = net[a] >= 0.0 ? coll[a] : rec[a] - net[a];
@@ -598,10 +632,15 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
       const double n_new = n_rhs[g] / (1.0 + tau);
       const double eps_ev = sp.groups[g].mean_photon_energy_ev;
       double removed_g = 0.0;
+      // Photons that stay, formed without subtracting from n_rhs: in an
+      // optically thick cell n_rhs - removed loses all precision and leaves
+      // |F| > c E, because the flux is scaled by the surviving fraction.
+      double kept_g = n_new;
       for (std::size_t a = 0; a < 3; ++a) {
         const double ev = cap[a] * coeff * sp.groups[g].sigma_number_cm2[a] * x[a] * n_new;
         if (!(ev > 0.0)) continue;
         removed_g += ev;
+        kept_g += (1.0 - cap[a]) * coeff * sp.groups[g].sigma_number_cm2[a] * x[a] * n_new;
         ex.events[a] += ev;
         const double e_abs_ev = sp.groups[g].absorbed_energy_per_ionization_ev[a];
         ex.ionization += ev * k_absorber_threshold_ev[a] * k_ev_erg;
@@ -609,8 +648,8 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
         ex.representation += ev * (eps_ev - std::max(e_abs_ev, k_absorber_threshold_ev[a])) * k_ev_erg;
       }
       // removed_g <= n_rhs tau/(1+tau) < n_rhs: never more photons than present.
-      removed[g] = removed_g;
-      const double keep = n_rhs[g] > 0.0 ? (n_rhs[g] - removed_g) / n_rhs[g] : 1.0;
+      kept[g] = removed_g > 0.0 ? std::min(kept_g, n_rhs[g]) : n_rhs[g];
+      const double keep = n_rhs[g] > 0.0 ? kept[g] / n_rhs[g] : 1.0;
       for (int i = 0; i < 3; ++i) ex.momentum[i] += g_rad[g][i] * (1.0 - keep) / ch2;
       ex.photons += removed_g;
     }
@@ -655,7 +694,8 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     // bracket is grown from e^rhs, so the root nearest the start is taken.
     const double e_rhs = cell.thermal_energy_erg_cm3;
     JointSystem joint{sp, n_rhs, b, coeff, 0.0,
-                      reactions.n_h + reactions.n_he + cell.other_particles_cm3, k.relative_tolerance, reactions};
+                      reactions.n_h + reactions.n_he + cell.other_particles_cm3, k.relative_tolerance, reactions,
+                      cell.background_gamma_s, cell.background_self_shielding};
     auto evaluate = [&](double e, double& g) -> bool {
       joint.thermal_energy_erg_cm3 = e;
       JointEvaluation state;
@@ -665,7 +705,8 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
       if (!solved) return false;
       ex = exchangeAt(state.temperature_k);
       cell.temperature_k = state.temperature_k;
-      g = e - e_rhs - (ex.photoheating - ex.pressure_work - ex.collisional_energy - ex.cooling);
+      g = e - e_rhs -
+          (ex.photoheating + ex.background_heat - ex.pressure_work - ex.collisional_energy - ex.cooling);
       return std::isfinite(g);
     };
     auto closeEnough = [&](double e, double g) { return std::abs(g) <= 1.0e-10 * std::max(e, e_rhs); };
@@ -718,16 +759,18 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
       if (!done) return out;
     }
     cell.thermal_energy_erg_cm3 =
-        e_rhs + ex.photoheating - ex.pressure_work - ex.collisional_energy - ex.cooling;
+        e_rhs + ex.photoheating + ex.background_heat - ex.pressure_work - ex.collisional_energy - ex.cooling;
     if (!(cell.thermal_energy_erg_cm3 > 0.0)) return out;
   }
   out.residual = res;
 
   out.events_cm3 = ex.events;
   out.collisions_cm3 = ex.collisions;
-  out.photons_absorbed_cm3 = ex.photons;
+  out.photons_absorbed_cm3 = ex.photons / matter_per_moment;  // moment photons
   out.photoheating_erg_cm3 = ex.photoheating;
-  out.ionization_energy_erg_cm3 = ex.ionization + ex.collisional_energy;
+  out.ionization_energy_erg_cm3 = ex.ionization + ex.collisional_energy + ex.background_energy;
+  out.background_cm3 = ex.background;
+  out.background_heating_erg_cm3 = ex.background_heat;
   out.representation_energy_erg_cm3 = ex.representation;
   out.transported_ionization_energy_erg_cm3 = ex.ionization;
   out.collisional_energy_erg_cm3 = ex.collisional_energy;
@@ -737,9 +780,11 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
   }
   for (std::size_t g = 0; g < ng; ++g) {
     const double eps_ev = sp.groups[g].mean_photon_energy_ev;
-    const double keep = n_rhs[g] > 0.0 ? (n_rhs[g] - removed[g]) / n_rhs[g] : 1.0;
-    e_rad[g] = (n_rhs[g] - removed[g]) * eps_ev * k_ev_erg / k.energy_density_cgs_per_code;
-    for (int i = 0; i < 3; ++i) g_rad[g][i] -= g_rad[g][i] * (1.0 - keep);
+    const double keep = n_rhs[g] > 0.0 ? kept[g] / n_rhs[g] : 1.0;
+    e_rad[g] = kept[g] / matter_per_moment * eps_ev * k_ev_erg / k.energy_density_cgs_per_code;
+    // Scaled, not reduced by subtraction: in a thick cell keep is tiny and the
+    // round-off of the input flux would leave it outside the light cone.
+    for (int i = 0; i < 3; ++i) g_rad[g][i] *= keep;
   }
   out.gas_momentum_change = ex.momentum;
   const std::array<double, 3> recomb = ex.recombinations;

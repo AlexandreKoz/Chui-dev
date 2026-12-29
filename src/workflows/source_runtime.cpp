@@ -1241,8 +1241,15 @@ class SourceRuntimeImpl final : public SourceRuntime {
       if (config.physics.sgs_turbulence_model != core::SgsTurbulenceModelConfig::kNone) {
         m_source_stage_config.sgs = physics::makeSgsConfig(config.physics);
       }
+      const physics::ThermochemistryOperatorConfig thermochemistry =
+          physics::makeThermochemistryOperatorConfig(config, units, m_baryonic_data);
+      if (m_rt_bh_agn != nullptr) {
+        m_rt_bh_agn->setJointChemistryEnvironment(
+            m_baryonic_data.uv_background, thermochemistry.solver.self_shielding,
+            thermochemistry.solver.cosmological ? thermochemistry.solver.t_cmb0_k : 0.0);
+      }
       m_thermochemistry = std::make_unique<physics::ThermochemistryOperator>(
-          physics::makeThermochemistryOperatorConfig(config, units, m_baryonic_data),
+          thermochemistry,
           physics::CompositionLayout::make(physics::compositionLayoutRequestFromConfig(config.physics)));
       // Pass 04 v03 (A05-01): reaction partition. Transport-driven
       // photoionization/photoheating is applied ONCE, by the coupled RT

@@ -1,7 +1,5 @@
 #pragma once
 
-#include <string_view>
-
 #include "cosmosim/workflows/output_restart_runtime.hpp"
 
 namespace cosmosim::core {
@@ -24,10 +22,6 @@ struct DistributedExecutionTopology;
 class MpiContext;
 }
 
-namespace cosmosim::core {
-class MemoryGovernor;
-}
-
 namespace cosmosim::workflows::internal {
 
 void validateRestartResumeTopologyOrThrow(
@@ -35,15 +29,6 @@ void validateRestartResumeTopologyOrThrow(
     const core::SimulationConfig& config,
     const core::FrozenConfig& frozen_config,
     const parallel::MpiContext& mpi_context);
-
-// Gas cell IDs and the IDs of every other particle are written as one
-// ParticleIDs set. Refuses on every rank if one repeats anywhere in the run
-// (gas particle rows mirror their cell and are not counted twice). Collective.
-void requireUniqueSnapshotParticleIds(
-    const core::SimulationState& state,
-    const parallel::MpiContext& mpi_context,
-    core::MemoryGovernor* memory_governor,
-    std::string_view context);
 
 // The production output path of one boundary (science snapshot and/or restart
 // checkpoint), callable by integration tests without a stage view. Collective.

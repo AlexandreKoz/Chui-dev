@@ -114,7 +114,10 @@ N04 below for what is not implemented yet). No model substitutes another.
 enters only H(a)). Deposited density is cold matter only (Ω_cb particles). The Gaussian split filters the
 cold source only: the short-range tree carries no neutrino force, so the neutrino term is applied
 unfiltered on the mesh. Neutrino power above the mesh Nyquist wavenumber is omitted
-(`shortRangeOmissionBound`). Zoom runs with neutrinos are refused. Observation of the cold amplitude is a
+(`shortRangeOmissionBound`). Zoom runs (order A17, owner's choice 2026-12-29) take the neutrino term from the
+global periodic mesh only, sourced by all cold matter: both halves of the focused correction (the periodic
+high-resolution part that is subtracted and the isolated one that replaces it) solve the cold matter without the
+hook. The neutrino force in the zoom region therefore has the resolution of the global mesh. Observation of the cold amplitude is a
 deterministic serial storage-order pass (`forEachLogicalSpectralModeSerial`), Hermitian multiplicity 1/2
 for the r2c half spectrum, then a collective `allreduceSumDoublesInPlace`. The mesh |k| domain is checked
 before any OpenMP loop (`requireWavenumberDomain`), so the noexcept multiplier never extrapolates. The
@@ -159,7 +162,13 @@ the derived asymptotic series `∫x f sin(xy)dx = 1/(2y³)+1/(2y⁵)+3/(2y⁷)+�
   history epoch; the history is left unchanged.
 * **MHD (A8).** `linear_response` with MHD is admitted: a rejected step rolls the history back
   (`testMagnetizedRetryWithLinearResponse` on one rank; restart and retry on two ranks in
-  `test_reference_workflow_distributed_treepm_mpi`). AMR-refined MHD with `linear_response` is not tested.
+  `test_reference_workflow_distributed_treepm_mpi`). On a refined grid (order A17, one rank) a restart
+  continuation and a rejected step reproduce gas, magnetic face fluxes and history bit for bit
+  (`unit_neutrino_methods_mhd_amr`).
+* **Column order (A17).** `class_tk` carries no masses, so `d_ncdm[i]` is matched to `ncdm_masses_ev` by
+  position. With unequal masses a table whose heavier eigenstate has a smaller `sum_k |d_ncdm|` than a lighter
+  one is refused. This catches a wrong order; it does not prove a right one (equal or nearly equal columns, or a
+  table made for other masses in the same order, pass).
 
 ### Particles and δf (N04, order A9)
 Lagrangian `L = −mca√((1+2Ψ)c² − (1−2Φ)v²)`, Φ = Ψ, first order: `dx/dt = q/(aε)`,

@@ -155,6 +155,41 @@ void testHybridConservationOnIonizingTrajectory() {
   assert(out.mean_molecular_weight < 1.0);
 }
 
+// Order C5: in runs with transported ionizing radiation the radiation solve
+// owns the H/He ionization balance and its energy terms, so this operator must
+// leave both alone.
+void testAtomicHydrogenHeliumOwnedByRadiation() {
+  for (const bool cosmological : {false, true}) {
+    ThermochemistryConfig config;
+    config.allow_unqualified_rates = true;
+    config.backend = ThermochemistryBackend::kFixedHybrid;
+    config.cosmological = cosmological;
+    config.h_he_owned_by_radiation = true;
+    const ThermochemistrySolver solver(config);
+    ThermochemistryCellInput input = primordialInput(0.1, uFromTemperature(1.0e5, 0.8));
+    const double half_h = 0.5 * input.species_cm3[idx(S::kHI)];
+    const double half_he = 0.5 * input.species_cm3[idx(S::kHeI)];
+    input.species_cm3[idx(S::kHI)] -= half_h;
+    input.species_cm3[idx(S::kHII)] += half_h;
+    input.species_cm3[idx(S::kHeI)] -= half_he;
+    input.species_cm3[idx(S::kHeII)] += half_he;
+    ThermochemistryCellOutput out;
+    SourceLedger ledger;
+    solver.advanceCell(input, 3.15576e13, out, ledger);
+    assert(out.status == SourceAdvanceStatus::kCompleted);
+    for (const auto s : {S::kHeI, S::kHeII, S::kHeIII}) {
+      const double before = input.species_cm3[idx(s)];
+      assert(std::abs(out.species_cm3[idx(s)] - before) <= 1.0e-12 * std::max(before, 1.0e-300));
+    }
+    // HI only moves through the molecular ions (H2+, H-), which stay here:
+    // without the flag nearly all of it would be ionized at 1e5 K.
+    assert(std::abs(out.species_cm3[idx(S::kHI)] / input.species_cm3[idx(S::kHI)] - 1.0) <= 1.0e-2);
+    assert(std::abs(out.specific_internal_energy_erg_g / input.specific_internal_energy_erg_g - 1.0) <= 1.0e-2);
+    // The public diagnostic still reports the whole cooling (cooling times).
+    assert(solver.coolingHeating(input, input.species_cm3, 1.0e5).radiative_cooling > 0.0);
+  }
+}
+
 void testDustCatalysedH2Formation() {
   ThermochemistryConfig config;
   config.allow_unqualified_rates = true;
@@ -695,6 +730,7 @@ void testFineStructureWithoutRadiationIsExact() {
 }
 
 int main() {
+  testAtomicHydrogenHeliumOwnedByRadiation();
   testFineStructureWithoutRadiationIsExact();
   testCosmologicalStartFormsH2();
   testFineStructureAgainstCmb();

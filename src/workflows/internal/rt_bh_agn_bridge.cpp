@@ -299,6 +299,8 @@ RtBhAgnSourceBridge::RtBhAgnSourceBridge(const core::SimulationConfig& config, c
         break;
       case core::RtMatterCouplingCapability::kPhotoionization:
         rs.coupling_model = radiation::RadiationCouplingModel::kPhotoionization;
+        // Order C5: the radiation stage is the only H/He chemistry owner.
+        rs.joint_recombination = true;
         break;
     }
     m_radiation.emplace(std::move(rs));
@@ -995,6 +997,11 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
       rin.hubble_end_code = in.hubble_end_si * m_units.timeSiPerCode();
       rin.interval_index = in.interval_index;
       rin.frame_end = frame;
+      if (m_uv_background != nullptr && m_radiation->settings().joint_recombination) {
+        const double a_mid = 0.5 * (in.scale_factor_begin + in.scale_factor_end);
+        rin.background = m_uv_background->ratesAtRedshift(in.cosmological ? std::max(0.0, 1.0 / a_mid - 1.0) : 0.0);
+        rin.background_self_shielding = m_uv_self_shielding;
+      }
     } catch (const std::exception& e) {
       local_error = e.what();
     }

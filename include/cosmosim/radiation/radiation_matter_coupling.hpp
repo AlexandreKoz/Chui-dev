@@ -26,10 +26,11 @@
 //    absorption + interval-rate cache. Reference method: the RAMSES-RT
 //    thermochemistry coupling (Rosdahl et al. 2013, MNRAS 436, 2188, §2-3:
 //    photon number N_g per group, number cross sections sigma^N for photon
-//    depletion and ionization, sigma^E/sigma^N for photoheating, reduced
-//    light speed c_hat in BOTH the photon sink and the ionization rate, so
-//    one absorbed photon is exactly one ionization). See
-//    solvePhotochemistryImplicit for the discrete stage equations.
+//    depletion and ionization, sigma^E/sigma^N for photoheating). Reduced
+//    light speed follows the energy convention of the RT specification, not
+//    RAMSES-RT's photon-number one: the moments attenuate with c_hat, matter
+//    absorbs at c, so one photon lost by the moments is c/c_hat ionizations
+//    (invariant E_gas + (c/c_hat) E_rad). See solvePhotochemistryImplicit.
 //    The ionization events are applied to the canonical composition lanes by
 //    the RT commit (no rate cache, no second application by the smooth
 //    chemistry, which no longer receives transported photo-rates).
@@ -138,9 +139,9 @@ struct PhotochemistryCell {
   // recombination cooling: excitation, recombination, free-free and, when
   // compton_t_cmb0_k > 0, Compton exchange with the CMB. The recombined
   // ionization energy leaves as recombination_emission_erg_cm3.
-  // Converged: each species equation's defect <= relative_tolerance x (sum of
-  // the absorbers), and never below 64 machine epsilons of that equation's own
-  // terms (stiff cells).
+  // Converged: each species equation's defect <= relative_tolerance x the
+  // smaller population it connects, and never below 64 machine epsilons of
+  // that equation's own terms (stiff cells).
   bool joint_recombination = false;
   double hydrogen_total_cm3 = 0.0;           // HI + HII
   double helium_total_cm3 = 0.0;             // HeI + HeII + HeIII
@@ -150,6 +151,13 @@ struct PhotochemistryCell {
   double compton_t_cmb0_k = 0.0;             // 0: no Compton term
   double redshift = 0.0;
   double temperature_k = 0.0;                // out
+  // Joint mode: external UV background (not transported here, disjoint from
+  // the photon groups by origin): optically thin rates per HI, HeI, HeII
+  // [s^-1] and heating per absorber [erg s^-1]. With self_shielding the
+  // Rahmati et al. (2013) factor at the solve's temperature multiplies both.
+  std::array<double, k_radiation_absorber_count> background_gamma_s{};
+  std::array<double, k_radiation_absorber_count> background_heat_erg_s{};
+  bool background_self_shielding = false;
 };
 
 struct PhotochemistryResult {
@@ -169,6 +177,8 @@ struct PhotochemistryResult {
   double recombination_emission_erg_cm3 = 0.0;
   double transported_ionization_energy_erg_cm3 = 0.0;  // events x I_a: what the photons paid into ionization
   std::array<double, k_radiation_absorber_count> collisions_cm3{};  // collisional ionizations of HI, HeI, HeII
+  std::array<double, k_radiation_absorber_count> background_cm3{};  // ionizations by the UV background
+  double background_heating_erg_cm3 = 0.0;                          // to the gas, from the UV background
   double collisional_energy_erg_cm3 = 0.0;                          // thermal -> chemical reservoir
   double cooling_energy_erg_cm3 = 0.0;  // radiated thermal energy (signed: Compton may heat)
 };

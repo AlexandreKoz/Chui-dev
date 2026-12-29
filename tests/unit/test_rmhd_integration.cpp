@@ -167,6 +167,23 @@ void testAdmissionMatrix() {
   CHUI_REQUIRE(rejects(grey + "mhd.enabled = true\nphysics.rt_rmhd_coupling = ideal_reference\n"
                               "mhd_nonideal.enabled = true\n",
                        "non-ideal"));
+  // Order C5: the joint ionization solve is not admitted with MHD (order C7).
+  const std::string ionizing =
+      "mode.mode = isolated_galaxy\n"
+      "physics.enable_cooling = true\n"
+      "physics.thermochemistry_backend = fixed_hybrid\n"
+      "physics.metal_species_mode = core_elements\n"
+      "physics.uv_background_model = none\n"
+      "physics.thermochemistry_allow_unqualified_rates = true\n"
+      "physics.rt_enabled = true\n"
+      "physics.rt_opacity_model = photoionization\n"
+      "physics.rt_spectrum_upper_edge_ev = 100\n"
+      "physics.rt_source_shape = blackbody_reference\n"
+      "physics.rt_allow_reference_models = true\n"
+      "physics.rt_boundary = periodic\n";
+  CHUI_REQUIRE(!rejects(ionizing, "joint ionization solve"));
+  CHUI_REQUIRE(rejects(ionizing + "mhd.enabled = true\nphysics.rt_rmhd_coupling = ideal_reference\n",
+                       "joint ionization solve"));
 }
 
 // R03: magnetized gas with zero radiation and zero absorption: the exchange
