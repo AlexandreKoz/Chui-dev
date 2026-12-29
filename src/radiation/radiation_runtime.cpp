@@ -996,6 +996,11 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         bool negative_energy = false;
         for (std::uint32_t g = 0; g < ng; ++g) {
           const std::size_t vi = value_index(r, g, c0);
+          // A transport stage can leave a negative energy below the smallest
+          // normal double (underflow far from any source); it is zero.
+          if (w.e[vi] < 0.0 && -w.e[vi] < std::numeric_limits<double>::min()) {
+            w.e[vi] = w.gx[vi] = w.gy[vi] = w.gz[vi] = 0.0;
+          }
           sc_e[g] = w.e[vi] / a4;
           sc_g[g] = {w.gx[vi] / a4, w.gy[vi] / a4, w.gz[vi] / a4};
           negative_energy = negative_energy || sc_e[g] < 0.0;
@@ -1317,6 +1322,19 @@ RadiationIntervalCandidate RadiationRuntime::prepareInterval(const core::Simulat
         for (int q = 0; q < 3; ++q) report.boundary_flux_outflow_comoving[q] += h * fdiag.boundary_flux_outflow_code[q];
         report.hll_fallback_faces += fdiag.hll_fallback_faces;
         break;
+    }
+    // A state is admissible up to 1e-12 over the light cone. Put an accepted
+    // one back on the cone, or a front hands the excess from cell to cell
+    // until a neighbour exceeds the tolerance, at any step size.
+    for (std::size_t i = 0; i < nvalues; ++i) {
+      const double limit = m_settings.coupling.c_hat_code * ustar.e[i];
+      const double norm = std::hypot(ustar.gx[i], ustar.gy[i], ustar.gz[i]);
+      if (norm > limit && norm > 0.0) {
+        const double keep = std::max(limit, 0.0) / norm;
+        ustar.gx[i] *= keep;
+        ustar.gy[i] *= keep;
+        ustar.gz[i] *= keep;
+      }
     }
     std::swap(u, ustar);  // accept: no copy
     if (coupled) std::swap(gas, gas_stage);

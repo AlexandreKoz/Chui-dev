@@ -86,32 +86,41 @@ void testIonizingWorkflow(int rank, int size, bool refine) {
     const std::size_t cells = n * n * n;
     state.resizeParticles(cells);
     state.resizeCells(cells);
-    state.resizePatches(1);
+    // Eight patches, so restart and regrid run with cells on every rank.
+    state.resizePatches(8);
     const double dx = L / n;
-    state.patches.patch_id[0] = 9101U;
-    state.patches.first_cell[0] = 0U;
-    state.patches.cell_count[0] = static_cast<std::uint32_t>(cells);
-    state.patches.extent_x_comoving[0] = state.patches.extent_y_comoving[0] = state.patches.extent_z_comoving[0] = L;
-    state.patches.cell_dim_x[0] = state.patches.cell_dim_y[0] = state.patches.cell_dim_z[0] = n;
+    const std::size_t h = n / 2, pc = h * h * h;
     std::vector<core::GasCellIdentityRecord> identities;
-    for (std::uint32_t i = 0; i < cells; ++i) {
-      const std::array<double, 3> x{(i % n + 0.5) * dx, (i / n % n + 0.5) * dx, (i / (n * n) + 0.5) * dx};
-      state.particles.position_x_comoving[i] = state.cells.center_x_comoving[i] = x[0];
-      state.particles.position_y_comoving[i] = state.cells.center_y_comoving[i] = x[1];
-      state.particles.position_z_comoving[i] = state.cells.center_z_comoving[i] = x[2];
-      state.particles.mass_code[i] = state.cells.mass_code[i] = rho * dx * dx * dx;
-      state.particle_sidecar.particle_id[i] = state.particle_sidecar.sfc_key[i] = 9201U + i;
-      state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(core::ParticleSpecies::kGas);
-      state.cells.patch_index[i] = 0U;
-      state.gas_cells.gas_cell_id[i] = 9301U + i;
-      state.gas_cells.parent_particle_id[i] = 9201U + i;
-      state.gas_cells.density_code[i] = rho;
-      state.gas_cells.internal_energy_code[i] = 2.0e3;
-      state.gas_cells.pressure_code[i] = rho * 2.0e3 * 2.0 / 3.0;
-      state.gas_cells.temperature_code[i] = 1.0e5;
-      state.gas_cells.sound_speed_code[i] = 47.0;
-      identities.push_back({.gas_cell_id = 9301U + i, .parent_particle_id = 9201U + i, .owning_patch_id = 9101U,
-                            .local_cell_row = i});
+    std::uint32_t i = 0;
+    for (std::uint32_t p = 0; p < 8; ++p) {
+      state.patches.patch_id[p] = 9101U + p;
+      state.patches.first_cell[p] = i;
+      state.patches.cell_count[p] = static_cast<std::uint32_t>(pc);
+      state.patches.extent_x_comoving[p] = state.patches.extent_y_comoving[p] = state.patches.extent_z_comoving[p] = L / 2;
+      state.patches.origin_x_comoving[p] = (p & 1) * L / 2;
+      state.patches.origin_y_comoving[p] = ((p >> 1) & 1) * L / 2;
+      state.patches.origin_z_comoving[p] = ((p >> 2) & 1) * L / 2;
+      state.patches.cell_dim_x[p] = state.patches.cell_dim_y[p] = state.patches.cell_dim_z[p] = h;
+      for (std::uint32_t c = 0; c < pc; ++c, ++i) {
+        const std::array<double, 3> x{state.patches.origin_x_comoving[p] + (c % h + 0.5) * dx,
+          state.patches.origin_y_comoving[p] + (c / h % h + 0.5) * dx, state.patches.origin_z_comoving[p] + (c / (h * h) + 0.5) * dx};
+        state.particles.position_x_comoving[i] = state.cells.center_x_comoving[i] = x[0];
+        state.particles.position_y_comoving[i] = state.cells.center_y_comoving[i] = x[1];
+        state.particles.position_z_comoving[i] = state.cells.center_z_comoving[i] = x[2];
+        state.particles.mass_code[i] = state.cells.mass_code[i] = rho * dx * dx * dx;
+        state.particle_sidecar.particle_id[i] = state.particle_sidecar.sfc_key[i] = 9201U + i;
+        state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(core::ParticleSpecies::kGas);
+        state.cells.patch_index[i] = p;
+        state.gas_cells.gas_cell_id[i] = 9301U + i;
+        state.gas_cells.parent_particle_id[i] = 9201U + i;
+        state.gas_cells.density_code[i] = rho;
+        state.gas_cells.internal_energy_code[i] = 2.0e3;
+        state.gas_cells.pressure_code[i] = rho * 2.0e3 * 2.0 / 3.0;
+        state.gas_cells.temperature_code[i] = 1.0e5;
+        state.gas_cells.sound_speed_code[i] = 47.0;
+        identities.push_back({.gas_cell_id = 9301U + i, .parent_particle_id = 9201U + i, .owning_patch_id = 9101U + p,
+                              .local_cell_row = i});
+      }
     }
     state.species.count_by_species.fill(0);
     state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)] = cells;
@@ -219,16 +228,19 @@ r::RadiationRuntimeSettings frontSettings(const par::MpiContext& mpi) {
 }
 
 // The patches of the 2x2x2 tiling owned by `rank` of `size` (round robin).
-core::SimulationState frontState(int rank, int size, double density_code, double specific_energy, bool neutral) {
+core::SimulationState frontState(int rank, int size, double density_code, double specific_energy, bool neutral,
+                                 std::uint32_t half = k_half) {
+  const std::uint32_t patch_cells = half * half * half;
+  const std::uint32_t n = 2U * half;
   std::vector<std::uint32_t> mine;
   for (std::uint32_t p = 0; p < 8U; ++p) {
     if (static_cast<int>(p % static_cast<std::uint32_t>(size)) == rank) mine.push_back(p);
   }
   core::SimulationState state;
-  const std::size_t cells = mine.size() * k_patch_cells;
+  const std::size_t cells = mine.size() * patch_cells;
   state.resizeCells(cells);
   state.resizePatches(mine.size());
-  const double dx = 1.0 / k_n;
+  const double dx = 1.0 / n;
   std::vector<core::GasCellIdentityRecord> records;
   std::uint32_t row = 0;
   for (std::size_t q = 0; q < mine.size(); ++q) {
@@ -236,15 +248,15 @@ core::SimulationState frontState(int rank, int size, double density_code, double
     const std::array<std::uint32_t, 3> o{p % 2U, (p / 2U) % 2U, p / 4U};
     const amr::PatchDescriptor d{.patch_id = 1U + p, .parent_patch_id = 0U, .level = 0U, .morton_key = 1U + p,
                                  .origin_comov = {0.5 * o[0], 0.5 * o[1], 0.5 * o[2]},
-                                 .extent_comov = {0.5, 0.5, 0.5}, .cell_dims = {k_half, k_half, k_half}};
+                                 .extent_comov = {0.5, 0.5, 0.5}, .cell_dims = {half, half, half}};
     amr::writePatchDescriptorToStateRow(state, q, d);
     state.patches.first_cell[q] = row;
-    state.patches.cell_count[q] = k_patch_cells;
+    state.patches.cell_count[q] = patch_cells;
     state.patches.owning_rank[q] = static_cast<std::uint32_t>(rank);
-    for (std::uint32_t c = 0; c < k_patch_cells; ++c, ++row) {
-      const std::array<std::uint32_t, 3> at{o[0] * k_half + c % k_half, o[1] * k_half + (c / k_half) % k_half,
-                                            o[2] * k_half + c / (k_half * k_half)};
-      const std::uint64_t id = 1U + at[0] + k_n * (at[1] + k_n * at[2]);
+    for (std::uint32_t c = 0; c < patch_cells; ++c, ++row) {
+      const std::array<std::uint32_t, 3> at{o[0] * half + c % half, o[1] * half + (c / half) % half,
+                                            o[2] * half + c / (half * half)};
+      const std::uint64_t id = 1U + at[0] + n * (at[1] + n * at[2]);
       state.cells.center_x_comoving[row] = (at[0] + 0.5) * dx;
       state.cells.center_y_comoving[row] = (at[1] + 0.5) * dx;
       state.cells.center_z_comoving[row] = (at[2] + 0.5) * dx;
@@ -376,6 +388,46 @@ void testFrontAcrossRanks(const par::MpiContext& mpi, int rank, int size) {
   }
 }
 
+// A front on a coarse 8^3 grid run past 4.2 Myr: far ahead of it the moments
+// reach round-off and underflow, which used to end the run ("substep failed
+// after 16 retries"). Photons must still be conserved:
+// emitted = ionizations + (c/c_hat) x photons left.
+void testLongFront(const par::MpiContext& mpi, int rank, int size) {
+  constexpr std::uint32_t half = 4U;
+  const r::RadiationRuntime rt(frontSettings(mpi));
+  const r::RadiationRuntimeSettings& s = rt.settings();
+  core::SimulationState state = frontState(rank, size, k_density_code, 1.0e-3, true, half);
+  r::allocateRadiationState(state, s.spectrum, 0.01, 1.0, static_cast<std::uint32_t>(rank));
+  const double cell_cm3 = std::pow(s.coupling.length_cm_per_code / (2U * half), 3.0);
+  const double eps = s.spectrum.groups[0].mean_photon_energy_ev * r::k_ev_erg;
+  constexpr double k_q = 5.0e48;
+  r::RadiationIntervalInputs in;
+  in.dt_proper_code = 0.6;
+  for (std::uint32_t rec = 0; rec < state.radiation.patches.size(); ++rec) {
+    const std::uint32_t p = static_cast<std::uint32_t>(state.radiation.patches[rec].patch_id - 1U);
+    const std::array<std::uint32_t, 3> o{p % 2U, (p / 2U) % 2U, p / 4U};
+    std::uint32_t c = 0;
+    for (int d = 2; d >= 0; --d) c = c * half + (o[static_cast<std::size_t>(d)] == 0U ? half - 1U : 0U);
+    in.sources.push_back(
+        {rec, c, 0U, k_q * eps * s.coupling.time_s_per_code / (8.0 * cell_cm3 * s.coupling.energy_density_cgs_per_code)});
+  }
+  double events = 0.0;
+  for (std::uint64_t step = 1U; step <= 8U; ++step) {
+    in.interval_index = step;
+    events += rt.advanceInterval(state, in).global_photo_events_count;
+  }
+  double left = 0.0;
+  for (std::size_t i = 0; i < state.radiation.energy_density_comoving.size(); ++i) {
+    const std::size_t g = (i / (half * half * half)) % state.radiation.group_count;
+    left += state.radiation.energy_density_comoving[i] * s.coupling.energy_density_cgs_per_code * cell_cm3 /
+            (s.spectrum.groups[g].mean_photon_energy_ev * r::k_ev_erg);
+  }
+  const double emitted = k_q * 8.0 * in.dt_proper_code * s.coupling.time_s_per_code;
+  const double balance = (events + 100.0 * sumAll(left) - emitted) / emitted;
+  if (rank == 0) std::cout << "c5 long front np=" << size << ": photon balance " << balance << "\n";
+  require(std::abs(balance) <= 1.0e-9, "c5 long front: photons conserved", rank);
+}
+
 // Collisional ionization and recombination only depend on proper densities:
 // comoving density rho at a = 0.5 is the proper density 8 rho at a = 1.
 void testExpandedBox(int rank) {
@@ -406,6 +458,7 @@ void testExpandedBox(int rank) {
   in.interval_index = 2U;
   in.scale_factor_end = 0.55;
   in.frame_end.scale_factor = 0.55;
+  in.dt_proper_code = 0.02;  // many substeps, so stage a differs from the end a
   in.hubble_begin_code = in.hubble_end_code = 1.0e-3;
   const r::RadiationIntervalReport rep = rt.advanceInterval(expanded, in);
   require(rep.photo_species_rows > 0U, "c5 expansion: species committed", rank);
@@ -429,6 +482,7 @@ int main(int argc, char** argv) {
     }
     if (part.empty() || part == "front") {
       testFrontAcrossRanks(mpi, rank, size);
+      testLongFront(mpi, rank, size);
       if (rank == 0) testExpandedBox(rank);
     }
   }

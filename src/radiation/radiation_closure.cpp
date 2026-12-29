@@ -9,7 +9,16 @@ namespace {
 constexpr double k_isotropic_f = 1.0e-8;
 
 [[nodiscard]] double norm3(const std::array<double, 3>& v) noexcept {
-  return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  const double square = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+  if (square >= 1.0e-280) return std::sqrt(square);
+  // Far from every source the moments are so small that their squares
+  // underflow and the norm is wrong by percents: scale by the largest one.
+  const double m = std::max({std::abs(v[0]), std::abs(v[1]), std::abs(v[2])});
+  if (!(m > 0.0)) return 0.0;
+  const double x = v[0] / m;
+  const double y = v[1] / m;
+  const double z = v[2] / m;
+  return m * std::sqrt(x * x + y * y + z * z);
 }
 
 // Real roots of x^3 + a x^2 + b x + c = 0 (all real for hyperbolic M1;
@@ -103,7 +112,8 @@ M1WaveSpeeds m1WaveSpeeds(const M1State& st, int axis, double c) noexcept {
     return {-s, s};
   }
   const double fn = st.flux[axis];
-  const double ft = std::sqrt(std::max(r * r - fn * fn, 0.0));
+  const double ft = r * r >= 1.0e-280 ? std::sqrt(std::max(r * r - fn * fn, 0.0))
+                                      : r * std::sqrt(std::max(1.0 - (fn / r) * (fn / r), 0.0));
   const double nx = fn / r;
   const double ny = ft / r;
   const double chi = m1EddingtonFactor(f);

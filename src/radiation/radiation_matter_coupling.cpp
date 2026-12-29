@@ -476,7 +476,7 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     throw std::invalid_argument("solvePhotochemistryImplicit: invalid stage constants");
   }
   std::span<double> n_rhs = scratch.subspan(0, ng);
-  std::span<double> removed = scratch.subspan(ng, ng);
+  std::span<double> kept = scratch.subspan(ng, ng);
   const double matter_per_moment = k.c_code / k.c_hat_code;
   for (std::size_t g = 0; g < ng; ++g) {
     const double eps_erg = sp.groups[g].mean_photon_energy_ev * k_ev_erg;
@@ -489,7 +489,7 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     // stands for c/c_hat photons absorbed by matter. The solve works in
     // matter photons; the moments are converted back on exit.
     n_rhs[g] = matter_per_moment * e_rad[g] * k.energy_density_cgs_per_code / eps_erg;
-    removed[g] = 0.0;
+    kept[g] = n_rhs[g];
   }
   const std::array<double, 3> b = cell.absorber_cm3;
   for (double v : b) {
@@ -632,10 +632,15 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
       const double n_new = n_rhs[g] / (1.0 + tau);
       const double eps_ev = sp.groups[g].mean_photon_energy_ev;
       double removed_g = 0.0;
+      // Photons that stay, formed without subtracting from n_rhs: in an
+      // optically thick cell n_rhs - removed loses all precision and leaves
+      // |F| > c E, because the flux is scaled by the surviving fraction.
+      double kept_g = n_new;
       for (std::size_t a = 0; a < 3; ++a) {
         const double ev = cap[a] * coeff * sp.groups[g].sigma_number_cm2[a] * x[a] * n_new;
         if (!(ev > 0.0)) continue;
         removed_g += ev;
+        kept_g += (1.0 - cap[a]) * coeff * sp.groups[g].sigma_number_cm2[a] * x[a] * n_new;
         ex.events[a] += ev;
         const double e_abs_ev = sp.groups[g].absorbed_energy_per_ionization_ev[a];
         ex.ionization += ev * k_absorber_threshold_ev[a] * k_ev_erg;
@@ -643,8 +648,8 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
         ex.representation += ev * (eps_ev - std::max(e_abs_ev, k_absorber_threshold_ev[a])) * k_ev_erg;
       }
       // removed_g <= n_rhs tau/(1+tau) < n_rhs: never more photons than present.
-      removed[g] = removed_g;
-      const double keep = n_rhs[g] > 0.0 ? (n_rhs[g] - removed_g) / n_rhs[g] : 1.0;
+      kept[g] = removed_g > 0.0 ? std::min(kept_g, n_rhs[g]) : n_rhs[g];
+      const double keep = n_rhs[g] > 0.0 ? kept[g] / n_rhs[g] : 1.0;
       for (int i = 0; i < 3; ++i) ex.momentum[i] += g_rad[g][i] * (1.0 - keep) / ch2;
       ex.photons += removed_g;
     }
@@ -775,8 +780,8 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
   }
   for (std::size_t g = 0; g < ng; ++g) {
     const double eps_ev = sp.groups[g].mean_photon_energy_ev;
-    const double keep = n_rhs[g] > 0.0 ? (n_rhs[g] - removed[g]) / n_rhs[g] : 1.0;
-    e_rad[g] = (n_rhs[g] - removed[g]) / matter_per_moment * eps_ev * k_ev_erg / k.energy_density_cgs_per_code;
+    const double keep = n_rhs[g] > 0.0 ? kept[g] / n_rhs[g] : 1.0;
+    e_rad[g] = kept[g] / matter_per_moment * eps_ev * k_ev_erg / k.energy_density_cgs_per_code;
     for (int i = 0; i < 3; ++i) g_rad[g][i] -= g_rad[g][i] * (1.0 - keep);
   }
   out.gas_momentum_change = ex.momentum;
