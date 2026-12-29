@@ -1,14 +1,16 @@
 # Requirement register
 
 One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
-It was not re-derived from the code, except where noted. Rows touched by pull requests merged into
+It was not re-derived from the code, except where noted. On 29 December 2026 the Reachable cell of `EXP-C01`, `C02-a`
+and `RA03-a` was set to `no` (those functions are kernels that no run calls) and of `EXP-F02` to `partial`
+(photoionization now runs without MHD). Rows touched by pull requests merged into
 `swarm/integration` up to `3bbe39e8` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
 | --- | --- |
 | Source written | `yes`, `partial`, `no` |
-| Reachable | From a `.param.txt` run: `yes`, `partial`, `no`, or `refused` (startup rejects it) |
+| Reachable | 81 | 45 | 35 | 17 | - |
 | Tested | `partial`: the audit names tests or a partial verdict for it, or a merged pull request added a test for part of it. `no`: none, or the path cannot run. `not mapped`: no test has been tied to this row yet |
 | Validated | Scientific validation. `no` everywhere: no gate is certified. Pull request reviews checked code changes; they are not scientific validation |
 | Perf. measured | `no` everywhere: no requirement has a performance measurement on record |
@@ -36,7 +38,7 @@ All 178 rows, by column:
 | Column | yes | partial | no | refused | not mapped |
 | --- | --- | --- | --- | --- | --- |
 | Source written | 25 | 132 | 21 | - | - |
-| Reachable | 81 | 47 | 32 | 18 | - |
+| Reachable | 81 | 45 | 35 | 17 | - |
 | Tested | - | 91 | 40 | - | 47 |
 
 No row is source complete, validated or performance measured.
@@ -260,6 +262,45 @@ requirement yet, so none lacks fewer than one.
 | `RBA-K37` | code | 5 | refused | not shown | not shown | none | no | Non-ideal RMHD is refused (C10) |
 | `RBA-K38` | code | 5 | refused | not shown | not shown | none | no | Combined recursive stepping is refused (B8, C10) |
 | `RBA-K39` | code | 5 | refused | not shown | not shown | none | no | Cosmological reduced light speed is refused (C10) |
+| `EXP-F01` | proof | 4 | met | not shown | not shown | part | no | Halo and reflux admission, AMR, ranks and retry shown together |
+| `EXP-F02` | code | 5 | part | not shown | not shown | part | no | Refused with MHD and with both source types in one run |
+| `EXP-F03` | code | 5 | part | not shown | not shown | part | no | Combined RT and MHD stepping is missing (C7) |
+| `EXP-F04` | code | 5 | part | not shown | not shown | part | no | Radiation science output is refused in collective single-file mode |
+| `EXP-R02-b` | code | 5 | no | not shown | not shown | none | no | No FUV to hard X-ray providers; tables also needed |
+| `EXP-R03` | code | 5 | no | not shown | not shown | part | no | VET, ordinates and FLD are kernels, not wired into a run |
+| `EXP-R04` | code | 5 | no | not shown | not shown | part | no | Causal rays are a kernel, not wired into a run |
+| `EXP-R05` | code | 5 | no | not shown | not shown | part | no | Monte Carlo is a kernel, not wired into a run |
+| `EXP-CR02-a` | code | 5 | refused | not shown | not shown | part | no | Cosmic-ray runs are refused: no transport stage (D3) |
+| `EXP-CR02-b` | code | 5 | refused | not shown | not shown | part | no | Cosmic-ray runs are refused: no diffusion solver stage (D4) |
+| `EXP-CR04-a` | code | 5 | no | not shown | not shown | part | no | Spectrum state is not in the run |
+| `EXP-CR05-a` | code | 5 | refused | not shown | not shown | none | no | Cosmic-ray sources are not wired (D3) |
+| `EXP-CR05-b` | code | 5 | refused | not shown | not shown | none | no | Secondaries and gamma rays not written; data sets also needed |
+| `EXP-CR06` | code | 5 | no | not shown | not shown | part | no | Electron ageing is a kernel with no gas field |
+| `EXP-CR07-a` | code | 5 | refused | not shown | not shown | none | no | No cosmic-ray state in AMR or restart (D3) |
+| `EXP-CR07-b` | code | 5 | no | not shown | not shown | none | no | No spectral AMR and MPI lifecycle (D4) |
+| `EXP-L01` | proof | 5 | part | not shown | not shown | part | no | Ensemble statistics against an independent source, over ranks and restart |
+| `EXP-L02` | code | 5 | no | not shown | not shown | part | no | Resonant Lyman-alpha is a kernel, not wired into a run |
+| `EXP-L03` | code | 5 | no | not shown | not shown | part | no | Scattering rates are not coupled to the run |
+| `EXP-C01` | code | 5 | no | not shown | not shown | part | no | Primary CMB is a kernel only: no run produces it |
+| `EXP-C02-a` | code | 5 | no | not shown | not shown | part | no | Lens planes and Born are a kernel only: no run produces them |
+| `EXP-C02-b` | code | 5 | no | not shown | not shown | part | no | Multi-plane ray shooting is a kernel only |
+| `EXP-C03-a` | code | 5 | part | not shown | not shown | part | no | SZ maps are written; ISW is a kernel only |
+| `EXP-C03-b` | code | 5 | refused | not shown | not shown | none | no | Relativistic tSZ is not written |
+| `EXP-RA01` | proof | 5 | part | not shown | not shown | part | no | HI cube over ranks and restart, table admission |
+| `EXP-RA02` | code | 5 | no | not shown | not shown | none | no | Cosmic-dawn coupling is not written |
+| `EXP-RA03-a` | code | 5 | no | not shown | not shown | part | no | Free-free, synchrotron and Faraday are kernels only: no run produces them |
+| `EXP-RA03-b` | code | 5 | no | not shown | not shown | part | no | Line providers are missing |
+| `EXP-RA04` | code | 5 | no | not shown | not shown | part | no | Polarized integration is a matrix step, not a ray product |
+| `EXP-RA05-a` | code | 5 | part | not shown | not shown | part | no | Dispersion maps are written; rotation measure is not |
+| `EXP-RA05-b` | code | 5 | no | not shown | not shown | none | no | FRB and advanced radio products are not written |
+| `EXP-O01` | proof | 5 | part | not shown | not shown | part | no | FITS read by outside software, spectral axes and ranks |
+| `EXP-O02` | code | 5 | part | not shown | not shown | part | no | General polarized skies, calibration and measured beams are missing |
+| `EXP-O03` | code | 5 | refused | not shown | not shown | none | no | Accelerated visibilities are refused |
+| `EXP-O04` | code | 5 | no | not shown | not shown | none | no | UVH5 and Measurement Set writers are not written |
+| `EXP-I01` | code | 5 | part | not shown | not shown | part | no | No single epoch and rollback authority across RT, AGN and MHD (C7) |
+| `EXP-I02` | code | 5 | part | not shown | not shown | part | no | Guards still refuse required combinations |
+| `EXP-I03` | code | 5 | part | not shown | not shown | part | no | No cosmic-ray or packet state to migrate and save |
+| `EXP-I06` | proof | 4 | met | not shown | not shown | none | no | Ledgers and capability documents are not current |
 
 ## Closed by PR #169 (`2d3f359`)
 
@@ -445,7 +486,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 | ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `EXP-F01` | P0 M1 interval, halos, reflux | C7 | partial | yes | partial | no | no |
-| `EXP-F02` | P0 Photochemistry and source providers | C5 | partial | refused | not mapped | no | no |
+| `EXP-F02` | P0 Photochemistry and source providers | C5 | partial | partial | not mapped | no | no |
 | `EXP-F03` | P0 Remap, migration, CT, RT and MHD sync | C7 | partial | partial | partial | no | no |
 | `EXP-F04` | P0 Radiation output and checkpoints | A10 | partial | partial | partial | no | no |
 | `EXP-S01` | P0 One cosmological background | D2 | partial | yes | partial | no | no |
@@ -478,14 +519,14 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 | `EXP-L01` | P0 Lyman-alpha sightlines | D6 | partial | partial | not mapped | no | no |
 | `EXP-L02` | P1 Resonant Lyman-alpha | D6 | partial | no | not mapped | no | no |
 | `EXP-L03` | P1 Scattering rates and coupling | D6 | partial | no | not mapped | no | no |
-| `EXP-C01` | P0 Primary CMB | D6 | partial | partial | not mapped | no | no |
-| `EXP-C02-a` | P0 Lens planes and Born reference | D6 | partial | partial | not mapped | no | no |
+| `EXP-C01` | P0 Primary CMB | D6 | partial | no | not mapped | no | no |
+| `EXP-C02-a` | P0 Lens planes and Born reference | D6 | partial | no | not mapped | no | no |
 | `EXP-C02-b` | P1 Multi-plane ray shooting | D6 | partial | no | not mapped | no | no |
 | `EXP-C03-a` | P0 SZ and ISW | D6 | partial | partial | not mapped | no | no |
 | `EXP-C03-b` | P1 Relativistic tSZ | D6 | no | refused | no | no | no |
 | `EXP-RA01` | P0 HI optical-depth cube | D7 | partial | partial | not mapped | no | no |
 | `EXP-RA02` | P1 Cosmic-dawn spin coupling | D7 | no | no | no | no | no |
-| `EXP-RA03-a` | P0 Free-free, synchrotron, Faraday | D7 | partial | partial | not mapped | no | no |
+| `EXP-RA03-a` | P0 Free-free, synchrotron, Faraday | D7 | partial | no | not mapped | no | no |
 | `EXP-RA03-b` | P1 Synchrotron and recombination lines | D7 | partial | no | not mapped | no | no |
 | `EXP-RA04` | P1 Polarized ray integration | D7 | partial | no | not mapped | no | no |
 | `EXP-RA05-a` | P0 DM and RM maps | D7 | partial | partial | not mapped | no | no |
