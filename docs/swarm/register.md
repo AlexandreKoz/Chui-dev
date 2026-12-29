@@ -164,6 +164,35 @@ counts as not met, and so does a row marked "part". Rows no merged pull request 
 | `EXP-CR04-b` | refused at startup | no lifecycle | not shown | part | part | `unit_cosmic_ray_transport` | #228 | no |
 | `EXP-I04` | no run refuses at a small limit for the AGN buffer | not shown | several buffers not admitted | part | part | `unit_composition_transport`, `unit_observables_kernels`, `integration_mhd_output_set_mpi_np4` | #241, #247 | no |
 
+## Condition table: the other requirements
+
+One row for each requirement that has no row in the table above, judged on 29 December 2026 from the code and the
+registered tests at `3bbe39e8`. **Needs** is the first thing in the way:
+
+- **code:** something the requirement asks for is not in the program (not wired into a run, refused, or a missing part).
+- **proof:** the program has it; a test of the whole requirement, its lifecycle, its memory admission or its review is
+  missing.
+- **data:** it cannot be proven here without an outside table, reference solution or hardware.
+
+**Lacks** counts the conditions that are not met, out of five. `part` counts as not met. `not shown` means no
+registered test or review was found that shows it, not that it was tried and failed. No row has a review of the whole
+requirement yet, so none lacks fewer than one.
+
+| ID | Needs | Lacks | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | What is missing |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `BAR-H01` | proof | 4 | met | not shown | not shown | part | no | Multi-axis, oblique shock, positivity and AMR qualification |
+| `BAR-C02` | proof | 4 | met | not shown | not shown | part | no | Rates checked against independent sources over the declared range; stiff convergence |
+| `BAR-C03` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged: the evidence rule is per stage, not per interval |
+| `BAR-C04` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; private reference coverage across rank layouts and stepping modes |
+| `BAR-I02` | proof | 4 | met | not shown | not shown | part | no | Calibration, redistribution on refine and derefine, no double energy |
+| `BAR-S02` | data | 4 | met | not shown | not shown | part | no | Full mass and metallicity yield tables, type Ia included |
+| `BAR-F02` | data | 4 | met | not shown | not shown | part | no | Chabrier-consistent multi-metallicity wind table |
+| `BAR-A03` | proof | 4 | met | not shown | not shown | part | no | Refusal of missing mandatory criteria and unit consistency shown together |
+| `BAR-T02` | code | 5 | part | not shown | not shown | part | no | Hierarchical steps for gas runs are not in the program (A12) |
+| `BAR-M02` | proof | 4 | met | not shown | not shown | none | no | No load, communication or scaling measurement |
+| `BAR-V01` | code | 5 | part | not shown | not shown | part | no | Final decks and restart for all four modes are not all there |
+| `BAR-V02` | proof | 4 | met | not shown | not shown | part | no | Coupled controller compared with matched fixed runs; estimator scope |
+
 ## Closed by PR #169 (`2d3f359`)
 
 The audits read `6eee1a5`. PR #169 fixed two defects inside `BAR-B01` and `MHD-C20-03`: the crash after derefinement
