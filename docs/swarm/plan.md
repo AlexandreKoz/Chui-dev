@@ -169,7 +169,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 ## Scope to 3 January 2027
 
 3 January is the first milestone. The owner suggested on 28 December that everything could be finished by "the 27th",
-read as 27 January 2027: the target for the code of 39 orders: the 32 that were undelivered on 28 December; A21, A22, B11 (split from B10) and D11 to D13, added that day; and A23, added on 29 December. C11 and C12, added later on 29 December, have no date and are not counted in these 39. Check that date
+read as 27 January 2027: the target for the code of 39 orders: the 32 that were undelivered on 28 December; A21, A22, B11 (split from B10) and D11 to D13, added that day; and A23, added on 29 December. C11 and C12, added later on 29 December, have no date and are not counted in these 39, and neither is C13. Check that date
 again after 3 January against how long the 10 committed orders really took.
 
 The owner approved the groups of orders below on 28 December 2026. The goal for that date is code and its tests, not
@@ -207,23 +207,25 @@ Make the full test suite faster after 3 January.
 1. **#212 (B10)** merges as partial, with the dual-energy mode off by default, after its related tests are rerun on the
    current `swarm/integration`. It is not for science runs yet. The 0.1% fallback limit stays; acceptance test 1 stays
    failed.
-2. **B10's next step** is a shock check in the selection rule: in cells compressing faster than the sound speed, keep
-   the total-energy value when it is positive and above the entropy value. Then repeat the colliding streams at bulk
-   speed 0 to 30, the cold flow, and a cold compressing flow with no shock; rerun `cube_mhd_ref_v01` and report how much
-   energy is removed inside and outside compressing cells; compare 16^3 and 32^3. If cold smooth flow heats up falsely,
-   stop and show the owner.
+2. **B10's shock check** was to come next. It was built and measured, failed one cold-flow test, and the owner stopped
+   it the same day. It is not merged.
 3. **C11** is issued before C7. **C11, C12 and A6** are issued and start now.
 4. **A6** may share `docs/configuration.md`, `src/core/config.cpp` and `config.hpp` with open work. The branch that
    merges later takes in the earlier one. This exception covers those files only.
-5. **A7** follows A6. **B9** starts after #212. Their order files are drafts awaiting approval.
+5. **A7** and **B9** are approved, not issued. **D3 goes before A7**, so A7 follows A6 and D3. **B9** starts after
+   #212 merges. A7 has no equilibrium starting state for cold gas and leaves out grain collisions; B9's real
+   coefficient table waits for data.
 6. The full run on the current `swarm/integration`, including C5 stage 2, finishes before the next batch of merges. It
    is split over four machines.
 7. Until 3 January, partial orders are finished before new ones are opened.
+8. A16's two leftovers go to existing orders: shock heat lost by the dual-energy switch without MHD to A23, and the
+   thermochemistry ledger's transported photoionization counts to A7.
+9. **C13** takes what C12 leaves open, after 3 January.
 
 ## Follow-up orders
 
-Added on 28 December 2026 for leftovers that no order above covers. D9 is issued, A14 has an approved order file
-and waits for A18, and no other is issued. The owner approved A21 and A22 on 28 December, and A23 on
+Added on 28 December 2026 for leftovers that no order above covers. An order is issued only when its order file or
+the decisions above say so. The owner approved A21 and A22 on 28 December, and A23 on
 29 December, for after 3 January. The owner approved C11 and C12 on 29 December, with no date. The item list for each is in [leftovers.md](leftovers.md). `A13` is
 reserved for the star-forming gas pressure fix.
 
@@ -243,6 +245,7 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A22 | Neutrino phase sampling: `EXP-N02` (`orders/a22.md`) | A | A9; after 3 January |
 | C11 | Bright source into dense gas: the abort in the first-order transport step (`orders/c11.md`) | C | C5; issued 29 December, before C7 |
 | C12 | Stellar and black hole spectral tables, `RBA-K14` (`orders/c12.md`) | C | C5; issued 29 December |
+| C13 | What C12 leaves open: stellar and AGN tables in one run, a run from `.param.txt` alone, lifecycle and memory admission (`orders/c13.md`) | C | C12; after 3 January |
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
 | D11 | Cosmic rays from AGN jets (the jet part of `EXP-CR05-a`); not issued | D | D3 |
 | D12 | Shock finder and shock injection (the shock part of `EXP-CR05-a`); not issued | D | D3 |
