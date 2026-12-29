@@ -599,6 +599,10 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
       }
       failure_coordinator.rethrowCollectiveFailure(
           local_restart_validation_failure, "restart topology validation");
+      // Checkpoints written before new cell IDs started above particle IDs
+      // can hold a repeated one; the run would carry it into every snapshot.
+      internal::requireUniqueSnapshotParticleIds(
+          options.restart_state_override->state, mpi_context, &memory_governor, "restart refused");
     } else if (!startup.already_partitioned) {
       migration_balance.initializeOwnership(state);
     }

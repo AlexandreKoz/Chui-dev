@@ -956,6 +956,7 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     rec.cumulative_inner_inflow_mass_code += inner;
     rec.cumulative_disk_wind_mass_code += wind;
     rec.cumulative_mass_defect_code += defect;
+    total.horizon_mass_increment_code = horizon - rec.horizon_mass_code;  // rec aliases bh.record
     rec.horizon_mass_code = horizon;
     rec.pending_radiation_energy_code += total.radiative_energy_code;
     rec.pending_thermal_energy_code += total.thermal_energy_code;
@@ -967,7 +968,6 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
         total.jet_energy_code;
     rec.cumulative_mechanical_energy_code += mechanical;
     total.inner_mass_code = inner;
-    total.horizon_mass_increment_code = horizon - bh.record.horizon_mass_code;
     total.mass_defect_code = defect;
     total.luminosity_code = total.radiative_energy_code / dt;
     const double l_edd = eddingtonLuminosityCode(horizon, edd);

@@ -147,6 +147,11 @@ void testIntervalLedgersClose() {
   CHUI_REQUIRE(std::abs(state.particles.mass_code[0] - rec.dynamicalMassCode()) <= 1.0e-12 * rec.dynamicalMassCode());
   CHUI_REQUIRE(rec.pending_thermal_energy_code > 0.0);
   CHUI_REQUIRE(rec.horizon_mass_code > 1.0e7);
+  // Order A15: the reported interval budget carries the horizon mass gain.
+  CHUI_REQUIRE(report.budgets.size() == 1U);
+  CHUI_REQUIRE(std::abs(report.budgets[0].horizon_mass_increment_code - (rec.horizon_mass_code - 1.0e7)) <=
+               1.0e-12 * rec.horizon_mass_code);
+  CHUI_REQUIRE(report.budgets[0].horizon_mass_increment_code > 0.0);
 
   // AGN thermal channel: exact budget debit and energy closure.
   const p::AgnFeedbackInjector injector(physics.agn);

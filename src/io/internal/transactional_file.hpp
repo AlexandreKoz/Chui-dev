@@ -35,6 +35,11 @@ enum class PublicationPoint {
 using PublicationTestHook = std::function<void(PublicationPoint, const std::filesystem::path&)>;
 void setPublicationTestHook(PublicationTestHook hook);
 
+// Test-only observer: called with every directory that was synced. Ignored
+// unless the build has tests enabled. An empty function removes it.
+using DirectorySyncTestHook = std::function<void(const std::filesystem::path&)>;
+void setDirectorySyncTestHook(DirectorySyncTestHook hook);
+
 void ensureParentDirectory(const std::filesystem::path& output_path);
 void validateTemporarySuffix(std::string_view suffix);
 [[nodiscard]] std::filesystem::path makeUniqueTemporarySibling(

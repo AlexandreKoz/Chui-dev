@@ -278,6 +278,26 @@ void testRankStripedWindowsAreDisjoint() {
   CHUI_REQUIRE(w3.first_patch_id == 101U + 3U * 16U && w3.first_gas_cell_id == 5001U + 3U * 512U);
 }
 
+// Order A15: new cell IDs never reach the upper half of the range, which belongs
+// to particles born during a run. A particle ID just below 2^63 raises the
+// global maximum there, so the window is refused instead of crossing over.
+void testWindowNeverEntersGeneratedIdHalf() {
+  constexpr std::uint64_t k_half = std::uint64_t{1} << 63U;
+  const auto last = amr::rankStripedAmrRegridIdWindow(1U, k_half - 1U - 4U * 512U, 3, 4, 16U, 512U);
+  CHUI_REQUIRE(last.first_gas_cell_id + last.gas_cell_id_count == k_half);
+  for (const std::uint64_t global_max : {k_half - 1U, k_half - 2U, k_half - 4U * 512U}) {
+    for (int rank = 0; rank < 4; ++rank) {
+      bool refused = false;
+      try {
+        static_cast<void>(amr::rankStripedAmrRegridIdWindow(1U, global_max, rank, 4, 16U, 512U));
+      } catch (const std::overflow_error&) {
+        refused = true;
+      }
+      CHUI_REQUIRE(refused);
+    }
+  }
+}
+
 // Root patches A = [0,1)^3 (refined and derefined) and B = [1,2)x[0,1)^2, with
 // hosted black holes and tracers in both and one hostless tracer.
 core::SimulationState makeHostedState() {
@@ -586,6 +606,7 @@ int main() {
   testMemoryRefusalLeavesStateUntouched();
   testBalanceAndMaxLevel();
   testRankStripedWindowsAreDisjoint();
+  testWindowNeverEntersGeneratedIdHalf();
   testRegridMovesSidecarHostLinks();
   testRegridHostRemapFollowsGeometryNotRowOrder();
   testDistributedCompositionAccumulator();
