@@ -11,6 +11,13 @@ Known limitation (third review): a point-source ionization front into dense gas 
 step hands to the cell solver (`radiation_transport.cpp`, unchanged here), so retries cannot help. It needs its own
 order. The tolerance must not be loosened.
 
+## 2026-12-29 — register update: PRs #212, #251, #253, #255 and order B12 (items OPEN)
+
+Open items of each pull request, with the order that takes it: `docs/swarm/leftovers.md`. #212 (B10) is merged with
+`mhd.dual_energy = off` and is **not for science runs**. New order **B12**, after 3 January: B10 acceptance test 1. C13
+also takes C11's test gaps; A7 takes the shadow replay of mixed ISM ghosts. Full run at `8564f3e7`: 575 of 575; it does
+not cover these four pull requests. No source-complete claim is made.
+
 ## 2026-12-29 — owner approvals: A7, B9, A16 leftovers and C13 (recorded; items OPEN)
 
 A7 and B9 are approved and not issued; D3 goes before A7. B10's shock check is stopped. A16's two leftovers go to A23

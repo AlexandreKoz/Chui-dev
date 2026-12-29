@@ -4,6 +4,32 @@ Dec 23, 2026 · @Alexandre de Sena Kozlowski
 
 The swarm finishes all four existing CHUÍ campaigns at source level, then hands one frozen commit to integrated validation. It starts from `main` at `2d3f359`. The audits of 23 December 2026 read the commit before it, `6eee1a5`.
 
+## How progress is measured (owner, 29 December 2026)
+
+These rules come first. Where an older part of this plan differs, they win.
+
+1. **Progress is counted in requirements source complete, not in merged orders.** Delivery verdicts stay in the
+   register as a record.
+2. **A permanent closing lane** adds no features. It takes one small group of requirements at a time and works until all
+   five conditions hold, fixing any bug it finds.
+3. **First batch,** target 3 January: `MHD-C20-01`, `MHD-C20-02`, `MHD-C20-04`, `EXP-S03-a`, `RBA-K08`, `RBA-K10`,
+   `BAR-C02`, `BAR-H01`. A requirement that A12, B8 or C7 will rewrite is swapped out, with the reason.
+4. **Two shared jobs come first,** because they help many rows: a memory audit that lists every allocation that grows
+   with problem size and whether it is admitted first; and a reusable lifecycle test on a real deck (AMR regrid, 1, 2
+   and 4 ranks, forced retry, restart, output readback).
+5. **Each requirement gets the exact lifecycle its specification asks for**, written down. "Not applicable" needs a
+   quoted reason from the specification and the reviewer's agreement. It is never used to skip something hard.
+6. **The reviewer judges the whole requirement,** not only the pull request.
+7. **Every order names the requirements it will close.** An order that closes none says what it unblocks.
+8. **The register is to carry a condition row for every requirement,** each marked needs code, needs proof or needs
+   data. Until that table is filled, the daily report says how many are unassessed.
+9. **A daily report** gives the requirements source complete, one condition away and two away. No tolerance or
+   condition is loosened.
+10. **Condition 3 includes the shared memory** (particle, gas and initial-condition arrays). Until it is admitted before
+    allocation, no requirement is source complete (owner, 29 December 2026). Order `orders/a24.md` is in design.
+11. **Restart is checked through `chui`.** The closing lane adds a small resume option to the `chui` command, with its
+    test, and every restart condition is checked through it (owner, 29 December 2026).
+
 ## Goal and scope
 
 - **In scope:** the original baryonic specification; ideal and nonideal MHD; BH, AGN, radiation transport and RMHD; all 56 expanded-physics rows, both P0 and P1. Nonideal RMHD, combined recursive stepping and cosmological reduced light speed are mandatory too.
@@ -169,7 +195,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 ## Scope to 3 January 2027
 
 3 January is the first milestone. The owner suggested on 28 December that everything could be finished by "the 27th",
-read as 27 January 2027: the target for the code of 39 orders: the 32 that were undelivered on 28 December; A21, A22, B11 (split from B10) and D11 to D13, added that day; and A23, added on 29 December. C11 and C12, added later on 29 December, have no date and are not counted in these 39, and neither is C13. Check that date
+read as 27 January 2027: the target for the code of 39 orders: the 32 that were undelivered on 28 December; A21, A22, B11 (split from B10) and D11 to D13, added that day; and A23, added on 29 December. C11 and C12, added later on 29 December, have no date and are not counted in these 39, and neither are C13 and B12. Check that date
 again after 3 January against how long the 10 committed orders really took.
 
 The owner approved the groups of orders below on 28 December 2026. The goal for that date is code and its tests, not
@@ -181,7 +207,7 @@ date never makes partial work complete.
 | --- | --- |
 | Committed | B3, A9, A19, D10, A13, A18, A20, A16, C5 stage 2, B10 with the MHD solver work |
 | If on track | A15, A14 (part), A6, A7, B9, D9 (part), D3, A17 |
-| After 3 January | A10, A11, A12, A21, A22, A23, B6, B7, B8, B11, C7, C8, C9, C10, D4, D6, D7, D8, D11, D12, D13 (not yet approved) |
+| After 3 January | A10, A11, A12, A21, A22, A23, B6, B7, B8, B11, C7, C8, C9, C10, D4, D6, D7, D8, D11, D12, D13 (not yet approved); C13 and B12 (approved on 29 December) |
 
 A12, B8 and C10 remain mandatory.
 
@@ -220,7 +246,10 @@ Make the full test suite faster after 3 January.
 7. Until 3 January, partial orders are finished before new ones are opened.
 8. A16's two leftovers go to existing orders: shock heat lost by the dual-energy switch without MHD to A23, and the
    thermochemistry ledger's transported photoionization counts to A7.
-9. **C13** takes what C12 leaves open, after 3 January.
+9. **C13** takes what C12 and C11 leave open, after 3 January. A6's leftover, the shadow replay of mixed ISM ghosts,
+   goes into A7.
+10. **B12**, after 3 January, takes B10's failed acceptance test 1. The 0.1% limit stays.
+11. #212 is merged as in item 1. **B9** is issued.
 
 ## Follow-up orders
 
@@ -240,16 +269,18 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | B9 | Pass 21B remainder: derefinement with composition, dust, molecules and electron counts under MHD, feedback coupling, a real coefficient table | B | B3, B10 stages 1 to 3 |
 | B10 | The MHD reference deck stop and dual energy (stages 1 to 3). Merges as partial: `MHD-F1` to `F3` stay open | B | B4, B5; the owner's decision on draft #212 |
 | B11 | Pass 23 remainder, moved from B10 stage 4: `MHD-F1` to `F3` (`orders/b11.md`). Not on the same files as B9 at once | B | B10 stages 1 to 3; may move past 3 January |
+| B12 | B10 acceptance test 1: the HLLD to HLLE fallback rate on the reference deck (`orders/b12.md`) | B | B10; after 3 January |
 | A23 | Retry, restart and rank follow-up: what A15 leaves open (`orders/a23.md`) | A | A15; after 3 January |
 | A21 | Neutrino particle follow-up: what A9 leaves open under `EXP-N04`, `N05-b` (`orders/a21.md`) | A | A9; A12 for hierarchical steps; after 3 January |
 | A22 | Neutrino phase sampling: `EXP-N02` (`orders/a22.md`) | A | A9; after 3 January |
 | C11 | Bright source into dense gas: the abort in the first-order transport step (`orders/c11.md`) | C | C5; issued 29 December, before C7 |
 | C12 | Stellar and black hole spectral tables, `RBA-K14` (`orders/c12.md`) | C | C5; issued 29 December |
-| C13 | What C12 leaves open: stellar and AGN tables in one run, a run from `.param.txt` alone, lifecycle and memory admission (`orders/c13.md`) | C | C12; after 3 January |
+| C13 | What C12 and C11 leave open: stellar and AGN tables in one run, a run from `.param.txt` alone, lifecycle, memory admission and C11's test gaps (`orders/c13.md`) | C | C11, C12; after 3 January |
 | D9 | Lightcone follow-up: MHD, hierarchical steps, HEALPix (`EXP-S03-b`) | D | D5; A12 for hierarchical steps |
 | D11 | Cosmic rays from AGN jets (the jet part of `EXP-CR05-a`); not issued | D | D3 |
 | D12 | Shock finder and shock injection (the shock part of `EXP-CR05-a`); not issued | D | D3 |
 | D13 | Electron part of `EXP-CR01`; not issued | D | D3 |
+| A24 | Admit the shared particle, gas and initial-condition memory (`orders/a24.md`); in design; files shared with A6 wait for its merge | A | A6 |
 
 Added on 28 December 2026 for the physics audit findings. The owner approved each plan and its choices in `orders/`
 that day. A19 and D10 are issued; the others are not yet. A16 also takes finding 3. D10 comes first, because D3 must not enable cosmic rays before it.
