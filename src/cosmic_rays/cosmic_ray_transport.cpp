@@ -460,7 +460,9 @@ bool advanceTwoMoment(const CrGrid& grid, CrTwoMomentState& state, const CrMediu
   exchange.resize(n);
   double gas_gain = 0.0;
   double cr_change = 0.0;
-  // H = F_avg - F_eq of the substep on every + face (zero on walls).
+  // H = F_avg - F_eq of the substep on every + face (zero on walls). The force
+  // divides H by kappa_par, so a weak-field face, whose flux was built with
+  // kappa_iso, stores H rescaled to kappa_par.
   std::vector<std::array<double, 3>> excess(n);
   for (std::size_t step = 0; step < substeps; ++step) {
     std::vector<double> transfer(n, 0.0);  // energy moved CR -> gas per cell (per volume)
@@ -540,6 +542,10 @@ bool advanceTwoMoment(const CrGrid& grid, CrTwoMomentState& state, const CrMediu
         avg_minus_eq = face.diffusive + (f_pre - f_target) * avg_factor;
       }
       work.f[c][a] = f_post;
+      if (face.weak && s.diffusion.kappa_parallel > 0.0) {
+        avg_minus_eq = face.kappa_n > 0.0 ? avg_minus_eq * (s.diffusion.kappa_parallel / face.kappa_n)
+                                          : -s.diffusion.kappa_parallel * face.g[a];
+      }
       excess[c][a] = avg_minus_eq;
     });
     // 1b. Gas impulse and energy: needs every axis' flux (D10).
@@ -551,7 +557,8 @@ bool advanceTwoMoment(const CrGrid& grid, CrTwoMomentState& state, const CrMediu
       const std::size_t cq = acc.idx(acc.inside(q) ? q : acc.wrap(q));
       double force = 0.0;
       if (face.weak) {
-        force = face.kappa_n > 0.0 ? excess[c][a] / (3.0 * face.kappa_n) : -(s.gamma_cr - 1.0) * face.g[a];
+        const double kappa_h = s.diffusion.kappa_parallel > 0.0 ? s.diffusion.kappa_parallel : face.kappa_n;
+        force = face.kappa_n > 0.0 ? excess[c][a] / (3.0 * kappa_h) : -(s.gamma_cr - 1.0) * face.g[a];
       } else {
         std::array<double, 3> big_h{};
         std::array<double, 3> grad_p{};
