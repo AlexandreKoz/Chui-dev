@@ -3527,6 +3527,16 @@ struct AmrSynchronizedSweepWorkspace {
     diagnostics.face_batch_capacity = std::max(
         diagnostics.face_batch_capacity, scratch.high_water.face_batch_capacity);
   }
+  // The entry list and its local, remote and complete-local copies.
+  core::MemoryReservation register_list_reservation;
+  if (options.regrid_memory_governor != nullptr && flux_registers.entryCount() != 0U) {
+    register_list_reservation = options.regrid_memory_governor->reserve(
+        core::MemoryClass::kScratchArena,
+        core::checkedSizeMultiply(flux_registers.entryCount(), 4U * sizeof(FluxRegisterEntry),
+                                  "AMR flux-register entry lists"),
+        "amr.flux_registers.entry_vectors");
+    register_list_reservation.commit();
+  }
   const std::vector<FluxRegisterEntry> entries = flux_registers.entries();
   diagnostics.flux_register_entry_count = entries.size();
   std::vector<FluxRegisterEntry> local_entries;
