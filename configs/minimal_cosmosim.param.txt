@@ -39,6 +39,7 @@ metal_species_mode = core_elements
 uv_background_model = treecool_table
 uv_background_table_path = chui_data/fg20_treecool_eff_rescaled_heating_rates_068.dat
 uv_background_table_sha256 = 4bfc5d9bd6f0541addd01256ac20b5e6bc8a7aa5fc8849b9cbdf34cb0882b313
+self_shielding_model = rahmati13_like
 
 [output]
 run_name = minimal_smoke

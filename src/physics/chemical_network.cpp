@@ -533,7 +533,7 @@ double h2DissociationCriticalDensity(double t, double x_h, double x_h2, double x
   const double ncr_h2 = std::pow(10.0, 4.845 - 1.3 * lt4 + 1.62 * lt4 * lt4);            // GA08 eq. 16
   const double ncr_he = std::pow(10.0, 5.0792 * (1.0 - 1.23e-5 * (t - 2000.0)));         // GA08 eq. 17
   const double inverse = std::max(x_h, 0.0) / ncr_h + std::max(x_h2, 0.0) / ncr_h2 +      // GA08 eq. 14
-      std::max(x_he, 0.0) / ncr_he;
+      (x_he > 0.0 ? x_he / ncr_he : 0.0);  // ncr_he underflows to 0 when hot: skip 0/0
   return inverse > 0.0 ? 1.0 / inverse : std::numeric_limits<double>::infinity();
 }
 double collisionalDissociationH2ByH(double t, double n_h_nuclei, double x_h, double x_h2, double x_he) {

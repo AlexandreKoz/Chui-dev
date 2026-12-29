@@ -113,6 +113,18 @@ void checkGasDecksUsePartTwoCooling(const std::filesystem::path& config_root) {
   }
   if (!all_moved) std::abort();
 
+  // The moved cosmological decks shield dense gas from the UV background, as the
+  // final decks do (owner's choice).
+  for (const char* deck : {"cosmo_cube.param.txt", "cosmo_cube/cube_effective_multiphase_tng_like_v01.param.txt",
+                           "zoom_in.param.txt", "zoom_in/zoom_adaptive_bound_jeans_v01.param.txt",
+                           "validation_phase3/phase3_zoom_validation.param.txt", "minimal_cosmosim.param.txt"}) {
+    const auto config = cosmosim::core::loadFrozenConfigFromFile(config_root / deck).config;
+    if (config.physics.self_shielding_model != cosmosim::core::SelfShieldingModel::kRahmati13Like) {
+      std::fprintf(stderr, "deck does not use rahmati13_like self-shielding: %s\n", deck);
+      std::abort();
+    }
+  }
+
   // The default stays legacy_cooling and says so when a run would use it.
   const auto warned = [&](const std::string& deck) {
     for (const std::string& note :

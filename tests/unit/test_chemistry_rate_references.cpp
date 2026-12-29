@@ -89,6 +89,8 @@ void testGloverAbel2008Reaction9() {
   CHUI_REQUIRE(near(rates::h2DissociationCriticalDensity(3.0e3, 0.0, 1.0, 0.0), 9.2822637427e+05, k_exact));
   CHUI_REQUIRE(near(rates::h2DissociationCriticalDensity(3.0e3, 0.0, 0.0, 1.0), 1.0392638956e+05, k_exact));
   CHUI_REQUIRE(near(rates::h2DissociationCriticalDensity(3.0e3, 0.9, 0.1, 0.08), 1.4904045741e+03, k_exact));
+  // A16: with no helium, the helium term is absent even where its critical density underflows to zero.
+  CHUI_REQUIRE(near(rates::h2DissociationCriticalDensity(1.0e7, 1.0, 0.0, 0.0), std::pow(10.0, -1.191), 1.0e-9));
   // Log-space blend (eq. 13) at three densities.
   CHUI_REQUIRE(near(rates::collisionalDissociationH2ByH(3.0e3, 1.0e-2, 0.9, 0.1, 0.08), 8.3635558213e-20, 1.0e-8));
   CHUI_REQUIRE(near(rates::collisionalDissociationH2ByH(3.0e3, 1.0e3, 0.9, 0.1, 0.08), 4.3305534887e-18, 1.0e-8));
