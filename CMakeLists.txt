@@ -1236,6 +1236,17 @@ if(COSMOSIM_ENABLE_TESTS)
           PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration;restart")
       endforeach()
     endforeach()
+    # Order C12: a .param.txt run with an AGN spectrum table, on 1 and 2 ranks.
+    add_executable(test_integration_rt_source_tables_run tests/integration/test_rt_source_tables_run.cpp)
+    target_link_libraries(test_integration_rt_source_tables_run PRIVATE cosmosim_all)
+    foreach(chui_src_np IN ITEMS 1 2)
+      add_test(
+        NAME integration_rt_source_tables_run_mpi_np${chui_src_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_src_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_rt_source_tables_run> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_rt_source_tables_run_mpi_np${chui_src_np}
+        PROPERTIES LABELS "extended_physics;rt;rt_bh_agn;mpi;distributed;integration;restart")
+    endforeach()
     # Continuation v02 (A03-05/A04-08): collective regrid transaction (NOT RUN).
     add_executable(test_integration_collective_regrid_transaction_mpi
       tests/integration/test_collective_regrid_transaction_mpi.cpp)
@@ -1978,7 +1989,8 @@ if(COSMOSIM_ENABLE_TESTS)
   cosmosim_append_test_labels(unit_neutrino_methods_mhd_amr ext_phys mhd integration)
 
   foreach(cosmosim_rt_bh_agn_unit IN ITEMS rt_bh_agn_config source_transaction bh_agn_numerics radiation_core
-                                       rt_photochemistry_runtime rt_bh_agn_pass02 rt_bh_agn_pass03)
+                                       rt_photochemistry_runtime rt_bh_agn_pass02 rt_bh_agn_pass03
+                                       rt_source_tables)
     add_executable(test_unit_${cosmosim_rt_bh_agn_unit} tests/unit/test_${cosmosim_rt_bh_agn_unit}.cpp)
     target_link_libraries(test_unit_${cosmosim_rt_bh_agn_unit} PRIVATE cosmosim_all)
     add_test(NAME unit_${cosmosim_rt_bh_agn_unit} COMMAND test_unit_${cosmosim_rt_bh_agn_unit})
