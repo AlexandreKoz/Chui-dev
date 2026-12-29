@@ -525,8 +525,8 @@ void testConfigAndCapabilityAdmission() {
     const auto dual = cosmosim::core::loadFrozenConfigFromString(
         supported_text + "dual_energy = entropy_v1\n", "mhd_dual");
     CHUI_REQUIRE(dual.config.mhd.dual_energy == cosmosim::core::MhdDualEnergyConfigMode::kEntropyV1);
-    CHUI_REQUIRE(dual.config.mhd.dual_energy_eta == 1.0e-2);
-    CHUI_REQUIRE(dual.config.mhd.dual_energy_neighbor_eta == 3.0e-3);
+    CHUI_REQUIRE(dual.config.mhd.dual_energy_eta == 1.0e-3);
+    CHUI_REQUIRE(dual.config.mhd.dual_energy_neighbor_eta == 1.0e-3);
     CHUI_REQUIRE(dual.provenance.config_hash_hex != supported.provenance.config_hash_hex);
     const auto again =
         cosmosim::core::loadFrozenConfigFromString(dual.normalized_text, "mhd_dual_normalized");

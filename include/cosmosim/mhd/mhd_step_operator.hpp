@@ -141,8 +141,8 @@ struct MhdBoundaryFaceFluxes {
 
 // Dual-energy contract v01 (mhd.dual_energy = entropy_v1): thresholds.
 struct MhdDualEnergyThresholds {
-  double eta = 1.0e-2;   // local: U_E >= eta E
-  double eta2 = 3.0e-3;  // neighbourhood: U_E >= eta2 max(E over cell and face neighbours)
+  double eta = 1.0e-3;   // local: U_E >= eta E
+  double eta2 = 1.0e-3;  // neighbourhood: U_E >= eta2 max(E over cell and face neighbours)
 };
 
 // Every energy change the selection makes, in energy (density times volume),

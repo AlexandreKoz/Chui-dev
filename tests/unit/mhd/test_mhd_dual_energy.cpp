@@ -91,7 +91,7 @@ bool applyPeriodicSelection(const MhdPatchGeometry& g, const MhdFaceFluxView& fa
         const std::array<double, 3> b = MhdStepOperator::cellFieldFromFaces(g, faces.phi_x, faces.phi_y, faces.phi_z, i, j, k);
         const double magnetic = 0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
         ok = mhdApplyDualEnergyCell(rho, kinetic, magnetic, before[c], e_max, k_gamma,
-                                    {k_eta, k_eta2},
+                                    {},
                                     g.dx_comoving * g.dy_comoving * g.dz_comoving,
                                     gas.totalEnergy()[c], gas.entropy()[c], ledger) && ok;
       }
@@ -258,7 +258,7 @@ LevelRun coldLevel(bool dual_energy, std::array<std::int64_t, 3> patch_cells,
   MhdNumericsPolicy policy{};
   policy.gamma_adiabatic = k_gamma;
   MhdLevelStepperConfig config{};
-  if (dual_energy) config.dual_energy = MhdDualEnergyThresholds{k_eta, k_eta2};
+  if (dual_energy) config.dual_energy = MhdDualEnergyThresholds{};
   if (tile_cells != 0U) {
     config.tiled_execution = true;
     config.tile_cells = tile_cells;
@@ -402,7 +402,7 @@ NonIdealRun coldHeating(double eta_ohmic, double eta_hall, double eta_ambipolar,
   MhdNumericsPolicy policy{};
   policy.gamma_adiabatic = k_gamma;
   MhdLevelStepperConfig config{};
-  config.dual_energy = MhdDualEnergyThresholds{k_eta, k_eta2};
+  config.dual_energy = MhdDualEnergyThresholds{};
   if (tile_cells != 0U) {
     config.tiled_execution = true;
     config.tile_cells = tile_cells;
@@ -558,7 +558,7 @@ Streams mhdStreams(double bulk, bool dual) {
   MhdLevelStepperConfig config{};
   if (dual) {
     level.enableEntropy(profile, k_gamma);
-    config.dual_energy = MhdDualEnergyThresholds{k_eta, k_eta2};
+    config.dual_energy = MhdDualEnergyThresholds{};
   }
   MhdLevelStepper stepper = level.makeStepper(policy, config);
   const double dt = 0.3 / (std::abs(bulk) + 2.5);
@@ -586,7 +586,7 @@ Streams mhdStreams(double bulk, bool dual) {
   });
 }
 
-Streams hydroStreams(double bulk, bool dual, double eta = k_eta) {
+Streams hydroStreams(double bulk, bool dual, double eta = MhdDualEnergyThresholds{}.eta) {
   namespace hy = cosmosim::hydro;
   hy::HydroPatchGeometry geometry = hy::makeCartesianPatchGeometry(hy::HydroCartesianPatchSpec{
       .nx = k_stream_cells, .ny = 1, .nz = 1, .cell_width_x_comoving = 1.0,
@@ -621,7 +621,7 @@ Streams hydroStreams(double bulk, bool dual, double eta = k_eta) {
   if (dual) {
     policy.dual_energy.mode = hy::HydroDualEnergyMode::kThermalFraction;
     policy.dual_energy.thermal_fraction_switch = eta;
-    policy.dual_energy.neighbor_energy_switch = k_eta2;
+    policy.dual_energy.neighbor_energy_switch = MhdDualEnergyThresholds{}.eta2;
   }
   const hy::HydroCoreSolver solver(k_gamma, policy);
   const double dt_guess = 0.3 / (std::abs(bulk) + 2.5);
@@ -707,7 +707,7 @@ void testLowBetaDissipationLoss(double pressure) {
     MhdLevelStepperConfig config{};
     if (dual) {
       level.enableEntropy(profile, k_gamma);
-      config.dual_energy = MhdDualEnergyThresholds{k_eta, k_eta2};
+      config.dual_energy = MhdDualEnergyThresholds{};
     }
     MhdLevelStepper stepper = level.makeStepper(policy, config);
     const MhdConservationBudget begin = stepper.levelBudget(1.0);

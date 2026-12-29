@@ -205,8 +205,8 @@ struct MhdConfig {
   // Entropy tracer used where the thermal energy from the total is below
   // eta E, or eta2 times the largest E of the cell and its face neighbours.
   MhdDualEnergyConfigMode dual_energy = MhdDualEnergyConfigMode::kOff;
-  double dual_energy_eta = 1.0e-2;
-  double dual_energy_neighbor_eta = 3.0e-3;
+  double dual_energy_eta = 1.0e-3;
+  double dual_energy_neighbor_eta = 1.0e-3;
 
   struct NonIdeal {
     bool enabled = false;

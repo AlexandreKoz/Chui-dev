@@ -1016,8 +1016,8 @@ Dual energy (`[mhd]`, `docs/architecture/chui_mhd_dual_energy_contract_v01.md`):
 | Key | Default | Meaning |
 |---|---|---|
 | `dual_energy` | `off` | `off` or `entropy_v1`. `entropy_v1` advects `rho s` and takes the thermal energy from it where `E - K - M` is unreliable; it adds one lane per cell to the MHD memory plan |
-| `dual_energy_eta` | `1.0e-2` | Use `E - K - M` only if it is at least this fraction of the cell total energy; `(0, 1)` |
-| `dual_energy_neighbor_eta` | `3.0e-3` | ... and at least this fraction of the largest total energy of the cell and its face neighbours; `[0, 1)`, `0` disables the neighbour test |
+| `dual_energy_eta` | `1.0e-3` | Use `E - K - M` only if it is at least this fraction of the cell total energy; `(0, 1)` |
+| `dual_energy_neighbor_eta` | `1.0e-3` | ... and at least this fraction of the largest total energy of the cell and its face neighbours; `[0, 1)`, `0` disables the neighbour test |
 
 The thresholds are refused with `dual_energy = off`, and the three keys appear in the normalized configuration only
 when it is on. A checkpoint therefore resumes only with the same mode and thresholds. Runs with `entropy_v1`,

@@ -58,6 +58,14 @@ Add one conserved tracer per cell, `rho*s` with `s = p / rho^gamma` (name `MhdEn
 | C3 | Ledger against gates | reported separately; G04 closes including it; it does not count against the 1e-8 floor-energy limit | counting it as floor energy: cold cosmological decks would probably fail G05 |
 | C4 | Certification | REF-I and REF-NI gates run with `off`; `entropy_v1` runs are labelled and have their own gate set | certify with it on: all gates must be rerun with it |
 
+Amendment to C2 (owner, 2026-12-29): `eta = eta2 = 1e-3`. With `1e-2` and `3e-3` the selection removed the heat of each
+step before it could add up: two streams colliding in a box moving at 10 times their speed kept none of the post-shock
+heat, and `cube_mhd_ref_v01` lost 34% of its final total energy. With both at `3e-4` or below, cold flow at 8 cells per
+wave with thermal/E about 1e-6 fails: truncation error passes the test and the pressure is wrong by a factor of about
+1e4. At `1e-3` that case is as before (7%), the streams give 0.99 of the exact post-shock pressure up to bulk speed 10,
+and the deck loses 9%. Two limits remain: bulk speed 30 is refused (`MHD_NONPOSITIVE_STATE`), and the margin to the
+failing cold case is only about 3, so finer or different problems may need the values raised again.
+
 ## 5. Acceptance tests (before any certification claim)
 
 1. `cube_mhd_ref_v01` completes its full step count with no fallback beyond the section 6.2 limits.
@@ -75,8 +83,8 @@ A separate gate set for `entropy_v1`, containing these tests, is required before
 ## 6. Limits and dependencies
 
 - Not tested: that this removes the failure. The diagnosis shows the cause, not this cure.
-- With `eta = 1e-2`, shocks whose heat stays below 1 percent of E are not captured. In this deck most cells would use
-  the tracer until strongly shocked.
+- Shocks whose heat stays below `eta` of E (now 1e-3) are not captured, and neither is heat that stays below that in
+  each step.
 - Order B2 is merged and condition 1 of section 7 is settled. Solver code waits until orders B3 and A9 are merged,
   because they change files this work needs.
 
