@@ -3,7 +3,8 @@
 One row per requirement. Source state comes from the four audits of 23 December 2026, which read `6eee1a5`.
 It was not re-derived from the code, except where noted. On 29 December 2026 the Reachable cell of `EXP-C01`, `C02-a`
 and `RA03-a` was set to `no` (those functions are kernels that no run calls) and of `EXP-F02` to `partial`
-(photoionization now runs without MHD). Rows touched by pull requests merged into
+(photoionization now runs without MHD). `BAR-H01` and `C02` were set to `partial`: the closing lane could not show that a
+run reaches everything the v10 route asks of them, and unclear counts as not met. Rows touched by pull requests merged into
 `swarm/integration` up to `3bbe39e8` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
@@ -12,7 +13,7 @@ and `RA03-a` was set to `no` (those functions are kernels that no run calls) and
 | Source written | `yes`, `partial`, `no` |
 | Reachable | From a `.param.txt` run: `yes`, `partial`, `no`, or `refused` (startup rejects it) |
 | Tested | `partial`: the audit names tests or a partial verdict for it, or a merged pull request added a test for part of it. `no`: none, or the path cannot run. `not mapped`: no test has been tied to this row yet |
-| Validated | Scientific validation. `no` everywhere: no gate is certified. Pull request reviews checked code changes; they are not scientific validation |
+| Validated | Scientific validation. `no` everywhere: no gate is certified. Pull request reviews checked code changes; they are not scientific validation. Convergence studies are not run for now (owner, 29 December 2026: "dont need to perform the convergence tests worry more about code ok"); they stay listed as validation still to do |
 | Perf. measured | `no` everywhere: no requirement has a performance measurement on record |
 
 A row is source complete only when the five conditions in `plan.md` hold. No row is marked complete here.
@@ -38,7 +39,7 @@ All 178 rows, by column:
 | Column | yes | partial | no | refused | not mapped |
 | --- | --- | --- | --- | --- | --- |
 | Source written | 25 | 132 | 21 | - | - |
-| Reachable | 81 | 45 | 35 | 17 | - |
+| Reachable | 79 | 47 | 35 | 17 | - |
 | Tested | - | 91 | 40 | - | 47 |
 
 No row is source complete, validated or performance measured.
@@ -47,7 +48,7 @@ Conditions lacking, over all 178 requirements:
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 2 | 1 | 7 | 75 | 93 |
+| 0 | 0 | 3 | 3 | 76 | 96 |
 
 ## Order delivery
 
@@ -108,7 +109,10 @@ means there is evidence. Anything else is **not met**, and the cell says why. "n
 or review shows it. "part" means the test or the review covers only part of the requirement; each review accepted its
 pull request, not the whole requirement. Tests up to #249 passed in the full run at
 `8564f3e7` (575 of 575). Tests added or changed by #212, #251, #253 and #255 are **pending** a later run. "pending"
-counts as not met, and so does a row marked "part". **Lacks** counts the conditions not met. Requirements no
+counts as not met, and so does a row marked "part". **Condition 3 and shared memory (owner, 29 December 2026):** the particle, gas and
+initial-condition memory every run shares is not admitted, so condition 3 is not met for any requirement until it is
+(order A24). **Restart (owner, 29 December 2026):** restart conditions are checked through a resume option
+of the `chui` command. It does not exist yet, so no lifecycle that includes restart is met. **Lacks** counts the conditions not met. Requirements no
 merged pull request worked on are in the next table.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete | Lacks |
@@ -124,21 +128,21 @@ merged pull request worked on are in the next table.
 | `BAR-A04` | met | whole row not shown | not shown | part | part | `integration_amr_predictive_empty_rank_mpi_np4` | #201 | no | 4 |
 | `BAR-G01` | met | particle copies stale inside a step | not shown | part | part | `integration_gas_particle_mirror_mpi_np4`, `unit_pm_solver`, `integration_dmo_first_step_gravity_limit_mpi_np4`, `validation_dmo_plane_wave_linear_growth` | #195, #202, #223, #239, #243 | no | 4 |
 | `BAR-T01` | partial | stale_within_cadence retry refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_hydro_mpi_np4` | #187, #202 | no | 5 |
-| `MHD-C20-01` | met | met | commit protocol metadata reserved; the restart writer does not reserve | met | met | `integration_mhd_output_set_mpi_np4` | #171 | no | 1 |
-| `MHD-C20-02` | met | met | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no | 1 |
+| `MHD-C20-01` | met | part: `chui` has no resume option yet, so restart is not shown | commit protocol metadata reserved; the restart writer does not reserve | met | met | `integration_mhd_output_set_mpi_np4` | #171 | no | 2 |
+| `MHD-C20-02` | met | part: `chui` has no resume option yet, so restart is not shown | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no | 2 |
 | `MHD-C20-03` | partial | whole row not shown (retry limits) | not shown | part | part | `integration_amr_regrid_kick_mhd_mpi_np4` | #177, #187 | no | 5 |
 | `MHD-C20-04` | met | readback on refined grids not shown | restart manifest reserved; snapshot set marker and validator ID list are not | met | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247 | no | 2 |
-| `MHD-21A` | partial | retry and restart over tiled composition not shown in the PR; open-boundary admission untested | met | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208 | no | 3 |
+| `MHD-21A` | partial | retry and restart over tiled composition not shown in the PR; open-boundary admission untested | part: own buffers admitted; shared state and initial conditions are not | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208 | no | 4 |
 | `MHD-F1` | partial | mixed refine/coarsen untested | not shown | pending | part | `unit_mhd_composite_prolongation` | #191, #200, #212 | no | 5 |
 | `MHD-F2` | met | coarse-fine EMF authority open | not shown | part | part | `unit_mhd_tiled_edge_consistency` | #189 | no | 4 |
 | `MHD-F3` | met | gravity and cooling work terms open | not shown | part | part | `unit_mhd_boundary_energy_budget`, `unit_mhd_expanding_energy_budget` | #189, #192 | no | 4 |
 | `MHD-F8` | partial | stale_within_cadence refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_mhd_mpi_np4`, `integration_mhd_composition_chemistry_hybrid_mpi_np4` | #187, #222 | no | 5 |
-| `MHD-MP02` | met | open-boundary 16^3 non-ideal untested | met | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208 | no | 3 |
+| `MHD-MP02` | met | open-boundary 16^3 non-ideal untested | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208 | no | 4 |
 | `MHD-MP03` | met | label overflow and long regrid run untested | counted labels only | part | part | `integration_global_step_gas_retry_mhd_mpi_np4` | #213 | no | 4 |
-| `MHD-MP05` | met | not measured beyond the tiled cases | met | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no | 3 |
-| `RBA-K02` | met | fresh radiation state moved before the vote | met | part | part | `unit_source_transaction` | #175, #181, #214 | no | 3 |
+| `MHD-MP05` | met | not measured beyond the tiled cases | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no | 4 |
+| `RBA-K02` | met | fresh radiation state moved before the vote | part: own buffers admitted; shared state and initial conditions are not | part | part | `unit_source_transaction` | #175, #181, #214 | no | 4 |
 | `RBA-K04` | met | no checkpoint round trip of a populated vector-disk block | not shown | part | part | `integration_bh_engine_interval` | #174 | no | 4 |
-| `RBA-K05` | met | retry injection and HDF5 restart shown; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no | 3 |
+| `RBA-K05` | met | retry injection shown; HDF5 restart shown only by the test route, not through `chui`; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no | 3 |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no | 4 |
 | `RBA-K07` | met | tidal context not evaluated | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #174, #220 | no | 4 |
 | `RBA-K08` | met | whole row not shown | part: AGN and black-hole support exchange not reserved | part | part | `unit_rt_bh_agn_pass02` | #214 | no | 4 |
@@ -156,7 +160,7 @@ merged pull request worked on are in the next table.
 | `EXP-S01` | met | consumer proof for cosmic rays missing | not shown | pending | part | `unit_thermochemistry_backends` | #172, #179 | no | 4 |
 | `EXP-S02` | partial | CMB data and constants missing | not shown | part | part | `unit_spectral_data` | #172, #179 | no | 5 |
 | `EXP-S03-a` | met | MPI and output shown; restart and AMR output not shown | collision table reserved; other buffers not audited | met | part | `integration_distributed_rays_mpi_np4` | #173, #183, #190 | no | 3 |
-| `EXP-S03-b` | hierarchical steps refused | MHD with AMR regrid not run through the workflow | met | part | part | `integration_lightcone_mpi_np4` | #216, #231, #236 | no | 4 |
+| `EXP-S03-b` | hierarchical steps refused | MHD with AMR regrid not run through the workflow | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_lightcone_mpi_np4` | #216, #231, #236 | no | 5 |
 | `EXP-N01` | met | CLASS comparison not run | not shown | no test added by a merged PR | part | `unit_cosmological_background` (not changed by #172) | #172 | no | 4 |
 | `EXP-N02` | partial | phase sampling open | not shown | part | part | `unit_spectral_data` | #172 | no | 5 |
 | `EXP-N03` | met | no registered end-to-end or multi-rank zoom test; refined MHD on one rank; CLASS gate not run | not shown | part | part | `unit_neutrino_methods`, `integration_reference_workflow_distributed_treepm_mpi_two_rank`, `unit_neutrino_methods_mhd_amr` | #221, #248 | no | 4 |
@@ -186,23 +190,23 @@ registered tests at `3bbe39e8`. **Needs** is the first thing in the way:
 **Lacks** counts the conditions that are not met, out of five. `part` counts as not met. `not shown` means no
 registered test or review was found that shows it, not that it was tried and failed. No row has a review of the whole
 requirement yet, so none lacks fewer than one. No row names its test, so a `part` in the test column cannot be
-checked from this table. Restart cells here and above wait on an open choice of the owner: nothing outside the tests can
-resume a run from a checkpoint today.
+checked from this table. Restart is checked through a resume option of `chui` (owner, 29 December 2026), which does not
+exist yet.
 
 | ID | Needs | Lacks | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | What is missing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `BAR-H01` | proof | 4 | met | not shown | not shown | part | no | Multi-axis, oblique shock, positivity and AMR qualification |
-| `BAR-C02` | proof | 4 | met | not shown | not shown | part | no | Rates checked against independent sources over the declared range; stiff convergence |
-| `BAR-C03` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged: the evidence rule is per stage, not per interval |
-| `BAR-C04` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; private reference coverage across rank layouts and stepping modes |
-| `BAR-I02` | proof | 4 | met | not shown | not shown | part | no | Calibration, redistribution on refine and derefine, no double energy |
-| `BAR-S02` | data | 4 | met | not shown | not shown | part | no | Full mass and metallicity yield tables, type Ia included |
-| `BAR-F02` | data | 4 | met | not shown | not shown | part | no | Chabrier-consistent multi-metallicity wind table |
-| `BAR-A03` | proof | 4 | met | not shown | not shown | part | no | Refusal of missing mandatory criteria and unit consistency shown together |
-| `BAR-T02` | code | 5 | part | not shown | not shown | part | no | Hierarchical steps for gas runs are not in the program (A12) |
-| `BAR-M02` | proof | 4 | met | not shown | not shown | none | no | No load, communication or scaling measurement |
-| `BAR-V01` | code | 5 | part | not shown | not shown | part | no | Final decks and restart for all four modes are not all there |
-| `BAR-V02` | proof | 4 | met | not shown | not shown | part | no | Coupled controller compared with matched fixed runs; estimator scope |
+| `BAR-H01` | code | 5 | part: a run is not shown to reach all the row asks | not shown | not shown | part | no | Signed x, y, z smooth convergence at a other than 1 (audit F1); oblique shock, AMR and positivity qualification; passive flux on the HLLE fallback (F3); uniform path memory admission; four-mode lifecycle |
+| `BAR-C02` | data | 5 | part: a run is not shown to reach all the row asks | not shown | not shown | part | no | Ion rate table not in the repository and unverified; no metal photo-rates or low-temperature recombination; stiff convergence over the declared range; lifecycle |
+| `BAR-C03` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; matched error and cost against the detailed network; history kept through switching and restart |
+| `BAR-C04` | code | 4 | met | not shown | not shown | part | no | A6 (#254) is not merged; no change to committed state and bounded cost shown; rank layouts and stepping modes |
+| `BAR-I02` | proof | 4 | met | not shown | not shown | part | no | Production, advection, transfer and dissipation budget; refine and derefine response; closure calibration |
+| `BAR-S02` | data | 4 | met | not shown | not shown | part | no | Licensed, reproducible mass and metallicity yield tables, type Ia included; event chronology over restart; age zero at birth (audit F5) |
+| `BAR-F02` | data | 4 | met | not shown | not shown | part | no | Chabrier-consistent multi-metallicity wind table; no budget counted twice and no invented event time |
+| `BAR-A03` | proof | 4 | met | not shown | not shown | part | no | Every indicator family, the mandatory refusal and unit consistency shown; error at fixed resources |
+| `BAR-T02` | code | 5 | part | not shown | not shown | part | no | Hierarchical steps for gas runs are not in the program (A12); accuracy against cost and stochastic-event separation |
+| `BAR-M02` | code | 4 | met | not shown | not shown | none | no | No OpenMP in hydro or physics kernels; scalar, SIMD, OpenMP and MPI equivalence; work-aware balance; rank or node load, communication and scaling measurements |
+| `BAR-V01` | code | 5 | part | not shown | not shown | part | no | Each of the four modes end to end on CPU with restart and MPI, with its own evidence (v10 section 6) |
+| `BAR-V02` | proof | 4 | met | not shown | not shown | part | no | Adaptive against fixed reference comparisons; local estimators not presented as global error; negative results reportable |
 | `MHD-G01` | proof | 4 | met | not shown | not shown | part | no | Same analytic order at least 1.8 with zero field, and legacy-off regressions |
 | `MHD-G02` | proof | 4 | met | not shown | not shown | part | no | Open, reflective and nested AMR cases across ranks |
 | `MHD-G03` | proof | 4 | met | not shown | not shown | part | no | 1,000 accepted dynamic AMR and MPI intervals |
@@ -311,6 +315,42 @@ resume a run from a checkpoint today.
 | `EXP-I03` | code | 5 | part | not shown | not shown | part | no | No cosmic-ray or packet state to migrate and save |
 | `EXP-I06` | proof | 4 | met | not shown | not shown | none | no | Ledgers and capability documents are not current |
 
+### What v10 asks of the `BAR-` rows
+
+The `BAR-` requirements are defined by the owner's v10 route (`chui_final_implementation_route_consolidation_v10`,
+not committed here), checked on 29 December 2026. For every row, "lifecycle" includes: refine and derefine with
+recursive subcycling where the row touches gas, MPI, collective reject and retry, restart, output, and a CPU-only run
+in each mode that uses the row (v10 sections 6 and 9.1). Budgets close to stated, problem-specific tolerances. Memory
+admission covers the whole node across ranks and the old and new state together (sections 5.2 and 9.1). Rows v10 marks
+**research** must work, but need not beat the reference.
+
+| ID | What v10 asks beyond that |
+| --- | --- |
+| `BAR-H01` | MUSCL-Hancock and CTU, PPM and linear, HLLC with HLLE fallback; multi-axis, positivity, convergence, passive fields, CPU performance; audit F1 and F3; oblique shocks, AMR and a check of each valid combination |
+| `BAR-H02` | Dual energy, equation of state and comoving flux and step limit; a sweep over Mach number and regime; one pressure and energy authority; audit risk: high-Mach subtraction of kinetic from total energy |
+| `BAR-C01` | Non-equilibrium light species, tabulated element cooling consistent with free electrons, cold gas heating and shielding; reference rates, equilibrium and transient histories; audit F2; audit risks: cooling row mapping to canonical cells, double cooling in finite ISM relaxation |
+| `BAR-C02` | Equilibrium, analytic and detailed non-equilibrium references with selected metal ions and molecules; exact network inventory and accuracy; stiff trajectory convergence over the declared range |
+| `BAR-C03` | Research. Conservative, hysteretic switching; never by temperature alone |
+| `BAR-C04` | Research. Sampled references that do not change the run, at bounded cost |
+| `BAR-I01` | Separate effective and resolved regimes; no double cooling or pressure support; audit F7; audit risks: effective EOS table limits and derivatives, double cooling in finite relaxation |
+| `BAR-I02` | Research. Optional turbulent energy reservoir and mixing |
+| `BAR-S01` | Eligibility across patches, levels and ranks; conservative stochastic births; independent of layout; durable birth time; audit risk: gradients at patch, coarse/fine, periodic and rank borders |
+| `BAR-S02` | Returns and yields by mass, age and metallicity, event timeline, optional associations (research) |
+| `BAR-F01` | Mechanical supernova deposit with mass, vector momentum, energy and metals; resolution and MPI tests; audit F4; separate thermal and stochastic options, never added together |
+| `BAR-F02` | Winds and pre-supernova channels; refinement ahead of events (research) |
+| `BAR-D01` | Element inventories, diffusion, live dust and molecules; partition across patches, levels and ranks |
+| `BAR-A01` | A production run that really refines and derefines; audit F6; conservative prolong, restrict, reflux and migration |
+| `BAR-A02` | General distributed recursive subcycling and a synchronized reference; audit F6; gravity synchronization |
+| `BAR-A03` | Jeans, shock, cooling, chemistry, feedback and force resolution indicators; mandatory ones outrank optional; consistent units and dimensions |
+| `BAR-A04` | Research. Same physics at a fixed budget |
+| `BAR-G01` | Consistent force accuracy on every enabled level, with a correction where tests require it |
+| `BAR-T01` | One time authority, Strang reference, full-interval stiff integration, event order; coupled convergence |
+| `BAR-T02` | Recursive multirate particles, levels and sources; MPI synchronization |
+| `BAR-M01` | One canonical state; node-wide reservations; actual capacities and resident memory |
+| `BAR-M02` | CPU for all mandatory science; GPU optional |
+| `BAR-V01` | Ledgers, complete mode tests, reproducible restart and provenance |
+| `BAR-V02` | Research. Error and resource coordination with validated comparisons |
+
 ## Closed by PR #169 (`2d3f359`)
 
 The audits read `6eee1a5`. PR #169 fixed two defects inside `BAR-B01` and `MHD-C20-03`: the crash after derefinement
@@ -323,10 +363,10 @@ From `bar_baryonic_audit_20261223.md` section 3. The plan places orders by findi
 
 | ID | Requirement | Order | Source written | Reachable | Tested | Validated | Perf. measured |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `BAR-H01` | Godunov hydrodynamics | A11 | yes | yes | not mapped | no | no |
+| `BAR-H01` | Godunov hydrodynamics | A11 | yes | partial | not mapped | no | no |
 | `BAR-H02` | Dual energy and EOS (`B03`) | A5, A11 | partial | yes | partial | no | no |
 | `BAR-C01` | Hybrid chemistry (`B02`, `B04`, `B08`; rate data) | A3, A7, A11 | yes | yes | partial | no | no |
-| `BAR-C02` | Fixed reference chemistry (rate data) | A3, A11 | yes | yes | not mapped | no | no |
+| `BAR-C02` | Fixed reference chemistry (rate data) | A3, A11 | yes | partial | not mapped | no | no |
 | `BAR-C03` | Adaptive chemistry (`B06`) | A6 | yes | yes | not mapped | no | no |
 | `BAR-C04` | Shadow chemistry and hydro | A6 | yes | yes | not mapped | no | no |
 | `BAR-I01` | Effective and resolved ISM (`B03`) | A5 | partial | yes | partial | no | no |
