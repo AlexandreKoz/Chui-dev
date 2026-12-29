@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -64,6 +65,22 @@ def main() -> int:
         require(resumed.returncode == 0, "resume failed:\n" + resumed.stdout + resumed.stderr)
         require(len(list(root.glob("out/**/restart_002*.hdf5"))) == 1,
                 "the resumed run must continue at step 2:\n" + resumed.stdout)
+
+        def records() -> dict[str, str]:
+            return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in sorted((root / "out").rglob("*")) if path.is_file()}
+
+        # A refused resume must leave the run's records as they were.
+        before = records()
+        (root / "run.param.txt").write_text(
+            CONFIG.replace("[numerics]", "[numerics]\ngravity_softening = 4 kpc"), encoding="utf-8")
+        changed = run("--resume", str(checkpoints[0]))
+        require(changed.returncode != 0, "a changed deck must be refused")
+        require("gravity_softening" in changed.stderr, "the refusal must name the changed key:\n" + changed.stderr)
+        after = records()
+        require(after == before, "a refused resume changed: " + ", ".join(
+            sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))))
+        (root / "run.param.txt").write_text(CONFIG, encoding="utf-8")
 
         missing = run("--resume", str(root / "absent.hdf5"))
         require(missing.returncode != 0, "a missing checkpoint must not start a fresh run")

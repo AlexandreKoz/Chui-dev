@@ -1037,3 +1037,6 @@ No restart schema number changes.
 - A resumed run takes up to `numerics.max_global_steps` further steps and still stops at `numerics.time_end_code`.
 - A checkpoint the run would overwrite is refused as usual: an accepted set of the same step stays.
 
+A checkpoint the deck cannot continue (a changed setting, rank count or topology) is refused before anything is
+written, so the run directory keeps the records of the run that made the checkpoint. The message lists the settings
+that differ.

@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -286,6 +287,26 @@ void fnv1aMix(std::uint64_t& hash, std::uint64_t value) { fnv1aMix(hash, &value,
 }
 
 
+// The first few "key = value" entries of a deck that differ from the checkpoint's.
+[[nodiscard]] std::string changedDeckKeys(const std::string& checkpoint_deck, const std::string& current_deck) {
+  const auto lines = [](const std::string& text) {
+    std::vector<std::string> out;
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) out.push_back(line);
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  const std::vector<std::string> before = lines(checkpoint_deck);
+  const std::vector<std::string> after = lines(current_deck);
+  std::vector<std::string> added;
+  std::set_difference(after.begin(), after.end(), before.begin(), before.end(), std::back_inserter(added));
+  std::string keys;
+  for (std::size_t i = 0; i < std::min<std::size_t>(added.size(), 5U); ++i) {
+    keys += (keys.empty() ? "" : ", ") + added[i].substr(0, added[i].find(" ="));
+  }
+  return keys;
+}
+
 void ensureRunDirectory(const std::filesystem::path& run_directory) {
   std::filesystem::create_directories(run_directory);
 }
@@ -481,6 +502,19 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
       resume_failure = std::current_exception();
     }
     mpi_context.rethrowCollectivePreparationFailure(resume_failure, "restart checkpoint read");
+    // Refuse a checkpoint this run cannot continue before anything is written:
+    // the run directory still holds the records of the run that made it.
+    try {
+      internal::validateRestartResumeTopologyOrThrow(
+          *resumed_checkpoint, config, m_frozen_config, mpi_context);
+      static_cast<void>(io::restartConfigurationCompatibilityRecord(*resumed_checkpoint, m_frozen_config));
+    } catch (const std::exception& error) {
+      const std::string keys =
+          changedDeckKeys(resumed_checkpoint->normalized_config_text, m_frozen_config.normalized_text);
+      resume_failure = std::make_exception_ptr(std::runtime_error(
+          std::string(error.what()) + (keys.empty() ? "" : "; settings that differ from the checkpoint: " + keys)));
+    }
+    mpi_context.rethrowCollectivePreparationFailure(resume_failure, "resume compatibility");
   }
   const RuntimeServices runtime_services{
       .mpi_context = mpi_context,
