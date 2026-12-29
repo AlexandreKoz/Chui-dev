@@ -84,25 +84,56 @@ struct ChemistryAdaptiveReport {
 // Bounded shadow reference: deterministic sample keyed by (gas_cell_id,
 // accepted step); runs the DETAILED solver at 0.1x tolerance on a private
 // copy of the cell input and compares with the production result. Never
-// modifies state; capped by max_cells per stage; no domain-sized arrays.
+// modifies state; no domain-sized arrays. Two separate limits:
+//   * interval_evidence_cells: distinct cells sampled per global synchronized
+//     interval, over all ranks. When more qualify, the lowest sample keys are
+//     kept. 0 means "same value as max_cells".
+//   * max_cells: cost cap, reference solves per rank and per source stage.
 struct ChemistryShadowConfig {
   double sample_fraction = 0.0;
   std::uint32_t max_cells = 0U;
+  std::uint32_t interval_evidence_cells = 0U;
 };
+
+// The cells the runtime chose for one interval (non-owning). The ids are
+// sorted ascending; `evaluated` has one entry per id and is set when a
+// reference solve of that cell was attempted.
+struct ChemistryShadowSample {
+  std::span<const std::uint64_t> gas_cell_ids{};
+  std::span<std::uint8_t> evaluated{};
+};
+
+// Sample key of one cell in one step, and the sample_fraction test on it.
+[[nodiscard]] std::uint64_t chemistryShadowSampleKey(std::uint64_t gas_cell_id, std::uint64_t step_index);
+[[nodiscard]] bool chemistryShadowSampleQualifies(std::uint64_t key, double sample_fraction) noexcept;
+
+// Why the adaptive controller did or did not learn from an interval. All
+// counts are interval-global.
+enum class ChemistryEvidenceDecision : std::uint8_t {
+  kUpdate,
+  kHeldReferenceFailure,
+  kHeldStageCap,
+  kHeldNoSamples,
+};
+[[nodiscard]] ChemistryEvidenceDecision decideChemistryEvidence(
+    std::uint64_t reference_failures, std::uint64_t cap_truncated, std::uint64_t samples) noexcept;
+[[nodiscard]] std::string_view chemistryEvidenceDecisionName(ChemistryEvidenceDecision decision) noexcept;
 struct ChemistryShadowReport {
-  std::uint64_t samples = 0U;
+  std::uint64_t samples = 0U;  // successful reference evaluations (not distinct cells)
+  // Distinct local cells with an attempted reference solve in the interval;
+  // set by the source runtime at interval close (0 in a stage report).
+  std::uint64_t distinct_cells = 0U;
   double max_relative_species_difference = 0.0;
   double max_relative_electron_difference = 0.0;
   double max_relative_energy_difference = 0.0;
   double mean_substep_cost_ratio = 0.0;  // reference / production substeps
-  // Key-selected rows NOT sampled because the per-stage cost cap was reached
+  // Chosen rows NOT sampled because the per-stage cost cap was reached
   // (the sampled subset then depends on row order / decomposition: the
   // adaptive controller holds its bias for that interval).
   std::uint64_t cap_truncated = 0U;
-  // Key-selected rows (hash(gas_cell_id, step) < sample_fraction), counted
-  // BEFORE the cost cap: a pure function of cell identities and the step,
-  // independent of row order and MPI decomposition. The adaptive controller
-  // uses only interval-global totals of this count (see source runtime).
+  // Evaluations of chosen rows, counted BEFORE the cost cap. Without a
+  // runtime-chosen sample: rows with hash(gas_cell_id, step) below
+  // sample_fraction.
   std::uint64_t selected = 0U;
   // Key-selected rows whose reference could not run or complete (outside its
   // dataset, integration failure): unknown disagreement, never "agreement";
@@ -217,6 +248,10 @@ class ThermochemistryOperator {
     m_config.transported_photo_rates = provider;
   }
   [[nodiscard]] double globalPromotionBias() const noexcept { return m_promotion_bias; }
+  [[nodiscard]] bool shadowReferenceEnabled() const noexcept { return m_reference_solver != nullptr; }
+  // Restricts the shadow reference to the interval's chosen cells; nullptr
+  // restores the fraction-only rule. The sample must outlive its use.
+  void setShadowSample(const ChemistryShadowSample* sample) noexcept { m_shadow_sample = sample; }
 
   [[nodiscard]] const ThermochemistrySolver& solver() const noexcept { return m_solver; }
   [[nodiscard]] const CompositionLayout& layout() const noexcept { return m_layout; }
@@ -295,6 +330,7 @@ class ThermochemistryOperator {
   std::unique_ptr<ThermochemistrySolver> m_hybrid_solver;     // adaptive demoted rows
   std::unique_ptr<ThermochemistrySolver> m_reference_solver;  // shadow reference
   double m_promotion_bias = 0.0;
+  const ChemistryShadowSample* m_shadow_sample = nullptr;
 };
 
 // Deterministic control law of the global promotion bias from the global

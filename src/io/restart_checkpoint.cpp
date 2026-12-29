@@ -3925,6 +3925,17 @@ std::string restartConfigurationCompatibilityRecord(
         refusal = "checkpoint predates numerics.hydro_dual_energy_neighbor_eta; set it to 0 to resume";
       }
     }
+    // A6: the interval evidence budget got its own key; 0, its default, is the
+    // one value an older checkpoint can mean.
+    const std::string evidence_key = "\nchemistry_shadow_interval_evidence_cells = ";
+    if (const auto position = older.find(evidence_key);
+        position != std::string::npos && restart.normalized_config_text.find(evidence_key) == std::string::npos) {
+      older.erase(position, older.find('\n', position + 1U) - position);
+      changes += "added_key=physics.chemistry_shadow_interval_evidence_cells\n";
+      if (current.config.physics.chemistry_shadow_interval_evidence_cells != 0U) {
+        refusal = "checkpoint predates physics.chemistry_shadow_interval_evidence_cells; set it to 0 to resume";
+      }
+    }
     const std::string tolerance_key = "\nthermochemistry_abundance_absolute_tolerance = ";
     const std::string new_tolerance = tolerance_key + "1e-15\n";
     const std::string old_tolerance = tolerance_key + "1e-12\n";
@@ -4194,6 +4205,16 @@ std::string restartConfigurationCompatibilityRecord(
            "strict defaults are accepted");
     }
     removeKeyLines({"ssp_yield_table_coverage", "ssp_wind_table_compatibility"});
+  }
+  // A6 (BAR-B06): the interval evidence budget got its own key. A checkpoint
+  // written before it used chemistry_shadow_max_cells for both limits, which
+  // is what the default 0 means; only that default is accepted on resume.
+  if (projected.find("\nchemistry_shadow_interval_evidence_cells = ") != std::string::npos &&
+      restart.normalized_config_text.find("\nchemistry_shadow_interval_evidence_cells = ") == std::string::npos) {
+    if (current.config.physics.chemistry_shadow_interval_evidence_cells != 0U) {
+      fail("checkpoint predates physics.chemistry_shadow_interval_evidence_cells; only its default 0 is accepted");
+    }
+    removeKeyLines({"chemistry_shadow_interval_evidence_cells"});
   }
   const std::string after_part1_projection = projected;
   // Support exact predecessor groups, not arbitrary missing keys.
