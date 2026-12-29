@@ -1,6 +1,10 @@
 // RBA-K08: the black-hole and AGN support exchange admits its buffers.
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <new>
 #include <string_view>
 #include <vector>
 
@@ -11,6 +15,19 @@
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "workflows/internal/rt_bh_agn_bridge.hpp"
 #include "../support/test_require.hpp"
+
+namespace {
+bool g_track = false;
+std::size_t g_largest = 0U;
+}  // namespace
+
+void* operator new(std::size_t bytes) {
+  if (g_track) g_largest = std::max(g_largest, bytes);
+  if (void* p = std::malloc(bytes == 0U ? 1U : bytes)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 int main(int argc, char** argv) {
   MPI_Init(&argc, &argv);
@@ -55,6 +72,30 @@ int main(int argc, char** argv) {
     }
     CHUI_REQUIRE(query_bytes >= 2U * routed.size() * sizeof(cosmosim::physics::BhSupportQuery));
     CHUI_REQUIRE(reply_bytes >= returned.size() * sizeof(cosmosim::physics::BhSupportReply));
+
+    // One rank, just past a power of two: a buffer that grows by appending
+    // allocates far more than the reserved packed size.
+    if (ranks == 1U) {
+      constexpr std::size_t many = 65537U;
+      std::vector<cosmosim::physics::BhSupportQuery> large(many, queries.front());
+      for (std::size_t i = 0; i < many; ++i) large[i].query_index = i;
+      cosmosim::workflows::internal::MpiBhSupportExchange sized(mpi, state, owned, box);
+      sized.setMemoryGovernor(&governor);
+      g_largest = 0U;
+      g_track = true;
+      const auto large_routed = sized.routeQueries(large);
+      g_track = false;
+      CHUI_REQUIRE(large_routed.size() == many);
+      CHUI_REQUIRE(g_largest <= many * sizeof(cosmosim::physics::BhSupportQuery));
+      std::vector<cosmosim::physics::BhSupportReply> large_replies(many);
+      for (std::size_t i = 0; i < many; ++i) large_replies[i].query_index = i;
+      g_largest = 0U;
+      g_track = true;
+      const auto large_returned = sized.returnReplies(large_replies);
+      g_track = false;
+      CHUI_REQUIRE(large_returned.size() == many);
+      CHUI_REQUIRE(g_largest <= many * sizeof(cosmosim::physics::BhSupportReply));
+    }
 
     // A refusal is agreed on every rank before the next collective.
     cosmosim::core::MemoryGovernor tiny{cosmosim::core::MemoryGovernorPolicy{.hard_limit_bytes = 1024U}};

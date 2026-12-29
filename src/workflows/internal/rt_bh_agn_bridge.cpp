@@ -140,14 +140,21 @@ std::vector<physics::BhSupportQuery> MpiBhSupportExchange::routeQueries(std::spa
   const int world = m_mpi.worldSize();
   core::MemoryReservation send_lease;
   std::vector<std::vector<std::uint8_t>> send = physics::collectiveStage(*this, "support.route.pack", [&] {
-    std::uint64_t copies = 0U;
+    std::vector<std::size_t> counts(static_cast<std::size_t>(world), 0U);
+    std::size_t copies = 0U;
     for (const physics::BhSupportQuery& query : q) {
-      for (int r = 0; r < world; ++r) copies += sphereIntersectsRank(query, r) ? 1U : 0U;
+      for (int r = 0; r < world; ++r) {
+        if (!sphereIntersectsRank(query, r)) continue;
+        ++counts[static_cast<std::size_t>(r)];
+        ++copies;
+      }
     }
-    // Twice the packed size covers the growth of the per-peer buffers.
-    send_lease = reserveBytes(2U * copies * sizeof(physics::BhSupportQuery),
+    // Each per-peer buffer is sized exactly once, so the packed size is the peak.
+    send_lease = reserveBytes(copies * sizeof(physics::BhSupportQuery) +
+                                  counts.size() * sizeof(std::vector<std::uint8_t>),
                               core::MemoryClass::kCommunication, "bh.support_exchange.send");
     std::vector<std::vector<std::uint8_t>> out(static_cast<std::size_t>(world));
+    for (std::size_t r = 0; r < out.size(); ++r) out[r].reserve(counts[r] * sizeof(physics::BhSupportQuery));
     for (const physics::BhSupportQuery& query : q) {
       for (int r = 0; r < world; ++r) {
         if (sphereIntersectsRank(query, r)) appendRecord(out[static_cast<std::size_t>(r)], query);
@@ -197,9 +204,16 @@ std::vector<physics::BhSupportReply> MpiBhSupportExchange::returnReplies(std::sp
     if (r.size() != m_last_routed.size()) {
       throw std::logic_error("BH support exchange: reply count differs from the routed query count");
     }
-    send_lease = reserveBytes(2U * r.size() * sizeof(physics::BhSupportReply),
+    send_lease = reserveBytes(r.size() * sizeof(physics::BhSupportReply) +
+                                  static_cast<std::size_t>(m_mpi.worldSize()) *
+                                      (sizeof(std::vector<std::uint8_t>) + sizeof(std::size_t)),
                               core::MemoryClass::kCommunication, "bh.support_exchange.send");
     std::vector<std::vector<std::uint8_t>> out(static_cast<std::size_t>(m_mpi.worldSize()));
+    std::vector<std::size_t> counts(out.size(), 0U);
+    for (const physics::BhSupportQuery& query : m_last_routed) ++counts.at(query.origin_rank);
+    for (std::size_t peer = 0; peer < out.size(); ++peer) {
+      out[peer].reserve(counts[peer] * sizeof(physics::BhSupportReply));
+    }
     for (std::size_t i = 0; i < r.size(); ++i) appendRecord(out[m_last_routed[i].origin_rank], r[i]);
     return out;
   });
