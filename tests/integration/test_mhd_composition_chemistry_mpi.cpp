@@ -16,6 +16,7 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -31,7 +32,10 @@
 #include "../support/mpi_test_workspace.hpp"
 #include "../support/multirank_snapshot_layout.hpp"
 #include "../support/test_require.hpp"
+#include "cosmosim/amr/amr_hydro_orchestrator.hpp"
 #include "cosmosim/core/config.hpp"
+#include "cosmosim/core/memory_accounting.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
@@ -53,11 +57,12 @@ constexpr std::uint32_t k_cells = k_side * k_side * k_side;
 constexpr double k_leaf = 1.0;  // kpc
 constexpr double k_dt = 1.0e-4;
 constexpr std::uint64_t k_steps = 2U;
+constexpr std::uint64_t k_derefine_steps = 3U;
 constexpr std::uint64_t k_first_id = 9301U;
 constexpr double k_rank_tolerance = 1.0e-8;  // G06
 
 std::string configText(const std::string& name, int world_size, const std::string& backend,
-                       const std::filesystem::path& table, bool lifecycle) {
+                       const std::filesystem::path& table, bool lifecycle, bool derefine, bool mhd) {
   std::ostringstream s;
   s.precision(17);
   s << "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
@@ -65,7 +70,8 @@ std::string configText(const std::string& name, int world_size, const std::strin
        "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
        "[cosmology]\nbox_size_x = "
     << k_roots * k_leaf << "\nbox_size_y = " << k_leaf << "\nbox_size_z = " << k_leaf
-    << "\n\n[numerics]\ntime_begin_code = 0.0\ntime_end_code = 1.0\nmax_global_steps = " << k_steps
+    << "\n\n[numerics]\ntime_begin_code = 0.0\ntime_end_code = 1.0\nmax_global_steps = "
+    << (derefine ? k_derefine_steps : k_steps)
     << "\nhierarchical_max_rung = 0\nglobal_step_max_retries = 1\ntreepm_pm_grid_nx = 32\n"
        "treepm_pm_grid_ny = 32\ntreepm_pm_grid_nz = 32\ntreepm_asmth_cells = 0.5\ntreepm_rcut_cells = 1.5\n"
        "treepm_enable_window_deconvolution = false\ntreepm_update_cadence_steps = 1\n"
@@ -75,7 +81,8 @@ std::string configText(const std::string& name, int world_size, const std::strin
   if (lifecycle) {
     s << "amr_regrid_mode = automatic\namr_regrid_interval_steps = 1\namr_max_level = 1\n"
          "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = "
-      << 1.5 * std::pow(k_leaf / k_side, 3.0) << "\namr_derefine_hysteresis = 0.01\n";
+      << 1.5 * std::pow(k_leaf / k_side, 3.0) << "\namr_derefine_hysteresis = " << (derefine ? 0.12 : 0.01)
+      << "\n";
   } else {
     s << "amr_regrid_mode = off\n";
   }
@@ -85,13 +92,16 @@ std::string configText(const std::string& name, int world_size, const std::strin
        "thermochemistry_backend = "
     << backend
     << "\nthermochemistry_allow_unqualified_rates = true\nuv_background_model = none\n"
-       "metal_species_mode = core_elements\n"
-       "\n[mhd]\nenabled = true\nreference_profile = mhd_ref_nonideal_v01\nreconstruction = plm_mc\n\n"
+       "metal_species_mode = core_elements\n";
+  if (mhd) {
+    s << "\n[mhd]\nenabled = true\nreference_profile = mhd_ref_nonideal_v01\nreconstruction = plm_mc\n\n"
        "[mhd_io]\ninitial_field_seed = uniform\ninitial_field_uniform_b_x_comoving = 0.125\noutput_face_flux = "
     << (lifecycle ? "true" : "false") << "\n\n[mhd_performance]\nactive_batch_target_patches = 1\n"
        "\n[mhd_nonideal]\nenabled = true\nohmic_enabled = true\ncoefficient_provider = table\n"
        "coefficient_table_path = "
-    << table.string() << "\ncomposition_id = solar\ngrain_model_id = none\n\n[output]\n";
+    << table.string() << "\ncomposition_id = solar\ngrain_model_id = none\n";
+  }
+  s << "\n[output]\n";
   if (world_size > 1) s << cosmosim::test_support::k_multirank_snapshot_layout;
   s << "run_name = " << name
     << "\noutput_directory = out\noutput_stem = snapshot\nrestart_stem = restart\n"
@@ -109,7 +119,7 @@ int ownerOf(std::uint32_t root, int world_size) {
 }
 
 // Every rank passes the same replicated state; startup keeps the owned leaves.
-co::SimulationState initialState(const co::SimulationConfig& config, int world_size) {
+co::SimulationState initialState(const co::SimulationConfig& config, int world_size, bool refine_last) {
   std::vector<std::uint32_t> mine{0U, 1U, 2U};
   co::SimulationState state;
   state.resizeCells(mine.size() * k_cells);
@@ -172,6 +182,15 @@ co::SimulationState initialState(const co::SimulationConfig& config, int world_s
     sidecar.setValue(layout.elementLane(ph::ChemicalElement::kH), row, (hii + hi) * m);
     sidecar.setValue(layout.elementLane(ph::ChemicalElement::kHe), row, (heiii + hei) * m);
     sidecar.mean_molecular_weight[row] = std::numeric_limits<double>::quiet_NaN();
+  }
+  if (refine_last) {
+    // The thinnest leaf starts refined, so that the derefine pass merges it.
+    co::MemoryGovernor governor;
+    governor.setBaselineOwnedBytes(co::memoryReportBaselineOwnedBytes(co::collectSimulationMemoryReport(state)));
+    cosmosim::amr::ProductionAmrHydroOptions options;
+    options.regrid_memory_governor = &governor;
+    (void)cosmosim::amr::refineProductionPatchInSimulationState(
+        state, cosmosim::amr::patchDescriptorFromStateRow(state, 2U), options);
   }
   return state;
 }
@@ -303,6 +322,41 @@ void requireValidRows(const co::SimulationState& state, const co::SimulationConf
   }
 }
 
+// Global gas mass and H and He element masses of one checkpoint. Open
+// boundaries: leaf 0 feeds mass in through x = 0 and leaf 2 lets it out, so
+// the totals change by the boundary flux of the two untouched end states.
+std::array<double, 3> elementTotals(const co::SimulationState& state, const ph::CompositionLayout& layout) {
+  std::array<double, 3> out{};
+  for (std::size_t row = 0; row < state.cells.size(); ++row) {
+    out[0] += state.cells.mass_code[row];
+    out[1] += state.gas_composition.value(layout.elementLane(ph::ChemicalElement::kH), row);
+    out[2] += state.gas_composition.value(layout.elementLane(ph::ChemicalElement::kHe), row);
+  }
+  MPI_Allreduce(MPI_IN_PLACE, out.data(), 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  return out;
+}
+
+std::uint64_t globalPatches(const co::SimulationState& state, int rank) {
+  std::uint64_t n = 0U;
+  for (std::size_t p = 0; p < state.patches.size(); ++p) {
+    if (state.patches.owning_rank[p] == static_cast<std::uint32_t>(rank)) ++n;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, &n, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+  return n;
+}
+
+// The field is uniform along x and nothing bends it (v is parallel to B), so
+// every face keeps B_x times its area, coarse or fine, and the others stay 0.
+void requireUniformField(const co::SimulationState& state) {
+  const double dx = k_leaf / k_side;
+  const double coarse = 0.125 * dx * dx;
+  for (const double flux : state.magnetic_faces.face_flux_x_comoving) {
+    CHUI_REQUIRE(std::abs(flux - coarse) <= 1.0e-9 * coarse || std::abs(flux - 0.25 * coarse) <= 1.0e-9 * coarse);
+  }
+  for (const double flux : state.magnetic_faces.face_flux_y_comoving) CHUI_REQUIRE(std::abs(flux) <= 1.0e-9 * coarse);
+  for (const double flux : state.magnetic_faces.face_flux_z_comoving) CHUI_REQUIRE(std::abs(flux) <= 1.0e-9 * coarse);
+}
+
 }  // namespace
 
 // argv[1]: case name; argv[2]: directory for the one-rank reference file.
@@ -319,7 +373,12 @@ int main(int argc, char** argv) {
     if (name == "adaptive") backend = "fixed_detailed\nchemistry_adaptive_selection = local_v1";
     if (name == "detailed") backend = "fixed_detailed";
     if (name == "equilibrium") backend = "equilibrium_primordial";
-    const bool lifecycle = name == "lifecycle";
+    // "derefine": step 1 splits the dense leaf, step 2 merges the refined thin
+    // leaf, step 3 advances on the new layout. "derefine_hydro": MHD off.
+    const bool derefine = name == "derefine" || name == "derefine_hydro";
+    const bool mhd = name != "derefine_hydro";
+    const bool lifecycle = name == "lifecycle" || derefine;
+    const std::uint64_t steps = derefine ? k_derefine_steps : k_steps;
     const auto workspace = cosmosim::test_support::createMpiSharedWorkspace("mhd_composition_chemistry_" + name);
     const std::filesystem::path root = workspace.root();
     const co::UnitSystem units = co::makeUnitSystem("kpc", "msun", "km_s");
@@ -332,10 +391,10 @@ int main(int argc, char** argv) {
     MPI_Barrier(MPI_COMM_WORLD);
 
     const auto load = [&](const std::string& run) {
-      return co::loadFrozenConfigFromString(configText(run, world_size, backend, shared_table, lifecycle), run);
+      return co::loadFrozenConfigFromString(configText(run, world_size, backend, shared_table, lifecycle, derefine, mhd), run);
     };
     const auto frozen = load("clean");
-    const co::SimulationState initial = initialState(frozen.config, world_size);
+    const co::SimulationState initial = initialState(frozen.config, world_size, derefine);
     const wf::ReferenceWorkflowRunner runner(frozen);
     // A checkpoint keeps the composition in its module block; restore it as a
     // resumed run does and re-derive the mean molecular weight cache.
@@ -355,26 +414,53 @@ int main(int argc, char** argv) {
       return read(runner.run(root / directory, options));
     };
 
-    const auto clean = run("clean", {.initial_state_override = &initial, .max_steps_override = k_steps});
+    const auto clean = run("clean", {.initial_state_override = &initial, .max_steps_override = steps});
     requireValidRows(clean.second, frozen.config);
 
-    const auto opening = run("opening", {.initial_state_override = &initial, .max_steps_override = k_steps - 1U});
+    const auto opening = run("opening", {.initial_state_override = &initial, .max_steps_override = steps - 1U});
     const auto resumed = run("resumed", {.restart_state_override = &opening.first, .max_steps_override = 1U});
     requireSame(resumed, clean, "restart continuation", lifecycle);
 
     // The last rank (without gas on four) rejects the last step once; the retry
     // runs at half the interval and must equal a clean half step.
     const auto retried = run("retried", {.initial_state_override = &initial,
-                                         .max_steps_override = k_steps,
+                                         .max_steps_override = steps,
                                          .global_step_test_reject_point =
                                              wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf,
-                                         .global_step_test_reject_step = k_steps - 1U,
+                                         .global_step_test_reject_step = steps - 1U,
                                          .global_step_test_reject_rank = world_size - 1});
     wf::ReferenceWorkflowOptions half{.restart_state_override = &opening.first, .max_steps_override = 1U};
     half.dt_time_code = 0.5 * k_dt;
     half.write_outputs = true;
     const auto half_report = runner.run(root / "half", half);
     requireSame(retried, read(half_report), "retried step", lifecycle);
+
+    if (derefine) {
+      const auto layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(frozen.config.physics));
+      // Leaf 0 (rho = 2, X = 0.72) flows in, leaf 2 (rho = 1, X = 0.60) flows out.
+      const std::array<double, 3> per_step{(2.0 - 1.0) * 0.4 * k_dt, (2.0 * 0.72 - 0.60) * 0.4 * k_dt,
+                                           (2.0 * 0.28 - 0.40) * 0.4 * k_dt};
+      const std::array<double, 3> at_start{4.0, 2.0 * 0.72 + 0.30 + 0.60, 2.0 * 0.28 + 0.70 + 0.40};
+      // 3 roots with the last refined (10 leaves) -> leaf 0 split (17) -> the last merged (10).
+      const std::array<std::uint64_t, 3> patches{17U, 10U, 10U};
+      const auto advanced = [&](std::uint64_t n) {
+        return n == steps ? clean : run("to_" + std::to_string(n), {.initial_state_override = &initial,
+                                                                     .max_steps_override = n});
+      };
+      for (std::uint64_t n = 1U; n <= steps; ++n) {
+        const ReadBack at = advanced(n);
+        requireValidRows(at.second, frozen.config);
+        if (mhd) requireUniformField(at.second);
+        CHUI_REQUIRE(globalPatches(at.second, rank) == patches[n - 1U]);
+        const std::array<double, 3> totals = elementTotals(at.second, layout);
+        for (std::size_t i = 0; i < totals.size(); ++i) {
+          const double expected = at_start[i] + static_cast<double>(n) * per_step[i];
+          if (rank == 0) std::printf("%s step %llu budget %zu: %.17g expected %.17g\n", name.c_str(),
+                                     static_cast<unsigned long long>(n), i, totals[i], expected);
+          CHUI_REQUIRE(std::abs(totals[i] - expected) <= 1.0e-10 * expected);
+        }
+      }
+    }
 
     // A checkpoint written with another coefficient table is refused.
     if (name == "hybrid") {
