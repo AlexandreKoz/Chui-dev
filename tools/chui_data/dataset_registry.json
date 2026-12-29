@@ -841,7 +841,7 @@
         "scientifically_qualified": false,
         "production_enabled": false
       },
-      "evidence": "The same integration applied to the source table gives a 2500 A bolometric correction (1 um - 2 keV) of 3.19 against Krawczyk's published per-object mean 2.75 +- 0.40.",
+      "evidence": "Independent review of PR 253: the table extended as Shen et al. 2020 do (Krawczyk infrared, cut-off power law to 500 keV) is within 5% of their Table 1 bolometric corrections (B, UV 1450 A, soft and hard X-ray). This compares that extension, not the shipped 1 um - 2 keV table as it is.",
       "limitations": [
         "owner settings 2026-12-29: L_B = 10^43.3 erg/s, range 1 um - 2 keV",
         "unobscured intrinsic source; no dust re-emission, no X-ray reflection",
