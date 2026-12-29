@@ -66,7 +66,8 @@ constexpr std::uint64_t k_first_id = 9301U;
 constexpr double k_rank_tolerance = 1.0e-8;  // G06
 
 std::string configText(const std::string& name, int world_size, const std::string& backend,
-                       const std::filesystem::path& table, bool lifecycle, bool derefine, bool mhd) {
+                       const std::filesystem::path& table, bool lifecycle, bool derefine, bool mhd,
+                       bool feedback_on) {
   std::ostringstream s;
   s.precision(17);
   s << "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
@@ -91,7 +92,15 @@ std::string configText(const std::string& name, int world_size, const std::strin
     s << "amr_regrid_mode = off\n";
   }
   s <<
-       "\n[physics]\nenable_star_formation = false\nenable_stellar_evolution = false\nenable_feedback = false\n"
+       "\n[physics]\n"
+    << (feedback_on
+            // No cell reaches the threshold, so no star forms; the one star
+            // particle of the initial state returns mass, metals and energy.
+            ? "enable_star_formation = true\nsf_density_threshold_code = 1.0e30\nenable_stellar_evolution = true\n"
+              "enable_feedback = true\nstellar_population_model = chabrier_reference_v1\n"
+              "fb_supernova_model = mechanical_resolved_unresolved\n"
+            : "enable_star_formation = false\nenable_stellar_evolution = false\nenable_feedback = false\n")
+    <<
        "enable_black_hole_agn = false\nenable_tracers = false\nenable_cooling = true\n"
        "thermochemistry_backend = "
     << backend
@@ -186,7 +195,15 @@ std::string ladderTable() {
   return text;
 }
 
-co::SimulationState initialState(const co::SimulationConfig& config, int world_size, bool refine_last) {
+// Row order of a leaf: x fastest, or z fastest (the same cells and values).
+struct InitialOptions {
+  bool refine_last = false;
+  bool z_fastest = false;
+  double density_scale = 1.0;
+  bool star = false;  // one 10^5 Msun star particle, 5 Myr old, in leaf 1
+};
+
+co::SimulationState initialState(const co::SimulationConfig& config, int world_size, const InitialOptions& make) {
   std::vector<std::uint32_t> mine{0U, 1U, 2U};
   co::SimulationState state;
   state.resizeCells(mine.size() * k_cells);
@@ -208,17 +225,23 @@ co::SimulationState initialState(const co::SimulationConfig& config, int world_s
     state.patches.cell_dim_z[p] = k_side;
     for (std::uint32_t c = 0; c < k_cells; ++c) {
       const std::size_t row = p * k_cells + c;
-      const std::uint64_t id = k_first_id + root * k_cells + c;
-      state.cells.center_x_comoving[row] = root * k_leaf + (c % k_side + 0.5) * dx;
-      state.cells.center_y_comoving[row] = ((c / k_side) % k_side + 0.5) * dx;
-      state.cells.center_z_comoving[row] = (c / (k_side * k_side) + 0.5) * dx;
+      const std::uint32_t slow = c / (k_side * k_side);
+      const std::uint32_t mid = (c / k_side) % k_side;
+      const std::uint32_t fast = c % k_side;
+      const std::uint32_t ix = make.z_fastest ? slow : fast;
+      const std::uint32_t iz = make.z_fastest ? fast : slow;
+      // The ID follows the position, so both row orders compare cell by cell.
+      const std::uint64_t id = k_first_id + root * k_cells + ix + k_side * (mid + k_side * iz);
+      state.cells.center_x_comoving[row] = root * k_leaf + (ix + 0.5) * dx;
+      state.cells.center_y_comoving[row] = (mid + 0.5) * dx;
+      state.cells.center_z_comoving[row] = (iz + 0.5) * dx;
       // Leaf 0 is denser, so that the lifecycle case refines it alone.
-      const double density = root == 0U ? 2.0 : 1.0;
+      const double density = (root == 0U ? 2.0 : 1.0) * make.density_scale;
       state.cells.mass_code[row] = density * dx * dx * dx;
       state.cells.patch_index[row] = static_cast<std::uint32_t>(p);
       state.gas_cells.gas_cell_id[row] = id;
       state.gas_cells.density_code[row] = density;
-      state.gas_cells.pressure_code[row] = 200.0;
+      state.gas_cells.pressure_code[row] = 200.0 * density / (root == 0U ? 2.0 : 1.0);
       state.gas_cells.internal_energy_code[row] = 300.0;
       state.gas_cells.velocity_x_peculiar[row] = 0.4;
       state.gas_cells.sound_speed_code[row] = std::sqrt(200.0 * 5.0 / 3.0);
@@ -254,7 +277,28 @@ co::SimulationState initialState(const co::SimulationConfig& config, int world_s
     sidecar.mean_molecular_weight[row] = std::numeric_limits<double>::quiet_NaN();
     if (metals) addMetals(state, layout, row, root);
   }
-  if (refine_last) {
+  if (make.star && ownerOf(1U, world_size) >= 0) {
+    state.resizeParticles(1U);
+    state.particles.position_x_comoving[0] = 1.5 * k_leaf;
+    state.particles.position_y_comoving[0] = 0.5 * k_leaf;
+    state.particles.position_z_comoving[0] = 0.5 * k_leaf;
+    state.particles.mass_code[0] = 1.0e5;
+    state.particle_sidecar.particle_id[0] = 1U;
+    state.particle_sidecar.sfc_key[0] = 1U;
+    state.particle_sidecar.species_tag[0] = static_cast<std::uint32_t>(co::ParticleSpecies::kStar);
+    state.particle_sidecar.owning_rank[0] = static_cast<std::uint32_t>(ownerOf(1U, world_size));
+    state.species.count_by_species.fill(0);
+    state.species.count_by_species[static_cast<std::size_t>(co::ParticleSpecies::kStar)] = 1;
+    state.star_particles.resize(1U);
+    state.star_particles.particle_index[0] = 0U;
+    state.star_particles.formation_scale_factor[0] = 1.0;
+    state.star_particles.birth_mass_code[0] = 1.0e5;
+    state.star_particles.metallicity_mass_fraction[0] = 0.01;
+    state.star_particles.birth_key[0] = 1U;
+    state.star_particles.stellar_age_years_last[0] = 5.0e6;
+    state.rebuildSpeciesIndex();
+  }
+  if (make.refine_last) {
     // The thinnest leaf starts refined, so that the derefine pass merges it.
     co::MemoryGovernor governor;
     governor.setBaselineOwnedBytes(co::memoryReportBaselineOwnedBytes(co::collectSimulationMemoryReport(state)));
@@ -450,6 +494,10 @@ int main(int argc, char** argv) {
     // leaf, step 3 advances on the new layout. "derefine_hydro": MHD off.
     const bool derefine = name == "derefine" || name == "derefine_hydro";
     const bool mhd = name != "derefine_hydro";
+    // "zfast": the hybrid case with z-fastest rows, compared against the
+    // x-fastest one-rank result. "feedback": a supernova in magnetized gas.
+    const bool z_fastest = name == "zfast";
+    const bool feedback = name == "feedback";
     const bool lifecycle = name == "lifecycle" || derefine;
     const std::uint64_t steps = derefine ? k_derefine_steps : k_steps;
     // Magnetized 16^3 leaves exceed the MP02 per-cell limit, so only MHD off
@@ -470,17 +518,22 @@ int main(int argc, char** argv) {
     const co::UnitSystem units = co::makeUnitSystem("kpc", "msun", "km_s");
     const fx::TableSpec table = fx::writeTable(
         units, 5.0e-5,
-        "chui_b3_table_" + name + "_np" + std::to_string(world_size) + "_rank" + std::to_string(rank), 0.3, 4.0, 3.5);
+        "chui_b3_table_" + name + "_np" + std::to_string(world_size) + "_rank" + std::to_string(rank), 0.3, 4.0, 3.5,
+        0.0, 0.0, feedback ? 9.0 : 1.0);
     // Every rank reads the table named in the shared configuration.
     const std::filesystem::path shared_table = root / "table.h5";
     if (rank == 0) std::filesystem::copy_file(table.path, shared_table);
     MPI_Barrier(MPI_COMM_WORLD);
 
     const auto load = [&](const std::string& run) {
-      return co::loadFrozenConfigFromString(configText(run, world_size, backend, shared_table, lifecycle, derefine, mhd), run);
+      return co::loadFrozenConfigFromString(configText(run, world_size, backend, shared_table, lifecycle, derefine, mhd, feedback), run);
     };
     const auto frozen = load("clean");
-    const co::SimulationState initial = initialState(frozen.config, world_size, derefine);
+    const co::SimulationState initial = initialState(frozen.config, world_size,
+                                                      {.refine_last = derefine,
+                                                       .z_fastest = z_fastest,
+                                                       .density_scale = feedback ? 1.25e7 : 1.0,
+                                                       .star = feedback});
     const wf::ReferenceWorkflowRunner runner(frozen);
     // A checkpoint keeps the composition in its module block; restore it as a
     // resumed run does and re-derive the mean molecular weight cache.
@@ -562,6 +615,49 @@ int main(int argc, char** argv) {
       }
     }
 
+    if (feedback) {
+      // The same run with the star inert. Every gram and every element the gas
+      // gains must be what the star lost, deposited once; the retried and
+      // restarted runs above already equal their clean runs bit for bit.
+      const auto quiet_config = co::loadFrozenConfigFromString(
+          configText("quiet", world_size, backend, shared_table, false, false, mhd, false), "quiet");
+      wf::ReferenceWorkflowOptions options{.initial_state_override = &initial, .max_steps_override = steps};
+      options.dt_time_code = k_dt;
+      options.write_outputs = true;
+      const ReadBack quiet = read(wf::ReferenceWorkflowRunner(quiet_config).run(root / "quiet", options));
+      const auto layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(frozen.config.physics));
+      // gas mass, star mass, gas thermal + kinetic energy, H, He, metals.
+      const auto totals = [&](const co::SimulationState& state) {
+        std::array<double, 6> out{};
+        for (std::size_t row = 0; row < state.cells.size(); ++row) {
+          const double m = state.cells.mass_code[row];
+          const double v = state.gas_cells.velocity_x_peculiar[row];
+          const double vy = state.gas_cells.velocity_y_peculiar[row];
+          const double vz = state.gas_cells.velocity_z_peculiar[row];
+          out[0] += m;
+          out[2] += m * (state.gas_cells.internal_energy_code[row] + 0.5 * (v * v + vy * vy + vz * vz));
+          out[3] += state.gas_composition.value(layout.elementLane(ph::ChemicalElement::kH), row);
+          out[4] += state.gas_composition.value(layout.elementLane(ph::ChemicalElement::kHe), row);
+        }
+        for (std::size_t p = 0; p < state.particles.size(); ++p) out[1] += state.particles.mass_code[p];
+        out[5] = out[0] - out[3] - out[4];
+        MPI_Allreduce(MPI_IN_PLACE, out.data(), static_cast<int>(out.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        return out;
+      };
+      const auto on = totals(clean.second);
+      const auto off = totals(quiet.second);
+      const double returned = off[1] - on[1];
+      if (rank == 0) {
+        std::printf("feedback np=%d returned %.17g gas gain %.17g H %.6g He %.6g metals %.6g energy gain %.6g\n",
+                    world_size, returned, on[0] - off[0], on[3] - off[3], on[4] - off[4], on[5] - off[5],
+                    on[2] - off[2]);
+      }
+      CHUI_REQUIRE(returned > 1.0);
+      CHUI_REQUIRE(std::abs((on[0] + on[1]) - (off[0] + off[1])) <= 1.0e-12 * off[0]);
+      CHUI_REQUIRE(on[3] > off[3] && on[4] > off[4] && on[5] - off[5] > 0.0);
+      CHUI_REQUIRE(on[2] > off[2] * (1.0 + 1.0e-9));
+    }
+
     // A checkpoint written with another coefficient table is refused.
     if (name == "hybrid") {
       if (rank == 0) {
@@ -596,9 +692,10 @@ int main(int argc, char** argv) {
       CHUI_REQUIRE(fraction > 0.30 + 1.0e-6);
     }
 
-    const std::filesystem::path reference = reference_dir / ("chui_b3_reference_" + name + ".bin");
+    const std::filesystem::path reference =
+        reference_dir / ("chui_b3_reference_" + std::string(z_fastest ? "hybrid" : name) + ".bin");
     if (rank == 0) {
-      if (world_size == 1) {
+      if (world_size == 1 && !z_fastest) {
         std::ofstream out(reference, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(result.data()),
                   static_cast<std::streamsize>(result.size() * sizeof(double)));

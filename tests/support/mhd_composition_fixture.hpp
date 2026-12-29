@@ -191,7 +191,7 @@ struct TableSpec {
 inline TableSpec writeTable(const core::UnitSystem& units, double eta_code_target,
                             const std::string& tag = "chui_pass19_composition_table_v1",
                             double mu_low = 0.3, double mu_high = 4.0, double log_t_margin = 1.0,
-                            double hall_ratio = 0.0, double ambipolar_ratio = 0.0) {
+                            double hall_ratio = 0.0, double ambipolar_ratio = 0.0, double log_rho_above = 1.0) {
   const mhd::MhdPhysicalPropertyModel model{.units = &units, .mean_molecular_weight = 1.0};
   // mu (proton masses) of the fixture spans roughly [0.5, 2.5]; |B| spans
   // the seeded field [0.3, 0.7]. Axes are widened by +-1 dex.
@@ -199,7 +199,7 @@ inline TableSpec writeTable(const core::UnitSystem& units, double eta_code_targe
   const mhd::MhdCellPhysicalProperties hi = model.evaluateWithMeanMolecularWeight(k_rho, k_pressure, 1.0, 1.0, mu_high);
   CHUI_REQUIRE(lo.closure_valid && hi.closure_valid);
   const double log_rho = std::log10(lo.rho_phys_cgs);
-  const std::vector<double> axis_rho{log_rho - 1.0, log_rho + 1.0};
+  const std::vector<double> axis_rho{log_rho - 1.0, log_rho + log_rho_above};
   const std::vector<double> axis_t{std::log10(lo.temperature_k) - log_t_margin,
                                    std::log10(hi.temperature_k) + log_t_margin};
   const std::vector<double> axis_b{std::log10(lo.b_phys_gauss) - 1.0, std::log10(hi.b_phys_gauss) + 1.0};
