@@ -13,7 +13,7 @@ run) and this lane's reading. The reviewer checks them and must agree to every "
 
 ## Order, nearest done first
 
-`MHD-C20-01`, `MHD-C20-04`, `EXP-S03-a`, `MHD-C20-02`, `RBA-K10`, `BAR-H01`, `BAR-C02` (after A6), `RBA-K08`.
+`MHD-C20-01`, `MHD-C20-04`, `EXP-S03-a`, `MHD-C20-02`, `RBA-K10`, `BAR-H01`, `RBA-K08`.
 
 ## MHD-C20-01: restart set visible only after collective acceptance
 
@@ -148,7 +148,7 @@ measured smooth convergence"; F3 "Every wave branch transports all enabled field
 | Stage | Required |
 | --- | --- |
 | Reach | Every valid pair of integrator (`muscl_hancock`, `ctu`), reconstruction (linear, PPM) and solver (HLLC, with the HLLE fallback) from a `.param.txt` file |
-| Numerics | F1 and F3 tests as quoted; multi-axis and oblique shocks; positivity; contact and high Mach |
+| Numerics | Short correctness tests of repaired code (F1 predictor sign and scale factor, F3 fallback fluxes) |
 | AMR | Refluxed, conservative across levels, passive fields included |
 | MPI | 1, 2, 4 ranks |
 | Retry | A rejected step restores the previous state exactly, flux registers included |
@@ -157,29 +157,14 @@ measured smooth convergence"; F3 "Every wave branch transports all enabled field
 | Modes | Section 6 and 9: each of the four modes runs CPU only, with restart and MPI |
 | Memory | Section 5.1: "Reserve actual concurrent batches; no whole-mesh scratch mirror" |
 
-Lacks: the only registered smooth convergence test is a 1D sine wave at a = 1 asking for order 0.15, so F1's
-evidence does not exist; no lifecycle test; uniform-path geometry, row maps, face lookup, conserved state, ghost
-snapshot and face records are not admitted. "CPU performance" is a measurement, which the plan leaves outside the
-3 January goal.
+**Convergence evidence: not done.** The owner, 29 December: "dont need to perform the convergence tests worry more
+about code ok". So none of these is run or claimed as passed, and the register's validation column stays "no": smooth
+convergence in x, y and z, at a ≠ 1; the integrator, reconstruction and solver convergence comparisons; multi-axis
+and oblique shock convergence; CPU performance. The only registered smooth test is a 1D sine wave at a = 1 asking
+for order 0.15, which shows none of them.
 
-## BAR-C02: fixed reference chemistry
+Lacks (code): no lifecycle test; uniform-path geometry, row maps, face lookup, conserved state, ghost snapshot and
+face records are not admitted; a short test of the F1 predictor sign and scale factor was not found; the shared
+particle and gas memory (A24) comes first for condition 3. The reviewer decides whether the "simplified" CTU in
+`docs/configuration.md` meets section 2's "multidimensional unsplit CTU".
 
-Specification: v10 section 2: "Fixed equilibrium/analytic test backends and fixed detailed non-equilibrium reference
-including selected metal ions/molecules", ACCEPTED-SCOPE, evidence "Exact network inventory, reaction data, solver
-accuracy". Section 4.2: "Define a concrete reaction database, table dimensionality, interpolation, valid bounds,
-physical units ... before declaring any scientific model complete" and "A subcycle exhaustion is a rejection/retry,
-not a partially advanced physical source." Section 3.2: "commit a complete, conserved, correctly timed update or
-restore the previous legal state". Section 11 leaves the "Exact H/He/H₂, C/O/Si/Fe network and rates" open:
-"Define validated physics manifests with license/provenance and reference comparisons before claiming complete
-models".
-
-| Stage | Required |
-| --- | --- |
-| Reach | `analytic_reference`, `equilibrium_primordial` and `fixed_detailed` with the ion ladders, from a `.param.txt` file |
-| AMR, MPI, retry, restart, output | As `BAR-H01`, with species, element, charge and energy budgets; all four modes |
-| Memory | Source-stage rows admitted; composition records shared with `BAR-H01` are not |
-
-State of the data: the networks and the ion-ladder loader are in the code. The ion dataset is not in the repository
-or this machine. The repository's own review of it says `verification unverified`, no metal photo-rates, no low
-temperature dielectronic resonances, range 1e4 to 1e8 K, licence unresolved. The hybrid and detailed rate sets need
-`thermochemistry_allow_unqualified_rates`. **Blocked on an owner choice and on data**; see the thread.
