@@ -51,6 +51,7 @@
 #include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
 #include "cosmosim/io/io_contract.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
+#include "cosmosim/io/restart_set.hpp"
 #include "cosmosim/physics/effective_multiphase_ism.hpp"
 #include "cosmosim/io/snapshot_hdf5.hpp"
 
@@ -338,7 +339,9 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::run(
 
 ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
     const std::filesystem::path* output_root_override,
-    const ReferenceWorkflowOptions& options) const {
+    const ReferenceWorkflowOptions& caller_options) const {
+  // Holds the pointer to a checkpoint this run reads itself.
+  ReferenceWorkflowOptions options = caller_options;
   // Runtime output-root overrides must cover diagnostics/analysis as well as
   // snapshots and restarts. Preserve the frozen configuration for provenance,
   // but pass a runtime copy with the effective root to output-producing modules.
@@ -453,6 +456,31 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
       }
       mpi_context.rethrowCollectivePreparationFailure(attach_failure, "node memory pool attach");
     }
+  }
+  std::optional<io::RestartReadResult> resumed_checkpoint;
+  if (!caller_options.resume_checkpoint_path.empty()) {
+    std::exception_ptr resume_failure;
+    try {
+      if (caller_options.restart_state_override != nullptr) {
+        throw std::invalid_argument(
+            "ReferenceWorkflowOptions cannot provide both resume_checkpoint_path and restart_state_override");
+      }
+      std::filesystem::path member = caller_options.resume_checkpoint_path;
+      if (member.extension() == ".complete") {
+        member = io::restartSetMemberPath(
+            member, static_cast<std::uint32_t>(mpi_context.worldRank()),
+            static_cast<std::uint32_t>(mpi_context.worldSize()), &memory_governor);
+      } else if (mpi_context.worldSize() > 1) {
+        throw std::invalid_argument(
+            "resuming on several ranks needs the set's completion marker (<restart_stem>_<step>.complete)");
+      }
+      resumed_checkpoint = io::readRestartCheckpointHdf5(
+          member, io::RestartReadPolicy{.memory_governor = &memory_governor});
+      options.restart_state_override = &*resumed_checkpoint;
+    } catch (...) {
+      resume_failure = std::current_exception();
+    }
+    mpi_context.rethrowCollectivePreparationFailure(resume_failure, "restart checkpoint read");
   }
   const RuntimeServices runtime_services{
       .mpi_context = mpi_context,
@@ -1017,6 +1045,12 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
           memory_report->governor_snapshot->pressure));
     }
     console_reporter.emitStartup(startup_status);
+    // Everything the run needs from a checkpoint it read is now live state;
+    // do not keep a second copy of it through the time loop.
+    if (resumed_checkpoint.has_value()) {
+      options.restart_state_override = nullptr;
+      resumed_checkpoint.reset();
+    }
 
     HydroAmrRuntime& hydro_callback = *runtime_composition.hydro_amr;
     auto effective_eos_table = runtime_composition.effective_eos_table;

@@ -1024,3 +1024,16 @@ No restart schema number changes.
 * `/state/particle_sidecar/neutrino_density_contrast` (`float64`) is written only for `delta_f`, and is part of
   the payload hash when present.
 * Thermal momenta and mass eigenstates are not stored: they are functions of (`particle_seed`, particle ID).
+
+## Resuming from the command line
+
+`./chui run CONFIG --resume PATH` (or `cosmosim_harness CONFIG --resume PATH`) continues from a checkpoint.
+
+- One rank: `PATH` is the checkpoint `.hdf5` file.
+- Several ranks: `PATH` is the set's `<restart_stem>_<step>.complete` marker, in the shared run directory. Every rank
+  reads its own member. The rank count must match the one that wrote the set.
+- The configuration is checked against the checkpoint as for every resume; a mismatch is refused.
+- The read is made under the run's memory governor.
+- A resumed run takes up to `numerics.max_global_steps` further steps and still stops at `numerics.time_end_code`.
+- A checkpoint the run would overwrite is refused as usual: an accepted set of the same step stays.
+
