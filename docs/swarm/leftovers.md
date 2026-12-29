@@ -16,6 +16,9 @@ source files reverted the mixed case stops again with the same message.
 tables, controller callbacks, composition face records, the restart-set marker, the equilibrium closure's copy, the
 multiphase table) stay with `A14`. The order file for that remaining part is not written yet.
 
+What `A17` (#248) leaves open also stays under `A17`. The register placed it there; the owner has not approved that
+placement.
+
 ## Leftovers by order
 
 | Leftover | From | Order |
@@ -94,6 +97,8 @@ multiphase table) stay with `A14`. The order file for that remaining part is not
 | A bright source shining into dense gas aborts the run, fail-closed, in the first-order transport step (`radiation_transport.cpp`): about `n_H` 1e3 cm^-3 with 125 pc cells at full light speed, the default | #245 review | C11 |
 | A grey run without ionization on very opaque cells stops at `rt_c_fraction` 0.1 and 0.01, in the local solve; not investigated | #245 review | C11 (placed here by the register) |
 | No convergence study in `rt_c_fraction` or resolution | #245 | C11 (placed here by the register) |
+| He III factor 2 not checked against Hummer 1994; He+ fit used outside its range | #218 | C11 (placed here by the register) |
+| Science output of ionizing runs is not checked; the front, expansion and UV background checks do not run from a deck | #245 | C11 (placed here by the register) |
 | MHD with ionizing radiation is refused (refusal) | #245 | C7 |
 | No momentum gate on the photoionization path; long exponential-tail runs are refused | #182, #184 | C11 (placed here by the register) |
 | Grey thermal path has no row-order test | #194 | C7 |

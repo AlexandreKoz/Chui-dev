@@ -37,7 +37,7 @@ All 178 rows, by column:
 | --- | --- | --- | --- | --- | --- |
 | Source written | 25 | 132 | 21 | - | - |
 | Reachable | 81 | 46 | 32 | 19 | - |
-| Tested | - | 89 | 41 | - | 48 |
+| Tested | - | 90 | 40 | - | 48 |
 
 No row is source complete, validated or performance measured.
 
@@ -53,7 +53,7 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | A1 | DELIVERED | Kicks checked by cell ID on 1, 2 and 4 ranks, restart, MHD on and off (#177) | A23 (leftovers) |
 | A2 | PARTIAL | Retry with `stale_within_cadence` is refused; `MHD-F8` stays partial; rollback admission refusal untested | A23 |
 | A3 | PARTIAL | `EXP-I04` is in the order's row and is not admitted (#210, #217) | A14 |
-| A4 | PARTIAL | A fresh radiation state is still written before the commit vote (#214) | C5 |
+| A4 | PARTIAL | A fresh radiation state is still written before the commit vote (#214) | C11 |
 | A5 | DELIVERED | Mixed ghosts average donor pressures, the owner's choice (#188) | A16 (leftovers) |
 | A8 | PARTIAL | CLASS gate not run; no registered end-to-end zoom test; refined MHD with response tested on one rank (#221, #248) | A17 |
 | B1 | DELIVERED | Tiled execution within 512 B as counted; composition buffers counted by B2 (#178, #208) | B9 (leftovers) |
@@ -62,7 +62,7 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | B5 | PARTIAL | Gravity and cooling work terms open; `MHD-N06` moved to B7 (#189, #192) | B11, B7 |
 | C1 | DELIVERED | Faults around every rename and sync on 1, 2 and 4 ranks (#171). No multi-node filesystem | A23 (leftovers) |
 | C2 | DELIVERED | Budgets close as vectors; old checkpoints load (#174) | C8 (leftovers) |
-| C3 | DELIVERED | Gross and net photons, energy ledger, collective rank failures (#175, #181) | C5 (leftovers) |
+| C3 | DELIVERED | Gross and net photons, energy ledger, collective rank failures (#175, #181) | C11 (leftovers) |
 | C4 | DELIVERED | Every cell found and target width kept (#185) | C8 (leftovers) |
 | C5 | PARTIAL | Photoionization is admitted without MHD (#218, #245). No spectral tables; a bright source into dense gas aborts; refused with MHD | C12, C11, C7 |
 | C6 | PARTIAL | Gas drag, friction timestep limit and tidal context missing (#220) | C8 |
@@ -77,7 +77,7 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | A9 | PARTIAL | Refused combinations; AMR gas and admission not shown; no cross-method check (#232) | A21 |
 | D3 | PARTIAL | The two-moment force fix, the proton loss fix and the order file are merged; cosmic rays are still refused (#234, #244) | D3 |
 | A13 | PARTIAL | No real-deck run with the new table; AMR, retry and output not exercised (#237, #247) | A11 |
-| A20 | DELIVERED | #243 added the missing AMR gas test with the gravity limit binding (#239) | A23 (leftovers) |
+| A20 | DELIVERED | #243 added the missing AMR gas test with the gravity limit binding (#239) | Lead (leftovers) |
 | A14 | PARTIAL | Four buffers, the readback buffer and the multiphase table admitted; the rest of its rows open (#241, #247) | A14 |
 | A15 | PARTIAL | Five defects fixed; retry, rank and stale-particle items open (#243, #249) | A23 |
 | A16 | PARTIAL | Decks moved off legacy cooling; mixed ghost, H2, CMB term, energy ledger and choices open (#242) | A16 |
@@ -157,6 +157,7 @@ merged pull request touched meet none of the five on record.
 | `BAR-F01` | not shown | no registered test on several ranks | per-source scratch not admitted | part | part | `unit_stellar_population_feedback` | #229 | no |
 | `EXP-N04` | met | no run with AMR gas; no rejected step with gas | not shown for every new buffer | part | part | `integration_initial_condition_manifest_runtime`, `integration_neutrino_particles_runtime_mpi_np4` | #232 | no |
 | `EXP-N05-b` | met | no run with AMR gas | not shown for every new buffer | pending | part | `integration_neutrino_particles_runtime_mpi_np4`, `unit_neutrino_methods` | #232 | no |
+| `EXP-CR01` | refused at startup | no run calls the loss function; no lifecycle | not shown | part | part | `unit_cosmic_ray_transport` | #244 | no |
 | `EXP-CR03` | refused at startup | no lifecycle | 24 B per cell outside admission | part | part | `unit_cosmic_ray_transport` | #228, #234 | no |
 | `EXP-CR04-b` | refused at startup | no lifecycle | not shown | part | part | `unit_cosmic_ray_transport` | #228 | no |
 | `EXP-I04` | no run refuses at a small limit for the AGN buffer | not shown | several buffers not admitted | part | part | `unit_composition_transport`, `unit_observables_kernels`, `integration_mhd_output_set_mpi_np4` | #241, #247 | no |
@@ -364,7 +365,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 | `EXP-R03` | P1 VET, ordinates, FLD | C9 | partial | no | not mapped | no | no |
 | `EXP-R04` | P1 Causal direct rays | C9 | partial | no | not mapped | no | no |
 | `EXP-R05` | P1 Monte Carlo and scattering | C9 | partial | no | not mapped | no | no |
-| `EXP-CR01` | P0 Grey cosmic-ray state | D3 | partial | refused | no | no | no |
+| `EXP-CR01` | P0 Grey cosmic-ray state | D3 | partial | refused | partial | no | no |
 | `EXP-CR02-a` | P0 Field-aligned transport | D3 | partial | refused | no | no | no |
 | `EXP-CR02-b` | P1 Anisotropic diffusion solver | D4 | partial | refused | no | no | no |
 | `EXP-CR03` | P1 Two-moment runtime | D4 | partial | refused | partial | no | no |
