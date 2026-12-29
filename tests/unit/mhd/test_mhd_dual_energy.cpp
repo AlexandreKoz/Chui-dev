@@ -108,15 +108,24 @@ bool applyPeriodicSelection(const MhdPatchGeometry& g, const MhdFaceFluxView& fa
             std::as_const(gas).momentumX(), std::as_const(gas).momentumY(),
             std::as_const(gas).momentumZ()};
         double closing = 0.0;
+        double near = 0.0;
+        double far = 0.0;
         for (std::size_t axis = 0; axis < 3U; ++axis) {
-          for (const std::size_t step : {std::size_t{1}, n[axis] - 1U}) {
+          const auto at_offset = [&](std::size_t offset) {
             std::array<std::size_t, 3> at{i, j, k};
-            at[axis] = (at[axis] + step) % n[axis];
+            at[axis] = (at[axis] + offset) % n[axis];
             const std::size_t other = g.cellIndex(at[0], at[1], at[2]);
-            closing += (step == 1U ? -0.5 : 0.5) * momentum[axis][other] / gas.rho()[other];
+            return momentum[axis][other] / gas.rho()[other];
+          };
+          const double one = at_offset(n[axis] - 1U) - at_offset(1U);
+          const double two = at_offset((2U * n[axis] - 2U) % n[axis]) - at_offset(2U % n[axis]);
+          closing += 0.5 * one;
+          if (one > 0.0) {
+            near += one;
+            far += std::max(one, two);
           }
         }
-        const bool compressing = closing > 0.0 &&
+        const bool compressing = closing > 0.0 && near > k_mhd_shock_jump_fraction * far &&
             closing * closing > k_gamma * gas.entropy()[c] * std::pow(rho, k_gamma - 2.0);
         ok = mhdApplyDualEnergyCell(rho, kinetic, magnetic, before[c], e_max, k_gamma,
                                     {},

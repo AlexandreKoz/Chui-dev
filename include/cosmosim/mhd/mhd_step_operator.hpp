@@ -157,12 +157,15 @@ struct MhdDualEnergyLedger {
   MhdDualEnergyLedger& operator+=(const MhdDualEnergyLedger& rhs) noexcept;
 };
 
+// Shock test of the selection: the part of the closing velocity jump across two
+// cells each side that happens within one cell each side (owner, 2026-12-29).
+inline constexpr double k_mhd_shock_jump_fraction = 0.65;
 [[nodiscard]] bool mhdUsesTotalEnergy(double thermal_from_total, double total_energy,
                                       double neighbourhood_energy,
                                       const MhdDualEnergyThresholds& thresholds) noexcept;
 // rho s, s = p / rho^gamma, for a thermal energy density p / (gamma - 1).
 [[nodiscard]] double mhdEntropyDensityFromThermal(double rho, double thermal, double gamma) noexcept;
-// Selection for one cell after a stage. A compressing cell also keeps E when its
+// Selection for one cell after a stage. A shocked cell also keeps E when its
 // thermal energy is above the tracer's (shock heat). Either resets rho s from E, or
 // rebuilds E from rho s and books the difference times `volume`. Returns false,
 // leaving both untouched, when the entropy energy is not finite and positive.

@@ -2472,17 +2472,21 @@ void MhdLevelStepper::neighbourhoodEnergy(std::size_t patch_index, BatchSlot& sl
     return g.cellIndex(static_cast<std::size_t>(c[0]), static_cast<std::size_t>(c[1]),
                        static_cast<std::size_t>(c[2]));
   };
-  // Face-neighbour normal velocities for the compression test, kept in the six
-  // increment lanes the selection does not otherwise use: lane 2 axis + side.
-  // A face with no neighbour (wall, open) keeps the cell's own velocity.
-  const std::array<std::span<double>, 6> beside{
-      patch.increment.rho(), patch.increment.momentumX(), patch.increment.momentumY(),
+  // Normal-velocity jumps for the shock test, d = v(lower) - v(upper), across one
+  // and two cells each side, kept in the six increment lanes the selection does
+  // not otherwise use. A wall or open face repeats the cell's own velocity.
+  const std::array<std::span<double>, 3> jump_one{
+      patch.increment.rho(), patch.increment.momentumX(), patch.increment.momentumY()};
+  const std::array<std::span<double>, 3> jump_two{
       patch.increment.momentumZ(), patch.increment.metalMass(), patch.increment.entropy()};
   const MhdGasStateSoa& gas = std::as_const(*patch.binding.gas);
   const std::array<std::span<const double>, 3> momentum{gas.momentumX(), gas.momentumY(),
                                                         gas.momentumZ()};
   const auto velocity = [&](std::size_t axis, std::size_t cell) {
     return momentum[axis][cell] / gas.rho()[cell];
+  };
+  const auto side_kind = [&](std::size_t axis, bool upper) {
+    return upper ? patch.boundary.upper[axis] : patch.boundary.lower[axis];
   };
   // Neighbours inside the patch, wrapping on an axis the patch spans.
   std::array<std::int64_t, 3> c{};
@@ -2491,11 +2495,30 @@ void MhdLevelStepper::neighbourhoodEnergy(std::size_t patch_index, BatchSlot& sl
       for (c[0] = 0; c[0] < n[0]; ++c[0]) {
         double value = energy[at(c)];
         for (std::size_t axis = 0; axis < 3U; ++axis) {
+          double one = 0.0;
+          double two = 0.0;
+          for (const std::int64_t offset : {std::int64_t{-2}, std::int64_t{-1}, std::int64_t{1},
+                                            std::int64_t{2}}) {
+            std::array<std::int64_t, 3> other = c;
+            other[axis] += offset;
+            const bool outside = other[axis] < 0 || other[axis] >= n[axis];
+            const MhdBoundaryKind kind = side_kind(axis, offset > 0);
+            if (outside && kind == MhdBoundaryKind::kNeighborPatch) {
+              continue;  // added from the ghost cells below
+            }
+            if (outside && kind == MhdBoundaryKind::kPeriodic) {
+              other[axis] = (other[axis] % n[axis] + n[axis]) % n[axis];
+            } else if (outside) {
+              other = c;
+            }
+            const double signed_velocity = (offset < 0 ? 1.0 : -1.0) * velocity(axis, at(other));
+            (offset == -1 || offset == 1 ? one : two) += signed_velocity;
+          }
+          jump_one[axis][at(c)] = one;
+          jump_two[axis][at(c)] = two;
           for (const std::int64_t step : {std::int64_t{-1}, std::int64_t{1}}) {
             std::array<std::int64_t, 3> other = c;
             other[axis] += step;
-            double& neighbour_velocity = beside[2U * axis + (step > 0 ? 1U : 0U)][at(c)];
-            neighbour_velocity = velocity(axis, at(c));
             if (other[axis] < 0 || other[axis] >= n[axis]) {
               if (patch.boundary.lower[axis] != MhdBoundaryKind::kPeriodic) {
                 continue;  // another patch (below), or a wall or open face
@@ -2503,7 +2526,6 @@ void MhdLevelStepper::neighbourhoodEnergy(std::size_t patch_index, BatchSlot& sl
               other[axis] = (other[axis] + n[axis]) % n[axis];
             }
             value = std::max(value, energy[at(other)]);
-            neighbour_velocity = velocity(axis, at(other));
           }
         }
         largest[at(c)] = value;
@@ -2514,19 +2536,38 @@ void MhdLevelStepper::neighbourhoodEnergy(std::size_t patch_index, BatchSlot& sl
   const auto take = [&](std::array<std::int64_t, 3> ghost, double value,
                         const std::array<double, 3>& ghost_velocity) {
     std::size_t outside = 0U;
-    std::size_t lane = 0U;
+    std::size_t axis_out = 0U;
+    std::int64_t depth = 0;
+    bool upper = false;
     for (std::size_t axis = 0; axis < 3U; ++axis) {
-      if (ghost[axis] == -1 || ghost[axis] == n[axis]) {
+      if (ghost[axis] < 0 || ghost[axis] >= n[axis]) {
         ++outside;
-        lane = 2U * axis + (ghost[axis] < 0 ? 0U : 1U);
-        ghost[axis] = ghost[axis] < 0 ? 0 : n[axis] - 1;
-      } else if (ghost[axis] < 0 || ghost[axis] >= n[axis]) {
-        return;
+        axis_out = axis;
+        upper = ghost[axis] >= n[axis];
+        depth = upper ? ghost[axis] - n[axis] + 1 : -ghost[axis];
       }
     }
-    if (outside == 1U) {
-      largest[at(ghost)] = std::max(largest[at(ghost)], value);
-      beside[lane][at(ghost)] = ghost_velocity[lane / 2U];
+    if (outside != 1U || depth > 2) {
+      return;
+    }
+    std::array<std::int64_t, 3> cell = ghost;
+    cell[axis_out] = upper ? n[axis_out] - 1 : 0;
+    if (depth == 1) {
+      largest[at(cell)] = std::max(largest[at(cell)], value);
+    }
+    if (side_kind(axis_out, upper) != MhdBoundaryKind::kNeighborPatch) {
+      return;  // wrapped or repeated above
+    }
+    const double signed_velocity = (upper ? -1.0 : 1.0) * ghost_velocity[axis_out];
+    if (depth == 1) {
+      jump_one[axis_out][at(cell)] += signed_velocity;
+      // The same ghost is two cells from the next cell in.
+      cell[axis_out] += upper ? -1 : 1;
+      if (cell[axis_out] >= 0 && cell[axis_out] < n[axis_out]) {
+        jump_two[axis_out][at(cell)] += signed_velocity;
+      }
+    } else {
+      jump_two[axis_out][at(cell)] += signed_velocity;
     }
   };
   const HaloPlan& plan = patch.halo;
@@ -2592,12 +2633,11 @@ void MhdLevelStepper::selectDualEnergy(double scale_factor, double ledger_weight
       const MhdPatchGeometry& g = patch.binding.geometry;
       MhdGasStateSoa& gas = *patch.binding.gas;
       const std::span<const double> largest = std::as_const(patch.increment).totalEnergy();
-      const MhdGasStateSoa& beside = std::as_const(patch.increment);
-      // Velocity change toward the cell, per cell width: -dx div v.
-      const auto closing = [&](std::size_t cell) {
-        return 0.5 * (beside.rho()[cell] - beside.momentumX()[cell] + beside.momentumY()[cell] -
-                      beside.momentumZ()[cell] + beside.metalMass()[cell] - beside.entropy()[cell]);
-      };
+      const MhdGasStateSoa& jumps = std::as_const(patch.increment);
+      const std::array<std::span<const double>, 3> jump_one{jumps.rho(), jumps.momentumX(),
+                                                            jumps.momentumY()};
+      const std::array<std::span<const double>, 3> jump_two{jumps.momentumZ(), jumps.metalMass(),
+                                                            jumps.entropy()};
       const double volume = g.dx_comoving * g.dy_comoving * g.dz_comoving;
       MhdDualEnergyLedger ledger{};
       std::size_t refused = 0U;
@@ -2614,9 +2654,20 @@ void MhdLevelStepper::selectDualEnergy(double scale_factor, double ledger_weight
                 g, faceLane(patch, 0U), faceLane(patch, 1U), faceLane(patch, 2U), i, j, k);
             const double magnetic =
                 0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / scale_factor;
-            // Compressing faster than the sound speed of the tracer's gas.
-            const double speed = closing(cell);
-            const bool compressing = speed > 0.0 &&
+            // A shock: compressing faster than the sound speed of the tracer's
+            // gas, with most of the closing jump within one cell each side.
+            double speed = 0.0;  // -dx div v
+            double near = 0.0;
+            double far = 0.0;
+            for (std::size_t axis = 0; axis < 3U; ++axis) {
+              const double one = jump_one[axis][cell];
+              speed += 0.5 * one;
+              if (one > 0.0) {
+                near += one;
+                far += std::max(one, jump_two[axis][cell]);
+              }
+            }
+            const bool compressing = speed > 0.0 && near > k_mhd_shock_jump_fraction * far &&
                 speed * speed > gamma * gas.entropy()[cell] * std::pow(rho, gamma - 2.0);
             if (!mhdApplyDualEnergyCell(rho, kinetic, magnetic, gas.totalEnergy()[cell],
                                         largest[cell], gamma, *m_config.dual_energy, volume,
