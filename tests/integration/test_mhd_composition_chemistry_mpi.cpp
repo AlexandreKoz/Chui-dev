@@ -39,9 +39,11 @@
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/physics/composition_particle_closure.hpp"
 #include "cosmosim/physics/composition_transport.hpp"
+#include "cosmosim/physics/metal_ion_network.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
 
 namespace {
@@ -52,8 +54,9 @@ namespace wf = cosmosim::workflows;
 namespace fx = mhd_composition_fixture;
 
 constexpr std::uint32_t k_roots = 3U;
-constexpr std::uint32_t k_side = 24U;
-constexpr std::uint32_t k_cells = k_side * k_side * k_side;
+// Cells per leaf edge.
+std::uint32_t k_side = 24U;
+std::uint32_t k_cells = 24U * 24U * 24U;
 constexpr double k_leaf = 1.0;  // kpc
 constexpr double k_dt = 1.0e-4;
 constexpr std::uint64_t k_steps = 2U;
@@ -119,6 +122,69 @@ int ownerOf(std::uint32_t root, int world_size) {
 }
 
 // Every rank passes the same replicated state; startup keeps the owned leaves.
+// Gives one row carbon and oxygen split over C+, CO and (when configured) the
+// ion ladders, and dust, keeping the row's composition mass.
+void addMetals(co::SimulationState& state, const ph::CompositionLayout& layout, std::size_t row,
+               std::uint32_t root) {
+  auto& sidecar = state.gas_composition;
+  const double m = state.cells.mass_code[row];
+  // A different metal and dust fraction on every leaf.
+  const double z = root == 0U ? 0.02 : (root == 1U ? 0.004 : 0.012);
+  const double dust = sidecar.descriptor().dust_lane_count > 0U ? 0.25 * z : 0.0;
+  for (std::size_t l = 0; l < sidecar.laneCount(); ++l) sidecar.setValue(l, row, sidecar.value(l, row) * (1.0 - z - dust));
+  const auto& elements = ph::chemicalElementTable();
+  const double a_c = elements[static_cast<std::size_t>(ph::ChemicalElement::kC)].atomic_mass_amu;
+  const double a_o = elements[static_cast<std::size_t>(ph::ChemicalElement::kO)].atomic_mass_amu;
+  const double carbon = 0.3 * z * m;
+  const double oxygen = 0.7 * z * m;
+  sidecar.setValue(layout.elementLane(ph::ChemicalElement::kC), row, carbon);
+  sidecar.setValue(layout.elementLane(ph::ChemicalElement::kO), row, oxygen);
+  const auto species = [&](ph::ChemicalSpecies which, double nuclei) {
+    sidecar.setValue(layout.speciesLane(static_cast<std::size_t>(which)), row,
+                     nuclei * ph::chemicalSpeciesInfo(which).mass_amu);
+  };
+  // A fifth of the carbon is in CO, half is singly ionized.
+  species(ph::ChemicalSpecies::kCII, 0.5 * carbon / a_c);
+  species(ph::ChemicalSpecies::kCO, 0.2 * carbon / a_c);
+  if (sidecar.descriptor().ion_lane_count > 0U) {
+    const ph::MetalIonElementSet ions = ph::MetalIonElementSet::parse("C,O");
+    const std::size_t c0 = ions.stageOffset(ph::MetalIonElement::kC);
+    const std::size_t o0 = ions.stageOffset(ph::MetalIonElement::kO);
+    sidecar.setValue(layout.ionStageLane(c0), row, 0.3 * carbon);
+    sidecar.setValue(layout.ionStageLane(c0 + 1U), row, 0.5 * carbon);
+    const double oxygen_in_co = 0.2 * carbon / a_c * a_o;
+    sidecar.setValue(layout.ionStageLane(o0), row, 0.6 * (oxygen - oxygen_in_co));
+    sidecar.setValue(layout.ionStageLane(o0 + 1U), row, 0.4 * (oxygen - oxygen_in_co));
+  }
+  if (dust > 0.0) {
+    sidecar.setValue(layout.dustLane(0), row, 0.6 * dust * m);
+    sidecar.setValue(layout.dustLane(1), row, 0.4 * dust * m);
+  }
+  state.gas_cells.metal_mass_code[row] = (z + dust) * m;
+}
+
+// Synthetic C and O ladder rates (test values, not atomic data).
+std::string ladderTable() {
+  std::string text = "schema chui_metal_ion_rates_v1\nprovenance synthetic B9 test fixture (not physical data)\n"
+                     "license test-only\nverification unverified\ntemperature_grid_log10_k 0 5 10\n";
+  for (const auto& [symbol, z] : {std::pair<const char*, int>{"C", 6}, std::pair<const char*, int>{"O", 8}}) {
+    for (int k = 0; k <= z; ++k) {
+      const std::string stage = std::string(symbol) + " " + std::to_string(k);
+      text += "rate " + stage + " collisional_ionization " + (k == z ? "-inf -inf -inf" : "-18 -18 -18") + "\n";
+      text += "rate " + stage + " recombination " + (k == 0 ? "-inf -inf -inf" : "-18 -18 -18") + "\n";
+      text += "rate " + stage + " cooling -35 -35 -35\n";
+    }
+  }
+  text += "energy_convention collisional_ionization_work_in_cooling\n";
+  for (const auto& [symbol, z] : {std::pair<const char*, int>{"C", 6}, std::pair<const char*, int>{"O", 8}}) {
+    for (int k = 0; k < z; ++k) {
+      text += "ionization_potential " + std::string(symbol) + " " + std::to_string(k) + " " +
+              std::to_string(10 * (k + 1)) + "\n";
+    }
+  }
+  return text;
+}
+
 co::SimulationState initialState(const co::SimulationConfig& config, int world_size, bool refine_last) {
   std::vector<std::uint32_t> mine{0U, 1U, 2U};
   co::SimulationState state;
@@ -164,6 +230,9 @@ co::SimulationState initialState(const co::SimulationConfig& config, int world_s
       ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(config.physics));
   ph::enableGasComposition(state, layout, {});
   auto& sidecar = state.gas_composition;
+  const bool metals = config.physics.thermochemistry_backend == co::ThermochemistryBackendMode::kFixedDetailed &&
+      (config.physics.dust_model != co::DustModelConfig::kNone ||
+       config.physics.chemistry_metal_ion_elements != "none");
   for (std::size_t row = 0; row < state.cells.size(); ++row) {
     for (std::size_t l = 0; l < sidecar.laneCount(); ++l) sidecar.setValue(l, row, 0.0);
     const std::uint32_t root = mine[row / k_cells];
@@ -182,6 +251,7 @@ co::SimulationState initialState(const co::SimulationConfig& config, int world_s
     sidecar.setValue(layout.elementLane(ph::ChemicalElement::kH), row, (hii + hi) * m);
     sidecar.setValue(layout.elementLane(ph::ChemicalElement::kHe), row, (heiii + hei) * m);
     sidecar.mean_molecular_weight[row] = std::numeric_limits<double>::quiet_NaN();
+    if (metals) addMetals(state, layout, row, root);
   }
   if (refine_last) {
     // The thinnest leaf starts refined, so that the derefine pass merges it.
@@ -372,6 +442,8 @@ int main(int argc, char** argv) {
     std::string backend = "fixed_hybrid";
     if (name == "adaptive") backend = "fixed_detailed\nchemistry_adaptive_selection = local_v1";
     if (name == "detailed") backend = "fixed_detailed";
+    // Molecules (CO, C+), dust and the C and O ion ladders.
+    if (name == "dust") backend = "fixed_detailed\ndust_model = two_reservoir_v1";
     if (name == "equilibrium") backend = "equilibrium_primordial";
     // "derefine": step 1 splits the dense leaf, step 2 merges the refined thin
     // leaf, step 3 advances on the new layout. "derefine_hydro": MHD off.
@@ -379,8 +451,20 @@ int main(int argc, char** argv) {
     const bool mhd = name != "derefine_hydro";
     const bool lifecycle = name == "lifecycle" || derefine;
     const std::uint64_t steps = derefine ? k_derefine_steps : k_steps;
+    // Magnetized 16^3 leaves exceed the MP02 per-cell limit, so only MHD off
+    // uses them.
+    if (derefine && !mhd) {
+      k_side = 16U;
+      k_cells = k_side * k_side * k_side;
+    }
     const auto workspace = cosmosim::test_support::createMpiSharedWorkspace("mhd_composition_chemistry_" + name);
     const std::filesystem::path root = workspace.root();
+    if (name == "ladder") {
+      const std::filesystem::path rates = root / "ladder_rates.txt";
+      if (rank == 0) std::ofstream(rates) << ladderTable();
+      backend = "fixed_detailed\ndust_model = two_reservoir_v1\nchemistry_metal_ion_elements = C,O\n"
+                "metal_ion_rate_table_path = " + rates.string();
+    }
     const co::UnitSystem units = co::makeUnitSystem("kpc", "msun", "km_s");
     const fx::TableSpec table = fx::writeTable(
         units, 5.0e-5,
@@ -414,7 +498,12 @@ int main(int argc, char** argv) {
       return read(runner.run(root / directory, options));
     };
 
-    const auto clean = run("clean", {.initial_state_override = &initial, .max_steps_override = steps});
+    wf::ReferenceWorkflowOptions clean_options{.initial_state_override = &initial, .max_steps_override = steps};
+    clean_options.dt_time_code = k_dt;
+    clean_options.write_outputs = true;
+    const auto clean_report = runner.run(root / "clean", clean_options);
+    const std::filesystem::path clean_path = clean_report.restart_path;
+    const auto clean = read(clean_report);
     requireValidRows(clean.second, frozen.config);
 
     const auto opening = run("opening", {.initial_state_override = &initial, .max_steps_override = steps - 1U});
@@ -443,12 +532,21 @@ int main(int argc, char** argv) {
       const std::array<double, 3> at_start{4.0, 2.0 * 0.72 + 0.30 + 0.60, 2.0 * 0.28 + 0.70 + 0.40};
       // 3 roots with the last refined (10 leaves) -> leaf 0 split (17) -> the last merged (10).
       const std::array<std::uint64_t, 3> patches{17U, 10U, 10U};
-      const auto advanced = [&](std::uint64_t n) {
-        return n == steps ? clean : run("to_" + std::to_string(n), {.initial_state_override = &initial,
-                                                                     .max_steps_override = n});
+      // The clean run leaves one checkpoint per step, numbered after "restart_".
+      const auto checkpoint = [&](std::uint64_t step) {
+        std::string file = clean_path.filename().string();
+        const std::size_t begin = file.find('_') + 1U;
+        const std::size_t end = file.find_first_not_of("0123456789", begin);
+        std::string digits = std::to_string(step);
+        CHUI_REQUIRE(begin > 0U && end != std::string::npos && digits.size() <= end - begin);
+        digits.insert(0U, end - begin - digits.size(), '0');
+        file.replace(begin, end - begin, digits);
+        wf::ReferenceWorkflowReport at;
+        at.restart_path = clean_path.parent_path() / file;
+        return read(at);
       };
       for (std::uint64_t n = 1U; n <= steps; ++n) {
-        const ReadBack at = advanced(n);
+        const ReadBack at = checkpoint(n);
         requireValidRows(at.second, frozen.config);
         if (mhd) requireUniformField(at.second);
         CHUI_REQUIRE(globalPatches(at.second, rank) == patches[n - 1U]);
