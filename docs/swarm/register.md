@@ -10,7 +10,7 @@ and `RA03-a` was set to `no` (those functions are kernels that no run calls) and
 | Column | Values |
 | --- | --- |
 | Source written | `yes`, `partial`, `no` |
-| Reachable | 81 | 45 | 35 | 17 | - |
+| Reachable | From a `.param.txt` run: `yes`, `partial`, `no`, or `refused` (startup rejects it) |
 | Tested | `partial`: the audit names tests or a partial verdict for it, or a merged pull request added a test for part of it. `no`: none, or the path cannot run. `not mapped`: no test has been tied to this row yet |
 | Validated | Scientific validation. `no` everywhere: no gate is certified. Pull request reviews checked code changes; they are not scientific validation |
 | Perf. measured | `no` everywhere: no requirement has a performance measurement on record |
@@ -185,7 +185,9 @@ registered tests at `3bbe39e8`. **Needs** is the first thing in the way:
 
 **Lacks** counts the conditions that are not met, out of five. `part` counts as not met. `not shown` means no
 registered test or review was found that shows it, not that it was tried and failed. No row has a review of the whole
-requirement yet, so none lacks fewer than one.
+requirement yet, so none lacks fewer than one. No row names its test, so a `part` in the test column cannot be
+checked from this table. Restart cells here and above wait on an open choice of the owner: nothing outside the tests can
+resume a run from a checkpoint today.
 
 | ID | Needs | Lacks | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | What is missing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -224,8 +226,8 @@ requirement yet, so none lacks fewer than one.
 | `MHD-N02` | proof | 4 | met | not shown | not shown | none | no | Ambipolar wave and C-shock tests are not written |
 | `MHD-N03` | proof | 4 | met | not shown | not shown | part | no | Whistler phase at 128, convergence and sign reversal |
 | `MHD-N04` | proof | 4 | met | not shown | not shown | part | no | Hall-only energy residual to 1e-9 |
-| `MHD-N05` | data | 4 | met | not shown | not shown | none | no | Real coefficient tables (B9 adds the reader) |
-| `MHD-N06` | proof | 4 | met | not shown | not shown | none | no | Variable-coefficient manufactured solution is not written |
+| `MHD-N05` | data | 4 | met | not shown | not shown | none | no | Real coefficient tables; the table reader exists |
+| `MHD-N06` | code | 4 | met | not shown | not shown | none | no | The manufactured solution needs a forcing interface (#192) |
 | `MHD-N07` | proof | 4 | met | not shown | not shown | part | no | RKL2 against explicit at matched accuracy |
 | `MHD-N08` | data | 4 | met | not shown | not shown | none | no | Independent comparator for magnetised collapse |
 | `MHD-MP01` | proof | 4 | met | not shown | not shown | none | no | Owned face and edge bytes not measured against geometry |
@@ -251,7 +253,7 @@ requirement yet, so none lacks fewer than one.
 | `RBA-K03` | proof | 4 | met | not shown | not shown | part | no | Ownership, phase quadrature, coefficient ranges and conservative capture shown together |
 | `RBA-K09` | proof | 4 | met | not shown | not shown | part | no | Once-only radiant budget, frame and spectrum closure, memory |
 | `RBA-K15` | code | 5 | part | not shown | not shown | part | no | Cosmological redshift and expansion energy ledger is not complete |
-| `RBA-K16` | proof | 5 | part | not shown | not shown | part | no | Reduced light speed qualified on the isolated grey case only |
+| `RBA-K16` | code | 5 | part | not shown | not shown | part | no | Reduced light speed runs on the isolated grey case only |
 | `RBA-K17` | code | 5 | part | not shown | not shown | part | no | The coupling order is first order, not symmetric (C7) |
 | `RBA-K19` | code | 5 | part | not shown | not shown | part | no | Radiation science output is refused in collective single-file mode; black hole catalogue |
 | `RBA-K21` | code | 5 | refused | not shown | not shown | none | no | Resolved inward supply is refused |
@@ -285,7 +287,7 @@ requirement yet, so none lacks fewer than one.
 | `EXP-CR06` | code | 5 | no | not shown | not shown | part | no | Electron ageing is a kernel with no gas field |
 | `EXP-CR07-a` | code | 5 | refused | not shown | not shown | none | no | No cosmic-ray state in AMR or restart (D3) |
 | `EXP-CR07-b` | code | 5 | no | not shown | not shown | none | no | No spectral AMR and MPI lifecycle (D4) |
-| `EXP-L01` | proof | 5 | part | not shown | not shown | part | no | Ensemble statistics against an independent source, over ranks and restart |
+| `EXP-L01` | code | 5 | part | not shown | not shown | part | no | The 3-D flux statistic is not in the run |
 | `EXP-L02` | code | 5 | no | not shown | not shown | part | no | Resonant Lyman-alpha is a kernel, not wired into a run |
 | `EXP-L03` | code | 5 | no | not shown | not shown | part | no | Scattering rates are not coupled to the run |
 | `EXP-C01` | code | 5 | no | not shown | not shown | part | no | Primary CMB is a kernel only: no run produces it |
@@ -293,14 +295,14 @@ requirement yet, so none lacks fewer than one.
 | `EXP-C02-b` | code | 5 | no | not shown | not shown | part | no | Multi-plane ray shooting is a kernel only |
 | `EXP-C03-a` | code | 5 | part | not shown | not shown | part | no | SZ maps are written; ISW is a kernel only |
 | `EXP-C03-b` | code | 5 | refused | not shown | not shown | none | no | Relativistic tSZ is not written |
-| `EXP-RA01` | proof | 5 | part | not shown | not shown | part | no | HI cube over ranks and restart, table admission |
+| `EXP-RA01` | code | 5 | part | not shown | not shown | part | no | Lyman-alpha colour coupling is not in the run |
 | `EXP-RA02` | code | 5 | no | not shown | not shown | none | no | Cosmic-dawn coupling is not written |
 | `EXP-RA03-a` | code | 5 | no | not shown | not shown | part | no | Free-free, synchrotron and Faraday are kernels only: no run produces them |
 | `EXP-RA03-b` | code | 5 | no | not shown | not shown | part | no | Line providers are missing |
 | `EXP-RA04` | code | 5 | no | not shown | not shown | part | no | Polarized integration is a matrix step, not a ray product |
 | `EXP-RA05-a` | code | 5 | part | not shown | not shown | part | no | Dispersion maps are written; rotation measure is not |
 | `EXP-RA05-b` | code | 5 | no | not shown | not shown | none | no | FRB and advanced radio products are not written |
-| `EXP-O01` | proof | 5 | part | not shown | not shown | part | no | FITS read by outside software, spectral axes and ranks |
+| `EXP-O01` | code | 5 | part | not shown | not shown | part | no | No standalone sky input; world coordinates for sky and Stokes incomplete |
 | `EXP-O02` | code | 5 | part | not shown | not shown | part | no | General polarized skies, calibration and measured beams are missing |
 | `EXP-O03` | code | 5 | refused | not shown | not shown | none | no | Accelerated visibilities are refused |
 | `EXP-O04` | code | 5 | no | not shown | not shown | none | no | UVH5 and Measurement Set writers are not written |
