@@ -782,7 +782,9 @@ PhotochemistryResult solvePhotochemistryImplicit(PhotochemistryCell& cell, const
     const double eps_ev = sp.groups[g].mean_photon_energy_ev;
     const double keep = n_rhs[g] > 0.0 ? kept[g] / n_rhs[g] : 1.0;
     e_rad[g] = kept[g] / matter_per_moment * eps_ev * k_ev_erg / k.energy_density_cgs_per_code;
-    for (int i = 0; i < 3; ++i) g_rad[g][i] -= g_rad[g][i] * (1.0 - keep);
+    // Scaled, not reduced by subtraction: in a thick cell keep is tiny and the
+    // round-off of the input flux would leave it outside the light cone.
+    for (int i = 0; i < 3; ++i) g_rad[g][i] *= keep;
   }
   out.gas_momentum_change = ex.momentum;
   const std::array<double, 3> recomb = ex.recombinations;
