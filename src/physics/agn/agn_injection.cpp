@@ -170,6 +170,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
 
   // Exchange buffers are admitted by the exchange itself.
   core::MemoryReservation owner_lists_lease;
+  core::MemoryReservation queue_lease;
   collectiveStage(exchange, "agn.owner_lists.admission", [&] {
     if (ctx.memory_governor == nullptr) return;
     constexpr std::size_t k_owner_bytes = sizeof(Pending) + sizeof(BhSupportQuery) + sizeof(AgnRefinementRequest) +
@@ -178,6 +179,12 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     owner_lists_lease = ctx.memory_governor->reserve(core::MemoryClass::kPhaseResident,
         state.black_holes.size() * k_owner_bytes, "bh.agn_injection.owner_lists");
     owner_lists_lease.commit();
+    if (m_config.refinement_enabled) {
+      // The persisted refinement queue block, at most one row per black hole.
+      queue_lease = ctx.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+          state.black_holes.size() * sizeof(AgnRefinementQueueRecord), "bh.agn_injection.refinement_queue");
+      queue_lease.commit();
+    }
   });
   std::vector<Pending> sources;
   sources.reserve(state.black_holes.size());

@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "cosmosim/physics/agn/agn_refinement_queue.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/simulation_state.hpp"
@@ -155,7 +156,9 @@ void testIntervalLedgersClose() {
   CHUI_REQUIRE(report.budgets[0].horizon_mass_increment_code > 0.0);
 
   // AGN thermal channel: exact budget debit and energy closure.
-  const p::AgnFeedbackInjector injector(physics.agn);
+  auto agn_physics = physics.agn;
+  agn_physics.refinement_enabled = true;  // RBA-K10: the queue block is admitted too
+  const p::AgnFeedbackInjector injector(agn_physics);
   p::AgnInjectionContext actx;
   actx.frame = ctx.frame;
   actx.time_end_code = ctx.time_end_code;
@@ -182,6 +185,11 @@ void testIntervalLedgersClose() {
   for (const c::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
     if (owner.label == "bh.agn_injection.owner_lists") owner_bytes = owner.peak_live_bytes;
   }
+  std::uint64_t queue_bytes = 0U;
+  for (const c::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+    if (owner.label == "bh.agn_injection.refinement_queue") queue_bytes = owner.peak_live_bytes;
+  }
+  CHUI_REQUIRE(queue_bytes == state.black_holes.size() * sizeof(p::AgnRefinementQueueRecord));
   CHUI_REQUIRE(owner_bytes > sizeof(p::BhSupportQuery) + sizeof(p::BlackHoleEngineRecord));
   CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);
   CHUI_REQUIRE(agn.sources == 1U);

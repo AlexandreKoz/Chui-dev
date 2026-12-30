@@ -1725,3 +1725,10 @@ them, and counts the friction particle samples before reserving (`bh.engine.fric
 refusal rejects on every rank before anything is published. Not covered: the engine record store's copy, the friction
 exchange buffers and the merger lists. Migration: null (the default) keeps the old behaviour. No schema, configuration
 or result change.
+
+## 2026-12-30 — The AGN refinement queue is admitted before it is built or decoded (RBA-K10)
+
+New `physics::agnRefinementQueuePayload(state)` returns the validated raw queue bytes without allocating; the regrid
+planner uses it, so its decode now happens only under `hydro.amr_regrid.agn_refinement`. The injector reserves
+`bh.agn_injection.refinement_queue` for the queue block. Migration: none, `loadAgnRefinementQueue` is unchanged. No
+schema, configuration or result change.

@@ -65,6 +65,10 @@ struct AgnRefinementQueueRecord {
 [[nodiscard]] core::ModuleSidecarBlock buildAgnRefinementQueueBlock(std::span<const AgnRefinementRequest> requests);
 [[nodiscard]] std::vector<AgnRefinementRequest> loadAgnRefinementQueue(const core::SimulationState& state);
 
+// The queue's raw bytes (empty when absent), after the same schema and size
+// checks as loadAgnRefinementQueue and without allocating. Borrowed from state.
+[[nodiscard]] std::span<const std::byte> agnRefinementQueuePayload(const core::SimulationState& state);
+
 // Decodes concatenated queue records (a sidecar payload, or the payloads of
 // several ranks). Throws std::runtime_error on a partial record.
 [[nodiscard]] std::vector<AgnRefinementRequest> decodeAgnRefinementQueue(std::span<const std::byte> payload);
