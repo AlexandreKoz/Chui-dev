@@ -318,18 +318,14 @@ int main(int argc, char** argv) {
 #endif
 #ifdef CHUI_LIFECYCLE_THREE_LEVEL
   // Two refinements, so the run holds three levels on 1, 2 and 4 ranks.
-  for (const auto& [key, value] : std::array<std::array<const char*, 2>, 5>{{
+  for (const auto& [key, value] : std::array<std::array<const char*, 2>, 4>{{
            {"amr_max_level", "2"},
            {"amr_regrid_interval_steps", "1"},
            {"amr_refine_cell_mass_code", "175000.0"},
            // The default cutoff (6.25 cells) is exactly a distance between
            // cell centres on the second refined level, so round-off decides
            // whether such a pair counts.
-           {"treepm_rcut_cells", "6.2"},
-           // The gas is nearly pressureless: without a separate thermal energy
-           // its pressure is the round-off of E - K, which the positivity
-           // fallback then amplifies differently on each rank count.
-           {"hydro_dual_energy", "thermal_fraction"}}}) {
+           {"treepm_rcut_cells", "6.2"}}}) {
     test_case.overrides.push_back({"numerics", key, value});
   }
   test_case.regrid_step = 1;

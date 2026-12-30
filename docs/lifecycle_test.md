@@ -11,7 +11,7 @@ This gives `integration_lifecycle_my_row_mpi_np1`, `np2`, `np4` and `integration
 `tests/integration/test_lifecycle_amr_gas.cpp` with `tests/decks/lifecycle/amr_gas.param.txt` is the worked example.
 `lifecycle_amr_gas_three_level` is the same source with two refinements (`CHUI_LIFECYCLE_THREE_LEVEL`). It sets
 `treepm_rcut_cells = 6.2`, because the default 6.25 cells is exactly a distance between cell centres on the second
-refined level, and `hydro_dual_energy = thermal_fraction`, because the gas is nearly pressureless. It allows cell
+refined level. It allows cell
 forces to differ by 1e-4 between rank counts (owner, 2026-12-30).
 
 ## Stages
