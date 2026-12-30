@@ -2175,6 +2175,15 @@ if(COSMOSIM_ENABLE_TESTS)
       chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
+      chui_add_lifecycle_test(lifecycle_hydro_muscl_ppm tests/integration/test_lifecycle_hydro_schemes.cpp)
+      target_compile_definitions(test_integration_lifecycle_hydro_muscl_ppm PRIVATE
+        CHUI_H01_CASE="lifecycle_hydro_muscl_ppm" CHUI_H01_SCHEME="muscl_hancock" CHUI_H01_RECONSTRUCTION="piecewise_parabolic")
+      chui_add_lifecycle_test(lifecycle_hydro_ctu_plm tests/integration/test_lifecycle_hydro_schemes.cpp)
+      target_compile_definitions(test_integration_lifecycle_hydro_ctu_plm PRIVATE
+        CHUI_H01_CASE="lifecycle_hydro_ctu_plm" CHUI_H01_SCHEME="ctu" CHUI_H01_RECONSTRUCTION="piecewise_linear")
+      chui_add_lifecycle_test(lifecycle_hydro_ctu_ppm tests/integration/test_lifecycle_hydro_schemes.cpp)
+      target_compile_definitions(test_integration_lifecycle_hydro_ctu_ppm PRIVATE
+        CHUI_H01_CASE="lifecycle_hydro_ctu_ppm" CHUI_H01_SCHEME="ctu" CHUI_H01_RECONSTRUCTION="piecewise_parabolic")
     endif()
     # A15: one ParticleIDs set across ranks, at snapshot write and at resume.
     add_executable(test_integration_snapshot_identity_mpi tests/integration/test_snapshot_identity_mpi.cpp)
