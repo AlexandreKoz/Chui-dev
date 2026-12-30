@@ -901,6 +901,10 @@ void testSnapshotValidationAdmission(
   CHUI_REQUIRE(!std::filesystem::exists(
       root / "validation_refused" / "run" / "snapshots" / written.report.snapshot_set_path.filename()));
   barrier();
+  // A rejected snapshot leaves nothing that blocks a retry in the same folder.
+  (void)writeOutputs(frozen, state, mpi, governor, root / "validation_refused", true, false);
+  CHUI_REQUIRE(idle(governor));
+  barrier();
 }
 
 void testRestartSetFaults(
