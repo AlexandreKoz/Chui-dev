@@ -75,6 +75,7 @@
 
 namespace cosmosim::core {
 class SimulationState;
+class MemoryGovernor;
 }
 
 namespace cosmosim::physics {
@@ -139,6 +140,9 @@ struct AgnInjectionContext {
   PeriodicBox box{};
   double mass_floor_code = 1.0e-20;
   double specific_internal_energy_floor_code = 0.0;
+  // Optional. The owner-side lists (one entry per local black hole) are
+  // reserved here before they are built; a refusal rejects on every rank.
+  core::MemoryGovernor* memory_governor = nullptr;
 };
 
 class AgnFeedbackInjector {

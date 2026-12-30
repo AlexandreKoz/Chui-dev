@@ -1709,3 +1709,10 @@ it once per sweep with the total face count of its patches. `physics::Compositio
 records through the governor (`hydro.composition.face_records`) and releases the reservation with
 `releaseRecordStorage()`. Migration: the default implementation does nothing, so other sinks need no change. No
 schema, configuration or numerical change.
+
+## 2026-12-30 — AGN injection reserves its owner lists (RBA-K08)
+
+`physics::AgnInjectionContext` gains an optional `core::MemoryGovernor* memory_governor`. With one,
+`AgnFeedbackInjector::apply` reserves its per-black-hole owner lists (`bh.agn_injection.owner_lists`) before building
+them, and a refusal rejects on every rank before anything changes. Migration: null (the default) keeps the old
+behaviour. No schema, configuration or result change.

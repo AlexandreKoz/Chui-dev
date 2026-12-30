@@ -925,6 +925,7 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
     actx.interval_index = in.interval_index;
     actx.leaves = leaves;
     actx.box = m_box;
+    actx.memory_governor = m_governor;
     report.agn = m_agn->apply(state, actx, *exchange);
     report.gas_mutated = report.gas_mutated || report.agn.gas_mutated;
     report.particle_mass_mutated = true;
