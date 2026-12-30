@@ -979,7 +979,9 @@ void exchangeAmrPatchCellRecordStreamWithPeer(
         "directed AMR fine-to-coarse boundary depth is not an aligned integer cell-width ratio");
   }
   const auto depth = static_cast<std::uint16_t>(rounded);
-  if (depth > source_dim) {
+  // With deeper ghosts the next patch along the normal supplies the rest
+  // (clampDeep), so only a one-layer request needs the whole width here.
+  if (layers == 1U && depth > source_dim) {
     throw std::runtime_error(
         "directed AMR fine-to-coarse boundary depth exceeds source patch dimension");
   }
