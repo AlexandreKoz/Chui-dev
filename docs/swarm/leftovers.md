@@ -70,6 +70,8 @@ placement.
 | AGN recipient lists, transaction batch, engine and sidecar lists, variable-size exchanges and rank boxes are not admitted | #284 | Closing lane |
 | `integration_mhd_composition_tiled_multi_patch` exceeds its 120 s limit (183 s without it). Choice | full run at `4af7ced5` | No order (B9 is merged); question with the owner |
 | Grey cosmic rays: MHD coupling and pressure, state, AMR, ranks, injection, losses, restart number 29 and output; runs still refused | #278 | D3 |
+| 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
+| `diffuseRkl2`: a rank already at its explicit step throws when another rank refuses, so the other can hang; negative energy on entry is refused, so round-off would stop a run (found by reading; #285 is open) | #278 review | D3 |
 | A NaN magnetic field and a negative time step are accepted by the cosmic-ray diffusion (older than #278) | #278 review | D3 |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
 | Composition transport still gets one child ID for a mixed ISM ghost | #188 | A7 (placed here by the register) |

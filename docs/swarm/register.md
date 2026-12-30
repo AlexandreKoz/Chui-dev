@@ -596,7 +596,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `4af7ced5`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265 and #266 are this register's own updates. "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `4af7ced5`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266 and #277 are this register's own updates. "Accepted" is the verdict of a separate review thread on
 the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 For the later pull requests, most are recorded only in their descriptions and in this table.
 A row not listed here was not changed. No row is source complete.
@@ -715,6 +715,7 @@ A row not listed here was not changed. No row is source complete.
 | `6483bb7f` | #234, #237, #239, #241, #243, #244 | 565 passed, 2 failed: the dependency guard (from #243, fixed by #249) and `mhd_level_stepper_mpi_4_rank` (timeout, not traced to a merge) |
 | `8564f3e7` | #242, #245, #247, #248, #249 | 575 passed, 0 failed |
 | `53143fb8` | #251, #253, #255, #212 | 594 passed, 0 failed |
+| `08cd9139` | #261, #264, #268 to #271 | 628 passed within limits on at least one attempt; `mhd_level_stepper_dual_nonideal_mpi_2_rank` timed out twice on a slow machine (same time on `53143fb8`) |
 | `4af7ced5` | #254, #260, #261, #263, #264, #267 to #276, #278 to #284 | 690 passed, 1 failed: `integration_mhd_composition_tiled_multi_patch` times out at 120 s (183 s without the limit, 192 s at B9's own merge `2b1b5cb1`); the limit is unchanged |
 
 Branch runs, not counted here: #239 561 of
