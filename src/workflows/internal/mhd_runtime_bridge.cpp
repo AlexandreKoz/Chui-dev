@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <system_error>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -457,8 +459,20 @@ void MhdRuntimeBridge::applyCompositionMode(bool enabled, const core::Simulation
       equilibrium.reset();
       if (enabled) {
         if (m_governor != nullptr) {
+          std::uint64_t lease_bytes = k_composition_mode_lease_bytes;
+          // The equilibrium closure loads the UV background table below. A
+          // TREECOOL row is at least 14 bytes and retains at most 10 times
+          // that (64 B, vector growth included).
+          if (m_temperature_dependent_coefficients &&
+              m_config.physics.thermochemistry_backend ==
+                  core::ThermochemistryBackendMode::kEquilibriumPrimordial &&
+              m_config.physics.uv_background_model == core::UvBackgroundModel::kTreecoolTable) {
+            std::error_code error;
+            const std::uintmax_t file = std::filesystem::file_size(m_config.physics.uv_background_table_path, error);
+            if (!error) lease_bytes += 10U * static_cast<std::uint64_t>(file);  // a missing file fails in the loader
+          }
           candidate.lease = m_governor->reserve(core::MemoryClass::kPersistentCache,
-                                                k_composition_mode_lease_bytes,
+                                                lease_bytes,
                                                 "mhd_runtime.composition_mode");
           candidate.lease.commit();
         }
@@ -502,6 +516,13 @@ void MhdRuntimeBridge::applyCompositionMode(bool enabled, const core::Simulation
         }
       }
       std::uint64_t retained = candidate.closure.ownedCapacityBytes();
+      if (equilibrium != nullptr) {
+        retained += sizeof(EquilibriumClosure) + sizeof(physics::ThermochemistrySolver) +
+            equilibrium->layout.lanes().capacity() * sizeof(physics::CompositionLane);
+        if (equilibrium->data.uv_background != nullptr) {
+          retained += equilibrium->data.uv_background->ownedCapacityBytes();
+        }
+      }
       if (m_rate != nullptr && m_rate->properties().mean_molecular_weight != model_mu_proton_masses) {
         mhd::MhdPhysicalPropertyModel properties = m_rate->properties();
         properties.mean_molecular_weight = model_mu_proton_masses;

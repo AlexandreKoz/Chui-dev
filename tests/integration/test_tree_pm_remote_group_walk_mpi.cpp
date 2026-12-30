@@ -223,6 +223,39 @@ void runCase(const Case& c, std::uint64_t& global_grouped_remote, std::uint64_t&
   global_fallback_remote += globalSum(g_in.group_walk_fallback_history);
 }
 
+// B9: the first batch can hold fewer targets than a rank reserves for. The
+// short-range arena is monotonic, so anything allocated twice is charged twice.
+// With three exchange peers (four ranks) and about 32 000 targets per rank in
+// a batch budget of 32 500, growing the two response masks of each peer ran past
+// the admitted bytes and their 64 KiB headroom (std::bad_alloc).
+void testFirstBatchSmallerThanReserved() {
+  int world_size = 1, world_rank = 0;
+  MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+  MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
+  std::uint64_t state = 0x243F6A8885A308D3ULL;
+  const auto uniform = [&state]() {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<double>(state >> 11U) * (1.0 / 9007199254740992.0);
+  };
+  Population local;
+  for (std::size_t i = 0; i < 128000U; ++i) {
+    const double x = uniform(), y = uniform(), z = uniform();
+    if (static_cast<int>(i % static_cast<std::size_t>(world_size)) != world_rank) continue;
+    local.x.push_back(x); local.y.push_back(y); local.z.push_back(z);
+    local.mass.push_back(1.0); local.previous.push_back(50.0);
+  }
+  TreePmOptions options = makeOptions(Case{"small first batch", 0U, 8U, 2.0e-3, Ownership::kRoundRobin, false});
+  options.split_policy = makeTreePmSplitPolicyFromMeshSpacing(1.25, 4.5, 1.0 / 128.0);
+  options.adaptive_maximum_opening_angle = 0.7;
+  options.group_walk_enabled = false;
+  const Solve whole = solveDistributed(local, options);
+  options.tree_exchange_batch_bytes = 32500U * kTreePmShortRangeRequestWireBytes;
+  const Solve bounded = solveDistributed(local, options);
+  // The batch budget must not change a bit of the forces.
+  requireOrThrow(allRanks(bounded.ax == whole.ax && bounded.ay == whole.ay && bounded.az == whole.az),
+                 "small first batch (ranks=" + std::to_string(world_size) + "): forces differ from the large batch");
+}
+
 void testRemoteGroupWalkMatchesPerTargetWalk() {
   int world_size = 1;
   MPI_Comm_size(MPI_COMM_WORLD, &world_size);
@@ -251,6 +284,7 @@ int main() {
   MPI_Init(nullptr, nullptr);
   int failed = 0;
   try {
+    testFirstBatchSmallerThanReserved();
     testRemoteGroupWalkMatchesPerTargetWalk();
   } catch (const std::exception& error) {
     std::fprintf(stderr, "remote group-walk regression failed: %s\n", error.what());

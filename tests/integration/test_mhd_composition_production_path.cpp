@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -294,6 +295,10 @@ struct TiledCase {
   Provider provider = Provider::kIdealOnly;
   bool governed = true;          // false: no governor, whole-patch reference
   std::uint32_t batch = 8U;      // slot (= worker) budget
+  std::uint32_t n = k_large;     // cells per axis of each leaf
+  std::uint32_t slabs = 1U;      // leaves side by side along x
+  core::BoundaryCondition boundary = core::BoundaryCondition::kPeriodic;
+  bool z_fastest = false;        // row order of each leaf
 };
 
 struct MultiStepResult {
@@ -304,7 +309,7 @@ struct MultiStepResult {
   std::uint64_t owned_last = 0U;
 };
 
-// `steps` accepted intervals of one production bridge on one 32^3 leaf.
+// `steps` accepted intervals of one production bridge (default: one 32^3 leaf).
 MultiStepResult runLarge(const TableSpec& table, const TiledCase& tiled, std::uint32_t steps) {
   const std::string extra =
       "\n[mhd_performance]\nactive_batch_target_patches = " + std::to_string(tiled.batch) + "\n";
@@ -312,7 +317,7 @@ MultiStepResult runLarge(const TableSpec& table, const TiledCase& tiled, std::ui
       makeConfig(Backend::kFixedHybrid, tiled.provider, table.path, table.eta_ref_cgs, extra,
                  tiled.provider != Provider::kIdealOnly);
   core::SimulationState state =
-      makeState(frozen.config, CompositionPattern::kContact, 0U, 0U, k_large);
+      makeState(frozen.config, CompositionPattern::kContact, 0U, 0U, tiled.n, tiled.z_fastest, tiled.slabs);
   const cosmosim::parallel::MpiContext mpi;
   core::MemoryGovernor governor(core::MemoryGovernorPolicy{});
   governor.setBaselineOwnedBytes(core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state)));
@@ -320,7 +325,7 @@ MultiStepResult runLarge(const TableSpec& table, const TiledCase& tiled, std::ui
   const core::UnitSystem units{};
   wi::MhdRuntimeBridge bridge(frozen.config, mpi, budget, units);
   core::IntegratorState integrator{};
-  const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, core::BoundaryCondition::kPeriodic};
+  const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {static_cast<double>(tiled.slabs), 1.0, 1.0}, tiled.boundary};
   bridge.ensureMagneticState(state, integrator, domain, /*allow_seed=*/true);
   const double dt = 0.5 * bridge.stableTimeStep(state, integrator, domain, false);
   CHUI_REQUIRE(std::isfinite(dt) && dt > 0.0);
@@ -401,6 +406,77 @@ void testTiledMemoryIsStable(const TableSpec& table, Provider provider, const ch
   CHUI_REQUIRE(static_cast<double>(run.owned_last) <= 1.02 * static_cast<double>(run.owned_first));
 }
 
+// B9 items 6 and 7: Ohmic+Hall+ambipolar with composition under open and wall
+// boundaries, and on two leaves (periodic). 16^3 leaves are admitted by the
+// real governor (there is no whole-patch reference at this size: that plan
+// itself exceeds MP02). 32^3 leaves: the tiled run matches the ungoverned
+// whole-patch run, conserves composition mass row by row and does not depend
+// on the row order.
+void testBoundaryTiling(const TableSpec& table, core::BoundaryCondition boundary, std::uint32_t slabs,
+                        const char* label) {
+  TiledCase tiled{.provider = Provider::kTable, .n = k_n, .slabs = slabs, .boundary = boundary};
+  const MultiStepResult small = runLarge(table, tiled, 2U);
+  CHUI_REQUIRE(small.state.gas_composition.rowCount() == slabs * k_n * k_n * k_n);
+  tiled.n = k_large;
+  TiledCase whole = tiled;
+  whole.governed = false;
+  const MultiStepResult a = runLarge(table, whole, 2U);
+  const MultiStepResult b = runLarge(table, tiled, 2U);
+  tiled.z_fastest = true;
+  const MultiStepResult c = runLarge(table, tiled, 2U);
+  const Snapshot sa = snapshot(a.state);
+  const Snapshot sb = snapshot(b.state);
+  const Snapshot sc = snapshot(c.state);
+  double tiled_worst = 0.0;
+  for (const auto field : {&Snapshot::density, &Snapshot::pressure, &Snapshot::energy, &Snapshot::vx,
+                           &Snapshot::mass, &Snapshot::mu, &Snapshot::temperature, &Snapshot::fx,
+                           &Snapshot::fy, &Snapshot::fz, &Snapshot::lanes}) {
+    tiled_worst = std::max(tiled_worst, relativeDifference(sa.*field, sb.*field));
+  }
+  // Cell fields of the z-fastest run, put back into x-fastest rows. Faces are
+  // indexed by lattice position, so they compare directly.
+  const std::size_t n = k_large;
+  const auto reorder = [n](const std::vector<double>& z) {
+    std::vector<double> x(z.size());
+    for (std::size_t row = 0; row < z.size(); ++row) {
+      const std::size_t base = row - row % (n * n * n);
+      const std::size_t local = row % (n * n * n);
+      const std::size_t i = local % n;
+      const std::size_t j = (local / n) % n;
+      const std::size_t k = local / (n * n);
+      x[row] = z[base + k + n * (j + n * i)];
+    }
+    return x;
+  };
+  double order_worst = 0.0;
+  for (const auto field : {&Snapshot::density, &Snapshot::pressure, &Snapshot::energy, &Snapshot::vx,
+                           &Snapshot::mass, &Snapshot::mu, &Snapshot::temperature}) {
+    order_worst = std::max(order_worst, relativeDifference(sb.*field, reorder(sc.*field)));
+  }
+  for (const auto field : {&Snapshot::fx, &Snapshot::fy, &Snapshot::fz}) {
+    order_worst = std::max(order_worst, relativeDifference(sb.*field, sc.*field));
+  }
+  const std::size_t rows = b.state.gas_composition.rowCount();
+  for (std::size_t l = 0; l < b.state.gas_composition.laneCount(); ++l) {
+    std::vector<double> x(rows);
+    std::vector<double> z(rows);
+    for (std::size_t row = 0; row < rows; ++row) {
+      x[row] = b.state.gas_composition.value(l, row);
+      z[row] = c.state.gas_composition.value(l, row);
+    }
+    order_worst = std::max(order_worst, relativeDifference(x, reorder(z)));
+  }
+  for (std::size_t row = 0; row < rows; ++row) {
+    const double comp = compositionMass(b.state.gas_composition, row);
+    const double mass = b.state.cells.mass_code[row];
+    CHUI_REQUIRE(std::abs(comp - mass) <= ph::k_composition_reconcile_tolerance * std::max(comp, mass));
+  }
+  std::printf("32^3 %s: tiled vs whole-patch %.3e, z-fastest vs x-fastest %.3e\n", label, tiled_worst,
+              order_worst);
+  CHUI_REQUIRE(tiled_worst <= 1.0e-12);
+  CHUI_REQUIRE(order_worst <= 1.0e-12);
+}
+
 // MHD-21B: equilibrium_primordial runs with table coefficients, mu following
 // the stage thermal state.
 void testEquilibriumPrimordialAdmitted(const TableSpec& table) {
@@ -413,6 +489,35 @@ void testEquilibriumPrimordialAdmitted(const TableSpec& table) {
   requireConservedAndConsistent(initial, run.state, frozen.config, true);
 }
 
+// B9, MHD-21B condition 3: the equilibrium closure's UV background data is
+// admitted before the mode is published, not held outside the governor.
+void testEquilibriumDataAdmitted(const TableSpec& table) {
+  const std::filesystem::path uv = std::filesystem::temp_directory_path() / "chui_b9_treecool.txt";
+  constexpr std::size_t k_rows = 4000U;
+  {
+    std::ofstream file(uv);
+    for (std::size_t i = 0; i < k_rows; ++i) {
+      file << 0.001 * static_cast<double>(i) << " 1e-13 1e-13 1e-15 1e-24 1e-24 1e-26\n";
+    }
+  }
+  const core::FrozenConfig frozen = makeConfig(Backend::kEquilibriumPrimordial, Provider::kTable, table.path,
+                                               table.eta_ref_cgs, {}, false, uv);
+  const cosmosim::parallel::MpiContext mpi;
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{});
+  const core::UnitSystem units{};
+  wi::MhdRuntimeBridge bridge(frozen.config, mpi, &governor, units);
+  const std::uint64_t before = governor.snapshot().committed_bytes;
+  bridge.setCompositionTransport(true);
+  const std::uint64_t held = governor.snapshot().committed_bytes - before;
+  // Seven doubles per row are retained.
+  std::printf("equilibrium closure: %llu B admitted for %zu UV rows\n", static_cast<unsigned long long>(held), k_rows);
+  CHUI_REQUIRE(held >= k_rows * 7U * sizeof(double));
+  CHUI_REQUIRE(governor.snapshot().reserved_bytes == 0U);
+  bridge.setCompositionTransport(false);
+  CHUI_REQUIRE(governor.snapshot().committed_bytes == before);
+  std::filesystem::remove(uv);
+}
+
 #endif
 
 }  // namespace
@@ -421,6 +526,8 @@ void testEquilibriumPrimordialAdmitted(const TableSpec& table) {
 // none           16^3 production-path checks under the real governor
 // match-ideal    32^3 ideal: tiled vs whole-patch and worker count
 // match-nonideal 32^3 Ohmic+Hall+ambipolar: the same
+// boundary-open / boundary-wall / multi-patch   16^3 non-ideal admission,
+//                tiling and row order
 // memory-ideal / memory-nonideal   32^3: 100 further accepted steps
 int main(int argc, char** argv) {
 #if COSMOSIM_ENABLE_HDF5
@@ -429,6 +536,7 @@ int main(int argc, char** argv) {
   if (mode.empty()) {
     // Code diffusivity ~1e-2 at T_ref: a measurable Ohmic change per interval.
     const TableSpec table = writeTable(core::UnitSystem{}, 1.0e-2);
+    testEquilibriumDataAdmitted(table);
     testEquilibriumPrimordialAdmitted(table);
     testTableLaneContact(table);
     testUniformFractionInvariance(table);
@@ -449,6 +557,12 @@ int main(int argc, char** argv) {
     // The non-ideal terms really act (the comparison above is not vacuous).
     const MultiStepResult ideal = runLarge(all_terms, {.provider = Provider::kIdealOnly}, 1U);
     CHUI_REQUIRE(relativeDifference(snapshot(ideal.state).fy, nonideal_flux) > 1.0e-9);
+  } else if (mode == "boundary-open") {
+    testBoundaryTiling(all_terms, core::BoundaryCondition::kOpen, 1U, "open boundaries");
+  } else if (mode == "boundary-wall") {
+    testBoundaryTiling(all_terms, core::BoundaryCondition::kReflective, 1U, "reflecting walls");
+  } else if (mode == "multi-patch") {
+    testBoundaryTiling(all_terms, core::BoundaryCondition::kPeriodic, 2U, "two leaves");
   } else if (mode == "memory-ideal") {
     testTiledMemoryIsStable(all_terms, Provider::kIdealOnly, "ideal");
   } else if (mode == "memory-nonideal") {

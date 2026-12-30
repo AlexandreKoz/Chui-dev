@@ -3879,7 +3879,11 @@ bool MhdLevelStepper::narrowTiling() {
   }
   const std::size_t previous = m_tile_cells;
   const std::size_t previous_slots = m_slots.size();
-  for (const std::size_t candidate : {std::size_t{16U}, std::size_t{8U}}) {
+  // The smallest tile is tried only after the wider ones are refused: open and
+  // wall boundaries (and several leaves) retain more per cell, so 16^3 leaves
+  // need it to stay within the scratch limit.
+  for (const std::size_t candidate :
+       {std::size_t{16U}, std::size_t{8U}, internal::k_min_tile_cells}) {
     if (previous != 0U && candidate >= previous) {
       continue;
     }
