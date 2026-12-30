@@ -5916,9 +5916,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       }
       m_mpi_context.rethrowCollectivePreparationFailure(failure, "V02 controller epoch preparation");
     }
-    const auto persist_v02_regrid_state = [&](core::SimulationState& target) {
-      if (!joint_v02) return;
-      core::storeV02ControlState(target, v02_next);
+    // Invoked only with a controller name, that is with joint_v02.
+    const auto write_v02_regrid_state = [&](std::span<char> out) {
+      return core::formatV02ControlRecord(v02_next, out);
     };
 
     std::uint64_t local_max_patch = 0U;
@@ -5940,7 +5940,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     const std::uint64_t global_max_cell = m_mpi_context.allreduceMaxUint64(local_max_cell);
     const std::uint64_t patch_window = m_mpi_context.allreduceMaxUint64(plan.required_patch_ids);
     const std::uint64_t cell_window = m_mpi_context.allreduceMaxUint64(plan.required_gas_cell_ids);
-    const internal::CandidateRegridStage controller("regrid V02 controller", persist_v02_regrid_state);
+    const internal::CandidateRegridRecordStage controller(core::k_v02_control_schema, write_v02_regrid_state);
     const auto controller_name = joint_v02 ? std::string_view(core::k_v02_control_module) : std::string_view{};
     if (patch_window == 0U && cell_window == 0U) {
       if (joint_v02) {
