@@ -77,8 +77,10 @@ MhdFailureContext makeContext(std::string_view owner, std::string detail) {
 }
 
 // Face-local limited transverse slope of the parent face field (normalized to
-// the half-cell coordinate in [-1, 1]); zero at the patch edge (one-sided
-// lower-order closure) or when `zero_slopes`.
+// the half-cell coordinate in [-1, 1]); zero when `zero_slopes`. An edge cell of
+// the parent plane takes the minmod of the two differences next to it (the one
+// difference when the plane is two cells wide), so a linear field keeps its
+// slope without reading data beyond the patch.
 struct ParentFaceField {
   const MhdPatchGeometry* geometry = nullptr;
   std::span<const double> phi;
@@ -93,8 +95,27 @@ struct ParentFaceField {
       return 0.0;
     }
     const std::array<std::size_t, 3> n{geometry->nx, geometry->ny, geometry->nz};
-    if (c[along] == 0U || c[along] + 1U >= n[along]) {
+    if (n[along] < 2U) {
       return 0.0;
+    }
+    if (c[along] == 0U || c[along] + 1U >= n[along]) {
+      // Three consecutive cells inward from the edge, in increasing order.
+      const std::size_t first = c[along] == 0U ? 0U : n[along] - std::min<std::size_t>(n[along], 3U);
+      std::array<std::size_t, 3> at = c;
+      at[along] = first;
+      const double v0 = value(at);
+      at[along] = first + 1U;
+      const double v1 = value(at);
+      if (n[along] == 2U) {
+        return 0.5 * (v1 - v0);
+      }
+      at[along] = first + 2U;
+      const double d1 = v1 - v0;
+      const double d2 = value(at) - v1;
+      if (!(d1 * d2 > 0.0)) {
+        return 0.0;
+      }
+      return 0.5 * (std::abs(d1) < std::abs(d2) ? d1 : d2);
     }
     std::array<std::size_t, 3> minus = c;
     std::array<std::size_t, 3> plus = c;

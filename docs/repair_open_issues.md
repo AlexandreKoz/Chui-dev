@@ -11,6 +11,34 @@ Known limitation (third review): a point-source ionization front into dense gas 
 step hands to the cell solver (`radiation_transport.cpp`, unchanged here), so retries cannot help. It needs its own
 order. The tolerance must not be loosened.
 
+## 2026-12-29 — register update: PRs #212, #251, #253, #255 and order B12 (items OPEN)
+
+Open items of each pull request, with the order that takes it: `docs/swarm/leftovers.md`. #212 (B10) is merged with
+`mhd.dual_energy = off` and is **not for science runs**. New order **B12**, after 3 January: B10 acceptance test 1. C13
+also takes C11's test gaps; A7 takes the shadow replay of mixed ISM ghosts. Full run at `8564f3e7`: 575 of 575; it does
+not cover these four pull requests. No source-complete claim is made.
+
+## 2026-12-29 — owner approvals: A7, B9, A16 leftovers and C13 (recorded; items OPEN)
+
+A7 and B9 are approved and not issued; D3 goes before A7. B10's shock check is stopped. A16's two leftovers go to A23
+(dual-energy shock heat without MHD) and A7 (transported photoionization counts). C13, after 3 January, takes what C12
+leaves open. #251, #253 and #255 are not recorded as merged here.
+
+## 2026-12-29 — owner decisions on #212, C11, C12, A6, A7 and B9 (recorded; items OPEN)
+
+The decisions are listed in `docs/swarm/plan.md`. In short: #212 merges as partial with the dual-energy mode off and is
+not for science runs; B10 next adds a shock check; C11 goes before C7; A6, C11 and C12 are issued; A7 follows A6 and B9
+follows #212, both still drafts; partial orders come first until 3 January. No source-complete claim is made.
+
+## 2026-12-29 — register update: PRs #242, #243, #244, #245, #247, #248, #249 and two new orders (items OPEN)
+
+Open items of each pull request, with the order that takes it: `docs/swarm/leftovers.md`. New orders, both without a
+date: **C11**, a bright source into dense gas aborts fail-closed in the first-order transport step; **C12**, no stellar
+or black hole spectral table (`RBA-K14`); the owner chose BPASS for stars and the FG20 quasar spectrum for black holes,
+and the tables must agree with the most advanced literature available. The AMR reflux neighbour check moves to A23. Neutrino zoom runs with `transfer_ratio` or
+`linear_response` are admitted (#248); the CLASS 1% gate is `NOT_RUN` for lack of reference data. No source-complete
+claim is made.
+
 ## 2026-12-28 — A13: star-forming equation of state (MERGED; items OPEN)
 
 Physics audit finding 1: the effective temperature now follows Springel & Hernquist (2003) Figure 1 within 0.1 dex at

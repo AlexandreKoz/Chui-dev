@@ -367,3 +367,37 @@ series:
 The CLOUDY 07.02 licence text (`license.txt`, sha256 `3124faa1…d4dd`, zlib
 style) and the pyathena `LICENSE.md` (MIT, sha256 `33c607d3…b8ce`) are now
 pinned by the workflow as licence evidence, next to the NuPyCEE `LICENSE`.
+
+## Stellar RT source tables (order C12, 2026-12-29)
+
+Source: BPASS v2.2.1, binaries, `imf_chab100`, from
+`SSP_Spectra_BPASSv2.2.1_bin-imf_chab100.hdf5` (zenodo.org/records/6338460,
+sha256 `f2074c36…a76c`). Converter: `convert_bpass_ssp.py`.
+
+Owner settings (2026-12-29): ages 0 to 1 Myr use the 1 Myr values; top group
+edge 100 eV; one spectral shape at Z = 0.002 after 300 Myr of steady star
+formation. The runtime evaluates stars with Z < 1e-5 at 1e-5 and counts them.
+
+Check against BPASS's own ionizing-photon files (`ionizing-bin-imf135_300`,
+from the BPASS v2.2.1 starter kit, zenodo.org/records/7340797), using the same
+band integration on the `imf135_300` spectra, ages up to 30 Myr: largest
+difference 0.011 dex at Z = 0.002 and 0.020, and 0.051 dex at Z = 1e-5. The
+`chab100` table itself has no published counterpart available here.
+
+## AGN RT source spectrum (order C12, 2026-12-29)
+
+Source: Krawczyk et al. 2013, machine-readable Table 2, column "All"
+(`apjs468686t2_mrt.txt`, sha256 `f410a833…dcbb`). Converter:
+`convert_fg20_agn.py`, which follows the intrinsic AGN template of
+Faucher-Giguère 2020: the mean SED longward of 912 Å, F_nu ~ nu^-1.7 to 600 Å,
+a power law to 0.5 keV, and a Gamma = 1.8, 300 keV cut-off power law above.
+
+Owner settings (2026-12-29): the X-ray amplitude uses FG20's representative
+L_B = 10^43.3 erg/s; the table spans 1 µm to 2 keV. FG20 prints no alpha_OX
+coefficients and says it follows Shen et al. 2020, so Steffen et al. 2006 is
+used: log L_2keV = 0.721 log L_2500 + 4.531. FG20's reflection component lies
+above 2 keV and is not needed.
+
+In the CHUI ionizing3 groups this gives 0.158, 0.134 and 0.064 of the
+radiative output (13.6 to 24.6, 24.6 to 54.4, 54.4 to 100 eV). The other
+0.644 is receipted as escaped radiation.

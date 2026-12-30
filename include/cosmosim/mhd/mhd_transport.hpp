@@ -395,7 +395,11 @@ class MhdNonIdealRateOperator {
                   double scale_factor,
                   const MhdNonIdealWorkspace& workspace,
                   MhdEdgeEmfStorage& emf,
-                  MhdTransportStageDiagnostics& diagnostics) const;
+                  MhdTransportStageDiagnostics& diagnostics,
+                  // Optional, one value per cell: the Ohmic and ambipolar
+                  // heating rate J.E per comoving volume (kDiffusion; zero for
+                  // Hall), each edge shared equally among its four cells.
+                  std::span<double> cell_heating = {}) const;
 
   // Conservative non-ideal Poynting energy flux F_n = (E_c x B_c)_n / a on
   // every face, from the (reconciled) edge EMF in `emf` and the face-averaged

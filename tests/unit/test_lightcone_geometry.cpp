@@ -5,6 +5,8 @@
 // interpolation. Expected values are analytic. NOT RUN in pass 01.
 #include "../support/test_require.hpp"
 
+#include <cstdlib>
+#include <new>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -18,6 +20,23 @@
 
 namespace lc = cosmosim::lightcone;
 namespace c = cosmosim::core;
+
+namespace {
+bool g_count_allocations = false;
+std::size_t g_allocated_blocks = 0;
+std::size_t g_largest_block = 0;
+}  // namespace
+
+void* operator new(std::size_t size) {
+  if (g_count_allocations) {
+    ++g_allocated_blocks;
+    if (size > g_largest_block) g_largest_block = size;
+  }
+  if (void* p = std::malloc(size != 0U ? size : 1U)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -279,6 +298,23 @@ void testOwnedNearEdgeRays() {
   }
 }
 
+// EXP-S03-a: a ray's only allocation is its segment list at the admitted
+// capacity, and the index bytes admitted at construction cover the tracing
+// scratch, so no candidate list is allocated uncharged while rays run.
+void testOwnedRayAllocatesOnlyAdmittedSegments() {
+  constexpr std::size_t k_max_segments = 512;
+  const auto geometry = lc::LeafGeometry::uniformGrid({8, 8, 8}, {0, 0, 0}, {1, 1, 1}, lc::RayBoundary::kPeriodic);
+  const std::array<double, 3> d{2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0};
+  g_allocated_blocks = 0;
+  g_largest_block = 0;
+  g_count_allocations = true;
+  const auto segments = geometry.traceOwnedRay({0.01, 0.02, 0.03}, d, 3.0, k_max_segments);
+  g_count_allocations = false;
+  CHUI_REQUIRE(segments.size() > 8U);
+  CHUI_REQUIRE(segments.capacity() == k_max_segments);
+  CHUI_REQUIRE(g_allocated_blocks == 1U && g_largest_block == k_max_segments * sizeof(lc::RaySegment));
+}
+
 // EXT-S03-T05: comoving distances (EdS analytic), shells, replication, time weights.
 void testLightconePlan() {
   c::CosmologyBackgroundConfig eds;
@@ -391,6 +427,7 @@ int main() {
   testOwnedSubsets();
   testOwnedEdgeAndCornerRays();
   testOwnedNearEdgeRays();
+  testOwnedRayAllocatesOnlyAdmittedSegments();
   testLightconePlan();
   return 0;
 }

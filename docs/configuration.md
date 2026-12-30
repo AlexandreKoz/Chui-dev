@@ -842,7 +842,7 @@ Handoff: `docs/repair/chui_part2_thermochemistry_stellar_physics_20261103.md`.
 | `chemistry_adaptive_cooling_time_ratio` | 0 | R3, EXPERIMENTAL/UNQUALIFIED. Promotes a row to detailed chemistry when the network's net cooling time `u / (Lambda + chemical - Gamma)` is shorter than `ratio x interval` (stiff, rapidly cooling gas). Demotion additionally requires `t_cool > ratio x interval x (1 + h)`. The global promotion bias scales the ratio. 0 disables. Counted in the source event as `fidelity_promoted_by_cooling_time`. |
 | `chemistry_adaptive_error_estimate_threshold` | 0 | C03, EXPERIMENTAL/UNQUALIFIED. Promotes from the previous accepted normalized local solver-error estimate; demotion requires the stored value below the hysteretic lower threshold. 0 disables. |
 | `chemistry_adaptive_residual_fraction_threshold` | 0 | C03, EXPERIMENTAL/UNQUALIFIED. Promotes from the maximum of the previous dimensionless element-projection and charge residuals; demotion uses the hysteretic lower threshold. 0 disables. |
-| `chemistry_shadow_sample_fraction`, `chemistry_shadow_max_cells` | 0, 0 | bounded shadow reference sampling. Rows are selected by `hash(gas_cell_id, step) < fraction` (order/decomposition independent). `max_cells` is (a) the per-rank, per-stage cost cap and (b) since 2026-11-18 also the **interval-global evidence budget** of the adaptive controller: the promotion bias is updated only when the global count of selected rows in the interval is `<= max_cells` and no reference failed, otherwise it is held (decomposition-independent decision). Migration: runs that relied on bias updates with more selected rows than `max_cells` per interval must raise `max_cells` (or lower the fraction) to keep the controller active; no value is reinterpreted silently, and `shadow_selected`/`shadow_cap_truncated`/`shadow_reference_failures` are reported. |
+| `chemistry_shadow_sample_fraction`, `chemistry_shadow_max_cells`, `chemistry_shadow_interval_evidence_cells` | 0, 0, 0 | bounded shadow reference sampling. A cell qualifies when `hash(gas_cell_id, step) < fraction`. The qualifying cells are chosen once per global synchronized interval (also under recursive AMR stepping), from the cells that are not on the effective ISM closure at the start of the interval. `interval_evidence_cells` is the budget of distinct cells per interval over all ranks; when more qualify, the lowest hashes are kept, so the chosen cells do not depend on row order or rank count. 0 means the same value as `max_cells`. `max_cells` is only the cost cap: reference solves per rank and per source stage; 0 turns the reference off. The adaptive controller learns from the chosen cells unless a stage cap cut the sample, a reference solve failed, or nothing was sampled; then it holds the promotion bias. It also holds it when more cells were chosen than `max_cells`, even if the cells are spread so that no rank's stage was cut, so that the decision does not depend on the rank count; with `interval_evidence_cells` above `max_cells` the controller therefore learns only in intervals that choose at most `max_cells` cells. The event `sources.chemistry_shadow_evidence` reports the chosen and distinct cells, the total evaluations (a cell is evaluated once per source half, so more than once per interval), failures, cut rows and the reason. Changed 2026-12-29 (`BAR-B06`): before, the count of selected evaluations in the interval was compared with `max_cells` and the bias was held when it was larger. A checkpoint written before the new key resumes only with its default 0. The controller sidecar `chui_adaptive_chemistry_control_v1` gains `last_global_shadow_distinct_cells`, `last_global_shadow_evaluations`, `last_global_shadow_cell_digest` and `last_bias_update` (added keys; only `promotion_bias` is read back). |
 | `stellar_population_model` | `legacy_table` \| `chabrier_reference_v1` \| `chabrier_yield_table_v1` | Part 2 SSP; table mode needs `ssp_yield_table_path` |
 | `ssp_yield_table_path`, `ssp_yield_table_sha256` | "" | `chui_ssp_yield_table_v1` |
 | `ssp_imf_mass_min_msun`, `ssp_imf_mass_max_msun`, `ssp_cc_mass_min_msun`, `ssp_cc_mass_max_msun` | 0.1, 100, 8, 40 | |
@@ -856,7 +856,8 @@ Handoff: `docs/repair/chui_part2_thermochemistry_stellar_physics_20261103.md`.
 
 `legacy_cooling` stays the default, but it is a one-line power law with a fixed heating term. A load that would use it
 (`enable_cooling = true`) prints a warning and records it in the provenance warnings. The shipped gas decks select
-`equilibrium_primordial` (cosmological decks with the FG20 TREECOOL table, fetched by
+`equilibrium_primordial` (cosmological decks with `self_shielding_model = rahmati13_like` and the FG20 TREECOOL
+table, fetched by
 `tools/chui_data/fetch_and_convert.sh chui_data`; isolated decks without a UV background). The smoke and test decks and
 `legacy/star_formation_legacy_threshold_v01` keep `legacy_cooling`.
 
@@ -1016,6 +1017,18 @@ reason. Required/refused combinations:
 The run also requires production AMR leaf coverage with explicit patch geometry
 (a single-level tiling is a valid hierarchy); the legacy fixed-Cartesian path is
 refused at the first `kHydroUpdate`. MHD never silently runs as ordinary hydro.
+
+Dual energy (`[mhd]`, `docs/architecture/chui_mhd_dual_energy_contract_v01.md`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `dual_energy` | `off` | `off` or `entropy_v1`. `entropy_v1` advects `rho s` and takes the thermal energy from it where `E - K - M` is unreliable; it adds one lane per cell to the MHD memory plan |
+| `dual_energy_eta` | `1.0e-3` | Use `E - K - M` only if it is at least this fraction of the cell total energy; `(0, 1)` |
+| `dual_energy_neighbor_eta` | `1.0e-3` | ... and at least this fraction of the largest total energy of the cell and its face neighbours; `[0, 1)`, `0` disables the neighbour test |
+
+The thresholds are refused with `dual_energy = off`, and the three keys appear in the normalized configuration only
+when it is on. A checkpoint therefore resumes only with the same mode and thresholds. Runs with `entropy_v1`,
+non-ideal MHD and AMR together are unqualified (order B11).
 
 Fresh-start magnetic seed (`[mhd_io]`, normalized only when `mhd.enabled`):
 

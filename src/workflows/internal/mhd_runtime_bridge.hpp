@@ -519,6 +519,12 @@ class MhdRuntimeBridge {
   std::uint64_t m_bound_identity_generation = 0U;
   mhd::MhdLevelAdvanceResult m_last{};
   MhdRuntimeTelemetry m_telemetry{};
+  bool m_warned_unqualified = false;
+  [[nodiscard]] bool dualEnergy() const noexcept {
+    return m_config.mhd.dual_energy == core::MhdDualEnergyConfigMode::kEntropyV1;
+  }
+  [[nodiscard]] std::uint64_t gasStagingLanes() const noexcept { return dualEnergy() ? 7U : 6U; }
+  void recordDualEnergyLedger(core::SimulationState& state) noexcept;
   // Pass 05 (M03-02): composition producer state (bind-scoped caches).
   bool m_composition_transport = false;
   bool m_composition_mode_prepared = false;  // pass 20A: mode agreed at least once

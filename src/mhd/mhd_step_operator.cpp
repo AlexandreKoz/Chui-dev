@@ -341,8 +341,56 @@ std::string_view mhdReconstructionName(MhdReconstructionMode mode) noexcept {
 // MhdGasStateSoa
 // ---------------------------------------------------------------------------
 
-MhdGasStateSoa::MhdGasStateSoa(std::size_t cell_count) {
+MhdGasStateSoa::MhdGasStateSoa(std::size_t cell_count, bool with_entropy)
+    : m_with_entropy(with_entropy) {
   resize(cell_count);
+}
+
+MhdDualEnergyLedger& MhdDualEnergyLedger::operator+=(const MhdDualEnergyLedger& rhs) noexcept {
+  signed_kinetic_dominated += rhs.signed_kinetic_dominated;
+  absolute_kinetic_dominated += rhs.absolute_kinetic_dominated;
+  signed_magnetic_dominated += rhs.signed_magnetic_dominated;
+  absolute_magnetic_dominated += rhs.absolute_magnetic_dominated;
+  entropy_cells += rhs.entropy_cells;
+  return *this;
+}
+
+bool mhdUsesTotalEnergy(double thermal_from_total, double total_energy, double neighbourhood_energy,
+                        const MhdDualEnergyThresholds& thresholds) noexcept {
+  return thermal_from_total > 0.0 && thermal_from_total >= thresholds.eta * total_energy &&
+      thermal_from_total >= thresholds.eta2 * neighbourhood_energy;
+}
+
+double mhdEntropyDensityFromThermal(double rho, double thermal, double gamma) noexcept {
+  return (gamma - 1.0) * thermal * std::pow(rho, 1.0 - gamma);
+}
+
+bool mhdApplyDualEnergyCell(double rho, double kinetic, double magnetic, double total_energy_before,
+                            double neighbourhood_energy, double gamma,
+                            const MhdDualEnergyThresholds& thresholds, double volume,
+                            double& total_energy, double& entropy_density,
+                            MhdDualEnergyLedger& ledger) noexcept {
+  const double from_total = total_energy_before - kinetic - magnetic;
+  if (mhdUsesTotalEnergy(from_total, total_energy_before, neighbourhood_energy, thresholds)) {
+    total_energy = total_energy_before;
+    entropy_density = mhdEntropyDensityFromThermal(rho, from_total, gamma);
+    return true;
+  }
+  const double from_entropy = entropy_density * std::pow(rho, gamma - 1.0) / (gamma - 1.0);
+  if (!(from_entropy > 0.0) || !std::isfinite(from_entropy)) {
+    return false;
+  }
+  total_energy = kinetic + magnetic + from_entropy;
+  const double change = (from_entropy - from_total) * volume;
+  if (kinetic >= magnetic) {
+    ledger.signed_kinetic_dominated += change;
+    ledger.absolute_kinetic_dominated += std::abs(change);
+  } else {
+    ledger.signed_magnetic_dominated += change;
+    ledger.absolute_magnetic_dominated += std::abs(change);
+  }
+  ++ledger.entropy_cells;
+  return true;
 }
 
 void MhdGasStateSoa::resize(std::size_t cell_count) {
@@ -351,12 +399,21 @@ void MhdGasStateSoa::resize(std::size_t cell_count) {
       lane->resize(cell_count, 0.0);
     }
   }
+  if (m_with_entropy && m_entropy.size() != cell_count) {
+    m_entropy.resize(cell_count, 0.0);
+  }
+}
+
+void MhdGasStateSoa::resize(std::size_t cell_count, bool with_entropy) {
+  m_with_entropy = with_entropy;
+  resize(cell_count);
 }
 
 std::uint64_t MhdGasStateSoa::ownedCapacityBytes() const noexcept {
   return m_rho.ownedCapacityBytes() + m_mx.ownedCapacityBytes() +
       m_my.ownedCapacityBytes() + m_mz.ownedCapacityBytes() +
-      m_energy.ownedCapacityBytes() + m_metal.ownedCapacityBytes();
+      m_energy.ownedCapacityBytes() + m_metal.ownedCapacityBytes() +
+      m_entropy.ownedCapacityBytes();
 }
 
 std::span<double> MhdGasStateSoa::lane(std::size_t index) noexcept {
@@ -366,6 +423,7 @@ std::span<double> MhdGasStateSoa::lane(std::size_t index) noexcept {
     case 2: return m_my.span();
     case 3: return m_mz.span();
     case 4: return m_energy.span();
+    case 6: return m_entropy.span();
     default: return m_metal.span();
   }
 }
@@ -377,6 +435,7 @@ std::span<const double> MhdGasStateSoa::lane(std::size_t index) const noexcept {
     case 2: return m_my.span();
     case 3: return m_mz.span();
     case 4: return m_energy.span();
+    case 6: return m_entropy.span();
     default: return m_metal.span();
   }
 }
@@ -402,8 +461,9 @@ void MhdGasStateSoa::storeGas(std::size_t cell, const MhdConservedState& state) 
 }
 
 void MhdGasStateSoa::copyFrom(const MhdGasStateSoa& other) {
+  m_with_entropy = other.m_with_entropy;
   resize(other.size());
-  for (std::size_t lane_index = 0; lane_index < k_lane_count; ++lane_index) {
+  for (std::size_t lane_index = 0; lane_index < laneCount(); ++lane_index) {
     const std::span<const double> source = other.lane(lane_index);
     std::copy(source.begin(), source.end(), lane(lane_index).begin());
   }
@@ -411,12 +471,13 @@ void MhdGasStateSoa::copyFrom(const MhdGasStateSoa& other) {
 
 void MhdGasStateSoa::assignLinearCombination(double alpha, const MhdGasStateSoa& lhs,
                                              double beta, const MhdGasStateSoa& rhs) {
-  if (lhs.size() != rhs.size()) {
+  if (lhs.size() != rhs.size() || lhs.laneCount() != rhs.laneCount()) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    makeContext("mhd_gas_state", "linear combination of mismatched states"));
   }
+  m_with_entropy = lhs.m_with_entropy;
   resize(lhs.size());
-  for (std::size_t lane_index = 0; lane_index < k_lane_count; ++lane_index) {
+  for (std::size_t lane_index = 0; lane_index < laneCount(); ++lane_index) {
     const std::span<const double> a = lhs.lane(lane_index);
     const std::span<const double> b = rhs.lane(lane_index);
     std::span<double> out = lane(lane_index);
@@ -430,12 +491,13 @@ void MhdGasStateSoa::assignLinearCombination(double alpha, const MhdGasStateSoa&
 // MhdBoundaryFaceFluxes / counters / workspace
 // ---------------------------------------------------------------------------
 
-void MhdBoundaryFaceFluxes::resize(const MhdPatchGeometry& geometry) {
+void MhdBoundaryFaceFluxes::resize(const MhdPatchGeometry& geometry, std::size_t values_per_face) {
+  width = values_per_face;
   nx = geometry.nx;
   ny = geometry.ny;
   nz = geometry.nz;
   for (std::size_t axis = 0; axis < 3U; ++axis) {
-    const std::size_t count = faceCount(axis) * k_values_per_face;
+    const std::size_t count = faceCount(axis) * width;
     for (std::size_t side = 0; side < 2U; ++side) {
       if (values[axis][side].size() != count) {
         values[axis][side].resize(count, 0.0);
@@ -453,14 +515,14 @@ double* MhdBoundaryFaceFluxes::at(std::size_t axis, std::size_t side, std::size_
                                   std::size_t t2) noexcept {
   const std::array<std::size_t, 3> n{nx, ny, nz};
   const std::size_t n_t1 = n[(axis + 1U) % 3U];
-  return values[axis][side].data() + (t1 + n_t1 * t2) * k_values_per_face;
+  return values[axis][side].data() + (t1 + n_t1 * t2) * width;
 }
 
 const double* MhdBoundaryFaceFluxes::at(std::size_t axis, std::size_t side, std::size_t t1,
                                         std::size_t t2) const noexcept {
   const std::array<std::size_t, 3> n{nx, ny, nz};
   const std::size_t n_t1 = n[(axis + 1U) % 3U];
-  return values[axis][side].data() + (t1 + n_t1 * t2) * k_values_per_face;
+  return values[axis][side].data() + (t1 + n_t1 * t2) * width;
 }
 
 std::uint64_t MhdBoundaryFaceFluxes::ownedCapacityBytes() const noexcept {
@@ -964,7 +1026,8 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
   // Pass 05 (M05-01): the boundary-record output may be lent by the level
   // stepper; it must already be shaped for this patch (never resized here).
   if (workspace.boundary_fluxes.nx != geometry.nx || workspace.boundary_fluxes.ny != geometry.ny ||
-      workspace.boundary_fluxes.nz != geometry.nz) {
+      workspace.boundary_fluxes.nz != geometry.nz ||
+      workspace.boundary_fluxes.width != gas_target.laneCount()) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    makeContext("mhd_ideal", "boundary flux records do not match the patch"));
   }
@@ -973,8 +1036,9 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
                                         static_cast<std::ptrdiff_t>(geometry.ny),
                                         static_cast<std::ptrdiff_t>(geometry.nz)};
   const double gamma = m_policy.gamma_adiabatic;
-  std::array<std::span<double>, MhdGasStateSoa::k_lane_count> lanes{};
-  for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+  const std::size_t lane_count = gas_target.laneCount();
+  std::array<std::span<double>, MhdGasStateSoa::k_max_lane_count> lanes{};
+  for (std::size_t lane = 0; lane < lane_count; ++lane) {
     lanes[lane] = gas_target.lane(lane);
   }
   const auto cellIndex = [&](const MhdIndex3& c) {
@@ -1090,6 +1154,12 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
           MhdRiemann::Result solved =
               MhdRiemann::solve(normal, left, right, bn, gamma, m_policy.riemann);
           double metal_upwind = 0.0;
+          // Upwind p / rho^gamma for the entropy lane: the tracer travels with
+          // the accepted mass flux (dual-energy contract v01 section 2).
+          double entropy_upwind = 0.0;
+          const auto entropyOf = [gamma](const MhdPrimitiveState& w) {
+            return w.pressure_comoving * std::pow(w.rho_comoving, -gamma);
+          };
           if (!solved.valid) {
             const MhdPrimitiveState left_average = primitives.load(left_cell);
             const MhdPrimitiveState right_average = primitives.load(cell);
@@ -1105,10 +1175,16 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             metal_upwind = solved.flux.mass_flux >= 0.0
                 ? left_average.metallicity_mass_fraction
                 : right_average.metallicity_mass_fraction;
+            if (lane_count > MhdGasStateSoa::k_lane_count) {
+              entropy_upwind = entropyOf(solved.flux.mass_flux >= 0.0 ? left_average : right_average);
+            }
             ++counters.first_order_faces;
           } else {
             metal_upwind = solved.flux.mass_flux >= 0.0 ? left.metallicity_mass_fraction
                                                         : right.metallicity_mass_fraction;
+            if (lane_count > MhdGasStateSoa::k_lane_count) {
+              entropy_upwind = entropyOf(solved.flux.mass_flux >= 0.0 ? left : right);
+            }
             if (solved.used_hlle && m_policy.riemann == MhdRiemann::Solver::kHlld) {
               ++counters.hlle_fallback_faces;
             }
@@ -1126,20 +1202,21 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
               flux.magnetic_flux[t2] - plmInductionHll(axis, left_cell, cell, t2, bn,
                                                        speed_plus[signal_index],
                                                        speed_minus[signal_index]);
-          const std::array<double, MhdGasStateSoa::k_lane_count> values{
+          const std::array<double, MhdGasStateSoa::k_max_lane_count> values{
               flux.mass_flux, flux.momentum_flux[0], flux.momentum_flux[1],
-              flux.momentum_flux[2], flux.energy_flux, flux.mass_flux * metal_upwind};
+              flux.momentum_flux[2], flux.energy_flux, flux.mass_flux * metal_upwind,
+              flux.mass_flux * entropy_upwind};
           if (f == 0 || f == n[axis]) {
             double* record = workspace.boundary_fluxes.at(
                 axis, f == 0 ? 0U : 1U, static_cast<std::size_t>(a), static_cast<std::size_t>(b));
-            std::copy(values.begin(), values.end(), record);
+            std::copy(values.begin(), values.begin() + lane_count, record);
           } else {
             // Positive normal flux leaves the lower cell and enters the upper.
             MhdIndex3 lower_cell = cell;
             lower_cell[axis] = f - 1;
             const std::size_t lower_index = cellIndex(lower_cell);
             const std::size_t upper_index = cellIndex(cell);
-            for (std::size_t lane = 0; lane < values.size(); ++lane) {
+            for (std::size_t lane = 0; lane < lane_count; ++lane) {
               lanes[lane][lower_index] -= weight_per_length * values[lane];
               lanes[lane][upper_index] += weight_per_length * values[lane];
             }
@@ -1180,6 +1257,12 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
           lanes[3][index] += rate * rho * state.vel_z_peculiar;
           lanes[4][index] +=
               rate * (2.0 * kinetic + 3.0 * state.pressure_comoving + magnetic);
+          if (lane_count > MhdGasStateSoa::k_lane_count) {
+            // Thermal energy loses 3 H p = 3 (gamma - 1) H U, so rho s does too
+            // (2 H for gamma = 5/3: temperature falls as a^-2).
+            lanes[6][index] +=
+                rate * 3.0 * (gamma - 1.0) * state.pressure_comoving * std::pow(rho, 1.0 - gamma);
+          }
         }
       }
     }
@@ -1197,6 +1280,10 @@ void MhdStepOperator::applyBoundaryFaceFluxes(const MhdPatchGeometry& geometry,
                                               double flux_weight,
                                               MhdGasStateSoa& gas_target) {
   const std::array<std::size_t, 3> n{geometry.nx, geometry.ny, geometry.nz};
+  if (fluxes.width != gas_target.laneCount()) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   makeContext("mhd_ideal", "boundary flux records and gas lanes differ"));
+  }
   for (std::size_t axis = 0; axis < 3U; ++axis) {
     const std::size_t t1 = (axis + 1U) % 3U;
     const std::size_t t2 = (axis + 2U) % 3U;
@@ -1211,7 +1298,7 @@ void MhdStepOperator::applyBoundaryFaceFluxes(const MhdPatchGeometry& geometry,
           c[t2] = b;
           const std::size_t cell = geometry.cellIndex(c[0], c[1], c[2]);
           const double* record = fluxes.at(axis, side, a, b);
-          for (std::size_t lane = 0; lane < MhdGasStateSoa::k_lane_count; ++lane) {
+          for (std::size_t lane = 0; lane < fluxes.width; ++lane) {
             gas_target.lane(lane)[cell] += sign * weight_per_length * record[lane];
           }
         }

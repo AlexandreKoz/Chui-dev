@@ -105,8 +105,10 @@ struct RadiationSpectralDefinition {
                                                                           double upper_edge_ev,
                                                                           const SpectralShape& shape,
                                                                           std::uint32_t quadrature_points = 32U);
-// Fraction of a source's luminosity in each group for the given shape:
-// int_g s dE / int_{all groups} s dE (spectral normalization of sources).
+// Fraction of a source's luminosity in each group for the given shape.
+// Table shapes: int_g s dE / int_{whole table} s dE, so the fractions sum to
+// less than 1 when the source also emits outside the groups (order C12).
+// Analytic reference shapes: int_g s dE / int_{all groups} s dE.
 [[nodiscard]] std::vector<double> radiationGroupLuminosityFractions(const RadiationSpectralDefinition& definition,
                                                                     const SpectralShape& shape);
 

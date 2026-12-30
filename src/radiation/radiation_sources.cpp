@@ -110,6 +110,12 @@ AgnRadiationSourcePlan planAgnRadiationSources(const core::SimulationState& stat
   std::vector<physics::BhSupportQuery> queries = physics::collectiveStage(exchange, "rt.agn.plan.quote", [&] {
     if (frac.size() != rad.group_count) throw std::invalid_argument("planAgnRadiationSources: group fraction mismatch");
     plan.positive_groups = positiveGroups(frac);
+    double sum_frac = 0.0;
+    for (const double f : frac) sum_frac += f;
+    if (!(sum_frac >= 0.0) || sum_frac > 1.0 + 1.0e-12) {
+      throw std::invalid_argument("planAgnRadiationSources: group fractions must sum to at most 1");
+    }
+    plan.transported_fraction = sum_frac >= 1.0 - 1.0e-12 ? 1.0 : sum_frac;  // round-off is not escape
     const physics::BlackHoleEngineStore store(state);
     std::vector<physics::BhSupportQuery> out;
     for (std::size_t b = 0; b < state.black_holes.size(); ++b) {
@@ -323,7 +329,10 @@ AgnRadiationReceiptStage prepareAgnRadiationReceipts(core::SimulationState& stat
     if (std::abs(rec.pending_radiation_energy_code) <= 1.0e-12 * quote.pending_energy_before) {
       rec.pending_radiation_energy_code = 0.0;  // exact zero for an exhausted budget (fully emitted quote)
     }
-    rec.cumulative_rt_delivered_energy_code += quote.quoted_energy_code;
+    const double delivered = quote.quoted_energy_code * plan.transported_fraction;
+    rec.cumulative_rt_delivered_energy_code += delivered;
+    rec.cumulative_escaped_radiation_energy_code += quote.quoted_energy_code - delivered;
+    stage.report.escaped_energy_code += quote.quoted_energy_code - delivered;
     rec.radiation_emission_cursor = physics::bhEventCursorFor(quote.interval_index);
     rec.flags &= ~physics::kBhFlagPendingFeedbackHeld;
     ++rec.event_sequence;

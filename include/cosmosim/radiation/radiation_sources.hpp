@@ -72,6 +72,9 @@ struct AgnRadiationSourcePlan {
   std::vector<AgnEmissionQuote> quotes;  // owner-local
   std::uint64_t local_deposit_count = 0U;  // deposits this rank creates in fill (exact)
   std::uint32_t positive_groups = 0U;
+  // Sum of the group fractions: the part of each quote that enters the
+  // radiation groups. The rest is receipted as escaped radiation.
+  double transported_fraction = 1.0;
 };
 
 struct AgnRadiationSourceReport {
@@ -85,6 +88,7 @@ struct AgnRadiationReceiptReport {
   std::uint64_t receipts = 0U;
   std::uint64_t held = 0U;
   double debited_energy_code = 0.0;
+  double escaped_energy_code = 0.0;  // debited but outside the radiation groups
   double max_donor_residual = 0.0;
 };
 

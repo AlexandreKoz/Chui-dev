@@ -56,6 +56,10 @@ class MpiBhSupportExchange final : public physics::BhSupportExchange {
  public:
   MpiBhSupportExchange(const parallel::MpiContext& mpi, const core::SimulationState& state,
                        std::span<const std::uint8_t> owned_leaf_mask, const physics::PeriodicBox& box);
+  // Buffers of the query and reply rounds are reserved through the governor and
+  // stay reserved for the life of the exchange (one epoch), because the engine
+  // keeps records across rounds.
+  void setMemoryGovernor(core::MemoryGovernor* governor) noexcept { m_governor = governor; }
   [[nodiscard]] std::vector<physics::BhSupportQuery> routeQueries(
       std::span<const physics::BhSupportQuery> local_queries) override;
   [[nodiscard]] std::vector<physics::BhSupportReply> returnReplies(
@@ -73,6 +77,17 @@ class MpiBhSupportExchange final : public physics::BhSupportExchange {
   physics::PeriodicBox m_box;
   std::vector<std::array<double, 7>> m_rank_boxes;  // lo[3], hi[3], nonempty flag
   std::vector<physics::BhSupportQuery> m_last_routed;
+  [[nodiscard]] core::MemoryReservation reserveBytes(std::uint64_t bytes, core::MemoryClass memory_class,
+                                                     const char* label) const;
+  // Per-peer views of one received round, with the storage that backs them.
+  struct ReceivedRecords {
+    std::vector<std::vector<std::uint8_t>> plain;
+    parallel::GovernedAlltoallResult governed;
+    std::vector<std::span<const std::uint8_t>> peers;
+  };
+  [[nodiscard]] ReceivedRecords exchangeRecords(const std::vector<std::vector<std::uint8_t>>& send) const;
+  core::MemoryGovernor* m_governor = nullptr;
+  std::vector<core::MemoryReservation> m_leases;
 };
 
 struct RtBhAgnEpochInputs {

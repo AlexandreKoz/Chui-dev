@@ -57,6 +57,28 @@ void gaussLegendre(std::uint32_t n, std::vector<double>& x, std::vector<double>&
   return sigma0_mb * 1.0e-18 * f;
 }
 
+// Exact integral of the table's own interpolant (power law between positive
+// samples, linear otherwise) over [lo, hi], both inside the table.
+[[nodiscard]] double integrateTable(const TabulatedSpectrum& table, double lo, double hi) {
+  double sum = 0.0;
+  for (std::size_t i = 0; i + 1U < table.energy_ev.size(); ++i) {
+    const double a = std::max(lo, table.energy_ev[i]);
+    const double b = std::min(hi, table.energy_ev[i + 1U]);
+    if (!(b > a)) continue;
+    const double ya = table.evaluate(a);
+    const double yb = table.evaluate(b);
+    if (table.l_nu[i] > 0.0 && table.l_nu[i + 1U] > 0.0) {
+      // y = ya (E/a)^p  =>  int = ya a (r^(p+1) - 1)/(p+1), r = b/a.
+      const double log_r = std::log(b / a);
+      const double q = std::log(yb / ya) / log_r + 1.0;
+      sum += ya * a * (std::abs(q * log_r) < 1.0e-12 ? log_r : std::expm1(q * log_r) / q);
+    } else {
+      sum += 0.5 * (ya + yb) * (b - a);
+    }
+  }
+  return sum;
+}
+
 }  // namespace
 
 double ionizationPotentialEv(RadiationAbsorber a) noexcept {
@@ -249,12 +271,26 @@ RadiationSpectralDefinition buildRadiationSpectralDefinition(const std::string& 
   return def;
 }
 
-std::vector<double> radiationGroupLuminosityFractions(const RadiationSpectralDefinition& def, const SpectralShape&) {
+std::vector<double> radiationGroupLuminosityFractions(const RadiationSpectralDefinition& def, const SpectralShape& shape) {
   std::vector<double> fractions(def.groups.size(), 0.0);
   if (def.grey) {
     fractions[0] = 1.0;
     return fractions;
   }
+  if (shape.kind == SpectralShapeKind::kTable) {
+    // Order C12: a source table covers the source's whole output, so each
+    // group takes its share of ALL frequencies. The rest is not transported.
+    if (shape.table == nullptr || shape.table->energy_ev.size() < 2U) {
+      throw std::logic_error("radiationGroupLuminosityFractions: table shape without a table");
+    }
+    const double total = integrateTable(*shape.table, shape.table->energy_ev.front(), shape.table->energy_ev.back());
+    if (!(total > 0.0)) throw std::domain_error("radiation source table has no luminosity");
+    for (std::size_t g = 0; g < def.groups.size(); ++g) {
+      fractions[g] = integrateTable(*shape.table, def.groups[g].lower_ev, def.groups[g].upper_ev) / total;
+    }
+    return fractions;
+  }
+  // Analytic REFERENCE shapes are defined over the modeled groups only.
   double total = 0.0;
   for (const RadiationGroup& g : def.groups) total += g.shape_energy_integral;
   if (!(total > 0.0)) throw std::domain_error("radiation source shape has no support in the modeled groups");

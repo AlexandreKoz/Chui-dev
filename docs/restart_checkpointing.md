@@ -484,6 +484,13 @@ Schema 22 adds persistent gas `metal_mass_code`, AMR metal flux registers, tempo
 Schema 21 remains explicitly readable. Fields absent from schema 21 are initialized through the documented backward-load defaults rather than silently reinterpreting an old payload under the new adaptive model. A historical restart retains its normalized model selector and configuration hash; changing model is an explicit configuration/restart compatibility decision.
 
 
+## MHD dual energy
+
+With `mhd.dual_energy = entropy_v1` the checkpoint schema is unchanged: the entropy tracer is rebuilt from the
+persisted density and specific internal energy. The cumulative selection ledger is the module sidecar
+`mhd_dual_energy_ledger` (schema 1, text). Resuming with another mode or other thresholds is refused by the
+normalized-configuration check.
+
 ## Star formation and effective-ISM continuation
 
 Restart schema v22 persists gas metal mass, stellar immutable birth identity, scheduler sidecars, integration tick, module metadata, and latest/cumulative star-formation ledgers. The effective EOS itself is reconstructed deterministically from normalized configuration and cooling policy; the restart-persistent `effective_multiphase_ism` sidecar records parameter set, EOS schema, table hash, cooling reference, and latest/cumulative energy adjustments for verification. Since CHUI Part 1 (audit F7) the adjustments are integrated code energies `sum(rho_comoving * delta_u * V_comoving)` and the sidecar carries `energy_ledger_version=2`, `energy_ledger_units=integrated_code_energy` and `legacy_density_ledger_discarded=0|1`. A restart from a sidecar without the version key discards (does not reinterpret) the legacy energy-density sums and sets `legacy_density_ledger_discarded=1`; the HDF5 restart schema version is unchanged because the sidecar payload is versioned inside the block. Derived cold fractions and pressures are recomputed rather than stored as writable authorities.
@@ -1017,3 +1024,23 @@ No restart schema number changes.
 * `/state/particle_sidecar/neutrino_density_contrast` (`float64`) is written only for `delta_f`, and is part of
   the payload hash when present.
 * Thermal momenta and mass eigenstates are not stored: they are functions of (`particle_seed`, particle ID).
+
+## Resuming from the command line
+
+`./chui run CONFIG --resume PATH` (or `cosmosim_harness CONFIG --resume PATH`) continues from a checkpoint.
+
+- One rank: `PATH` is the checkpoint `.hdf5` file.
+- Several ranks: `PATH` is the set's `<restart_stem>_<step>.complete` marker, in the shared run directory. Every rank
+  reads its own member. The rank count must match the one that wrote the set.
+- The configuration is checked against the checkpoint as for every resume; a mismatch is refused.
+- The read is made under the run's memory governor.
+- A resumed run takes up to `numerics.max_global_steps` further steps and still stops at `numerics.time_end_code`.
+- A checkpoint the run would overwrite is refused as usual: an accepted set of the same step stays.
+
+A checkpoint the deck cannot continue (a changed setting, rank count or topology) is refused before anything is
+written, so the run directory keeps the records of the run that made the checkpoint. The message lists the settings
+that differ.
+
+A resumed run first renames the run records it would replace (`normalized_config.param.txt`,
+`operational_events.json`, `profile.csv`, `profile.json`) to `<name>.until_step_<N>.<extension>`, so the records of
+the earlier segment are kept. `N` is the step of the checkpoint.
