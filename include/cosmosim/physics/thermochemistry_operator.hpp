@@ -108,7 +108,10 @@ struct ChemistryShadowSample {
 [[nodiscard]] bool chemistryShadowSampleQualifies(std::uint64_t key, double sample_fraction) noexcept;
 
 // Why the adaptive controller did or did not learn from an interval. All
-// counts are interval-global.
+// counts are interval-global except stage_cap_cells, the per-rank, per-stage
+// cap. More chosen cells than that cap holds the bias even when no rank's
+// stage was cut: whether one is cut depends on how the cells are spread over
+// ranks, and the decision must not.
 enum class ChemistryEvidenceDecision : std::uint8_t {
   kUpdate,
   kHeldReferenceFailure,
@@ -116,7 +119,8 @@ enum class ChemistryEvidenceDecision : std::uint8_t {
   kHeldNoSamples,
 };
 [[nodiscard]] ChemistryEvidenceDecision decideChemistryEvidence(
-    std::uint64_t reference_failures, std::uint64_t cap_truncated, std::uint64_t samples) noexcept;
+    std::uint64_t reference_failures, std::uint64_t cap_truncated, std::uint64_t samples,
+    std::uint64_t chosen_cells, std::uint64_t stage_cap_cells) noexcept;
 [[nodiscard]] std::string_view chemistryEvidenceDecisionName(ChemistryEvidenceDecision decision) noexcept;
 struct ChemistryShadowReport {
   std::uint64_t samples = 0U;  // successful reference evaluations (not distinct cells)
