@@ -1741,6 +1741,9 @@ if(COSMOSIM_ENABLE_TESTS)
   # Owner's decision, 30 December 2026: the two-leaf case (measured 183 s and 192 s
   # without a limit in a debug build on 4 CPUs).
   set_tests_properties(integration_mhd_composition_tiled_multi_patch PROPERTIES TIMEOUT 600)
+  # Owner's decision, 30 December 2026: the wall-boundary case passes in 97 s of
+  # the 120 s default in a debug build on 4 CPUs, so a loaded machine can time out.
+  set_tests_properties(integration_mhd_composition_tiled_boundary_wall PROPERTIES TIMEOUT 600)
 
   # Pass 20A (R20-01/02/03): agreed composition mode before the first forecast
   # (bridge and production HydroAmrRuntime, fresh and restarted), one-rank
