@@ -2156,6 +2156,11 @@ if(COSMOSIM_ENABLE_TESTS)
       include(tests/support/lifecycle_test.cmake)
       chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
+      add_test(NAME integration_lifecycle_observables_maps_ranks
+        COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
+                ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
+      set_tests_properties(integration_lifecycle_observables_maps_ranks PROPERTIES
+        LABELS "integration;mpi" TIMEOUT 600 FIXTURES_REQUIRED lifecycle_observables_runs)
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
     endif()
     # A15: one ParticleIDs set across ranks, at snapshot write and at resume.
