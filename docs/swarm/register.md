@@ -48,7 +48,7 @@ Conditions lacking, over all 178 requirements:
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 0 | 1 | 4 | 77 | 96 |
+| 0 | 0 | 3 | 3 | 76 | 96 |
 
 ## Order delivery
 
@@ -110,9 +110,9 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 The five conditions of `plan.md`, one column each, for every requirement row a merged pull request worked on. `met`
 means there is evidence. Anything else is **not met**, and the cell says why. "not shown" means no merged pull request
 or review shows it. "part" means the test or the review covers only part of the requirement; each review accepted its
-pull request, not the whole requirement. Tests up to #255 and #212 passed in the full run at
-`53143fb8` (594 of 594). Tests added or changed by #254 and #261 to #273 are **pending** a later run. "pending"
-counts as not met, and so does a row marked "part". **Condition 3 and shared memory (owner, 29 December 2026):** the particle, gas and
+pull request, not the whole requirement. Registered tests of merged pull requests up to #284
+passed in the full run at `4af7ced5` (690 of 691), except `integration_mhd_composition_tiled_multi_patch`, which
+exceeds its 120 s limit. "pending" counts as not met, and so does a row marked "part". **Condition 3 and shared memory (owner, 29 December 2026):** the particle, gas and
 initial-condition memory every run shares is not admitted, so condition 3 is not met for any requirement until it is
 (order A24, merged as partial in #267: a resume with gas off the grid still sorts it unreserved). **Restart (owner, 29 December 2026):** restart conditions are checked through a resume option
 of the `chui` command. It exists since #264, but restart through it has not been shown for any row except where a cell
@@ -132,16 +132,16 @@ merged pull request worked on are in the next table.
 | `BAR-A04` | met | whole row not shown | not shown | part | part | `integration_amr_predictive_empty_rank_mpi_np4` | #201 | no | 4 |
 | `BAR-G01` | met | particle copies stale inside a step | not shown | part | part | `integration_gas_particle_mirror_mpi_np4`, `unit_pm_solver`, `integration_dmo_first_step_gravity_limit_mpi_np4`, `validation_dmo_plane_wave_linear_growth` | #195, #202, #223, #239, #243 | no | 4 |
 | `BAR-T01` | partial | stale_within_cadence retry refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_hydro_mpi_np4` | #187, #202 | no | 5 |
-| `MHD-C20-01` | met | part: refined-hierarchy set and resume through the marker not shown | part: commit metadata and the marker read reserved (#260); the restart writer and shared memory are not | pending | met | `integration_mhd_output_set_mpi_np4` | #171, #260 | no | 3 |
+| `MHD-C20-01` | met | part: refined-hierarchy set and resume through the marker not shown | part: commit metadata and the marker read reserved (#260); the restart writer and shared memory are not | met | met | `integration_mhd_output_set_mpi_np4` | #171, #260 | no | 2 |
 | `MHD-C20-02` | met | part: restart through `chui --resume` is not shown for this row | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no | 2 |
 | `MHD-C20-03` | partial | whole row not shown (retry limits) | not shown | part | part | `integration_amr_regrid_kick_mhd_mpi_np4` | #177, #187 | no | 5 |
-| `MHD-C20-04` | met | part: readback on a two-level hierarchy on one rank, not from a parameter file (#283); ranks, retry and resume on a refined grid not shown | part: set metadata, validator IDs and streaming buffer reserved (#263, #282); shared memory is not (A24) | pending | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247, #263, #281, #282, #283 | no | 3 |
-| `MHD-21A` | partial | part: retry and restart over tiled composition not shown; open-boundary admission now tested (#279) | part: own buffers admitted; shared state and initial conditions are not | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208, #279 | no | 4 |
+| `MHD-C20-04` | met | part: readback on a two-level hierarchy on one rank, not from a parameter file (#283); ranks, retry and resume on a refined grid not shown | part: set metadata, validator IDs and streaming buffer reserved (#263, #282); shared memory is not (A24) | met | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247, #263, #281, #282, #283 | no | 2 |
+| `MHD-21A` | partial | part: retry and restart over tiled composition not shown; open-boundary admission now tested (#279); the two-leaf case (`integration_mhd_composition_tiled_multi_patch`) exceeds its 120 s limit (open with the owner) | part: own buffers admitted; shared state and initial conditions are not | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208, #279 | no | 4 |
 | `MHD-F1` | partial | mixed refine/coarsen untested | not shown | part | part | `unit_mhd_composite_prolongation` | #191, #200, #212 | no | 5 |
 | `MHD-F2` | met | coarse-fine EMF authority open | not shown | part | part | `unit_mhd_tiled_edge_consistency` | #189 | no | 4 |
 | `MHD-F3` | met | gravity and cooling work terms open | not shown | part | part | `unit_mhd_boundary_energy_budget`, `unit_mhd_expanding_energy_budget` | #189, #192 | no | 4 |
 | `MHD-F8` | partial | stale_within_cadence refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_mhd_mpi_np4`, `integration_mhd_composition_chemistry_hybrid_mpi_np4` | #187, #222 | no | 5 |
-| `MHD-MP02` | met | part: open, wall and two-leaf 16^3 non-ideal cases now tested (#279); the whole-row lifecycle is not judged | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208, #279 | no | 4 |
+| `MHD-MP02` | met | part: open, wall and two-leaf 16^3 non-ideal cases now tested (#279); the whole-row lifecycle is not judged; the two-leaf case (`integration_mhd_composition_tiled_multi_patch`) exceeds its 120 s limit (open with the owner) | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208, #279 | no | 4 |
 | `MHD-MP03` | met | label overflow and long regrid run untested | counted labels only | part | part | `integration_global_step_gas_retry_mhd_mpi_np4` | #213 | no | 4 |
 | `MHD-MP05` | met | not measured beyond the tiled cases | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no | 4 |
 | `RBA-K02` | met | fresh radiation state moved before the vote | part: own buffers admitted; shared state and initial conditions are not | part | part | `unit_source_transaction` | #175, #181, #214 | no | 4 |
@@ -149,7 +149,7 @@ merged pull request worked on are in the next table.
 | `RBA-K05` | met | retry injection shown; HDF5 restart shown only by the test route, not through `chui`; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no | 3 |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no | 4 |
 | `RBA-K07` | met | tidal context not evaluated | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #174, #220 | no | 4 |
-| `RBA-K08` | met | whole row not shown | part: support exchange (#271) and injection owner lists (#284) reserved; recipient lists, the transaction batch, engine and sidecar lists, variable-size exchanges and rank boxes are not | pending | part | `unit_rt_bh_agn_pass02`, `integration_bh_support_exchange_memory_mpi_np4` | #214, #271, #284 | no | 4 |
+| `RBA-K08` | met | whole row not shown | part: support exchange (#271) and injection owner lists (#284) reserved; recipient lists, the transaction batch, engine and sidecar lists, variable-size exchanges and rank boxes are not | part | part | `unit_rt_bh_agn_pass02`, `integration_bh_support_exchange_memory_mpi_np4` | #214, #271, #284 | no | 4 |
 | `RBA-K10` | met | no restart or split-gas test of a refined support | not shown | part | met | `unit_rt_bh_agn_pass03`, `integration_bh_engine_interval` | #185 | no | 3 |
 | `RBA-K11` | met | grey row-order path untested | not shown | part | part | `unit_rt_photochemistry_runtime`, `unit_rmhd_integration` | #194, #199 | no | 4 |
 | `RBA-K12` | partial | no RMHD deck runs | not shown | part | part | `unit_rt_bh_agn_pass02` | #182 | no | 5 |
@@ -163,7 +163,7 @@ merged pull request worked on are in the next table.
 | `RBA-K25` | partial | recoil off | not shown | part | part | `integration_bh_engine_interval` | #174 | no | 5 |
 | `EXP-S01` | met | consumer proof for cosmic rays missing | not shown | part | part | `unit_thermochemistry_backends` | #172, #179 | no | 4 |
 | `EXP-S02` | partial | CMB data and constants missing | not shown | part | part | `unit_spectral_data` | #172, #179 | no | 5 |
-| `EXP-S03-a` | met | part: AMR, ranks, a rejected step, restart (by the test route, not `chui`) and FITS readback for SZ and dispersion maps, compared after retry and across ranks (#273, #276); forest, HI and lightcone products not run | part: collision table and owned-ray candidate list reserved; other ray memory is not | pending | part | `integration_distributed_rays_mpi_np4`, `integration_lifecycle_observables` | #173, #183, #190, #273, #276 | no | 4 |
+| `EXP-S03-a` | met | part: AMR, ranks, a rejected step, restart (by the test route, not `chui`) and FITS readback for SZ and dispersion maps, compared after retry and across ranks (#273, #276); forest, HI and lightcone products not run | part: collision table and owned-ray candidate list reserved; other ray memory is not | met | part | `integration_distributed_rays_mpi_np4`, `integration_lifecycle_observables` | #173, #183, #190, #273, #276 | no | 3 |
 | `EXP-S03-b` | hierarchical steps refused | MHD with AMR regrid not run through the workflow | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_lightcone_mpi_np4` | #216, #231, #236 | no | 5 |
 | `EXP-N01` | met | CLASS comparison not run | not shown | no test added by a merged PR | part | `unit_cosmological_background` (not changed by #172) | #172 | no | 4 |
 | `EXP-N02` | partial | phase sampling open | not shown | part | part | `unit_spectral_data` | #172 | no | 5 |
@@ -172,7 +172,7 @@ merged pull request worked on are in the next table.
 | `EXP-R01` | partial | MHD refused (C7); coarse-fine first-order path untested (C13) | stage lanes admitted | part | part | `unit_rt_photochemistry_runtime`, `unit_radiation_core`, `integration_rt_dense_front_n1000_mpi_np4` | #218, #245, #255 | no | 5 |
 | `EXP-R02-a` | partial | real runs cover collisional ionization and a black hole source only in part (C13) | not shown | part | part | `unit_rt_photochemistry_runtime`, `integration_rt_ionization_workflow_mpi_np4`, `unit_radiation_core`, `integration_rt_dense_front_n1000_mpi_np4` | #175, #181, #184, #245, #255 | no | 5 |
 | `EXP-I05` | partial | not every shipped deck runs | not shown | part | part | `integration_config_examples`, `python_monofonic_ics` | #180, #198, #204 | no | 5 |
-| `MHD-21B` | met | part: derefinement, dust, ladder and feedback cases pass on 1, 2 and 4 ranks (#279); face fluxes differ by round-off after restart on 2 and 4 ranks; no real coefficient table | part: equilibrium closure solver and table reserved (#279); shared memory is not (A24) | pending | part | `integration_mhd_composition_chemistry_lifecycle_mpi_np4`, `unit_equilibrium_particle_closure` | #222, #279 | no | 4 |
+| `MHD-21B` | met | part: derefinement, dust, ladder and feedback cases pass on 1, 2 and 4 ranks (#279); face fluxes differ by round-off after restart on 2 and 4 ranks; no real coefficient table | part: equilibrium closure solver and table reserved (#279); shared memory is not (A24) | part | part | `integration_mhd_composition_chemistry_lifecycle_mpi_np4`, `unit_equilibrium_particle_closure` | #222, #279 | no | 4 |
 | `BAR-F01` | not shown | no registered test on several ranks | per-source scratch not admitted | part | part | `unit_stellar_population_feedback` | #229 | no | 5 |
 | `EXP-N04` | met | no run with AMR gas; no rejected step with gas | not shown for every new buffer | part | part | `integration_initial_condition_manifest_runtime`, `integration_neutrino_particles_runtime_mpi_np4` | #232 | no | 4 |
 | `EXP-N05-b` | met | no run with AMR gas | not shown for every new buffer | part | part | `integration_neutrino_particles_runtime_mpi_np4`, `unit_neutrino_methods` | #232 | no | 4 |
@@ -198,9 +198,9 @@ checked from this table. Restart is checked through the resume option of `chui` 
 
 | ID | Needs | Lacks | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | What is missing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `BAR-H01` | code | 5 | part: a run is not shown to reach all the row asks | part: MUSCL-Hancock and CTU cases pass AMR, ranks, a rejected step, restart and readback (#275); HLLE fallback not exercised | part: AMR flux register lists and composition face records reserved (#269, #270); startup sort scratch, deferred and outbound flux register lists, magnetic face records and shared state are not | pending | no | Signed x, y, z smooth convergence at a other than 1 (audit F1); oblique shock, AMR and positivity qualification; passive flux on the HLLE fallback (F3); startup sort scratch admission; four-mode lifecycle; 1 and 2 ranks differ by about 4e-8 at `amr_max_level = 2` (#280 review); CTU is a simplified two-solve transport, not shown to meet "unsplit CTU" |
+| `BAR-H01` | code | 5 | part: a run is not shown to reach all the row asks | part: MUSCL-Hancock and CTU cases pass AMR, ranks, a rejected step, restart and readback (#275); HLLE fallback not exercised | part: AMR flux register lists and composition face records reserved (#269, #270); startup sort scratch, deferred and outbound flux register lists, magnetic face records and shared state are not | part | no | Signed x, y, z smooth convergence at a other than 1 (audit F1); oblique shock, AMR and positivity qualification; passive flux on the HLLE fallback (F3); startup sort scratch admission; four-mode lifecycle; 1 and 2 ranks differ by about 4e-8 at `amr_max_level = 2` (#280 review); CTU is a simplified two-solve transport, not shown to meet "unsplit CTU" |
 | `BAR-C02` | data | 5 | part: a run is not shown to reach all the row asks | not shown | not shown | part | no | Ion rate table not in the repository and unverified; no metal photo-rates or low-temperature recombination; stiff convergence over the declared range; lifecycle |
-| `BAR-C03` | code | 4 | met | not shown | part: the evidence sample is reserved; the row is not audited | pending | no | Evidence rule merged (#254, #272); no committed AMR or recursive run or output readback; matched error and cost against the detailed network; v10 switching rules not traced in code, so the mark is kept |
+| `BAR-C03` | code | 4 | met | not shown | part: the evidence sample is reserved; the row is not audited | part | no | Evidence rule merged (#254, #272); no committed AMR or recursive run or output readback; matched error and cost against the detailed network; v10 switching rules not traced in code, so the mark is kept |
 | `BAR-C04` | code | 4 | met | not shown | not shown | part | no | Shadow replay of mixed ISM ghosts keeps the step-start pressure (A7); no change to committed state and bounded cost shown; rank layouts and stepping modes |
 | `BAR-I02` | proof | 4 | met | not shown | not shown | part | no | Production, advection, transfer and dissipation budget; refine and derefine response; closure calibration |
 | `BAR-S02` | data | 4 | met | not shown | not shown | part | no | Licensed, reproducible mass and metallicity yield tables, type Ia included; event chronology over restart; age zero at birth (audit F5) |
@@ -715,6 +715,7 @@ A row not listed here was not changed. No row is source complete.
 | `6483bb7f` | #234, #237, #239, #241, #243, #244 | 565 passed, 2 failed: the dependency guard (from #243, fixed by #249) and `mhd_level_stepper_mpi_4_rank` (timeout, not traced to a merge) |
 | `8564f3e7` | #242, #245, #247, #248, #249 | 575 passed, 0 failed |
 | `53143fb8` | #251, #253, #255, #212 | 594 passed, 0 failed |
+| `4af7ced5` | #254, #260, #261, #263, #264, #267 to #276, #278 to #284 | 690 passed, 1 failed: `integration_mhd_composition_tiled_multi_patch` times out at 120 s (183 s without the limit, 192 s at B9's own merge `2b1b5cb1`); the limit is unchanged |
 
-No full run covers #254, #261, #264 or #268 to #273 yet. Branch runs, not counted here: #239 561 of
+Branch runs, not counted here: #239 561 of
 561 at `c18e71b3`; #237 556 of 557 at `7f285f20`, the failure being the magnetic output memory race, which passed alone.

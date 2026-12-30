@@ -68,6 +68,7 @@ placement.
 | `BAR-H01`: at `amr_max_level = 2`, 1 and 2 rank runs differ by about 4e-8 | #280 review | Closing lane |
 | Refined-grid snapshot readback runs on one rank and not from a parameter file; ranks, retry, resume and face flux off not shown on a refined grid | #283 | Closing lane |
 | AGN recipient lists, transaction batch, engine and sidecar lists, variable-size exchanges and rank boxes are not admitted | #284 | Closing lane |
+| `integration_mhd_composition_tiled_multi_patch` exceeds its 120 s limit (183 s without it). Choice | full run at `4af7ced5` | No order (B9 is merged); question with the owner |
 | Grey cosmic rays: MHD coupling and pressure, state, AMR, ranks, injection, losses, restart number 29 and output; runs still refused | #278 | D3 |
 | A NaN magnetic field and a negative time step are accepted by the cosmic-ray diffusion (older than #278) | #278 review | D3 |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
