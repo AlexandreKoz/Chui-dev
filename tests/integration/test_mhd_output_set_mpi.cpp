@@ -913,6 +913,44 @@ void testRestartSetFaults(
     barrier();
   }
 
+  // 0b. MHD-C20-01: the acceptance check reserves the completion marker before
+  // reading it; a refusal on one rank refuses that rank and keeps no lease.
+  if (distributed) {
+    const io::RestartReadResult read = io::readRestartCheckpointHdf5(prior.member);
+    const std::optional<io::RestartSetDeclaration> declaration = io::inspectRestartSetDeclaration(prior.member);
+    CHUI_REQUIRE(declaration.has_value());
+    const auto accept = [&]() {
+      (void)io::verifyRestartSetMember(
+          prior.member, *declaration, read.payload_integrity_sha256_hex, read.diagnostics.restart_schema_name,
+          read.diagnostics.restart_schema_version, read.normalized_config_hash_hex,
+          read.integrator_state.step_index, &governor);
+    };
+    // The restart reader (what resume calls) passes its governor to the check.
+    core::MemoryGovernor reader_governor{core::MemoryGovernorPolicy{}};
+    (void)io::readRestartCheckpointHdf5(prior.member, io::RestartReadPolicy{.memory_governor = &reader_governor});
+    std::uint64_t reader_bytes = 0U;
+    for (const core::MemoryOwnerTelemetry& owner : reader_governor.ownerTelemetry()) {
+      if (owner.label == "restart.set_marker_read") reader_bytes = owner.peak_live_bytes;
+    }
+    CHUI_REQUIRE(reader_bytes > prior_marker.size());
+    CHUI_REQUIRE(idle(reader_governor));
+    accept();
+    std::uint64_t read_bytes = 0U;
+    for (const core::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+      if (owner.label == "restart.set_marker_read") read_bytes = owner.peak_live_bytes;
+    }
+    CHUI_REQUIRE(read_bytes > prior_marker.size());
+    CHUI_REQUIRE(idle(governor));
+    RefusingSizePool pool(g_rank == g_size - 1 ? prior_marker.size() + 4096U : 0U);
+    governor.attachNodePool(&pool);
+    const std::string message = errorOf(accept);
+    governor.detachNodePool();
+    CHUI_REQUIRE(message.empty() == (g_rank != g_size - 1));
+    CHUI_REQUIRE(idle(governor));
+    requirePriorIntact();
+    barrier();
+  }
+
   // 1. One-rank failure at every commit phase: every rank throws, nothing of
   // the attempt remains, the earlier checkpoint is untouched, retry succeeds.
   std::vector<std::string> phases{"restart_set_preflight", "restart_member_write", "restart_member_verify",
