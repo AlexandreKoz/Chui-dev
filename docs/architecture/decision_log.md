@@ -1701,3 +1701,11 @@ one assertion in `unit_radiation_core`: removed photons x c/c_hat == ionizations
 
 Consequences: results of every ionizing run with `rt_c_fraction < 1` differ from pass 04 (which was not admitted in
 production). The photoionization startup refusal is lifted except with MHD.
+
+## 2026-12-29 — Face-record sinks reserve before a sweep (BAR-H01)
+
+`hydro::HydroFaceMassFluxSink` gains `reserveFaceRecords(maximum_new_records, governor)`. The AMR orchestrator calls
+it once per sweep with the total face count of its patches. `physics::CompositionFluxAccumulator` reserves that many
+records through the governor (`hydro.composition.face_records`) and releases the reservation with
+`releaseRecordStorage()`. Migration: the default implementation does nothing, so other sinks need no change. No
+schema, configuration or numerical change.

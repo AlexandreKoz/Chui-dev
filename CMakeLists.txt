@@ -1199,6 +1199,16 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_distributed_rays_mpi_np${chui_rays_np}
         PROPERTIES LABELS "extended_physics;mpi;distributed;integration")
     endforeach()
+    add_executable(test_integration_bh_support_exchange_memory_mpi
+      tests/integration/test_bh_support_exchange_memory_mpi.cpp)
+    target_include_directories(test_integration_bh_support_exchange_memory_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_integration_bh_support_exchange_memory_mpi PRIVATE cosmosim_all)
+    foreach(chui_bh_exchange_np IN ITEMS 1 2 4)
+      add_test(
+        NAME integration_bh_support_exchange_memory_mpi_np${chui_bh_exchange_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_bh_exchange_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_bh_support_exchange_memory_mpi> ${MPIEXEC_POSTFLAGS})
+    endforeach()
     # D5 (EXP-S03-b): evolving lightcone, ranks, retry and restart.
     add_executable(test_integration_lightcone_mpi tests/integration/test_lightcone_mpi.cpp)
     target_include_directories(test_integration_lightcone_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -1942,6 +1952,11 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_hydro_reconstruction PRIVATE cosmosim_all)
   add_test(NAME unit_hydro_reconstruction COMMAND test_unit_hydro_reconstruction)
 
+  add_executable(test_unit_cartesian_gas_cell_layout_spec tests/unit/test_cartesian_gas_cell_layout_spec.cpp)
+  target_link_libraries(test_unit_cartesian_gas_cell_layout_spec PRIVATE cosmosim_all)
+  target_include_directories(test_unit_cartesian_gas_cell_layout_spec PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  add_test(NAME unit_cartesian_gas_cell_layout_spec COMMAND test_unit_cartesian_gas_cell_layout_spec)
+
   add_executable(test_unit_hydro_boundary_conditions tests/unit/test_hydro_boundary_conditions.cpp)
   target_link_libraries(test_unit_hydro_boundary_conditions PRIVATE cosmosim_hydro)
   add_test(NAME unit_hydro_boundary_conditions COMMAND test_unit_hydro_boundary_conditions)
@@ -2136,6 +2151,30 @@ if(COSMOSIM_ENABLE_TESTS)
           LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
       endforeach()
     endforeach()
+    # A6: interval chemistry evidence (chosen cells, bias, retry, restart, cap).
+    add_executable(test_integration_chemistry_evidence_interval_mpi
+      tests/integration/test_chemistry_evidence_interval_mpi.cpp)
+    target_link_libraries(test_integration_chemistry_evidence_interval_mpi PRIVATE cosmosim_all)
+    foreach(chui_evidence_case IN ITEMS learn ranks cap budget)
+      foreach(chui_evidence_np IN ITEMS 1 2 4)
+        set(chui_evidence_test integration_chemistry_evidence_${chui_evidence_case}_mpi_np${chui_evidence_np})
+        add_test(
+          NAME ${chui_evidence_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_evidence_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_chemistry_evidence_interval_mpi> ${MPIEXEC_POSTFLAGS}
+                  ${chui_evidence_case})
+        set_tests_properties(${chui_evidence_test} PROPERTIES
+          LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 600)
+      endforeach()
+    endforeach()
+
+    # Reusable lifecycle test (docs/lifecycle_test.md).
+    if(COSMOSIM_ENABLE_HDF5)
+      include(tests/support/lifecycle_test.cmake)
+      chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
+      chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
+      chui_add_lifecycle_break_tests(lifecycle_amr_gas)
+    endif()
     # A15: one ParticleIDs set across ranks, at snapshot write and at resume.
     add_executable(test_integration_snapshot_identity_mpi tests/integration/test_snapshot_identity_mpi.cpp)
     target_link_libraries(test_integration_snapshot_identity_mpi PRIVATE cosmosim_all)
@@ -2392,6 +2431,10 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_ism_regime_gate PRIVATE cosmosim_all)
   add_test(NAME unit_ism_regime_gate COMMAND test_unit_ism_regime_gate)
 
+  # A6: interval chemistry evidence settings, restart key and decision rule.
+  add_executable(test_unit_chemistry_evidence_interval tests/unit/test_chemistry_evidence_interval.cpp)
+  target_link_libraries(test_unit_chemistry_evidence_interval PRIVATE cosmosim_all)
+  add_test(NAME unit_chemistry_evidence_interval COMMAND test_unit_chemistry_evidence_interval)
   # C03/C04: order/decomposition-independent chemistry shadow sampling.
   add_executable(test_unit_chemistry_shadow_sampling tests/unit/test_chemistry_shadow_sampling.cpp)
   target_link_libraries(test_unit_chemistry_shadow_sampling PRIVATE cosmosim_all)
@@ -2564,6 +2607,14 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_integration_hydro_sod_like tests/integration/test_hydro_sod_like.cpp)
   target_link_libraries(test_integration_hydro_sod_like PRIVATE cosmosim_hydro)
   add_test(NAME integration_hydro_sod_like COMMAND test_integration_hydro_sod_like)
+
+  if(COSMOSIM_ENABLE_MPI AND COSMOSIM_ENABLE_HDF5 AND COSMOSIM_ENABLE_FFTW)
+    # BAR-H01: no parameter-file run reaches the unadmitted fixed-grid hydro path.
+    add_executable(test_integration_hydro_fixed_grid_gate tests/integration/test_hydro_fixed_grid_gate.cpp)
+    target_link_libraries(test_integration_hydro_fixed_grid_gate PRIVATE cosmosim_all)
+    add_test(NAME integration_hydro_fixed_grid_gate COMMAND test_integration_hydro_fixed_grid_gate)
+    set_tests_properties(integration_hydro_fixed_grid_gate PROPERTIES LABELS "integration;hydro")
+  endif()
   add_executable(test_integration_hydro_decoupled_gas_cells tests/integration/test_hydro_decoupled_gas_cells.cpp)
   target_link_libraries(test_integration_hydro_decoupled_gas_cells PRIVATE cosmosim_core cosmosim_hydro)
   add_test(NAME integration_hydro_decoupled_gas_cells COMMAND test_integration_hydro_decoupled_gas_cells)
@@ -2602,7 +2653,7 @@ if(COSMOSIM_ENABLE_TESTS)
   add_test(NAME integration_amr_hydro_shadow_c04_production COMMAND test_integration_amr_hydro_shadow_c04_production)
   cosmosim_mark_runtime_truth_test(integration_amr_hydro_shadow_c04_production amr hydro gas integration)
   add_executable(test_integration_amr_production_hydro_integration tests/integration/test_amr_production_hydro_integration.cpp)
-  target_link_libraries(test_integration_amr_production_hydro_integration PRIVATE cosmosim_amr cosmosim_hydro cosmosim_core)
+  target_link_libraries(test_integration_amr_production_hydro_integration PRIVATE cosmosim_amr cosmosim_physics cosmosim_hydro cosmosim_core)
   add_test(NAME integration_amr_production_hydro_integration COMMAND test_integration_amr_production_hydro_integration)
   cosmosim_mark_runtime_truth_test(integration_amr_production_hydro_integration amr hydro gas integration)
   add_executable(test_integration_amr_hydro_subcycling tests/integration/test_amr_hydro_subcycling.cpp)

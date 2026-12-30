@@ -155,7 +155,7 @@ void materializeRootHydroPatchIfMissing(
   // creates an invalid intermediate state. Non-Cartesian hydro states remain
   // valid without a synthetic PatchSoa owner and use parent-particle ownership.
   const CartesianGasCellLayoutBuildResult layout =
-      buildCartesianGasCellRowLayout(state, config);
+      buildCartesianGasCellRowLayout(state, config, CartesianGasCellLayoutContent::kSpecOnly);
   if (!layout.ok()) {
     return;
   }

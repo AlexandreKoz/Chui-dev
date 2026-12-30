@@ -1094,6 +1094,11 @@ struct SourceIntervalAccumulator {
   std::uint64_t discrete_event_dispatches = 0U;
   physics::ChemistryShadowReport shadow{};
   physics::ChemistryAdaptiveReport adaptive{};
+  // Shadow evidence cells of this interval (sorted gas_cell_id), chosen once
+  // at interval open, and which of them a reference solve was attempted on.
+  std::vector<std::uint64_t> shadow_sample_ids;
+  std::vector<std::uint8_t> shadow_sample_evaluated;
+  std::uint64_t shadow_chosen_global = 0U;
 };
 
 class SourceRuntimeImpl final : public SourceRuntime {
@@ -1566,6 +1571,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
     // open interval; the checkpoint was taken at the step rollback point, so
     // restoring it also discards every partial shadow/adaptive observation.
     m_source_interval = c.source_interval;
+    // The checkpoint is taken between intervals, so no sample survives.
+    if (m_source_interval.shadow_sample_ids.empty()) m_shadow_sample_lease.release();
     resetInterfaceFaceLedger();  // the restored interval holds no open split
     m_last_skipped_effective_rows = c.last_skipped_effective_rows;
     m_last_element_diffusion = c.last_element_diffusion;
@@ -2976,6 +2983,105 @@ class SourceRuntimeImpl final : public SourceRuntime {
     m_source_interval.sequence = sequence;
     m_source_interval.step_index = context.integrator_state.step_index;
     m_source_interval.recursive_levels = !plan.global_smooth_thermochemistry;
+    chooseShadowEvidenceSample(context);
+  }
+
+  [[nodiscard]] std::uint64_t shadowEvidenceBudget() const noexcept {
+    const physics::ChemistryShadowConfig& shadow = m_thermochemistry->config().shadow;
+    return shadow.interval_evidence_cells != 0U ? shadow.interval_evidence_cells : shadow.max_cells;
+  }
+
+  // Collective, once per interval. A cell qualifies when its sample key is
+  // below sample_fraction and it is not on the effective ISM closure at the
+  // start of the interval (those rows never reach the chemistry solver). Of
+  // the qualifying cells, the evidence budget keeps the lowest keys over all
+  // ranks. Each rank holds at most `budget` candidates.
+  void chooseShadowEvidenceSample(const core::StepContext& context) {
+    if (m_thermochemistry == nullptr || !m_thermochemistry->shadowReferenceEnabled()) return;
+    const std::uint64_t budget = shadowEvidenceBudget();
+    const double fraction = m_thermochemistry->config().shadow.sample_fraction;
+    const core::SimulationState& state = context.state;
+    const std::size_t rows = state.cells.size();
+    const std::size_t keep =
+        static_cast<std::size_t>(std::min<std::uint64_t>(budget, static_cast<std::uint64_t>(rows)));
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> lowest;  // max-heap of (key, id)
+    core::MemoryReservation scratch;
+    std::exception_ptr failure;
+    try {
+      if (m_memory_governor != nullptr && keep != 0U) {
+        scratch = m_memory_governor->reserve(
+            core::MemoryClass::kPhaseResident,
+            core::checkedSizeMultiply(keep, sizeof(std::pair<std::uint64_t, std::uint64_t>),
+                                      "chemistry shadow evidence candidates"),
+            "sources.chemistry_shadow.evidence_candidates");
+      }
+      lowest.reserve(keep);
+      const auto& regime = state.gas_composition.ism_regime_tag;
+      for (std::size_t row = 0; row < rows && keep != 0U; ++row) {
+        if (row < regime.size() && regime[row] == core::k_gas_ism_regime_effective) continue;
+        const std::uint64_t id = state.gas_cells.gas_cell_id[row];
+        const std::uint64_t key = physics::chemistryShadowSampleKey(id, context.integrator_state.step_index);
+        if (!physics::chemistryShadowSampleQualifies(key, fraction)) continue;
+        const std::pair<std::uint64_t, std::uint64_t> candidate{key, id};
+        if (lowest.size() < keep) {
+          lowest.push_back(candidate);
+          std::push_heap(lowest.begin(), lowest.end());
+        } else if (candidate < lowest.front()) {
+          std::pop_heap(lowest.begin(), lowest.end());
+          lowest.back() = candidate;
+          std::push_heap(lowest.begin(), lowest.end());
+        }
+      }
+      std::sort_heap(lowest.begin(), lowest.end());
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    m_mpi_context.rethrowCollectivePreparationFailure(failure, "chemistry shadow evidence sample");
+
+    std::uint64_t threshold = std::numeric_limits<std::uint64_t>::max();
+    if (m_mpi_context.allreduceSumUint64(lowest.size()) > budget) {
+      // Smallest key T with at least `budget` qualifying cells <= T globally.
+      std::uint64_t low = 0U;
+      std::uint64_t high = threshold;
+      while (low < high) {
+        const std::uint64_t middle = low + (high - low) / 2U;
+        const auto end = std::upper_bound(
+            lowest.begin(), lowest.end(),
+            std::pair<std::uint64_t, std::uint64_t>{middle, std::numeric_limits<std::uint64_t>::max()});
+        const std::uint64_t count =
+            m_mpi_context.allreduceSumUint64(static_cast<std::uint64_t>(end - lowest.begin()));
+        if (count >= budget) {
+          high = middle;
+        } else {
+          low = middle + 1U;
+        }
+      }
+      threshold = low;
+    }
+    try {
+      const auto chosen = static_cast<std::size_t>(std::upper_bound(
+          lowest.begin(), lowest.end(),
+          std::pair<std::uint64_t, std::uint64_t>{threshold, std::numeric_limits<std::uint64_t>::max()}) -
+          lowest.begin());
+      // Held until the interval closes, so the lease lives beside the sample.
+      if (m_memory_governor != nullptr && chosen != 0U) {
+        m_shadow_sample_lease = m_memory_governor->reserve(
+            core::MemoryClass::kPhaseResident,
+            core::checkedSizeMultiply(chosen, sizeof(std::uint64_t) + sizeof(std::uint8_t),
+                                      "chemistry shadow evidence sample"),
+            "sources.chemistry_shadow.evidence_sample");
+        m_shadow_sample_lease.commit();
+      }
+      m_source_interval.shadow_sample_ids.reserve(chosen);
+      for (std::size_t i = 0; i < chosen; ++i) m_source_interval.shadow_sample_ids.push_back(lowest[i].second);
+      std::sort(m_source_interval.shadow_sample_ids.begin(), m_source_interval.shadow_sample_ids.end());
+      m_source_interval.shadow_sample_evaluated.assign(m_source_interval.shadow_sample_ids.size(), 0U);
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    m_mpi_context.rethrowCollectivePreparationFailure(failure, "chemistry shadow evidence publication");
+    m_source_interval.shadow_chosen_global =
+        m_mpi_context.allreduceSumUint64(m_source_interval.shadow_sample_ids.size());
   }
 
   void requireOpenSourceInterval(const core::StepContext& context,
@@ -3071,12 +3177,77 @@ class SourceRuntimeImpl final : public SourceRuntime {
       }
     }
     resetInterfaceFaceLedger();
+    ChemistryEvidenceTotals evidence = reduceShadowEvidence();
     m_last_shadow_report = m_source_interval.shadow;
-    updateGlobalChemistryControl(
-        context, m_source_interval.shadow, m_source_interval.adaptive);
+    const double bias = updateGlobalChemistryControl(
+        context, m_source_interval.shadow, m_source_interval.adaptive, evidence);
+    reportShadowEvidence(context, evidence, bias);
     m_source_interval.open = false;
     m_source_interval.shadow = {};
     m_source_interval.adaptive = {};
+    std::vector<std::uint64_t>().swap(m_source_interval.shadow_sample_ids);
+    std::vector<std::uint8_t>().swap(m_source_interval.shadow_sample_evaluated);
+    m_source_interval.shadow_chosen_global = 0U;
+    m_shadow_sample_lease.release();
+  }
+
+  struct ChemistryEvidenceTotals {
+    std::uint64_t chosen_cells = 0U;
+    std::uint64_t distinct_cells = 0U;
+    std::uint64_t evaluations = 0U;
+    std::uint64_t reference_failures = 0U;
+    std::uint64_t cap_truncated = 0U;
+    std::uint64_t cell_digest = 0U;  // order-independent digest of the evaluated cell ids
+    physics::ChemistryEvidenceDecision decision = physics::ChemistryEvidenceDecision::kHeldNoSamples;
+  };
+
+  // Collective: interval-global evidence counts and the learn/hold decision.
+  [[nodiscard]] ChemistryEvidenceTotals reduceShadowEvidence() {
+    ChemistryEvidenceTotals totals;
+    if (m_thermochemistry == nullptr || !m_thermochemistry->shadowReferenceEnabled()) return totals;
+    std::uint64_t local_distinct = 0U;
+    std::uint64_t local_digest = 0U;
+    for (std::size_t i = 0; i < m_source_interval.shadow_sample_ids.size(); ++i) {
+      if (m_source_interval.shadow_sample_evaluated[i] == 0U) continue;
+      ++local_distinct;
+      local_digest ^= physics::chemistryShadowSampleKey(m_source_interval.shadow_sample_ids[i], 0U);
+    }
+    m_source_interval.shadow.distinct_cells = local_distinct;
+    totals.chosen_cells = m_source_interval.shadow_chosen_global;
+    totals.distinct_cells = m_mpi_context.allreduceSumUint64(local_distinct);
+    totals.cell_digest = m_mpi_context.allreduceXorUint64(local_digest);
+    totals.evaluations = m_mpi_context.allreduceSumUint64(m_source_interval.shadow.samples);
+    totals.reference_failures = m_mpi_context.allreduceSumUint64(m_source_interval.shadow.reference_failures);
+    totals.cap_truncated = m_mpi_context.allreduceSumUint64(m_source_interval.shadow.cap_truncated);
+    totals.decision = physics::decideChemistryEvidence(
+        totals.reference_failures, totals.cap_truncated, totals.evaluations, totals.chosen_cells,
+        m_thermochemistry->config().shadow.max_cells);
+    return totals;
+  }
+
+  void reportShadowEvidence(const core::StepContext& context, const ChemistryEvidenceTotals& totals,
+                            double bias) const {
+    if (context.profiler_session == nullptr || m_thermochemistry == nullptr ||
+        !m_thermochemistry->shadowReferenceEnabled()) {
+      return;
+    }
+    context.profiler_session->recordEvent(core::RuntimeEvent{
+        .event_kind = "sources.chemistry_shadow_evidence",
+        .severity = core::RuntimeEventSeverity::kInfo,
+        .subsystem = "physics.thermochemistry",
+        .step_index = context.integrator_state.step_index,
+        .simulation_time_code = context.integrator_state.current_time_code,
+        .scale_factor = context.integrator_state.current_scale_factor,
+        .message = "interval chemistry shadow evidence",
+        .payload = {{"interval_evidence_cells", std::to_string(shadowEvidenceBudget())},
+                    {"stage_cap_cells", std::to_string(m_thermochemistry->config().shadow.max_cells)},
+                    {"chosen_cells", std::to_string(totals.chosen_cells)},
+                    {"distinct_cells", std::to_string(totals.distinct_cells)},
+                    {"evaluations", std::to_string(totals.evaluations)},
+                    {"reference_failures", std::to_string(totals.reference_failures)},
+                    {"cap_truncated", std::to_string(totals.cap_truncated)},
+                    {"evidence_decision", std::string(physics::chemistryEvidenceDecisionName(totals.decision))},
+                    {"promotion_bias", std::to_string(bias)}}});
   }
 
   [[nodiscard]] double scaleFactorAtPhysicalFraction(
@@ -3264,6 +3435,16 @@ class SourceRuntimeImpl final : public SourceRuntime {
     // rejected/rolled-back step, a restart, or a retry cannot reuse a value
     // that was never committed to the canonical state.
     loadCommittedChemistryControl(context.state);
+    // The interval's chosen evidence cells apply to this production advance
+    // only; other users of the operator (hydro shadow replay) never mark them.
+    const physics::ChemistryShadowSample sample{
+        .gas_cell_ids = m_source_interval.shadow_sample_ids,
+        .evaluated = m_source_interval.shadow_sample_evaluated};
+    struct ShadowSampleBinding {
+      physics::ThermochemistryOperator& chemistry;
+      ~ShadowSampleBinding() { chemistry.setShadowSample(nullptr); }
+    } shadow_sample_binding{*m_thermochemistry};
+    m_thermochemistry->setShadowSample(&sample);
     physics::BaryonicSourceStage stage(*m_thermochemistry, m_source_stage_config);
     const internal::MpiStageCollectiveDecision decision(m_mpi_context);
     core::StageTransaction transaction("sources.baryonic_stage", m_memory_governor, &decision);
@@ -3441,11 +3622,12 @@ class SourceRuntimeImpl final : public SourceRuntime {
     m_thermochemistry->setGlobalPromotionBias(bias);
   }
 
-  void updateGlobalChemistryControl(
+  double updateGlobalChemistryControl(
       core::StepContext& context,
       const physics::ChemistryShadowReport& current_shadow,
-      const physics::ChemistryAdaptiveReport& interval_adaptive) {
-    if (m_thermochemistry == nullptr || !m_thermochemistry->config().adaptive.enabled) return;
+      const physics::ChemistryAdaptiveReport& interval_adaptive,
+      const ChemistryEvidenceTotals& evidence) {
+    if (m_thermochemistry == nullptr || !m_thermochemistry->config().adaptive.enabled) return 0.0;
     // Next value is a pure function of the COMMITTED bias and this stage's
     // collective shadow reduction; it becomes authoritative only by being
     // written to the canonical sidecar (restored on rollback/restart).
@@ -3477,19 +3659,10 @@ class SourceRuntimeImpl final : public SourceRuntime {
     const double global_max = std::max(global_species_max, global_ion_max);
     const std::uint64_t global_samples = m_mpi_context.allreduceSumUint64(current_shadow.samples);
     const std::uint64_t global_ion_samples = m_mpi_context.allreduceSumUint64(current_shadow.ion_samples);
-    // C03/C04: learn only from complete, decomposition-independent evidence.
-    // The decision uses the interval-GLOBAL count of key-selected rows (a
-    // function of cell identities and the step only) against the configured
-    // budget: when it fits, no rank's per-stage cap (= the same budget) can
-    // have bound, so the evidence is the complete key-selected set on every
-    // decomposition; otherwise (or after any failed reference: unknown
-    // disagreement) the committed bias is held. Whether the controller acts
-    // is therefore identical for every rank count and layout.
-    const std::uint64_t global_selected = m_mpi_context.allreduceSumUint64(current_shadow.selected);
-    const std::uint64_t global_failures = m_mpi_context.allreduceSumUint64(current_shadow.reference_failures);
-    const std::uint64_t evidence_budget = m_thermochemistry->config().shadow.max_cells;
-    const bool complete_evidence = global_failures == 0U && global_selected <= evidence_budget;
-    const double bias = complete_evidence
+    // C03/C04: learn only from complete evidence on the interval's chosen
+    // cells (BAR-B06): more chosen cells than the stage cap, a cut sample or a
+    // failed reference holds the committed bias, and the reason is reported.
+    const double bias = evidence.decision == physics::ChemistryEvidenceDecision::kUpdate
         ? physics::nextChemistryPromotionBias(committed_bias, global_max, global_samples)
         : committed_bias;
     m_thermochemistry->setGlobalPromotionBias(bias);
@@ -3522,7 +3695,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
       }
       m_mpi_context.rethrowCollectivePreparationFailure(
           publication_failure, "V02 chemistry controller publication");
-      return;
+      return bias;
     }
     std::exception_ptr publication_failure;
     try {
@@ -3532,7 +3705,11 @@ class SourceRuntimeImpl final : public SourceRuntime {
            << "\nlast_global_shadow_max_relative_species_difference=" << global_species_max
            << "\nlast_global_shadow_samples=" << global_samples
            << "\nlast_global_shadow_ion_disagreement=" << global_ion_max
-           << "\nlast_global_shadow_ion_samples=" << global_ion_samples << "\n";
+           << "\nlast_global_shadow_ion_samples=" << global_ion_samples
+           << "\nlast_global_shadow_distinct_cells=" << evidence.distinct_cells
+           << "\nlast_global_shadow_evaluations=" << evidence.evaluations
+           << "\nlast_global_shadow_cell_digest=" << evidence.cell_digest
+           << "\nlast_bias_update=" << physics::chemistryEvidenceDecisionName(evidence.decision) << "\n";
       const std::string payload = text.str();
       core::ModuleSidecarBlock block;
       block.module_name = "chui_adaptive_chemistry_control_v1";
@@ -3547,6 +3724,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     }
     m_mpi_context.rethrowCollectivePreparationFailure(
         publication_failure, "fixed chemistry controller publication");
+    return bias;
   }
 
   // CHUI Part 3 Checkpoint C: remote star-formation neighbours. The directed
@@ -5774,6 +5952,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
   std::vector<CanonicalInterfaceFace> m_last_coarse_fine_faces;
   std::exception_ptr m_face_ledger_failure;
   std::vector<core::MemoryReservation> m_interface_face_ledger_leases;  // per level, covers pending_interface_faces
+  core::MemoryReservation m_shadow_sample_lease;  // covers the open interval's shadow sample
   std::uint32_t m_world_rank = 0;
   core::CoordinateFrame m_coordinate_frame = core::CoordinateFrame::kComoving;
   core::BoundaryCondition m_hydro_boundary = core::BoundaryCondition::kOpen;
