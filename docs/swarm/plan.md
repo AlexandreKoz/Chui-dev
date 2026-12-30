@@ -286,7 +286,7 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | D12 | Shock finder and shock injection (the shock part of `EXP-CR05-a`); not issued | D | D3 |
 | D13 | Electron part of `EXP-CR01`; not issued | D | D3 |
 | A24 | Admit the shared particle, gas and initial-condition memory (`orders/a24.md`); merged partial on 30 December (#267); the rest is in `leftovers.md` | A | A6 |
-| A25 | Finish the adaptive chemistry evidence, `BAR-C03` (`orders/a25.md`); approved and issued on 30 December | A | A6, A24 |
+| A25 | Finish the adaptive chemistry evidence, `BAR-C03` (`orders/a25.md`); merged partial on 30 December (#293) | A | A6, A24 |
 
 Added on 28 December 2026 for the physics audit findings. The owner approved each plan and its choices in `orders/`
 that day. A19 and D10 are issued; the others are not yet. A16 also takes finding 3. D10 comes first, because D3 must not enable cosmic rays before it.
