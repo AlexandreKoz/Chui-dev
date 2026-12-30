@@ -925,6 +925,15 @@ void testRestartSetFaults(
           read.diagnostics.restart_schema_version, read.normalized_config_hash_hex,
           read.integrator_state.step_index, &governor);
     };
+    // The restart reader (what resume calls) passes its governor to the check.
+    core::MemoryGovernor reader_governor{core::MemoryGovernorPolicy{}};
+    (void)io::readRestartCheckpointHdf5(prior.member, io::RestartReadPolicy{.memory_governor = &reader_governor});
+    std::uint64_t reader_bytes = 0U;
+    for (const core::MemoryOwnerTelemetry& owner : reader_governor.ownerTelemetry()) {
+      if (owner.label == "restart.set_marker_read") reader_bytes = owner.peak_live_bytes;
+    }
+    CHUI_REQUIRE(reader_bytes > prior_marker.size());
+    CHUI_REQUIRE(idle(reader_governor));
     accept();
     std::uint64_t read_bytes = 0U;
     for (const core::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {

@@ -31,10 +31,9 @@ rank-count changes fail before loading into authoritative state."
 | Retry | A failed publication retries cleanly; a set written after a rejected step equals the clean one |
 | Restart | Resume equals the direct run |
 | Output | The marker is the output: never visible for a rejected set |
-| Memory | Commit metadata (admitted, `restart.set_manifest_metadata`); marker read on resume (`restart.set_marker_read`, not yet wired) |
+| Memory | Commit metadata (admitted, `restart.set_manifest_metadata`); marker read on resume (`restart.set_marker_read`, wired and tested) |
 
-Lacks: marker read admission (`verifyRestartSetMember` can now reserve it; the resume call in
-`restart_checkpoint.cpp` must pass the governor after A6 merges), refined-hierarchy set and resume, the common restart
+Lacks: refined-hierarchy set and resume, the common restart
 item. The restart writer's own scratch (`restart_checkpoint.cpp`, memory audit) is the checkpoint requirement's, not
 this commit protocol's; the reviewer may disagree.
 
@@ -173,4 +172,3 @@ Lacks (code): no lifecycle test; on the AMR path, the flux register entry vector
 audit) and the composition face records are not admitted, and many sweep sites are marked unverified; a short test of the F1 predictor sign and scale factor was not found; the shared
 particle and gas memory (A24) comes first for condition 3. The reviewer decides whether the "simplified" CTU in
 `docs/configuration.md` meets section 2's "multidimensional unsplit CTU".
-
