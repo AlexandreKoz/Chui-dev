@@ -37,6 +37,12 @@ def main() -> int:
         for name in ("deck.param.txt", "amr_gas_ics.hdf5"):
             require((inputs / name).is_file(), f"the lifecycle test did not leave {inputs / name}")
             shutil.copy(inputs / name, root / name)
+        # The lifecycle test sets the step through its options. Without one the deck
+        # would reach its end time in two steps, so keep the steps short.
+        deck = root / "deck.param.txt"
+        text = deck.read_text(encoding="utf-8")
+        require("[numerics]\n" in text and "gravity_timestep_eta" not in text, "unexpected deck")
+        deck.write_text(text.replace("[numerics]\n", "[numerics]\ngravity_timestep_eta = 1.0e-4\n"), encoding="utf-8")
 
         def run(*args: str) -> None:
             done = subprocess.run([sys.executable, str(chui), "run", "deck.param.txt", "--exe", str(harness), *args],
@@ -50,6 +56,14 @@ def main() -> int:
         records = sorted(root.rglob("operational_events.json"))
         require(len(records) == ranks, f"expected one run record per rank, got {records}")
         straight = {path: events(path) for path in records}
+
+        # Leave the run as if it had stopped after step 2: a run refuses to overwrite
+        # the accepted snapshots and checkpoints of later steps.
+        later = [path for stem in ("snapshot", "restart") for step in (3, 4)
+                 for path in root.rglob(f"{stem}_00{step}*") if path.is_file()]
+        require(later, "the first run left nothing after step 2")
+        for path in later:
+            path.unlink()
 
         run("--resume", str(checkpoints[0]))
         for path, expected in straight.items():
