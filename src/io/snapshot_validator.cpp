@@ -170,6 +170,8 @@ class H5Handle {
   return H5Lexists(group, name, H5P_DEFAULT) > 0;
 }
 
+constexpr std::uint64_t k_stream_chunk_rows = 65536U;
+
 void streamFiniteDoubleDataset(
     hid_t group,
     const char* name,
@@ -180,11 +182,10 @@ void streamFiniteDoubleDataset(
     std::optional<std::array<double, 3>> coordinate_upper_bounds) {
   H5Handle dataset(H5Dopen2(group, name, H5P_DEFAULT));
   if (!dataset.valid()) throw std::runtime_error(std::string("snapshot validator: cannot open dataset ") + name);
-  constexpr std::uint64_t kChunkRows = 65536U;
-  const std::uint64_t chunk_rows = std::min(rows, kChunkRows);
+  const std::uint64_t chunk_rows = std::min(rows, k_stream_chunk_rows);
   std::vector<double> buffer(static_cast<std::size_t>(checkedMul(chunk_rows, width, name)));
-  for (std::uint64_t offset = 0U; offset < rows; offset += kChunkRows) {
-    const std::uint64_t count = std::min(kChunkRows, rows - offset);
+  for (std::uint64_t offset = 0U; offset < rows; offset += k_stream_chunk_rows) {
+    const std::uint64_t count = std::min(k_stream_chunk_rows, rows - offset);
     H5Handle file_space(H5Dget_space(dataset.get()));
     if (!file_space.valid()) throw std::runtime_error("snapshot validator: failed obtaining file dataspace");
     hsize_t start[2] = {offset, 0U};
@@ -234,10 +235,9 @@ void streamParticleIds(
     SnapshotValidationReport& report) {
   H5Handle dataset(H5Dopen2(group, "ParticleIDs", H5P_DEFAULT));
   if (!dataset.valid()) throw std::runtime_error("snapshot validator: cannot open ParticleIDs");
-  constexpr std::uint64_t kChunkRows = 65536U;
-  std::vector<std::uint64_t> buffer(static_cast<std::size_t>(std::min(rows, kChunkRows)));
-  for (std::uint64_t offset = 0U; offset < rows; offset += kChunkRows) {
-    const std::uint64_t count = std::min(kChunkRows, rows - offset);
+  std::vector<std::uint64_t> buffer(static_cast<std::size_t>(std::min(rows, k_stream_chunk_rows)));
+  for (std::uint64_t offset = 0U; offset < rows; offset += k_stream_chunk_rows) {
+    const std::uint64_t count = std::min(k_stream_chunk_rows, rows - offset);
     H5Handle file_space(H5Dget_space(dataset.get()));
     hsize_t start[1] = {offset};
     hsize_t dims[1] = {count};
@@ -426,6 +426,16 @@ SnapshotValidationReport validateSnapshotSetHdf5(
         id_lease.commit();
       }
       ids.reserve(static_cast<std::size_t>(expected_particles));
+    }
+    // One streaming chunk is alive at a time: at most three doubles a row
+    // (the ID chunk is smaller).
+    core::MemoryReservation stream_lease;
+    if (options.memory_governor != nullptr) {
+      stream_lease = options.memory_governor->reserve(
+          core::MemoryClass::kDiagnostic,
+          std::min(expected_particles, k_stream_chunk_rows) * 3U * sizeof(double),
+          "io.snapshot.validation_stream");
+      stream_lease.commit();
     }
     for (const auto& member : report.inspection.member_paths) {
       validateMember(member, report.inspection, options, ids, report);
