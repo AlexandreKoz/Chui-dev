@@ -48,7 +48,7 @@ Conditions lacking, over all 178 requirements:
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 0 | 3 | 4 | 75 | 96 |
+| 0 | 0 | 3 | 2 | 77 | 96 |
 
 ## Order delivery
 
@@ -148,7 +148,7 @@ merged pull request worked on are in the next table.
 | `MHD-MP05` | met | not measured beyond the tiled cases | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no | 4 |
 | `RBA-K02` | met | fresh radiation state moved before the vote | part: own buffers admitted; shared state and initial conditions are not | part | part | `unit_source_transaction` | #175, #181, #214 | no | 4 |
 | `RBA-K04` | met | no checkpoint round trip of a populated vector-disk block | not shown | part | part | `integration_bh_engine_interval` | #174 | no | 4 |
-| `RBA-K05` | met | retry injection shown; HDF5 restart shown only by the test route, not through `chui`; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no | 3 |
+| `RBA-K05` | met | retry injection shown; HDF5 restart shown only by the test route, not through `chui`; output and AMR not shown | distributed halo finder under a small limit untested | pending | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220 | no | 4 |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no | 4 |
 | `RBA-K07` | met | tidal context not evaluated | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #174, #220 | no | 4 |
 | `RBA-K08` | met | whole row not shown | part: support exchange (#271), injection owner lists (#284), engine owner lists and friction samples (#289) reserved; recipient lists, the transaction batch, the record store copy, friction and merger exchanges, sidecar blocks and rank boxes are not | pending | part | `unit_rt_bh_agn_pass02`, `integration_bh_support_exchange_memory_mpi_np4`, `integration_bh_engine_interval` | #214, #271, #284, #289 | no | 4 |
@@ -202,7 +202,7 @@ checked from this table. Restart is checked through the resume option of `chui` 
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `BAR-H01` | code | 5 | part: a run is not shown to reach all the row asks | part: MUSCL-Hancock and CTU cases pass AMR, ranks, a rejected step, restart and readback (#275), and a three-level case passes on 1, 2 and 4 ranks (#288); HLLE fallback not exercised | part: AMR flux register lists and composition face records reserved (#269, #270); startup sort scratch, deferred and outbound flux register lists, magnetic face records and shared state are not | pending | no | Signed x, y, z smooth convergence at a other than 1 (audit F1); oblique shock, AMR and positivity qualification; passive flux on the HLLE fallback (F3); startup sort scratch admission; four-mode lifecycle; a parameter-file run at `amr_max_level = 2` still differs between 1 and 2 ranks, and a one-digit change in velocity on one rank gives a change of the same size (#287, #288); CTU is a simplified two-solve transport, not shown to meet "unsplit CTU" |
 | `BAR-C02` | data | 5 | part: a run is not shown to reach all the row asks | not shown | not shown | part | no | Ion rate table not in the repository and unverified; no metal photo-rates or low-temperature recombination; stiff convergence over the declared range; lifecycle |
-| `BAR-C03` | proof | 3 | met | met | part: per-cell buffers reserved, checked by reading; no refusal test; fixed-size objects are not reserved | pending | no | Adaptive lifecycle and resume tests on 1, 2 and 4 ranks, switching rules and matched error and cost merged (#293); a full run with them; a refusal test for the row's own reservations; review of the whole requirement |
+| `BAR-C03` | proof | 4 | met | part: AMR refinement, recursive stepping, 1, 2 and 4 ranks, a rejected step, readback and `chui --resume` on an `isolated_galaxy` deck (#293); the other three modes and derefinement are not run | part: per-cell buffers reserved, checked by reading; no refusal test; fixed-size objects are not reserved | pending | no | Adaptive lifecycle and resume tests on 1, 2 and 4 ranks, switching rules and matched error and cost merged (#293); a full run with them; a refusal test for the row's own reservations; review of the whole requirement |
 | `BAR-C04` | code | 4 | met | not shown | not shown | part | no | Shadow replay of mixed ISM ghosts keeps the step-start pressure (A7); no change to committed state and bounded cost shown; rank layouts and stepping modes |
 | `BAR-I02` | proof | 4 | met | not shown | not shown | part | no | Production, advection, transfer and dissipation budget; refine and derefine response; closure calibration |
 | `BAR-S02` | data | 4 | met | not shown | not shown | part | no | Licensed, reproducible mass and metallicity yield tables, type Ia included; event chronology over restart; age zero at birth (audit F5) |

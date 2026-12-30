@@ -70,6 +70,9 @@ placement.
 | AGN recipient lists and transaction batch, the black hole record store copy, friction and merger exchanges, round replies, sidecar blocks and rank boxes are not admitted | #284, #289 | Closing lane |
 | No test shows the bridge's governor reaches the black hole engine; its refusal is tested on one rank | #289 | Closing lane |
 | AGN output is one total per evaluation, not per-source history; the report keeps the last 4096 events; the flagged ID list and the queue block are not reserved | #294 | Closing lane |
+| `report.budgets`, the friction sample arrays of the kick and sample stages, and the velocity and mass overlays are not reserved | #289 review | Closing lane |
+| Patch load and store, `packPrimitive` and prolongation drop `cr_gamma_pressure_comoving`, so filling it is not enough | #285 review | D3 |
+| The adaptive chemistry lifecycle runs only in `isolated_galaxy` mode and never derefines | #296 review | No order (A25 is merged) |
 | `integration_mhd_composition_tiled_multi_patch` exceeds its 120 s limit (183 s without it). Choice | full run at `4af7ced5` | No order (B9 is merged); question with the owner |
 | Grey cosmic rays: MHD coupling and pressure, state, AMR, ranks, injection, losses, restart number 29 and output; runs still refused | #278 | D3 |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
