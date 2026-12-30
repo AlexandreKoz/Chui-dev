@@ -352,6 +352,33 @@ void flushCommonArtifacts(
 }
 
 
+// Bytes a checkpoint read for --resume keeps alive until startup ends.
+[[nodiscard]] std::uint64_t residentCheckpointBytes(const io::RestartReadResult& checkpoint) {
+  const auto bytes = [](const auto& lane) {
+    return static_cast<std::uint64_t>(lane.capacity() * sizeof(lane[0]));
+  };
+  const auto scheduler = [&bytes](const core::TimeBinPersistentState& state) {
+    return bytes(state.bin_index) + bytes(state.next_activation_tick) + bytes(state.active_flag) +
+        bytes(state.pending_bin_index);
+  };
+  const io::GravityForceCachePersistentState& cache = checkpoint.gravity_force_cache;
+  std::uint64_t total =
+      core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(checkpoint.state)) +
+      scheduler(checkpoint.scheduler_state) + scheduler(checkpoint.gas_cell_scheduler_state) +
+      bytes(checkpoint.gas_cell_scheduler_ids) + bytes(checkpoint.distributed_gravity_state.owning_rank_by_item) +
+      bytes(checkpoint.normalized_config_text) + bytes(cache.particle_id) + bytes(cache.gas_cell_id);
+  for (const std::vector<double>* lane :
+       {&cache.particle_accel_x_comoving, &cache.particle_accel_y_comoving, &cache.particle_accel_z_comoving,
+        &cache.cell_accel_x_comoving, &cache.cell_accel_y_comoving, &cache.cell_accel_z_comoving,
+        &cache.hierarchical_tree_accel_x_comoving, &cache.hierarchical_tree_accel_y_comoving,
+        &cache.hierarchical_tree_accel_z_comoving, &cache.hierarchical_pm_accel_x_comoving,
+        &cache.hierarchical_pm_accel_y_comoving, &cache.hierarchical_pm_accel_z_comoving,
+        &cache.hierarchical_nearest_pair_r2_comoving}) {
+    total += bytes(*lane);
+  }
+  return total;
+}
+
 }  // namespace
 
 ReferenceWorkflowRunner::ReferenceWorkflowRunner(core::FrozenConfig frozen_config)
@@ -495,6 +522,8 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
     }
   }
   std::optional<io::RestartReadResult> resumed_checkpoint;
+  core::MemoryReservation resumed_checkpoint_reservation;
+  std::uint64_t resumed_checkpoint_bytes = 0U;
   if (!caller_options.resume_checkpoint_path.empty()) {
     std::exception_ptr resume_failure;
     try {
@@ -513,6 +542,10 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
       }
       resumed_checkpoint = io::readRestartCheckpointHdf5(
           member, io::RestartReadPolicy{.memory_governor = &memory_governor});
+      resumed_checkpoint_bytes = residentCheckpointBytes(*resumed_checkpoint);
+      resumed_checkpoint_reservation = memory_governor.reserve(
+          core::MemoryClass::kPhaseResident, resumed_checkpoint_bytes, "workflow.resumed_checkpoint");
+      resumed_checkpoint_reservation.commit();
       options.restart_state_override = &*resumed_checkpoint;
     } catch (...) {
       resume_failure = std::current_exception();
@@ -673,6 +706,9 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
                       {"transient_total_bytes", std::to_string(startup_memory_report->totals.transient_total_bytes)},
                       {"admitted_baseline_bytes", std::to_string(admitted_baseline_bytes)},
                       {"measured_state_bytes", std::to_string(measured_state_bytes)},
+                      {"resumed_checkpoint_bytes", std::to_string(resumed_checkpoint_bytes)},
+                      {"resumed_checkpoint_reserved_bytes",
+                       std::to_string(resumed_checkpoint_reservation.bytes())},
                       {"unknown_external_allocations", "true"}},
       });
     }
@@ -1119,6 +1155,7 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
     if (resumed_checkpoint.has_value()) {
       options.restart_state_override = nullptr;
       resumed_checkpoint.reset();
+      resumed_checkpoint_reservation.release();
     }
 
     HydroAmrRuntime& hydro_callback = *runtime_composition.hydro_amr;

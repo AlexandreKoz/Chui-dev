@@ -294,3 +294,7 @@ After loading, the workflow also reserves the copy of a restart or caller-suppli
 lane. `workflows::initializeGravityState` takes an optional `core::MemoryGovernor*` (default null) for the latter;
 existing callers compile and behave as before. The `memory.startup_snapshot` event now reports
 `admitted_baseline_bytes` and `measured_state_bytes`. A run does not fail when the two differ.
+
+A `--resume` run also reserves the checkpoint it read (`workflow.resumed_checkpoint`) until startup ends and the copy is
+dropped, so a budget that only fits the live state now refuses the resume. The same event reports
+`resumed_checkpoint_bytes` and `resumed_checkpoint_reserved_bytes` (both zero without `--resume`).

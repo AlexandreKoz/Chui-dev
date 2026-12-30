@@ -101,5 +101,15 @@ int main() {
   resume.resume_checkpoint_path = checkpoint;
   const auto resumed = second.run(output, resume);
   checkEvents(resumed.run_directory / "operational_events.json");
+  // The checkpoint the runner read stays in memory until startup ends, so it
+  // counts against the limit beside the live state.
+  const auto events = resumed.run_directory / "operational_events.json";
+  const auto held = eventValue(events, "memory.startup_snapshot", "resumed_checkpoint_bytes");
+  const auto live = eventValue(events, "memory.startup_snapshot", "measured_state_bytes");
+  const auto reserved = eventValue(events, "memory.startup_snapshot", "resumed_checkpoint_reserved_bytes");
+  std::printf("resume: checkpoint=%llu reserved=%llu live=%llu\n", static_cast<unsigned long long>(held),
+      static_cast<unsigned long long>(reserved), static_cast<unsigned long long>(live));
+  CHUI_REQUIRE(held > live / 2U);
+  CHUI_REQUIRE(reserved >= held);
   return 0;
 }

@@ -26,6 +26,7 @@
 #include "cosmosim/core/constants.hpp"
 #include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/memory_governor.hpp"
+#include "workflows/internal/timestep_criteria_admission.hpp"
 #include "cosmosim/core/retained_capacity_transaction.hpp"
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/core/simulation_state.hpp"
@@ -3300,6 +3301,30 @@ double TimeCoordinator::updateAdaptiveTimeBins(
   }
   m_last_timestep_limiter = TimestepLimiterRecord{};
   m_last_timestep_limiter.dt_time_code = std::numeric_limits<double>::infinity();
+  struct ObservedPhase {
+    std::uint64_t bytes;
+    explicit ObservedPhase(std::uint64_t value) : bytes(value) {
+      if (internal::g_timestep_criteria_observer != nullptr) internal::g_timestep_criteria_observer(true, bytes);
+    }
+    ~ObservedPhase() {
+      if (internal::g_timestep_criteria_observer != nullptr) internal::g_timestep_criteria_observer(false, bytes);
+    }
+  };
+  // A24: the criteria storage is reserved before it is built. Refusal is agreed
+  // collectively: not every caller has its own failure vote.
+  core::MemoryReservation criteria_reservation;
+  std::exception_ptr admission_failure;
+  try {
+    if (m_services.memory_governor != nullptr) {
+      criteria_reservation = m_services.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+          internal::timestepCriteriaBytes(state), "time.timestep_criteria");
+      criteria_reservation.commit();
+    }
+  } catch (...) {
+    admission_failure = std::current_exception();
+  }
+  FailureCoordinator(m_services).rethrowCollectiveFailure(admission_failure, "timestep criteria admission");
+  const ObservedPhase observed(criteria_reservation.valid() ? criteria_reservation.bytes() : 0U);
   return updateAdaptiveTimeBinFamilies(
       state,
       particle_scheduler,
