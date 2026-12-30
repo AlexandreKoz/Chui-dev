@@ -309,10 +309,10 @@ int main(int argc, char** argv) {
   test_case.ranks.fields["composition.last_error_estimate"] = {
       .relative = 1.0e-6, .reason = "a small difference of abundances, which magnifies round-off (measured 1.6e-7)"};
   test_case.ranks.fields["composition.last_element_fraction_residual"] = {
-      .absolute = 1.0e-14, .reason = "the round-off left over from a sum of fractions that is 1 (measured 4e-16)"};
+      .absolute = 1.0e-14, .reason = "the round-off left over from a sum of fractions that is 1 (measured 6e-16)"};
   test_case.ranks.fields["particle.velocity_x"] = {
       .relative = 1.0e-11, .absolute = 1.0e-15,
-      .reason = "round-off; one slow dark matter particle differs by 2e-16"};
+      .reason = "round-off; one slow dark matter particle differs by 4e-16"};
 #endif
   // Breaking a stage or the case on purpose: each of these must fail.
   if (fault == "break_regrid") {
