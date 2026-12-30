@@ -462,34 +462,27 @@ ThermochemistryRowResult ThermochemistryOperator::advanceRow(const core::Simulat
   SourceLedger& per_volume = production.ledger;
   const MetalIonRowState& ion_state = production.ions;
   if (m_reference_solver != nullptr) {
-    // Deterministic sample keyed by stable id and accepted step (same key
-    // text "<id>:<step>" as before, formatted on the stack: no per-row heap
-    // allocation). Selection is decided by the key ALONE, before the cost
-    // cap, so the selected set is independent of row order and MPI
-    // decomposition; rows cut by the cap are counted (cap_truncated).
-    std::array<char, 48> key_text{};
-    char* const key_last = key_text.data() + key_text.size();
-    const std::to_chars_result id_chars =
-        std::to_chars(key_text.data(), key_last, state.gas_cells.gas_cell_id[row]);
-    if (id_chars.ec != std::errc{} || id_chars.ptr == key_last) {
-      throw std::logic_error("thermochemistry shadow sample key buffer overflow");
+    // Deterministic sample keyed by stable id and accepted step. With a
+    // runtime-chosen sample the set was fixed at the start of the interval
+    // (independent of row order and MPI decomposition); without one the key
+    // alone decides. Rows cut by the cost cap are counted (cap_truncated).
+    const std::uint64_t cell_id = state.gas_cells.gas_cell_id[row];
+    std::size_t sample_index = 0U;
+    bool selected = false;
+    if (m_shadow_sample != nullptr) {
+      const auto& ids = m_shadow_sample->gas_cell_ids;
+      const auto found = std::lower_bound(ids.begin(), ids.end(), cell_id);
+      selected = found != ids.end() && *found == cell_id;
+      sample_index = static_cast<std::size_t>(found - ids.begin());
+    } else {
+      selected = chemistryShadowSampleQualifies(
+          chemistryShadowSampleKey(cell_id, interval.accepted_step_index), m_config.shadow.sample_fraction);
     }
-    char* key_end = id_chars.ptr;
-    *key_end++ = ':';
-    const std::to_chars_result step_chars =
-        std::to_chars(key_end, key_last, interval.accepted_step_index);
-    if (step_chars.ec != std::errc{}) {
-      throw std::logic_error("thermochemistry shadow sample key buffer overflow");
-    }
-    key_end = step_chars.ptr;
-    const std::uint64_t key = core::fnv1a64(
-        std::string_view(key_text.data(), static_cast<std::size_t>(key_end - key_text.data())));
-    const double u01 = static_cast<double>(key >> 11U) * (1.0 / 9007199254740992.0);
-    const bool selected = u01 < m_config.shadow.sample_fraction;
     if (selected) ++shadow.selected;
     if (selected && shadow.samples + shadow.reference_failures >= m_config.shadow.max_cells) {
       ++shadow.cap_truncated;
     } else if (selected) {
+      if (m_shadow_sample != nullptr) m_shadow_sample->evaluated[sample_index] = 1U;
       // P1-49-07 / patch 51: the reference ALWAYS runs the full detailed
       // coupled chronology (its own higher-accuracy light network AND, when
       // ladders are configured, its own higher-accuracy ladder:
@@ -704,6 +697,50 @@ void ThermochemistryOperator::setGlobalPromotionBias(double bias) {
     throw std::invalid_argument("chemistry promotion bias must be finite and >= 0");
   }
   m_promotion_bias = bias;
+}
+
+std::uint64_t chemistryShadowSampleKey(std::uint64_t gas_cell_id, std::uint64_t step_index) {
+  // Same key text "<id>:<step>" as before, formatted on the stack (no heap).
+  std::array<char, 48> key_text{};
+  char* const key_last = key_text.data() + key_text.size();
+  const std::to_chars_result id_chars = std::to_chars(key_text.data(), key_last, gas_cell_id);
+  if (id_chars.ec != std::errc{} || id_chars.ptr == key_last) {
+    throw std::logic_error("thermochemistry shadow sample key buffer overflow");
+  }
+  char* key_end = id_chars.ptr;
+  *key_end++ = ':';
+  const std::to_chars_result step_chars = std::to_chars(key_end, key_last, step_index);
+  if (step_chars.ec != std::errc{}) {
+    throw std::logic_error("thermochemistry shadow sample key buffer overflow");
+  }
+  return core::fnv1a64(
+      std::string_view(key_text.data(), static_cast<std::size_t>(step_chars.ptr - key_text.data())));
+}
+
+bool chemistryShadowSampleQualifies(std::uint64_t key, double sample_fraction) noexcept {
+  return static_cast<double>(key >> 11U) * (1.0 / 9007199254740992.0) < sample_fraction;
+}
+
+ChemistryEvidenceDecision decideChemistryEvidence(
+    std::uint64_t reference_failures, std::uint64_t cap_truncated, std::uint64_t samples,
+    std::uint64_t chosen_cells, std::uint64_t stage_cap_cells) noexcept {
+  // First, so that the reported reason does not depend on the rank count
+  // either: which cells a cut stage reaches, and so which fail, does.
+  if (chosen_cells > stage_cap_cells) return ChemistryEvidenceDecision::kHeldStageCap;
+  if (reference_failures != 0U) return ChemistryEvidenceDecision::kHeldReferenceFailure;
+  if (cap_truncated != 0U) return ChemistryEvidenceDecision::kHeldStageCap;
+  if (samples == 0U) return ChemistryEvidenceDecision::kHeldNoSamples;
+  return ChemistryEvidenceDecision::kUpdate;
+}
+
+std::string_view chemistryEvidenceDecisionName(ChemistryEvidenceDecision decision) noexcept {
+  switch (decision) {
+    case ChemistryEvidenceDecision::kUpdate: return "updated";
+    case ChemistryEvidenceDecision::kHeldReferenceFailure: return "held_reference_failure";
+    case ChemistryEvidenceDecision::kHeldStageCap: return "held_stage_cap";
+    case ChemistryEvidenceDecision::kHeldNoSamples: return "held_no_samples";
+  }
+  return "unknown";
 }
 
 double nextChemistryPromotionBias(double bias, double global_max_shadow_difference,

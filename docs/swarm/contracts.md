@@ -113,7 +113,9 @@ before anything is published; never raise a limit to pass a test.
 Restart sets add a completion marker written by rank zero after every member is published; the marker is written
 before the final collective acceptance **(audit, `MHD-C20-01`)**.
 
-**Rules:** only the lead assigns a new number (the next restart number is 29); an existing layout and its digest do not
+**Reserved:** restart 29 (`cosmosim_restart_v29`) for D3, cosmic-ray state (30 December 2026).
+
+**Rules:** only the lead assigns a new number (the next free restart number is 30); an existing layout and its digest do not
 change; every new number comes with read compatibility, a test and an update to `docs/restart_checkpointing.md` or
 `docs/output_schema.md`.
 

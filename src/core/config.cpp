@@ -2011,6 +2011,7 @@ struct ConfigKeySpec {
       {"physics.thermochemistry_max_substeps", "4096"},
       {"physics.thermochemistry_max_newton_iterations", "12"},
       {"physics.chemistry_shadow_max_cells", "0"},
+      {"physics.chemistry_shadow_interval_evidence_cells", "0"},
       {"physics.uv_background_table_path", ""},
       {"physics.uv_background_table_sha256", ""},
       {"physics.metal_cooling_table_path", ""},
@@ -4359,6 +4360,8 @@ using internal::roundTripDoubleToString;
   stream << "thermochemistry_max_substeps = " << frozen.config.physics.thermochemistry_max_substeps << '\n';
   stream << "thermochemistry_max_newton_iterations = " << frozen.config.physics.thermochemistry_max_newton_iterations << '\n';
   stream << "chemistry_shadow_max_cells = " << frozen.config.physics.chemistry_shadow_max_cells << '\n';
+  stream << "chemistry_shadow_interval_evidence_cells = "
+         << frozen.config.physics.chemistry_shadow_interval_evidence_cells << '\n';
   stream << "uv_background_table_path = " << frozen.config.physics.uv_background_table_path << '\n';
   stream << "uv_background_table_sha256 = " << frozen.config.physics.uv_background_table_sha256 << '\n';
   stream << "metal_cooling_table_path = " << frozen.config.physics.metal_cooling_table_path << '\n';
@@ -6045,6 +6048,9 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "physics.thermochemistry_max_newton_iterations", "12"), "physics.thermochemistry_max_newton_iterations");
   frozen.config.physics.chemistry_shadow_max_cells = parseNumber<std::uint32_t>(
       requireString(entries, consumed, "physics.chemistry_shadow_max_cells", "0"), "physics.chemistry_shadow_max_cells");
+  frozen.config.physics.chemistry_shadow_interval_evidence_cells = parseNumber<std::uint32_t>(
+      requireString(entries, consumed, "physics.chemistry_shadow_interval_evidence_cells", "0"),
+      "physics.chemistry_shadow_interval_evidence_cells");
   frozen.config.physics.uv_background_table_path = requireString(entries, consumed, "physics.uv_background_table_path", "");
   frozen.config.physics.uv_background_table_sha256 = requireString(entries, consumed, "physics.uv_background_table_sha256", "");
   frozen.config.physics.metal_cooling_table_path = requireString(entries, consumed, "physics.metal_cooling_table_path", "");

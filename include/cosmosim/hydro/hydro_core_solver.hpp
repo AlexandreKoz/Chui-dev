@@ -11,6 +11,10 @@
 #include "cosmosim/hydro/hydro_reconstruction.hpp"
 #include "cosmosim/hydro/hydro_riemann.hpp"
 
+namespace cosmosim::core {
+class MemoryGovernor;
+}  // namespace cosmosim::core
+
 namespace cosmosim::hydro {
 
 constexpr std::size_t k_invalid_cell_index = static_cast<std::size_t>(-1);
@@ -393,6 +397,12 @@ class HydroFaceMassFluxSink {
     (void)ghost_origin_gas_cell_id_by_slot;
   }
   virtual void endAdvance() noexcept {}
+  // Called once before a sweep with the largest number of faces it can record,
+  // so that a sink that stores records admits their memory before the first.
+  virtual void reserveFaceRecords(std::size_t maximum_new_records, core::MemoryGovernor* governor) {
+    (void)maximum_new_records;
+    (void)governor;
+  }
   virtual void recordFaceMassTransfer(std::size_t face_index, std::size_t owner_cell,
                                       std::size_t neighbor_cell, double mass_transfer_code) = 0;
 };

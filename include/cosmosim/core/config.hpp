@@ -1009,6 +1009,9 @@ struct PhysicsConfig {
   std::uint32_t thermochemistry_max_substeps = 4096U;
   std::uint32_t thermochemistry_max_newton_iterations = 12U;
   std::uint32_t chemistry_shadow_max_cells = 0U;
+  // Distinct shadow cells per global interval over all ranks; 0 = same value
+  // as chemistry_shadow_max_cells (the per-rank, per-stage cost cap).
+  std::uint32_t chemistry_shadow_interval_evidence_cells = 0U;
   std::string uv_background_table_path = "";
   std::string uv_background_table_sha256 = "";
   std::string metal_cooling_table_path = "";

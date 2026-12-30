@@ -107,13 +107,54 @@ bool MpiBhSupportExchange::sphereIntersectsRank(const physics::BhSupportQuery& q
   return d2 <= q.support_radius_stored * q.support_radius_stored;
 }
 
+core::MemoryReservation MpiBhSupportExchange::reserveBytes(std::uint64_t bytes, core::MemoryClass memory_class,
+                                                           const char* label) const {
+  core::MemoryReservation reservation;
+  if (m_governor != nullptr && bytes != 0U) {
+    reservation = m_governor->reserve(memory_class, bytes, label);
+    reservation.commit();
+  }
+  return reservation;
+}
+
+MpiBhSupportExchange::ReceivedRecords MpiBhSupportExchange::exchangeRecords(
+    const std::vector<std::vector<std::uint8_t>>& send) const {
+  ReceivedRecords out;
+  if (m_governor == nullptr) {
+    out.plain = parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
+    out.peers.assign(out.plain.begin(), out.plain.end());
+    return out;
+  }
+  // The transport admits its wire buffers and the received payloads.
+  out.governed = parallel::exchangeGovernedAlltoallBytes(m_mpi, send, {.governor = m_governor});
+  for (std::size_t peer = 0U; peer < out.governed.payloads.size(); ++peer) {
+    out.peers.push_back(std::as_const(out.governed.payloads)[peer]);
+  }
+  return out;
+}
+
 std::vector<physics::BhSupportQuery> MpiBhSupportExchange::routeQueries(std::span<const physics::BhSupportQuery> q) {
   // Pass 03 (E02): pack -> agree -> bounded all-to-all (itself count-agreed)
   // -> decode -> agree. A local failure in packing or decoding is agreed by
   // every rank before the next collective; no rank is stranded.
   const int world = m_mpi.worldSize();
+  core::MemoryReservation send_lease;
   std::vector<std::vector<std::uint8_t>> send = physics::collectiveStage(*this, "support.route.pack", [&] {
+    std::vector<std::size_t> counts(static_cast<std::size_t>(world), 0U);
+    std::size_t copies = 0U;
+    for (const physics::BhSupportQuery& query : q) {
+      for (int r = 0; r < world; ++r) {
+        if (!sphereIntersectsRank(query, r)) continue;
+        ++counts[static_cast<std::size_t>(r)];
+        ++copies;
+      }
+    }
+    // Each per-peer buffer is sized exactly once, so the packed size is the peak.
+    send_lease = reserveBytes(copies * sizeof(physics::BhSupportQuery) +
+                                  counts.size() * sizeof(std::vector<std::uint8_t>),
+                              core::MemoryClass::kCommunication, "bh.support_exchange.send");
     std::vector<std::vector<std::uint8_t>> out(static_cast<std::size_t>(world));
+    for (std::size_t r = 0; r < out.size(); ++r) out[r].reserve(counts[r] * sizeof(physics::BhSupportQuery));
     for (const physics::BhSupportQuery& query : q) {
       for (int r = 0; r < world; ++r) {
         if (sphereIntersectsRank(query, r)) appendRecord(out[static_cast<std::size_t>(r)], query);
@@ -121,20 +162,24 @@ std::vector<physics::BhSupportQuery> MpiBhSupportExchange::routeQueries(std::spa
     }
     return out;
   });
-  const auto received = parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
+  const ReceivedRecords received = exchangeRecords(send);
   send.clear();
   send.shrink_to_fit();  // release the packed copies before decoding (E08 peak)
+  send_lease = core::MemoryReservation{};
   return physics::collectiveStage(*this, "support.route.decode", [&] {
     std::size_t total = 0U;
-    for (const auto& bytes : received) {
+    for (const std::span<const std::uint8_t> bytes : received.peers) {
       if (bytes.size() % sizeof(physics::BhSupportQuery) != 0U) {
         throw std::runtime_error("BH support exchange: truncated query payload");
       }
       total += bytes.size() / sizeof(physics::BhSupportQuery);
     }
+    // The returned records and the copy kept for returnReplies.
+    m_leases.push_back(reserveBytes(2U * total * sizeof(physics::BhSupportQuery),
+                                    core::MemoryClass::kPhaseResident, "bh.support_exchange.queries"));
     std::vector<physics::BhSupportQuery> routed;
     routed.reserve(total);
-    for (const auto& bytes : received) {
+    for (const std::span<const std::uint8_t> bytes : received.peers) {
       const std::size_t n = bytes.size() / sizeof(physics::BhSupportQuery);
       const std::size_t first = routed.size();
       routed.resize(first + n);
@@ -154,29 +199,42 @@ std::vector<physics::BhSupportQuery> MpiBhSupportExchange::routeQueries(std::spa
 }
 
 std::vector<physics::BhSupportReply> MpiBhSupportExchange::returnReplies(std::span<const physics::BhSupportReply> r) {
+  core::MemoryReservation send_lease;
   std::vector<std::vector<std::uint8_t>> send = physics::collectiveStage(*this, "support.reply.pack", [&] {
     if (r.size() != m_last_routed.size()) {
       throw std::logic_error("BH support exchange: reply count differs from the routed query count");
     }
+    send_lease = reserveBytes(r.size() * sizeof(physics::BhSupportReply) +
+                                  static_cast<std::size_t>(m_mpi.worldSize()) *
+                                      (sizeof(std::vector<std::uint8_t>) + sizeof(std::size_t)),
+                              core::MemoryClass::kCommunication, "bh.support_exchange.send");
     std::vector<std::vector<std::uint8_t>> out(static_cast<std::size_t>(m_mpi.worldSize()));
+    std::vector<std::size_t> counts(out.size(), 0U);
+    for (const physics::BhSupportQuery& query : m_last_routed) ++counts.at(query.origin_rank);
+    for (std::size_t peer = 0; peer < out.size(); ++peer) {
+      out[peer].reserve(counts[peer] * sizeof(physics::BhSupportReply));
+    }
     for (std::size_t i = 0; i < r.size(); ++i) appendRecord(out[m_last_routed[i].origin_rank], r[i]);
     return out;
   });
-  const auto received = parallel::exchangeBoundedAlltoallBytes(m_mpi, send);
+  const ReceivedRecords received = exchangeRecords(send);
   send.clear();
   send.shrink_to_fit();
+  send_lease = core::MemoryReservation{};
   m_last_routed.clear();
   return physics::collectiveStage(*this, "support.reply.decode", [&] {
     std::size_t total = 0U;
-    for (const auto& bytes : received) {
+    for (const std::span<const std::uint8_t> bytes : received.peers) {
       if (bytes.size() % sizeof(physics::BhSupportReply) != 0U) {
         throw std::runtime_error("BH support exchange: truncated reply payload");
       }
       total += bytes.size() / sizeof(physics::BhSupportReply);
     }
+    m_leases.push_back(reserveBytes(total * sizeof(physics::BhSupportReply),
+                                    core::MemoryClass::kPhaseResident, "bh.support_exchange.replies"));
     std::vector<physics::BhSupportReply> out;
     out.reserve(total);
-    for (const auto& bytes : received) {
+    for (const std::span<const std::uint8_t> bytes : received.peers) {
       const std::size_t n = bytes.size() / sizeof(physics::BhSupportReply);
       const std::size_t first = out.size();
       out.resize(first + n);
@@ -804,7 +862,9 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
   RtBhAgnEpochReport report;
   std::unique_ptr<physics::BhSupportExchange> exchange;
   if (m_mpi.isEnabled() && m_mpi.worldSize() > 1) {
-    exchange = std::make_unique<MpiBhSupportExchange>(m_mpi, state, in.owned_leaf_mask, m_box);
+    auto distributed = std::make_unique<MpiBhSupportExchange>(m_mpi, state, in.owned_leaf_mask, m_box);
+    distributed->setMemoryGovernor(m_governor);
+    exchange = std::move(distributed);
   } else {
     exchange = std::make_unique<physics::LocalBhSupportExchange>();
   }
