@@ -38,6 +38,8 @@
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/io/mhd_restart_state.hpp"
+#include "cosmosim/io/snapshot_hdf5.hpp"
+#include "cosmosim/core/provenance.hpp"
 #include "cosmosim/mhd/mhd_geometry.hpp"
 #include "cosmosim/mhd/mhd_induction.hpp"
 #include "cosmosim/mhd/mhd_runtime_adapter.hpp"
@@ -361,6 +363,66 @@ void testRefinementCheckFollowsCellPositions() {
 // re-checks the governor baseline against the state capacity, which already
 // contains the first operation's grown magnetic layout; a missing magnetic
 // handoff would trip the stale-baseline guard here.
+#if COSMOSIM_ENABLE_HDF5
+// MHD-C20-04: the readback of a science snapshot on a refined hierarchy (level
+// 1 and level 2 patches) accepts a clean file and rejects a changed value of a
+// coarse or a fine patch, in the cell field and in the face flux.
+void requireSnapshotReadbackOfMixedLevels(const core::FrozenConfig& frozen, const core::SimulationState& state) {
+  core::SimulationConfig config = frozen.config;
+  config.mhd.io.output_face_flux = true;
+  cosmosim::io::SnapshotWritePayload payload;
+  payload.state = &state;
+  payload.config = &config;
+  payload.normalized_config_text = frozen.normalized_text;
+  payload.provenance = core::makeProvenanceRecord("c20_04_config", "c20_04_sha", 0, frozen.normalized_text);
+  payload.set_member.generation_id = "c20_04_refined";
+  payload.mhd_coefficient_table_sha256 = state.magnetic_faces.coefficient_table_sha256;
+
+  // The first and the last patch row differ in level.
+  std::uint8_t first_level = state.patches.level.front();
+  std::uint8_t last_level = state.patches.level.back();
+  CHUI_REQUIRE(first_level != last_level);
+
+  const std::filesystem::path path = std::filesystem::temp_directory_path() / "chui_c20_04_refined.hdf5";
+  const auto accepts = [&](const char* dataset, bool last_row) {
+    cosmosim::io::writeScienceSnapshotHdf5(path, payload);
+    if (dataset != nullptr) {
+      const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+      const hid_t set = H5Dopen2(file, dataset, H5P_DEFAULT);
+      CHUI_REQUIRE(file >= 0 && set >= 0);
+      const hid_t space = H5Dget_space(set);
+      hsize_t extent[2] = {1U, 1U};
+      H5Sget_simple_extent_dims(space, extent, nullptr);
+      const hsize_t start[2] = {last_row ? extent[0] - 1U : 0U, 0U};
+      const hsize_t count[2] = {1U, 1U};
+      CHUI_REQUIRE(H5Sselect_hyperslab(space, H5S_SELECT_SET, start, nullptr, count, nullptr) >= 0);
+      const hsize_t one = 1U;
+      const hid_t memory = H5Screate_simple(1, &one, nullptr);
+      double value = 0.0;
+      CHUI_REQUIRE(H5Dread(set, H5T_NATIVE_DOUBLE, memory, space, H5P_DEFAULT, &value) >= 0);
+      value += 1.0;
+      CHUI_REQUIRE(H5Dwrite(set, H5T_NATIVE_DOUBLE, memory, space, H5P_DEFAULT, &value) >= 0);
+      H5Sclose(memory);
+      H5Sclose(space);
+      H5Dclose(set);
+      H5Fclose(file);
+    }
+    try {
+      cosmosim::io::verifyScienceSnapshotMagneticOutputHdf5(path, payload);
+    } catch (const std::exception&) {
+      return false;
+    }
+    return true;
+  };
+  CHUI_REQUIRE(accepts(nullptr, false));
+  for (const char* dataset : {"/PartType0/MagneticField", "/MHD/FaceFlux/face_flux_x_comoving"}) {
+    CHUI_REQUIRE(!accepts(dataset, false));
+    CHUI_REQUIRE(!accepts(dataset, true));
+  }
+  std::filesystem::remove(path);
+}
+#endif
+
 void testTwoRefinementsInOnePlan() {
   const core::FrozenConfig frozen = seededConfig(
       "initial_field_seed = uniform\ninitial_field_uniform_b_x_comoving = 0.4\n"
@@ -414,6 +476,9 @@ void testTwoRefinementsInOnePlan() {
   CHUI_REQUIRE(summary.applied_refinements == 2U);
   CHUI_REQUIRE(state.magnetic_faces.patches.size() == 6U + 16U);
   requireGovernorOwnsState(governor, state, committed_before_second);
+#if COSMOSIM_ENABLE_HDF5
+  requireSnapshotReadbackOfMixedLevels(frozen, state);
+#endif
 }
 
 // A03-01 negative fixture: insufficient budget. The governor admits the
