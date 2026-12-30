@@ -261,6 +261,9 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   // prepare(); the donor table and the outbound corrections are dead once the
   // corrections were exported (distributed preparation finished).
   void releaseRecordStorage() noexcept;
+  // Admits and reserves room for that many more face records. The reservation
+  // lives until releaseRecordStorage() or destruction.
+  void reserveFaceRecords(std::size_t maximum_new_records, core::MemoryGovernor* governor) override;
   void releaseRemoteStorage() noexcept;
   // Bytes of one face record / of one remote cell's retained rows (donor
   // fractions, outbound correction) for an admission bound evaluated before
@@ -297,6 +300,7 @@ class CompositionFluxAccumulator final : public hydro::HydroFaceMassFluxSink {
   [[nodiscard]] const double* remoteFractions(std::uint64_t gas_cell_id) const;
 
   const core::SimulationState& m_state;
+  core::MemoryReservation m_record_reservation;
   const hydro::HydroPatchGeometry* m_geometry = nullptr;
   std::span<const std::uint32_t> m_dense_row_by_real_cell;
   std::span<const std::uint64_t> m_ghost_origin_by_slot;

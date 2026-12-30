@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -51,6 +52,7 @@
 #include "cosmosim/hydro/gas_thermodynamic_refresh.hpp"
 #include "cosmosim/io/io_contract.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
+#include "cosmosim/io/restart_set.hpp"
 #include "cosmosim/physics/effective_multiphase_ism.hpp"
 #include "cosmosim/io/snapshot_hdf5.hpp"
 
@@ -285,6 +287,42 @@ void fnv1aMix(std::uint64_t& hash, std::uint64_t value) { fnv1aMix(hash, &value,
 }
 
 
+// The first few "key = value" entries of a deck that differ from the checkpoint's.
+[[nodiscard]] std::string changedDeckKeys(const std::string& checkpoint_deck, const std::string& current_deck) {
+  const auto lines = [](const std::string& text) {
+    std::vector<std::string> out;
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) out.push_back(line);
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  const std::vector<std::string> before = lines(checkpoint_deck);
+  const std::vector<std::string> after = lines(current_deck);
+  std::vector<std::string> added;
+  std::set_difference(after.begin(), after.end(), before.begin(), before.end(), std::back_inserter(added));
+  std::string keys;
+  for (std::size_t i = 0; i < std::min<std::size_t>(added.size(), 5U); ++i) {
+    keys += (keys.empty() ? "" : ", ") + added[i].substr(0, added[i].find(" ="));
+  }
+  return keys;
+}
+
+// A resumed run writes its own records under the same names; the earlier
+// segment's are renamed first, never replaced.
+void keepEarlierRunRecords(const std::filesystem::path& run_directory, std::uint64_t resumed_step) {
+  for (const std::string_view name :
+       {"normalized_config.param.txt", "operational_events.json", "profile.csv", "profile.json"}) {
+    const std::filesystem::path current = run_directory / name;
+    if (!std::filesystem::exists(current)) continue;
+    const std::string stem = current.stem().string() + ".until_step_" + std::to_string(resumed_step);
+    std::filesystem::path kept = run_directory / (stem + current.extension().string());
+    for (int copy = 2; std::filesystem::exists(kept); ++copy) {
+      kept = run_directory / (stem + "." + std::to_string(copy) + current.extension().string());
+    }
+    std::filesystem::rename(current, kept);
+  }
+}
+
 void ensureRunDirectory(const std::filesystem::path& run_directory) {
   std::filesystem::create_directories(run_directory);
 }
@@ -338,7 +376,9 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::run(
 
 ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
     const std::filesystem::path* output_root_override,
-    const ReferenceWorkflowOptions& options) const {
+    const ReferenceWorkflowOptions& caller_options) const {
+  // Holds the pointer to a checkpoint this run reads itself.
+  ReferenceWorkflowOptions options = caller_options;
   // Runtime output-root overrides must cover diagnostics/analysis as well as
   // snapshots and restarts. Preserve the frozen configuration for provenance,
   // but pass a runtime copy with the effective root to output-producing modules.
@@ -453,6 +493,50 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
       }
       mpi_context.rethrowCollectivePreparationFailure(attach_failure, "node memory pool attach");
     }
+  }
+  std::optional<io::RestartReadResult> resumed_checkpoint;
+  if (!caller_options.resume_checkpoint_path.empty()) {
+    std::exception_ptr resume_failure;
+    try {
+      if (caller_options.restart_state_override != nullptr) {
+        throw std::invalid_argument(
+            "ReferenceWorkflowOptions cannot provide both resume_checkpoint_path and restart_state_override");
+      }
+      std::filesystem::path member = caller_options.resume_checkpoint_path;
+      if (member.extension() == ".complete") {
+        member = io::restartSetMemberPath(
+            member, static_cast<std::uint32_t>(mpi_context.worldRank()),
+            static_cast<std::uint32_t>(mpi_context.worldSize()), &memory_governor);
+      } else if (mpi_context.worldSize() > 1) {
+        throw std::invalid_argument(
+            "resuming on several ranks needs the set's completion marker (<restart_stem>_<step>.complete)");
+      }
+      resumed_checkpoint = io::readRestartCheckpointHdf5(
+          member, io::RestartReadPolicy{.memory_governor = &memory_governor});
+      options.restart_state_override = &*resumed_checkpoint;
+    } catch (...) {
+      resume_failure = std::current_exception();
+    }
+    mpi_context.rethrowCollectivePreparationFailure(resume_failure, "restart checkpoint read");
+    // Refuse a checkpoint this run cannot continue before anything is written:
+    // the run directory still holds the records of the run that made it.
+    try {
+      internal::validateRestartResumeTopologyOrThrow(
+          *resumed_checkpoint, config, m_frozen_config, mpi_context);
+      static_cast<void>(io::restartConfigurationCompatibilityRecord(*resumed_checkpoint, m_frozen_config));
+    } catch (const std::exception& error) {
+      const std::string keys =
+          changedDeckKeys(resumed_checkpoint->normalized_config_text, m_frozen_config.normalized_text);
+      resume_failure = std::make_exception_ptr(std::runtime_error(
+          std::string(error.what()) + (keys.empty() ? "" : "; settings that differ from the checkpoint: " + keys)));
+    }
+    mpi_context.rethrowCollectivePreparationFailure(resume_failure, "resume compatibility");
+    try {
+      keepEarlierRunRecords(report.run_directory, resumed_checkpoint->integrator_state.step_index);
+    } catch (...) {
+      resume_failure = std::current_exception();
+    }
+    mpi_context.rethrowCollectivePreparationFailure(resume_failure, "keeping earlier run records");
   }
   const RuntimeServices runtime_services{
       .mpi_context = mpi_context,
@@ -1017,6 +1101,12 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
           memory_report->governor_snapshot->pressure));
     }
     console_reporter.emitStartup(startup_status);
+    // Everything the run needs from a checkpoint it read is now live state;
+    // do not keep a second copy of it through the time loop.
+    if (resumed_checkpoint.has_value()) {
+      options.restart_state_override = nullptr;
+      resumed_checkpoint.reset();
+    }
 
     HydroAmrRuntime& hydro_callback = *runtime_composition.hydro_amr;
     auto effective_eos_table = runtime_composition.effective_eos_table;
