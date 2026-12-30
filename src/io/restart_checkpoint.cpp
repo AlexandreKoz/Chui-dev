@@ -5708,7 +5708,8 @@ RestartReadResult readRestartCheckpointHdf5(
     if (const auto declaration = parseRestartSetDeclaration(result.provenance.derived_runtime_state)) {
       result.restart_set = verifyRestartSetMember(
           input_path, *declaration, result.payload_integrity_sha256_hex, schema_name, schema_version,
-          result.normalized_config_hash_hex, result.integrator_state.step_index);
+          result.normalized_config_hash_hex, result.integrator_state.step_index,
+          policy.memory_governor);
     }
   }
 

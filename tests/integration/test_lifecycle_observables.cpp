@@ -2,6 +2,10 @@
 // AMR regrid, 1/2/4 ranks, retry, restart and FITS output readback. The gas
 // deck and omissions are those of test_lifecycle_amr_gas.cpp; only the Part 2
 // species backend and [observables] are added.
+#include <algorithm>
+#include <bit>
+#include <cstdlib>
+#include <stdexcept>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -146,9 +150,66 @@ std::string dataUnits(const std::string& fits) {
   return fits.substr((at / 2880U + 1U) * 2880U);
 }
 
+// The values of the primary FITS image (-64 or -32 bit big-endian floats).
+std::vector<double> mapValues(const std::string& fits) {
+  const auto card = [&fits](const std::string& key) {
+    for (std::size_t at = 0; at + 80U <= fits.size(); at += 80U) {
+      if (fits.compare(at, key.size(), key) == 0) return std::stol(fits.substr(at + 10U, 20U));
+      if (fits.compare(at, 3U, "END") == 0) break;
+    }
+    throw std::runtime_error("FITS card missing: " + key);
+  };
+  const long bitpix = card("BITPIX  ");
+  CHUI_REQUIRE(bitpix == -64 || bitpix == -32);
+  const std::size_t width = bitpix == -64 ? 8U : 4U;
+  std::size_t count = 1U;
+  for (long axis = 1; axis <= card("NAXIS   "); ++axis) {
+    count *= static_cast<std::size_t>(card("NAXIS" + std::to_string(axis) + std::string(2, ' ')));
+  }
+  const std::string data = dataUnits(fits);
+  CHUI_REQUIRE(data.size() >= count * width);
+  std::vector<double> out(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    std::uint64_t bits = 0U;
+    for (std::size_t b = 0; b < width; ++b) {
+      bits = (bits << 8U) | static_cast<unsigned char>(data[i * width + b]);
+    }
+    out[i] = width == 8U ? std::bit_cast<double>(bits)
+                         : static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(bits)));
+  }
+  return out;
+}
+
+// The harness compares the state across rank counts, not other products, so
+// the maps of the direct runs are compared here, after all three have run.
+int compareMapsAcrossRanks(const fs::path& work) {
+  const auto one = fitsProducts(work / "np1" / "direct");
+  CHUI_REQUIRE(one.size() == 16U);
+  for (const char* ranks : {"np2", "np4"}) {
+    const auto other = fitsProducts(work / ranks / "direct");
+    CHUI_REQUIRE(other.size() == one.size());
+    for (const auto& [name, bytes] : one) {
+      CHUI_REQUIRE(other.contains(name));
+      const auto expected = mapValues(bytes);
+      const auto actual = mapValues(other.at(name));
+      CHUI_REQUIRE(expected.size() == actual.size());
+      double peak = 0.0;
+      for (const double value : expected) peak = std::max(peak, std::abs(value));
+      CHUI_REQUIRE(peak > 0.0);
+      // Round-off of the reduction order, as in the ranks comparison.
+      for (std::size_t i = 0; i < expected.size(); ++i) {
+        CHUI_REQUIRE(std::abs(actual[i] - expected[i]) <= 1.0e-11 * peak);
+      }
+    }
+    std::cout << "observable maps: np1 and " << ranks << " agree\n";
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 3 && std::string(argv[2]) == "maps") return compareMapsAcrossRanks(argv[1]);
   lc::LifecycleCase test_case;
   test_case.name = "lifecycle_observables";
   test_case.deck = CHUI_LIFECYCLE_DECK_DIR "/amr_gas.param.txt";
@@ -230,7 +291,9 @@ int main(int argc, char** argv) {
                                 .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"}},
                                 .message = "memory reservation rejected"});
   std::map<std::string, std::string> direct;
-  test_case.check = [&direct](const lc::StageView& view) {
+  std::map<std::string, std::map<std::string, std::string>> retried;
+  std::size_t retries_compared = 0;
+  test_case.check = [&](const lc::StageView& view) {
     if (view.rank != 0) return;
     const auto products = fitsProducts(view.output_directory.parent_path());
     CHUI_REQUIRE(!products.empty());
@@ -238,6 +301,20 @@ int main(int argc, char** argv) {
       direct = products;
       CHUI_REQUIRE(direct.size() == 16U);  // four maps at each of four steps
       return;
+    }
+    // A step retried after a rejection publishes the maps of a clean step at
+    // the accepted dt (the harness runs "retry_X" and then "retry_X_clean").
+    if (view.label.ends_with("_clean")) {
+      const std::string name = view.label.substr(0, view.label.size() - 6U);
+      // The clean run resumes before the retried step, so it holds that step only.
+      CHUI_REQUIRE(retried.contains(name) && products.size() == 4U);
+      for (const auto& [file, bytes] : products) {
+        CHUI_REQUIRE(retried.at(name).contains(file));
+        CHUI_REQUIRE(dataUnits(bytes) == dataUnits(retried.at(name).at(file)));
+      }
+      ++retries_compared;
+    } else if (view.label.starts_with("retry_after")) {
+      retried.emplace(view.label, products);
     }
     // A resumed run publishes the steps after the restart, identical in data to
     // the uninterrupted run.
@@ -249,5 +326,9 @@ int main(int argc, char** argv) {
       }
     }
   };
-  return lc::runLifecycle(test_case, argc, argv);
+  const int status = lc::runLifecycle(test_case, argc, argv);
+  int rank = 0;  // the harness finalizes MPI, so ask the launcher
+  if (const char* value = std::getenv("OMPI_COMM_WORLD_RANK")) rank = std::stoi(value);
+  CHUI_REQUIRE(status != 0 || rank != 0 || argc != 2 || retries_compared > 0U);
+  return status;
 }

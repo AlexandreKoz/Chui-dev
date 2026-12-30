@@ -844,12 +844,15 @@ void testPublicationFaults(
 // reservation of one rank can fail.
 class RefusingSizePool final : public core::NodeMemoryPool {
  public:
-  explicit RefusingSizePool(std::uint64_t refused) : m_inner(std::uint64_t{1} << 62U), m_refused(refused) {}
+  // `allow` matching requests pass first: attaching acquires the baseline,
+  // which can have the same size as the reservation to refuse.
+  explicit RefusingSizePool(std::uint64_t refused, int allow = 0)
+      : m_inner(std::uint64_t{1} << 62U), m_refused(refused), m_allow(allow) {}
   [[nodiscard]] bool tryAcquire(std::uint64_t bytes) noexcept override {
-    return bytes != m_refused && m_inner.tryAcquire(bytes);
+    return !refuses(bytes) && m_inner.tryAcquire(bytes);
   }
   [[nodiscard]] bool tryAcquireBelow(std::uint64_t bytes, std::uint64_t limit) noexcept override {
-    return bytes != m_refused && m_inner.tryAcquireBelow(bytes, limit);
+    return !refuses(bytes) && m_inner.tryAcquireBelow(bytes, limit);
   }
   void forceAcquire(std::uint64_t bytes) noexcept override { m_inner.forceAcquire(bytes); }
   void release(std::uint64_t bytes) noexcept override { m_inner.release(bytes); }
@@ -857,9 +860,75 @@ class RefusingSizePool final : public core::NodeMemoryPool {
   [[nodiscard]] std::uint64_t usedBytes() const noexcept override { return m_inner.usedBytes(); }
 
  private:
+  [[nodiscard]] bool refuses(std::uint64_t bytes) noexcept { return bytes == m_refused && m_allow-- <= 0; }
+
   core::ProcessLocalNodeMemoryPool m_inner;
   std::uint64_t m_refused = 0U;
+  int m_allow = 0;
 };
+
+// MHD-C20-04: the completion marker and the independent set validation that
+// follow the readback reserve their member metadata and the global ID proof on
+// the root; a refusal there fails every rank and leaves no accepted set.
+void testSnapshotValidationAdmission(
+    const std::filesystem::path& root,
+    const std::filesystem::path& table,
+    const std::string& table_sha,
+    const parallel::MpiContext& mpi) {
+  const core::FrozenConfig frozen = makeConfig(OutputOptions{}, table);
+  const core::SimulationState state = makeState(frozen, true, table_sha);
+  const std::uint64_t id_bytes = mpi.allreduceSumUint64(state.cells.size()) * sizeof(std::uint64_t);
+  const auto owned_governor = makeGovernor(state);
+  core::MemoryGovernor& governor = *owned_governor;
+  const Outputs written = writeOutputs(frozen, state, mpi, governor, root / "validation", true, false);
+  CHUI_REQUIRE(idle(governor));
+  std::uint64_t ids_peak = 0U;
+  std::uint64_t metadata_peak = 0U;
+  for (const core::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+    if (owner.label == "io.snapshot.validation_ids") ids_peak = owner.peak_live_bytes;
+    if (owner.label == "io.snapshot.set_metadata") metadata_peak = owner.peak_live_bytes;
+  }
+  CHUI_REQUIRE(allRanks(g_rank != 0 || (ids_peak == id_bytes && metadata_peak > 0U)));
+  barrier();
+  // Refusing size 0 would also refuse empty leases on the other ranks.
+  RefusingSizePool pool(g_rank == 0 ? id_bytes : ~std::uint64_t{0});
+  governor.attachNodePool(&pool);
+  const std::string message = errorOf([&]() {
+    (void)writeOutputs(frozen, state, mpi, governor, root / "validation_refused", true, false);
+  });
+  governor.detachNodePool();
+  CHUI_REQUIRE(allRanks(!message.empty()));
+  if (g_rank == 0) {
+    std::cerr << "[validation] " << message << '\n';
+    CHUI_REQUIRE(message.find("snapshot validation failed") != std::string::npos);
+  }
+  CHUI_REQUIRE(idle(governor));
+  barrier();
+  CHUI_REQUIRE(!std::filesystem::exists(
+      root / "validation_refused" / "run" / "snapshots" / written.report.snapshot_set_path.filename()));
+  barrier();
+  // A rejected snapshot leaves nothing that blocks a retry in the same folder.
+  (void)writeOutputs(frozen, state, mpi, governor, root / "validation_refused", true, false);
+  CHUI_REQUIRE(idle(governor));
+  barrier();
+  // One rank: a refused readback reservation comes after the file is written.
+  if (mpi.worldSize() == 1) {
+    std::uint64_t readback_bytes = 0U;
+    for (const core::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+      if (owner.label == "io.snapshot.readback") readback_bytes = owner.peak_live_bytes;
+    }
+    CHUI_REQUIRE(readback_bytes > 0U);
+    RefusingSizePool readback_pool(readback_bytes, 1);
+    governor.attachNodePool(&readback_pool);
+    const std::string refused = errorOf([&]() {
+      (void)writeOutputs(frozen, state, mpi, governor, root / "readback_refused", true, false);
+    });
+    governor.detachNodePool();
+    CHUI_REQUIRE(!refused.empty());
+    (void)writeOutputs(frozen, state, mpi, governor, root / "readback_refused", true, false);
+    CHUI_REQUIRE(idle(governor));
+  }
+}
 
 void testRestartSetFaults(
     const std::filesystem::path& root,
@@ -909,6 +978,44 @@ void testRestartSetFaults(
     CHUI_REQUIRE(allRanks(!std::filesystem::exists(refused_paths.member)));
     CHUI_REQUIRE(allRanks(!std::filesystem::exists(refused_paths.staged)));
     CHUI_REQUIRE(allRanks(!std::filesystem::exists(refused_paths.marker)));
+    requirePriorIntact();
+    barrier();
+  }
+
+  // 0b. MHD-C20-01: the acceptance check reserves the completion marker before
+  // reading it; a refusal on one rank refuses that rank and keeps no lease.
+  if (distributed) {
+    const io::RestartReadResult read = io::readRestartCheckpointHdf5(prior.member);
+    const std::optional<io::RestartSetDeclaration> declaration = io::inspectRestartSetDeclaration(prior.member);
+    CHUI_REQUIRE(declaration.has_value());
+    const auto accept = [&]() {
+      (void)io::verifyRestartSetMember(
+          prior.member, *declaration, read.payload_integrity_sha256_hex, read.diagnostics.restart_schema_name,
+          read.diagnostics.restart_schema_version, read.normalized_config_hash_hex,
+          read.integrator_state.step_index, &governor);
+    };
+    // The restart reader (what resume calls) passes its governor to the check.
+    core::MemoryGovernor reader_governor{core::MemoryGovernorPolicy{}};
+    (void)io::readRestartCheckpointHdf5(prior.member, io::RestartReadPolicy{.memory_governor = &reader_governor});
+    std::uint64_t reader_bytes = 0U;
+    for (const core::MemoryOwnerTelemetry& owner : reader_governor.ownerTelemetry()) {
+      if (owner.label == "restart.set_marker_read") reader_bytes = owner.peak_live_bytes;
+    }
+    CHUI_REQUIRE(reader_bytes > prior_marker.size());
+    CHUI_REQUIRE(idle(reader_governor));
+    accept();
+    std::uint64_t read_bytes = 0U;
+    for (const core::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+      if (owner.label == "restart.set_marker_read") read_bytes = owner.peak_live_bytes;
+    }
+    CHUI_REQUIRE(read_bytes > prior_marker.size());
+    CHUI_REQUIRE(idle(governor));
+    RefusingSizePool pool(g_rank == g_size - 1 ? prior_marker.size() + 4096U : 0U);
+    governor.attachNodePool(&pool);
+    const std::string message = errorOf(accept);
+    governor.detachNodePool();
+    CHUI_REQUIRE(message.empty() == (g_rank != g_size - 1));
+    CHUI_REQUIRE(idle(governor));
     requirePriorIntact();
     barrier();
   }
@@ -1170,6 +1277,7 @@ void run() {
 #endif
   runCase("disabled", {.layout = "sharded", .face_flux = false, .magnetized = false}, root, table, table_sha, mpi);
   runCase("radiation", {.layout = "sharded", .face_flux = true, .radiation = true}, root, table, table_sha, mpi);
+  testSnapshotValidationAdmission(root, table, table_sha, mpi);
   runCase("radiation_no_remainder", {.layout = "sharded", .face_flux = true, .radiation = true, .remainder = false},
           root, table, table_sha, mpi);
   testNodePressure(root, table, table_sha, mpi);

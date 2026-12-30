@@ -161,6 +161,9 @@ struct SnapshotReadOptions {
       SnapshotMissingFieldPolicy::kReject;
   SnapshotReadBudget budget{};
   std::array<std::optional<core::ParticleSpecies>, 6> part_type_species_map{};
+  // When set, validateSnapshotSetHdf5 reserves the global ID buffer of the
+  // uniqueness proof before allocating it.
+  core::MemoryGovernor* memory_governor = nullptr;
 };
 
 struct SnapshotIoReport {

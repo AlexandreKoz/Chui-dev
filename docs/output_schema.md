@@ -828,3 +828,10 @@ radiation groups remain version 1.
 * `diagnostics/neutrino_particle_spectrum_step########.csv` (`chui_neutrino_particle_spectrum_v1`).
 * `diagnostics/neutrino_halo_profile_step########.csv` (`chui_neutrino_halo_profile_v1`): see the extended
   physics numerical contracts.
+
+### Memory admission of set completion (MHD-C20-04)
+
+Publishing and validating a snapshot set reserves its member metadata under `io.snapshot.set_metadata`, and the
+global `ParticleIDs` buffer of the uniqueness proof under `io.snapshot.validation_ids`, both before allocation.
+`SnapshotReadOptions::memory_governor` is optional; without it the validator behaves as before. A completion that
+fails validation removes its own set marker in both layouts.

@@ -856,6 +856,31 @@ void exchangeAmrPatchCellRecordStreamWithPeer(
       }
       return std::abs(delta);
     };
+    // A target patch thinner than its ghost depth also reads the patches beyond
+    // its face neighbour (PPM: 3 layers over 2-cell patches), so with more than
+    // one layer a source starting inside that reach is selected too.
+    const std::array<std::uint16_t, 3> target_dims{
+        remote.cell_dim_x, remote.cell_dim_y, remote.cell_dim_z};
+    const std::array<double, 3> target_extents{
+        remote.extent_x_comoving, remote.extent_y_comoving, remote.extent_z_comoving};
+    const double deep = topology.ghost_layers <= 1U ? 0.0
+        : static_cast<double>(topology.ghost_layers) * target_extents[axis] /
+            static_cast<double>(std::max<std::uint16_t>(target_dims[axis], 1U));
+    const auto within_reach = [length, deep, tolerance](double from, double to) {
+      double distance = from - to;  // source face minus target face, outward
+      if (length > 0.0) {
+        distance -= length * std::floor((distance + tolerance) / length);
+      }
+      return distance >= -tolerance && distance < deep - tolerance;
+    };
+    if (within_reach(local_min[axis], remote_max[axis])) {  // source above the target
+      mask |= amrBoundaryFaceBit(axis == 0U ? AmrPatchBoundaryFace::kXLower :
+          (axis == 1U ? AmrPatchBoundaryFace::kYLower : AmrPatchBoundaryFace::kZLower));
+    }
+    if (within_reach(remote_min[axis], local_max[axis])) {  // source below the target
+      mask |= amrBoundaryFaceBit(axis == 0U ? AmrPatchBoundaryFace::kXUpper :
+          (axis == 1U ? AmrPatchBoundaryFace::kYUpper : AmrPatchBoundaryFace::kZUpper));
+    }
     if (gap(local_min[axis], remote_max[axis]) <= tolerance) {
       mask |= amrBoundaryFaceBit(axis == 0U ? AmrPatchBoundaryFace::kXLower :
           (axis == 1U ? AmrPatchBoundaryFace::kYLower : AmrPatchBoundaryFace::kZLower));
@@ -954,7 +979,9 @@ void exchangeAmrPatchCellRecordStreamWithPeer(
         "directed AMR fine-to-coarse boundary depth is not an aligned integer cell-width ratio");
   }
   const auto depth = static_cast<std::uint16_t>(rounded);
-  if (depth > source_dim) {
+  // With deeper ghosts the next patch along the normal supplies the rest
+  // (clampDeep), so only a one-layer request needs the whole width here.
+  if (layers == 1U && depth > source_dim) {
     throw std::runtime_error(
         "directed AMR fine-to-coarse boundary depth exceeds source patch dimension");
   }

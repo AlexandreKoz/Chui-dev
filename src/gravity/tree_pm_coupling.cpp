@@ -5320,11 +5320,14 @@ void TreePmCoordinator::evaluateShortRangeResidual(
           response_seen_by_peer[static_cast<std::size_t>(peer)].clear();
         }
         for (const int peer : sparse_peer_graph->outgoing_peers) {
-          response_expected_by_peer[static_cast<std::size_t>(peer)].assign(batch_size, 0U);
-          response_seen_by_peer[static_cast<std::size_t>(peer)].assign(batch_size, 0U);
+          // Reserve before assigning: the arena is monotonic, so growing a
+          // first batch_size allocation would consume bytes the estimate does
+          // not hold (std::bad_alloc on the first batch).
           requests_by_peer[static_cast<std::size_t>(peer)].reserve(reserved_batch_targets);
           response_expected_by_peer[static_cast<std::size_t>(peer)].reserve(reserved_batch_targets);
           response_seen_by_peer[static_cast<std::size_t>(peer)].reserve(reserved_batch_targets);
+          response_expected_by_peer[static_cast<std::size_t>(peer)].assign(batch_size, 0U);
+          response_seen_by_peer[static_cast<std::size_t>(peer)].assign(batch_size, 0U);
         }
 
         expected_response_count.assign(batch_size, 0U);

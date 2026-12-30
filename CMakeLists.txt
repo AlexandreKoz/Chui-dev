@@ -1726,7 +1726,8 @@ if(COSMOSIM_ENABLE_TESTS)
   add_test(NAME integration_mhd_composition_production_path COMMAND test_integration_mhd_composition_production_path)
   set_tests_properties(integration_mhd_composition_production_path PROPERTIES SKIP_RETURN_CODE 77 LABELS "mhd;integration")
   # B1 (MHD-21A): 32^3 tiled execution, one case per run so each has its own budget.
-  foreach(chui_b1_case IN ITEMS match-ideal match-nonideal memory-ideal memory-nonideal)
+  foreach(chui_b1_case IN ITEMS match-ideal match-nonideal memory-ideal memory-nonideal
+      boundary-open boundary-wall multi-patch)
     string(REPLACE "-" "_" chui_b1_name ${chui_b1_case})
     add_test(NAME integration_mhd_composition_tiled_${chui_b1_name}
       COMMAND test_integration_mhd_composition_production_path ${chui_b1_case})
@@ -2173,10 +2174,21 @@ if(COSMOSIM_ENABLE_TESTS)
       include(tests/support/lifecycle_test.cmake)
       chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
+      add_test(NAME integration_lifecycle_observables_maps_ranks
+        COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
+                ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
+      set_tests_properties(integration_lifecycle_observables_maps_ranks PROPERTIES
+        LABELS "integration;mpi" TIMEOUT 600 FIXTURES_REQUIRED lifecycle_observables_runs)
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
-      chui_add_lifecycle_test(lifecycle_amr_gas_species tests/integration/test_lifecycle_amr_gas.cpp
-        CHUI_LIFECYCLE_SPECIES)
-      chui_add_lifecycle_species_break_tests(lifecycle_amr_gas_species)
+      chui_add_lifecycle_test(lifecycle_hydro_muscl_ppm tests/integration/test_lifecycle_hydro_schemes.cpp)
+      target_compile_definitions(test_integration_lifecycle_hydro_muscl_ppm PRIVATE
+        CHUI_H01_CASE="lifecycle_hydro_muscl_ppm" CHUI_H01_SCHEME="muscl_hancock" CHUI_H01_RECONSTRUCTION="piecewise_parabolic")
+      chui_add_lifecycle_test(lifecycle_hydro_ctu_plm tests/integration/test_lifecycle_hydro_schemes.cpp)
+      target_compile_definitions(test_integration_lifecycle_hydro_ctu_plm PRIVATE
+        CHUI_H01_CASE="lifecycle_hydro_ctu_plm" CHUI_H01_SCHEME="ctu" CHUI_H01_RECONSTRUCTION="piecewise_linear")
+      chui_add_lifecycle_test(lifecycle_hydro_ctu_ppm tests/integration/test_lifecycle_hydro_schemes.cpp)
+      target_compile_definitions(test_integration_lifecycle_hydro_ctu_ppm PRIVATE
+        CHUI_H01_CASE="lifecycle_hydro_ctu_ppm" CHUI_H01_SCHEME="ctu" CHUI_H01_RECONSTRUCTION="piecewise_parabolic")
     endif()
     # A15: one ParticleIDs set across ranks, at snapshot write and at resume.
     add_executable(test_integration_snapshot_identity_mpi tests/integration/test_snapshot_identity_mpi.cpp)
@@ -2196,7 +2208,7 @@ if(COSMOSIM_ENABLE_TESTS)
       tests/integration/test_mhd_composition_chemistry_mpi.cpp)
     target_include_directories(test_integration_mhd_composition_chemistry_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(test_integration_mhd_composition_chemistry_mpi PRIVATE cosmosim_all)
-    foreach(chui_b3_case IN ITEMS hybrid detailed adaptive equilibrium lifecycle)
+    foreach(chui_b3_case IN ITEMS hybrid detailed adaptive equilibrium lifecycle derefine derefine_restart derefine_retry derefine_hydro dust ladder feedback zfast)
       foreach(chui_b3_np IN ITEMS 1 2 4)
         set(chui_b3_test integration_mhd_composition_chemistry_${chui_b3_case}_mpi_np${chui_b3_np})
         add_test(
@@ -2206,7 +2218,9 @@ if(COSMOSIM_ENABLE_TESTS)
                   ${chui_b3_case} ${CMAKE_CURRENT_BINARY_DIR})
         set_tests_properties(${chui_b3_test} PROPERTIES
           LABELS "integration;mhd;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
-        if(chui_b3_np EQUAL 1)
+        if(chui_b3_case STREQUAL "zfast")
+          set_tests_properties(${chui_b3_test} PROPERTIES FIXTURES_REQUIRED mhd_composition_hybrid)
+        elseif(chui_b3_np EQUAL 1)
           set_tests_properties(${chui_b3_test} PROPERTIES FIXTURES_SETUP mhd_composition_${chui_b3_case})
         else()
           set_tests_properties(${chui_b3_test} PROPERTIES FIXTURES_REQUIRED mhd_composition_${chui_b3_case})
