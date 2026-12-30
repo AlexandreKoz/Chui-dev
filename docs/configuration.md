@@ -1237,8 +1237,24 @@ Refused for now: hierarchical rungs, zoom correction, non-periodic boundaries, M
 
 ### `[cosmic_rays]` (CR01–CR08)
 
-`model` = `none | grey | two_moment | spectral`; every non-`none` value is refused (kernels exist, no MHD
+`model` = `none | grey | two_moment | spectral`; every non-`none` value is still refused (kernels exist, no MHD
 CR stage / persistence lanes; see the extended-physics ledger).
+
+`model = grey` keys, checked before that refusal. Each is required with no default unless marked, and each is an
+error with `model = none`:
+
+| Key | Meaning |
+| --- | --- |
+| `kappa_parallel_cm2_s`, `kappa_perpendicular_cm2_s` | Proper diffusivities, cm^2/s, >= 0. |
+| `weak_field_threshold_gauss` | Proper field strength, > 0. Below it diffusion is isotropic with `kappa_parallel` and nothing streams. |
+| `streaming` | `true` or `false`; optional, default `false`. The speed is the Alfven speed from the **total** gas density, which underestimates it in mostly neutral gas. |
+| `streaming_length_cm` | Proper regularization length, > 0; only with `streaming = true`. |
+| `supernova_energy_fraction` | Share of the total supernova energy, [0, 1], taken from heat only. Standard decks use 0.1. |
+| `agn_thermal_energy_fraction` | Share of the AGN thermal channel, [0, 1]. Standard decks use 0. |
+| `losses` | `table` or `none`. `none` is for tests only, never science decks. |
+| `loss_table_path`, `loss_table_sha256` | The `chui_cr_loss_rates_v1` table; only with `losses = table`. |
+
+Cosmic ray energy starts at zero; only protons are followed.
 
 ### `[observables]` (L/C/RA, inline read-only pipeline)
 

@@ -122,6 +122,67 @@ inline constexpr std::array<SectionChoice<InstrumentBeamConfig>, 3> k_instrument
   return raw.substr(b, e - b);
 }
 
+// Empty means "not set": every [cosmic_rays] key after `model` has no default.
+void parseCosmicRaySection(const internal::ExtendedKeyLookup& lookup, CosmicRayConfig& cr) {
+  const auto raw = [&](const char* name) { return trimmedValue(lookup(std::string("cosmic_rays.") + name)); };
+  if (cr.model != CosmicRayModelConfig::kGrey) {
+    if (cr.model != CosmicRayModelConfig::kNone) return;  // refused by validation
+    for (const char* name : {"kappa_parallel_cm2_s", "kappa_perpendicular_cm2_s", "weak_field_threshold_gauss",
+                             "streaming", "streaming_length_cm", "supernova_energy_fraction",
+                             "agn_thermal_energy_fraction", "losses", "loss_table_path", "loss_table_sha256"}) {
+      requireSection(raw(name).empty(), std::string("cosmic_rays.") + name +
+                                            " would have no effect with cosmic_rays.model=none; remove it");
+    }
+    return;
+  }
+  const auto required = [&](const char* name) {
+    const std::string value = raw(name);
+    requireSection(!value.empty(), std::string("cosmic_rays.model=grey needs cosmic_rays.") + name + " (no default)");
+    return value;
+  };
+  const auto number = [&](const char* name) {
+    return parseSectionDouble(required(name), std::string("cosmic_rays.") + name);
+  };
+  const auto non_negative = [&](const char* name) {
+    const double value = number(name);
+    requireSection(value >= 0.0, std::string("cosmic_rays.") + name + " must be >= 0");
+    return value;
+  };
+  const auto positive = [&](const char* name) {
+    const double value = number(name);
+    requireSection(value > 0.0, std::string("cosmic_rays.") + name + " must be > 0");
+    return value;
+  };
+  const auto fraction = [&](const char* name) {
+    const double value = number(name);
+    requireSection(value >= 0.0 && value <= 1.0, std::string("cosmic_rays.") + name + " must lie in [0, 1]");
+    return value;
+  };
+  cr.kappa_parallel_cm2_s = non_negative("kappa_parallel_cm2_s");
+  cr.kappa_perpendicular_cm2_s = non_negative("kappa_perpendicular_cm2_s");
+  cr.weak_field_threshold_gauss = positive("weak_field_threshold_gauss");
+  cr.streaming = !raw("streaming").empty() && parseSectionBool(raw("streaming"), "cosmic_rays.streaming");
+  if (cr.streaming) {
+    cr.streaming_length_cm = positive("streaming_length_cm");
+  } else {
+    requireSection(raw("streaming_length_cm").empty(),
+                   "cosmic_rays.streaming_length_cm would have no effect without cosmic_rays.streaming=true");
+  }
+  cr.supernova_energy_fraction = fraction("supernova_energy_fraction");
+  cr.agn_thermal_energy_fraction = fraction("agn_thermal_energy_fraction");
+  const std::string losses = lowerTrimmedValue(required("losses"));
+  requireSection(losses == "table" || losses == "none",
+                 "key 'cosmic_rays.losses': invalid value '" + losses + "' (allowed: table, none)");
+  cr.losses_from_table = losses == "table";
+  if (cr.losses_from_table) {
+    cr.loss_table_path = required("loss_table_path");
+    cr.loss_table_sha256 = required("loss_table_sha256");
+  } else {
+    requireSection(raw("loss_table_path").empty() && raw("loss_table_sha256").empty(),
+                   "cosmic_rays.loss_table_path and _sha256 would have no effect with cosmic_rays.losses=none");
+  }
+}
+
 }  // namespace
 
 std::string losAxisConfigToString(LosAxisConfig value) { return sectionChoiceToString(value, k_los_axis_names, "LosAxisConfig"); }
@@ -154,6 +215,16 @@ namespace internal {
 const std::vector<ExtendedKeyDefault>& extendedPhysicsSectionKeyDefaults() {
   static const std::vector<ExtendedKeyDefault> keys = {
       {"cosmic_rays.model", "none"},
+      {"cosmic_rays.kappa_parallel_cm2_s", ""},
+      {"cosmic_rays.kappa_perpendicular_cm2_s", ""},
+      {"cosmic_rays.weak_field_threshold_gauss", ""},
+      {"cosmic_rays.streaming", ""},
+      {"cosmic_rays.streaming_length_cm", ""},
+      {"cosmic_rays.supernova_energy_fraction", ""},
+      {"cosmic_rays.agn_thermal_energy_fraction", ""},
+      {"cosmic_rays.losses", ""},
+      {"cosmic_rays.loss_table_path", ""},
+      {"cosmic_rays.loss_table_sha256", ""},
       {"observables.enabled", "false"},
       {"observables.interval_steps", "0"},
       {"observables.los_axis", "z"},
@@ -213,6 +284,7 @@ const std::vector<ExtendedKeyDefault>& extendedPhysicsSectionKeyDefaults() {
 void parseExtendedPhysicsSectionsAfterNeutrinos(const ExtendedKeyLookup& lookup, SimulationConfig& config) {
   config.extended.cosmic_rays.model =
       parseSectionChoice(lookup("cosmic_rays.model"), "cosmic_rays.model", k_cosmic_ray_model_names);
+  parseCosmicRaySection(lookup, config.extended.cosmic_rays);
   ObservablesConfig& o = config.extended.observables;
   o.enabled = parseSectionBool(lookup("observables.enabled"), "observables.enabled");
   o.interval_steps = parseSectionUint(lookup("observables.interval_steps"), "observables.interval_steps");
@@ -282,7 +354,22 @@ void parseExtendedPhysicsSectionsAfterNeutrinos(const ExtendedKeyLookup& lookup,
 void appendExtendedPhysicsSectionsAfterNeutrinos(NormalizedConfigStream& stream, const ExtendedPhysicsConfig& extended) {
   if (extended.cosmic_rays.model != CosmicRayModelConfig::kNone) {
     stream << "\n[cosmic_rays]\n";
-    stream << "model = " << cosmicRayModelConfigToString(extended.cosmic_rays.model) << '\n';
+    const CosmicRayConfig& cr = extended.cosmic_rays;
+    stream << "model = " << cosmicRayModelConfigToString(cr.model) << '\n';
+    if (cr.model == CosmicRayModelConfig::kGrey) {
+      stream << "kappa_parallel_cm2_s = " << cr.kappa_parallel_cm2_s << '\n';
+      stream << "kappa_perpendicular_cm2_s = " << cr.kappa_perpendicular_cm2_s << '\n';
+      stream << "weak_field_threshold_gauss = " << cr.weak_field_threshold_gauss << '\n';
+      stream << "streaming = " << (cr.streaming ? "true" : "false") << '\n';
+      if (cr.streaming) stream << "streaming_length_cm = " << cr.streaming_length_cm << '\n';
+      stream << "supernova_energy_fraction = " << cr.supernova_energy_fraction << '\n';
+      stream << "agn_thermal_energy_fraction = " << cr.agn_thermal_energy_fraction << '\n';
+      stream << "losses = " << (cr.losses_from_table ? "table" : "none") << '\n';
+      if (cr.losses_from_table) {
+        stream << "loss_table_path = " << cr.loss_table_path << '\n';
+        stream << "loss_table_sha256 = " << cr.loss_table_sha256 << '\n';
+      }
+    }
   }
   const ObservablesConfig& o = extended.observables;
   if (o.enabled) {

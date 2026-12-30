@@ -69,8 +69,20 @@ enum class CosmicRayModelConfig : std::uint8_t {
   kSpectral = 3,    // CR04-CR06 kernels exist; runtime stage missing (refused)
 };
 
+// The keys after `model` belong to model = grey: all required unless noted,
+// no physics default.
 struct CosmicRayConfig {
   CosmicRayModelConfig model = CosmicRayModelConfig::kNone;
+  double kappa_parallel_cm2_s = 0.0;       // proper
+  double kappa_perpendicular_cm2_s = 0.0;  // proper
+  double weak_field_threshold_gauss = 0.0;  // proper field strength
+  bool streaming = false;                   // optional, default off
+  double streaming_length_cm = 0.0;         // proper; only with streaming
+  double supernova_energy_fraction = 0.0;   // of the total supernova energy
+  double agn_thermal_energy_fraction = 0.0;
+  bool losses_from_table = false;           // losses = table | none
+  std::string loss_table_path;
+  std::string loss_table_sha256;
   bool operator==(const CosmicRayConfig&) const = default;
 };
 

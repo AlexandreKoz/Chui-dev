@@ -47,6 +47,34 @@ void testDecks() {
   CHUI_REQUIRE(hi.normalized_text.find("[instruments]") != std::string::npos);
 }
 
+// D3: the grey cosmic ray keys have no default and are checked before the
+// runtime refusal (mhd.enabled is the first thing validation asks for).
+void testGreyCosmicRayKeys(const std::string& base) {
+  const std::vector<std::pair<std::string, std::string>> keys = {
+      {"kappa_parallel_cm2_s", "3e28"},      {"kappa_perpendicular_cm2_s", "3e26"},
+      {"weak_field_threshold_gauss", "1e-9"}, {"supernova_energy_fraction", "0.1"},
+      {"agn_thermal_energy_fraction", "0"},   {"losses", "none"}};
+  const auto deck = [&](const std::string& skip, const std::string& extra) {
+    std::string text = base + "cosmic_rays.model = grey\n" + extra;
+    for (const auto& [key, value] : keys) {
+      if (key != skip) text += "cosmic_rays." + key + " = " + value + "\n";
+    }
+    return text;
+  };
+  CHUI_REQUIRE(rejects(deck("", ""), "mhd.enabled=true"));  // complete key set
+  for (const auto& [key, value] : keys) {
+    CHUI_REQUIRE(rejects(deck(key, ""), "needs cosmic_rays." + key));
+    CHUI_REQUIRE(rejects(base + "cosmic_rays." + key + " = " + value + "\n", "would have no effect"));
+  }
+  CHUI_REQUIRE(rejects(deck("kappa_parallel_cm2_s", "cosmic_rays.kappa_parallel_cm2_s = -1\n"), "must be >= 0"));
+  CHUI_REQUIRE(rejects(deck("weak_field_threshold_gauss", "cosmic_rays.weak_field_threshold_gauss = 0\n"), "must be > 0"));
+  CHUI_REQUIRE(rejects(deck("supernova_energy_fraction", "cosmic_rays.supernova_energy_fraction = 1.5\n"), "[0, 1]"));
+  CHUI_REQUIRE(rejects(deck("", "cosmic_rays.streaming = true\n"), "needs cosmic_rays.streaming_length_cm"));
+  CHUI_REQUIRE(rejects(deck("", "cosmic_rays.streaming_length_cm = 1e18\n"), "would have no effect"));
+  CHUI_REQUIRE(rejects(deck("losses", "cosmic_rays.losses = table\n"), "needs cosmic_rays.loss_table_path"));
+  CHUI_REQUIRE(rejects(deck("", "cosmic_rays.loss_table_path = x\n"), "would have no effect"));
+}
+
 // EXT-I02-T02 / V00: disabled sections and refusals.
 void testRefusals() {
   const std::string base = "mode.mode = isolated_galaxy\nnumerics.treepm_enable_window_deconvolution = false\n";
@@ -57,6 +85,7 @@ void testRefusals() {
   CHUI_REQUIRE(rejects(base + "observables.forest_pixels = 64\n", "would have no effect"));
   CHUI_REQUIRE(rejects(base + "instruments.sefd_jy = 10\n", "would have no effect"));
   CHUI_REQUIRE(rejects(base + "cosmic_rays.model = spectral\n", "mhd.enabled=true"));
+  testGreyCosmicRayKeys(base);
   CHUI_REQUIRE(rejects(base + "observables.enabled = true\nobservables.interval_steps = 1\n"
                               "observables.sightlines_per_side = 4\nobservables.sz_maps = true\n", "legacy cooling"));
   // Part 2 base (species lanes) from the repository deck.
