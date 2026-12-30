@@ -713,8 +713,14 @@ std::uint64_t chemistryShadowSampleKey(std::uint64_t gas_cell_id, std::uint64_t 
   if (step_chars.ec != std::errc{}) {
     throw std::logic_error("thermochemistry shadow sample key buffer overflow");
   }
-  return core::fnv1a64(
+  std::uint64_t key = core::fnv1a64(
       std::string_view(key_text.data(), static_cast<std::size_t>(step_chars.ptr - key_text.data())));
+  // FNV-1a leaves the last characters, the step digits, in the low bits, so the
+  // key order, and the chosen cells, would hardly change from step to step. The
+  // 64-bit finalizer of MurmurHash3 spreads every input bit over the whole key.
+  key = (key ^ (key >> 33U)) * 0xff51afd7ed558ccdULL;
+  key = (key ^ (key >> 33U)) * 0xc4ceb9fe1a85ec53ULL;
+  return key ^ (key >> 33U);
 }
 
 bool chemistryShadowSampleQualifies(std::uint64_t key, double sample_fraction) noexcept {

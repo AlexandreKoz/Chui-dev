@@ -25,6 +25,7 @@
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
+#include "../support/chemistry_sample_key.hpp"
 #include "../support/mpi_test_workspace.hpp"
 #include "../support/multirank_snapshot_layout.hpp"
 #include "../support/test_require.hpp"
@@ -176,11 +177,11 @@ std::string value(const std::string& text, const std::string& key) {
 std::uint64_t expectedDigest(std::uint64_t step, std::size_t budget) {
   std::vector<std::pair<std::uint64_t, std::uint64_t>> keys;
   for (std::uint64_t id = k_first_cell_id; id < k_first_cell_id + k_cells; ++id) {
-    keys.emplace_back(co::fnv1a64(std::to_string(id) + ":" + std::to_string(step)), id);
+    keys.emplace_back(cosmosim::test_support::chemistrySampleKey(std::to_string(id) + ":" + std::to_string(step)), id);
   }
   std::sort(keys.begin(), keys.end());
   std::uint64_t digest = 0U;
-  for (std::size_t i = 0; i < budget; ++i) digest ^= co::fnv1a64(std::to_string(keys[i].second) + ":0");
+  for (std::size_t i = 0; i < budget; ++i) digest ^= cosmosim::test_support::chemistrySampleKey(std::to_string(keys[i].second) + ":0");
   return digest;
 }
 
