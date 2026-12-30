@@ -22,6 +22,10 @@ struct MhdPrimitiveState {
   double by_comoving = 0.0;
   double bz_comoving = 0.0;
   double metallicity_mass_fraction = 0.0;
+  // gamma_cr P_cr of an operator-split cosmic ray fluid, in the units of
+  // pressure_comoving. It only stiffens the fast signal speed (and so the
+  // HLL-family bounds and the time step); it is in no flux or energy. 0 = none.
+  double cr_gamma_pressure_comoving = 0.0;
 
   [[nodiscard]] double magneticEnergyDensity() const noexcept {
     return 0.5 * (bx_comoving * bx_comoving + by_comoving * by_comoving +

@@ -341,8 +341,8 @@ std::string_view mhdReconstructionName(MhdReconstructionMode mode) noexcept {
 // MhdGasStateSoa
 // ---------------------------------------------------------------------------
 
-MhdGasStateSoa::MhdGasStateSoa(std::size_t cell_count, bool with_entropy)
-    : m_with_entropy(with_entropy) {
+MhdGasStateSoa::MhdGasStateSoa(std::size_t cell_count, bool with_entropy, bool with_cosmic_rays)
+    : m_with_entropy(with_entropy), m_with_cosmic_rays(with_cosmic_rays) {
   resize(cell_count);
 }
 
@@ -402,10 +402,14 @@ void MhdGasStateSoa::resize(std::size_t cell_count) {
   if (m_with_entropy && m_entropy.size() != cell_count) {
     m_entropy.resize(cell_count, 0.0);
   }
+  if (m_with_cosmic_rays && m_cosmic_ray.size() != cell_count) {
+    m_cosmic_ray.resize(cell_count, 0.0);
+  }
 }
 
-void MhdGasStateSoa::resize(std::size_t cell_count, bool with_entropy) {
+void MhdGasStateSoa::resize(std::size_t cell_count, bool with_entropy, bool with_cosmic_rays) {
   m_with_entropy = with_entropy;
+  m_with_cosmic_rays = with_cosmic_rays;
   resize(cell_count);
 }
 
@@ -413,7 +417,7 @@ std::uint64_t MhdGasStateSoa::ownedCapacityBytes() const noexcept {
   return m_rho.ownedCapacityBytes() + m_mx.ownedCapacityBytes() +
       m_my.ownedCapacityBytes() + m_mz.ownedCapacityBytes() +
       m_energy.ownedCapacityBytes() + m_metal.ownedCapacityBytes() +
-      m_entropy.ownedCapacityBytes();
+      m_entropy.ownedCapacityBytes() + m_cosmic_ray.ownedCapacityBytes();
 }
 
 std::span<double> MhdGasStateSoa::lane(std::size_t index) noexcept {
@@ -423,7 +427,8 @@ std::span<double> MhdGasStateSoa::lane(std::size_t index) noexcept {
     case 2: return m_my.span();
     case 3: return m_mz.span();
     case 4: return m_energy.span();
-    case 6: return m_entropy.span();
+    case 6: return m_with_entropy ? m_entropy.span() : m_cosmic_ray.span();
+    case 7: return m_cosmic_ray.span();
     default: return m_metal.span();
   }
 }
@@ -435,7 +440,8 @@ std::span<const double> MhdGasStateSoa::lane(std::size_t index) const noexcept {
     case 2: return m_my.span();
     case 3: return m_mz.span();
     case 4: return m_energy.span();
-    case 6: return m_entropy.span();
+    case 6: return m_with_entropy ? m_entropy.span() : m_cosmic_ray.span();
+    case 7: return m_cosmic_ray.span();
     default: return m_metal.span();
   }
 }
@@ -462,6 +468,7 @@ void MhdGasStateSoa::storeGas(std::size_t cell, const MhdConservedState& state) 
 
 void MhdGasStateSoa::copyFrom(const MhdGasStateSoa& other) {
   m_with_entropy = other.m_with_entropy;
+  m_with_cosmic_rays = other.m_with_cosmic_rays;
   resize(other.size());
   for (std::size_t lane_index = 0; lane_index < laneCount(); ++lane_index) {
     const std::span<const double> source = other.lane(lane_index);
@@ -471,11 +478,13 @@ void MhdGasStateSoa::copyFrom(const MhdGasStateSoa& other) {
 
 void MhdGasStateSoa::assignLinearCombination(double alpha, const MhdGasStateSoa& lhs,
                                              double beta, const MhdGasStateSoa& rhs) {
-  if (lhs.size() != rhs.size() || lhs.laneCount() != rhs.laneCount()) {
+  if (lhs.size() != rhs.size() || lhs.hasEntropy() != rhs.hasEntropy() ||
+      lhs.hasCosmicRays() != rhs.hasCosmicRays()) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    makeContext("mhd_gas_state", "linear combination of mismatched states"));
   }
   m_with_entropy = lhs.m_with_entropy;
+  m_with_cosmic_rays = lhs.m_with_cosmic_rays;
   resize(lhs.size());
   for (std::size_t lane_index = 0; lane_index < laneCount(); ++lane_index) {
     const std::span<const double> a = lhs.lane(lane_index);
@@ -1035,6 +1044,12 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
   const std::array<std::ptrdiff_t, 3> n{static_cast<std::ptrdiff_t>(geometry.nx),
                                         static_cast<std::ptrdiff_t>(geometry.ny),
                                         static_cast<std::ptrdiff_t>(geometry.nz)};
+  // The sweep does not yet advect cosmic rays; refuse rather than leave them
+  // behind the gas.
+  if (gas_target.hasCosmicRays()) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   makeContext("mhd_ideal", "the ideal stage does not carry cosmic ray energy yet"));
+  }
   const double gamma = m_policy.gamma_adiabatic;
   const std::size_t lane_count = gas_target.laneCount();
   std::array<std::span<double>, MhdGasStateSoa::k_max_lane_count> lanes{};

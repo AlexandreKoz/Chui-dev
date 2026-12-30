@@ -373,13 +373,14 @@ std::int32_t rkl2SuperStep(const CrGrid& grid, const std::vector<double>& y0, st
 
 CrRkl2Report diffuseRkl2(const CrGrid& grid, std::vector<double>& e, const CrMediumView& m,
                          const CrDiffusionModel& model, double dt, double cfl, CrStepLedger& ledger,
-                         const std::function<bool(bool)>& all_ranks_accept) {
+                         const std::function<bool(bool)>& all_ranks_accept, double dt_explicit_common) {
   const auto nonNegative = [](const std::vector<double>& v) {
     return std::all_of(v.begin(), v.end(), [](double x) { return x >= 0.0; });
   };
   const auto agreed = [&](bool local) { return all_ranks_accept ? all_ranks_accept(local) : local; };
-  if (!nonNegative(e)) throw std::invalid_argument("CR RKL2: negative energy on entry");
-  const double dt_explicit = diffusionExplicitTimestep(grid, model, cfl);
+  if (!agreed(nonNegative(e))) throw std::invalid_argument("CR RKL2: negative energy on entry");
+  const double dt_explicit =
+      dt_explicit_common > 0.0 ? dt_explicit_common : diffusionExplicitTimestep(grid, model, cfl);
   CrRkl2Report report;
   std::vector<double> current = e;
   std::vector<double> trial;

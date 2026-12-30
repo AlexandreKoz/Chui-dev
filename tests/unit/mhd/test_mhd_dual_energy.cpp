@@ -746,7 +746,72 @@ void testLowBetaDissipationLoss(double pressure) {
 
 }  // namespace
 
+// D3: the cosmic ray energy lane is optional, follows the entropy lane and is
+// carried by copies and stage combinations.
+void testCosmicRayLane() {
+  using cosmosim::mhd::MhdGasStateSoa;
+  MhdGasStateSoa plain(4U);
+  CHUI_REQUIRE(plain.laneCount() == 6U && !plain.hasCosmicRays() && plain.cosmicRayEnergy().empty());
+  for (const bool entropy : {false, true}) {
+    MhdGasStateSoa a(4U, entropy, true);
+    CHUI_REQUIRE(a.laneCount() == (entropy ? 8U : 7U) && a.cosmicRayEnergy().size() == 4U);
+    CHUI_REQUIRE(a.lane(a.laneCount() - 1U).data() == a.cosmicRayEnergy().data());
+    CHUI_REQUIRE(!entropy || a.lane(6U).data() == a.entropy().data());
+    CHUI_REQUIRE(a.ownedCapacityBytes() > MhdGasStateSoa(4U, entropy).ownedCapacityBytes());
+    a.cosmicRayEnergy()[2] = 3.0;
+    MhdGasStateSoa copy;
+    copy.copyFrom(a);
+    CHUI_REQUIRE(copy.hasCosmicRays() && copy.cosmicRayEnergy()[2] == 3.0);
+    MhdGasStateSoa mix;
+    mix.assignLinearCombination(0.5, a, 0.5, copy);
+    CHUI_REQUIRE(mix.hasCosmicRays() && mix.cosmicRayEnergy()[2] == 3.0);
+  }
+  // Same lane count, different content: never combined.
+  MhdGasStateSoa entropy_only(4U, true);
+  MhdGasStateSoa cosmic_only(4U, false, true);
+  MhdGasStateSoa out;
+  bool threw = false;
+  try {
+    out.assignLinearCombination(0.5, entropy_only, 0.5, cosmic_only);
+  } catch (const cosmosim::mhd::MhdError&) {
+    threw = true;
+  }
+  CHUI_REQUIRE(threw);
+}
+
+// Until the step carries the lane, neither the ideal stage nor the level
+// stepper may take a state that has it.
+void testCosmicRayRefusals() {
+  MhdNumericsPolicy policy{};
+  policy.gamma_adiabatic = k_gamma;
+  cosmosim::mhd::test::TestLevel level({4, 4, 4}, {4, 4, 4}, {0.25, 0.25, 0.25},
+                                       cosmosim::mhd::test::periodicDomain());
+  const MhdPatchGeometry geometry = level.binding(0).geometry;
+  level.binding(0).gas->resize(geometry.cellCount(), false, true);
+  const auto refused = [](auto&& call) {
+    try {
+      call();
+    } catch (const MhdError& error) {
+      return std::string(error.what()).find("cosmic ray energy yet") != std::string::npos;
+    }
+    return false;
+  };
+  CHUI_REQUIRE(refused([&]() { (void)level.makeStepper(policy); }));
+  const MhdStepOperator op(policy);
+  MhdStageWorkspace workspace{};
+  workspace.resize(geometry, policy.reconstruction);
+  MhdGasStateSoa next(geometry.cellCount(), false, true);
+  workspace.boundary_fluxes.resize(geometry, next.laneCount());
+  MhdStageCounters counters{};
+  CHUI_REQUIRE(refused([&]() {
+    op.evaluateIdealStage(geometry, cosmosim::mhd::test::periodicPatchBoundary(), 1.0, 0.0, false, 1.0e-3,
+                          workspace, next, counters);
+  }));
+}
+
 int main(int argc, char** argv) {
+  testCosmicRayLane();
+  testCosmicRayRefusals();
   testSelectionRule();
   testColdAdvection();
   testExpansionFactor();

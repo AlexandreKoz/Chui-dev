@@ -172,8 +172,34 @@ void testRkl2Positivity() {
   int asked = 0;
   cr::CrStepLedger ledger;
   const cr::CrRkl2Report report = cr::diffuseRkl2(grid, smooth, m.view(), model, 20.0 * dt_explicit, 0.4, ledger,
-                                                  [&asked](bool local) { return ++asked > 1 && local; });
-  CHUI_REQUIRE(report.retries == 1 && report.super_steps == 2 && asked == 3);
+                                                  [&asked](bool local) { return ++asked != 2 && local; });
+  CHUI_REQUIRE(report.retries == 1 && report.super_steps == 2 && asked == 4);
+}
+
+// D3 review of PR 278: ranks with different cell sizes must make the same
+// attempts, and an input refused on one rank must be refused on all.
+void testRkl2CommonDecisions() {
+  cr::CrGrid grid;
+  grid.n = {16, 16, 1};
+  grid.dx = {1.0, 1.0, 1.0};
+  cr::CrDiffusionModel model;
+  model.kappa_parallel = 1.0;
+  Medium m(grid.cells());
+  std::vector<double> e(grid.cells(), 1.0);
+  const double own = cr::diffusionExplicitTimestep(grid, model, 0.4);
+  cr::CrStepLedger ledger;
+  // Another rank has cells half as wide: a quarter of the explicit step.
+  CHUI_REQUIRE(cr::diffuseRkl2(grid, e, m.view(), model, own, 0.4, ledger).stages == 1);
+  CHUI_REQUIRE(cr::diffuseRkl2(grid, e, m.view(), model, own, 0.4, ledger, {}, own / 4.0).stages > 1);
+  e[0] = -1.0;
+  int asked = 0;
+  bool threw = false;
+  try {
+    cr::diffuseRkl2(grid, e, m.view(), model, own, 0.4, ledger, [&](bool local) { ++asked; return local; });
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHUI_REQUIRE(threw && asked == 1);
 }
 
 // D3 decision 1: deck values are proper cgs; code values are comoving.
@@ -864,6 +890,7 @@ int main() {
   testMonotonicity();
   testRkl2Positivity();
   testComovingValues();
+  testRkl2CommonDecisions();
   testStreaming();
   testTwoMoment();
   testReconstruction();

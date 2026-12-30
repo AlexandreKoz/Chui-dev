@@ -167,6 +167,25 @@ void testAxisRotation() {
   }
 }
 
+// D3 decision 9: cosmic ray pressure stiffens the fast speed like gas pressure
+// of the same gamma P, and widens the HLL fan.
+void testCosmicRayPressureSpeed() {
+  MhdPrimitiveState w = state(1.3, {0.4, -0.2, 0.7}, 0.9, {0.6, -0.5, 0.3});
+  MhdPrimitiveState hotter = w;
+  hotter.pressure_comoving = 0.9 + 2.0 / k_gamma;
+  MhdPrimitiveState with_cr = w;
+  with_cr.cr_gamma_pressure_comoving = 2.0;
+  for (const MhdAxis axis : {MhdAxis::kX, MhdAxis::kY, MhdAxis::kZ}) {
+    const double expected = fastMagnetosonicSpeed(hotter, k_gamma, axis);
+    CHUI_REQUIRE(std::abs(fastMagnetosonicSpeed(with_cr, k_gamma, axis) - expected) <= 1e-14 * expected);
+    CHUI_REQUIRE(expected > fastMagnetosonicSpeed(w, k_gamma, axis));
+  }
+  const auto plain = MhdRiemann::solveHlle(MhdAxis::kX, w, w, 0.6, k_gamma);
+  const auto stiff = MhdRiemann::solveHlle(MhdAxis::kX, with_cr, with_cr, 0.6, k_gamma);
+  CHUI_REQUIRE(plain.valid && stiff.valid);
+  CHUI_REQUIRE(stiff.flux.max_fast_speed > plain.flux.max_fast_speed);
+}
+
 void testScalarLimiters() {
   const auto linear = MhdStepOperator::reconstructPlmMc(0.0, 1.0, 2.0);
   CHUI_REQUIRE(linear.first == 0.5 && linear.second == 1.5);
@@ -231,6 +250,7 @@ int main() {
   testContactResolution();
   testSignedBoundsAndFallback();
   testAxisRotation();
+  testCosmicRayPressureSpeed();
   testScalarLimiters();
   testCharacteristicPpm();
   return 0;

@@ -168,12 +168,15 @@ struct CrRkl2Report {
 // step with a field oblique to the grid can make e negative: such a step is
 // discarded, halved and retried, down to the explicit step. Nothing is clipped.
 // `all_ranks_accept` receives this rank's verdict for each attempt and returns
-// the common one (a collective logical AND); empty means a single rank. Throws,
-// leaving e and the ledger untouched, if e starts negative or even the explicit
-// step is refused.
+// the common one (a collective logical AND); empty means a single rank. With
+// several ranks every one must pass the same `dt_explicit_common`, the minimum
+// of diffusionExplicitTimestep over all their grids (0 = this grid's own), so
+// that all take the same attempts. Throws on every rank, leaving e and the
+// ledger untouched, if e starts negative anywhere or even the explicit step is
+// refused.
 CrRkl2Report diffuseRkl2(const CrGrid& grid, std::vector<double>& e, const CrMediumView& medium,
                          const CrDiffusionModel& model, double dt, double cfl, CrStepLedger& ledger,
-                         const std::function<bool(bool)>& all_ranks_accept = {});
+                         const std::function<bool(bool)>& all_ranks_accept = {}, double dt_explicit_common = 0.0);
 
 // Regularized streaming with gas heating (exactly balanced in the ledger).
 void streamGrey(const CrGrid& grid, std::vector<double>& e, const CrMediumView& medium, double gamma_cr,
