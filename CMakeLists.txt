@@ -2155,6 +2155,7 @@ if(COSMOSIM_ENABLE_TESTS)
     if(COSMOSIM_ENABLE_HDF5)
       include(tests/support/lifecycle_test.cmake)
       chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
+      chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
     endif()
     # A15: one ParticleIDs set across ranks, at snapshot write and at resume.
