@@ -421,6 +421,22 @@ void testDirectedAmrBoundaryRequestPlannerSelectsOnlySharedFaces() {
       fine_deep, deep_requests[0]);
   assert(deep_count == shallow_count);
 
+  // Three levels: a two-cell level-2 source beyond the level-0 target's face
+  // neighbour is thinner than one coarse width. It sends what it has.
+  parallel::AmrPatchPayloadRecord thin = fine_shallow;
+  thin.patch_id = 507U;
+  thin.level = 2U;
+  thin.cell_dim_x = 2U;
+  thin.cell_count = 2U * 64U * 64U;
+  thin.origin_x_comoving = 1.25;  // half a coarse width (0.5) beyond the face
+  thin.extent_x_comoving = 0.25;  // two cells a quarter of the coarse width
+  const auto thin_requests = parallel::planDirectedAmrPatchBoundaryCellRequests(
+      std::span<const parallel::AmrPatchPayloadRecord>(&thin, 1U),
+      std::span<const parallel::AmrPatchPayloadRecord>(&coarse, 1U),
+      parallel::AmrInterfaceTopologyOptions{.ghost_layers = 3U});
+  assert(thin_requests.size() == 1U);
+  assert(thin_requests[0].boundary_face_depths[0] == 2U);
+
   const auto coarse_requests = parallel::planDirectedAmrPatchBoundaryCellRequests(
       std::span<const parallel::AmrPatchPayloadRecord>(&coarse, 1U),
       std::span<const parallel::AmrPatchPayloadRecord>(&fine_shallow, 1U));
