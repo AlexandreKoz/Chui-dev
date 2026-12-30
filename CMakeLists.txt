@@ -1738,6 +1738,9 @@ if(COSMOSIM_ENABLE_TESTS)
   # 205 s and 775 s in a debug build on 4 CPUs).
   set_tests_properties(integration_mhd_composition_tiled_memory_ideal PROPERTIES TIMEOUT 600)
   set_tests_properties(integration_mhd_composition_tiled_memory_nonideal PROPERTIES TIMEOUT 1800)
+  # Owner's decision, 30 December 2026: the two-leaf case (measured 183 s and 192 s
+  # without a limit in a debug build on 4 CPUs).
+  set_tests_properties(integration_mhd_composition_tiled_multi_patch PROPERTIES TIMEOUT 600)
 
   # Pass 20A (R20-01/02/03): agreed composition mode before the first forecast
   # (bridge and production HydroAmrRuntime, fresh and restarted), one-rank
