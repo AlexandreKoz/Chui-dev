@@ -1048,3 +1048,28 @@ that differ.
 A resumed run first renames the run records it would replace (`normalized_config.param.txt`,
 `operational_events.json`, `profile.csv`, `profile.json`) to `<name>.until_step_<N>.<extension>`, so the records of
 the earlier segment are kept. `N` is the step of the checkpoint.
+
+## Adaptive chemistry evidence: records and controller state (order A25)
+
+The adaptive controller's one restart value is `promotion_bias`, in the module sidecar
+`chui_adaptive_chemistry_control_v1` (schema 1, text `key=value` lines). The science snapshot does not carry it.
+The other keys record the last closed interval and are not read back:
+
+| Sidecar key | Meaning |
+| --- | --- |
+| `last_global_shadow_max_relative_species_difference`, `last_global_shadow_ion_disagreement` | largest sampled difference from the reference |
+| `last_global_shadow_samples`, `last_global_shadow_ion_samples` | successful reference solves, over all ranks |
+| `last_global_shadow_distinct_cells`, `last_global_shadow_evaluations` | chosen cells with an attempted solve, and solves |
+| `last_global_shadow_cell_digest` | XOR of the step-0 sample keys of the evaluated cells; equal cells give an equal value on any rank count |
+| `last_bias_update` | `updated`, `held_stage_cap`, `held_reference_failure` or `held_no_samples` |
+
+Each closed interval also writes the event `sources.chemistry_shadow_evidence` to `operational_events.json` with
+`interval_evidence_cells`, `stage_cap_cells`, `chosen_cells`, `distinct_cells`, `evaluations`, `reference_failures`,
+`cap_truncated`, `evidence_decision` and `promotion_bias`. With `numerics.v02_control_mode =
+joint_error_resource_v1` the bias is held in the V02 control state instead of this sidecar.
+
+The chosen cells are not stored: they follow from `(gas_cell_id, step)`, so a resumed run chooses the same cells as a
+run that was never stopped. Each cell's fidelity tag, dwell time and chemistry history are part of the gas composition
+and are restored with it. Order A25 changed the sample key (a MurmurHash3 finalizer after FNV-1a, so that the chosen
+cells change from step to step): a run resumed from a checkpoint written before that change chooses other cells than
+the earlier code would have.
