@@ -1,8 +1,8 @@
 # Leftovers from merged pull requests
 
 Built on 28 December 2026 from the bodies and reviews of every pull request merged into `swarm/integration` up to
-`3bbe39e8` (#256). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
-`B9`, `B10`, `C11`, `C12`, `D9`, `A21`, `A22`, `A23`, `B11`, `B12`, `C13`, `A24`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
+`4a918c89` (#254 to #273). Every item has a named order. A startup refusal counts as a leftover. New orders (`A14` to `A17`,
+`B9`, `B10`, `C11`, `C12`, `D9`, `A21`, `A22`, `A23`, `B11`, `B12`, `C13`, `A24`, `A25`) are described in [plan.md](plan.md#follow-up-orders). Naming an order here does not issue it.
 
 "Data" marks an item that also waits for a table or reference that is not in the repository. "Choice" marks one that
 also waits for the owner's physics choice.
@@ -39,7 +39,7 @@ placement.
 | The equilibrium closure's own data and solver copy are not counted by the governor | #222 review | A14 |
 | `EXP-I04`: radiation exchange tables are not admitted | #210, #217 | A14 |
 | No run refuses at a small limit for the AGN gather buffer, and no one-rank refusal test on several ranks for the donor list or the 21 cm table | #241 | A14 |
-| Composition face records on the non-MHD AMR path and the restart-set marker read at restart load are not admitted | #241 | A14 |
+| The restart-set marker read at restart load is not admitted (#260 is open) | #241 | Closing lane |
 | The generic controller's non-production donor callbacks have no pre-allocation bound | audit C20-02, #224 review | A14 |
 | Time-step row maps (8 B per cell) are outside the governor | #186 review | A14 |
 | Each closing kick reserves 96 B per particle even when no map is built | #195 review | A14 |
@@ -53,7 +53,19 @@ placement.
 | The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 did not change them | #251 | A7 |
 | Shared particle, gas and initial-condition arrays are not admitted before allocation | #259 | A24 |
 | The restart writer reserves nothing | #259 | Closing lane |
-| `chui` cannot resume a run from a checkpoint | #258 review | Closing lane (owner, 29 December) |
+| The loaded checkpoint and the copied state are not admitted until startup ends; the multi-rank `chui --resume` command line is not run end to end | #264 | Closing lane |
+| The startup layout sort scratch (8 B and one bit per cell) is not admitted | #268 | Closing lane |
+| The caller's deferred and outbound flux register lists are not admitted | #269 | Closing lane |
+| The magnetic runtime's own composition face records are not admitted | #270 | Closing lane |
+| AGN injection and engine vectors, variable-size black hole exchanges and the rank box list are not admitted | #271 | Closing lane |
+| No registered multi-rank black hole or AGN run from a parameter file | #271 | Closing lane |
+| Snapshot readback does not load the species sidecar; sightline maps are not compared after retry or across ranks in the lifecycle test; forest, HI and lightcone products are not run; other ray memory is not admitted | #273 | Closing lane |
+| Lifecycle harness: regrid conservation omits magnetic and radiation fields, readback omits HDF5 attributes, no MHD or radiation deck tried, no example of the `phase:rank` refusal (composition: #274 is open) | #261 | Closing lane (placed here by the register) |
+| No committed AMR or recursive run or output readback of the chemistry evidence rule; sidecar keys undocumented in `restart_checkpointing.md` | #254 | A25 (proposed) |
+| The chemistry evidence sample hash repeats the same cells for about ten steps | #254 | A25 (proposed) |
+| No registered test compares a command-line resume with an uninterrupted run | #264 review | Closing lane |
+| Black hole exchange leases add up across rounds and account far more than is live | #271 review | Closing lane |
+| Ray segment admission charges once per ray while up to three lists can be held (found by reading) | #273 review | Closing lane |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
 | Composition transport still gets one child ID for a mixed ISM ghost | #188 | A7 (placed here by the register) |
 | Hot long-step cells still run out of chemistry substeps | #211 | A7 |
