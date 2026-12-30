@@ -134,6 +134,8 @@ class CandidateRegridStage {
 // buffer it is given and returns the length; it sees no state, so it cannot
 // grow governed storage. The transaction builds the named sidecar block from
 // those bytes, after admitting them. A length beyond the buffer is refused.
+// The writer must not allocate: whatever it captures, its only output is the
+// buffer.
 // Local only (no MPI calls).
 class CandidateRegridRecordStage {
  public:

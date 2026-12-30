@@ -512,6 +512,7 @@ void runControllerFaultMatrix(const par::MpiContext& mpi) {
   // Real admission refusals (no injection) on one (the zero-work) rank.
   for (const bool present : {false, true}) {
     runControllerFaultMatrixCase(mpi, "oversized-record", -1, present, ControllerMode::kOversizedRecordOnLastRank);
+    runControllerFaultMatrixCase(mpi, "skewed-controller-lease", -1, present, ControllerMode::kNormal, true);
   }
 }
 
