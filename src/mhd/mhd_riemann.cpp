@@ -17,6 +17,7 @@ struct LocalPrimitive {
   double bn = 0.0;
   double bt1 = 0.0;
   double bt2 = 0.0;
+  double cr_gamma_p = 0.0;  // signal speed only
 };
 
 // Eight-component local conserved vector in the order
@@ -47,6 +48,7 @@ LocalPrimitive toLocal(const MhdPrimitiveState& primitive, MhdAxis axis) noexcep
   local.vt1 = local_velocity[1];
   local.vt2 = local_velocity[2];
   local.p = primitive.pressure_comoving;
+  local.cr_gamma_p = primitive.cr_gamma_pressure_comoving;
   local.bn = local_field[0];
   local.bt1 = local_field[1];
   local.bt2 = local_field[2];
@@ -98,7 +100,7 @@ double fastSpeed(const LocalPrimitive& state, double gamma) noexcept {
   if (!(state.rho > 0.0) || !(gamma > 1.0)) {
     return 0.0;
   }
-  const double sound_squared = gamma * state.p / state.rho;
+  const double sound_squared = (gamma * state.p + state.cr_gamma_p) / state.rho;
   const double alfven_squared =
       (state.bn * state.bn + state.bt1 * state.bt1 + state.bt2 * state.bt2) / state.rho;
   const double alfven_normal_squared = state.bn * state.bn / state.rho;
