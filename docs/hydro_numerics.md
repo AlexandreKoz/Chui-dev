@@ -58,9 +58,9 @@ Stencils are ordered along the face normal `n` (owner -> neighbor = +n;
 
 `+` is the owner side, `-` the neighbor side. `Gamma1` is `gamma` for an ideal
 gas and `rho c^2 / P` only for a cell under the effective ISM closure. An
-ideal cell's stored `c^2` may be floored independently of `P` (pressureless
-cells, and remote AMR ghosts, which carry the cached sound speed), so it is not
-used to derive `Gamma1` (fixed 2026-12-30; it gave `Gamma1 ~ rho`). The defective version applied `-0.5 lambda` to an already
+ideal cell's `c^2` may be floored independently of `P` (the primitive
+conversion floors both at 1e-14 in pressureless gas), so it is not used to
+derive `Gamma1` (fixed 2026-12-30; it gave `Gamma1 ~ rho`). The defective version applied `-0.5 lambda` to an already
 negative derivative (time-reversed advection) and evaluated the pressure
 acceleration with the wrong sign; for the audit ramp `[1,2,3,4]`, `u_n = 1`,
 `lambda = 0.2` the owner face density is now `2.4` (was `2.6`). Face states are

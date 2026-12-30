@@ -206,11 +206,11 @@ void testIdealGasFaceStateIsThermodynamicallyClosed() {
   }
 }
 
-// A pressureless ideal-gas cell can carry a sound speed floored independently of
-// its pressure (the thermodynamic refresh floors c^2 at 1e-14, and a remote AMR
-// ghost takes c^2 from that cache). Gamma1 of an ideal gas is gamma by
-// definition; deriving rho c^2 / P from such a cell gave Gamma1 ~ rho and a
-// face pressure and sound speed that depended on round-off in P.
+// The primitive conversion floors P and c^2 of a pressureless cell at 1e-14,
+// each independently, so such a cell does not satisfy c^2 = gamma P / rho.
+// Gamma1 of an ideal gas is gamma by definition; deriving rho c^2 / P from the
+// floored pair gave Gamma1 ~ rho, which turned round-off in P into a face
+// pressure and sound speed far from the cell's.
 void testIdealGasIgnoresInconsistentCellSoundSpeed() {
   constexpr double rho = 9.0e16;
   auto reconstruction = MusclHancockReconstruction(HydroReconstructionPolicy{
