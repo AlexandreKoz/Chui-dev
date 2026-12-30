@@ -22,7 +22,9 @@ namespace lc = cosmosim::test_support::lifecycle;
 
 namespace {
 
-#ifdef CHUI_LIFECYCLE_SPECIES
+#if defined(CHUI_LIFECYCLE_THREE_LEVEL)
+constexpr const char* k_name = "lifecycle_amr_gas_three_level";
+#elif defined(CHUI_LIFECYCLE_SPECIES)
 // The same case with tracked species, so a gas composition goes through every
 // stage.
 constexpr const char* k_name = "lifecycle_amr_gas_species";
@@ -313,6 +315,27 @@ int main(int argc, char** argv) {
   test_case.ranks.fields["particle.velocity_x"] = {
       .relative = 1.0e-11, .absolute = 1.0e-15,
       .reason = "round-off; one slow dark matter particle differs by 4e-16"};
+#endif
+#ifdef CHUI_LIFECYCLE_THREE_LEVEL
+  // Two refinements, so the run holds three levels on 1, 2 and 4 ranks.
+  for (const auto& [key, value] : std::array<std::array<const char*, 2>, 4>{{
+           {"amr_max_level", "2"},
+           {"amr_regrid_interval_steps", "1"},
+           {"amr_refine_cell_mass_code", "175000.0"},
+           // The default cutoff (6.25 cells) is exactly a distance between
+           // cell centres on the second refined level, so round-off decides
+           // whether such a pair counts.
+           {"treepm_rcut_cells", "6.2"}}}) {
+    test_case.overrides.push_back({"numerics", key, value});
+  }
+  test_case.regrid_step = 1;
+  test_case.min_amr_level = 2;  // fails if only one refinement is built
+  // Owner-approved floor (2026-12-30): components that nearly cancel differ by
+  // summation round-off; 1e-4 is about 1e-14 of the largest cell force.
+  for (const char* axis : {"force.cell_x", "force.cell_y", "force.cell_z"}) {
+    test_case.ranks.fields[axis] = {.relative = 1.0e-11, .absolute = 1.0e-4,
+                                    .reason = "round-off of cell forces that nearly cancel"};
+  }
 #endif
   // Breaking a stage or the case on purpose: each of these must fail.
   if (fault == "break_regrid") {
