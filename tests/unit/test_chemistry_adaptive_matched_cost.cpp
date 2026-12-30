@@ -3,12 +3,15 @@
 // and the cost. It asserts no accuracy bound, because the specification gives
 // none; it only requires that both runs complete, that the adaptive run used
 // both fidelities and that every difference is finite.
+// Arguments: [intervals] [timing passes]. The registered test makes 5 and 1 to
+// stay short; the table in docs/swarm/orders/a25.md is from `20 3`.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "cosmosim/core/simulation_state.hpp"
@@ -25,7 +28,6 @@ using S = physics::ChemicalSpecies;
 
 constexpr std::size_t k_side = 32U;  // densities x temperatures
 constexpr std::size_t k_cells = k_side * k_side;
-constexpr std::size_t k_intervals = 20U;
 constexpr double k_interval_years = 1.0e3;
 
 physics::CompositionLayout layout() {
@@ -74,13 +76,13 @@ struct Result {
   std::uint64_t reduced_cell_intervals = 0U;
 };
 
-Result run(bool adaptive) {
+Result run(bool adaptive, std::size_t intervals) {
   Result result;
   result.state = makeState();
   const physics::ThermochemistryOperator chemistry(config(adaptive), layout());
   const physics::SourceInterval interval{.physical_seconds = k_interval_years * 3.15576e7,
                                          .evaluation_scale_factor = 1.0};
-  for (std::size_t i = 0; i < k_intervals; ++i) {
+  for (std::size_t i = 0; i < intervals; ++i) {
     physics::BaryonicSourceStage stage(chemistry, {});
     core::StageTransaction transaction("test.chemistry_matched_cost", nullptr);
     const auto begin = std::chrono::steady_clock::now();
@@ -109,13 +111,16 @@ void print(const char* name, std::vector<double> difference) {
 
 }  // namespace
 
-int main() {
-  // Alternate the order and keep the fastest of three, against timing noise.
-  Result fixed = run(false);
-  Result adaptive = run(true);
-  for (int repeat = 0; repeat < 2; ++repeat) {
-    fixed.seconds = std::min(fixed.seconds, run(false).seconds);
-    adaptive.seconds = std::min(adaptive.seconds, run(true).seconds);
+int main(int argc, char** argv) {
+  const std::size_t intervals = argc > 1 ? std::strtoul(argv[1], nullptr, 10) : 5U;
+  const int passes = argc > 2 ? std::atoi(argv[2]) : 1;
+  CHUI_REQUIRE(intervals > 0U && passes > 0);
+  // Alternate the order and keep the fastest pass, against timing noise.
+  Result fixed = run(false, intervals);
+  Result adaptive = run(true, intervals);
+  for (int pass = 1; pass < passes; ++pass) {
+    fixed.seconds = std::min(fixed.seconds, run(false, intervals).seconds);
+    adaptive.seconds = std::min(adaptive.seconds, run(true, intervals).seconds);
   }
   std::vector<double> energy, electrons, h2, co;
   const auto species = [](const core::SimulationState& s, S which, std::size_t r) {
@@ -134,10 +139,10 @@ int main() {
     co.push_back(std::abs(species(adaptive.state, S::kCO, r) - species(fixed.state, S::kCO, r)) / carbon);
   }
   CHUI_REQUIRE(adaptive.reduced_cell_intervals > 0U);
-  CHUI_REQUIRE(adaptive.reduced_cell_intervals < k_cells * k_intervals);
-  std::printf("cells %zu, intervals %zu of %.0f yr, reduced cell-intervals %llu of %zu\n", k_cells, k_intervals,
+  CHUI_REQUIRE(adaptive.reduced_cell_intervals < k_cells * intervals);
+  std::printf("cells %zu, intervals %zu of %.0f yr, reduced cell-intervals %llu of %zu\n", k_cells, intervals,
               k_interval_years, static_cast<unsigned long long>(adaptive.reduced_cell_intervals),
-              k_cells * k_intervals);
+              k_cells * intervals);
   print("internal energy, relative", energy);
   print("H+ fraction of hydrogen, absolute", electrons);
   print("H2 fraction of hydrogen, absolute", h2);

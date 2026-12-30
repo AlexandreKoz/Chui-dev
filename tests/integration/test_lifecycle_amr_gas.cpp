@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -370,17 +371,35 @@ int main(int argc, char** argv) {
       .reason = "round-off; one slow dark matter particle differs by 4e-16"};
 #endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
-  // The adaptive deck reaches smaller estimates, where round-off is a larger part
-  // of them: measured 3.4e-5 relative and 1.6e-13 absolute between rank counts.
+  // This deck reaches smaller estimates than the species case, where round-off is
+  // a larger part of them: measured 3.4e-5 relative and 1.6e-13 absolute between
+  // rank counts.
   test_case.ranks.fields["composition.last_error_estimate"] = {
       .relative = 1.0e-6,
       .absolute = 1.0e-12,
       .reason = "a small difference of abundances, which magnifies round-off (measured 1.6e-13 absolute)"};
-  // The controller text is compared as one hash. It states the largest shadow
-  // difference, which is round-off here (3.9e-15 on one rank, 3.7e-15 on two);
-  // requireAdaptiveEvidence checks its decision and cell count on every rank count.
+  // The controller sidecar, line by line. The record otherwise holds its text as
+  // one hash, which the one round-off sized line would break between rank counts.
+  test_case.record_extra = [](const cosmosim::io::RestartReadResult& read, lc::Record& record) {
+    const auto* block = read.state.sidecars.find("chui_adaptive_chemistry_control_v1");
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    // Every rank holds the same text; a record key may come from one rank only.
+    if (block == nullptr || rank != 0) return;
+    std::istringstream lines(std::string(reinterpret_cast<const char*>(block->payload.data()), block->payload.size()));
+    for (std::string line; std::getline(lines, line);) {
+      const auto equals = line.find('=');
+      CHUI_REQUIRE(equals != std::string::npos);
+      // FNV-1a of the printed value, kept to 52 bits so the record holds it exactly.
+      std::uint64_t hash = 1469598103934665603ULL;
+      for (const char c : line.substr(equals + 1U)) hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
+      record[{"chemistry_control." + line.substr(0U, equals), "all"}] = static_cast<double>(hash >> 12U);
+    }
+  };
   test_case.rank_omits.push_back(
-      {"sidecar.chui_adaptive_chemistry_control_v1", "it prints a round-off sized shadow difference"});
+      {"sidecar.chui_adaptive_chemistry_control_v1", "compared line by line as chemistry_control.*"});
+  test_case.rank_omits.push_back({"chemistry_control.last_global_shadow_max_relative_species_difference",
+                                  "a round-off sized difference (3.9e-15, 3.7e-15, 4.0e-15 on 1, 2, 4 ranks)"});
 #endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
   for (const char* key : {"sidecar.chui_adaptive_chemistry_control_v1",

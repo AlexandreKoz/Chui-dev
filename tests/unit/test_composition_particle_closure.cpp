@@ -494,6 +494,19 @@ void testLadderAndDustWeights() {
   const ph::CompositionParticleClosure plain_closure = ph::CompositionParticleClosure::makeFromConfig(no_ladder);
   CHUI_REQUIRE(close(plain_closure.laneWeight(plain.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII)), 0U),
                      1.0 / speciesMass(ChemicalSpecies::kCII), 1.0e-15));
+  // A25: a reduced row keeps the C+ electron only where the lane is C+. With a
+  // carbon ladder the lane is all atomic carbon, and neither row kind counts it.
+  no_ladder.chemistry_adaptive_selection = core::ChemistryAdaptiveSelectionConfig::kLocalV1;
+  physics.chemistry_adaptive_selection = core::ChemistryAdaptiveSelectionConfig::kLocalV1;
+  for (const bool ladder : {false, true}) {
+    const core::PhysicsConfig& selected = ladder ? physics : no_ladder;
+    const ph::CompositionLayout adaptive = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(selected));
+    const auto reduced = ph::CompositionParticleClosure::makeFromConfig(selected);
+    const std::uint32_t lane = adaptive.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII));
+    CHUI_REQUIRE(reduced.rowTagged());
+    CHUI_REQUIRE(ladder ? reduced.laneWeight(lane, 1U) == 0.0
+                        : close(reduced.laneWeight(lane, 1U), 1.0 / speciesMass(ChemicalSpecies::kCII), 1.0e-15));
+  }
 }
 
 // Pass 19 gap G5: the derived mu cache is re-derived from the committed
@@ -587,6 +600,10 @@ void testMixedAdaptiveRowsAgainstCensus() {
   }
   // Rows 0 and 1 hold the same lanes and count the same particles.
   CHUI_REQUIRE(close(expected[0], expected[1], 1.0e-12) && !close(expected[1], expected[2], 1.0e-6));
+  // The tag still matters: the explicit row read as reduced keeps its C+
+  // electrons and counts no CO merger.
+  sidecar.chemistry_model_tag[2] = 1U;
+  CHUI_REQUIRE(close(closure.sample(sidecar, 2).particle_content_code, light[2].particles + n_cplus, 1.0e-12));
   // A tag outside {0, 1} has no weights: refused, never read as "detailed".
   sidecar.chemistry_model_tag[1] = 2U;
   const ph::CompositionParticleSample bad = closure.sample(sidecar, 1);

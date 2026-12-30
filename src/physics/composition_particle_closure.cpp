@@ -120,14 +120,13 @@ CompositionParticleClosure CompositionParticleClosure::make(
     const MetalIonElementSet ions = MetalIonElementSet::fromMask(request.metal_ion_element_mask);
     // C+: the nucleus is counted by the carbon element lane; its electron
     // belongs to the NL97 species unless a carbon ladder owns it. A reduced row
-    // carries no ladder and keeps the electrons of its stored C+.
-    add(closure.m_weight_hybrid, closure.m_electron_hybrid,
-        layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII)), 0.0,
-        static_cast<double>(cii.charge) / cii.mass_amu);
+    // keeps the electrons of its stored C+; with a carbon ladder that lane is
+    // all atomic carbon, so neither row kind counts it.
     if (!ions.contains(MetalIonElement::kC)) {
-      add(closure.m_weight_detailed, closure.m_electron_detailed,
-          layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII)), 0.0,
-          static_cast<double>(cii.charge) / cii.mass_amu);
+      const std::uint32_t lane = layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII));
+      const double electrons = static_cast<double>(cii.charge) / cii.mass_amu;
+      add(closure.m_weight_detailed, closure.m_electron_detailed, lane, 0.0, electrons);
+      add(closure.m_weight_hybrid, closure.m_electron_hybrid, lane, 0.0, electrons);
     }
     // CO: one particle for two nuclei already counted by the element lanes.
     add(closure.m_weight_detailed, closure.m_electron_detailed,

@@ -41,7 +41,8 @@ namespace cosmosim::physics {
 // Hybrid-tagged rows of an adaptive (sparse detailed) layout use the light
 // weights plus the electron of their stored C+ (all gas carbon for a row that
 // was never detailed), exactly like the hybrid solver that owns them. They
-// count no CO merger and no ladder electrons.
+// count no CO merger and no ladder electrons, and with a carbon ladder (where
+// the kCII lane is all atomic carbon) no carbon electron.
 //
 // The ladder electron term is the linear form sum_k k M_k / A_e. The
 // thermochemistry operator evaluates nuclei_e * sum_k k f_k with

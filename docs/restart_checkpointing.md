@@ -1082,5 +1082,5 @@ cells change from step to step): a run resumed from a checkpoint written before 
 the earlier code would have.
 
 Order A25 also changed what a reduced cell counts: it keeps the electrons of its stored C+, in the chemistry and in the
-mean molecular weight. A run with adaptive chemistry resumed from an earlier checkpoint continues with this rule, so it
+mean molecular weight (not with a carbon ion ladder). A run with adaptive chemistry resumed from an earlier checkpoint continues with this rule, so it
 does not reproduce what the earlier code would have computed for its reduced cells.

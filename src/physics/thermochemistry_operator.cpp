@@ -250,10 +250,12 @@ ThermochemistryCellInput ThermochemistryOperator::cellInputForTag(const core::Si
     const double amu = chemicalSpeciesInfo(static_cast<ChemicalSpecies>(s)).mass_amu;
     input.species_cm3[s] = species_mass / mass * input.mass_density_cgs / (amu * k_amu_g);
   }
-  if (m_hybrid_solver != nullptr && chemistry_tag == k_chemistry_tag_hybrid) {
+  if (m_hybrid_solver != nullptr && chemistry_tag == k_chemistry_tag_hybrid &&
+      !m_solver.carbonIonizationOwnedByLadder()) {
     // The reduced network does not evolve C+, but the row still stores it (NL97:
     // carbon singly ionized), so its electrons stay. CompositionParticleClosure
-    // counts the same ones.
+    // counts the same ones. With a carbon ladder the kCII lane is all atomic
+    // carbon, not C+, and a reduced row counts no carbon electrons.
     input.metal_ion_electron_cm3 = input.species_cm3[static_cast<std::size_t>(ChemicalSpecies::kCII)];
   }
   if (m_config.transported_photo_rates != nullptr) {
