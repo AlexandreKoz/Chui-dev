@@ -19,6 +19,7 @@
 #include "cosmosim/cosmic_rays/cosmic_ray_spectral_two_moment.hpp"
 #include "cosmosim/cosmic_rays/cosmic_ray_spectrum.hpp"
 #include "cosmosim/cosmic_rays/cosmic_ray_transport.hpp"
+#include "cosmosim/mhd/mhd_transport.hpp"
 
 namespace cr = cosmosim::cosmic_rays;
 
@@ -123,8 +124,8 @@ void testMonotonicity() {
   std::vector<double> a = e;
   std::vector<double> b = e;
   for (int s = 0; s < 20; ++s) cr::diffuseExplicit(grid, a, m.view(), model, dt, ledger);
-  const std::int32_t stages = cr::diffuseRkl2(grid, b, m.view(), model, 20.0 * dt, 0.4, ledger);
-  CHUI_REQUIRE(stages >= 2);
+  const cr::CrRkl2Report report = cr::diffuseRkl2(grid, b, m.view(), model, 20.0 * dt, 0.4, ledger);
+  CHUI_REQUIRE(report.stages >= 2);
   double diff = 0.0;
   double norm = 0.0;
   for (std::size_t c = 0; c < a.size(); ++c) {
@@ -133,6 +134,72 @@ void testMonotonicity() {
   }
   CHUI_REQUIRE(std::sqrt(diff / norm) < 1.0e-3);
   CHUI_REQUIRE(closeRel(sum(b), sum(a), 1.0e-12));
+}
+
+// A hot cell on an empty background with an oblique field drives one large RKL2
+// super-step negative. The step is then retried in halves; nothing is clipped,
+// energy is conserved, and the accept decision is the one all ranks agree on.
+void testRkl2Positivity() {
+  cr::CrGrid grid;
+  grid.n = {32, 32, 1};
+  grid.dx = {1.0 / 32.0, 1.0 / 32.0, 1.0};
+  Medium m(grid.cells());
+  for (std::size_t c = 0; c < grid.cells(); ++c) {
+    m.bx[c] = std::cos(0.5236);
+    m.by[c] = std::sin(0.5236);
+  }
+  cr::CrDiffusionModel model;
+  model.kappa_parallel = 1.0;
+  const double dt_explicit = cr::diffusionExplicitTimestep(grid, model, 0.4);
+  for (const double background : {0.0, 1.0e-6}) {
+    for (const double ratio : {10.0, 20.0, 100.0, 1000.0}) {
+      std::vector<double> e(grid.cells(), background);
+      e[grid.index(16, 16, 0)] = 1.0;
+      const double total0 = sum(e);
+      cr::CrStepLedger ledger;
+      const cr::CrRkl2Report report =
+          cr::diffuseRkl2(grid, e, m.view(), model, ratio * dt_explicit, 0.4, ledger);
+      std::printf("rkl2 background=%g ratio=%g: super_steps=%d retries=%d stages=%d min=%.3e\n", background, ratio,
+                  report.super_steps, report.retries, report.stages, *std::min_element(e.begin(), e.end()));
+      CHUI_REQUIRE(*std::min_element(e.begin(), e.end()) >= 0.0);
+      CHUI_REQUIRE(closeRel(sum(e), total0, 1.0e-12));
+      CHUI_REQUIRE(std::abs(ledger.cr_energy_change) <= 1.0e-12 * total0 * grid.cellVolume());
+    }
+  }
+  // Another rank refusing the first attempt makes this one retry as well.
+  std::vector<double> smooth(grid.cells(), 1.0);
+  smooth[grid.index(16, 16, 0)] = 1.1;
+  int asked = 0;
+  cr::CrStepLedger ledger;
+  const cr::CrRkl2Report report = cr::diffuseRkl2(grid, smooth, m.view(), model, 20.0 * dt_explicit, 0.4, ledger,
+                                                  [&asked](bool local) { return ++asked > 1 && local; });
+  CHUI_REQUIRE(report.retries == 1 && report.super_steps == 2 && asked == 3);
+}
+
+// D3 decision 1: deck values are proper cgs; code values are comoving.
+void testComovingValues() {
+  const cosmosim::core::UnitSystem units = cosmosim::core::makeUnitSystem("mpc", "msun", "km_s");
+  cosmosim::core::CosmicRayConfig config;
+  config.kappa_parallel_cm2_s = 3.0e28;
+  config.kappa_perpendicular_cm2_s = 3.0e26;
+  config.weak_field_threshold_gauss = 1.0e-9;
+  config.streaming = true;
+  config.streaming_length_cm = 3.0e21;
+  const cosmosim::mhd::MhdPhysicalPropertyModel property{.units = &units, .mean_molecular_weight = 0.6};
+  for (const double a : {1.0, 0.25}) {
+    const cr::CrComovingValues v = cr::crComovingValues(units, config, a);
+    // Back to proper cgs: kappa_c * a^2 * L^2 / T.
+    const double length_cm = units.length_si_per_code * 100.0;
+    const double to_cgs = a * a * length_cm * length_cm / units.timeSiPerCode();
+    CHUI_REQUIRE(closeRel(v.diffusion.kappa_parallel * to_cgs, 3.0e28, 1e-12));
+    CHUI_REQUIRE(closeRel(v.diffusion.kappa_perpendicular * to_cgs, 3.0e26, 1e-12));
+    CHUI_REQUIRE(v.diffusion.kappa_isotropic_weak == v.diffusion.kappa_parallel);
+    CHUI_REQUIRE(closeRel(v.streaming_length * a * length_cm, 3.0e21, 1e-12));
+    // The MHD module reads a comoving field at the threshold as the deck's gauss.
+    CHUI_REQUIRE(closeRel(property.evaluate(1.0, 1.0, v.diffusion.weak_field_threshold, a).b_phys_gauss, 1.0e-9, 1e-12));
+  }
+  config.streaming = false;
+  CHUI_REQUIRE(cr::crComovingValues(units, config, 1.0).streaming_length == 0.0);
 }
 
 // EXT-CR02-T04: streaming heats the gas by exactly what the CR lose (periodic).
@@ -795,6 +862,8 @@ int main() {
   testAdvection();
   testFieldAlignedDiffusion();
   testMonotonicity();
+  testRkl2Positivity();
+  testComovingValues();
   testStreaming();
   testTwoMoment();
   testReconstruction();

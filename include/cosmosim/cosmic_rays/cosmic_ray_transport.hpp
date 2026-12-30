@@ -73,8 +73,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
+
+#include "cosmosim/core/config_extended_physics.hpp"
+#include "cosmosim/core/units.hpp"
 
 namespace cosmosim::cosmic_rays {
 
@@ -103,6 +107,17 @@ struct CrDiffusionModel {
   double weak_field_threshold = 0.0;   // |B| below -> isotropic kappa_isotropic_weak
   double kappa_isotropic_weak = 0.0;
 };
+
+// The grey deck values (proper, cgs) in comoving code units at scale factor a
+// (a = 1 in non-cosmological runs), with x comoving, t cosmic time and the MHD
+// convention B_c = a^2 B_phys: kappa_c = kappa / a^2, |B_c| threshold =
+// a^2 B_phys, l_c = l / a.
+struct CrComovingValues {
+  CrDiffusionModel diffusion;          // weak field: isotropic kappa_parallel
+  double streaming_length = 0.0;       // 0 when streaming is off
+};
+[[nodiscard]] CrComovingValues crComovingValues(const core::UnitSystem& units, const core::CosmicRayConfig& config,
+                                                double scale_factor);
 
 struct CrGasExchange {
   std::vector<double> momentum_x, momentum_y, momentum_z;  // force density x dt (impulse per volume)
@@ -143,9 +158,22 @@ void anisotropicDiffusionRate(const CrGrid& grid, std::span<const double> e, con
 [[nodiscard]] double diffusionExplicitTimestep(const CrGrid& grid, const CrDiffusionModel& model, double cfl);
 void diffuseExplicit(const CrGrid& grid, std::vector<double>& e, const CrMediumView& medium,
                      const CrDiffusionModel& model, double dt, CrStepLedger& ledger);
-// RKL2 super-step of length dt with the minimal stage count for stability.
-std::int32_t diffuseRkl2(const CrGrid& grid, std::vector<double>& e, const CrMediumView& medium,
-                         const CrDiffusionModel& model, double dt, double cfl, CrStepLedger& ledger);
+struct CrRkl2Report {
+  std::int32_t stages = 0;       // operator stages over all attempts, refused ones included
+  std::int32_t super_steps = 0;  // accepted steps that make up dt
+  std::int32_t retries = 0;      // refused attempts
+};
+
+// RKL2 super-steps over dt with the minimal stage count for stability. A large
+// step with a field oblique to the grid can make e negative: such a step is
+// discarded, halved and retried, down to the explicit step. Nothing is clipped.
+// `all_ranks_accept` receives this rank's verdict for each attempt and returns
+// the common one (a collective logical AND); empty means a single rank. Throws,
+// leaving e and the ledger untouched, if e starts negative or even the explicit
+// step is refused.
+CrRkl2Report diffuseRkl2(const CrGrid& grid, std::vector<double>& e, const CrMediumView& medium,
+                         const CrDiffusionModel& model, double dt, double cfl, CrStepLedger& ledger,
+                         const std::function<bool(bool)>& all_ranks_accept = {});
 
 // Regularized streaming with gas heating (exactly balanced in the ledger).
 void streamGrey(const CrGrid& grid, std::vector<double>& e, const CrMediumView& medium, double gamma_cr,

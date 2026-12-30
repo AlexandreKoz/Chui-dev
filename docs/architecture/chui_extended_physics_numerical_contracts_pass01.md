@@ -363,6 +363,12 @@ crossing-beam M1 vs VET comparison, MPI/regrid RT, RT–MHD coupling.
   average; weak field `|B| < threshold` → declared isotropic κ (never an undefined direction). Explicit bound
   `Δt ≤ cfl/(2κ_max Σ Δx⁻²)`; RKL2 super-steps reuse `mhd::makeRkl2Coefficients` (Meyer, Balsara & Aslam
   2014, as already cited in the MHD module). Coefficients are inputs (no universal constants).
+* **RKL2 positivity (D3).** A field oblique to the grid can make a large super-step negative. `diffuseRkl2`
+  discards such a step, halves it and retries, down to the explicit step; nothing is clipped. The accept
+  decision is reduced across ranks by a caller-supplied callback; the report counts stages and retries.
+* **Deck units (D3).** Deck diffusivities (cm^2/s), field threshold (G) and streaming length (cm) are proper.
+  `crComovingValues` returns, with comoving `x`, cosmic `t` and `B_c = a^2 B_phys`: `kappa_c = kappa/a^2`,
+  `|B_c|` threshold `a^2 B_phys`, `l_c = l/a`, in code units.
 * **Streaming (recalled lead: Sharma, Colella & Martin 2010 regularization).**
   `v_st = −v_s b tanh(l_reg b·∇e / e)`, `F_st = (e + P)v_st`; heating `H = v_s tanh(·)(γ−1)b·∇e ≥ 0` removed
   from the CR and added to the gas in the same step (exact balance; no double counting); explicit bound
