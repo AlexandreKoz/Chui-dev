@@ -235,6 +235,7 @@ ThermochemistryOperatorConfig makeThermochemistryOperatorConfig(
       p.chemistry_adaptive_residual_fraction_threshold;
   op.shadow.sample_fraction = p.chemistry_shadow_sample_fraction;
   op.shadow.max_cells = p.chemistry_shadow_max_cells;
+  op.shadow.interval_evidence_cells = p.chemistry_shadow_interval_evidence_cells;
   return op;
 }
 

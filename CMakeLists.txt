@@ -2416,6 +2416,10 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_ism_regime_gate PRIVATE cosmosim_all)
   add_test(NAME unit_ism_regime_gate COMMAND test_unit_ism_regime_gate)
 
+  # A6: interval chemistry evidence settings, restart key and decision rule.
+  add_executable(test_unit_chemistry_evidence_interval tests/unit/test_chemistry_evidence_interval.cpp)
+  target_link_libraries(test_unit_chemistry_evidence_interval PRIVATE cosmosim_all)
+  add_test(NAME unit_chemistry_evidence_interval COMMAND test_unit_chemistry_evidence_interval)
   # C03/C04: order/decomposition-independent chemistry shadow sampling.
   add_executable(test_unit_chemistry_shadow_sampling tests/unit/test_chemistry_shadow_sampling.cpp)
   target_link_libraries(test_unit_chemistry_shadow_sampling PRIVATE cosmosim_all)
