@@ -146,6 +146,22 @@ struct NormalFrame {
   return v[k_vx] * n.nx + v[k_vy] * n.ny + v[k_vz] * n.nz;
 }
 
+// Gamma1 of the cell. An ideal gas has Gamma1 = gamma by definition: its stored
+// sound speed may be floored independently of P (pressureless cells, and remote
+// AMR ghosts that carry the cached value), so rho c^2 / P is not usable there.
+// Only the effective ISM closure defines its own Gamma1 through c^2.
+[[nodiscard]] double gammaOne(
+    const PrimitiveVector& center,
+    double rho,
+    double pressure,
+    bool uses_effective_ism,
+    double gamma) {
+  if (uses_effective_ism && center[k_signal_speed_squared] > 0.0) {
+    return std::max(rho * center[k_signal_speed_squared] / pressure, 1.0);
+  }
+  return gamma;
+}
+
 // Forward primitive time derivative times (lambda/2), evaluated at the cell
 // centre W_c with the along-normal slope dW (see header for the equations).
 [[nodiscard]] PrimitiveVector hancockHalfStepIncrement(
@@ -153,14 +169,13 @@ struct NormalFrame {
     const PrimitiveVector& slope,
     const NormalFrame& n,
     double half_lambda,
-    double fallback_gamma) {
+    bool uses_effective_ism,
+    double gamma) {
   const double rho = std::max(center[k_rho], k_small);
   const double pressure = std::max(center[k_pressure], k_small);
   const double u_n = dotNormal(center, n);
   const double du_n = dotNormal(slope, n);
-  const double gamma1 = center[k_signal_speed_squared] > 0.0
-      ? std::max(rho * center[k_signal_speed_squared] / pressure, 1.0)
-      : fallback_gamma;
+  const double gamma1 = gammaOne(center, rho, pressure, uses_effective_ism, gamma);
   const double inv_rho = 1.0 / rho;
 
   PrimitiveVector d{};
@@ -189,9 +204,7 @@ void closeFaceThermodynamics(
     double gamma) {
   const double rho_c = std::max(center[k_rho], k_small);
   const double p_c = std::max(center[k_pressure], k_small);
-  const double gamma1 = center[k_signal_speed_squared] > 0.0
-      ? std::max(rho_c * center[k_signal_speed_squared] / p_c, 1.0)
-      : gamma;
+  const double gamma1 = gammaOne(center, rho_c, p_c, uses_effective_ism, gamma);
   if (face[k_rho] > 0.0 && face[k_pressure] > 0.0) {
     face[k_signal_speed_squared] = gamma1 * face[k_pressure] / face[k_rho];
     if (!uses_effective_ism) {
@@ -220,7 +233,8 @@ struct SideReconstruction {
   if (predict && half_lambda > 0.0) {
     PrimitiveVector predicted = side.face_spatial;
     const PrimitiveVector d =
-        hancockHalfStepIncrement(side.center, side.slope, n, half_lambda, policy.adiabatic_index);
+        hancockHalfStepIncrement(
+        side.center, side.slope, n, half_lambda, side.uses_effective_ism, policy.adiabatic_index);
     for (std::size_t c = 0; c < k_component_count; ++c) {
       predicted[c] += d[c];
     }

@@ -177,8 +177,9 @@ class PiecewiseConstantReconstruction final : public HydroReconstruction {
 //   D e     = -(u_n Delta e + (P/rho) Delta u_n)
 //   D Z     = -u_n Delta Z
 // evaluated at the cell centre W_i (standard Hancock, Toro 2009 sect. 14.4).
-// Gamma1 = rho c^2 / P is the local effective adiabatic exponent supplied by
-// the thermodynamic closure (ideal gas: gamma). The signal speed is rebuilt
+// Gamma1 is gamma for an ideal gas. Only a cell under the effective closure
+// takes Gamma1 = rho c^2 / P; an ideal cell's stored c^2 may be floored
+// independently of P and is not used. The signal speed is rebuilt
 // as c^2 = Gamma1 P / rho at the predicted state and ideal-gas states keep
 // e = P/((gamma-1) rho). For the audit ramp [1,2,3,4], u_n=+1, lambda=0.2,
 // the owner face value is 2.5 - 0.1 = 2.4 (the defective version gave 2.6).
