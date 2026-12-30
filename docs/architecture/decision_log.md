@@ -1734,3 +1734,10 @@ them. Before, a callback received the candidate state and could allocate any pay
 The one production record (V02) is unchanged byte for byte. The test case in which a callback grew the module registry
 cannot be written any more and was removed (owner's approval, 30 December); the oversized-record refusal remains.
 No public interface, schema, configuration or result change.
+
+## 2026-12-30 — The source interval count is part of restart state (RBA-K08, RBA-K10)
+
+A resumed run restarted the source interval count at zero while the black hole records kept "committed up to interval
+N" cursors, so AGN feedback and emission were skipped as already done. New non-particle-indexed module sidecar
+`chui_source_interval_v1` (schema 1); older checkpoints continue past the newest stored cursor. Migration: none for
+users. Restart contents gain one 8-byte record for runs with black holes or bridge radiation.

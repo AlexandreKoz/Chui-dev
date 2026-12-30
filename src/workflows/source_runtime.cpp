@@ -1,5 +1,6 @@
 #include "cosmosim/workflows/source_runtime.hpp"
 #include "cosmosim/core/build_config.hpp"
+#include "cosmosim/physics/black_hole/bh_engine_state.hpp"
 #include "cosmosim/physics/black_hole/bh_lifecycle.hpp"
 
 #include <algorithm>
@@ -3062,7 +3063,13 @@ class SourceRuntimeImpl final : public SourceRuntime {
     if (m_source_interval.sequence == std::numeric_limits<std::uint64_t>::max()) {
       throw std::overflow_error("source interval sequence overflow");
     }
-    const std::uint64_t sequence = m_source_interval.sequence + 1U;
+    // The BH/AGN/radiation bridge stores "committed up to interval N" cursors
+    // that outlive the process, so its interval numbering must too.
+    const std::uint64_t previous = m_rt_bh_agn != nullptr && m_source_interval.sequence == 0U
+        ? restoredSourceIntervalSequence(context.state)
+        : m_source_interval.sequence;
+    const std::uint64_t sequence = previous + 1U;
+    if (m_rt_bh_agn != nullptr) storeSourceIntervalSequence(context.state, sequence);
     m_source_interval = SourceIntervalAccumulator{};
     resetInterfaceFaceLedger();
     m_source_interval.open = true;
@@ -3070,6 +3077,42 @@ class SourceRuntimeImpl final : public SourceRuntime {
     m_source_interval.step_index = context.integrator_state.step_index;
     m_source_interval.recursive_levels = !plan.global_smooth_thermochemistry;
     chooseShadowEvidenceSample(context);
+  }
+
+  static constexpr const char* k_source_interval_module = "chui_source_interval_v1";
+
+  // Intervals opened before this process. A checkpoint written before the
+  // record existed has only the cursors, so numbering continues past the
+  // newest one. Collective.
+  [[nodiscard]] std::uint64_t restoredSourceIntervalSequence(const core::SimulationState& state) const {
+    std::uint64_t stored = 0U;
+    if (const core::ModuleSidecarBlock* block = state.sidecars.find(k_source_interval_module); block != nullptr) {
+      if (block->particle_indexed || block->schema_version != 1U || block->payload.size() != sizeof(stored)) {
+        throw std::runtime_error("chui_source_interval_v1 has an incompatible schema/size (never reinterpreted)");
+      }
+      std::memcpy(&stored, block->payload.data(), sizeof(stored));
+    } else {
+      const physics::BlackHoleEngineStore store(state);
+      for (std::size_t b = 0; b < state.black_holes.size(); ++b) {
+        const std::uint64_t id = state.particle_sidecar.particle_id[state.black_holes.particle_index[b]];
+        if (!store.has(id)) continue;
+        const physics::BlackHoleEngineRecord record = store.get(id);
+        for (const std::uint64_t cursor : {record.radiation_emission_cursor, record.mechanical_event_cursor}) {
+          std::uint64_t last = 0U;
+          if (physics::bhEventCursorInterval(cursor, last)) stored = std::max(stored, last);
+        }
+      }
+    }
+    return m_mpi_context.allreduceMaxUint64(stored);
+  }
+
+  static void storeSourceIntervalSequence(core::SimulationState& state, std::uint64_t sequence) {
+    core::ModuleSidecarBlock block;
+    block.module_name = k_source_interval_module;
+    block.schema_version = 1U;
+    block.payload.resize(sizeof(sequence));
+    std::memcpy(block.payload.data(), &sequence, sizeof(sequence));
+    state.sidecars.upsert(std::move(block));
   }
 
   [[nodiscard]] std::uint64_t shadowEvidenceBudget() const noexcept {
