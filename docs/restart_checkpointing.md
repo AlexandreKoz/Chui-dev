@@ -1055,3 +1055,6 @@ When `RestartWritePolicy::memory_governor` is set, `writeRestartCheckpointHdf5` 
 (`io.restart_write`: scheduler exports, gas identity and flux-register lanes, validation sets, patch tables) before
 building them, and throws `core::MemoryAdmissionError` without creating a file when they do not fit. The workflow
 passes its own governor. The file schema is unchanged.
+
+The reader's `restart.readback.candidate` reservation, taken from the file's dimensions before anything is allocated,
+now covers the measured read (particles, gas identity and scheduler rows, plus 256 KiB of fixed buffers).

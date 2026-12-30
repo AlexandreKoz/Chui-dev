@@ -191,5 +191,21 @@ int main() {
   }
   CHUI_REQUIRE(refused);
   CHUI_REQUIRE(!std::filesystem::exists(output / "refused.hdf5"));
+
+  // The read that --resume performs reserves at least what it allocates.
+  cosmosim::core::MemoryGovernor reader_governor;
+  const std::int64_t read_before = g_live.load();
+  g_peak = read_before;
+  {
+    const auto again = cosmosim::io::readRestartCheckpointHdf5(
+        report.restart_path, cosmosim::io::RestartReadPolicy{.memory_governor = &reader_governor});
+    CHUI_REQUIRE(!again.state.cells.center_x_comoving.empty());
+  }
+  const std::int64_t read_used = g_peak.load() - read_before;
+  const std::uint64_t read_reserved = reader_governor.snapshot().peak_accounted_bytes;
+  std::printf("restart read: used=%lld reserved=%llu\n", static_cast<long long>(read_used),
+      static_cast<unsigned long long>(read_reserved));
+  std::fflush(stdout);
+  CHUI_REQUIRE(read_used <= static_cast<std::int64_t>(read_reserved));
   return 0;
 }

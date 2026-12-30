@@ -4599,11 +4599,16 @@ std::uint64_t restartReadCandidateStagingBytes(
   constexpr std::uint64_t k_particle_bytes =
       7U * sizeof(double) + sizeof(std::uint8_t) + 2U * sizeof(std::uint64_t) +
       2U * sizeof(std::uint32_t) + 3U * sizeof(double) +
-      sizeof(std::uint64_t) + 3U * sizeof(double) + 7U * sizeof(double);
+      sizeof(std::uint64_t) + 3U * sizeof(double) + 7U * sizeof(double) +
+      // Scheduler lanes and identity checks built while reading.
+      16U;
   // Cells: 4x f64 + u8 + u32 + gas sidecar (2x u64 + 9x f64).
   constexpr std::uint64_t k_cell_bytes =
       4U * sizeof(double) + sizeof(std::uint8_t) + sizeof(std::uint32_t) +
-      2U * sizeof(std::uint64_t) + 9U * sizeof(double);
+      2U * sizeof(std::uint64_t) + 9U * sizeof(double) +
+      // Gas identity records and their lookup maps, the gas-cell scheduler and
+      // the remaining gas lanes, measured about 285 bytes per cell in all.
+      192U;
   // Patches: coarse patch SoA estimate.
   constexpr std::uint64_t k_patch_bytes =
       3U * sizeof(std::uint64_t) + sizeof(std::int32_t) + 3U * sizeof(std::uint32_t) +
@@ -4625,6 +4630,10 @@ std::uint64_t restartReadCandidateStagingBytes(
       total,
       mul(dimensions.temporal_cell_count, k_temporal_bytes, "restart temporal candidate"),
       "restart candidate temporal history");
+  if (total != 0U) {
+    // Configuration text, provenance and other size-independent buffers.
+    total = core::checkedMemoryBytesAdd(total, 256U * 1024U, "restart candidate fixed buffers");
+  }
   return total;
 }
 
