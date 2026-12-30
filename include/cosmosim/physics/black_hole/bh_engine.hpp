@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/config_rt_bh_agn.hpp"
 #include "cosmosim/physics/black_hole/bh_budget.hpp"
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
@@ -99,6 +100,9 @@ struct BhIntervalContext {
   std::uint64_t interval_index = 0U;
   BhOwnedLeafView leaves{};
   core::HierarchicalTimeBinScheduler* particle_scheduler = nullptr;  // merger removal remap (may be null in tests)
+  // With a governor, the per-black-hole working lists and the friction particle
+  // samples are reserved before they are built; a refusal rejects on every rank.
+  core::MemoryGovernor* memory_governor = nullptr;
 };
 
 struct BhEngineIntervalReport {
