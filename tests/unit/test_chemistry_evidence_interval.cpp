@@ -1,9 +1,13 @@
 // Order A6 (BAR-B06): the parts of the interval evidence rule that need no
 // run: the two settings, restart compatibility of the new key, the learn/hold
 // decision and the operator's use of a chosen sample.
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
+#include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cosmosim/core/config.hpp"
@@ -11,6 +15,7 @@
 #include "cosmosim/core/provenance.hpp"
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/physics/thermochemistry_operator.hpp"
+#include "../support/chemistry_sample_key.hpp"
 #include "../support/test_require.hpp"
 
 namespace {
@@ -65,9 +70,36 @@ void testDecision() {
   CHUI_REQUIRE(p::chemistryEvidenceDecisionName(D::kHeldReferenceFailure) == "held_reference_failure");
 }
 
+// The `count` cells with the lowest keys in `step`, as the runtime chooses them.
+std::vector<std::uint64_t> lowestKeyIds(std::uint64_t step, std::size_t count) {
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> keys;
+  for (std::uint64_t id = 1U; id <= 1000U; ++id) keys.emplace_back(p::chemistryShadowSampleKey(id, step), id);
+  std::sort(keys.begin(), keys.end());
+  std::vector<std::uint64_t> ids;
+  for (std::size_t i = 0; i < count; ++i) ids.push_back(keys[i].second);
+  std::sort(ids.begin(), ids.end());
+  return ids;
+}
+
+// A25 item 6: the step must change which cells are chosen. Out of 1000 cells,
+// two independent choices of 100 share 10 on average.
+void testSampleChangesWithStep() {
+  for (std::uint64_t step = 0U; step < 40U; ++step) {
+    const auto now = lowestKeyIds(step, 100U);
+    const auto next = lowestKeyIds(step + 1U, 100U);
+    std::vector<std::uint64_t> common;
+    std::set_intersection(now.begin(), now.end(), next.begin(), next.end(), std::back_inserter(common));
+    if (common.size() >= 30U) {
+      std::fprintf(stderr, "steps %llu and %llu share %zu of 100 chosen cells\n",
+                   static_cast<unsigned long long>(step), static_cast<unsigned long long>(step + 1U), common.size());
+    }
+    CHUI_REQUIRE(common.size() < 30U);
+  }
+}
+
 void testSampleKey() {
-  // The key text is unchanged: hash("<id>:<step>").
-  CHUI_REQUIRE(p::chemistryShadowSampleKey(9000U, 11U) == co::fnv1a64("9000:11"));
+  // The key is a hash of "<id>:<step>": FNV-1a, then the MurmurHash3 finalizer.
+  CHUI_REQUIRE(p::chemistryShadowSampleKey(9000U, 11U) == cosmosim::test_support::chemistrySampleKey("9000:11"));
   CHUI_REQUIRE(p::chemistryShadowSampleQualifies(0U, 0.5));
   CHUI_REQUIRE(!p::chemistryShadowSampleQualifies(~std::uint64_t{0}, 0.5));
   CHUI_REQUIRE(!p::chemistryShadowSampleQualifies(0U, 0.0));
@@ -80,5 +112,6 @@ int main() {
   testRestartWithoutEvidenceKey();
   testDecision();
   testSampleKey();
+  testSampleChangesWithStep();
   return 0;
 }
