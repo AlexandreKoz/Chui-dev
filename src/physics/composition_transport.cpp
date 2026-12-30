@@ -199,6 +199,28 @@ std::uint64_t CompositionFluxAccumulator::ownedCapacityBytes() const noexcept {
 
 void CompositionFluxAccumulator::releaseRecordStorage() noexcept {
   std::vector<Record>().swap(m_records);
+  m_record_reservation = core::MemoryReservation{};
+}
+
+void CompositionFluxAccumulator::reserveFaceRecords(std::size_t maximum_new_records,
+                                                    core::MemoryGovernor* governor) {
+  const std::size_t capacity =
+      core::checkedSizeAdd(m_records.size(), maximum_new_records, "composition face records");
+  if (capacity <= m_records.capacity()) {
+    return;
+  }
+  // The old buffer stays covered by the old reservation while the new one is
+  // allocated; the assignment releases the old bytes afterwards.
+  core::MemoryReservation reservation;
+  if (governor != nullptr) {
+    reservation = governor->reserve(
+        core::MemoryClass::kScratchArena,
+        core::checkedSizeMultiply(capacity, sizeof(Record), "composition face record bytes"),
+        "hydro.composition.face_records");
+    reservation.commit();
+  }
+  m_records.reserve(capacity);
+  m_record_reservation = std::move(reservation);
 }
 
 void CompositionFluxAccumulator::releaseRemoteStorage() noexcept {
