@@ -371,8 +371,14 @@ crossing-beam M1 vs VET comparison, MPI/regrid RT, RT–MHD coupling.
   `|B_c|` threshold `a^2 B_phys`, `l_c = l/a`, in code units.
 * **CR pressure in the MHD signal speed (D3).** `MhdPrimitiveState::cr_gamma_pressure_comoving` = `gamma_cr P_cr`
   adds to `gamma p` in the fast speed, so it widens the HLL-family bounds and shortens the stable step. It enters
-  no flux and no energy; the momentum and work exchange stays the split CR01 step. The level stepper does not fill
-  it yet.
+  no flux and no energy; the momentum and work exchange stays the split CR01 step. The level stepper fills
+  it from the cell values on each face state.
+* **CR energy in the MHD level stepper (D3).** `MhdLevelStepperConfig::cosmic_ray_lane` requires the lane on every
+  bound gas state on every rank. `e_c = a^3 e_phys` is advected with the CR01 donor-cell flux, refluxed at
+  coarse-fine faces, restricted by the mean of eight cells and prolonged with a minmod slope (the AMR patch
+  transfers of `MhdAmrSynchronizer` use the mean and a constant). Expansion: `de_c/dt = -H e_c`. A refused step
+  restores it and a negative value refuses the step. Not yet coupled: `-P div u`, the gas force, diffusion,
+  streaming, sources, restart and output, and no deck can switch it on.
 * **Streaming (recalled lead: Sharma, Colella & Martin 2010 regularization).**
   `v_st = −v_s b tanh(l_reg b·∇e / e)`, `F_st = (e + P)v_st`; heating `H = v_s tanh(·)(γ−1)b·∇e ≥ 0` removed
   from the CR and added to the gas in the same step (exact balance; no double counting); explicit bound

@@ -16,12 +16,14 @@
 //    publication; asymmetric controller snapshot headroom.
 //  * pass 18C1: controller-stage fault matrix (5 phases x {rank 0, last rank}
 //    x {controller absent, present}) with reachability, exact old-state and
-//    canonical-retry checks; real refusals (oversized record, unadmitted
-//    registry growth in the callback, skewed controller lease); magnetized
+//    canonical-retry checks; real refusals (oversized record,
+//    skewed controller lease); magnetized
 //    controller and registry-prepare faults (HDF5 builds).
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <span>
 #include <cstdlib>
 #include <cstdint>
 #include <exception>
@@ -177,6 +179,14 @@ void runAdmissionRefusal(const par::MpiContext& mpi) {
 // peers have already published when the rejection is agreed.
 constexpr const char* k_controller = "pass09_test_controller";
 
+// The record a controller stage writes: `bytes` of `fill`.
+auto controllerRecord(std::size_t bytes, std::byte fill) {
+  return [bytes, fill](std::span<char> out) {
+    std::memset(out.data(), std::to_integer<int>(fill), std::min(bytes, out.size()));
+    return bytes;
+  };
+}
+
 core::ModuleSidecarBlock controllerBlock(std::size_t bytes, std::byte fill) {
   core::ModuleSidecarBlock block{};
   block.module_name = k_controller;
@@ -276,11 +286,9 @@ void runCandidateRegridCase(const par::MpiContext& mpi) {
     if (rank == 0 && !candidate.cells.mass_code.empty()) candidate.cells.mass_code[0] += 1.0;
     if (!sameCells(state, initial)) throw std::runtime_error("authority was mutated during candidate apply");
   };
-  const auto controller = [&](core::SimulationState& candidate) {
-    candidate.sidecars.upsert(controllerBlock(128U, std::byte{0x42}));
-  };
+  const auto controller = controllerRecord(128U, std::byte{0x42});
   const std::array stages{wi::CandidateRegridStage("candidate apply", application)};
-  const wi::CandidateRegridStage controller_stage("candidate controller", controller);
+  const wi::CandidateRegridRecordStage controller_stage(1U, controller);
   const std::string fault = "regrid_final_accounting:" + std::to_string(mpi.worldSize() - 1);
   setenv("COSMOSIM_MPI_TEST_FAULT", fault.c_str(), 1);
   bool refused = false;
@@ -324,11 +332,9 @@ void runControllerInsertionGrowthCase(const par::MpiContext& mpi) {
   const auto application = [&](core::SimulationState& candidate) {
     if (!candidate.cells.mass_code.empty()) candidate.cells.mass_code[0] += 2.0;
   };
-  const auto controller = [&](core::SimulationState& candidate) {
-    candidate.sidecars.upsert(controllerBlock(96U, std::byte{0x17}));
-  };
+  const auto controller = controllerRecord(96U, std::byte{0x17});
   const std::array stages{wi::CandidateRegridStage("insertion apply", application)};
-  const wi::CandidateRegridStage controller_stage("insertion controller", controller);
+  const wi::CandidateRegridRecordStage controller_stage(1U, controller);
   const std::string fault = "regrid_final_accounting:" + std::to_string(std::max(1, mpi.worldSize()) - 1);
   setenv("COSMOSIM_MPI_TEST_FAULT", fault.c_str(), 1);
   bool refused = false;
@@ -393,7 +399,7 @@ bool sameImage(const RegridImage& a, const RegridImage& b, bool compare_generati
          a.modules == b.modules;
 }
 
-enum class ControllerMode { kNormal, kOversizedRecordOnLastRank, kExtraModulesOnLastRank };
+enum class ControllerMode { kNormal, kOversizedRecordOnLastRank };
 
 void runControllerFaultMatrixCase(const par::MpiContext& mpi, const std::string& phase, int fault_rank,
                                   bool controller_present, ControllerMode mode = ControllerMode::kNormal,
@@ -408,26 +414,16 @@ void runControllerFaultMatrixCase(const par::MpiContext& mpi, const std::string&
   const auto application = [&](core::SimulationState& candidate) {
     if (!candidate.cells.mass_code.empty()) candidate.cells.mass_code[0] += 3.0;
   };
-  const auto normal_controller = [&](core::SimulationState& candidate) {
-    candidate.sidecars.upsert(controllerBlock(200U, std::byte{0x6b}));
-  };
-  const auto faulty_controller = [&](core::SimulationState& candidate) {
+  const auto normal_controller = controllerRecord(200U, std::byte{0x6b});
+  const auto faulty_controller = [&](std::span<char> out) {
     if (rank == size - 1 && mode == ControllerMode::kOversizedRecordOnLastRank) {
-      candidate.sidecars.upsert(controllerBlock(32U * 1024U, std::byte{0x6c}));
-      return;
+      return controllerRecord(32U * 1024U, std::byte{0x6c})(out);
     }
-    if (rank == size - 1 && mode == ControllerMode::kExtraModulesOnLastRank) {
-      for (int extra = 0; extra < 64; ++extra) {
-        core::ModuleSidecarBlock block{};
-        block.module_name = "pass18c1_unadmitted_module_with_a_long_heap_allocated_name_" + std::to_string(extra);
-        candidate.sidecars.upsert(std::move(block));
-      }
-    }
-    normal_controller(candidate);
+    return normal_controller(out);
   };
   const std::array stages{wi::CandidateRegridStage("matrix apply", application)};
-  const wi::CandidateRegridStage canonical_controller("matrix controller", normal_controller);
-  const wi::CandidateRegridStage fault_controller("matrix controller", faulty_controller);
+  const wi::CandidateRegridRecordStage canonical_controller(1U, normal_controller);
+  const wi::CandidateRegridRecordStage fault_controller(1U, faulty_controller);
 
   // Fault-free canonical result of the same transaction.
   auto canonical_state = prepare_state();
@@ -516,8 +512,6 @@ void runControllerFaultMatrix(const par::MpiContext& mpi) {
   // Real admission refusals (no injection) on one (the zero-work) rank.
   for (const bool present : {false, true}) {
     runControllerFaultMatrixCase(mpi, "oversized-record", -1, present, ControllerMode::kOversizedRecordOnLastRank);
-    runControllerFaultMatrixCase(mpi, "unadmitted-registry-growth", -1, present,
-                                 ControllerMode::kExtraModulesOnLastRank);
     runControllerFaultMatrixCase(mpi, "skewed-controller-lease", -1, present, ControllerMode::kNormal, true);
   }
 }
@@ -632,10 +626,8 @@ void runMagnetizedRegridCase(const par::MpiContext& mpi) {
       bridge->acceptMagnetizedRegrid(candidate, domain);
       wi::validateMagnetizedTopologyConservation(state, candidate, mpi, 1.0, 1.0e-9);
     };
-    const auto no_controller = [](core::SimulationState&) {};
-    const auto controller = [](core::SimulationState& candidate) {
-      candidate.sidecars.upsert(controllerBlock(72U, std::byte{0x3c}));
-    };
+    const auto no_controller = controllerRecord(0U, std::byte{0});
+    const auto controller = controllerRecord(72U, std::byte{0x3c});
     const std::array stages{wi::CandidateRegridStage("fixture constrained apply", apply),
                             wi::CandidateRegridStage("fixture shared faces and conservation", validate)};
     const auto previous = bridge->checkpointRegridBinding();
@@ -644,10 +636,10 @@ void runMagnetizedRegridCase(const par::MpiContext& mpi) {
     try {
       if (with_controller) {
         wi::runCandidateRegridTransaction(state, mpi, &governor, true, stages,
-            wi::CandidateRegridStage("fixture controller", controller), k_controller);
+            wi::CandidateRegridRecordStage(1U, controller), k_controller);
       } else {
         wi::runCandidateRegridTransaction(state, mpi, &governor, true, stages,
-            wi::CandidateRegridStage("unused controller", no_controller), {});
+            wi::CandidateRegridRecordStage(1U, no_controller), {});
       }
     } catch (const std::exception& e) {
       if (fault == nullptr) std::cerr << "[rank " << rank << "] " << e.what() << '\n';

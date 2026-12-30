@@ -208,6 +208,12 @@ struct MhdLevelStepperConfig {
   // for temperature-dependent coefficients with an active composition;
   // false keeps the pre-pass-19 layout and memory exactly.
   bool particle_closure_lane = false;
+  // Grey cosmic ray energy: every bound gas state must then carry the lane
+  // (and must not otherwise), with the same setting on every rank. It is
+  // advected with the gas (donor cell) and dilutes with expansion; it takes no
+  // work from and gives no force to the gas here. false keeps the layout and
+  // memory exactly.
+  bool cosmic_ray_lane = false;
   // MHD-21A: allow admitMemory() to run the kernels tile by tile when the
   // whole-patch plan does not fit the MP02 per-cell cap or the governor. The
   // level-resident images, halo exchange, stage barriers, owners and rollback
@@ -807,6 +813,7 @@ class MhdLevelStepper {
   template <class Fn>
   void forEachLocalPatchBatched(Fn&& fn);
   void prepareSlot(std::size_t patch, BatchSlot& slot, double scale_factor);
+  [[nodiscard]] double prolongedCosmicRay(const ProlongCell& recipe, const BatchSlot& slot) const noexcept;
   void fillExternalGhosts(std::size_t patch, BatchSlot& slot, double scale_factor);
   template <class Fn>
   void forEachBatched(std::size_t count, Fn&& fn);
@@ -943,7 +950,10 @@ class MhdLevelStepper {
   bool m_track_mass_integrals = false;     // pass 05: composition producer
   // Pass 19: values per halo cell (9 primitives, + x = P / M_c with the
   // particle-closure lane). Fixed at construction.
-  std::size_t m_cell_values = 9U;
+  std::size_t m_cell_values = 9U;  // 9 gas, then closure, then cosmic rays
+  [[nodiscard]] std::size_t crValueOffset() const noexcept {
+    return m_config.particle_closure_lane ? 10U : 9U;
+  }
   // options.particle_closure_inverse_mu of the current advance/forecast.
   std::function<double(std::size_t, std::size_t, double, double, double)> m_closure_inverse_mu{};
   void refreshStateDependentClosure(double scale_factor);

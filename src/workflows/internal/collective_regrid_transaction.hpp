@@ -130,12 +130,38 @@ class CandidateRegridStage {
   void (*m_call)(const void*, core::SimulationState&);
 };
 
+// Borrowed controller stage (C20-02). It writes ONE record into the fixed
+// buffer it is given and returns the length; it sees no state, so it cannot
+// grow governed storage. The transaction builds the named sidecar block from
+// those bytes, after admitting them. A length beyond the buffer is refused.
+// The writer must not allocate: whatever it captures, its only output is the
+// buffer.
+// Local only (no MPI calls).
+class CandidateRegridRecordStage {
+ public:
+  static constexpr std::size_t k_capacity_bytes = 8U * 1024U;
+
+  template<class Writer>
+  CandidateRegridRecordStage(std::uint32_t schema_version, const Writer& writer) noexcept
+      : m_schema_version(schema_version), m_writer(std::addressof(writer)),
+        m_call([](const void* object, std::span<char> out) -> std::size_t {
+          return (*static_cast<const Writer*>(object))(out);
+        }) {}
+  [[nodiscard]] std::uint32_t schemaVersion() const noexcept { return m_schema_version; }
+  [[nodiscard]] std::size_t operator()(std::span<char> out) const { return m_call(m_writer, out); }
+
+ private:
+  std::uint32_t m_schema_version;
+  const void* m_writer;
+  std::size_t (*m_call)(const void*, std::span<char>);
+};
+
 // Global topology work has a private copy of the affected lanes on EVERY
 // rank. Controller-only work prepares only its named block.
 void runCandidateRegridTransaction(
     core::SimulationState& state, const parallel::MpiContext& mpi,
     core::MemoryGovernor* governor, bool topology_work,
     std::span<const CandidateRegridStage> stages,
-    const CandidateRegridStage& controller, std::string_view controller_name);
+    const CandidateRegridRecordStage& controller, std::string_view controller_name);
 
 }  // namespace cosmosim::workflows::internal

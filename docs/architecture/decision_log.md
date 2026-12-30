@@ -1726,9 +1726,11 @@ refusal rejects on every rank before anything is published. Not covered: the eng
 exchange buffers and the merger lists. Migration: null (the default) keeps the old behaviour. No schema, configuration
 or result change.
 
-## 2026-12-30 — The AGN refinement queue is admitted before it is built or decoded (RBA-K10)
+## 2026-12-30 — The regrid controller stage writes a fixed-size record and sees no state (MHD-C20-02)
 
-New `physics::agnRefinementQueuePayload(state)` returns the validated raw queue bytes without allocating; the regrid
-planner uses it, so its decode now happens only under `hydro.amr_regrid.agn_refinement`. The injector reserves
-`bh.agn_injection.refinement_queue` for the queue block. Migration: none, `loadAgnRefinementQueue` is unchanged. No
-schema, configuration or result change.
+The internal `runCandidateRegridTransaction` controller is now a `CandidateRegridRecordStage`: it writes into a fixed
+8 KiB buffer and returns the length, and the transaction builds the sidecar block from those bytes after admitting
+them. Before, a callback received the candidate state and could allocate any payload, which was checked only afterwards.
+The one production record (V02) is unchanged byte for byte. The test case in which a callback grew the module registry
+cannot be written any more and was removed (owner's approval, 30 December); the oversized-record refusal remains.
+No public interface, schema, configuration or result change.
