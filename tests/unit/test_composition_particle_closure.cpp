@@ -494,6 +494,19 @@ void testLadderAndDustWeights() {
   const ph::CompositionParticleClosure plain_closure = ph::CompositionParticleClosure::makeFromConfig(no_ladder);
   CHUI_REQUIRE(close(plain_closure.laneWeight(plain.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII)), 0U),
                      1.0 / speciesMass(ChemicalSpecies::kCII), 1.0e-15));
+  // A25: a reduced row keeps the C+ electron only where the lane is C+. With a
+  // carbon ladder the lane is all atomic carbon, and neither row kind counts it.
+  no_ladder.chemistry_adaptive_selection = core::ChemistryAdaptiveSelectionConfig::kLocalV1;
+  physics.chemistry_adaptive_selection = core::ChemistryAdaptiveSelectionConfig::kLocalV1;
+  for (const bool ladder : {false, true}) {
+    const core::PhysicsConfig& selected = ladder ? physics : no_ladder;
+    const ph::CompositionLayout adaptive = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(selected));
+    const auto reduced = ph::CompositionParticleClosure::makeFromConfig(selected);
+    const std::uint32_t lane = adaptive.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII));
+    CHUI_REQUIRE(reduced.rowTagged());
+    CHUI_REQUIRE(ladder ? reduced.laneWeight(lane, 1U) == 0.0
+                        : close(reduced.laneWeight(lane, 1U), 1.0 / speciesMass(ChemicalSpecies::kCII), 1.0e-15));
+  }
 }
 
 // Pass 19 gap G5: the derived mu cache is re-derived from the committed
@@ -559,8 +572,8 @@ void testMixedAdaptiveRowsAgainstCensus() {
   const std::uint32_t co = layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCO));
   std::vector<RowOracle> light;
   for (std::size_t row = 0; row < 3; ++row) light.push_back(fillLightRow(sidecar, layout, row, 1.0));
-  // Row 0: hybrid, sparse lanes implicit (C+ = all carbon, CO = 0 are then
-  // storage defaults, not particles). Row 1: detailed, implicit (fully singly
+  // Row 0: hybrid, sparse lanes implicit (the storage defaults C+ = all carbon,
+  // CO = 0: the C+ electrons count). Row 1: detailed, implicit (fully singly
   // ionized carbon). Row 2: detailed, explicit C+ and CO.
   sidecar.chemistry_model_tag[0] = 1U;
   sidecar.chemistry_model_tag[1] = 0U;
@@ -576,7 +589,7 @@ void testMixedAdaptiveRowsAgainstCensus() {
   CHUI_REQUIRE(sidecar.value(o_lane, 2) / elementMass(ChemicalElement::kO) > n_co);
   // fillLightRow's census counts one particle per metal nucleus. On top of it:
   const std::array<double, 3> expected{
-      light[0].particles,                      // hybrid: neutral trace metals
+      light[0].particles + carbon,             // hybrid: keeps its C+ electrons (A25)
       light[1].particles + carbon,             // one electron per C+
       light[2].particles + n_cplus - n_co};    // C+ electrons; C+O -> one CO
   for (std::size_t row = 0; row < 3; ++row) {
@@ -585,7 +598,12 @@ void testMixedAdaptiveRowsAgainstCensus() {
     CHUI_REQUIRE(close(sample.particle_content_code, expected[row], 1.0e-12));
     CHUI_REQUIRE(close(sample.composition_mass_code, light[row].mass, 1.0e-14));
   }
-  CHUI_REQUIRE(!close(expected[0], expected[1], 1.0e-6) && !close(expected[1], expected[2], 1.0e-6));
+  // Rows 0 and 1 hold the same lanes and count the same particles.
+  CHUI_REQUIRE(close(expected[0], expected[1], 1.0e-12) && !close(expected[1], expected[2], 1.0e-6));
+  // The tag still matters: the explicit row read as reduced keeps its C+
+  // electrons and counts no CO merger.
+  sidecar.chemistry_model_tag[2] = 1U;
+  CHUI_REQUIRE(close(closure.sample(sidecar, 2).particle_content_code, light[2].particles + n_cplus, 1.0e-12));
   // A tag outside {0, 1} has no weights: refused, never read as "detailed".
   sidecar.chemistry_model_tag[1] = 2U;
   const ph::CompositionParticleSample bad = closure.sample(sidecar, 1);

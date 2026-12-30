@@ -389,6 +389,12 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
                                  "gas entropy lane disagrees with the dual-energy setting"));
     }
   }
+  for (const PatchRuntime& patch : m_local) {
+    if (patch.binding.gas != nullptr && patch.binding.gas->hasCosmicRays()) {
+      throw MhdError(MhdErrorCode::kInvalidField,
+                     makeContext("mhd_level_stepper", "the level stepper does not carry cosmic ray energy yet"));
+    }
+  }
   if (m_transport->size() > 1) {
     const std::uint64_t here = dual ? 1U : 0U;
     const std::uint64_t any = m_transport->allreduceMaxUint64(here);
@@ -398,7 +404,7 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
                      makeContext("mhd_level_stepper", "ranks disagree on the dual-energy setting"));
     }
   }
-  m_gas_lanes = dual ? MhdGasStateSoa::k_max_lane_count : MhdGasStateSoa::k_lane_count;
+  m_gas_lanes = MhdGasStateSoa::k_lane_count + (dual ? 1U : 0U);
   m_cell_values = m_config.particle_closure_lane ? 10U : 9U;
   buildTopology(std::move(remote_patches));
   const std::size_t slots =

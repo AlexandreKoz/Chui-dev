@@ -36,10 +36,8 @@ placement.
 | Entries of newly created parent directories are not synced; no test on a real multi-node filesystem | #171 | A23 |
 | No registered test runs a whole TreePM solve with a rank without mesh planes | #223 review | A23 |
 | A rank with particles and no gas builds the particle ID map with no reservation | #195 review | A14 |
-| The equilibrium closure's own data and solver copy are not counted by the governor | #222 review | A14 |
 | `EXP-I04`: radiation exchange tables are not admitted | #210, #217 | A14 |
 | No run refuses at a small limit for the AGN gather buffer, and no one-rank refusal test on several ranks for the donor list or the 21 cm table | #241 | A14 |
-| The restart-set marker read at restart load is not admitted (#260 is open) | #241 | Closing lane |
 | The generic controller's non-production donor callbacks have no pre-allocation bound | audit C20-02, #224 review | A14 |
 | Time-step row maps (8 B per cell) are outside the governor | #186 review | A14 |
 | Each closing kick reserves 96 B per particle even when no map is built | #195 review | A14 |
@@ -51,7 +49,7 @@ placement.
 | At AMR reflux the neighbour test sees only the coarse cell's own patch; needs a new exchange between ranks. Moved here by the owner on 29 December | #215 | A23 |
 | C II and O I losses of the metal-ion ladder data get no CMB term; checked by #251: element tables already include the CMB, and the ladder term matters only at high redshift | #238, #251 | Lead |
 | The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 did not change them | #251 | A7 |
-| Shared particle, gas and initial-condition arrays are not admitted before allocation | #259 | A24 |
+| On a resume or restart override with gas off the grid the root patch attempt sorts about 40 B per cell unreserved; active views and CFL metadata unconfirmed; the state handover check fails only in tests | #267 | A24 |
 | The restart writer reserves nothing | #259 | Closing lane |
 | The loaded checkpoint and the copied state are not admitted until startup ends; the multi-rank `chui --resume` command line is not run end to end | #264 | Closing lane |
 | The startup layout sort scratch (8 B and one bit per cell) is not admitted | #268 | Closing lane |
@@ -59,13 +57,22 @@ placement.
 | The magnetic runtime's own composition face records are not admitted | #270 | Closing lane |
 | AGN injection and engine vectors, variable-size black hole exchanges and the rank box list are not admitted | #271 | Closing lane |
 | No registered multi-rank black hole or AGN run from a parameter file | #271 | Closing lane |
-| Snapshot readback does not load the species sidecar; sightline maps are not compared after retry or across ranks in the lifecycle test; forest, HI and lightcone products are not run; other ray memory is not admitted | #273 | Closing lane |
-| Lifecycle harness: regrid conservation omits magnetic and radiation fields, readback omits HDF5 attributes, no MHD or radiation deck tried, no example of the `phase:rank` refusal (composition: #274 is open) | #261 | Closing lane (placed here by the register) |
-| No committed AMR or recursive run or output readback of the chemistry evidence rule; sidecar keys undocumented in `restart_checkpointing.md` | #254 | A25 (proposed) |
-| The chemistry evidence sample hash repeats the same cells for about ten steps | #254 | A25 (proposed) |
+| Snapshot readback does not load the species sidecar; forest, HI and lightcone products are not run through the lifecycle; other ray memory is not admitted | #273, #276 | Closing lane |
+| Lifecycle harness: regrid conservation omits magnetic and radiation fields, readback omits HDF5 attributes, no MHD or radiation deck tried, no example of the `phase:rank` refusal (composition is compared since #274) | #261 | Closing lane (placed here by the register) |
+| No committed AMR or recursive run or output readback of the chemistry evidence rule; sidecar keys undocumented in `restart_checkpointing.md` | #254 | A25 |
+| The chemistry evidence sample hash repeats the same cells for about ten steps | #254 | A25 |
 | No registered test compares a command-line resume with an uninterrupted run | #264 review | Closing lane |
 | Black hole exchange leases add up across rounds and account far more than is live | #271 review | Closing lane |
 | Ray segment admission charges once per ray while up to three lists can be held (found by reading) | #273 review | Closing lane |
+| `BAR-H01`: CTU is a simplified two-solve transport; the HLLE fallback is not exercised by the lifecycle cases | #275 | Closing lane |
+| `BAR-H01`: at `amr_max_level = 2`, 1 and 2 rank runs differ by about 4e-8 | #280 review | Closing lane |
+| Refined-grid snapshot readback runs on one rank and not from a parameter file; ranks, retry, resume and face flux off not shown on a refined grid | #283 | Closing lane |
+| AGN recipient lists, transaction batch, engine and sidecar lists, variable-size exchanges and rank boxes are not admitted | #284 | Closing lane |
+| `integration_mhd_composition_tiled_multi_patch` exceeds its 120 s limit (183 s without it). Choice | full run at `4af7ced5` | No order (B9 is merged); question with the owner |
+| Grey cosmic rays: MHD coupling and pressure, state, AMR, ranks, injection, losses, restart number 29 and output; runs still refused | #278 | D3 |
+| 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
+| `diffuseRkl2`: a rank already at its explicit step throws when another rank refuses, so the other can hang; negative energy on entry is refused, so round-off would stop a run (found by reading; #285 is open) | #278 review | D3 |
+| A NaN magnetic field and a negative time step are accepted by the cosmic-ray diffusion (older than #278) | #278 review | D3 |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
 | Composition transport still gets one child ID for a mixed ISM ghost | #188 | A7 (placed here by the register) |
 | Hot long-step cells still run out of chemistry substeps | #211 | A7 |
@@ -82,13 +89,9 @@ placement.
 | No comparison of particle, delta-f and linear response; free streaming not checked through a run | #232 | A21 |
 | Real neutrino initial conditions and reference comparisons not run. Data; CUDA not run | #232 | A21 |
 | The delta-f event list grows with the number of steps | #232 review | A21 |
-| Derefinement with composition on several ranks is untested | #222 | B9 |
-| Dust, molecules and electron particle counts under MHD; feedback coupling | #222 | B9 |
-| No real MHD coefficient table. Data | #222 | B9 |
-| Face fluxes differ by round-off after restart with refinement and rebalance (cause unknown); rank comparison of fluxes uses sums only | #222 | B9 |
-| The equilibrium closure is a single-threaded root solve per cell and is slow | #222 | B9 |
-| Open-boundary 16^3 non-ideal admission, and wall and multi-patch tiling, have no committed test | #178 | B9 |
-| MHD composition path not run with z-fastest rows or open boundaries | #200, #203 | B9 |
+| No real MHD coefficient table. Data | #222, #279 | No order (B9 is merged) |
+| Face fluxes differ by round-off after restart on 2 and 4 ranks (cause unknown); rank comparison of fluxes uses sums only | #222, #279 | No order (B9 is merged) |
+| The equilibrium closure is a single-threaded root solve per cell and is slow (measured, not sped up) | #222, #279 | No order (B9 is merged) |
 | Mixed refine and coarsen of magnetic fields is untested | #191 | B11 |
 | Gravity and cooling work terms of the MHD energy budget; expansion work is not exported | #189, #192 | B11 |
 | Coarse-fine EMF authority | #189 | B11 |

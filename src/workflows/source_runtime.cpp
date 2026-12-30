@@ -12,6 +12,7 @@
 #include <utility>
 #include <unordered_map>
 #include <exception>
+#include <iomanip>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -1134,6 +1135,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
         m_coordinate_frame(config.units.coordinate_frame),
         m_hydro_boundary(mode_policy.hydro_boundary),
         m_bh_enabled(config.physics.enable_black_hole_agn),
+        m_agn_ledger_enabled(config.physics.agn.model == core::AgnFeedbackModelConfig::kChannelsV1),
+        m_agn_refinement_enabled(config.physics.agn.refinement_enabled),
         m_bh_seeding_requested(config.physics.bh_enable_seeding),
         m_is_cosmological(
             config.mode.mode == core::SimulationMode::kCosmoCube ||
@@ -1541,6 +1544,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     checkpoint.last_skipped_effective_rows = m_last_skipped_effective_rows;
     checkpoint.last_element_diffusion = m_last_element_diffusion;
     m_rollback_checkpoint = std::move(checkpoint);
+    m_held_agn_events.clear();
   }
 
   void restoreRollbackCheckpoint() override {
@@ -1577,11 +1581,17 @@ class SourceRuntimeImpl final : public SourceRuntime {
     m_last_skipped_effective_rows = c.last_skipped_effective_rows;
     m_last_element_diffusion = c.last_element_diffusion;
     m_particle_id_registry.invalidateForRollback();
+    m_held_agn_events.clear();  // the rejected trial applied nothing
     // The chemistry promotion bias is re-derived from the restored sidecar
     // before the next fidelity decision (G0.4); nothing to restore here.
   }
 
-  void discardRollbackCheckpoint() noexcept override { m_rollback_checkpoint.reset(); }
+  // The step is accepted: its ledger entries become part of the run record.
+  void discardRollbackCheckpoint() noexcept override {
+    m_rollback_checkpoint.reset();
+    for (core::RuntimeEvent& event : m_held_agn_events) m_held_agn_profiler->recordEvent(std::move(event));
+    m_held_agn_events.clear();
+  }
 
   [[nodiscard]] core::MemoryReport memoryReport() const override {
     core::MemoryReportBuilder builder;
@@ -2358,6 +2368,79 @@ class SourceRuntimeImpl final : public SourceRuntime {
   // per source interval at the absolute end-of-interval epoch with the full
   // interval duration. Ordering is fixed: star birth -> SSP/stellar returns,
   // winds/pre-SN and SN feedback -> BH seeding/accretion/feedback.
+  // AGN specification 8: the applied ledger and the "resolution inadequate"
+  // flag of one evaluation, over all ranks. Collective; ledger values are the
+  // injector's (code units, budgets in the proper frame).
+  void publishAgnFeedbackLedger(core::StepContext& context, const physics::AgnInjectionReport& r) {
+    std::array<double, 13> sums{
+        static_cast<double>(r.sources), r.thermal_injected_code, r.kinetic_budget_injected_code,
+        r.jet_budget_injected_code, r.wind_budget_injected_code, r.wind_mass_injected_code,
+        r.jet_mass_injected_code, r.radiation_escaped_code, r.radiation_locally_coupled_code,
+        static_cast<double>(r.held_no_support + r.held_lobe_imbalance + r.held_velocity_domain +
+                            r.held_axis_undefined + r.held_overlap + r.held_unresolved),
+        static_cast<double>(r.unresolved_injection), static_cast<double>(r.held_unresolved),
+        static_cast<double>(r.reservoir_waiting)};
+    m_mpi_context.allreduceSumDoublesInPlace(sums);
+    const double unresolved_fraction = -m_mpi_context.allreduceMinDouble(-r.max_unresolved_mass_fraction);
+    const double closure = -m_mpi_context.allreduceMinDouble(-r.max_energy_closure_residual);
+    const double imbalance = -m_mpi_context.allreduceMinDouble(-r.max_lobe_imbalance);
+    // The requests exist only with AGN refinement on, so the IDs do too.
+    std::vector<std::uint64_t> local_ids;
+    for (const physics::AgnRefinementRequest& request : r.refinement_requests) {
+      // A zero width means the support held no recipient cell at all, which the
+      // mass fraction cannot express.
+      if (request.unresolved_mass_fraction > 0.0 || !(request.current_cell_width_proper > 0.0)) {
+        local_ids.push_back(request.bh_id);
+      }
+    }
+    const std::vector<std::uint8_t> gathered = m_mpi_context.allgatherBytesBounded(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(local_ids.data()), local_ids.size() * sizeof(std::uint64_t)));
+    if (context.profiler_session == nullptr || sums[0] == 0.0) return;
+    std::vector<std::uint64_t> ids(gathered.size() / sizeof(std::uint64_t));
+    if (!ids.empty()) std::memcpy(ids.data(), gathered.data(), ids.size() * sizeof(std::uint64_t));
+    std::sort(ids.begin(), ids.end());
+    std::string id_list;
+    for (const std::uint64_t id : ids) id_list += (id_list.empty() ? "" : ",") + std::to_string(id);
+    const bool inadequate = !ids.empty() || unresolved_fraction > 0.0 || sums[10] > 0.0 || sums[11] > 0.0;
+    const auto number = [](double v) {
+      std::ostringstream out;
+      out << std::setprecision(17) << v;
+      return out.str();
+    };
+    core::RuntimeEvent event{
+        .event_kind = "sources.agn_feedback",
+        .severity = inadequate ? core::RuntimeEventSeverity::kWarning : core::RuntimeEventSeverity::kInfo,
+        .subsystem = "physics.agn",
+        .step_index = context.integrator_state.step_index,
+        .simulation_time_code = context.integrator_state.current_time_code,
+        .scale_factor = context.integrator_state.current_scale_factor,
+        .message = "AGN applied feedback ledger",
+        .payload = {{"sources", number(sums[0])},
+                    {"thermal_injected_code", number(sums[1])},
+                    {"kinetic_budget_injected_code", number(sums[2])},
+                    {"jet_budget_injected_code", number(sums[3])},
+                    {"wind_budget_injected_code", number(sums[4])},
+                    {"wind_mass_injected_code", number(sums[5])},
+                    {"jet_mass_injected_code", number(sums[6])},
+                    {"radiation_escaped_code", number(sums[7])},
+                    {"radiation_locally_coupled_code", number(sums[8])},
+                    {"held_channels", number(sums[9])},
+                    {"reservoir_waiting", number(sums[12])},
+                    {"max_energy_closure_residual", number(closure)},
+                    {"max_lobe_imbalance", number(imbalance)},
+                    {"resolution_checked", m_agn_refinement_enabled ? "true" : "false"},
+                    {"resolution_inadequate", inadequate ? "true" : "false"},
+                    {"resolution_inadequate_bh_ids", id_list},
+                    {"max_unresolved_mass_fraction", number(unresolved_fraction)}}};
+    // A step that can still be rejected must not enter the record yet.
+    if (m_rollback_checkpoint.has_value()) {
+      m_held_agn_profiler = context.profiler_session;
+      m_held_agn_events.push_back(std::move(event));
+    } else {
+      context.profiler_session->recordEvent(std::move(event));
+    }
+  }
+
   void executeDiscreteSourceEvents(core::StepContext& context,
                                    const SourceStagePlan& plan) {
     if (!plan.discrete_events) {
@@ -2760,6 +2843,9 @@ class SourceRuntimeImpl final : public SourceRuntime {
       internal::RtBhAgnEpochReport bridge_report = m_rt_bh_agn->executeDiscreteEpoch(context.state, bridge_inputs);
       rt_bh_agn_gas_mutated = bridge_report.gas_mutated;
       bridge_seeded_particles_scheduled = bridge_report.seeded_particles_scheduled;
+      if (m_agn_ledger_enabled) {
+        publishAgnFeedbackLedger(context, bridge_report.agn);
+      }
       // Pass 03 (E06/E07): the committed AGN adequacy requests live in the
       // persistent chui_agn_refinement_queue_v1 sidecar (published inside
       // the AGN transaction); the regrid planner reads them from the state.
@@ -5931,6 +6017,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
     physics::ElementDiffusionReport last_element_diffusion{};
   };
   std::optional<ControllerCheckpoint> m_rollback_checkpoint;
+  std::vector<core::RuntimeEvent> m_held_agn_events;
+  core::ProfilerSession* m_held_agn_profiler = nullptr;
   DistributedParticleIdRegistry m_particle_id_registry;
   const parallel::MpiContext& m_mpi_context;
   const RuntimeServices* m_runtime_services = nullptr;
@@ -5957,6 +6045,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
   core::CoordinateFrame m_coordinate_frame = core::CoordinateFrame::kComoving;
   core::BoundaryCondition m_hydro_boundary = core::BoundaryCondition::kOpen;
   bool m_bh_enabled = false;
+  bool m_agn_ledger_enabled = false;
+  bool m_agn_refinement_enabled = false;
   bool m_bh_seeding_requested = false;
   bool m_is_cosmological = false;
   double m_mean_baryon_density0_code = 0.0;

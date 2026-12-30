@@ -62,19 +62,25 @@ struct MhdNumericsPolicy {
 class MhdGasStateSoa final {
  public:
   static constexpr std::size_t k_lane_count = 6U;
-  // With the dual-energy entropy lane (contract v01): lane 6 is rho s.
-  static constexpr std::size_t k_max_lane_count = 7U;
+  // Optional lanes follow the six, in this order and only when present: the
+  // dual-energy entropy lane (contract v01, rho s), then the grey cosmic ray
+  // energy density (comoving volume).
+  static constexpr std::size_t k_max_lane_count = 8U;
 
   MhdGasStateSoa() = default;
-  explicit MhdGasStateSoa(std::size_t cell_count, bool with_entropy = false);
+  explicit MhdGasStateSoa(std::size_t cell_count, bool with_entropy = false, bool with_cosmic_rays = false);
   void resize(std::size_t cell_count);
-  // Sets whether the entropy lane exists, then resizes (used before allocation).
-  void resize(std::size_t cell_count, bool with_entropy);
+  // Sets which optional lanes exist, then resizes (used before allocation).
+  void resize(std::size_t cell_count, bool with_entropy, bool with_cosmic_rays = false);
   [[nodiscard]] std::size_t size() const noexcept { return m_rho.size(); }
   [[nodiscard]] bool hasEntropy() const noexcept { return m_with_entropy; }
   [[nodiscard]] std::size_t laneCount() const noexcept {
-    return m_with_entropy ? k_max_lane_count : k_lane_count;
+    return k_lane_count + (m_with_entropy ? 1U : 0U) + (m_with_cosmic_rays ? 1U : 0U);
   }
+  [[nodiscard]] bool hasCosmicRays() const noexcept { return m_with_cosmic_rays; }
+  // Empty without cosmic rays, which then allocate nothing.
+  [[nodiscard]] std::span<double> cosmicRayEnergy() noexcept { return m_cosmic_ray.span(); }
+  [[nodiscard]] std::span<const double> cosmicRayEnergy() const noexcept { return m_cosmic_ray.span(); }
   // Empty without the entropy lane, which then allocates nothing.
   [[nodiscard]] std::span<double> entropy() noexcept { return m_entropy.span(); }
   [[nodiscard]] std::span<const double> entropy() const noexcept { return m_entropy.span(); }
@@ -112,7 +118,9 @@ class MhdGasStateSoa final {
   MhdDoubleArray m_energy;
   MhdDoubleArray m_metal;
   MhdDoubleArray m_entropy;
+  MhdDoubleArray m_cosmic_ray;
   bool m_with_entropy = false;
+  bool m_with_cosmic_rays = false;
 };
 
 // Numerical gas fluxes on the six patch-boundary face planes. A boundary face

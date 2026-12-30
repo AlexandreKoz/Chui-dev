@@ -886,6 +886,7 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
     ctx.interval_index = in.interval_index;
     ctx.leaves = leaves;
     ctx.particle_scheduler = in.particle_scheduler;
+    ctx.memory_governor = m_governor;
     report.engine = m_engine->advanceInterval(state, ctx, *exchange);
     report.gas_mutated = report.gas_mutated || report.engine.gas_mutated;
     report.particle_mass_mutated = report.particle_mass_mutated || report.engine.particle_mass_mutated;
