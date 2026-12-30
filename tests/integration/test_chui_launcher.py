@@ -68,12 +68,15 @@ def main() -> int:
         explicit = run(
             str(launcher), "run", str(config), "--exe", str(fake),
             "--quiet", "--status-every", "5", "--status-seconds", "2.5",
+            "--resume", "run dir/restart_002.complete",
             cwd=root,
         )
         require(explicit.returncode == 0, "explicit --exe launch should propagate success")
         forwarded = explicit.stdout.splitlines()
         require(forwarded[0] == str(config), "config path must be forwarded without relocation")
         require("--quiet" in forwarded, "quiet flag must be forwarded to harness")
+        require(forwarded[forwarded.index("--resume") + 1] == "run dir/restart_002.complete",
+                "resume path must be forwarded unchanged")
         require("--status-every" in forwarded and "5" in forwarded,
                 "step cadence must be forwarded to harness")
         require("--status-seconds" in forwarded and "2.5" in forwarded,

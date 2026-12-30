@@ -98,6 +98,12 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not add the default Open MPI hybrid placement (see 'MPI/OpenMP placement' in docs/build_instructions.md)",
     )
+    run.add_argument(
+        "--resume",
+        metavar="PATH",
+        default=None,
+        help="continue from a checkpoint: a one-rank .hdf5 file or a multi-rank set's .complete marker",
+    )
     run.add_argument("--quiet", action="store_true", help="suppress routine native CHUI console records")
     run.add_argument(
         "--status-every",
@@ -429,6 +435,8 @@ def _run(args: argparse.Namespace, mpi_passthrough: list[str]) -> int:
             )
 
     harness_args = [str(executable), args.config, *_harness_console_args(args)]
+    if args.resume is not None:
+        harness_args.extend(["--resume", args.resume])
     binding_args: list[str] = []
 
     if args.mpi is None:

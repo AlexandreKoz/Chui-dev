@@ -79,7 +79,8 @@ class LeafGeometry {
   // Populated patches of a SimulationState (legacy undeclared geometry is refused).
   // Continuation (A04-04): exact peak bytes of fromPatches() for these
   // patches WITHOUT allocating: leaf descriptors (built list + moved copy),
-  // the two bucket count/offset vectors and the bucket-leaf incidences.
+  // the two bucket count/offset vectors, the bucket-leaf incidences and the
+  // equally large tracing scratch.
   // With `owner_rank`, only patches whose owning_rank matches are leaves.
   // Includes the lattice-to-row map that fromPatches() builds from `cells`.
   [[nodiscard]] static std::uint64_t constructionBytes(const core::PatchSoa& patches,
@@ -99,6 +100,7 @@ class LeafGeometry {
   [[nodiscard]] std::vector<RaySegment> traceStraightRay(const std::array<double, 3>& start,
                                                          const std::array<double, 3>& unit_direction,
                                                          double max_length, std::size_t max_segments) const;
+  // Allocates only the returned list, at capacity max_segments.
   // Exact segments inside this geometry's leaves, which may cover only part of
   // the domain; in increasing s. Pieces shorter than 1e-13 max_length are
   // dropped. Unlike traceStraightRay, a piece shorter than the probe nudge is
@@ -124,7 +126,8 @@ class LeafGeometry {
   [[nodiscard]] std::uint32_t rowOf(const LeafPatch& leaf, const std::array<std::uint32_t, 3>& ijk) const noexcept;
   [[nodiscard]] std::size_t bucketOf(const std::array<double, 3>& p) const noexcept;
   // Leaves listed in any bucket the ray piece [s_begin, s_end] of one periodic image crosses.
-  [[nodiscard]] std::vector<std::uint32_t> leavesAlong(const std::array<double, 3>& origin,
+  // Returns a view of m_candidates, valid until the next call.
+  [[nodiscard]] std::span<const std::uint32_t> leavesAlong(const std::array<double, 3>& origin,
                                                        const std::array<double, 3>& d,
                                                        const std::array<bool, 3>& parallel, double s_begin,
                                                        double s_end) const;
@@ -139,6 +142,9 @@ class LeafGeometry {
   std::size_t m_buckets = 1;
   std::vector<std::uint32_t> m_bucket_begin;  // CSR offsets, size buckets^3 + 1
   std::vector<std::uint32_t> m_bucket_leaves;
+  // Tracing scratch, reserved at construction so tracing allocates no candidate
+  // list. One geometry is therefore traced by one thread at a time.
+  mutable std::vector<std::uint32_t> m_candidates;
   std::vector<std::uint32_t> m_rows;  // lattice slot -> dense row; empty: identity
   std::size_t m_cell_count = 0;
   double m_finest_width = 0.0;
