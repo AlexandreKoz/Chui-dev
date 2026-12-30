@@ -705,6 +705,11 @@ bool maybeWriteOutputs(
                                  : "io.snapshot.readback");
     } catch (...) {
       snapshot_readback_admission_failure = std::current_exception();
+      // As for a failed readback below: the one-rank file is already written.
+      if (single_file_snapshot && !collective_single_file) {
+        std::error_code ignored;
+        std::filesystem::remove(report.snapshot_path, ignored);
+      }
     }
     FailureCoordinator(services).rethrowCollectiveFailure(
         snapshot_readback_admission_failure, "science snapshot readback memory admission");
@@ -787,6 +792,12 @@ bool maybeWriteOutputs(
       }
     } catch (...) {
       local_snapshot_readback_failure = std::current_exception();
+      // One rank writes a single file straight to its final name. Left there,
+      // it would refuse the retry; the preflight refused an earlier one.
+      if (single_file_snapshot && !collective_single_file) {
+        std::error_code ignored;
+        std::filesystem::remove(report.snapshot_path, ignored);
+      }
     }
     FailureCoordinator(services).rethrowCollectiveFailure(
         local_snapshot_readback_failure, "science snapshot readback");
@@ -843,7 +854,7 @@ bool maybeWriteOutputs(
         // refused an existing marker, so this one is from this attempt.
         std::error_code ignored;
         std::filesystem::remove(report.snapshot_set_path, ignored);
-        if (collective_single_file && single_file_published) {
+        if (single_file_snapshot && (single_file_published || !collective_single_file)) {
           std::filesystem::remove(final_single_path, ignored);
         }
       }
