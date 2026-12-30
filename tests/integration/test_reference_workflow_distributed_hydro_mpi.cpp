@@ -226,6 +226,36 @@ int main() {
   const double resumed_global_mass = cosmosim::parallel::MpiContext{}.allreduceSumDouble(localMass(resumed_restart.state));
   assert(std::abs(resumed_global_mass - direct_global_mass) < 1.0e-10);
 
+  // `chui run --resume`: the runner reads its own member from the set's marker
+  // and must end where the in-memory resume ends, bit for bit.
+  const auto marker = first_report.shared_run_directory / "restart_001.complete";
+  assert(std::filesystem::exists(marker));
+  const auto from_disk_report = restart_runner.run(
+      root / "from_disk",
+      cosmosim::workflows::ReferenceWorkflowOptions{
+          .write_outputs = true,
+          .resume_checkpoint_path = marker,
+          .max_steps_override = 1});
+  assert(from_disk_report.restart_roundtrip_ok);
+  const auto from_disk = cosmosim::io::readRestartCheckpointHdf5(from_disk_report.restart_path);
+  assert(from_disk.integrator_state.step_index == resumed_restart.integrator_state.step_index);
+  assert(from_disk.integrator_state.current_time_code == resumed_restart.integrator_state.current_time_code);
+  assert(from_disk.state.cells.mass_code == resumed_restart.state.cells.mass_code);
+  assert(from_disk.state.gas_cells.pressure_code == resumed_restart.state.gas_cells.pressure_code);
+  assert(from_disk.state.particles.position_x_comoving == resumed_restart.state.particles.position_x_comoving);
+  assert(from_disk.state.particles.velocity_x_peculiar == resumed_restart.state.particles.velocity_x_peculiar);
+
+  // A rank file alone does not name the set.
+  bool refused = false;
+  try {
+    (void)restart_runner.run(
+        root / "rank_file",
+        cosmosim::workflows::ReferenceWorkflowOptions{.resume_checkpoint_path = first_report.restart_path});
+  } catch (const std::exception&) {
+    refused = true;
+  }
+  assert(refused);
+
   MPI_Barrier(MPI_COMM_WORLD);
   MPI_Finalize();
 #endif

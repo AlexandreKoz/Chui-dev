@@ -30,6 +30,10 @@
 #include <string_view>
 #include <vector>
 
+namespace cosmosim::core {
+class MemoryGovernor;
+}
+
 namespace cosmosim::io {
 
 inline constexpr std::string_view k_restart_set_contract = "chui_restart_set_v1";
@@ -120,6 +124,16 @@ void writeRestartSetMarker(
     std::uint32_t schema_version,
     std::string_view config_hash_hex,
     std::uint64_t step_index);
+
+// Path of member `member_index` of an accepted set, read from its completion
+// marker. Refuses a set written by a different number of ranks. The member
+// itself is checked when it is read. With a governor the marker's parse is
+// reserved while it lives.
+[[nodiscard]] std::filesystem::path restartSetMemberPath(
+    const std::filesystem::path& marker_path,
+    std::uint32_t member_index,
+    std::uint32_t world_size,
+    core::MemoryGovernor* governor = nullptr);
 
 // Commits a set: renames `<marker_path>.staged` to marker_path. Returns false
 // if the marker has its final name but that rename may not be durable (the set

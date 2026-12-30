@@ -27,6 +27,15 @@ Audits are evidence to check, not instructions. The frozen specifications in `do
    push. In a cloud thread, push your order's branch and open a draft pull request into `swarm/integration`.
 7. Finish with the response `AGENTS.md` section 12 requires, plus ledger text for the lead. Then message `lead`.
 
+## Requirements first (owner, 29 December 2026)
+
+- Progress is counted in requirements source complete, not in merged orders.
+- Every order names, in a **Closes** line, the requirements it will close. An order that closes none says what it
+  unblocks. An order without that line is not issued.
+- Before claiming a requirement, write the exact lifecycle its specification asks for. "Not applicable" needs a quoted
+  reason from the specification and the reviewer's agreement. Never use it to skip something hard.
+- The closing lane adds no features. It fixes any bug it finds in the requirements it holds.
+
 ## Saying "closes"
 
 A pull request may say it **closes** an order or a requirement only when all five source-complete conditions in
