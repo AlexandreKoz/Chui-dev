@@ -124,8 +124,9 @@ void testGasTransferTransaction() {
   (void)seedFaceFlux(parent, {0.0, 0.0, 0.0},
                      stochasticSeedPotential({2.0, 1.2, 2.0}, 2, 0.02, -1.0, 5U), faces.fluxX(),
                      faces.fluxY(), faces.fluxZ());
-  MhdGasStateSoa gas(parent.cellCount());
+  MhdGasStateSoa gas(parent.cellCount(), false, true);
   for (std::size_t cell = 0; cell < parent.cellCount(); ++cell) {
+    gas.cosmicRayEnergy()[cell] = 0.1 + 0.01 * static_cast<double>(cell % 5U);
     MhdConservedState state{};
     state.rho_comoving = 1.0 + 0.01 * static_cast<double>(cell % 7U);
     state.momentum_density_x_comoving = 0.1;
@@ -156,6 +157,16 @@ void testGasTransferTransaction() {
   }
   CHUI_REQUIRE(std::abs(child_mass - parent_mass) <= 1e-13 * parent_mass);
   CHUI_REQUIRE(std::abs(child_energy - parent_energy) <= 1e-13 * parent_energy);
+  // Cosmic ray energy: prolongation conserves the total, restriction inverts it.
+  double parent_cr = 0.0;
+  double child_cr = 0.0;
+  for (const double e : gas.cosmicRayEnergy()) parent_cr += e * parent.cellVolume();
+  for (std::size_t block = 0; block < 8U; ++block) {
+    for (const double e : children_gas[block].cosmicRayEnergy()) {
+      child_cr += e * children_faces[block].geometry().cellVolume();
+    }
+  }
+  CHUI_REQUIRE(child_cr > 0.0 && std::abs(child_cr - parent_cr) <= 1e-13 * parent_cr);
   // Restriction returns the parent totals and an admissible thermal state.
   MhdGasStateSoa restored(parent.cellCount());
   MhdFaceFluxStorage restored_faces(parent);
@@ -163,7 +174,9 @@ void testGasTransferTransaction() {
                                                       k_gamma, restored, restored_faces.fluxX(),
                                                       restored_faces.fluxY(), restored_faces.fluxZ());
   CHUI_REQUIRE(back.ok);
+  CHUI_REQUIRE(restored.hasCosmicRays());
   for (std::size_t cell = 0; cell < parent.cellCount(); ++cell) {
+    CHUI_REQUIRE(std::abs(restored.cosmicRayEnergy()[cell] - gas.cosmicRayEnergy()[cell]) <= 1e-13);
     CHUI_REQUIRE(std::abs(restored.totalEnergy()[cell] - gas.totalEnergy()[cell]) <= 1e-13);
   }
   // Inadmissible: thermal energy far below the magnetic energy change.

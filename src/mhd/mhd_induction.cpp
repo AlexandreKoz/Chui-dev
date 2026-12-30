@@ -74,6 +74,20 @@ void MhdPrimitivePatch::resize(std::size_t patch_nx, std::size_t patch_ny,
   if (!inverse_mu_amu.empty() && inverse_mu_amu.size() != count) {
     inverse_mu_amu.resize(count, 0.0);
   }
+  if (!cosmic_ray_energy.empty() && cosmic_ray_energy.size() != count) {
+    cosmic_ray_energy.resize(count, 0.0);
+  }
+}
+
+void MhdPrimitivePatch::enableCosmicRayLane(bool enabled) {
+  const std::size_t count = enabled ? px * py * pz : 0U;
+  if (cosmic_ray_energy.size() != count) {
+    if (count == 0U) {
+      MhdDoubleArray().swap(cosmic_ray_energy);
+    } else {
+      cosmic_ray_energy.resize(count, 0.0);
+    }
+  }
 }
 
 void MhdPrimitivePatch::enableParticleClosureLane(bool enabled) {
@@ -134,7 +148,7 @@ std::uint64_t MhdPrimitivePatch::ownedCapacityBytes() const noexcept {
   return rho.ownedCapacityBytes() + vx.ownedCapacityBytes() + vy.ownedCapacityBytes() +
       vz.ownedCapacityBytes() + pressure.ownedCapacityBytes() + bx.ownedCapacityBytes() +
       by.ownedCapacityBytes() + bz.ownedCapacityBytes() + metal.ownedCapacityBytes() +
-      inverse_mu_amu.ownedCapacityBytes();
+      inverse_mu_amu.ownedCapacityBytes() + cosmic_ray_energy.ownedCapacityBytes();
 }
 
 // ---------------------------------------------------------------------------

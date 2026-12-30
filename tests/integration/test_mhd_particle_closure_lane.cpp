@@ -912,7 +912,345 @@ void testPreAcceptRefusalOnOneRank() {
 
 }  // namespace
 
+// --- Grey cosmic ray energy lane (order D3) --------------------------------
+
+GasPrimitive movingGas(std::array<double, 3> x) {
+  GasPrimitive w = uniformGas(x);
+  w.velocity = {0.4, -0.3, 0.2};
+  return w;
+}
+
+double waveCosmicRays(std::array<double, 3> x) {
+  return 0.2 * (1.0 + 0.5 * std::sin(6.283185307179586 * x[0]) * std::cos(6.283185307179586 * x[1]));
+}
+double uniformCosmicRays(std::array<double, 3>) { return 0.2; }
+double noCosmicRays(std::array<double, 3>) { return 0.0; }
+
+void seedCosmicRays(Hierarchy& h, double (*profile)(std::array<double, 3>)) {
+  for (std::size_t index = 0; index < h.size(); ++index) {
+    const MhdPatchGeometry& g = h.faces(index).geometry();
+    h.gas(index).resize(g.cellCount(), false, true);
+    for (std::size_t k = 0; k < g.nz; ++k) {
+      for (std::size_t j = 0; j < g.ny; ++j) {
+        for (std::size_t i = 0; i < g.nx; ++i) {
+          h.gas(index).cosmicRayEnergy()[g.cellIndex(i, j, k)] =
+              profile({g.origin_x_comoving + (static_cast<double>(i) + 0.5) * g.dx_comoving,
+                       g.origin_y_comoving + (static_cast<double>(j) + 0.5) * g.dy_comoving,
+                       g.origin_z_comoving + (static_cast<double>(k) + 0.5) * g.dz_comoving});
+        }
+      }
+    }
+  }
+}
+
+double totalCosmicRays(Hierarchy& h) {
+  double sum = 0.0;
+  for (std::size_t index = 0; index < h.size(); ++index) {
+    for (const double e : h.gas(index).cosmicRayEnergy()) {
+      sum += e * h.faces(index).geometry().cellVolume();
+    }
+  }
+  return sum;
+}
+
+MhdLevelStepperConfig cosmicRayConfig() {
+  MhdLevelStepperConfig config{};
+  config.cosmic_ray_lane = true;
+  return config;
+}
+
+void advanceSteps(MhdLevelStepper& stepper, double dt, int steps, double hubble = 0.0,
+                  const MhdLevelAdvanceOptions& options = {}) {
+  for (int step = 0; step < steps; ++step) {
+    MhdStageContext context = cosmosim::mhd::test::isolatedInterval(step * dt, dt);
+    context.hubble_rate_code = hubble;
+    context.hubble_rate_end_code = hubble;
+    context.comoving_coordinates = hubble != 0.0;
+    CHUI_REQUIRE(stepper.advance(context, options).accepted);
+  }
+}
+
+std::array<double, 3> k_b{0.1, -0.2, 0.3};
+
+// Coarse/fine advection: conservative (reflux), positive, and a uniform
+// cosmic ray density stays uniform through restriction and prolongation.
+void testCosmicRayTwoLevel() {
+  Hierarchy uniform = makeTwoLevel();
+  uniform.initialize(movingGas, k_b, {});
+  seedCosmicRays(uniform, uniformCosmicRays);
+  MhdLevelStepper a(MhdNumericsPolicy{}, uniform.domain(), uniform.bindings(0), {}, cosmicRayConfig());
+  advanceSteps(a, 0.004, 5);
+  for (std::size_t index = 0; index < uniform.size(); ++index) {
+    for (const double e : uniform.gas(index).cosmicRayEnergy()) {
+      CHUI_REQUIRE(std::abs(e - 0.2) <= 1.0e-12);
+    }
+  }
+  Hierarchy wave = makeTwoLevel();
+  wave.initialize(movingGas, k_b, {});
+  seedCosmicRays(wave, waveCosmicRays);
+  const double before = totalCosmicRays(wave);
+  const std::vector<double> initial(wave.gas(2).cosmicRayEnergy().begin(), wave.gas(2).cosmicRayEnergy().end());
+  MhdLevelStepper b(MhdNumericsPolicy{}, wave.domain(), wave.bindings(0), {}, cosmicRayConfig());
+  advanceSteps(b, 0.004, 10);
+  CHUI_REQUIRE(std::abs(totalCosmicRays(wave) - before) <= 1.0e-12 * before);
+  double moved = 0.0;
+  for (std::size_t index = 0; index < wave.size(); ++index) {
+    for (const double e : wave.gas(index).cosmicRayEnergy()) {
+      CHUI_REQUIRE(e > 0.0);
+    }
+  }
+  for (std::size_t cell = 0; cell < initial.size(); ++cell) {
+    moved = std::max(moved, std::abs(wave.gas(2).cosmicRayEnergy()[cell] - initial[cell]));
+  }
+  CHUI_REQUIRE(moved > 1.0e-3);
+  // Tile-by-tile execution carries the lane through its own halo path.
+  Hierarchy tiles = makeTwoLevel();
+  tiles.initialize(movingGas, k_b, {});
+  seedCosmicRays(tiles, waveCosmicRays);
+  MhdLevelStepperConfig config = cosmicRayConfig();
+  config.tiled_execution = true;
+  config.tile_cells = 4U;
+  MhdLevelStepper c(MhdNumericsPolicy{}, tiles.domain(), tiles.bindings(0), {}, config);
+  advanceSteps(c, 0.004, 10);
+  CHUI_REQUIRE(c.planMemory({}).tile_cells == 4U);
+  for (std::size_t index = 0; index < wave.size(); ++index) {
+    for (std::size_t cell = 0; cell < wave.gas(index).size(); ++cell) {
+      CHUI_REQUIRE(std::abs(tiles.gas(index).cosmicRayEnergy()[cell] -
+                            wave.gas(index).cosmicRayEnergy()[cell]) <= 1.0e-13);
+    }
+  }
+}
+
+// A lane holding zero energy leaves the gas and field bit for bit unchanged.
+void testCosmicRayOffIdentical() {
+  Hierarchy off = makeTwoLevel();
+  off.initialize(movingGas, k_b, {});
+  Hierarchy on = makeTwoLevel();
+  on.initialize(movingGas, k_b, {});
+  seedCosmicRays(on, noCosmicRays);
+  MhdLevelStepper a(MhdNumericsPolicy{}, off.domain(), off.bindings(0));
+  MhdLevelStepper b(MhdNumericsPolicy{}, on.domain(), on.bindings(0), {}, cosmicRayConfig());
+  advanceSteps(a, 0.004, 3);
+  advanceSteps(b, 0.004, 3);
+  CHUI_REQUIRE(off.snapshot() == on.snapshot());
+}
+
+// Static uniform gas: comoving-volume e_c (gamma 4/3) falls as 1/a, that is
+// de_c/dt = -H e_c, here integrated by SSPRK2 at constant H.
+void testCosmicRayExpansion() {
+  Hierarchy h = makeTwoPatch(cosmosim::mhd::test::periodicDomain());
+  h.initialize(uniformGas, {0.0, 0.0, 0.0}, {});
+  seedCosmicRays(h, uniformCosmicRays);
+  MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, cosmicRayConfig());
+  const double dt = 1.0e-3;
+  const double hubble = 2.0;
+  advanceSteps(stepper, dt, 4, hubble);
+  const double factor = 1.0 - hubble * dt + 0.5 * hubble * dt * hubble * dt;
+  for (std::size_t index = 0; index < h.size(); ++index) {
+    for (const double e : h.gas(index).cosmicRayEnergy()) {
+      CHUI_REQUIRE(std::abs(e - 0.2 * std::pow(factor, 4)) <= 1.0e-14);
+    }
+  }
+}
+
+// Two ranks across the coarse/fine boundary (closure lane on as well, so both
+// optional halo values are exercised) reproduce the serial result bit for bit,
+// and a refused step leaves every cosmic ray value unchanged.
+void testCosmicRayRanksAndRefusal() {
+  Fixture f;
+  const auto run = [&](Hierarchy& h, int ranks) {
+    InProcessHub hub(ranks);
+    std::vector<std::exception_ptr> failures(static_cast<std::size_t>(ranks));
+    std::vector<std::thread> threads;
+    for (int rank = 0; rank < ranks; ++rank) {
+      threads.emplace_back([&, rank]() {
+        try {
+          InProcessTransport transport(hub, rank);
+          MhdLevelStepperConfig config = laneConfig(true);
+          config.cosmic_ray_lane = true;
+          if (ranks > 1) {
+            config.transport = &transport;
+            config.hierarchy_epoch = 0xD3ULL;
+          }
+          MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(rank),
+                                  ranks > 1 ? h.remote(rank) : std::vector<MhdRemotePatchDescriptor>{}, config);
+          MhdLevelAdvanceOptions options = closureOptions(f, stepper, twoComposition);
+          advanceSteps(stepper, 0.001, 3, 0.0, options);
+          const std::vector<double> before = rank == 0 ? h.snapshot() : std::vector<double>{};
+          std::vector<double> cosmic_before;
+          for (std::size_t index = 0; index < stepper.patchCount(); ++index) {
+            const auto e = stepper.binding(index).gas->cosmicRayEnergy();
+            cosmic_before.insert(cosmic_before.end(), e.begin(), e.end());
+          }
+          options.pre_accept_stage = []() { throw std::runtime_error("injected refusal"); };
+          bool refused = false;
+          try {
+            (void)stepper.advance(cosmosim::mhd::test::isolatedInterval(0.003, 0.001), options);
+          } catch (const MhdError&) {
+            refused = true;
+          }
+          CHUI_REQUIRE(refused);
+          std::size_t cursor = 0;
+          for (std::size_t index = 0; index < stepper.patchCount(); ++index) {
+            for (const double e : stepper.binding(index).gas->cosmicRayEnergy()) {
+              CHUI_REQUIRE(e == cosmic_before[cursor++]);
+            }
+          }
+        } catch (...) {
+          failures[static_cast<std::size_t>(rank)] = std::current_exception();
+        }
+      });
+    }
+    for (std::thread& thread : threads) thread.join();
+    for (const std::exception_ptr& failure : failures) {
+      if (failure) std::rethrow_exception(failure);
+    }
+  };
+  const auto build = [](std::int32_t ranks) {
+    MhdLevelDomain domain = cosmosim::mhd::test::periodicDomain();
+    domain.cells = {16, 8, 8};
+    Hierarchy h(domain, {1.0 / 16, 1.0 / 8, 1.0 / 8},
+                {{40, 0, {0, 0, 0}, {4, 8, 8}, 0},
+                 {11, 0, {12, 0, 0}, {4, 8, 8}, ranks - 1},
+                 {23, 1, {8, 0, 0}, {16, 16, 16}, ranks - 1}});
+    h.initialize(movingGas, k_b, {});
+    seedCosmicRays(h, waveCosmicRays);
+    return h;
+  };
+  Hierarchy serial = build(1);
+  Hierarchy parallel = build(2);
+  run(serial, 1);
+  run(parallel, 2);
+  for (std::size_t index = 0; index < serial.size(); ++index) {
+    const auto a = serial.gas(index).cosmicRayEnergy();
+    const auto b = parallel.gas(index).cosmicRayEnergy();
+    CHUI_REQUIRE(std::equal(a.begin(), a.end(), b.begin()));
+  }
+}
+
+// The lane adds to the plan, and the allocation stays within it.
+void testCosmicRayMemoryPlan() {
+  Hierarchy off = makeTwoLevel();
+  off.initialize(uniformGas, k_b, {});
+  Hierarchy on = makeTwoLevel();
+  on.initialize(uniformGas, k_b, {});
+  seedCosmicRays(on, uniformCosmicRays);
+  MhdLevelStepper a(MhdNumericsPolicy{}, off.domain(), off.bindings(0));
+  MhdLevelStepper b(MhdNumericsPolicy{}, on.domain(), on.bindings(0), {}, cosmicRayConfig());
+  const auto plan_a = a.planMemory({});
+  const auto plan_b = b.planMemory({});
+  CHUI_REQUIRE(plan_b.level_resident_bytes > plan_a.level_resident_bytes);
+  CHUI_REQUIRE(plan_b.batch_scratch_bytes > plan_a.batch_scratch_bytes);
+  advanceSteps(b, 0.001, 1);
+  const auto measured = b.measuredCapacity();
+  CHUI_REQUIRE(measured.level_resident_bytes <= plan_b.level_resident_bytes);
+  CHUI_REQUIRE(measured.batch_scratch_bytes <= plan_b.batch_scratch_bytes);
+}
+
+double slopeSign = 1.0;  // set by testCosmicRayFineGhosts
+double linearCosmicRays(std::array<double, 3> x) { return 0.2 + slopeSign * 0.1 * (x[0] - 0.5); }
+GasPrimitive streamingGas(std::array<double, 3> x) {
+  GasPrimitive w = uniformGas(x);
+  w.velocity = {0.4, 0.0, 0.0};
+  return w;
+}
+double heavyCosmicRays(std::array<double, 3>) { return 5.0; }
+// Pressure waves: a pure contact would be resolved whatever the signal speeds.
+GasPrimitive wavyGas(std::array<double, 3> x) {
+  GasPrimitive w = movingGas(x);
+  w.pressure *= 1.0 + 0.2 * std::sin(6.283185307179586 * x[0]) * std::cos(6.283185307179586 * x[1]);
+  w.rho *= 1.0 + 0.1 * std::sin(6.283185307179586 * x[0]);
+  return w;
+}
+
+// Coarse cosmic ray values reach the fine ghosts, including the restricted
+// value that feeds their minmod slope. e linear in x, uniform flow, one step:
+// the first fine column must be e(x) - vx dt de/dx. What remains (1.3e-6, from
+// the reflux of the neighbouring coarse cell) is far below the 7.8e-5 that a
+// wrong ghost value or a lost slope gives for at least one of the two slopes.
+void testCosmicRayFineGhosts() {
+  for (const double sign : {1.0, -1.0}) {
+    slopeSign = sign;
+    Hierarchy h = makeTwoLevel();
+    h.initialize(streamingGas, {0.0, 0.0, 0.0}, {});
+    seedCosmicRays(h, linearCosmicRays);
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, cosmicRayConfig());
+    const double dt = 0.004;
+    advanceSteps(stepper, dt, 1);
+    const MhdPatchGeometry& g = h.faces(2).geometry();
+    const double expected =
+        linearCosmicRays({g.origin_x_comoving + 0.5 * g.dx_comoving, 0.0, 0.0}) - 0.4 * dt * sign * 0.1;
+    for (std::size_t k = 0; k < g.nz; ++k) {
+      for (std::size_t j = 0; j < g.ny; ++j) {
+        CHUI_REQUIRE(std::abs(h.gas(2).cosmicRayEnergy()[g.cellIndex(0, j, k)] - expected) <= 1.0e-5);
+      }
+    }
+  }
+}
+
+// Cosmic ray pressure shortens the stable step and, at one common dt, changes
+// the gas through the face signal speeds only (there is no CR force yet).
+void testCosmicRaySignalSpeed() {
+  std::array<double, 2> stable{};
+  std::array<std::vector<double>, 2> gas;
+  const std::array<double (*)(std::array<double, 3>), 2> profile{noCosmicRays, heavyCosmicRays};
+  for (std::size_t run = 0; run < 2U; ++run) {
+    Hierarchy h = makeTwoLevel();
+    h.initialize(wavyGas, k_b, {});
+    seedCosmicRays(h, profile[run]);
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, cosmicRayConfig());
+    stable[run] = stepper.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), {});
+    advanceSteps(stepper, 0.001, 5);
+    gas[run] = h.snapshot();  // the gas lanes and faces, not the cosmic ray lane
+  }
+  CHUI_REQUIRE(stable[1] < 0.8 * stable[0]);
+  double difference = 0.0;
+  for (std::size_t value = 0; value < gas[0].size(); ++value) {
+    difference = std::max(difference, std::abs(gas[1][value] - gas[0][value]));
+  }
+  CHUI_REQUIRE(difference > 1.0e-4);
+}
+
+// A negative cosmic ray energy is refused: in the state handed in, and in the
+// candidate end state (injected after the ideal stage), which rolls back.
+void testCosmicRayNegativeRefused() {
+  const auto refuses = [](MhdLevelStepper& stepper, const MhdLevelAdvanceOptions& options) {
+    try {
+      return !stepper.advance(cosmosim::mhd::test::isolatedInterval(0.0, 0.001), options).accepted;
+    } catch (const MhdError&) {
+      return true;
+    }
+  };
+  Hierarchy h = makeTwoLevel();
+  h.initialize(movingGas, k_b, {});
+  seedCosmicRays(h, waveCosmicRays);
+  // Ideal advance: after the post-ideal hook nothing but the end-state check
+  // reads the value (a non-ideal half would already refuse it while recovering).
+  MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, cosmicRayConfig());
+  MhdLevelAdvanceOptions options{};
+  const std::vector<double> before(h.gas(0).cosmicRayEnergy().begin(), h.gas(0).cosmicRayEnergy().end());
+  std::size_t injected = 0U;
+  options.post_ideal_stage = [&]() {
+    h.gas(0).cosmicRayEnergy()[5] = -1.0e-3;
+    ++injected;
+  };
+  CHUI_REQUIRE(refuses(stepper, options));
+  CHUI_REQUIRE(injected > 0U);
+  CHUI_REQUIRE(std::equal(before.begin(), before.end(), h.gas(0).cosmicRayEnergy().begin()));
+  options.post_ideal_stage = {};
+  h.gas(0).cosmicRayEnergy()[5] = -1.0e-3;
+  CHUI_REQUIRE(refuses(stepper, options));
+}
+
 int main() {
+  testCosmicRayFineGhosts();
+  testCosmicRaySignalSpeed();
+  testCosmicRayNegativeRefused();
+  testCosmicRayTwoLevel();
+  testCosmicRayOffIdentical();
+  testCosmicRayExpansion();
+  testCosmicRayRanksAndRefusal();
+  testCosmicRayMemoryPlan();
   testSameLevelPeriodicCounts();
   testPhysicalBoundaries();
   testCoarseFineMapping();
