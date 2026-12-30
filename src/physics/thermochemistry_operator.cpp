@@ -722,7 +722,11 @@ bool chemistryShadowSampleQualifies(std::uint64_t key, double sample_fraction) n
 }
 
 ChemistryEvidenceDecision decideChemistryEvidence(
-    std::uint64_t reference_failures, std::uint64_t cap_truncated, std::uint64_t samples) noexcept {
+    std::uint64_t reference_failures, std::uint64_t cap_truncated, std::uint64_t samples,
+    std::uint64_t chosen_cells, std::uint64_t stage_cap_cells) noexcept {
+  // First, so that the reported reason does not depend on the rank count
+  // either: which cells a cut stage reaches, and so which fail, does.
+  if (chosen_cells > stage_cap_cells) return ChemistryEvidenceDecision::kHeldStageCap;
   if (reference_failures != 0U) return ChemistryEvidenceDecision::kHeldReferenceFailure;
   if (cap_truncated != 0U) return ChemistryEvidenceDecision::kHeldStageCap;
   if (samples == 0U) return ChemistryEvidenceDecision::kHeldNoSamples;

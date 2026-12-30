@@ -3220,7 +3220,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
     totals.reference_failures = m_mpi_context.allreduceSumUint64(m_source_interval.shadow.reference_failures);
     totals.cap_truncated = m_mpi_context.allreduceSumUint64(m_source_interval.shadow.cap_truncated);
     totals.decision = physics::decideChemistryEvidence(
-        totals.reference_failures, totals.cap_truncated, totals.evaluations);
+        totals.reference_failures, totals.cap_truncated, totals.evaluations, totals.chosen_cells,
+        m_thermochemistry->config().shadow.max_cells);
     return totals;
   }
 
@@ -3659,8 +3660,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
     const std::uint64_t global_samples = m_mpi_context.allreduceSumUint64(current_shadow.samples);
     const std::uint64_t global_ion_samples = m_mpi_context.allreduceSumUint64(current_shadow.ion_samples);
     // C03/C04: learn only from complete evidence on the interval's chosen
-    // cells (BAR-B06): a stage cap that cut the sample or a failed reference
-    // holds the committed bias, and the reason is reported.
+    // cells (BAR-B06): more chosen cells than the stage cap, a cut sample or a
+    // failed reference holds the committed bias, and the reason is reported.
     const double bias = evidence.decision == physics::ChemistryEvidenceDecision::kUpdate
         ? physics::nextChemistryPromotionBias(committed_bias, global_max, global_samples)
         : committed_bias;

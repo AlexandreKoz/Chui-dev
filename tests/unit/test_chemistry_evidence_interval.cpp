@@ -55,10 +55,13 @@ void testRestartWithoutEvidenceKey() {
 
 void testDecision() {
   using D = p::ChemistryEvidenceDecision;
-  CHUI_REQUIRE(p::decideChemistryEvidence(0U, 0U, 3U) == D::kUpdate);
-  CHUI_REQUIRE(p::decideChemistryEvidence(1U, 0U, 3U) == D::kHeldReferenceFailure);
-  CHUI_REQUIRE(p::decideChemistryEvidence(0U, 1U, 3U) == D::kHeldStageCap);
-  CHUI_REQUIRE(p::decideChemistryEvidence(0U, 0U, 0U) == D::kHeldNoSamples);
+  CHUI_REQUIRE(p::decideChemistryEvidence(0U, 0U, 3U, 3U, 3U) == D::kUpdate);
+  CHUI_REQUIRE(p::decideChemistryEvidence(1U, 0U, 3U, 3U, 3U) == D::kHeldReferenceFailure);
+  CHUI_REQUIRE(p::decideChemistryEvidence(0U, 1U, 3U, 3U, 3U) == D::kHeldStageCap);
+  CHUI_REQUIRE(p::decideChemistryEvidence(0U, 0U, 0U, 0U, 3U) == D::kHeldNoSamples);
+  // More chosen cells than the cap, although no stage was cut.
+  CHUI_REQUIRE(p::decideChemistryEvidence(0U, 0U, 3U, 4U, 3U) == D::kHeldStageCap);
+  CHUI_REQUIRE(p::decideChemistryEvidence(1U, 0U, 3U, 4U, 3U) == D::kHeldStageCap);
   CHUI_REQUIRE(p::chemistryEvidenceDecisionName(D::kHeldReferenceFailure) == "held_reference_failure");
 }
 
