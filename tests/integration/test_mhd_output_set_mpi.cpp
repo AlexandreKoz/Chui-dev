@@ -884,11 +884,15 @@ void testSnapshotValidationAdmission(
   CHUI_REQUIRE(idle(governor));
   std::uint64_t ids_peak = 0U;
   std::uint64_t metadata_peak = 0U;
+  std::uint64_t stream_peak = 0U;
   for (const core::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
     if (owner.label == "io.snapshot.validation_ids") ids_peak = owner.peak_live_bytes;
     if (owner.label == "io.snapshot.set_metadata") metadata_peak = owner.peak_live_bytes;
+    if (owner.label == "io.snapshot.validation_stream") stream_peak = owner.peak_live_bytes;
   }
   CHUI_REQUIRE(allRanks(g_rank != 0 || (ids_peak == id_bytes && metadata_peak > 0U)));
+  // The chunk buffer: three doubles a row, for every row below the chunk size.
+  CHUI_REQUIRE(allRanks(g_rank != 0 || stream_peak == 3U * id_bytes));
   barrier();
   // Refusing size 0 would also refuse empty leases on the other ranks.
   RefusingSizePool pool(g_rank == 0 ? id_bytes : ~std::uint64_t{0});

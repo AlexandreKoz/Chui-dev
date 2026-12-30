@@ -832,6 +832,6 @@ radiation groups remain version 1.
 ### Memory admission of set completion (MHD-C20-04)
 
 Publishing and validating a snapshot set reserves its member metadata under `io.snapshot.set_metadata`, and the
-global `ParticleIDs` buffer of the uniqueness proof under `io.snapshot.validation_ids`, both before allocation.
+global `ParticleIDs` buffer of the uniqueness proof under `io.snapshot.validation_ids`, both before allocation, and its one streaming chunk under `io.snapshot.validation_stream`.
 `SnapshotReadOptions::memory_governor` is optional; without it the validator behaves as before. A completion that
 fails validation removes its own set marker in both layouts.
