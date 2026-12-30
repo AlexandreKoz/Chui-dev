@@ -5125,10 +5125,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     std::exception_ptr failure;
     std::span<const std::byte> local_requests;
     try {
-      // Validates module name and schema before the raw payload is exchanged.
-      if (!physics::loadAgnRefinementQueue(context.state).empty()) {
-        local_requests = context.state.sidecars.find(physics::k_agn_refinement_queue_module)->payload;
-      }
+      // Validates schema and size without decoding: nothing is allocated before
+      // the reservation below.
+      local_requests = physics::agnRefinementQueuePayload(context.state);
     } catch (...) {
       failure = std::current_exception();
     }
