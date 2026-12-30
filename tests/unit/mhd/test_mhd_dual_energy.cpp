@@ -746,6 +746,39 @@ void testLowBetaDissipationLoss(double pressure) {
 
 }  // namespace
 
+// D3: the cosmic ray energy lane is optional, follows the entropy lane and is
+// carried by copies and stage combinations.
+void testCosmicRayLane() {
+  using cosmosim::mhd::MhdGasStateSoa;
+  MhdGasStateSoa plain(4U);
+  CHUI_REQUIRE(plain.laneCount() == 6U && !plain.hasCosmicRays() && plain.cosmicRayEnergy().empty());
+  for (const bool entropy : {false, true}) {
+    MhdGasStateSoa a(4U, entropy, true);
+    CHUI_REQUIRE(a.laneCount() == (entropy ? 8U : 7U) && a.cosmicRayEnergy().size() == 4U);
+    CHUI_REQUIRE(a.lane(a.laneCount() - 1U).data() == a.cosmicRayEnergy().data());
+    CHUI_REQUIRE(!entropy || a.lane(6U).data() == a.entropy().data());
+    CHUI_REQUIRE(a.ownedCapacityBytes() > MhdGasStateSoa(4U, entropy).ownedCapacityBytes());
+    a.cosmicRayEnergy()[2] = 3.0;
+    MhdGasStateSoa copy;
+    copy.copyFrom(a);
+    CHUI_REQUIRE(copy.hasCosmicRays() && copy.cosmicRayEnergy()[2] == 3.0);
+    MhdGasStateSoa mix;
+    mix.assignLinearCombination(0.5, a, 0.5, copy);
+    CHUI_REQUIRE(mix.hasCosmicRays() && mix.cosmicRayEnergy()[2] == 3.0);
+  }
+  // Same lane count, different content: never combined.
+  MhdGasStateSoa entropy_only(4U, true);
+  MhdGasStateSoa cosmic_only(4U, false, true);
+  MhdGasStateSoa out;
+  bool threw = false;
+  try {
+    out.assignLinearCombination(0.5, entropy_only, 0.5, cosmic_only);
+  } catch (const cosmosim::mhd::MhdError&) {
+    threw = true;
+  }
+  CHUI_REQUIRE(threw);
+}
+
 int main(int argc, char** argv) {
   testSelectionRule();
   testColdAdvection();
