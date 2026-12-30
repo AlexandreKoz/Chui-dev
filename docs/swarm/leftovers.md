@@ -63,6 +63,9 @@ placement.
 | Lifecycle harness: regrid conservation omits magnetic and radiation fields, readback omits HDF5 attributes, no MHD or radiation deck tried, no example of the `phase:rank` refusal (composition: #274 is open) | #261 | Closing lane (placed here by the register) |
 | No committed AMR or recursive run or output readback of the chemistry evidence rule; sidecar keys undocumented in `restart_checkpointing.md` | #254 | A25 (proposed) |
 | The chemistry evidence sample hash repeats the same cells for about ten steps | #254 | A25 (proposed) |
+| No registered test compares a command-line resume with an uninterrupted run | #264 review | Closing lane |
+| Black hole exchange leases add up across rounds and account far more than is live | #271 review | Closing lane |
+| Ray segment admission charges once per ray while up to three lists can be held (found by reading) | #273 review | Closing lane |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
 | Composition transport still gets one child ID for a mixed ISM ghost | #188 | A7 (placed here by the register) |
 | Hot long-step cells still run out of chemistry substeps | #211 | A7 |
