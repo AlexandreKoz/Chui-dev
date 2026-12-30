@@ -49,7 +49,7 @@ placement.
 | At AMR reflux the neighbour test sees only the coarse cell's own patch; needs a new exchange between ranks. Moved here by the owner on 29 December | #215 | A23 |
 | C II and O I losses of the metal-ion ladder data get no CMB term; checked by #251: element tables already include the CMB, and the ladder term matters only at high redshift | #238, #251 | Lead |
 | The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 did not change them | #251 | A7 |
-| The resumed checkpoint is reserved after the reader has allocated it (#292 is open); active views and CFL metadata unconfirmed; the state handover check fails only in tests; per-step reservation not measured with several levels, MHD or star formation | #267, #286 | A24 |
+| Restart reads with pending flux registers or temporal history, and on several ranks, are not measured; the state kept during a resume startup is reserved after the read; active views and CFL metadata unconfirmed; the state handover check fails only in tests; per-step reservation not measured with several levels, MHD or star formation | #267, #286, #292 | A24 |
 | The multi-rank `chui --resume` command line is not run end to end for every row | #264 | Closing lane |
 | The startup layout sort scratch (8 B and one bit per cell) is not admitted | #268 | Closing lane |
 | The caller's deferred and outbound flux register lists are not admitted | #269 | Closing lane |
@@ -73,7 +73,7 @@ placement.
 | `report.budgets`, the friction sample arrays of the kick and sample stages, and the velocity and mass overlays are not reserved | #289 review | Closing lane |
 | Patch load and store, `packPrimitive` and prolongation drop `cr_gamma_pressure_comoving`, so filling it is not enough | #285 review | D3 |
 | The adaptive chemistry lifecycle runs only in `isolated_galaxy` mode and never derefines | #296 review | No order (A25 is merged) |
-| `integration_mhd_composition_tiled_multi_patch` exceeds its 120 s limit (183 s without it). Choice | full run at `4af7ced5` | No order (B9 is merged); question with the owner |
+| `integration_mhd_composition_tiled_boundary_wall` runs close to its 120 s limit (97 to 117 s, and it timed out once on the #291 review). Choice | #291 review | No order (B9 is merged) |
 | Grey cosmic rays: MHD coupling and pressure, state, AMR, ranks, injection, losses, restart number 29 and output; runs still refused | #278 | D3 |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
 | `diffuseRkl2` refuses negative energy on entry, so round-off from advection or streaming would stop a run | #278 review, #285 | D3 |
