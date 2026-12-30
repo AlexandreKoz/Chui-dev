@@ -705,6 +705,11 @@ bool maybeWriteOutputs(
                                  : "io.snapshot.readback");
     } catch (...) {
       snapshot_readback_admission_failure = std::current_exception();
+      // As for a failed readback below: the one-rank file is already written.
+      if (single_file_snapshot && !collective_single_file) {
+        std::error_code ignored;
+        std::filesystem::remove(report.snapshot_path, ignored);
+      }
     }
     FailureCoordinator(services).rethrowCollectiveFailure(
         snapshot_readback_admission_failure, "science snapshot readback memory admission");

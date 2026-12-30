@@ -844,12 +844,15 @@ void testPublicationFaults(
 // reservation of one rank can fail.
 class RefusingSizePool final : public core::NodeMemoryPool {
  public:
-  explicit RefusingSizePool(std::uint64_t refused) : m_inner(std::uint64_t{1} << 62U), m_refused(refused) {}
+  // `allow` matching requests pass first: attaching acquires the baseline,
+  // which can have the same size as the reservation to refuse.
+  explicit RefusingSizePool(std::uint64_t refused, int allow = 0)
+      : m_inner(std::uint64_t{1} << 62U), m_refused(refused), m_allow(allow) {}
   [[nodiscard]] bool tryAcquire(std::uint64_t bytes) noexcept override {
-    return bytes != m_refused && m_inner.tryAcquire(bytes);
+    return !refuses(bytes) && m_inner.tryAcquire(bytes);
   }
   [[nodiscard]] bool tryAcquireBelow(std::uint64_t bytes, std::uint64_t limit) noexcept override {
-    return bytes != m_refused && m_inner.tryAcquireBelow(bytes, limit);
+    return !refuses(bytes) && m_inner.tryAcquireBelow(bytes, limit);
   }
   void forceAcquire(std::uint64_t bytes) noexcept override { m_inner.forceAcquire(bytes); }
   void release(std::uint64_t bytes) noexcept override { m_inner.release(bytes); }
@@ -857,8 +860,11 @@ class RefusingSizePool final : public core::NodeMemoryPool {
   [[nodiscard]] std::uint64_t usedBytes() const noexcept override { return m_inner.usedBytes(); }
 
  private:
+  [[nodiscard]] bool refuses(std::uint64_t bytes) noexcept { return bytes == m_refused && m_allow-- <= 0; }
+
   core::ProcessLocalNodeMemoryPool m_inner;
   std::uint64_t m_refused = 0U;
+  int m_allow = 0;
 };
 
 // MHD-C20-04: the completion marker and the independent set validation that
@@ -905,6 +911,23 @@ void testSnapshotValidationAdmission(
   (void)writeOutputs(frozen, state, mpi, governor, root / "validation_refused", true, false);
   CHUI_REQUIRE(idle(governor));
   barrier();
+  // One rank: a refused readback reservation comes after the file is written.
+  if (mpi.worldSize() == 1) {
+    std::uint64_t readback_bytes = 0U;
+    for (const core::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+      if (owner.label == "io.snapshot.readback") readback_bytes = owner.peak_live_bytes;
+    }
+    CHUI_REQUIRE(readback_bytes > 0U);
+    RefusingSizePool readback_pool(readback_bytes, 1);
+    governor.attachNodePool(&readback_pool);
+    const std::string refused = errorOf([&]() {
+      (void)writeOutputs(frozen, state, mpi, governor, root / "readback_refused", true, false);
+    });
+    governor.detachNodePool();
+    CHUI_REQUIRE(!refused.empty());
+    (void)writeOutputs(frozen, state, mpi, governor, root / "readback_refused", true, false);
+    CHUI_REQUIRE(idle(governor));
+  }
 }
 
 void testRestartSetFaults(
