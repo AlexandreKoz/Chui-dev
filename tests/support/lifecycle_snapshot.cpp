@@ -3,6 +3,7 @@
 #include <hdf5.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -84,7 +85,12 @@ bool compositionValues(const co::GasCompositionSidecar& sidecar, const std::stri
   else if (name == "CHUI_DustMassFractions") fractions(layout.dust_lane_begin, layout.dust_lane_count);
   else if (name == "CHUI_IonStageMassFractions") fractions(layout.ion_lane_begin, layout.ion_lane_count);
   else if (name == "CHUI_SgsSpecificEnergy") fractions(layout.sgs_energy_lane, 1U);
-  else if (name == "CHUI_MeanMolecularWeight") out.push_back(sidecar.mean_molecular_weight[row]);
+  // A checkpoint does not store mu (it is derived), so a restored state has
+  // none: the dataset then needs naming.
+  else if (name == "CHUI_MeanMolecularWeight") {
+    if (std::isnan(sidecar.mean_molecular_weight[row])) return false;
+    out.push_back(sidecar.mean_molecular_weight[row]);
+  }
   else if (name == "CHUI_ChemistryModelDwellYears") out.push_back(sidecar.model_dwell_years[row]);
   else if (name == "CHUI_IsmRegimeDwellYears") out.push_back(sidecar.ism_regime_dwell_years[row]);
   else if (name == "CHUI_ChemistryModelTag") out.push_back(sidecar.chemistry_model_tag[row]);
@@ -120,7 +126,8 @@ bool isComposition(const std::string& name) {
 }  // namespace
 
 void recordSnapshotDatasets(const std::vector<std::filesystem::path>& members, const co::SimulationState& state,
-                            double scale_factor, Record& expected, Record& from_files) {
+                            const co::GasCompositionSidecar* composition, double scale_factor, Record& expected,
+                            Record& from_files) {
   require(!members.empty(), "no snapshot file");
   // This rank's side of the datasets read here.
   std::set<std::string> read_here;
@@ -188,8 +195,7 @@ void recordSnapshotDatasets(const std::vector<std::filesystem::path>& members, c
         const auto* identity = state.gas_cell_identity.findByGasCellId(state.gas_cells.gas_cell_id[row]);
         require(identity != nullptr, "cell without identity");
         values.push_back(static_cast<double>(identity->owning_patch_id));
-      } else if (!state.gas_composition.enabled() ||
-                 !compositionValues(state.gas_composition, name, row, values)) {
+      } else if (composition == nullptr || !compositionValues(*composition, name, row, values)) {
         continue;  // the state does not hold it: the file's values stay extra
       }
       for (std::size_t c = 0; c < values.size(); ++c) {
@@ -197,6 +203,11 @@ void recordSnapshotDatasets(const std::vector<std::filesystem::path>& members, c
       }
     }
     if (name == "OwningPatchIDs") expected[Key{k_exact_marker, field}] = 1.0;
+  }
+  // A run with a composition must have written it.
+  if (composition != nullptr && state.cells.size() > 0U &&
+      !read_here.contains("PartType0/CHUI_ElementMassFractions")) {
+    expected[Key{"dataset:PartType0/CHUI_ElementMassFractions", "all"}] = 1.0;
   }
 }
 

@@ -26,7 +26,9 @@ inline constexpr const char* k_exact_marker = "!exact";
 [[nodiscard]] std::string cellPoint(const core::SimulationState& state, std::size_t row);
 
 // The state of this rank. Gas rows of the particle table are "gas_mirror.*".
-void recordState(const core::SimulationState& state, int rank, Record& record);
+// `composition` is the run's gas composition, or null when it has none.
+void recordState(const core::SimulationState& state, int rank, const core::GasCompositionSidecar* composition,
+                 Record& record);
 void recordMagneticFaces(const core::SimulationState& state, int rank, Record& record);
 
 // The checkpoint fields that are not part of SimulationState.

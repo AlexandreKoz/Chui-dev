@@ -21,6 +21,7 @@ function(chui_add_lifecycle_test name source)
   set(target test_integration_${name})
   add_executable(${target} ${source})
   target_link_libraries(${target} PRIVATE chui_lifecycle_harness)
+  target_compile_definitions(${target} PRIVATE ${ARGN})
   set(work ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/${name})
   foreach(np IN ITEMS 1 2 4)
     set(test integration_${name}_mpi_np${np})
@@ -80,4 +81,20 @@ function(chui_add_lifecycle_break_tests name)
     PASS_REGULAR_EXPRESSION "lifecycle: ranks 1 vs 2: [0-9]+ differences")
   set_tests_properties(integration_lifecycle_stale_records PROPERTIES
     PASS_REGULAR_EXPRESSION "left by another build or case")
+endfunction()
+
+# The composition must be compared too: one lane of a species case is changed.
+function(chui_add_lifecycle_species_break_tests name)
+  set(exe $<TARGET_FILE:test_integration_${name}>)
+  foreach(stage IN ITEMS restart readback)
+    add_test(NAME integration_lifecycle_break_species_${stage}
+      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1 ${MPIEXEC_PREFLAGS} ${exe} ${MPIEXEC_POSTFLAGS}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/break_species_${stage} break_species_${stage})
+    set_tests_properties(integration_lifecycle_break_species_${stage} PROPERTIES
+      LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 900)
+  endforeach()
+  set_tests_properties(integration_lifecycle_break_species_restart PROPERTIES
+    PASS_REGULAR_EXPRESSION "composition.lane_0")
+  set_tests_properties(integration_lifecycle_break_species_readback PROPERTIES
+    PASS_REGULAR_EXPRESSION "dataset:PartType0/CHUI_ElementMassFractions")
 endfunction()

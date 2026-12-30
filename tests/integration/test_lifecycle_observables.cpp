@@ -276,13 +276,12 @@ int main(int argc, char** argv) {
       {"gravity_state.world_size", "it is the rank count"},
       {"metadata.config_hash*", "the deck states mpi_ranks_expected, so its hash differs"},
   };
-  const std::string composition =
-      "the snapshot reader does not load the species sidecar and the harness cannot yet compare it; the sightline "
-      "products under test are FITS files, read back in check";
-  test_case.readback_omits.push_back({"sidecar.chui_gas_composition_v1*", composition});
-  test_case.readback_omits.push_back({"dataset:PartType0/CHUI_*", composition});
-  test_case.rank_omits.push_back({"sidecar.chui_gas_composition_v1*",
-                                  "the record keys this module sidecar by rank, so its entries differ in name"});
+  test_case.readback_omits.push_back({"dataset:PartType0/CHUI_MeanMolecularWeight",
+                                      "mu is derived and a checkpoint does not store it"});
+  test_case.ranks.fields["composition.last_error_estimate"] = {
+      .relative = 1.0e-6, .reason = "a small difference of abundances, which magnifies round-off (measured 1.6e-7)"};
+  test_case.ranks.fields["composition.last_element_fraction_residual"] = {
+      .absolute = 1.0e-14, .reason = "the round-off left over from a sum of fractions that is 1 (measured 6e-16)"};
   // Measured: one dark matter x velocity that nearly cancels (3.1e-5, against
   // gas velocities of order 1) differs by 3.9e-16 between 1 and 2 ranks.
   test_case.ranks.fields["particle.velocity_x"] = {

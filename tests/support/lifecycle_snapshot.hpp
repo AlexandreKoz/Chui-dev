@@ -16,6 +16,7 @@ namespace cosmosim::test_support::lifecycle {
 // as "dataset:<path>" with no counterpart, so a case must name it.
 // `expected` gets this rank's values; `from_files` covers the whole run.
 void recordSnapshotDatasets(const std::vector<std::filesystem::path>& members, const core::SimulationState& state,
-                            double scale_factor, Record& expected, Record& from_files);
+                            const core::GasCompositionSidecar* composition, double scale_factor, Record& expected,
+                            Record& from_files);
 
 }  // namespace cosmosim::test_support::lifecycle
