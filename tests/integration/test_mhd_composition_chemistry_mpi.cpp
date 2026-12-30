@@ -525,9 +525,9 @@ int main(int argc, char** argv) {
     const bool feedback = name == "feedback";
     const bool lifecycle = name == "lifecycle" || derefine;
     const std::uint64_t steps = derefine ? k_derefine_steps : k_steps;
-    // Magnetized 16^3 leaves exceed the MP02 per-cell limit, so only MHD off
-    // uses them.
-    if (derefine && !mhd) {
+    // The longest cases use 16^3 leaves, which keeps a debug build inside the
+    // test limit. Magnetized 16^3 leaves fit MP02 on 4-cell tiles.
+    if (derefine || feedback) {
       k_side = 16U;
       k_cells = k_side * k_side * k_side;
     }
