@@ -136,7 +136,9 @@ struct ThermochemistryCellInput {
   // selected ladders, frozen over this light-network/energy solve (packed in
   // MetalIonElementSet::stageOffset order), and the free electrons they add
   // beyond the light network's own charge count (for carbon this is the
-  // ladder charge minus the NL97 C+ charge already carried by kCII).
+  // ladder charge minus the NL97 C+ charge already carried by kCII). For a
+  // reduced (hybrid) row of an adaptive run, which has no ladder and does not
+  // evolve kCII, it holds the electrons of the stored C+.
   std::array<double, k_metal_ion_stage_capacity> metal_ion_stage_cm3{};
   double metal_ion_electron_cm3 = 0.0;
   TransportedPhotoRates transported_photo{};

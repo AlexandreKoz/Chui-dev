@@ -2180,6 +2180,21 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_lifecycle_observables_maps_ranks PROPERTIES
         LABELS "integration;mpi" TIMEOUT 600 FIXTURES_REQUIRED lifecycle_observables_runs)
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
+      chui_add_lifecycle_test(lifecycle_amr_gas_adaptive tests/integration/test_lifecycle_amr_gas.cpp)
+      target_compile_definitions(test_integration_lifecycle_amr_gas_adaptive PRIVATE CHUI_LIFECYCLE_ADAPTIVE)
+      if(Python3_Interpreter_FOUND)
+        foreach(chui_resume_np IN ITEMS 1 2 4)
+          set(chui_resume_test integration_chemistry_adaptive_resume_mpi_np${chui_resume_np})
+          add_test(NAME ${chui_resume_test}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_chemistry_adaptive_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness>
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_amr_gas_adaptive/np${chui_resume_np}/inputs
+              ${chui_resume_np})
+          set_tests_properties(${chui_resume_test} PROPERTIES
+            LABELS "integration;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800
+            FIXTURES_REQUIRED lifecycle_amr_gas_adaptive_runs)
+        endforeach()
+      endif()
       chui_add_lifecycle_test(lifecycle_amr_gas_three_level tests/integration/test_lifecycle_amr_gas.cpp)
       target_compile_definitions(test_integration_lifecycle_amr_gas_three_level PRIVATE CHUI_LIFECYCLE_THREE_LEVEL)
       chui_add_lifecycle_test(lifecycle_hydro_muscl_ppm tests/integration/test_lifecycle_hydro_schemes.cpp)
@@ -2454,6 +2469,12 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_unit_chemistry_evidence_interval tests/unit/test_chemistry_evidence_interval.cpp)
   target_link_libraries(test_unit_chemistry_evidence_interval PRIVATE cosmosim_all)
   add_test(NAME unit_chemistry_evidence_interval COMMAND test_unit_chemistry_evidence_interval)
+  add_executable(test_unit_chemistry_adaptive_switching tests/unit/test_chemistry_adaptive_switching.cpp)
+  target_link_libraries(test_unit_chemistry_adaptive_switching PRIVATE cosmosim_all)
+  add_test(NAME unit_chemistry_adaptive_switching COMMAND test_unit_chemistry_adaptive_switching)
+  add_executable(test_unit_chemistry_adaptive_matched_cost tests/unit/test_chemistry_adaptive_matched_cost.cpp)
+  target_link_libraries(test_unit_chemistry_adaptive_matched_cost PRIVATE cosmosim_all)
+  add_test(NAME unit_chemistry_adaptive_matched_cost COMMAND test_unit_chemistry_adaptive_matched_cost)
   # C03/C04: order/decomposition-independent chemistry shadow sampling.
   add_executable(test_unit_chemistry_shadow_sampling tests/unit/test_chemistry_shadow_sampling.cpp)
   target_link_libraries(test_unit_chemistry_shadow_sampling PRIVATE cosmosim_all)
