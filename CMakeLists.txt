@@ -2194,7 +2194,7 @@ if(COSMOSIM_ENABLE_TESTS)
       tests/integration/test_mhd_composition_chemistry_mpi.cpp)
     target_include_directories(test_integration_mhd_composition_chemistry_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(test_integration_mhd_composition_chemistry_mpi PRIVATE cosmosim_all)
-    foreach(chui_b3_case IN ITEMS hybrid detailed adaptive equilibrium lifecycle derefine derefine_hydro dust ladder feedback zfast)
+    foreach(chui_b3_case IN ITEMS hybrid detailed adaptive equilibrium lifecycle derefine derefine_restart derefine_retry derefine_hydro dust ladder feedback zfast)
       foreach(chui_b3_np IN ITEMS 1 2 4)
         set(chui_b3_test integration_mhd_composition_chemistry_${chui_b3_case}_mpi_np${chui_b3_np})
         add_test(

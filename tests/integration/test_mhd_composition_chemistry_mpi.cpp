@@ -517,7 +517,13 @@ int main(int argc, char** argv) {
     if (name == "equilibrium") backend = "equilibrium_primordial";
     // "derefine": step 1 splits the dense leaf, step 2 merges the refined thin
     // leaf, step 3 advances on the new layout. "derefine_hydro": MHD off.
-    const bool derefine = name == "derefine" || name == "derefine_hydro";
+    // With MHD the run is split so each part fits the test limit in a debug
+    // build: "derefine" (budgets and rank agreement), "derefine_restart" and
+    // "derefine_retry". "derefine_hydro" does all three.
+    const bool restart_only = name == "derefine_restart";
+    const bool retry_only = name == "derefine_retry";
+    const bool budgets_only = name == "derefine";
+    const bool derefine = budgets_only || restart_only || retry_only || name == "derefine_hydro";
     const bool mhd = name != "derefine_hydro";
     // "zfast": the hybrid case with z-fastest rows, compared against the
     // x-fastest one-rank result. "feedback": a supernova in magnetized gas.
@@ -525,9 +531,10 @@ int main(int argc, char** argv) {
     const bool feedback = name == "feedback";
     const bool lifecycle = name == "lifecycle" || derefine;
     const std::uint64_t steps = derefine ? k_derefine_steps : k_steps;
-    // The longest cases use 16^3 leaves, which keeps a debug build inside the
-    // test limit. Magnetized 16^3 leaves fit MP02 on 4-cell tiles.
-    if (derefine || feedback) {
+    // Magnetized derefinement on several ranks exceeds the MP02 per-cell limit
+    // on 16^3 leaves, so only MHD off uses them there. Feedback uses 16^3 to
+    // stay inside the test limit in a debug build.
+    if ((derefine && !mhd) || feedback) {
       k_side = 16U;
       k_cells = k_side * k_side * k_side;
     }
@@ -581,28 +588,97 @@ int main(int argc, char** argv) {
     wf::ReferenceWorkflowOptions clean_options{.initial_state_override = &initial, .max_steps_override = steps};
     clean_options.dt_time_code = k_dt;
     clean_options.write_outputs = true;
-    const auto clean_report = runner.run(root / "clean", clean_options);
-    const std::filesystem::path clean_path = clean_report.restart_path;
-    const auto clean = read(clean_report);
-    requireValidRows(clean.second, frozen.config);
+    std::filesystem::path clean_path;
+    ReadBack clean;
+    if (!retry_only) {
+      const auto clean_report = runner.run(root / "clean", clean_options);
+      clean_path = clean_report.restart_path;
+      clean = read(clean_report);
+      requireValidRows(clean.second, frozen.config);
+    }
 
-    const auto opening = run("opening", {.initial_state_override = &initial, .max_steps_override = steps - 1U});
-    const auto resumed = run("resumed", {.restart_state_override = &opening.first, .max_steps_override = 1U});
-    requireSame(resumed, clean, "restart continuation", lifecycle);
+    ReadBack opening;
+    if (!budgets_only) {
+      opening = run("opening", {.initial_state_override = &initial, .max_steps_override = steps - 1U});
+    }
+    if (!budgets_only && !retry_only) {
+      const auto resumed = run("resumed", {.restart_state_override = &opening.first, .max_steps_override = 1U});
+      requireSame(resumed, clean, "restart continuation", lifecycle);
+    }
 
     // The last rank (without gas on four) rejects the last step once; the retry
     // runs at half the interval and must equal a clean half step.
-    const auto retried = run("retried", {.initial_state_override = &initial,
-                                         .max_steps_override = steps,
-                                         .global_step_test_reject_point =
-                                             wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf,
-                                         .global_step_test_reject_step = steps - 1U,
-                                         .global_step_test_reject_rank = world_size - 1});
-    wf::ReferenceWorkflowOptions half{.restart_state_override = &opening.first, .max_steps_override = 1U};
-    half.dt_time_code = 0.5 * k_dt;
-    half.write_outputs = true;
-    const auto half_report = runner.run(root / "half", half);
-    requireSame(retried, read(half_report), "retried step", lifecycle);
+    if (!budgets_only && !restart_only) {
+      const auto retried = run("retried", {.initial_state_override = &initial,
+                                           .max_steps_override = steps,
+                                           .global_step_test_reject_point =
+                                               wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf,
+                                           .global_step_test_reject_step = steps - 1U,
+                                           .global_step_test_reject_rank = world_size - 1});
+      wf::ReferenceWorkflowOptions half{.restart_state_override = &opening.first, .max_steps_override = 1U};
+      half.dt_time_code = 0.5 * k_dt;
+      half.write_outputs = true;
+      const auto half_report = runner.run(root / "half", half);
+      requireSame(retried, read(half_report), "retried step", lifecycle);
+    }
+
+    if (restart_only || retry_only) {
+      std::filesystem::remove(table.path);
+      MPI_Barrier(MPI_COMM_WORLD);
+      MPI_Finalize();
+      return 0;
+    }
+
+    if (name == "dust" || name == "ladder") {
+      // Element by element, gas plus dust, against the open x boundaries: the
+      // leaf 0 state (rho = 2) flows in and the leaf 2 state (rho = 1) flows
+      // out at v_x = 0.4 through a unit face. Sputtering moves mass between a
+      // dust lane and its elements, and chemistry moves it between species.
+      // The initial state holds every leaf, also on a rank that owns none.
+      const auto& d = initial.gas_composition.descriptor();
+      CHUI_REQUIRE(d.element_lane_count == ph::k_chemical_element_count && d.dust_lane_count == 2U);
+      const auto element = [&](ph::ChemicalElement e) {
+        return d.element_lane_begin + static_cast<std::uint32_t>(e);
+      };
+      using E = ph::ChemicalElement;
+      // Dust lanes: silicate (MgFeSiO4), then carbonaceous.
+      const std::vector<std::vector<std::uint32_t>> groups{
+          {element(E::kH)}, {element(E::kHe)}, {element(E::kC), d.dust_lane_begin + 1U},
+          {element(E::kN)}, {element(E::kNe)}, {element(E::kS)}, {element(E::kCa)},
+          {element(E::kO), element(E::kMg), element(E::kSi), element(E::kFe), d.dust_lane_begin}};
+      std::vector<double> totals(groups.size(), 0.0);
+      for (std::size_t i = 0; i < groups.size(); ++i) {
+        for (const std::uint32_t lane : groups[i]) {
+          for (std::size_t row = 0; row < clean.second.cells.size(); ++row) {
+            totals[i] += clean.second.gas_composition.value(lane, row);
+          }
+        }
+      }
+      MPI_Allreduce(MPI_IN_PLACE, totals.data(), static_cast<int>(totals.size()), MPI_DOUBLE, MPI_SUM,
+                    MPI_COMM_WORLD);
+      double worst = 0.0;
+      for (std::size_t i = 0; i < groups.size(); ++i) {
+        double start = 0.0;
+        double inflow = 0.0;
+        double outflow = 0.0;
+        for (const std::uint32_t lane : groups[i]) {
+          for (std::size_t row = 0; row < initial.cells.size(); ++row) {
+            start += initial.gas_composition.value(lane, row);
+          }
+          inflow += initial.gas_composition.value(lane, 0U) / initial.cells.mass_code[0];
+          const std::size_t last = 2U * k_cells;
+          outflow += initial.gas_composition.value(lane, last) / initial.cells.mass_code[last];
+        }
+        const double expected = start + static_cast<double>(steps) * 0.4 * k_dt * (2.0 * inflow - 1.0 * outflow);
+        if (expected == 0.0) {
+          CHUI_REQUIRE(totals[i] == 0.0);
+          continue;
+        }
+        worst = std::max(worst, std::abs(totals[i] - expected) / expected);
+      }
+      if (rank == 0) std::printf("%s np=%d: worst element budget error %.3e\n", name.c_str(), world_size, worst);
+      CHUI_REQUIRE(worst <= 1.0e-10);
+    }
 
     if (derefine) {
       const auto layout = ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(frozen.config.physics));
@@ -680,6 +756,28 @@ int main(int argc, char** argv) {
       CHUI_REQUIRE(returned > 1.0e-6);
       CHUI_REQUIRE(std::abs((on[0] + on[1]) - (off[0] + off[1])) <= 1.0e-12 * off[0]);
       CHUI_REQUIRE(on[3] > off[3] && on[4] > off[4] && on[5] - off[5] > 0.0);
+      // Element by element: what the lanes gain is what the star returned.
+      const auto& d = initial.gas_composition.descriptor();
+      std::vector<double> gain(d.element_lane_count + d.dust_lane_count, 0.0);
+      for (std::size_t i = 0; i < gain.size(); ++i) {
+        const std::uint32_t lane = i < d.element_lane_count
+            ? d.element_lane_begin + static_cast<std::uint32_t>(i)
+            : d.dust_lane_begin + static_cast<std::uint32_t>(i - d.element_lane_count);
+        for (std::size_t row = 0; row < clean.second.cells.size(); ++row) {
+          gain[i] += clean.second.gas_composition.value(lane, row);
+        }
+        for (std::size_t row = 0; row < quiet.second.cells.size(); ++row) {
+          gain[i] -= quiet.second.gas_composition.value(lane, row);
+        }
+      }
+      MPI_Allreduce(MPI_IN_PLACE, gain.data(), static_cast<int>(gain.size()), MPI_DOUBLE, MPI_SUM,
+                    MPI_COMM_WORLD);
+      double lanes_gain = 0.0;
+      for (const double g : gain) {
+        CHUI_REQUIRE(g >= -1.0e-9 * returned);
+        lanes_gain += g;
+      }
+      CHUI_REQUIRE(std::abs(lanes_gain - returned) <= 1.0e-9 * returned);
       if (rank == 0) std::printf("feedback gas energy on %.17g off %.17g\n", on[2], off[2]);
       CHUI_REQUIRE(on[2] > off[2] * (1.0 + 1.0e-9));
     }
