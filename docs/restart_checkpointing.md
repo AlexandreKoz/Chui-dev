@@ -1056,5 +1056,7 @@ When `RestartWritePolicy::memory_governor` is set, `writeRestartCheckpointHdf5` 
 building them, and throws `core::MemoryAdmissionError` without creating a file when they do not fit. The workflow
 passes its own governor. The file schema is unchanged.
 
-The reader's `restart.readback.candidate` reservation, taken from the file's dimensions before anything is allocated,
-now covers the measured read (particles, gas identity and scheduler rows, plus 256 KiB of fixed buffers).
+The reader's `restart.readback.candidate` reservation is taken before anything is allocated. It is the larger of an
+estimate from the row dimensions and 1.75 times the bytes of all datasets in the file, plus 256 KiB, so module sidecar,
+star, black hole, radiation and magnetic payloads are included. It was checked against the peak heap of one-rank reads
+of the test suite's checkpoints; checkpoints with pending flux registers or temporal history were not among them.

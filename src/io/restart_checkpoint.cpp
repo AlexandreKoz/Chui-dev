@@ -4664,6 +4664,49 @@ std::uint64_t restartReadCandidateStagingBytes(
   return length;
 }
 
+#if H5_VERSION_GE(1, 12, 0)
+using RestartObjectInfo = H5O_info2_t;
+#else
+using RestartObjectInfo = H5O_info_t;
+#endif
+
+// A24: bytes every dataset of the file holds. Module sidecar, star, black hole,
+// tracer, radiation and magnetic payloads are not in the row dimensions.
+[[nodiscard]] std::uint64_t restartDatasetBytes(hid_t file) {
+  struct Total {
+    std::uint64_t bytes = 0U;
+    bool failed = false;
+  } total;
+  const auto visit = [](hid_t root, const char* name, const RestartObjectInfo* info, void* data) -> herr_t {
+    if (info->type != H5O_TYPE_DATASET) return 0;
+    auto& sum = *static_cast<Total*>(data);
+    const hid_t dataset = H5Dopen2(root, name, H5P_DEFAULT);
+    const hid_t space = dataset >= 0 ? H5Dget_space(dataset) : -1;
+    const hid_t type = dataset >= 0 ? H5Dget_type(dataset) : -1;
+    const hssize_t points = space >= 0 ? H5Sget_simple_extent_npoints(space) : -1;
+    const std::size_t width = type >= 0 ? H5Tget_size(type) : 0U;
+    if (type >= 0) H5Tclose(type);
+    if (space >= 0) H5Sclose(space);
+    if (dataset >= 0) H5Dclose(dataset);
+    if (points < 0 || width == 0U ||
+        static_cast<std::uint64_t>(points) > (std::numeric_limits<std::uint64_t>::max() / 4U - sum.bytes) / width) {
+      sum.failed = true;
+      return 1;
+    }
+    sum.bytes += static_cast<std::uint64_t>(points) * width;
+    return 0;
+  };
+#if H5_VERSION_GE(1, 12, 0)
+  const herr_t status = H5Ovisit3(file, H5_INDEX_NAME, H5_ITER_NATIVE, visit, &total, H5O_INFO_BASIC);
+#else
+  const herr_t status = H5Ovisit(file, H5_INDEX_NAME, H5_ITER_NATIVE, visit, &total);
+#endif
+  if (status < 0 || total.failed) {
+    throw std::runtime_error("restart reader: cannot size the checkpoint datasets before allocating");
+  }
+  return total.bytes;
+}
+
 [[nodiscard]] RestartReadCandidateDimensions preflightRestartCandidateDimensions(
     hid_t file, const RestartReadPolicy& policy) {
   RestartReadCandidateDimensions dims;
@@ -5425,7 +5468,11 @@ RestartReadResult readRestartCheckpointHdf5(
   // candidate could ever become canonical (caller decides publication).
   const RestartReadCandidateDimensions candidate_dims =
       preflightRestartCandidateDimensions(file.get(), policy);
-  const std::uint64_t candidate_bytes = restartReadCandidateStagingBytes(candidate_dims);
+  // Rows bound the state lanes; the file's own datasets bound everything it
+  // carries (measured at up to 1.5 times their size, plus fixed buffers).
+  const std::uint64_t dataset_bytes = restartDatasetBytes(file.get());
+  const std::uint64_t candidate_bytes = std::max(
+      restartReadCandidateStagingBytes(candidate_dims), dataset_bytes + dataset_bytes * 3U / 4U + 256U * 1024U);
   core::MemoryReservation readback_reservation;
   if (policy.memory_governor != nullptr && candidate_bytes > 0U) {
     readback_reservation = policy.memory_governor->reserve(

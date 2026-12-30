@@ -148,7 +148,7 @@ int main() {
   cosmosim::workflows::ReferenceWorkflowOptions options;
   options.initial_state_override = &source;
   const auto report = runner.run(output, options);
-  const auto checkpoint = cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
+  auto checkpoint = cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
 
   cosmosim::core::HierarchicalTimeBinScheduler particles(checkpoint.scheduler_state.max_bin);
   particles.importPersistentState(checkpoint.scheduler_state);
@@ -207,5 +207,24 @@ int main() {
       static_cast<unsigned long long>(read_reserved));
   std::fflush(stdout);
   CHUI_REQUIRE(read_used <= static_cast<std::int64_t>(read_reserved));
+
+  // Module payloads are not in the row dimensions; the reservation covers them.
+  checkpoint.state.sidecars.upsert(
+      {.module_name = "memory_probe", .schema_version = 1U, .payload = std::vector<std::byte>(8U * 1024U * 1024U)});
+  cosmosim::io::writeRestartCheckpointHdf5(output / "sidecar.hdf5", payload, cosmosim::io::RestartWritePolicy{});
+  cosmosim::core::MemoryGovernor sidecar_governor;
+  const std::int64_t sidecar_before = g_live.load();
+  g_peak = sidecar_before;
+  {
+    const auto again = cosmosim::io::readRestartCheckpointHdf5(
+        output / "sidecar.hdf5", cosmosim::io::RestartReadPolicy{.memory_governor = &sidecar_governor});
+    CHUI_REQUIRE(again.state.sidecars.find("memory_probe") != nullptr);
+  }
+  const std::int64_t sidecar_used = g_peak.load() - sidecar_before;
+  const std::uint64_t sidecar_reserved = sidecar_governor.snapshot().peak_accounted_bytes;
+  std::printf("restart read with module sidecar: used=%lld reserved=%llu\n", static_cast<long long>(sidecar_used),
+      static_cast<unsigned long long>(sidecar_reserved));
+  std::fflush(stdout);
+  CHUI_REQUIRE(sidecar_used <= static_cast<std::int64_t>(sidecar_reserved));
   return 0;
 }
