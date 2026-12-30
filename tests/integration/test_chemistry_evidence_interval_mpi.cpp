@@ -4,7 +4,8 @@
 //
 // Modes: "learn" (more evaluations in the interval than the per-stage cap),
 // "ranks" (same chosen cells and bias on every rank count, after a retry and
-// after a restart), "cap" (a cut sample holds the bias).
+// after a restart), "cap" (a cut sample holds the bias), "budget" (more chosen
+// cells than the stage cap holds the bias on every rank count).
 #include <mpi.h>
 
 #include <algorithm>
@@ -244,6 +245,14 @@ int main(int argc, char** argv) {
       say(rank, "retried", retried);
       CHUI_REQUIRE(retried == clean);
       CHUI_REQUIRE(value(retried, "promotion_bias") == "2.5");
+    } else if (mode == "budget") {
+      // 32 chosen cells, budget 40 above a stage cap of 12. One rank cuts its
+      // stages and four ranks (8 cells each) do not; the decision must agree.
+      const Run run{workspace.root(), world_size, 12U, 40U};
+      const std::string text = sidecarText(run("budget", one_step));
+      say(rank, "budget", text);
+      CHUI_REQUIRE(value(text, "promotion_bias") == "2");
+      CHUI_REQUIRE(value(text, "last_bias_update") == "held_stage_cap");
     } else {
       CHUI_REQUIRE(mode == "cap");
       // One solve per rank and stage cannot cover 10 chosen cells on 1 to 4 ranks.

@@ -2133,7 +2133,7 @@ if(COSMOSIM_ENABLE_TESTS)
     add_executable(test_integration_chemistry_evidence_interval_mpi
       tests/integration/test_chemistry_evidence_interval_mpi.cpp)
     target_link_libraries(test_integration_chemistry_evidence_interval_mpi PRIVATE cosmosim_all)
-    foreach(chui_evidence_case IN ITEMS learn ranks cap)
+    foreach(chui_evidence_case IN ITEMS learn ranks cap budget)
       foreach(chui_evidence_np IN ITEMS 1 2 4)
         set(chui_evidence_test integration_chemistry_evidence_${chui_evidence_case}_mpi_np${chui_evidence_np})
         add_test(
