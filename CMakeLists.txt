@@ -2180,6 +2180,21 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_lifecycle_observables_maps_ranks PROPERTIES
         LABELS "integration;mpi" TIMEOUT 600 FIXTURES_REQUIRED lifecycle_observables_runs)
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
+      chui_add_lifecycle_test(lifecycle_amr_gas_adaptive tests/integration/test_lifecycle_amr_gas.cpp)
+      target_compile_definitions(test_integration_lifecycle_amr_gas_adaptive PRIVATE CHUI_LIFECYCLE_ADAPTIVE)
+      if(Python3_Interpreter_FOUND)
+        foreach(chui_resume_np IN ITEMS 1 2 4)
+          set(chui_resume_test integration_chemistry_adaptive_resume_mpi_np${chui_resume_np})
+          add_test(NAME ${chui_resume_test}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_chemistry_adaptive_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness>
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_amr_gas_adaptive/np${chui_resume_np}/inputs
+              ${chui_resume_np})
+          set_tests_properties(${chui_resume_test} PROPERTIES
+            LABELS "integration;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800
+            FIXTURES_REQUIRED lifecycle_amr_gas_adaptive_runs)
+        endforeach()
+      endif()
       chui_add_lifecycle_test(lifecycle_hydro_muscl_ppm tests/integration/test_lifecycle_hydro_schemes.cpp)
       target_compile_definitions(test_integration_lifecycle_hydro_muscl_ppm PRIVATE
         CHUI_H01_CASE="lifecycle_hydro_muscl_ppm" CHUI_H01_SCHEME="muscl_hancock" CHUI_H01_RECONSTRUCTION="piecewise_parabolic")

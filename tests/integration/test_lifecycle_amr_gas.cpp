@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,7 +24,12 @@ namespace lc = cosmosim::test_support::lifecycle;
 
 namespace {
 
-#ifdef CHUI_LIFECYCLE_SPECIES
+#ifdef CHUI_LIFECYCLE_ADAPTIVE
+// A25 (BAR-C03): the same case with adaptive chemistry and its shadow evidence
+// under recursive AMR stepping. Half the gas is warm and stays reduced, the
+// cold half is promoted.
+constexpr const char* k_name = "lifecycle_amr_gas_adaptive";
+#elif defined(CHUI_LIFECYCLE_SPECIES)
 // The same case with tracked species, so a gas composition goes through every
 // stage.
 constexpr const char* k_name = "lifecycle_amr_gas_species";
@@ -58,7 +65,12 @@ void writeGasIc(const std::filesystem::path& directory) {
   std::vector<double> velocity;
   std::vector<double> mass;
   std::vector<double> density;
-  const std::vector<double> energy(count, 1.0e-3);
+  std::vector<double> energy(count, 1.0e-3);
+#ifdef CHUI_LIFECYCLE_ADAPTIVE
+  for (std::size_t i = 0; i < count; ++i) {
+    if (i % n >= n / 2U) energy[i] = 100.0;  // about 1e4 K
+  }
+#endif
   std::vector<std::uint64_t> id;
   for (std::uint32_t k = 0; k < n; ++k) {
     for (std::uint32_t j = 0; j < n; ++j) {
@@ -135,6 +147,32 @@ double gasMass(const lc::Record& record) {
   }
   return mass;
 }
+
+#ifdef CHUI_LIFECYCLE_ADAPTIVE
+// What a run leaves behind, read back from disk: the evidence event of the run
+// records, the controller sidecar of the checkpoint and both chemistry fidelities.
+void requireAdaptiveEvidence(const lc::StageView& view) {
+  const auto* block = view.checkpoint.state.sidecars.find("chui_adaptive_chemistry_control_v1");
+  CHUI_REQUIRE(block != nullptr);
+  const std::string sidecar(reinterpret_cast<const char*>(block->payload.data()), block->payload.size());
+  CHUI_REQUIRE(sidecar.find("\nlast_bias_update=updated\n") != std::string::npos);
+  CHUI_REQUIRE(sidecar.find("\nlast_global_shadow_distinct_cells=64\n") != std::string::npos);
+  CHUI_REQUIRE(sidecar.find("\nlast_global_shadow_cell_digest=") != std::string::npos);
+  std::ifstream input(view.output_directory / "operational_events.json");
+  const std::string events((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  CHUI_REQUIRE(events.find("\"sources.chemistry_shadow_evidence\"") != std::string::npos);
+  CHUI_REQUIRE(events.find("\"chosen_cells\": \"64\"") != std::string::npos);
+  CHUI_REQUIRE(events.find("\"evidence_decision\": \"updated\"") != std::string::npos);
+  bool detailed = false;
+  bool reduced = false;
+  for (const auto& [key, value] : view.global) {
+    if (key.first != "composition.chemistry_model_tag") continue;
+    detailed = detailed || value == 0.0;
+    reduced = reduced || value == 1.0;
+  }
+  CHUI_REQUIRE(detailed && reduced);
+}
+#endif
 
 // One value of one product of one run is changed, on rank 0 (on every cell for
 // the faults that scale a field).
@@ -291,9 +329,12 @@ int main(int argc, char** argv) {
     const double mass = gasMass(view.global);
     if (view.label == "direct") initial_mass = mass;
     CHUI_REQUIRE(std::abs(mass - initial_mass) <= 1.0e-6 * initial_mass);
+#ifdef CHUI_LIFECYCLE_ADAPTIVE
+    requireAdaptiveEvidence(view);
+#endif
   };
 
-#ifdef CHUI_LIFECYCLE_SPECIES
+#if defined(CHUI_LIFECYCLE_SPECIES) || defined(CHUI_LIFECYCLE_ADAPTIVE)
   for (const auto& [key, value] : std::array<std::array<const char*, 2>, 5>{{
            {"thermochemistry_backend", "fixed_detailed"},
            {"metal_species_mode", "core_elements"},
@@ -303,7 +344,18 @@ int main(int argc, char** argv) {
     test_case.overrides.push_back({"physics", key, value});
   }
 #endif
-#ifdef CHUI_LIFECYCLE_SPECIES
+#ifdef CHUI_LIFECYCLE_ADAPTIVE
+  for (const auto& [key, value] : std::array<std::array<const char*, 2>, 5>{{
+           {"chemistry_adaptive_selection", "local_v1"},
+           {"chemistry_adaptive_min_dwell_years", "0"},
+           {"chemistry_shadow_sample_fraction", "1.0"},
+           {"chemistry_shadow_max_cells", "100000"},
+           {"chemistry_shadow_interval_evidence_cells", "64"}}}) {
+    test_case.overrides.push_back({"physics", key, value});
+  }
+  test_case.overrides.push_back({"numerics", "amr_time_stepping", "recursive_subcycling"});
+#endif
+#if defined(CHUI_LIFECYCLE_SPECIES) || defined(CHUI_LIFECYCLE_ADAPTIVE)
   test_case.readback_omits.push_back({"dataset:PartType0/CHUI_MeanMolecularWeight",
                                       "mu is derived and a checkpoint does not store it"});
   test_case.ranks.fields["composition.last_error_estimate"] = {
@@ -313,6 +365,13 @@ int main(int argc, char** argv) {
   test_case.ranks.fields["particle.velocity_x"] = {
       .relative = 1.0e-11, .absolute = 1.0e-15,
       .reason = "round-off; one slow dark matter particle differs by 4e-16"};
+#endif
+#ifdef CHUI_LIFECYCLE_ADAPTIVE
+  for (const char* key : {"sidecar.chui_adaptive_chemistry_control_v1",
+                          "sidecar.chui_adaptive_chemistry_control_v1.schema_version"}) {
+    test_case.readback_omits.push_back(
+        {key, "restart state the science snapshot does not carry; the check reads it from the checkpoint"});
+  }
 #endif
   // Breaking a stage or the case on purpose: each of these must fail.
   if (fault == "break_regrid") {
