@@ -5,7 +5,7 @@ It was not re-derived from the code, except where noted. On 29 December 2026 the
 and `RA03-a` was set to `no` (those functions are kernels that no run calls) and of `EXP-F02` to `partial`
 (photoionization now runs without MHD). `BAR-H01` and `C02` were set to `partial`: the closing lane could not show that a
 run reaches everything the v10 route asks of them, and unclear counts as not met. Rows touched by pull requests merged into
-`swarm/integration` up to `e6740ac9` are updated from those pull requests and their reviews; see
+`swarm/integration` up to `769c48f2` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -95,7 +95,7 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | B10 | PARTIAL | Merged with the mode off and not for science runs; acceptance test 1 fails; `MHD-F1` to `F3` open (#212) | B12, B11 |
 | C11 | PARTIAL | The dense-gas front abort is fixed; coarse-fine, comparison and accretion-front tests missing (#255) | C13 |
 | C12 | PARTIAL | Tables used in runs; no run from a deck alone, lifecycle and memory admission partly missing, output count waits for A6 (#253) | C13, C12 |
-| A24 | PARTIAL | Initial-condition, startup, per-step timestep and restart-writer memory admitted (#267, #286); the resumed checkpoint is reserved after it is read | A24 |
+| A24 | PARTIAL | Initial-condition, startup, per-step timestep and restart-writer memory admitted (#267, #286); the restart read is now reserved large enough (#292); the state kept during startup is reserved after the read | A24 |
 | B9 | PARTIAL | Derefinement, dust, ladder and feedback cases under MHD (#279); face-flux round-off after restart open; no real coefficient table | No order for the rest |
 | A25 | PARTIAL | Sample fix, C+ electrons kept, adaptive lifecycle, resume, switching and cost tests (#293); no refusal test for the row's memory reservations | No order for the rest |
 
@@ -113,12 +113,13 @@ means there is evidence. Anything else is **not met**, and the cell says why. "n
 or review shows it. "part" means the test or the review covers only part of the requirement; each review accepted its
 pull request, not the whole requirement. Registered tests of merged pull requests up to #284
 passed in the full run at `4af7ced5` (690 of 691), except `integration_mhd_composition_tiled_multi_patch`, which
-exceeds its 120 s limit. "pending" counts as not met, and so does a row marked "part". **Condition 3 and shared memory (owner, 29 December 2026):** the particle, gas and
+timed out at its 120 s limit (the owner raised it to 600 s, #291). "pending" counts as not met, and so does a row marked "part". **Condition 3 and shared memory (owner, 29 December 2026):** the particle, gas and
 initial-condition memory every run shares is not admitted, so condition 3 is not met for any requirement until it is
-(order A24, merged as partial in #267 and #286: a resumed checkpoint is counted only after the reader has allocated it). **Restart (owner, 29 December 2026):** restart conditions are checked through a resume option
+(order A24, merged as partial in #267 and #286: the reservation for reading a resumed checkpoint was enlarged by #292, and the state kept during startup is reserved
+only after the read). **Restart (owner, 29 December 2026):** restart conditions are checked through a resume option
 of the `chui` command. It exists since #264, but restart through it has not been shown for any row except where a cell
-says so, and the loaded checkpoint is not admitted before it is allocated. Tests added or changed by #285 to #289, #293
-and #294 are **pending** a later full run. **Lacks** counts the conditions not met. Requirements no
+says so, and the memory of a resume is not fully shown to be admitted. Tests added or changed by #285 to #289 and #291 to
+#294 are **pending** a later full run. **Lacks** counts the conditions not met. Requirements no
 merged pull request worked on are in the next table.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete | Lacks |
@@ -138,12 +139,12 @@ merged pull request worked on are in the next table.
 | `MHD-C20-02` | met | part: restart through `chui --resume` is not shown for this row | generic controller callbacks have no pre-allocation bound | met | met | `integration_mhd_composition_donor_stream_mpi_np4` | #208 | no | 2 |
 | `MHD-C20-03` | partial | whole row not shown (retry limits) | not shown | part | part | `integration_amr_regrid_kick_mhd_mpi_np4` | #177, #187 | no | 5 |
 | `MHD-C20-04` | met | part: readback on a two-level hierarchy on one rank, not from a parameter file (#283); ranks, retry and resume on a refined grid not shown | part: set metadata, validator IDs and streaming buffer reserved (#263, #282); shared memory is not (A24) | met | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247, #263, #281, #282, #283 | no | 2 |
-| `MHD-21A` | partial | part: retry and restart over tiled composition not shown; open-boundary admission now tested (#279); the two-leaf case (`integration_mhd_composition_tiled_multi_patch`) exceeds its 120 s limit (open with the owner) | part: own buffers admitted; shared state and initial conditions are not | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208, #279 | no | 4 |
+| `MHD-21A` | partial | part: retry and restart over tiled composition not shown; open-boundary admission now tested (#279) | part: own buffers admitted; shared state and initial conditions are not | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208, #279 | no | 4 |
 | `MHD-F1` | partial | mixed refine/coarsen untested | not shown | part | part | `unit_mhd_composite_prolongation` | #191, #200, #212 | no | 5 |
 | `MHD-F2` | met | coarse-fine EMF authority open | not shown | part | part | `unit_mhd_tiled_edge_consistency` | #189 | no | 4 |
 | `MHD-F3` | met | gravity and cooling work terms open | not shown | part | part | `unit_mhd_boundary_energy_budget`, `unit_mhd_expanding_energy_budget` | #189, #192 | no | 4 |
 | `MHD-F8` | partial | stale_within_cadence refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_mhd_mpi_np4`, `integration_mhd_composition_chemistry_hybrid_mpi_np4` | #187, #222 | no | 5 |
-| `MHD-MP02` | met | part: open, wall and two-leaf 16^3 non-ideal cases now tested (#279); the whole-row lifecycle is not judged; the two-leaf case (`integration_mhd_composition_tiled_multi_patch`) exceeds its 120 s limit (open with the owner) | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208, #279 | no | 4 |
+| `MHD-MP02` | met | part: open, wall and two-leaf 16^3 non-ideal cases now tested (#279); the whole-row lifecycle is not judged | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208, #279 | no | 4 |
 | `MHD-MP03` | met | label overflow and long regrid run untested | counted labels only | part | part | `integration_global_step_gas_retry_mhd_mpi_np4` | #213 | no | 4 |
 | `MHD-MP05` | met | not measured beyond the tiled cases | part: own buffers admitted; shared state and initial conditions are not | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no | 4 |
 | `RBA-K02` | met | fresh radiation state moved before the vote | part: own buffers admitted; shared state and initial conditions are not | part | part | `unit_source_transaction` | #175, #181, #214 | no | 4 |
@@ -598,7 +599,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `e6740ac9`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277 and #290 are this register's own updates. "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `769c48f2`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290 and #296 are this register's own updates. "Accepted" is the verdict of a separate review thread on
 the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 For the later pull requests, most are recorded only in their descriptions and in this table.
 A row not listed here was not changed. No row is source complete.
@@ -699,7 +700,9 @@ A row not listed here was not changed. No row is source complete.
 | #287 | Closing lane | accepted as partial | `BAR-H01` | Ideal-gas face states use gamma as Gamma1 |
 | #288 | Closing lane | accepted as partial | `BAR-H01` | Three-level AMR lifecycle case |
 | #289 | Closing lane | accepted as partial | `RBA-K08` | Black hole engine lists and friction samples reserved |
+| #291 | none | accepted | none | Two-leaf tiled MHD test limit raised from 120 to 600 s, chosen by the owner |
 | #293 | A25 | accepted as partial | `BAR-C03` | Adaptive chemistry lifecycle, resume, switching and cost tests; C+ electrons kept |
+| #292 | A24 | accepted as partial | none | The restart read reserves enough before it allocates |
 | #294 | Closing lane | accepted as partial | `RBA-K10` | AGN ledger and resolution flag written to output |
 | #212 | B10 | accepted as partial | `MHD-F1` | `mhd.dual_energy = entropy_v1`, off by default, not for science runs; false current at patch edges fixed |
 
@@ -727,5 +730,5 @@ A row not listed here was not changed. No row is source complete.
 | `08cd9139` | #261, #264, #268 to #271 | 628 passed within limits on at least one attempt; `mhd_level_stepper_dual_nonideal_mpi_2_rank` timed out twice on a slow machine (same time on `53143fb8`) |
 | `4af7ced5` | #254, #260, #261, #263, #264, #267 to #276, #278 to #284 | 690 passed, 1 failed: `integration_mhd_composition_tiled_multi_patch` times out at 120 s (183 s without the limit, 192 s at B9's own merge `2b1b5cb1`); the limit is unchanged |
 
-No full run covers #285 to #289, #293 or #294 yet. Branch runs, not counted here: #239 561 of
+No full run covers #285 to #289 or #291 to #294 yet. Branch runs, not counted here: #239 561 of
 561 at `c18e71b3`; #237 556 of 557 at `7f285f20`, the failure being the magnetic output memory race, which passed alone.
