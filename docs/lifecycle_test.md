@@ -34,6 +34,10 @@ integrator, PM cadence, time-step schedulers, force cache, output cadence, rando
 state. The record code names every member of each type, so a new member stops it compiling until someone decides how
 it is compared.
 
+A gas composition is compared cell by cell as `composition.*` (a checkpoint holds it as a module sidecar, which the
+harness restores), and in readback against the `CHUI_*` composition datasets. `lifecycle_amr_gas_species` is the
+example with tracked species. `CHUI_MeanMolecularWeight` is derived and not in a checkpoint, so a case names it.
+
 Readback compares the state with what the snapshot reader loads. The composition lanes, `OwningPatchIDs` and
 `/MHD/FaceFlux` are read from the files directly. Any other dataset the reader does not load appears as
 `dataset:<path>` and fails until the case names it. Checkpoint-only state is not part of a snapshot.

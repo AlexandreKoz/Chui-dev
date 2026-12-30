@@ -15,6 +15,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "lifecycle_snapshot.hpp"
 #include "multirank_snapshot_layout.hpp"
 
@@ -92,11 +93,27 @@ std::string readText(const fs::path& path) {
 
 // ----- records -----
 
+// The gas composition of a state. A checkpoint holds it as a module sidecar,
+// which this restores with the run's configured layout.
+std::optional<co::GasCompositionSidecar> compositionOf(const co::SimulationState& state,
+                                                       const co::FrozenConfig& config) {
+  if (state.gas_composition.enabled()) return state.gas_composition;
+  if (!cosmosim::physics::part2ThermochemistrySelected(config.config.physics)) return std::nullopt;
+  auto restored = cosmosim::physics::buildRestoredGasComposition(
+      state,
+      cosmosim::physics::CompositionLayout::make(
+          cosmosim::physics::compositionLayoutRequestFromConfig(config.config.physics)),
+      nullptr);
+  if (!restored.has_value()) return std::nullopt;
+  return std::move(restored->sidecar);
+}
+
 // Everything this rank's checkpoint holds.
 Record localRecord(const LifecycleCase& test_case, const cosmosim::io::RestartReadResult& checkpoint,
-                   const World& world) {
+                   const co::FrozenConfig& config, const World& world) {
   Record record;
-  recordState(checkpoint.state, world.rank, record);
+  const auto composition = compositionOf(checkpoint.state, config);
+  recordState(checkpoint.state, world.rank, composition ? &*composition : nullptr, record);
   recordCheckpoint(checkpoint, world.rank, record);
   if (test_case.record_extra) test_case.record_extra(checkpoint, record);
   return record;
@@ -384,7 +401,7 @@ Run Lifecycle::execute(Stage stage, const std::string& label, wf::ReferenceWorkf
   if (m_case.damage_for_self_test) {
     m_case.damage_for_self_test(label, m_world.size, run.checkpoint, *run.snapshot);
   }
-  run.global = gathered(localRecord(m_case, run.checkpoint, m_world), m_world);
+  run.global = gathered(localRecord(m_case, run.checkpoint, frozen, m_world), m_world);
   if (m_case.check) {
     m_case.check(StageView{.stage = stage, .label = label, .rank = m_world.rank, .world_size = m_world.size,
                            .config = frozen, .report = run.report, .checkpoint = run.checkpoint,
@@ -404,8 +421,9 @@ int finestLevel(const Record& record) {
 }
 
 // Cell boxes and conserved contents of this rank's cells, keyed by centre.
-Record conservedCells(const co::SimulationState& state) {
+Record conservedCells(const co::SimulationState& state, const co::FrozenConfig& config) {
   Record record;
+  const auto composition = compositionOf(state, config);
   for (std::size_t row = 0; row < state.cells.size(); ++row) {
     const std::string at = cellPoint(state, row);
     const std::size_t p = state.cells.patch_index[row];
@@ -425,10 +443,10 @@ Record conservedCells(const co::SimulationState& state) {
     record[{"conserved.energy", at}] =
         mass * (state.gas_cells.internal_energy_code[row] + 0.5 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
     record[{"conserved.metal_mass", at}] = state.gas_cells.metal_mass_code[row];
-    if (state.gas_composition.enabled()) {
-      const std::vector<double> lanes = state.gas_composition.packRow(row);
+    if (composition) {
+      const std::vector<double> lanes = composition->packRow(row);
       // The extensive lanes; packRow ends with per-row metadata.
-      for (std::size_t lane = 0; lane < state.gas_composition.descriptor().lane_count; ++lane) {
+      for (std::size_t lane = 0; lane < composition->descriptor().lane_count; ++lane) {
         record[{"conserved.lane_" + std::to_string(lane), at}] = lanes.at(lane);
       }
     }
@@ -512,8 +530,8 @@ void Lifecycle::regrid(const Run& direct) {
       execute(Stage::kRegrid, "regrid_unrefined",
               {.dt_time_code = m_case.regrid_dt_time_code, .max_steps_override = m_case.regrid_step}, &off);
 
-  const Record coarse = gathered(conservedCells(unrefined.checkpoint.state), m_world);
-  const Record fine = gathered(conservedCells(refined.checkpoint.state), m_world);
+  const Record coarse = gathered(conservedCells(unrefined.checkpoint.state, off), m_world);
+  const Record fine = gathered(conservedCells(refined.checkpoint.state, *m_config), m_world);
   std::size_t refined_cells = 0;
   const Record after = summedInto(coarse, fine, refined_cells);
   require(refined_cells > 0U, "regrid: no cell was split at regrid_step");
@@ -577,11 +595,15 @@ void Lifecycle::retry() {
 // What the snapshot holds, as read from disk, must equal the state at that step.
 void Lifecycle::readback(const Run& direct) const {
   Record from_state;
-  recordState(direct.checkpoint.state, m_world.rank, from_state);
+  const auto composition = compositionOf(direct.checkpoint.state, *m_config);
+  const co::GasCompositionSidecar* lanes = composition ? &*composition : nullptr;
+  recordState(direct.checkpoint.state, m_world.rank, lanes, from_state);
+  // The reader loads no composition: its datasets are compared below.
+  std::erase_if(from_state, [](const auto& entry) { return entry.first.first.starts_with("composition."); });
   Record from_files;
-  recordState(direct.snapshot->state, 0, from_files);
+  recordState(direct.snapshot->state, 0, nullptr, from_files);
   collapseRankValues(1, from_files);
-  recordSnapshotDatasets(direct.snapshot_files, direct.checkpoint.state,
+  recordSnapshotDatasets(direct.snapshot_files, direct.checkpoint.state, lanes,
                          direct.checkpoint.state.metadata.scale_factor, from_state, from_files);
   from_state = gathered(from_state, m_world);
   Excluded excluded("readback", m_case.readback_omits);

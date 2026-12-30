@@ -22,6 +22,14 @@ namespace lc = cosmosim::test_support::lifecycle;
 
 namespace {
 
+#ifdef CHUI_LIFECYCLE_SPECIES
+// The same case with tracked species, so a gas composition goes through every
+// stage.
+constexpr const char* k_name = "lifecycle_amr_gas_species";
+#else
+constexpr const char* k_name = "lifecycle_amr_gas";
+#endif
+
 void writeAttribute(hid_t group, const char* name, hid_t type, const void* value, hsize_t count) {
   const hid_t space = count == 0U ? H5Screate(H5S_SCALAR) : H5Screate_simple(1, &count, nullptr);
   const hid_t attribute = H5Acreate2(group, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
@@ -144,6 +152,20 @@ void scale(Lane& lane, double factor) {
 using Checkpoint = cosmosim::io::RestartReadResult;
 using Snapshot = cosmosim::io::SnapshotReadResult;
 
+// The first lane of the first row of the composition block: a header of 24
+// bytes, then the gas cell ID and the row's values.
+void changeFirstSpeciesLane(Checkpoint& checkpoint) {
+  const cosmosim::core::ModuleSidecarBlock* found = checkpoint.state.sidecars.find("chui_gas_composition_v1");
+  CHUI_REQUIRE(found != nullptr);
+  cosmosim::core::ModuleSidecarBlock block = *found;
+  constexpr std::size_t at = 24U + sizeof(std::uint64_t);
+  double value = 0.0;
+  std::memcpy(&value, block.payload.data() + at, sizeof(value));
+  value *= 1.001;
+  std::memcpy(block.payload.data() + at, &value, sizeof(value));
+  checkpoint.state.sidecars.upsert(std::move(block));
+}
+
 const std::array k_damage{
     Damage{"break_restart", "restart_opening",
            [](Checkpoint& c, Snapshot&) { c.state.gas_cells.density_code.at(0) *= 1.0 + 1.0e-9; }},
@@ -176,6 +198,9 @@ const std::array k_damage{
            }},
     Damage{"break_readback_sound_speed", "direct",
            [](Checkpoint&, Snapshot& s) { scale(s.state.gas_cells.sound_speed_code, 1.0 + 1.0e-9); }},
+    Damage{"break_species_restart", "restart_resumed",
+           [](Checkpoint& c, Snapshot&) { changeFirstSpeciesLane(c); }},
+    Damage{"break_species_readback", "direct", [](Checkpoint& c, Snapshot&) { changeFirstSpeciesLane(c); }},
     Damage{"break_regrid_momentum", "regrid_refined",
            [](Checkpoint& c, Snapshot&) { scale(c.state.gas_cells.velocity_x_peculiar, 1.5); }},
     Damage{"break_regrid_energy", "regrid_refined",
@@ -203,7 +228,7 @@ int main(int argc, char** argv) {
   const std::string fault = argc > at ? argv[at] : "";
 
   lc::LifecycleCase test_case;
-  test_case.name = "lifecycle_amr_gas";
+  test_case.name = k_name;
   test_case.deck = CHUI_LIFECYCLE_DECK_DIR "/amr_gas.param.txt";
   test_case.write_inputs = writeGasIc;
   test_case.dt_time_code = 1.0e-10;
@@ -268,6 +293,27 @@ int main(int argc, char** argv) {
     CHUI_REQUIRE(std::abs(mass - initial_mass) <= 1.0e-6 * initial_mass);
   };
 
+#ifdef CHUI_LIFECYCLE_SPECIES
+  for (const auto& [key, value] : std::array<std::array<const char*, 2>, 5>{{
+           {"thermochemistry_backend", "fixed_detailed"},
+           {"metal_species_mode", "core_elements"},
+           {"enable_cooling", "true"},
+           {"uv_background_model", "none"},
+           {"thermochemistry_allow_unqualified_rates", "true"}}}) {
+    test_case.overrides.push_back({"physics", key, value});
+  }
+#endif
+#ifdef CHUI_LIFECYCLE_SPECIES
+  test_case.readback_omits.push_back({"dataset:PartType0/CHUI_MeanMolecularWeight",
+                                      "mu is derived and a checkpoint does not store it"});
+  test_case.ranks.fields["composition.last_error_estimate"] = {
+      .relative = 1.0e-6, .reason = "a small difference of abundances, which magnifies round-off (measured 1.6e-7)"};
+  test_case.ranks.fields["composition.last_element_fraction_residual"] = {
+      .absolute = 1.0e-14, .reason = "the round-off left over from a sum of fractions that is 1 (measured 4e-16)"};
+  test_case.ranks.fields["particle.velocity_x"] = {
+      .relative = 1.0e-11, .absolute = 1.0e-15,
+      .reason = "round-off; one slow dark matter particle differs by 2e-16"};
+#endif
   // Breaking a stage or the case on purpose: each of these must fail.
   if (fault == "break_regrid") {
     test_case.overrides.push_back({"numerics", "amr_regrid_mode", "off"});

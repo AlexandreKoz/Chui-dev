@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cosmosim/mhd/mhd_runtime_adapter.hpp"
+#include "cosmosim/physics/baryon_composition.hpp"
 
 // The structured bindings below name every member of each record type on
 // purpose: a member added to one of them stops this file compiling, so a new
@@ -129,7 +130,7 @@ void recordParticles(const co::SimulationState& state, Writer& out) {
   }
 }
 
-void recordCells(const co::SimulationState& state, Writer& out) {
+void recordCells(const co::SimulationState& state, const co::GasCompositionSidecar* composition, Writer& out) {
   const std::size_t rows = state.cells.size();
   const auto at = [&](std::size_t row) { return cellPoint(state, row); };
   const auto& [cx, cy, cz, mass, time_bin, patch_index] = state.cells;
@@ -168,11 +169,20 @@ void recordCells(const co::SimulationState& state, Writer& out) {
     out.value("cell.identity_patch_id", where, patch);
     out.value("cell.identity_local_row", where, local_row);
   }
-  if (state.gas_composition.enabled()) {
+  if (composition != nullptr) {
     for (std::size_t row = 0; row < rows; ++row) {
-      const std::vector<double> lanes = state.gas_composition.packRow(row);
-      for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
-        out.value("composition." + std::to_string(lane), at(row), lanes[lane]);
+      const std::vector<double> lanes = composition->packRow(row);
+      // packRow is the lanes followed by these row values.
+      static constexpr std::array<const char*, co::GasCompositionSidecar::k_packed_metadata_count> names{
+          "chemistry_model_tag", "ism_regime_tag", "model_dwell_years", "ism_regime_dwell_years",
+          "last_temperature_k", "last_cooling_time_seconds", "last_error_estimate",
+          "last_element_fraction_residual", "last_charge_residual", "cumulative_radiative_loss_erg",
+          "cumulative_heating_gain_erg", "detailed_materialized"};
+      const std::size_t lane_count = composition->descriptor().lane_count;
+      for (std::size_t i = 0; i < lanes.size(); ++i) {
+        out.value("composition." + (i < lane_count ? "lane_" + std::to_string(i)
+                                                   : std::string(names.at(i - lane_count))),
+                  at(row), lanes[i]);
       }
     }
   }
@@ -419,9 +429,12 @@ void recordSynchronization(const co::SimulationState& state, Writer& out) {
   }
 }
 
-void recordSidecars(const co::SimulationState& state, Writer& out) {
+void recordSidecars(const co::SimulationState& state, bool composition_recorded, Writer& out) {
   for (const co::ModuleSidecarBlock* block : state.sidecars.blocksSortedByName()) {
     const std::string name = "sidecar." + block->module_name;
+    // The composition block is a per-rank image of the lanes, which are
+    // recorded cell by cell instead; restoring it refuses an unknown schema.
+    if (composition_recorded && block->module_name == physics::k_gas_composition_module) continue;
     out.run(name + ".schema_version", block->schema_version);
     if (block->isParticleIndexed()) {
       for (std::size_t row = 0; row < block->rowCount(); ++row) {
@@ -449,16 +462,17 @@ void recordMagneticFaces(const co::SimulationState& state, int rank, Record& rec
   recordMagnetic(state, out);
 }
 
-void recordState(const co::SimulationState& state, int rank, Record& record) {
+void recordState(const co::SimulationState& state, int rank, const co::GasCompositionSidecar* composition,
+                 Record& record) {
   Writer out{record, rank};
   recordParticles(state, out);
-  recordCells(state, out);
+  recordCells(state, composition, out);
   recordPatches(state, out);
   recordMagnetic(state, out);
   recordRadiation(state, out);
   recordSources(state, out);
   recordSynchronization(state, out);
-  recordSidecars(state, out);
+  recordSidecars(state, composition != nullptr, out);
   // Species counts add up over ranks, so they are compared as totals.
   for (std::size_t species = 0; species < state.species.count_by_species.size(); ++species) {
     const std::string field = "species.count_" + std::to_string(species);
