@@ -1544,6 +1544,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     checkpoint.last_skipped_effective_rows = m_last_skipped_effective_rows;
     checkpoint.last_element_diffusion = m_last_element_diffusion;
     m_rollback_checkpoint = std::move(checkpoint);
+    m_held_agn_events.clear();
   }
 
   void restoreRollbackCheckpoint() override {
@@ -1580,11 +1581,17 @@ class SourceRuntimeImpl final : public SourceRuntime {
     m_last_skipped_effective_rows = c.last_skipped_effective_rows;
     m_last_element_diffusion = c.last_element_diffusion;
     m_particle_id_registry.invalidateForRollback();
+    m_held_agn_events.clear();  // the rejected trial applied nothing
     // The chemistry promotion bias is re-derived from the restored sidecar
     // before the next fidelity decision (G0.4); nothing to restore here.
   }
 
-  void discardRollbackCheckpoint() noexcept override { m_rollback_checkpoint.reset(); }
+  // The step is accepted: its ledger entries become part of the run record.
+  void discardRollbackCheckpoint() noexcept override {
+    m_rollback_checkpoint.reset();
+    for (core::RuntimeEvent& event : m_held_agn_events) m_held_agn_profiler->recordEvent(std::move(event));
+    m_held_agn_events.clear();
+  }
 
   [[nodiscard]] core::MemoryReport memoryReport() const override {
     core::MemoryReportBuilder builder;
@@ -2364,14 +2371,15 @@ class SourceRuntimeImpl final : public SourceRuntime {
   // AGN specification 8: the applied ledger and the "resolution inadequate"
   // flag of one evaluation, over all ranks. Collective; ledger values are the
   // injector's (code units, budgets in the proper frame).
-  void publishAgnFeedbackLedger(core::StepContext& context, const physics::AgnInjectionReport& r) const {
-    std::array<double, 12> sums{
+  void publishAgnFeedbackLedger(core::StepContext& context, const physics::AgnInjectionReport& r) {
+    std::array<double, 13> sums{
         static_cast<double>(r.sources), r.thermal_injected_code, r.kinetic_budget_injected_code,
         r.jet_budget_injected_code, r.wind_budget_injected_code, r.wind_mass_injected_code,
         r.jet_mass_injected_code, r.radiation_escaped_code, r.radiation_locally_coupled_code,
         static_cast<double>(r.held_no_support + r.held_lobe_imbalance + r.held_velocity_domain +
                             r.held_axis_undefined + r.held_overlap + r.held_unresolved),
-        static_cast<double>(r.unresolved_injection), static_cast<double>(r.held_unresolved)};
+        static_cast<double>(r.unresolved_injection), static_cast<double>(r.held_unresolved),
+        static_cast<double>(r.reservoir_waiting)};
     m_mpi_context.allreduceSumDoublesInPlace(sums);
     const double unresolved_fraction = -m_mpi_context.allreduceMinDouble(-r.max_unresolved_mass_fraction);
     const double closure = -m_mpi_context.allreduceMinDouble(-r.max_energy_closure_residual);
@@ -2399,7 +2407,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
       out << std::setprecision(17) << v;
       return out.str();
     };
-    context.profiler_session->recordEvent(core::RuntimeEvent{
+    core::RuntimeEvent event{
         .event_kind = "sources.agn_feedback",
         .severity = inadequate ? core::RuntimeEventSeverity::kWarning : core::RuntimeEventSeverity::kInfo,
         .subsystem = "physics.agn",
@@ -2417,12 +2425,20 @@ class SourceRuntimeImpl final : public SourceRuntime {
                     {"radiation_escaped_code", number(sums[7])},
                     {"radiation_locally_coupled_code", number(sums[8])},
                     {"held_channels", number(sums[9])},
+                    {"reservoir_waiting", number(sums[12])},
                     {"max_energy_closure_residual", number(closure)},
                     {"max_lobe_imbalance", number(imbalance)},
                     {"resolution_checked", m_agn_refinement_enabled ? "true" : "false"},
                     {"resolution_inadequate", inadequate ? "true" : "false"},
                     {"resolution_inadequate_bh_ids", id_list},
-                    {"max_unresolved_mass_fraction", number(unresolved_fraction)}}});
+                    {"max_unresolved_mass_fraction", number(unresolved_fraction)}}};
+    // A step that can still be rejected must not enter the record yet.
+    if (m_rollback_checkpoint.has_value()) {
+      m_held_agn_profiler = context.profiler_session;
+      m_held_agn_events.push_back(std::move(event));
+    } else {
+      context.profiler_session->recordEvent(std::move(event));
+    }
   }
 
   void executeDiscreteSourceEvents(core::StepContext& context,
@@ -6001,6 +6017,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
     physics::ElementDiffusionReport last_element_diffusion{};
   };
   std::optional<ControllerCheckpoint> m_rollback_checkpoint;
+  std::vector<core::RuntimeEvent> m_held_agn_events;
+  core::ProfilerSession* m_held_agn_profiler = nullptr;
   DistributedParticleIdRegistry m_particle_id_registry;
   const parallel::MpiContext& m_mpi_context;
   const RuntimeServices* m_runtime_services = nullptr;

@@ -818,11 +818,16 @@ inadequate. All values are totals or maxima over ranks, in code units:
 `jet_budget_injected_code`, `wind_budget_injected_code`,
 `wind_mass_injected_code`, `jet_mass_injected_code`,
 `radiation_escaped_code`, `radiation_locally_coupled_code`, `held_channels`,
+`reservoir_waiting`,
 `max_energy_closure_residual`, `max_lobe_imbalance`, `resolution_checked`
 (true when AGN refinement is on), `resolution_inadequate`,
 `resolution_inadequate_bh_ids` (sources whose support has cells wider than
 required or no recipient cell; needs `resolution_checked`) and
 `max_unresolved_mass_fraction`. It is a diagnostic record, not restart state.
+With global-step retries on, entries are written only when the step is
+accepted, so a rejected attempt leaves none. The report keeps the last 4096
+events of all kinds and is written at the end of the run; a resumed run's
+report does not repeat the earlier segment's entries.
 
 ## `chui_bh_engine_v1` schema 4 (order C6)
 
