@@ -369,6 +369,10 @@ crossing-beam M1 vs VET comparison, MPI/regrid RT, RT–MHD coupling.
 * **Deck units (D3).** Deck diffusivities (cm^2/s), field threshold (G) and streaming length (cm) are proper.
   `crComovingValues` returns, with comoving `x`, cosmic `t` and `B_c = a^2 B_phys`: `kappa_c = kappa/a^2`,
   `|B_c|` threshold `a^2 B_phys`, `l_c = l/a`, in code units.
+* **CR pressure in the MHD signal speed (D3).** `MhdPrimitiveState::cr_gamma_pressure_comoving` = `gamma_cr P_cr`
+  adds to `gamma p` in the fast speed, so it widens the HLL-family bounds and shortens the stable step. It enters
+  no flux and no energy; the momentum and work exchange stays the split CR01 step. The level stepper does not fill
+  it yet.
 * **Streaming (recalled lead: Sharma, Colella & Martin 2010 regularization).**
   `v_st = −v_s b tanh(l_reg b·∇e / e)`, `F_st = (e + P)v_st`; heating `H = v_s tanh(·)(γ−1)b·∇e ≥ 0` removed
   from the CR and added to the gas in the same step (exact balance; no double counting); explicit bound

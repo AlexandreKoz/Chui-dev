@@ -4255,6 +4255,26 @@ std::string restartConfigurationCompatibilityRecord(
       "original_provenance_utf8_hex=" + hex(original_provenance) + "\n" + end_marker;
 }
 
+namespace {
+
+// A24: upper bound on the working copies one restart write builds (scheduler
+// exports, gas identity and register lanes, validation sets, patch tables).
+// The state itself is written from its own lanes.
+[[nodiscard]] std::uint64_t restartWriteWorkingBytes(const core::SimulationState& state) {
+  std::uint64_t history_cells = 0U;
+  for (const auto& record : state.amr_temporal_boundary_history.records()) {
+    history_cells += record.cells.size();
+  }
+  return static_cast<std::uint64_t>(state.particles.size()) * 64U +
+      static_cast<std::uint64_t>(state.cells.size()) * 96U +
+      static_cast<std::uint64_t>(state.pending_flux_registers.size()) * 512U +
+      static_cast<std::uint64_t>(state.amr_temporal_boundary_history.size()) * 128U + history_cells * 256U +
+      static_cast<std::uint64_t>(state.radiation.patches.size() + state.magnetic_faces.patches.size()) * 256U +
+      128U * 1024U;
+}
+
+}  // namespace
+
 void writeRestartCheckpointHdf5(
     const std::filesystem::path& output_path,
     const RestartWritePayload& payload,
@@ -4267,6 +4287,12 @@ void writeRestartCheckpointHdf5(
 #else
   if (payload.persistent_state.simulation_state == nullptr || payload.integrator_state == nullptr || payload.scheduler == nullptr) {
     throw std::invalid_argument("restart write payload must include state, integrator_state, and scheduler");
+  }
+  core::MemoryReservation write_reservation;
+  if (policy.memory_governor != nullptr) {
+    write_reservation = policy.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+        restartWriteWorkingBytes(*payload.persistent_state.simulation_state), "io.restart_write");
+    write_reservation.commit();
   }
   // CHUI-MHD amendment R1: a magnetized state is written as
   // cosmosim_restart_v26 (= v25 + /state/mhd); a nonmagnetic state keeps the

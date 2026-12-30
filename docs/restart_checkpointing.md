@@ -1049,6 +1049,13 @@ A resumed run first renames the run records it would replace (`normalized_config
 `operational_events.json`, `profile.csv`, `profile.json`) to `<name>.until_step_<N>.<extension>`, so the records of
 the earlier segment are kept. `N` is the step of the checkpoint.
 
+## Memory admission of a restart write
+
+When `RestartWritePolicy::memory_governor` is set, `writeRestartCheckpointHdf5` reserves its working copies
+(`io.restart_write`: scheduler exports, gas identity and flux-register lanes, validation sets, patch tables) before
+building them, and throws `core::MemoryAdmissionError` without creating a file when they do not fit. The workflow
+passes its own governor. The file schema is unchanged.
+
 ## Adaptive chemistry evidence: records and controller state (order A25)
 
 The adaptive controller's one restart value is `promotion_bias`, in the module sidecar

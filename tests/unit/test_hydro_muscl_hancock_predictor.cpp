@@ -206,6 +206,41 @@ void testIdealGasFaceStateIsThermodynamicallyClosed() {
   }
 }
 
+// The primitive conversion floors P and c^2 of a pressureless cell at 1e-14,
+// each independently, so such a cell does not satisfy c^2 = gamma P / rho.
+// Gamma1 of an ideal gas is gamma by definition; deriving rho c^2 / P from the
+// floored pair gave Gamma1 ~ rho, which turned round-off in P into a face
+// pressure and sound speed far from the cell's.
+void testIdealGasIgnoresInconsistentCellSoundSpeed() {
+  constexpr double rho = 9.0e16;
+  auto reconstruction = MusclHancockReconstruction(HydroReconstructionPolicy{
+      .limiter = cosmosim::hydro::HydroSlopeLimiter::kMonotonizedCentral,
+      .dt_over_cell_width_code = {0.1, 0.1, 0.1},
+      .rho_floor = 1.0e-30,
+      .pressure_floor = 1.0e-30,
+      .enable_muscl_hancock_predictor = true,
+      .adiabatic_index = k_gamma});
+  const auto cell = [&](double velocity) {
+    auto state = rampState(rho, velocity, HydroFaceAxis::kX, 1.0e-14);
+    state.signal_speed_squared_code = 1.0e-14;  // floored, not gamma P / rho
+    return state;
+  };
+  const auto q0 = cell(4.0);
+  const auto q1 = cell(3.0);
+  const auto q2 = cell(2.0);
+  const auto q3 = cell(1.0);
+  HydroPrimitiveState left;
+  HydroPrimitiveState right;
+  CHUI_REQUIRE(reconstruction.reconstructFaceFromPrimitiveStates(
+                     q0, q1, q2, q3, axisFace(HydroFaceAxis::kX), left, right),
+                 "cold face reconstruction");
+  for (const HydroPrimitiveState& face : {left, right}) {
+    const double expected = k_gamma * face.pressure_comoving / face.rho_comoving;
+    CHUI_REQUIRE(std::abs(face.signal_speed_squared_code - expected) <= 1.0e-12 * expected);
+    CHUI_REQUIRE(face.pressure_comoving < 1.0e-10);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -217,5 +252,6 @@ int main() {
   testPassiveMetallicityAdvection();
   testLimitedFaceValuesStayWithinNeighbourBounds();
   testIdealGasFaceStateIsThermodynamicallyClosed();
+  testIdealGasIgnoresInconsistentCellSoundSpeed();
   return 0;
 }
