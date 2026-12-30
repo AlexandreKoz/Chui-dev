@@ -1716,3 +1716,12 @@ schema, configuration or numerical change.
 `AgnFeedbackInjector::apply` reserves its per-black-hole owner lists (`bh.agn_injection.owner_lists`) before building
 them, and a refusal rejects on every rank before anything changes. Migration: null (the default) keeps the old
 behaviour. No schema, configuration or result change.
+
+## 2026-12-30 — The black hole engine reserves its working lists and friction samples (RBA-K08)
+
+`physics::BhIntervalContext` gains an optional `core::MemoryGovernor* memory_governor`. With one,
+`BlackHoleEngine::advanceInterval` reserves its per-black-hole working lists (`bh.engine.owner_lists`) before building
+them, and counts the friction particle samples before reserving (`bh.engine.friction_samples`) and building them. A
+refusal rejects on every rank before anything is published. Not covered: the engine record store's copy, the friction
+exchange buffers and the merger lists. Migration: null (the default) keeps the old behaviour. No schema, configuration
+or result change.
