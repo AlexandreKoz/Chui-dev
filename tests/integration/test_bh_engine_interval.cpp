@@ -739,6 +739,70 @@ void testNoAllocationAfterWithdrawalVote() {
   CHUI_REQUIRE(allocations == 0U);
 }
 
+// RBA-K08: the per-black-hole lists and the friction samples (which grow with
+// the particles inside the friction sphere) are reserved before they are built,
+// and a refusal leaves the state unchanged.
+void testEngineBuffersAreReserved() {
+  const auto units = c::makeUnitSystem("kpc", "msun", "km_s");
+  auto physics = spinPhysics();
+  physics.bh_alpha_bondi = 100.0;
+  physics.bh_engine.dynamics_model = c::BhDynamicsModelConfig::kUnresolvedChandrasekhar;
+  physics.bh_engine.df_neighbor_count = 8U;
+  const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
+  const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(physics, units, 0.1, box, 1.0e-20));
+  constexpr std::size_t k_matter = 64U;
+  const auto makeFrictionState = [&] {
+    auto state = makeState();
+    state.resizeParticles(1U + k_matter);
+    for (std::size_t p = 1; p <= k_matter; ++p) {
+      state.particles.position_x_comoving[p] = 2.0 + 1.0e-3 * static_cast<double>(p);
+      state.particles.position_y_comoving[p] = state.particles.position_z_comoving[p] = 2.0;
+      state.particles.velocity_x_peculiar[p] = static_cast<double>(p % 7U);
+      state.particles.mass_code[p] = 1.0e5;
+      state.particle_sidecar.particle_id[p] = 100U + p;
+      state.particle_sidecar.species_tag[p] = static_cast<std::uint32_t>(c::ParticleSpecies::kDarkMatter);
+      state.particle_sidecar.owning_rank[p] = 0U;
+    }
+    state.species.count_by_species[static_cast<std::size_t>(c::ParticleSpecies::kDarkMatter)] = k_matter;
+    state.rebuildSpeciesIndex();
+    return state;
+  };
+  {
+    auto state = makeFrictionState();
+    c::MemoryGovernor governor(c::MemoryGovernorPolicy{.hard_limit_bytes = 1U << 26});
+    auto ctx = spinContext(units);
+    ctx.memory_governor = &governor;
+    p::LocalBhSupportExchange exchange;
+    (void)engine.advanceInterval(state, ctx, exchange);
+    std::uint64_t owner_lists = 0U;
+    std::uint64_t samples = 0U;
+    for (const auto& owner : governor.ownerTelemetry()) {
+      if (owner.label == "bh.engine.owner_lists") owner_lists = owner.peak_live_bytes;
+      if (owner.label == "bh.engine.friction_samples") samples = owner.peak_live_bytes;
+    }
+    CHUI_REQUIRE(owner_lists > 0U);
+    // Each of the 64 matter particles is matched once and may be answered once.
+    CHUI_REQUIRE(samples == 2U * k_matter * 56U);  // 56 B per sample, ranked and answered
+  }
+  // A budget that holds the lists but not the samples.
+  auto state = makeFrictionState();
+  const double mass_before = state.particles.mass_code[0];
+  const double energy_before = gasEnergy(state);
+  c::MemoryGovernor governor(c::MemoryGovernorPolicy{.hard_limit_bytes = 4096U});
+  auto ctx = spinContext(units);
+  ctx.memory_governor = &governor;
+  p::LocalBhSupportExchange exchange;
+  bool refused = false;
+  try {
+    (void)engine.advanceInterval(state, ctx, exchange);
+  } catch (const p::BhCollectiveFailure& failure) {
+    refused = failure.phase() == "bh.friction.sample";
+  }
+  CHUI_REQUIRE(refused);
+  CHUI_REQUIRE(state.particles.mass_code[0] == mass_before);
+  CHUI_REQUIRE(gasEnergy(state) == energy_before);
+}
+
 // RBA-F06: the owner check refuses a postimage that lost any conserved
 // quantity, and accepts the one that did not.
 void testAccretionOwnerCheckCatchesAWrongRecord() {
@@ -917,6 +981,7 @@ void testMergerVoteFailureKeepsBothHoles() {
 int main(int argc, char** argv) {
   testAccretionOwnerCheckCatchesAWrongRecord();
   testNoAllocationAfterWithdrawalVote();
+  testEngineBuffersAreReserved();
   testIntervalLedgersClose();
   testDiskAndHoleAngularMomentumCloses();
   testAngularMomentumBudgetCases();

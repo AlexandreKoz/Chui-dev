@@ -63,6 +63,16 @@ struct LocalBh {
   double withdrawn_kinetic = 0.0;
 };
 
+struct BhLaneStage {
+  double subgrid_mass = 0.0;
+  double accretion_rate = 0.0;
+  double eddington_ratio = 0.0;
+  double feedback_energy = 0.0;
+  double cumulative_accreted = 0.0;
+  double cumulative_feedback = 0.0;
+  double duty_total = 0.0;
+  double duty_active = 0.0;
+};
 [[nodiscard]] Vec3 particlePosition(const core::SimulationState& s, std::size_t p) {
   return {s.particles.position_x_comoving[p], s.particles.position_y_comoving[p], s.particles.position_z_comoving[p]};
 }
@@ -565,6 +575,18 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
   BhEngineIntervalReport report;
   BlackHoleEngineStore store(state);
   (void)store.adoptLegacyBlackHoles(state);
+  // The working lists below hold one entry per local black hole. They are
+  // admitted before they are built; the store's own copy of the records and the
+  // exchange buffers are not part of this reservation.
+  core::MemoryReservation owner_lists_lease;
+  collectiveStage(exchange, "bh.owner_lists.admission", [&] {
+    if (ctx.memory_governor == nullptr || state.black_holes.size() == 0U) return;
+    constexpr std::size_t k_owner_bytes = sizeof(LocalBh) + sizeof(BhSupportQuery) + sizeof(BhRadiusBinSums) +
+        sizeof(BhLaneStage) + 2U * sizeof(double) + sizeof(std::uint8_t);
+    owner_lists_lease = ctx.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+        state.black_holes.size() * k_owner_bytes, "bh.engine.owner_lists");
+    owner_lists_lease.commit();
+  });
   std::vector<LocalBh> bhs = collectLocalBlackHoles(state, store);
   // Invalid input is refused here, on every rank, before anything is changed.
   collectiveStage(exchange, "bh.input.validate", [&] {
@@ -720,16 +742,6 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
   auto stagedMass = [&](std::size_t row) {
     const auto it = mass_overlay.find(static_cast<std::uint32_t>(row));
     return it != mass_overlay.end() ? it->second : state.particles.mass_code[row];
-  };
-  struct BhLaneStage {
-    double subgrid_mass = 0.0;
-    double accretion_rate = 0.0;
-    double eddington_ratio = 0.0;
-    double feedback_energy = 0.0;
-    double cumulative_accreted = 0.0;
-    double cumulative_feedback = 0.0;
-    double duty_total = 0.0;
-    double duty_active = 0.0;
   };
   std::vector<BhLaneStage> lanes(bhs.size());
   bool owner_ok = true;
@@ -1086,6 +1098,9 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     });
     const auto asked = exchangeRecords(exchange, "bh.friction.queries", ask);
 
+    // The samples grow with the particles inside the friction spheres, so they
+    // are counted first and reserved until they have been sent.
+    core::MemoryReservation samples_lease;
     std::vector<std::vector<FrictionSample>> answer(world);
     collectiveStage(exchange, "bh.friction.sample", [&] {
       std::vector<BhSupportQuery> spheres;
@@ -1103,6 +1118,31 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
       std::vector<std::array<std::vector<FrictionSample>, 2>> found(spheres.size());
       const BhProximityFilter filter(spheres, P.box);
       std::vector<std::uint32_t> hits;
+      std::vector<std::array<std::size_t, 2>> matched(spheres.size(), {0U, 0U});
+      std::size_t matches = 0U;
+      for (std::size_t p = 0; p < state.particles.size(); ++p) {
+        std::uint32_t which = 0U;
+        if (!owned_species(p, which)) continue;
+        filter.matches(particlePosition(state, p), hits);
+        for (const std::uint32_t qi : hits) {
+          ++matched[qi][which];
+          ++matches;
+        }
+      }
+      if (ctx.memory_governor != nullptr && matches != 0U) {
+        // Every match is held once while ranking and at most once in the answer.
+        samples_lease = ctx.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+            matches * 2U * sizeof(FrictionSample), "bh.engine.friction_samples");
+        samples_lease.commit();
+      }
+      std::vector<std::size_t> answer_size(world, 0U);
+      for (std::size_t qi = 0; qi < found.size(); ++qi) {
+        for (std::uint32_t which = 0U; which < 2U; ++which) {
+          found[qi][which].reserve(matched[qi][which]);
+          answer_size[origin[qi].first] += std::min<std::size_t>(matched[qi][which], M.df_neighbor_count);
+        }
+      }
+      for (std::uint32_t r = 0; r < world; ++r) answer[r].reserve(answer_size[r]);
       for (std::size_t p = 0; p < state.particles.size(); ++p) {
         std::uint32_t which = 0U;
         if (!owned_species(p, which)) continue;
