@@ -24,6 +24,8 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <iostream>
 #include <span>
 #include <stdexcept>
@@ -266,13 +268,32 @@ void testAgnRegridWithEmptyRank(int rank, int size) {
 
   const auto frozen = core::loadFrozenConfigFromString(text, "agn_regrid_mpi");
   cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
-  const auto report = runner.run("integration_outputs/agn_regrid_mpi_np" + std::to_string(size),
-      cosmosim::workflows::ReferenceWorkflowOptions{.dt_time_code = 1.0e-9, .write_outputs = false,
+  const std::string output_root = "integration_outputs/agn_regrid_mpi_np" + std::to_string(size);
+  // A committed snapshot is never overwritten, so a rerun starts clean.
+  if (rank == 0) std::filesystem::remove_all(output_root);
+  MPI_Barrier(MPI_COMM_WORLD);
+  const auto report = runner.run(output_root,
+      cosmosim::workflows::ReferenceWorkflowOptions{.dt_time_code = 1.0e-9, .write_outputs = true,
                                                     .initial_state_override = &state, .max_steps_override = 3U});
   if (rank == 0) {
     std::cout << "AGN regrid np=" << size << ": " << report.global_cell_count << " gas cells\n";
   }
   require(report.global_cell_count == 8U, "AGN refinement with an empty rank", rank);
+  // RBA-K10 (AGN specification 8): the applied ledger and the "resolution
+  // inadequate" flag reach the run's output, summed over ranks.
+  if (rank == 0) {
+    std::ifstream stream(report.operational_report_json_path);
+    const std::string events((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    require(events.find("sources.agn_feedback") != std::string::npos, "AGN ledger event in the output", rank);
+    for (const char* key : {"resolution_inadequate", "resolution_inadequate_bh_ids", "thermal_injected_code",
+                            "wind_mass_injected_code", "max_unresolved_mass_fraction"}) {
+      require(events.find(key) != std::string::npos, key, rank);
+    }
+    // The black hole's support holds no recipient cell, so it is inadequate.
+    require(events.find("\"resolution_inadequate\": \"true\"") != std::string::npos, "inadequate flag set", rank);
+    require(events.find("\"resolution_inadequate_bh_ids\": \"9202\"") != std::string::npos,
+            "inadequate black hole named", rank);
+  }
 }
 
 // Order C6: black hole seeding, dynamical friction and mergers give the same

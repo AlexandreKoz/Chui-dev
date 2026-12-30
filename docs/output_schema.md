@@ -808,6 +808,22 @@ switch on POSIX (power-loss durable); elsewhere the guarantee is process-crash r
   (counter-aligned disk, slim state, binding-limited, NR remnant); they were
   zero before.
 
+## AGN feedback ledger event (`sources.agn_feedback`)
+
+With `physics.agn_feedback_model=channels_v1`, every AGN evaluation that has a
+source writes one `sources.agn_feedback` runtime event to the operational
+report (`operational_events.json`), at `warning` severity when resolution is
+inadequate. All values are totals or maxima over ranks, in code units:
+`sources`, `thermal_injected_code`, `kinetic_budget_injected_code`,
+`jet_budget_injected_code`, `wind_budget_injected_code`,
+`wind_mass_injected_code`, `jet_mass_injected_code`,
+`radiation_escaped_code`, `radiation_locally_coupled_code`, `held_channels`,
+`max_energy_closure_residual`, `max_lobe_imbalance`, `resolution_checked`
+(true when AGN refinement is on), `resolution_inadequate`,
+`resolution_inadequate_bh_ids` (sources whose support has cells wider than
+required or no recipient cell; needs `resolution_checked`) and
+`max_unresolved_mass_fraction`. It is a diagnostic record, not restart state.
+
 ## `chui_bh_engine_v1` schema 4 (order C6)
 
 Appends `captured_element_mass_code` (one double per chemical element) and `captured_metal_mass_code` to the schema-3
