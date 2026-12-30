@@ -366,7 +366,7 @@ InitialConditionStartupResult InitialConditionRuntime::materialize(
           ic_result.state,
           m_services.mpi_context.worldRank(),
           restoring,
-          restoring ? nullptr : m_services.memory_governor);
+          m_services.memory_governor);
     } catch (...) {
       metadata_failure = std::current_exception();
     }

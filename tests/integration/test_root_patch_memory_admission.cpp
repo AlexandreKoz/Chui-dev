@@ -16,6 +16,7 @@
 #include "../support/test_require.hpp"
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/profiling.hpp"
+#include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 
 namespace {
@@ -124,5 +125,35 @@ int main() {
   CHUI_REQUIRE(startup.state.patches.size() == 1U);
   // The state copy and the patch build are the only allocations of any size.
   CHUI_REQUIRE(heap_peak <= static_cast<std::int64_t>(accounted_peak) + 65536);
+
+  // A resume with gas that is not on a grid gets no patch, but the attempt still
+  // sorts the cell centres. That is reserved too.
+  cosmosim::io::RestartReadResult checkpoint;
+  checkpoint.state = source;
+  checkpoint.state.metadata.scale_factor = 1.0;
+  checkpoint.state.cells.center_x_comoving[7] += 0.01;
+  cosmosim::core::MemoryGovernor resume_governor;
+  const cosmosim::workflows::RuntimeServices resume_services{
+      .mpi_context = mpi, .profiler = profiler, .memory_governor = &resume_governor};
+  const cosmosim::workflows::internal::InitialConditionRuntime resume_runtime(frozen, resume_services);
+  cosmosim::workflows::ReferenceWorkflowOptions resume;
+  resume.restart_state_override = &checkpoint;
+  const std::int64_t resume_before = g_live.load();
+  g_peak = resume_before;
+  const auto resumed = resume_runtime.materialize(resume, std::filesystem::temp_directory_path());
+  const std::int64_t resume_peak = g_peak.load() - resume_before;
+  const std::uint64_t resume_accounted = resume_governor.snapshot().peak_accounted_bytes;
+  std::printf("resume off-lattice: heap_peak=%lld accounted_peak=%llu\n",
+      static_cast<long long>(resume_peak), static_cast<unsigned long long>(resume_accounted));
+  std::fflush(stdout);
+  CHUI_REQUIRE(resumed.state.patches.size() == 0U);
+  // What the attempt held beyond the retained state was reserved on top of it.
+  const std::int64_t temporaries = resume_peak - (g_live.load() - resume_before);
+  const std::int64_t reserved_on_top = static_cast<std::int64_t>(resume_accounted) -
+      static_cast<std::int64_t>(resume_governor.snapshot().baseline_owned_bytes);
+  std::printf("resume off-lattice: temporaries=%lld reserved_on_top=%lld\n",
+      static_cast<long long>(temporaries), static_cast<long long>(reserved_on_top));
+  std::fflush(stdout);
+  CHUI_REQUIRE(temporaries <= reserved_on_top + 65536);
   return 0;
 }
