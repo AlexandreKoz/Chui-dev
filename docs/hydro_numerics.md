@@ -56,8 +56,11 @@ Stencils are ordered along the face normal `n` (owner -> neighbor = +n;
     D e   = -(u_n Delta e + (P/rho) Delta u_n)
     D Z   = -u_n Delta Z
 
-`+` is the owner side, `-` the neighbor side, `Gamma1 = rho c^2 / P` from the
-cell's closure. The defective version applied `-0.5 lambda` to an already
+`+` is the owner side, `-` the neighbor side. `Gamma1` is `gamma` for an ideal
+gas and `rho c^2 / P` only for a cell under the effective ISM closure. An
+ideal cell's `c^2` may be floored independently of `P` (the primitive
+conversion floors both at 1e-14 in pressureless gas), so it is not used to
+derive `Gamma1` (fixed 2026-12-30; it gave `Gamma1 ~ rho`). The defective version applied `-0.5 lambda` to an already
 negative derivative (time-reversed advection) and evaluated the pressure
 acceleration with the wrong sign; for the audit ramp `[1,2,3,4]`, `u_n = 1`,
 `lambda = 0.2` the owner face density is now `2.4` (was `2.6`). Face states are
