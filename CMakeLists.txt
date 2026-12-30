@@ -2151,6 +2151,23 @@ if(COSMOSIM_ENABLE_TESTS)
           LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800)
       endforeach()
     endforeach()
+    # A6: interval chemistry evidence (chosen cells, bias, retry, restart, cap).
+    add_executable(test_integration_chemistry_evidence_interval_mpi
+      tests/integration/test_chemistry_evidence_interval_mpi.cpp)
+    target_link_libraries(test_integration_chemistry_evidence_interval_mpi PRIVATE cosmosim_all)
+    foreach(chui_evidence_case IN ITEMS learn ranks cap budget)
+      foreach(chui_evidence_np IN ITEMS 1 2 4)
+        set(chui_evidence_test integration_chemistry_evidence_${chui_evidence_case}_mpi_np${chui_evidence_np})
+        add_test(
+          NAME ${chui_evidence_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_evidence_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_chemistry_evidence_interval_mpi> ${MPIEXEC_POSTFLAGS}
+                  ${chui_evidence_case})
+        set_tests_properties(${chui_evidence_test} PROPERTIES
+          LABELS "integration;runtime_truth;restart;mpi" RUN_SERIAL TRUE TIMEOUT 600)
+      endforeach()
+    endforeach()
+
     # Reusable lifecycle test (docs/lifecycle_test.md).
     if(COSMOSIM_ENABLE_HDF5)
       include(tests/support/lifecycle_test.cmake)
