@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,8 @@
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/core/cosmology.hpp"
+#include "cosmosim/core/memory_accounting.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/simulation_mode.hpp"
 #include "cosmosim/core/units.hpp"
 
@@ -37,14 +40,58 @@ constexpr std::size_t k_generated_particle_axis = 6;
   return candidate;
 }
 
+// Bytes the state's own buffers hold.
+[[nodiscard]] std::uint64_t stateOwnedBytes(const core::SimulationState& state) {
+  return core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state));
+}
+
+// Runs `build`, which adds to the state, under a reservation of `forecast`
+// bytes. What the state grew by then moves to the governor baseline.
+template <typename Build>
+void buildUnderReservation(core::SimulationState& state,
+                           core::MemoryGovernor* governor,
+                           std::uint64_t forecast,
+                           std::string_view owner,
+                           Build&& build) {
+  if (governor == nullptr) {
+    build();
+    return;
+  }
+  core::MemoryReservation lease =
+      governor->reserve(core::MemoryClass::kCanonicalPersistent, forecast, owner);
+  lease.commit();
+  const std::uint64_t before = stateOwnedBytes(state);
+  build();
+  const std::uint64_t after = stateOwnedBytes(state);
+  lease.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(
+      governor->snapshot().baseline_owned_bytes, after > before ? after - before : 0U,
+      "startup state baseline"));
+}
+
 [[nodiscard]] io::IcReadResult loadInitialConditions(
     const core::FrozenConfig& frozen_config,
     const RuntimeServices& services) {
   const core::SimulationConfig& config = frozen_config.config;
   if (config.mode.ic_convention ==
       core::InitialConditionConvention::kGenerated) {
-    return io::convertGeneratedIsolatedIcToState(
-        config, k_generated_particle_axis);
+    // axis^2 dark-matter particles and axis gas cells, at most 512 bytes each.
+    constexpr std::uint64_t k_records =
+        k_generated_particle_axis * (k_generated_particle_axis + 1U);
+    core::MemoryReservation lease;
+    if (services.memory_governor != nullptr) {
+      lease = services.memory_governor->reserve(
+          core::MemoryClass::kCanonicalPersistent, k_records * 512U + 8192U,
+          "workflow.generated_ic");
+      lease.commit();
+    }
+    io::IcReadResult generated =
+        io::convertGeneratedIsolatedIcToState(config, k_generated_particle_axis);
+    if (lease.valid()) {
+      lease.reconcileBaselineOwnedAndRelease(core::checkedMemoryBytesAdd(
+          services.memory_governor->snapshot().baseline_owned_bytes,
+          stateOwnedBytes(generated.state), "generated IC baseline"));
+    }
+    return generated;
   }
 
   io::IcImportOptions import_options{
@@ -54,6 +101,7 @@ constexpr std::size_t k_generated_particle_axis = 6;
       .chunk_particle_count = static_cast<std::size_t>(
           config.mode.ic_chunk_particle_count),
       .manifest = nullptr,
+      .memory_governor = services.memory_governor,
   };
   std::optional<io::IcManifest> loaded_manifest;
   std::filesystem::path ic_path;
@@ -184,7 +232,8 @@ void finalizeStateMetadata(
     const core::FrozenConfig& frozen_config,
     core::SimulationState& state,
     int world_rank,
-    bool restoring) {
+    bool restoring,
+    core::MemoryGovernor* memory_governor) {
   state.metadata.run_name = frozen_config.config.output.run_name;
   state.metadata.normalized_config_hash =
       frozen_config.provenance.config_hash;
@@ -229,8 +278,20 @@ void finalizeStateMetadata(
     state.metadata.scale_factor = 1.0;
   }
   state.rebuildSpeciesIndex();
-  materializeRootHydroPatchIfMissing(
-      state, frozen_config.config, world_rank);
+  if (state.cells.size() == 0U || state.patches.size() != 0U) {
+    return;
+  }
+  // The layout build holds sorted coordinates, faces, row maps and validation
+  // markers beside the patch row and the gas identity map. Measured at about
+  // 290 bytes per cell; test_integration_root_patch_memory_admission checks it.
+  buildUnderReservation(
+      state, memory_governor,
+      core::checkedMemoryBytesAdd(
+          core::checkedMemoryBytesMultiply(state.cells.size(), 320U, "root hydro patch"),
+          core::checkedMemoryBytesMultiply(state.particles.size(), 8U, "root hydro patch"),
+          "root hydro patch") + 4096U,
+      "workflow.root_hydro_patch",
+      [&] { materializeRootHydroPatchIfMissing(state, frozen_config.config, world_rank); });
 }
 
 }  // namespace
@@ -257,12 +318,24 @@ InitialConditionStartupResult InitialConditionRuntime::materialize(
   const auto ingestion_start = std::chrono::steady_clock::now();
   io::IcReadResult ic_result;
   const bool restoring = options.restart_state_override != nullptr;
+  // A restart or caller-supplied state is copied: reserve the copy first, and
+  // refuse on every rank together.
+  const auto copyState = [&](const core::SimulationState& source) {
+    std::exception_ptr copy_failure;
+    try {
+      buildUnderReservation(ic_result.state, m_services.memory_governor, stateOwnedBytes(source),
+                            "workflow.startup_state_copy", [&] { ic_result.state = source; });
+    } catch (...) {
+      copy_failure = std::current_exception();
+    }
+    m_services.mpi_context.rethrowCollectivePreparationFailure(copy_failure, "startup state copy");
+  };
   if (restoring) {
-    ic_result.state = options.restart_state_override->state;
+    copyState(options.restart_state_override->state);
     ic_result.report.defaulted_fields.push_back(
         "restart_state_override=checkpoint_payload");
   } else if (options.initial_state_override != nullptr) {
-    ic_result.state = *options.initial_state_override;
+    copyState(*options.initial_state_override);
     ic_result.report.defaulted_fields.push_back(
         "initial_state_override=caller_supplied");
   } else {
@@ -284,11 +357,22 @@ InitialConditionStartupResult InitialConditionRuntime::materialize(
       io::writeIcManifestJson(*ic_result.report.manifest, manifest_path);
     }
   }
-  finalizeStateMetadata(
-      m_frozen_config,
-      ic_result.state,
-      m_services.mpi_context.worldRank(),
-      restoring);
+  {
+    // A refused reservation must stop every rank, not only the one over budget.
+    std::exception_ptr metadata_failure;
+    try {
+      finalizeStateMetadata(
+          m_frozen_config,
+          ic_result.state,
+          m_services.mpi_context.worldRank(),
+          restoring,
+          restoring ? nullptr : m_services.memory_governor);
+    } catch (...) {
+      metadata_failure = std::current_exception();
+    }
+    m_services.mpi_context.rethrowCollectivePreparationFailure(metadata_failure,
+                                                               "startup state metadata");
+  }
   // Corrective pass 04 (A01-09): cold-matter mass closure for the massive-
   // neutrino PM response. The PM hook multiplies the DEPOSITED cold field by
   // 1 + f_nu R(k); the deposited particles (dark matter, and gas or the DMO

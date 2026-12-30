@@ -1,5 +1,6 @@
 #include "cosmosim/io/ic_reader.hpp"
 #include "io/internal/ic_file_set_common.hpp"
+#include "io/internal/ic_memory_admission.hpp"
 
 #include <algorithm>
 #include <array>
@@ -98,6 +99,14 @@ IcReadResult readGadgetArepoHdf5Ic(
             ? "canonical_embedded_manifest_v2"
             : "runtime_config_and_inspected_source");
 
+  const std::uint64_t expected_particles = std::accumulate(
+      inspection.manifest.num_part_total.begin(), inspection.manifest.num_part_total.end(),
+      std::uint64_t{0});
+  const core::MemoryReservation staging = reserveIcMemory(
+      options.memory_governor,
+      icStagingBytes(std::min<std::uint64_t>(options.chunk_particle_count, expected_particles), 1U),
+      "io.ic.staging");
+
   for (std::size_t file_index = 0U;
        file_index < inspection.manifest.source_files.size(); ++file_index) {
     ++result.report.counters.files_assigned;
@@ -117,7 +126,9 @@ IcReadResult readGadgetArepoHdf5Ic(
         auto records = readRecordChunk(
             session, inspection, file_index, type_index, start, count, config, options,
             result.report.counters);
-        appendRecords(result.state, records, 0U);
+        appendRecords(result.state, records, 0U, options.memory_governor,
+                      static_cast<std::size_t>(expected_particles),
+                      static_cast<std::size_t>(inspection.manifest.num_part_total[0]));
         ++result.report.counters.chunks_assigned;
         result.report.counters.records_routed += records.size();
       }
@@ -125,8 +136,13 @@ IcReadResult readGadgetArepoHdf5Ic(
     session.revalidateSourceIdentity(result.report.counters);
   }
 
-  validateSerialCountsAndIds(result.state, inspection.manifest);
-  finalizeImportedState(result.state, inspection.manifest, config);
+  {
+    const core::MemoryReservation id_workspace = reserveIcMemory(
+        options.memory_governor,
+        icIdWorkspaceBytes(result.state), "io.ic.id_validation");
+    validateSerialCountsAndIds(result.state, inspection.manifest);
+  }
+  finalizeImportedState(result.state, inspection.manifest, config, options.memory_governor);
   result.report.counters.final_local_particle_count =
       result.state.particles.size();
   result.report.counters.final_local_gas_cell_count = result.state.cells.size();

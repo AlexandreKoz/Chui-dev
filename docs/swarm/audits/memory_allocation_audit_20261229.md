@@ -33,8 +33,11 @@ Every `yes` assumes a governor is configured; most of these paths skip the reser
 1. **Canonical state is not admitted.** Particle, cell, patch and sidecar arrays are built before the baseline is
    recorded (`src/workflows/reference_workflow.cpp` near lines 555 and 564).
 2. **Initial-condition ingestion has no governor at all** (`src/io/ic_*.cpp`, per particle and gas cell).
-3. **New particles from star formation, black-hole seeding and tracers** grow state with no reservation
-   (for example `src/physics/star_formation.cpp:1119`).
+3. ~~New particles from star formation, black-hole seeding and tracers grow state with no reservation.~~
+   **Corrected (A24):** star and black-hole growth is reserved by `preparePopulationGrowth`
+   (`star_formation.cpp:1104`, `bh_seed_provider.cpp:221`, `black_hole_agn.cpp:358`, `source_runtime.cpp:4511`).
+   The CSV rows marked `no` for those sites are wrong. Only tracer injection (`tracer_support.cpp:41`) is
+   unreserved, and it has no runtime caller.
 4. **The restart writer** reserves nothing, although the comment in `include/cosmosim/io/restart_checkpoint.hpp` says it
    does.
 5. **AGN and black-hole epoch buffers** have no reservation in the physics files or the support exchange.
@@ -62,9 +65,9 @@ Line numbers are the start of the allocating block.
 |---|---|---|
 | Gravity | TreePM phase estimate and scratch (`gravity_runtime.cpp:1778`, `:1798`), leaf scratch (`tree_pm_coupling.cpp:3701`) | Zoom ID loads (`gravity_runtime.cpp:382`, `:419`), restart force cache (`:1440`). Most solver and cache sites are unverified against the phase estimate |
 | Parallel and migration | Migration, decomposition, proofs, AMR exchange, composition exchange, bounded all-to-all | Particle ghost refresh (`particle_ghost_runtime.cpp:283` into `distributed_memory_hydro.cpp`) |
-| Core | Sidecar blocks (`simulation_state.cpp:354`), timestep retry and hierarchy | Canonical state, scheduler arrays at first build (`time_integration.cpp:1680`), active views and CFL metadata (unconfirmed) |
+| Core | Sidecar blocks (`simulation_state.cpp:354`), timestep retry and hierarchy | Canonical state, active views and CFL metadata (unconfirmed). Corrected (A24): hierarchical scheduler start-up is reserved (`reference_workflow.cpp:735-750`), though its estimate appears to omit gas cells |
 | MHD | Stepper and topology (`mhd_level_stepper.cpp:3410`, `mhd_level_topology.cpp:436`, `mhd_memory.cpp:212`). Most patch and workspace buffers are unverified against these | Refinement masks built before their reservation (`mhd_runtime_bridge.cpp:2877`, reserve at `:2936`) |
-| Sources and stars | Parts of source staging, supernova feedback, stellar evolution | Star formation growth, stellar population planning (`source_runtime.cpp:4088`, `:4589`) |
+| Sources and stars | Parts of source staging, supernova feedback, stellar evolution. Corrected (A24): star and black-hole growth | Stellar population planning (`source_runtime.cpp:4088`, `:4589`) |
 | Radiation | Runtime and transport state | Source planning vectors |
 | Analysis | Power spectrum, diagnostics, neutrino linear response | Neutrino particle positions and masses (`analysis_runtime.cpp:148`, only the grid is reserved) |
 | I/O | Snapshot and restart readback | Restart writer, IC ingestion, snapshot read as input (`snapshot_hdf5.cpp:2946`), `snapshot_set.cpp:794` |

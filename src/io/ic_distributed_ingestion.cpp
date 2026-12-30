@@ -1,5 +1,6 @@
 #include "cosmosim/io/ic_reader.hpp"
 #include "io/internal/ic_file_set_common.hpp"
+#include "io/internal/ic_memory_admission.hpp"
 
 #include <algorithm>
 #include <array>
@@ -865,9 +866,18 @@ IcReadResult readDistributedGadgetArepoHdf5Ic(
         });
   }
 
+  core::MemoryReservation staging;
   const std::string local_inspection_metadata =
       runCollectivePhase<std::string>(
           mpi_context, "IC local inspection metadata serialization", [&]() {
+            std::uint64_t largest = 0U;
+            for (const auto& per_file : inspection.manifest.num_part_this_file) {
+              for (const auto count : per_file) largest = std::max<std::uint64_t>(largest, count);
+            }
+            staging = reserveIcMemory(
+                options.memory_governor,
+                icStagingBytes(std::min<std::uint64_t>(config.mode.ic_staging_particle_count, largest), 2U),
+                "io.ic.staging");
             return encodeDistributedInspectionMetadata(
                 DistributedInspectionMetadata{
                     .manifest = inspection.manifest,
@@ -1162,7 +1172,8 @@ IcReadResult readDistributedGadgetArepoHdf5Ic(
               injectIcTestFault(mpi_context, "sidecar_append");
               appendRecords(
                   result.state, inbound,
-                  static_cast<std::uint32_t>(mpi_context.worldRank()));
+                  static_cast<std::uint32_t>(mpi_context.worldRank()),
+                  options.memory_governor);
             });
 
         // All operands are capacities of successfully allocated local buffers,
@@ -1244,7 +1255,20 @@ IcReadResult readDistributedGadgetArepoHdf5Ic(
   runCollectivePhaseVoid(
       mpi_context, "IC final authoritative-state construction", [&]() {
         injectIcTestFault(mpi_context, "final_state");
-        finalizeImportedState(result.state, inspection.manifest, config);
+        finalizeImportedState(result.state, inspection.manifest, config, options.memory_governor);
+        // The exact ID audit holds one staging batch of IDs per rank and round,
+        // at worst all on one validator, in wire, exchange and sort buffers.
+        staging.release();
+        std::uint64_t total = 0U;
+        for (const auto count : inspection.manifest.num_part_total) total += count;
+        staging = reserveIcMemory(
+            options.memory_governor,
+            core::checkedMemoryBytesAdd(
+                core::checkedMemoryBytesMultiply(
+                    std::min<std::uint64_t>(config.mode.ic_staging_particle_count, total),
+                    32U * static_cast<std::uint64_t>(mpi_context.worldSize()), "IC ID audit"),
+                65536U, "IC ID audit"),
+            "io.ic.id_audit");
       });
   result.report.counters.peak_staging_bytes = std::max(
       result.report.counters.peak_staging_bytes,

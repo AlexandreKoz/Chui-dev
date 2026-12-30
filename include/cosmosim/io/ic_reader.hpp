@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/units.hpp"
@@ -278,6 +279,11 @@ struct IcImportOptions {
   // Null selects the recognized, versioned gadget_arepo_bridge_v1 contract.
   // A non-null manifest is caller-owned for the synchronous read.
   const IcManifest* manifest = nullptr;
+  // Optional run-scoped governor. When set, staging buffers and every growth of
+  // the returned state are reserved before they are allocated, and the state's
+  // bytes are added to the governor baseline. A refusal throws
+  // core::MemoryAdmissionError (in a distributed read, every rank throws).
+  core::MemoryGovernor* memory_governor = nullptr;
 };
 
 struct IcImportCounters {

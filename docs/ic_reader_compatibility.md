@@ -281,3 +281,16 @@ remains part of the dependency-complete np1/np2/np4 acceptance matrix.
 - After an external IC is loaded, pressure, temperature and sound speed are computed from density and internal
   energy before the first timestep is chosen. Before 2026-12-22 they were zero at that point, so the first step of an
   external-gas run now differs. Restarts are unaffected: they carry the derived state.
+
+## Memory admission
+
+`IcImportOptions::memory_governor` (optional, default null) is the run's memory governor. When set, the readers
+reserve staging buffers and every growth of the returned state before allocating them, and leave the state's bytes in
+the governor baseline. A refusal throws `core::MemoryAdmissionError`; in a distributed read every rank throws. The
+workflow passes its own governor, so a process budget that is too small now stops a run while it loads. Callers that
+leave the field null see no change. Snapshot and restart schemas and results are unchanged.
+
+After loading, the workflow also reserves the copy of a restart or caller-supplied state and the per-species softening
+lane. `workflows::initializeGravityState` takes an optional `core::MemoryGovernor*` (default null) for the latter;
+existing callers compile and behave as before. The `memory.startup_snapshot` event now reports
+`admitted_baseline_bytes` and `measured_state_bytes`. A run does not fail when the two differ.

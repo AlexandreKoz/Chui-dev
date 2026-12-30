@@ -17,6 +17,10 @@
 #include "cosmosim/workflows/runtime_module_registry.hpp"
 #include "cosmosim/workflows/runtime_resources.hpp"
 
+namespace cosmosim::core {
+class MemoryGovernor;
+}
+
 namespace cosmosim::workflows {
 
 struct RuntimeServices;
@@ -31,9 +35,12 @@ void assignSpeciesSoftening(
     const core::SimulationConfig& config,
     std::span<const std::uint32_t> particle_rows);
 
+// With a governor, the softening lane is reserved before it is allocated and
+// stays in the governor baseline.
 void initializeGravityState(
     core::SimulationState& state,
-    const core::SimulationConfig& config);
+    const core::SimulationConfig& config,
+    core::MemoryGovernor* memory_governor = nullptr);
 [[nodiscard]] std::string describeGravitySofteningPolicy(
     const core::SimulationConfig& config,
     const core::SimulationState& state);
