@@ -779,7 +779,39 @@ void testCosmicRayLane() {
   CHUI_REQUIRE(threw);
 }
 
+// Until the step carries the lane, neither the ideal stage nor the level
+// stepper may take a state that has it.
+void testCosmicRayRefusals() {
+  MhdNumericsPolicy policy{};
+  policy.gamma_adiabatic = k_gamma;
+  cosmosim::mhd::test::TestLevel level({4, 4, 4}, {4, 4, 4}, {0.25, 0.25, 0.25},
+                                       cosmosim::mhd::test::periodicDomain());
+  const MhdPatchGeometry geometry = level.binding(0).geometry;
+  level.binding(0).gas->resize(geometry.cellCount(), false, true);
+  const auto refused = [](auto&& call) {
+    try {
+      call();
+    } catch (const MhdError& error) {
+      return std::string(error.what()).find("cosmic ray energy yet") != std::string::npos;
+    }
+    return false;
+  };
+  CHUI_REQUIRE(refused([&]() { (void)level.makeStepper(policy); }));
+  const MhdStepOperator op(policy);
+  MhdStageWorkspace workspace{};
+  workspace.resize(geometry, policy.reconstruction);
+  MhdGasStateSoa next(geometry.cellCount(), false, true);
+  workspace.boundary_fluxes.resize(geometry, next.laneCount());
+  MhdStageCounters counters{};
+  CHUI_REQUIRE(refused([&]() {
+    op.evaluateIdealStage(geometry, cosmosim::mhd::test::periodicPatchBoundary(), 1.0, 0.0, false, 1.0e-3,
+                          workspace, next, counters);
+  }));
+}
+
 int main(int argc, char** argv) {
+  testCosmicRayLane();
+  testCosmicRayRefusals();
   testSelectionRule();
   testColdAdvection();
   testExpansionFactor();
