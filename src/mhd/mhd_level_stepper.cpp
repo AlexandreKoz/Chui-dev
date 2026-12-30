@@ -389,10 +389,21 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
                                  "gas entropy lane disagrees with the dual-energy setting"));
     }
   }
+  const bool cosmic_rays = m_config.cosmic_ray_lane;
   for (const PatchRuntime& patch : m_local) {
-    if (patch.binding.gas != nullptr && patch.binding.gas->hasCosmicRays()) {
+    if (patch.binding.gas != nullptr && patch.binding.gas->hasCosmicRays() != cosmic_rays) {
       throw MhdError(MhdErrorCode::kInvalidField,
-                     makeContext("mhd_level_stepper", "the level stepper does not carry cosmic ray energy yet"));
+                     makeContext("mhd_level_stepper",
+                                 "gas cosmic ray lane disagrees with the cosmic_ray_lane setting"));
+    }
+  }
+  if (m_transport->size() > 1) {
+    const std::uint64_t here = cosmic_rays ? 1U : 0U;
+    const std::uint64_t any = m_transport->allreduceMaxUint64(here);
+    const std::uint64_t none = m_transport->allreduceMaxUint64(1U - here);
+    if (any != 0U && none != 0U) {
+      throw MhdError(MhdErrorCode::kInvalidField,
+                     makeContext("mhd_level_stepper", "ranks disagree on the cosmic ray setting"));
     }
   }
   if (m_transport->size() > 1) {
@@ -404,8 +415,8 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
                      makeContext("mhd_level_stepper", "ranks disagree on the dual-energy setting"));
     }
   }
-  m_gas_lanes = MhdGasStateSoa::k_lane_count + (dual ? 1U : 0U);
-  m_cell_values = m_config.particle_closure_lane ? 10U : 9U;
+  m_gas_lanes = MhdGasStateSoa::k_lane_count + (dual ? 1U : 0U) + (cosmic_rays ? 1U : 0U);
+  m_cell_values = crValueOffset() + (cosmic_rays ? 1U : 0U);
   buildTopology(std::move(remote_patches));
   const std::size_t slots =
       std::min<std::size_t>(m_config.batch_patches, std::max<std::size_t>(m_local.size(), 1U));
@@ -1212,7 +1223,7 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
       energy[0] = gas.rho()[cell];
       energy[4] = gas.totalEnergy()[cell];
       append(energy);
-      if (m_cell_values == 10U) {
+      for (std::size_t extra = 9U; extra < m_cell_values; ++extra) {
         push(0.0);
       }
       return;
@@ -1226,10 +1237,13 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
     }
     const std::array<double, 9> v = packPrimitive(w);
     append(v);
-    if (m_cell_values == 10U) {
+    if (m_config.particle_closure_lane) {
       // Pass 19: x = P / M_c of the source cell (current stage closure).
       const std::size_t cell = g.cellIndex(ui, uj, uk);
       push(source.closure_particle[cell] / source.closure_mass[cell]);
+    }
+    if (m_config.cosmic_ray_lane) {
+      push(gas.cosmicRayEnergy()[g.cellIndex(ui, uj, uk)]);
     }
   };
   const auto restricted_cell = [&](std::int64_t i0, std::int64_t j0, std::int64_t k0) {
@@ -1246,7 +1260,7 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
     // Pass 19: extensive restriction of the particle closure.
     double particle_sum = 0.0;
     double mass_sum = 0.0;
-    if (m_cell_values == 10U) {
+    if (m_config.particle_closure_lane) {
       for (std::int64_t dk = 0; dk < 2; ++dk) {
         for (std::int64_t dj = 0; dj < 2; ++dj) {
           for (std::int64_t di = 0; di < 2; ++di) {
@@ -1255,6 +1269,18 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
                                                  static_cast<std::size_t>(k0 + dk));
             particle_sum += source.closure_particle[cell];
             mass_sum += source.closure_mass[cell];
+          }
+        }
+      }
+    }
+    double cosmic_ray_sum = 0.0;
+    if (m_config.cosmic_ray_lane) {
+      for (std::int64_t dk = 0; dk < 2; ++dk) {
+        for (std::int64_t dj = 0; dj < 2; ++dj) {
+          for (std::int64_t di = 0; di < 2; ++di) {
+            cosmic_ray_sum += gas.cosmicRayEnergy()[g.cellIndex(static_cast<std::size_t>(i0 + di),
+                                                                static_cast<std::size_t>(j0 + dj),
+                                                                static_cast<std::size_t>(k0 + dk))];
           }
         }
       }
@@ -1291,7 +1317,7 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
       energy[0] = mean.rho_comoving;
       energy[4] = mean.total_energy_density_comoving;
       append(energy);
-      if (m_cell_values == 10U) {
+      for (std::size_t extra = 9U; extra < m_cell_values; ++extra) {
         push(0.0);
       }
       return;
@@ -1302,8 +1328,11 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
     }
     const std::array<double, 9> v = packPrimitive(w);
     append(v);
-    if (m_cell_values == 10U) {
+    if (m_config.particle_closure_lane) {
       push(particle_sum / mass_sum);
+    }
+    if (m_config.cosmic_ray_lane) {
+      push(cosmic_ray_sum / 8.0);
     }
   };
   const Box& box = item.dst_box;
@@ -1562,6 +1591,23 @@ MhdPrimitiveState MhdLevelStepper::prolongedPrimitive(const ProlongCell& recipe,
   return state;
 }
 
+double MhdLevelStepper::prolongedCosmicRay(const ProlongCell& recipe, const BatchSlot& slot) const noexcept {
+  const std::size_t offset_in_cell = crValueOffset();
+  const auto at = [&](std::int32_t sample) {
+    return slot.cell_samples[m_cell_values * static_cast<std::size_t>(sample) + offset_in_cell];
+  };
+  const double center = at(recipe.center);
+  double value = center;
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const std::int32_t minus = recipe.neighbour[2U * axis];
+    const std::int32_t plus = recipe.neighbour[2U * axis + 1U];
+    if (minus >= 0 && plus >= 0) {
+      value += 0.25 * static_cast<double>(recipe.half[axis]) * minmod(center - at(minus), at(plus) - center);
+    }
+  }
+  return value;
+}
+
 void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slot,
                                          double scale_factor) {
   PatchRuntime& patch = m_local[patch_index];
@@ -1587,8 +1633,11 @@ void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slo
               const MhdIndex3 cell{static_cast<std::ptrdiff_t>(i), static_cast<std::ptrdiff_t>(j),
                                    static_cast<std::ptrdiff_t>(k)};
               primitives.store(cell, unpackPrimitive(values + cursor));
-              if (m_cell_values == 10U) {
+              if (m_config.particle_closure_lane) {
                 primitives.inverse_mu_amu[primitives.index(cell)] = values[cursor + 9U];
+              }
+              if (m_config.cosmic_ray_lane) {
+                primitives.cosmic_ray_energy[primitives.index(cell)] = values[cursor + crValueOffset()];
               }
               cursor += m_cell_values;
             }
@@ -1630,7 +1679,10 @@ void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slo
   for (const ProlongCell& recipe : plan.prolong_cells) {
     const MhdPrimitiveState state = prolongedPrimitive(recipe, slot, slot.slope_fallbacks);
     primitives.store(recipe.dst, state);
-    if (m_cell_values == 10U) {
+    if (m_config.cosmic_ray_lane) {
+      primitives.cosmic_ray_energy[primitives.index(recipe.dst)] = prolongedCosmicRay(recipe, slot);
+    }
+    if (m_config.particle_closure_lane) {
       // Pass 19: the particle closure of a prolonged ghost is the coarse
       // centre value (piecewise constant: no slope, so x stays a convex
       // value of the coarse closure and the coefficient sample is the
@@ -1668,7 +1720,7 @@ void MhdLevelStepper::prepareSlot(std::size_t patch_index, BatchSlot& slot, doub
     failure.scale_factor = scale_factor;
     throw MhdError(MhdErrorCode::kNonPositiveState, std::move(failure));
   }
-  if (m_cell_values == 10U) {
+  if (m_config.particle_closure_lane) {
     fillInteriorParticleClosure(patch_index, slot);
   }
   fillExternalGhosts(patch_index, slot, scale_factor);
@@ -1700,8 +1752,8 @@ std::pair<std::span<double>, std::span<double>> MhdLevelStepper::particleClosure
 }
 
 void MhdLevelStepper::fillParticleClosureStart(const MhdLevelAdvanceOptions& options) {
-  m_closure_inverse_mu = m_cell_values == 10U ? options.particle_closure_inverse_mu : nullptr;
-  if (m_cell_values != 10U) {
+  m_closure_inverse_mu = m_config.particle_closure_lane ? options.particle_closure_inverse_mu : nullptr;
+  if (!m_config.particle_closure_lane) {
     return;
   }
   collective("particle_closure_start", [&]() {
@@ -1994,8 +2046,8 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
     const std::size_t cells = g.cellCount();
     const std::array<std::size_t, 3> faces{g.faceCountX(), g.faceCountY(), g.faceCountZ()};
     if (first) {
-      patch.rollback_gas.resize(cells, m_config.dual_energy.has_value());
-      patch.increment.resize(cells, m_config.dual_energy.has_value());
+      patch.rollback_gas.resize(cells, m_config.dual_energy.has_value(), m_config.cosmic_ray_lane);
+      patch.increment.resize(cells, m_config.dual_energy.has_value(), m_config.cosmic_ray_lane);
       for (std::size_t axis = 0; axis < 3U; ++axis) {
         patch.rollback_faces[axis].resize(faces[axis], 0.0);
         patch.stage0_faces[axis].resize(faces[axis], 0.0);
@@ -2003,7 +2055,7 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       patch.emf.resize(g);
       patch.records.resize(g, m_gas_lanes);
       patch.halo_import.resize(static_cast<std::size_t>(patch.halo.import_doubles), 0.0);
-      if (m_cell_values == 10U) {
+      if (m_config.particle_closure_lane) {
         patch.closure_particle.resize(cells, 0.0);
         patch.closure_mass.resize(cells, 0.0);
       }
@@ -2111,7 +2163,8 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
         // Allocate each tile lane once at its largest shape; later tiles
         // re-shape inside that capacity.
         if (shape.cellCount() > slot.tile_increment.size()) {
-          slot.tile_increment.resize(shape.cellCount(), m_config.dual_energy.has_value());
+          slot.tile_increment.resize(shape.cellCount(), m_config.dual_energy.has_value(),
+                                     m_config.cosmic_ray_lane);
         }
         slot.tile_emf.reserveLanes(shape.edgeCountX(), shape.edgeCountY(), shape.edgeCountZ());
         const std::array<std::size_t, 3> face_counts{shape.faceCountX(), shape.faceCountY(),
@@ -2136,8 +2189,11 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
         }
       }
       slot.workspace.resize(shape, m_policy.reconstruction);
-      if (m_cell_values == 10U) {
+      if (m_config.particle_closure_lane) {
         slot.workspace.primitives.enableParticleClosureLane(true);  // follows later resizes
+      }
+      if (m_config.cosmic_ray_lane) {
+        slot.workspace.primitives.enableCosmicRayLane(true);
       }
     }
     if (slot.cell_samples.size() < m_cell_values * static_cast<std::size_t>(max_cell_samples)) {
@@ -2254,7 +2310,7 @@ std::span<const double> MhdLevelStepper::stage0GasLane(const PatchRuntime& patch
   if (!m_stage0_aliases_rollback && lane == 4U) {
     return patch.stage0_energy.span();
   }
-  if (!m_stage0_aliases_rollback && lane == 6U) {
+  if (!m_stage0_aliases_rollback && lane == 6U && m_config.dual_energy) {
     return patch.stage0_entropy.span();
   }
   return patch.rollback_gas.lane(lane);
@@ -3116,7 +3172,9 @@ void MhdLevelStepper::validateAccepted(double scale_factor, MhdLevelAdvanceResul
                     MhdStepOperator::cellFieldFromFaces(g, patch.binding.faces.phi_x,
                                                         patch.binding.faces.phi_y,
                                                         patch.binding.faces.phi_z, i, j, k),
-                    scale_factor, w)) {
+                    scale_factor, w) ||
+                (m_config.cosmic_ray_lane &&
+                 !(patch.binding.gas->cosmicRayEnergy()[g.cellIndex(i, j, k)] >= 0.0))) {
               MhdFailureContext failure =
                   makeContext("mhd_level_stepper", "inadmissible cell(s) in the candidate end state");
               failure.patch_id = patch.binding.patch_id;
@@ -3316,7 +3374,7 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     if (mass_integrals) {
       resident += 2U * faces3;  // pass 06: per-stage accepted face mass integrals
     }
-    if (m_cell_values == 10U) {
+    if (m_config.particle_closure_lane) {
       resident += 2U * lane(cells);  // pass 19: particle-closure lanes (P, M_c)
     }
     if (flux_integrals) {
@@ -3333,7 +3391,7 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     const MhdPatchGeometry shape = slotGeometry(patch);
     slot_layout.maxWith(
         mhdStageWorkspaceLayout(shape, m_policy.reconstruction, /*owns_edge_outputs=*/false));
-    if (m_cell_values == 10U) {
+    if (m_config.particle_closure_lane || m_config.cosmic_ray_lane) {
       const std::size_t ghost = m_policy.ghostCells();
       max_padded_cells = std::max(max_padded_cells, (shape.nx + 2U * ghost) *
                                                         (shape.ny + 2U * ghost) *
@@ -3374,7 +3432,8 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
   }
   plan.slot_signal_bytes = slot_layout.signalBytes();
   per_slot += tile_output_bytes;
-  per_slot += lane(max_padded_cells) +
+  const std::uint64_t padded_lanes = (m_config.particle_closure_lane ? 1U : 0U) + (m_config.cosmic_ray_lane ? 1U : 0U);
+  per_slot += padded_lanes * lane(max_padded_cells) +
       lane(m_cell_values * static_cast<std::size_t>(max_cell_samples)) +
       lane(static_cast<std::size_t>(max_face_samples)) + max_item_values * sizeof(double);
   plan.batch_patches = static_cast<std::uint32_t>(m_slots.size());
@@ -3977,7 +4036,8 @@ void MhdLevelStepper::prepareTile(const Tile& tile, BatchSlot& slot, double scal
                                           extentAlong(g, axis), m_policy.ghostCells(),
                                           patch.boundary.lower[axis], patch.boundary.upper[axis]);
   }
-  const bool closure = m_cell_values == 10U;
+  const bool closure = m_config.particle_closure_lane;
+  const bool cosmic_rays = m_config.cosmic_ray_lane;
   // A wall image negates the normal velocity and the tangential field.
   const auto mirror = [](MhdPrimitiveState state, const std::array<bool, 3>& odd) {
     if (odd[0]) {
@@ -4026,6 +4086,14 @@ void MhdLevelStepper::prepareTile(const Tile& tile, BatchSlot& slot, double scal
         }
         const MhdIndex3 local{i, j, k};
         primitives.store(local, mirror(state, {map[0].odd(i), map[1].odd(j), map[2].odd(k)}));
+        if (cosmic_rays) {
+          const double energy = patch.binding.gas->cosmicRayEnergy()[cell];
+          if (!(energy >= 0.0) || !std::isfinite(energy)) {
+            ++bad;
+            continue;
+          }
+          primitives.cosmic_ray_energy[primitives.index(local)] = energy;
+        }
         if (closure) {
           primitives.inverse_mu_amu[primitives.index(local)] =
               patch.closure_particle[cell] / patch.closure_mass[cell];
@@ -4174,6 +4242,9 @@ void MhdLevelStepper::prepareTile(const Tile& tile, BatchSlot& slot, double scal
             if (closure) {
               primitives.inverse_mu_amu[primitives.index(local)] = value[9];
             }
+            if (cosmic_rays) {
+              primitives.cosmic_ray_energy[primitives.index(local)] = value[crValueOffset()];
+            }
           } else {
             const std::size_t a = (item.axis + 1U) % 3U;
             const std::size_t b = (item.axis + 2U) % 3U;
@@ -4205,6 +4276,9 @@ void MhdLevelStepper::prepareTile(const Tile& tile, BatchSlot& slot, double scal
           const MhdIndex3 local{list[0].local[li], list[1].local[lj], list[2].local[lk]};
           primitives.store(local, mirror(state, {map[0].odd(local[0]), map[1].odd(local[1]),
                                                  map[2].odd(local[2])}));
+          if (cosmic_rays) {
+            primitives.cosmic_ray_energy[primitives.index(local)] = prolongedCosmicRay(recipe, slot);
+          }
           if (closure) {
             primitives.inverse_mu_amu[primitives.index(local)] =
                 slot.cell_samples[m_cell_values * static_cast<std::size_t>(recipe.center) + 9U];

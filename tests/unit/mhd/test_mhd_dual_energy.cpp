@@ -787,16 +787,21 @@ void testCosmicRayRefusals() {
   cosmosim::mhd::test::TestLevel level({4, 4, 4}, {4, 4, 4}, {0.25, 0.25, 0.25},
                                        cosmosim::mhd::test::periodicDomain());
   const MhdPatchGeometry geometry = level.binding(0).geometry;
-  level.binding(0).gas->resize(geometry.cellCount(), false, true);
   const auto refused = [](auto&& call) {
     try {
       call();
     } catch (const MhdError& error) {
-      return std::string(error.what()).find("cosmic ray energy yet") != std::string::npos;
+      return std::string(error.what()).find("cosmic ray") != std::string::npos;
     }
     return false;
   };
+  // The bound state carries the lane exactly when the stepper is told so.
+  MhdLevelStepperConfig with_lane{};
+  with_lane.cosmic_ray_lane = true;
+  CHUI_REQUIRE(refused([&]() { (void)level.makeStepper(policy, with_lane); }));
+  level.binding(0).gas->resize(geometry.cellCount(), false, true);
   CHUI_REQUIRE(refused([&]() { (void)level.makeStepper(policy); }));
+  // A state with the lane needs ghost values that carry it.
   const MhdStepOperator op(policy);
   MhdStageWorkspace workspace{};
   workspace.resize(geometry, policy.reconstruction);

@@ -655,7 +655,7 @@ MhdAmrSynchronizer::TransferResult MhdAmrSynchronizer::prolongPatch(
     }
     std::array<MhdGasStateSoa, 8> gas{};
     for (std::size_t block = 0; block < 8U; ++block) {
-      gas[block].resize(faces[block].geometry().cellCount());
+      gas[block].resize(faces[block].geometry().cellCount(), false, parent_gas.hasCosmicRays());
     }
     bool admissible = true;
     double energy_change = 0.0;
@@ -706,6 +706,10 @@ MhdAmrSynchronizer::TransferResult MhdAmrSynchronizer::prolongPatch(
             MhdConservedState fine = conserved;
             fine.total_energy_density_comoving = thermal_fine + kinetic + magnetic_fine[q];
             gas[child_index].storeGas(child_geometry.cellIndex(ci, cj, ck), fine);
+            if (parent_gas.hasCosmicRays()) {
+              gas[child_index].cosmicRayEnergy()[child_geometry.cellIndex(ci, cj, ck)] =
+                  parent_gas.cosmicRayEnergy()[parent_cell];
+            }
           }
         }
       }
@@ -750,9 +754,11 @@ MhdAmrSynchronizer::TransferResult MhdAmrSynchronizer::restrictPatch(
   restrictFaceFluxes(parent_geometry, faces.fluxX(), faces.fluxY(), faces.fluxZ(), children_faces);
   const std::array<std::size_t, 3> n{parent_geometry.nx, parent_geometry.ny, parent_geometry.nz};
   const std::array<std::size_t, 3> half{n[0] / 2U, n[1] / 2U, n[2] / 2U};
-  MhdGasStateSoa gas(parent_geometry.cellCount());
+  const bool cosmic_rays = children_gas[0].hasCosmicRays();
+  MhdGasStateSoa gas(parent_geometry.cellCount(), false, cosmic_rays);
   for (std::size_t block = 0; block < 8U; ++block) {
-    if (children_gas[block].size() != children_faces[block].geometry().cellCount()) {
+    if (children_gas[block].size() != children_faces[block].geometry().cellCount() ||
+        children_gas[block].hasCosmicRays() != cosmic_rays) {
       result.detail = "child gas state does not match its geometry";
       return result;
     }
@@ -768,6 +774,7 @@ MhdAmrSynchronizer::TransferResult MhdAmrSynchronizer::restrictPatch(
         const std::size_t child_index = block[0] + 2U * (block[1] + 2U * block[2]);
         const MhdPatchGeometry& child_geometry = children_faces[child_index].geometry();
         std::array<double, MhdGasStateSoa::k_lane_count> sum{};
+        double cosmic_ray_sum = 0.0;
         for (std::size_t q = 0; q < 8U; ++q) {
           const std::size_t ci = 2U * (i - block[0] * half[0]) + (q & 1U);
           const std::size_t cj = 2U * (j - block[1] * half[1]) + ((q >> 1U) & 1U);
@@ -776,10 +783,16 @@ MhdAmrSynchronizer::TransferResult MhdAmrSynchronizer::restrictPatch(
           for (std::size_t lane_index = 0; lane_index < sum.size(); ++lane_index) {
             sum[lane_index] += children_gas[child_index].lane(lane_index)[fine_cell];
           }
+          if (cosmic_rays) {
+            cosmic_ray_sum += children_gas[child_index].cosmicRayEnergy()[fine_cell];
+          }
         }
         const std::size_t parent_cell = parent_geometry.cellIndex(i, j, k);
         for (std::size_t lane_index = 0; lane_index < sum.size(); ++lane_index) {
           gas.lane(lane_index)[parent_cell] = 0.125 * sum[lane_index];
+        }
+        if (cosmic_rays) {
+          gas.cosmicRayEnergy()[parent_cell] = 0.125 * cosmic_ray_sum;
         }
         const std::array<double, 3> b =
             cellField(parent_geometry, faces.fluxX(), faces.fluxY(), faces.fluxZ(), i, j, k);

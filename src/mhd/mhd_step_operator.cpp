@@ -754,6 +754,7 @@ void MhdStepOperator::fillGhostPrimitives(const MhdPatchBoundary& boundary,
   std::array<MhdDoubleArray*, 3> velocity{&primitives.vx, &primitives.vy, &primitives.vz};
   std::array<MhdDoubleArray*, 3> field{&primitives.bx, &primitives.by, &primitives.bz};
   const bool closure_lane = primitives.hasParticleClosureLane();
+  const bool cosmic_ray_lane = primitives.hasCosmicRayLane();
   // Sequential axis passes over the full padded range: a corner ghost is
   // finalized by the last axis pass, which reads values already produced by the
   // earlier passes (or by the level stepper for neighbour sides).
@@ -804,6 +805,9 @@ void MhdStepOperator::fillGhostPrimitives(const MhdPatchBoundary& boundary,
           // a physical ghost is that of its mirrored/periodic source cell.
           if (closure_lane) {
             primitives.inverse_mu_amu[to] = primitives.inverse_mu_amu[from];
+          }
+          if (cosmic_ray_lane) {
+            primitives.cosmic_ray_energy[to] = primitives.cosmic_ray_energy[from];
           }
           if (wall) {
             // Wall-normal velocity odd (zero mass/energy flux), wall-normal
@@ -862,6 +866,7 @@ std::size_t MhdStepOperator::recoverPrimitives(const MhdPatchGeometry& geometry,
                    makeContext("mhd_primitive_recovery", "non-positive scale factor"));
   }
   workspace.resize(geometry, m_policy.reconstruction);
+  workspace.primitives.enableCosmicRayLane(gas.hasCosmicRays());
   std::size_t bad = 0;
   for (std::size_t k = 0; k < geometry.nz; ++k) {
     for (std::size_t j = 0; j < geometry.ny; ++j) {
@@ -873,10 +878,17 @@ std::size_t MhdStepOperator::recoverPrimitives(const MhdPatchGeometry& geometry,
           ++bad;
           continue;
         }
-        workspace.primitives.store({static_cast<std::ptrdiff_t>(i),
-                                    static_cast<std::ptrdiff_t>(j),
-                                    static_cast<std::ptrdiff_t>(k)},
-                                   primitive);
+        const MhdIndex3 index{static_cast<std::ptrdiff_t>(i), static_cast<std::ptrdiff_t>(j),
+                              static_cast<std::ptrdiff_t>(k)};
+        workspace.primitives.store(index, primitive);
+        if (gas.hasCosmicRays()) {
+          const double energy = gas.cosmicRayEnergy()[cell];
+          if (!(energy >= 0.0) || !std::isfinite(energy)) {
+            ++bad;
+            continue;
+          }
+          workspace.primitives.cosmic_ray_energy[workspace.primitives.index(index)] = energy;
+        }
       }
     }
   }
@@ -1044,11 +1056,10 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
   const std::array<std::ptrdiff_t, 3> n{static_cast<std::ptrdiff_t>(geometry.nx),
                                         static_cast<std::ptrdiff_t>(geometry.ny),
                                         static_cast<std::ptrdiff_t>(geometry.nz)};
-  // The sweep does not yet advect cosmic rays; refuse rather than leave them
-  // behind the gas.
-  if (gas_target.hasCosmicRays()) {
+  const bool cosmic_rays = gas_target.hasCosmicRays();
+  if (cosmic_rays && !primitives.hasCosmicRayLane()) {
     throw MhdError(MhdErrorCode::kInvalidField,
-                   makeContext("mhd_ideal", "the ideal stage does not carry cosmic ray energy yet"));
+                   makeContext("mhd_ideal", "cosmic ray ghost values were not prepared"));
   }
   const double gamma = m_policy.gamma_adiabatic;
   const std::size_t lane_count = gas_target.laneCount();
@@ -1133,10 +1144,19 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
           MhdIndex3 face = cell;  // face f lies between cells f-1 and f
           const double bn = workspace.staggered.at(normal, face);
           const std::size_t signal_index = workspace.signals.index(normal, face);
-          const MhdPrimitiveState& left = previous.upper;
-          const MhdPrimitiveState& right = current.lower;
+          MhdPrimitiveState& left = previous.upper;
+          MhdPrimitiveState& right = current.lower;
           MhdIndex3 left_cell = cell;
           left_cell[axis] = f - 1;
+          // gamma_cr P_cr = (4/3)(e/3) of the adjacent cells stiffens the fan.
+          double cr_left = 0.0;
+          double cr_right = 0.0;
+          if (cosmic_rays) {
+            cr_left = primitives.cosmic_ray_energy[primitives.index(left_cell)];
+            cr_right = primitives.cosmic_ray_energy[primitives.index(cell)];
+            left.cr_gamma_pressure_comoving = (4.0 / 9.0) * cr_left;
+            right.cr_gamma_pressure_comoving = (4.0 / 9.0) * cr_right;
+          }
           if (!interior_line) {
             // Ghost-row face. Pass 04 (R-UCT): the edge correction needs the
             // flux of the SAME solver path used on interior faces, and the
@@ -1190,14 +1210,14 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             metal_upwind = solved.flux.mass_flux >= 0.0
                 ? left_average.metallicity_mass_fraction
                 : right_average.metallicity_mass_fraction;
-            if (lane_count > MhdGasStateSoa::k_lane_count) {
+            if (gas_target.hasEntropy()) {
               entropy_upwind = entropyOf(solved.flux.mass_flux >= 0.0 ? left_average : right_average);
             }
             ++counters.first_order_faces;
           } else {
             metal_upwind = solved.flux.mass_flux >= 0.0 ? left.metallicity_mass_fraction
                                                         : right.metallicity_mass_fraction;
-            if (lane_count > MhdGasStateSoa::k_lane_count) {
+            if (gas_target.hasEntropy()) {
               entropy_upwind = entropyOf(solved.flux.mass_flux >= 0.0 ? left : right);
             }
             if (solved.used_hlle && m_policy.riemann == MhdRiemann::Solver::kHlld) {
@@ -1221,10 +1241,18 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
               flux.mass_flux, flux.momentum_flux[0], flux.momentum_flux[1],
               flux.momentum_flux[2], flux.energy_flux, flux.mass_flux * metal_upwind,
               flux.mass_flux * entropy_upwind};
+          std::array<double, MhdGasStateSoa::k_max_lane_count> record_values = values;
+          if (cosmic_rays) {
+            // CR01 donor cell: e of the upwind cell times the mean of the two
+            // cell velocities.
+            const MhdDoubleArray& vn = primitives.velocity(normal);
+            const double speed = 0.5 * (vn[primitives.index(left_cell)] + vn[primitives.index(cell)]);
+            record_values[lane_count - 1U] = speed * (speed >= 0.0 ? cr_left : cr_right);
+          }
           if (f == 0 || f == n[axis]) {
             double* record = workspace.boundary_fluxes.at(
                 axis, f == 0 ? 0U : 1U, static_cast<std::size_t>(a), static_cast<std::size_t>(b));
-            std::copy(values.begin(), values.begin() + lane_count, record);
+            std::copy(record_values.begin(), record_values.begin() + lane_count, record);
           } else {
             // Positive normal flux leaves the lower cell and enters the upper.
             MhdIndex3 lower_cell = cell;
@@ -1232,8 +1260,8 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             const std::size_t lower_index = cellIndex(lower_cell);
             const std::size_t upper_index = cellIndex(cell);
             for (std::size_t lane = 0; lane < lane_count; ++lane) {
-              lanes[lane][lower_index] -= weight_per_length * values[lane];
-              lanes[lane][upper_index] += weight_per_length * values[lane];
+              lanes[lane][lower_index] -= weight_per_length * record_values[lane];
+              lanes[lane][upper_index] += weight_per_length * record_values[lane];
             }
             if (mass_integral != nullptr) {
               const auto i = static_cast<std::size_t>(cell[0]);
@@ -1272,7 +1300,11 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
           lanes[3][index] += rate * rho * state.vel_z_peculiar;
           lanes[4][index] +=
               rate * (2.0 * kinetic + 3.0 * state.pressure_comoving + magnetic);
-          if (lane_count > MhdGasStateSoa::k_lane_count) {
+          if (cosmic_rays) {
+            // P = e/3: proper e falls as a^-4, so the comoving-volume e as 1/a.
+            lanes[lane_count - 1U][index] += rate * primitives.cosmic_ray_energy[primitives.index(c)];
+          }
+          if (gas_target.hasEntropy()) {
             // Thermal energy loses 3 H p = 3 (gamma - 1) H U, so rho s does too
             // (2 H for gamma = 5/3: temperature falls as a^-2).
             lanes[6][index] +=
@@ -1349,6 +1381,9 @@ double MhdStepOperator::estimateIdealTimeStep(const MhdPatchGeometry& geometry,
           failure.geometry_generation = faces.geometry_generation;
           failure.scale_factor = scale_factor;
           throw MhdError(MhdErrorCode::kNonPositiveState, std::move(failure));
+        }
+        if (gas.hasCosmicRays()) {
+          primitive.cr_gamma_pressure_comoving = (4.0 / 9.0) * gas.cosmicRayEnergy()[cell];
         }
         const std::array<double, 3> velocity{primitive.vel_x_peculiar, primitive.vel_y_peculiar,
                                              primitive.vel_z_peculiar};
