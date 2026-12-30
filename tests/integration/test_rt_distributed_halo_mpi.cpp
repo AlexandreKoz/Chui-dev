@@ -24,6 +24,8 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <iostream>
 #include <span>
 #include <stdexcept>
@@ -191,23 +193,27 @@ int faultAfter(int rc) {
 // RBA-F07 (order C4), hosted here because this binary is already registered on
 // 2 and 4 ranks: AGN injection refinement through the production workflow while
 // at least one rank holds no gas cell. One root patch, so one rank has all gas.
-void testAgnRegridWithEmptyRank(int rank, int size) {
+// With retry_case the deposit fires and step 1 is rejected once, so the ledger
+// must hold one entry per committed step (RBA-K10).
+void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false) {
   constexpr double L = 0.001;
   const std::string text =
       "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
       "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
       "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
       "[cosmology]\nbox_size_x = 0.001\nbox_size_y = 0.001\nbox_size_z = 0.001\n\n"
-      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.000000003\nmax_global_steps = 3\n"
+      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.000000003\nmax_global_steps = 3\n" + std::string(retry_case ? "global_step_max_retries = 2\n" : "") +
       "hierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
       "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
       "gravity_softening = 0.00001 kpc\namr_regrid_mode = automatic\namr_max_level = 1\n"
       "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e30\n\n[physics]\n"
       "enable_cooling = false\nenable_black_hole_agn = true\nbh_engine_model = reference_v1\n"
       "bh_supply_model = bondi\nbh_disk_viscous_time_years = 1.0e7\n"
-      "bh_kernel_radius_min_kpc_phys = 0.0003\nbh_kernel_radius_max_kpc_phys = 0.0003\n"
+      + std::string(retry_case ? "bh_kernel_radius_min_kpc_phys = 0.0008\nbh_kernel_radius_max_kpc_phys = 0.0008\n"
+                               : "bh_kernel_radius_min_kpc_phys = 0.0003\nbh_kernel_radius_max_kpc_phys = 0.0003\n") +
       "bh_kernel_target_gas_mass_code = 1.0e8\nagn_feedback_model = channels_v1\n"
-      "agn_thermal_mode = reservoir\nagn_thermal_delta_t_k = 1.0e12\nagn_thermal_efficiency = 0.005\n"
+      "agn_thermal_mode = reservoir\n" + std::string(retry_case ? "agn_thermal_delta_t_k = 10\n" : "agn_thermal_delta_t_k = 1.0e12\n") +
+      "agn_thermal_efficiency = 0.005\n"
       "agn_refinement_enabled = true\nagn_refinement_injection_cells = 1\n\n[output]\n"
       "run_name = agn_regrid_mpi\noutput_directory = out\noutput_stem = snapshot\n"
       "restart_stem = restart\nwrite_restarts = false\n\n[parallel]\nmpi_ranks_expected = " +
@@ -259,20 +265,61 @@ void testAgnRegridWithEmptyRank(int rank, int size) {
     cosmosim::physics::BlackHoleEngineStore store(state);
     cosmosim::physics::BlackHoleEngineRecord record{};
     record.horizon_mass_code = 1.0e10;
-    record.pending_thermal_energy_code = 1.0;
+    record.pending_thermal_energy_code = retry_case ? 1.0e8 : 1.0;
     store.put(9202U, record);
     state.sidecars.upsert(store.buildBlock(state));
   }
 
   const auto frozen = core::loadFrozenConfigFromString(text, "agn_regrid_mpi");
   cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
-  const auto report = runner.run("integration_outputs/agn_regrid_mpi_np" + std::to_string(size),
-      cosmosim::workflows::ReferenceWorkflowOptions{.dt_time_code = 1.0e-9, .write_outputs = false,
-                                                    .initial_state_override = &state, .max_steps_override = 3U});
+  const std::string output_root = std::string(retry_case ? "integration_outputs/agn_retry_mpi_np" : "integration_outputs/agn_regrid_mpi_np") +
+      std::to_string(size);
+  // A committed snapshot is never overwritten, so a rerun starts clean.
+  if (rank == 0) std::filesystem::remove_all(output_root);
+  MPI_Barrier(MPI_COMM_WORLD);
+  cosmosim::workflows::ReferenceWorkflowOptions options{
+      .dt_time_code = 1.0e-9, .write_outputs = true, .initial_state_override = &state, .max_steps_override = 3U};
+  if (retry_case) {
+    options.global_step_test_reject_point = cosmosim::workflows::GlobalStepTestRejectPoint::kAfterSecondSourceHalf;
+    options.global_step_test_reject_step = 1U;
+  }
+  const auto report = runner.run(output_root,
+      options);
   if (rank == 0) {
     std::cout << "AGN regrid np=" << size << ": " << report.global_cell_count << " gas cells\n";
   }
-  require(report.global_cell_count == 8U, "AGN refinement with an empty rank", rank);
+  require(retry_case || report.global_cell_count == 8U, "AGN refinement with an empty rank", rank);
+  if (retry_case) {
+    if (rank != 0) return;
+    std::ifstream stream(report.operational_report_json_path);
+    const std::string events((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    std::size_t entries = 0U;
+    for (std::size_t at = events.find("sources.agn_feedback"); at != std::string::npos;
+         at = events.find("sources.agn_feedback", at + 1U)) {
+      ++entries;
+    }
+    require(entries == 3U, "one AGN ledger entry per committed step", rank);
+    const std::string key = "\"thermal_injected_code\": \"";
+    const std::size_t at = events.find(key);
+    require(at != std::string::npos && std::stod(events.substr(at + key.size())) > 0.0,
+            "a non-zero AGN deposit reaches the ledger", rank);
+    return;
+  }
+  // RBA-K10 (AGN specification 8): the applied ledger and the "resolution
+  // inadequate" flag reach the run's output, summed over ranks.
+  if (rank == 0) {
+    std::ifstream stream(report.operational_report_json_path);
+    const std::string events((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    require(events.find("sources.agn_feedback") != std::string::npos, "AGN ledger event in the output", rank);
+    for (const char* key : {"resolution_inadequate", "resolution_inadequate_bh_ids", "thermal_injected_code",
+                            "wind_mass_injected_code", "max_unresolved_mass_fraction"}) {
+      require(events.find(key) != std::string::npos, key, rank);
+    }
+    // The black hole's support holds no recipient cell, so it is inadequate.
+    require(events.find("\"resolution_inadequate\": \"true\"") != std::string::npos, "inadequate flag set", rank);
+    require(events.find("\"resolution_inadequate_bh_ids\": \"9202\"") != std::string::npos,
+            "inadequate black hole named", rank);
+  }
 }
 
 // Order C6: black hole seeding, dynamical friction and mergers give the same
@@ -783,6 +830,7 @@ int main(int argc, char** argv) {
     const int rank = mpi.worldRank();
     const int size = std::max(1, mpi.worldSize());
     testAgnRegridWithEmptyRank(rank, size);
+    testAgnRegridWithEmptyRank(rank, size, true);
     c6::test(mpi, rank, size);
     c6::testWorkflowRestart(rank, size);
     const std::vector<Leaf> all = tiling();
