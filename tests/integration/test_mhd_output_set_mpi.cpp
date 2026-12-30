@@ -861,6 +861,48 @@ class RefusingSizePool final : public core::NodeMemoryPool {
   std::uint64_t m_refused = 0U;
 };
 
+// MHD-C20-04: the completion marker and the independent set validation that
+// follow the readback reserve their member metadata and the global ID proof on
+// the root; a refusal there fails every rank and leaves no accepted set.
+void testSnapshotValidationAdmission(
+    const std::filesystem::path& root,
+    const std::filesystem::path& table,
+    const std::string& table_sha,
+    const parallel::MpiContext& mpi) {
+  const core::FrozenConfig frozen = makeConfig(OutputOptions{}, table);
+  const core::SimulationState state = makeState(frozen, true, table_sha);
+  const std::uint64_t id_bytes = mpi.allreduceSumUint64(state.cells.size()) * sizeof(std::uint64_t);
+  const auto owned_governor = makeGovernor(state);
+  core::MemoryGovernor& governor = *owned_governor;
+  const Outputs written = writeOutputs(frozen, state, mpi, governor, root / "validation", true, false);
+  CHUI_REQUIRE(idle(governor));
+  std::uint64_t ids_peak = 0U;
+  std::uint64_t metadata_peak = 0U;
+  for (const core::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+    if (owner.label == "io.snapshot.validation_ids") ids_peak = owner.peak_live_bytes;
+    if (owner.label == "io.snapshot.set_metadata") metadata_peak = owner.peak_live_bytes;
+  }
+  CHUI_REQUIRE(allRanks(g_rank != 0 || (ids_peak == id_bytes && metadata_peak > 0U)));
+  barrier();
+  // Refusing size 0 would also refuse empty leases on the other ranks.
+  RefusingSizePool pool(g_rank == 0 ? id_bytes : ~std::uint64_t{0});
+  governor.attachNodePool(&pool);
+  const std::string message = errorOf([&]() {
+    (void)writeOutputs(frozen, state, mpi, governor, root / "validation_refused", true, false);
+  });
+  governor.detachNodePool();
+  CHUI_REQUIRE(allRanks(!message.empty()));
+  if (g_rank == 0) {
+    std::cerr << "[validation] " << message << '\n';
+    CHUI_REQUIRE(message.find("snapshot validation failed") != std::string::npos);
+  }
+  CHUI_REQUIRE(idle(governor));
+  barrier();
+  CHUI_REQUIRE(!std::filesystem::exists(
+      root / "validation_refused" / "run" / "snapshots" / written.report.snapshot_set_path.filename()));
+  barrier();
+}
+
 void testRestartSetFaults(
     const std::filesystem::path& root,
     const std::filesystem::path& table,
@@ -1208,6 +1250,7 @@ void run() {
 #endif
   runCase("disabled", {.layout = "sharded", .face_flux = false, .magnetized = false}, root, table, table_sha, mpi);
   runCase("radiation", {.layout = "sharded", .face_flux = true, .radiation = true}, root, table, table_sha, mpi);
+  testSnapshotValidationAdmission(root, table, table_sha, mpi);
   runCase("radiation_no_remainder", {.layout = "sharded", .face_flux = true, .radiation = true, .remainder = false},
           root, table, table_sha, mpi);
   testNodePressure(root, table, table_sha, mpi);

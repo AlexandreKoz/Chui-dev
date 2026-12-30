@@ -800,6 +800,16 @@ bool maybeWriteOutputs(
     if (services.mpi_context.isRoot()) {
       bool single_file_published = false;
       try {
+        // Member headers, integrity records and the marker text, written and
+        // then re-read by the validation: an upper bound per member.
+        core::MemoryReservation set_metadata_lease;
+        if (services.memory_governor != nullptr) {
+          set_metadata_lease = services.memory_governor->reserve(
+              core::MemoryClass::kDiagnostic,
+              std::uint64_t{64U * 1024U} + std::uint64_t{16U * 1024U} * physical_file_count,
+              "io.snapshot.set_metadata");
+          set_metadata_lease.commit();
+        }
         if (collective_single_file) {
           io::publishSingleFileScienceSnapshot(
               partial_single_path, final_single_path,
@@ -814,6 +824,7 @@ bool maybeWriteOutputs(
               global_counts, false);
         }
         io::SnapshotReadOptions validation_options;
+        validation_options.memory_governor = services.memory_governor;
         if (collective_single_file) {
           validation_options.validate_global_id_uniqueness = false;
         }
@@ -827,11 +838,12 @@ bool maybeWriteOutputs(
         }
       } catch (...) {
         completion_failure = std::current_exception();
+        // A failed completion/independent-validation phase must not leave an
+        // accepted set that the workflow itself rejected. The preflight
+        // refused an existing marker, so this one is from this attempt.
+        std::error_code ignored;
+        std::filesystem::remove(report.snapshot_set_path, ignored);
         if (collective_single_file && single_file_published) {
-          // A failed completion/independent-validation phase must not leave a
-          // final-named science product that the workflow itself rejected.
-          std::error_code ignored;
-          std::filesystem::remove(report.snapshot_set_path, ignored);
           std::filesystem::remove(final_single_path, ignored);
         }
       }
