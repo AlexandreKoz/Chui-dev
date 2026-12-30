@@ -77,6 +77,9 @@
 #include <span>
 #include <vector>
 
+#include "cosmosim/core/config_extended_physics.hpp"
+#include "cosmosim/core/units.hpp"
+
 namespace cosmosim::cosmic_rays {
 
 enum class CrBoundary : std::uint8_t { kPeriodic = 0, kOutflow = 1, kReflecting = 2 };
@@ -104,6 +107,17 @@ struct CrDiffusionModel {
   double weak_field_threshold = 0.0;   // |B| below -> isotropic kappa_isotropic_weak
   double kappa_isotropic_weak = 0.0;
 };
+
+// The grey deck values (proper, cgs) in comoving code units at scale factor a
+// (a = 1 in non-cosmological runs), with x comoving, t cosmic time and the MHD
+// convention B_c = a^2 B_phys: kappa_c = kappa / a^2, |B_c| threshold =
+// a^2 B_phys, l_c = l / a.
+struct CrComovingValues {
+  CrDiffusionModel diffusion;          // weak field: isotropic kappa_parallel
+  double streaming_length = 0.0;       // 0 when streaming is off
+};
+[[nodiscard]] CrComovingValues crComovingValues(const core::UnitSystem& units, const core::CosmicRayConfig& config,
+                                                double scale_factor);
 
 struct CrGasExchange {
   std::vector<double> momentum_x, momentum_y, momentum_z;  // force density x dt (impulse per volume)

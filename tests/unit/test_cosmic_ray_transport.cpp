@@ -19,6 +19,7 @@
 #include "cosmosim/cosmic_rays/cosmic_ray_spectral_two_moment.hpp"
 #include "cosmosim/cosmic_rays/cosmic_ray_spectrum.hpp"
 #include "cosmosim/cosmic_rays/cosmic_ray_transport.hpp"
+#include "cosmosim/mhd/mhd_transport.hpp"
 
 namespace cr = cosmosim::cosmic_rays;
 
@@ -173,6 +174,32 @@ void testRkl2Positivity() {
   const cr::CrRkl2Report report = cr::diffuseRkl2(grid, smooth, m.view(), model, 20.0 * dt_explicit, 0.4, ledger,
                                                   [&asked](bool local) { return ++asked > 1 && local; });
   CHUI_REQUIRE(report.retries == 1 && report.super_steps == 2 && asked == 3);
+}
+
+// D3 decision 1: deck values are proper cgs; code values are comoving.
+void testComovingValues() {
+  const cosmosim::core::UnitSystem units = cosmosim::core::makeUnitSystem("mpc", "msun", "km_s");
+  cosmosim::core::CosmicRayConfig config;
+  config.kappa_parallel_cm2_s = 3.0e28;
+  config.kappa_perpendicular_cm2_s = 3.0e26;
+  config.weak_field_threshold_gauss = 1.0e-9;
+  config.streaming = true;
+  config.streaming_length_cm = 3.0e21;
+  const cosmosim::mhd::MhdPhysicalPropertyModel property{.units = &units, .mean_molecular_weight = 0.6};
+  for (const double a : {1.0, 0.25}) {
+    const cr::CrComovingValues v = cr::crComovingValues(units, config, a);
+    // Back to proper cgs: kappa_c * a^2 * L^2 / T.
+    const double length_cm = units.length_si_per_code * 100.0;
+    const double to_cgs = a * a * length_cm * length_cm / units.timeSiPerCode();
+    CHUI_REQUIRE(closeRel(v.diffusion.kappa_parallel * to_cgs, 3.0e28, 1e-12));
+    CHUI_REQUIRE(closeRel(v.diffusion.kappa_perpendicular * to_cgs, 3.0e26, 1e-12));
+    CHUI_REQUIRE(v.diffusion.kappa_isotropic_weak == v.diffusion.kappa_parallel);
+    CHUI_REQUIRE(closeRel(v.streaming_length * a * length_cm, 3.0e21, 1e-12));
+    // The MHD module reads a comoving field at the threshold as the deck's gauss.
+    CHUI_REQUIRE(closeRel(property.evaluate(1.0, 1.0, v.diffusion.weak_field_threshold, a).b_phys_gauss, 1.0e-9, 1e-12));
+  }
+  config.streaming = false;
+  CHUI_REQUIRE(cr::crComovingValues(units, config, 1.0).streaming_length == 0.0);
 }
 
 // EXT-CR02-T04: streaming heats the gas by exactly what the CR lose (periodic).
@@ -836,6 +863,7 @@ int main() {
   testFieldAlignedDiffusion();
   testMonotonicity();
   testRkl2Positivity();
+  testComovingValues();
   testStreaming();
   testTwoMoment();
   testReconstruction();

@@ -176,6 +176,25 @@ void CrGasExchange::resize(std::size_t n) {
   energy.assign(n, 0.0);
 }
 
+CrComovingValues crComovingValues(const core::UnitSystem& units, const core::CosmicRayConfig& config,
+                                  double scale_factor) {
+  if (!(scale_factor > 0.0) || !std::isfinite(scale_factor)) {
+    throw std::invalid_argument("crComovingValues: the scale factor must be finite and > 0");
+  }
+  units.validate();
+  const mhd::MhdPhysicalPropertyModel property{.units = &units};
+  const double a2 = scale_factor * scale_factor;
+  const double length_cm = units.length_si_per_code * 1.0e2;
+  const double kappa_code_per_cgs = units.timeSiPerCode() / (length_cm * length_cm);
+  CrComovingValues out;
+  out.diffusion.kappa_parallel = config.kappa_parallel_cm2_s * kappa_code_per_cgs / a2;
+  out.diffusion.kappa_perpendicular = config.kappa_perpendicular_cm2_s * kappa_code_per_cgs / a2;
+  out.diffusion.kappa_isotropic_weak = out.diffusion.kappa_parallel;
+  out.diffusion.weak_field_threshold = a2 * config.weak_field_threshold_gauss / property.fieldCodeToGauss(1.0);
+  if (config.streaming) out.streaming_length = config.streaming_length_cm / length_cm / scale_factor;
+  return out;
+}
+
 double mcLimiter(double a, double b, double c, double d) noexcept {
   const bool all_pos = a > 0.0 && b > 0.0 && c > 0.0 && d > 0.0;
   const bool all_neg = a < 0.0 && b < 0.0 && c < 0.0 && d < 0.0;
