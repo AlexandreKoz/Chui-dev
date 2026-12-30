@@ -119,7 +119,11 @@ CompositionParticleClosure CompositionParticleClosure::make(
     const ChemicalSpeciesInfo& co = chemicalSpeciesInfo(ChemicalSpecies::kCO);
     const MetalIonElementSet ions = MetalIonElementSet::fromMask(request.metal_ion_element_mask);
     // C+: the nucleus is counted by the carbon element lane; its electron
-    // belongs to the NL97 species unless a carbon ladder owns it.
+    // belongs to the NL97 species unless a carbon ladder owns it. A reduced row
+    // carries no ladder and keeps the electrons of its stored C+.
+    add(closure.m_weight_hybrid, closure.m_electron_hybrid,
+        layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII)), 0.0,
+        static_cast<double>(cii.charge) / cii.mass_amu);
     if (!ions.contains(MetalIonElement::kC)) {
       add(closure.m_weight_detailed, closure.m_electron_detailed,
           layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCII)), 0.0,

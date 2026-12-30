@@ -1073,3 +1073,7 @@ run that was never stopped. Each cell's fidelity tag, dwell time and chemistry h
 and are restored with it. Order A25 changed the sample key (a MurmurHash3 finalizer after FNV-1a, so that the chosen
 cells change from step to step): a run resumed from a checkpoint written before that change chooses other cells than
 the earlier code would have.
+
+Order A25 also changed what a reduced cell counts: it keeps the electrons of its stored C+, in the chemistry and in the
+mean molecular weight. A run with adaptive chemistry resumed from an earlier checkpoint continues with this rule, so it
+does not reproduce what the earlier code would have computed for its reduced cells.

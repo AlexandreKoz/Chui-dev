@@ -72,7 +72,8 @@ std::string configText(const std::string& name, int world_size, std::uint32_t st
 // Warm, diffuse gas in four patches along x, eight cells each. The patches are
 // shared out evenly, so 2 and 4 ranks each hold part of the cells. The
 // controller starts at bias 2, so that learning from agreement (-0.25) or
-// disagreement (+0.5) is visible.
+// disagreement (+0.5) is visible. Here the two networks agree: since A25 the
+// reduced one keeps the electrons of its stored C+.
 constexpr double L = 0.001;
 constexpr std::size_t k_patches = 4U;
 
@@ -218,7 +219,7 @@ int main(int argc, char** argv) {
       const auto first = run("first", one_step);
       const std::string first_text = sidecarText(first);
       say(rank, "first step", first_text);
-      CHUI_REQUIRE(value(first_text, "promotion_bias") == "2.5");
+      CHUI_REQUIRE(value(first_text, "promotion_bias") == "1.75");
       CHUI_REQUIRE(value(first_text, "last_bias_update") == "updated");
       CHUI_REQUIRE(value(first_text, "last_global_shadow_distinct_cells") == "10");
       CHUI_REQUIRE(value(first_text, "last_global_shadow_evaluations") == "20");
@@ -226,7 +227,7 @@ int main(int argc, char** argv) {
 
       const std::string straight = sidecarText(run("straight", {.dt_time_code = k_dt, .max_steps_override = 2}));
       say(rank, "two steps", straight);
-      CHUI_REQUIRE(value(straight, "promotion_bias") == "3");
+      CHUI_REQUIRE(value(straight, "promotion_bias") == "1.5");
       CHUI_REQUIRE(value(straight, "last_global_shadow_cell_digest") == std::to_string(expectedDigest(1U, 10U)));
 
       // Restart after one step.
@@ -245,7 +246,7 @@ int main(int argc, char** argv) {
                           .global_step_test_reject_rank = world_size - 1}));
       say(rank, "retried", retried);
       CHUI_REQUIRE(retried == clean);
-      CHUI_REQUIRE(value(retried, "promotion_bias") == "2.5");
+      CHUI_REQUIRE(value(retried, "promotion_bias") == "1.75");
     } else if (mode == "budget") {
       // 32 chosen cells, budget 40 above a stage cap of 12. One rank cuts its
       // stages and four ranks (8 cells each) do not; the decision must agree.

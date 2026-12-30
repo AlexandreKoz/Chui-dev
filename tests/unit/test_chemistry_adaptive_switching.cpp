@@ -1,6 +1,7 @@
 // A25 (BAR-C03), what v10 asks of the switching: conservative and hysteretic,
 // never by temperature alone, history kept through switching. The thresholds
 // are the defaults: T 3000 K, n_H 1 cm^-3, hysteresis 0.3.
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -131,6 +132,30 @@ void testHistoryKept() {
   CHUI_REQUIRE(decide(state).promoted);
 }
 
+// A reduced cell still stores its C+, so it keeps the C+ electrons (NL97): they
+// are what starts the ionization of hot neutral gas.
+void testReducedCellKeepsCarbonElectrons() {
+  auto detailed = cell(1.0e5, 1.0e-2, k_detailed);
+  detailed.gas_composition.model_dwell_years[0] = 0.0;  // held detailed by the dwell time
+  auto reduced = cell(1.0e5, 1.0e-2, k_hybrid);
+  auto adaptive = config();
+  adaptive.adaptive.minimum_dwell_years = 1.0e6;
+  for (core::SimulationState* state : {&detailed, &reduced}) {
+    const physics::ThermochemistryOperator chemistry(adaptive, layout());
+    physics::BaryonicSourceStage stage(chemistry, {});
+    const physics::SourceInterval interval{.physical_seconds = 1000.0 * k_year_s, .evaluation_scale_factor = 1.0};
+    core::StageTransaction transaction("test.chemistry_switching", nullptr);
+    CHUI_REQUIRE(transaction.prepare([&] { stage.prepare(*state, interval, {}); }));
+    CHUI_REQUIRE(transaction.validate(true, core::StageRejectionKind::kNone, {}));
+    (void)transaction.commit([&] { (void)stage.commit(*state); });
+  }
+  CHUI_REQUIRE(detailed.gas_composition.chemistry_model_tag[0] == k_detailed);
+  CHUI_REQUIRE(reduced.gas_composition.chemistry_model_tag[0] == k_hybrid);
+  const double h_plus = detailed.gas_composition.value(lane(S::kHII), 0);
+  CHUI_REQUIRE(h_plus > 0.0);
+  CHUI_REQUIRE(std::abs(reduced.gas_composition.value(lane(S::kHII), 0) - h_plus) <= 0.01 * h_plus);
+}
+
 }  // namespace
 
 int main() {
@@ -138,5 +163,6 @@ int main() {
   testHysteresis();
   testConservative();
   testHistoryKept();
+  testReducedCellKeepsCarbonElectrons();
   return 0;
 }

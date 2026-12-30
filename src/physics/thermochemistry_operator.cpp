@@ -215,7 +215,7 @@ void ThermochemistryOperator::refreshMetalIonInput(ThermochemistryCellInput& inp
 
 ThermochemistryCellInput ThermochemistryOperator::cellInputForTag(const core::SimulationState& state,
                                                                   std::uint32_t row, const SourceInterval& interval,
-                                                                  std::uint8_t /*chemistry_tag*/) const {
+                                                                  std::uint8_t chemistry_tag) const {
   const auto& sidecar = state.gas_composition;
   ThermochemistryCellInput input;
   const double a = interval.evaluation_scale_factor;
@@ -249,6 +249,12 @@ ThermochemistryCellInput ThermochemistryOperator::cellInputForTag(const core::Si
     const double species_mass = sidecar.value(m_layout.speciesLane(s), row);
     const double amu = chemicalSpeciesInfo(static_cast<ChemicalSpecies>(s)).mass_amu;
     input.species_cm3[s] = species_mass / mass * input.mass_density_cgs / (amu * k_amu_g);
+  }
+  if (m_hybrid_solver != nullptr && chemistry_tag == k_chemistry_tag_hybrid) {
+    // The reduced network does not evolve C+, but the row still stores it (NL97:
+    // carbon singly ionized), so its electrons stay. CompositionParticleClosure
+    // counts the same ones.
+    input.metal_ion_electron_cm3 = input.species_cm3[static_cast<std::size_t>(ChemicalSpecies::kCII)];
   }
   if (m_config.transported_photo_rates != nullptr) {
     // Amendment A5: transported (RT) photo-rates of this row, frozen over the
@@ -499,6 +505,8 @@ ThermochemistryRowResult ThermochemistryOperator::advanceRow(const core::Simulat
       // row would use). This measures exactly the error of demotion.
       const bool reference_ions = m_reference_solver->metalIonSolver() != nullptr;
       ThermochemistryCellInput reference_input = input;
+      // The detailed network counts its C+ species itself.
+      if (demoted) reference_input.metal_ion_electron_cm3 = 0.0;
       MetalIonRowState reference_start = start_ions;
       bool reference_ready = true;
       if (reference_ions && !ions) {

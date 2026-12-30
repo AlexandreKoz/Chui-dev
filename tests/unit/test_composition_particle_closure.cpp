@@ -559,8 +559,8 @@ void testMixedAdaptiveRowsAgainstCensus() {
   const std::uint32_t co = layout.speciesLane(static_cast<std::size_t>(ChemicalSpecies::kCO));
   std::vector<RowOracle> light;
   for (std::size_t row = 0; row < 3; ++row) light.push_back(fillLightRow(sidecar, layout, row, 1.0));
-  // Row 0: hybrid, sparse lanes implicit (C+ = all carbon, CO = 0 are then
-  // storage defaults, not particles). Row 1: detailed, implicit (fully singly
+  // Row 0: hybrid, sparse lanes implicit (the storage defaults C+ = all carbon,
+  // CO = 0: the C+ electrons count). Row 1: detailed, implicit (fully singly
   // ionized carbon). Row 2: detailed, explicit C+ and CO.
   sidecar.chemistry_model_tag[0] = 1U;
   sidecar.chemistry_model_tag[1] = 0U;
@@ -576,7 +576,7 @@ void testMixedAdaptiveRowsAgainstCensus() {
   CHUI_REQUIRE(sidecar.value(o_lane, 2) / elementMass(ChemicalElement::kO) > n_co);
   // fillLightRow's census counts one particle per metal nucleus. On top of it:
   const std::array<double, 3> expected{
-      light[0].particles,                      // hybrid: neutral trace metals
+      light[0].particles + carbon,             // hybrid: keeps its C+ electrons (A25)
       light[1].particles + carbon,             // one electron per C+
       light[2].particles + n_cplus - n_co};    // C+ electrons; C+O -> one CO
   for (std::size_t row = 0; row < 3; ++row) {
@@ -585,7 +585,8 @@ void testMixedAdaptiveRowsAgainstCensus() {
     CHUI_REQUIRE(close(sample.particle_content_code, expected[row], 1.0e-12));
     CHUI_REQUIRE(close(sample.composition_mass_code, light[row].mass, 1.0e-14));
   }
-  CHUI_REQUIRE(!close(expected[0], expected[1], 1.0e-6) && !close(expected[1], expected[2], 1.0e-6));
+  // Rows 0 and 1 hold the same lanes and count the same particles.
+  CHUI_REQUIRE(close(expected[0], expected[1], 1.0e-12) && !close(expected[1], expected[2], 1.0e-6));
   // A tag outside {0, 1} has no weights: refused, never read as "detailed".
   sidecar.chemistry_model_tag[1] = 2U;
   const ph::CompositionParticleSample bad = closure.sample(sidecar, 1);

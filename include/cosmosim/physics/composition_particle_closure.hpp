@@ -39,7 +39,9 @@ namespace cosmosim::physics {
 //       electron is owned by the ladder (the C+ species term is removed);
 //   * dust lanes, H/He element lanes and the SGS energy lane: nu = 0.
 // Hybrid-tagged rows of an adaptive (sparse detailed) layout use the light
-// weights only, exactly like the hybrid solver that owns them.
+// weights plus the electron of their stored C+ (all gas carbon for a row that
+// was never detailed), exactly like the hybrid solver that owns them. They
+// count no CO merger and no ladder electrons.
 //
 // The ladder electron term is the linear form sum_k k M_k / A_e. The
 // thermochemistry operator evaluates nuclei_e * sum_k k f_k with
