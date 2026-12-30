@@ -329,6 +329,7 @@ int main(int argc, char** argv) {
     test_case.overrides.push_back({"numerics", key, value});
   }
   test_case.regrid_step = 1;
+  test_case.min_amr_level = 2;  // fails if only one refinement is built
   // Owner-approved floor (2026-12-30): components that nearly cancel differ by
   // summation round-off; 1e-4 is about 1e-14 of the largest cell force.
   for (const char* axis : {"force.cell_x", "force.cell_y", "force.cell_z"}) {
