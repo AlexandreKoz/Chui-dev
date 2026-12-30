@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/units.hpp"
@@ -162,7 +163,27 @@ void testIntervalLedgersClose() {
   actx.box = box;
   const double e_before = gasEnergy(state);
   const double pending = rec.pending_thermal_energy_code;
+  // The owner lists are reserved first: a refusal changes nothing.
+  c::MemoryGovernor tight{c::MemoryGovernorPolicy{.hard_limit_bytes = 64U}};
+  actx.memory_governor = &tight;
+  bool refused = false;
+  try {
+    (void)injector.apply(state, actx, exchange);
+  } catch (const std::exception&) {
+    refused = true;
+  }
+  CHUI_REQUIRE(refused);
+  CHUI_REQUIRE(gasEnergy(state) == e_before);
+  CHUI_REQUIRE(p::BlackHoleEngineStore(state).get(99U).pending_thermal_energy_code == pending);
+  c::MemoryGovernor governor{c::MemoryGovernorPolicy{}};
+  actx.memory_governor = &governor;
   const auto agn = injector.apply(state, actx, exchange);
+  std::uint64_t owner_bytes = 0U;
+  for (const c::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+    if (owner.label == "bh.agn_injection.owner_lists") owner_bytes = owner.peak_live_bytes;
+  }
+  CHUI_REQUIRE(owner_bytes > sizeof(p::BhSupportQuery) + sizeof(p::BlackHoleEngineRecord));
+  CHUI_REQUIRE(governor.snapshot().committed_bytes == 0U);
   CHUI_REQUIRE(agn.sources == 1U);
   CHUI_REQUIRE(std::abs(gasEnergy(state) - e_before - pending) <= 1.0e-10 * pending);
   CHUI_REQUIRE(p::BlackHoleEngineStore(state).get(99U).pending_thermal_energy_code <= 1.0e-12 * pending);

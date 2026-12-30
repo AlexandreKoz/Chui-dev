@@ -1,3 +1,4 @@
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/physics/agn/agn_injection.hpp"
 
 #include <algorithm>
@@ -167,7 +168,19 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   const double cos_half = std::cos(m_config.jet_half_opening_deg * core::constants::k_pi / 180.0);
   const double km_s_code = 1.0e3 / ctx.frame.velocity_si_per_code;
 
+  // Exchange buffers are admitted by the exchange itself.
+  core::MemoryReservation owner_lists_lease;
+  collectiveStage(exchange, "agn.owner_lists.admission", [&] {
+    if (ctx.memory_governor == nullptr) return;
+    constexpr std::size_t k_owner_bytes = sizeof(Pending) + sizeof(BhSupportQuery) + sizeof(AgnRefinementRequest) +
+        sizeof(ConservedIncrement) + sizeof(std::array<double, 4>) + sizeof(Vec3) + sizeof(double) +
+        sizeof(BlackHoleEngineRecord) + sizeof(std::uint8_t);
+    owner_lists_lease = ctx.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+        state.black_holes.size() * k_owner_bytes, "bh.agn_injection.owner_lists");
+    owner_lists_lease.commit();
+  });
   std::vector<Pending> sources;
+  sources.reserve(state.black_holes.size());
   for (std::size_t b = 0; b < state.black_holes.size(); ++b) {
     Pending s;
     s.bh_row = static_cast<std::uint32_t>(b);
@@ -220,6 +233,8 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
 
   // Round A: support statistics.
   std::vector<BhSupportQuery> queries;
+  queries.reserve(sources.size());
+  if (m_config.refinement_enabled) report.refinement_requests.reserve(sources.size());
   for (std::size_t i = 0; i < sources.size(); ++i) {
     const Pending& s = sources[i];
     BhSupportQuery q;
