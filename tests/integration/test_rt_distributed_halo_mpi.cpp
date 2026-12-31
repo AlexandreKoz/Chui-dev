@@ -42,6 +42,7 @@
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/core/terminal_fault.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/physics/agn/agn_refinement_queue.hpp"
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
 #include "cosmosim/physics/black_hole/bh_lifecycle.hpp"
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
@@ -195,7 +196,9 @@ int faultAfter(int rc) {
 // at least one rank holds no gas cell. One root patch, so one rank has all gas.
 // With retry_case the deposit fires and step 1 is rejected once, so the ledger
 // must hold one entry per committed step (RBA-K10).
-void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false) {
+// With resume_case a run stopped after two steps and resumed from disk must
+// hold the same refinement queue as an uninterrupted one (RBA-K10).
+void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, bool resume_case = false) {
   constexpr double L = 0.001;
   const std::string text =
       "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
@@ -209,14 +212,16 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false) {
       "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e30\n\n[physics]\n"
       "enable_cooling = false\nenable_black_hole_agn = true\nbh_engine_model = reference_v1\n"
       "bh_supply_model = bondi\nbh_disk_viscous_time_years = 1.0e7\n"
-      + std::string(retry_case ? "bh_kernel_radius_min_kpc_phys = 0.0008\nbh_kernel_radius_max_kpc_phys = 0.0008\n"
+      + std::string(retry_case || resume_case ? "bh_kernel_radius_min_kpc_phys = 0.0008\nbh_kernel_radius_max_kpc_phys = 0.0008\n"
                                : "bh_kernel_radius_min_kpc_phys = 0.0003\nbh_kernel_radius_max_kpc_phys = 0.0003\n") +
       "bh_kernel_target_gas_mass_code = 1.0e8\nagn_feedback_model = channels_v1\n"
-      "agn_thermal_mode = reservoir\n" + std::string(retry_case ? "agn_thermal_delta_t_k = 10\n" : "agn_thermal_delta_t_k = 1.0e12\n") +
+      "agn_thermal_mode = reservoir\n" + std::string(retry_case || resume_case ? "agn_thermal_delta_t_k = 10\n" : "agn_thermal_delta_t_k = 1.0e12\n") +
       "agn_thermal_efficiency = 0.005\n"
       "agn_refinement_enabled = true\nagn_refinement_injection_cells = 1\n\n[output]\n"
       "run_name = agn_regrid_mpi\noutput_directory = out\noutput_stem = snapshot\n"
-      "restart_stem = restart\nwrite_restarts = false\n\n[parallel]\nmpi_ranks_expected = " +
+      "restart_stem = restart\n" +
+      std::string(resume_case ? "write_restarts = true\nrestart_interval_steps = 1\n\n" : "write_restarts = false\n\n") +
+      "[parallel]\nmpi_ranks_expected = " +
       std::to_string(size) +
       "\nomp_threads = 1\ngpu_devices = 0\ndeterministic_reduction = true\n"
       "decomposition_runtime_rebalance_enabled = false\n";
@@ -265,7 +270,7 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false) {
     cosmosim::physics::BlackHoleEngineStore store(state);
     cosmosim::physics::BlackHoleEngineRecord record{};
     record.horizon_mass_code = 1.0e10;
-    record.pending_thermal_energy_code = retry_case ? 1.0e8 : 1.0;
+    record.pending_thermal_energy_code = retry_case || resume_case ? 1.0e8 : 1.0;
     store.put(9202U, record);
     state.sidecars.upsert(store.buildBlock(state));
   }
@@ -282,6 +287,58 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false) {
   if (retry_case) {
     options.global_step_test_reject_point = cosmosim::workflows::GlobalStepTestRejectPoint::kAfterSecondSourceHalf;
     options.global_step_test_reject_step = 1U;
+  }
+  if (resume_case) {
+    const std::string root = "integration_outputs/agn_resume_mpi_np" + std::to_string(size);
+    if (rank == 0) std::filesystem::remove_all(root);
+    MPI_Barrier(MPI_COMM_WORLD);
+    const auto queue = [](const std::filesystem::path& checkpoint) {
+      const auto restored = cosmosim::io::readRestartCheckpointHdf5(checkpoint);
+      const core::ModuleSidecarBlock* block =
+          restored.state.sidecars.find(cosmosim::physics::k_agn_refinement_queue_module);
+      return block == nullptr ? std::vector<std::byte>{}
+                              : std::vector<std::byte>(block->payload.begin(), block->payload.end());
+    };
+    const auto direct = runner.run(root + "/direct", options);
+    options.max_steps_override = 2U;
+    const auto first = runner.run(root + "/first", options);
+    int step = 2;
+    const auto marker = first.shared_run_directory / ("restart_00" + std::to_string(step) + ".complete");
+    require(std::filesystem::exists(marker), "checkpoint set marker after step 2", rank);
+    const auto resumed = runner.run(root + "/resumed", cosmosim::workflows::ReferenceWorkflowOptions{
+        .write_outputs = true, .resume_checkpoint_path = marker, .max_steps_override = 1U});
+    const std::vector<std::byte> held = queue(first.restart_path);
+    require(cosmosim::parallel::MpiContext{}.allreduceSumUint64(held.size()) > 0U,
+            "the checkpoint holds a queued request", rank);
+    // The feedback continues: the resumed run commits and debits the same
+    // intervals as the uninterrupted one.
+    const auto record = [](const std::filesystem::path& checkpoint) {
+      const auto restored = cosmosim::io::readRestartCheckpointHdf5(checkpoint);
+      const cosmosim::physics::BlackHoleEngineStore store(restored.state);
+      return store.has(9202U) ? store.get(9202U) : cosmosim::physics::BlackHoleEngineRecord{};
+    };
+    const auto direct_record = record(direct.restart_path);
+    const auto resumed_record = record(resumed.restart_path);
+    require(resumed_record.mechanical_event_cursor == direct_record.mechanical_event_cursor,
+            "resumed feedback cursor", rank);
+    require(resumed_record.pending_thermal_energy_code == direct_record.pending_thermal_energy_code,
+            "resumed thermal reservoir", rank);
+    // A checkpoint written before chui_source_interval_v1 existed numbers on
+    // from the stored cursors.
+    auto older = cosmosim::io::readRestartCheckpointHdf5(first.restart_path);
+    require(older.state.sidecars.take("chui_source_interval_v1").has_value(), "interval record in the checkpoint", rank);
+    const auto from_older = runner.run(root + "/from_older", cosmosim::workflows::ReferenceWorkflowOptions{
+        .write_outputs = true, .restart_state_override = &older, .max_steps_override = 1U});
+    const auto older_record = record(from_older.restart_path);
+    require(older_record.mechanical_event_cursor == direct_record.mechanical_event_cursor,
+            "older checkpoint: feedback cursor", rank);
+    require(older_record.pending_thermal_energy_code == direct_record.pending_thermal_energy_code,
+            "older checkpoint: thermal reservoir", rank);
+    require(queue(resumed.restart_path) == queue(direct.restart_path), "resumed refinement queue", rank);
+    require(cosmosim::io::readRestartCheckpointHdf5(resumed.restart_path).integrator_state.step_index ==
+                cosmosim::io::readRestartCheckpointHdf5(direct.restart_path).integrator_state.step_index,
+            "resumed run reaches the same step", rank);
+    return;
   }
   const auto report = runner.run(output_root,
       options);
@@ -831,6 +888,7 @@ int main(int argc, char** argv) {
     const int size = std::max(1, mpi.worldSize());
     testAgnRegridWithEmptyRank(rank, size);
     testAgnRegridWithEmptyRank(rank, size, true);
+    testAgnRegridWithEmptyRank(rank, size, false, true);
     c6::test(mpi, rank, size);
     c6::testWorkflowRestart(rank, size);
     const std::vector<Leaf> all = tiling();
