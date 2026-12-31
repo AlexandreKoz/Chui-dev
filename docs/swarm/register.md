@@ -5,7 +5,7 @@ It was not re-derived from the code, except where noted. On 29 December 2026 the
 and `RA03-a` was set to `no` (those functions are kernels that no run calls) and of `EXP-F02` to `partial`
 (photoionization now runs without MHD). `BAR-H01` and `C02` were set to `partial`: the closing lane could not show that a
 run reaches everything the v10 route asks of them, and unclear counts as not met. Rows touched by pull requests merged into
-`swarm/integration` up to `728cdf41` are updated from those pull requests and their reviews; see
+`swarm/integration` up to `ddc5308e` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -95,7 +95,7 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | B10 | PARTIAL | Merged with the mode off and not for science runs; acceptance test 1 fails; `MHD-F1` to `F3` open (#212) | B12, B11 |
 | C11 | PARTIAL | The dense-gas front abort is fixed; coarse-fine, comparison and accretion-front tests missing (#255) | C13 |
 | C12 | PARTIAL | Tables used in runs; no run from a deck alone, lifecycle and memory admission partly missing, output count waits for A6 (#253) | C13, C12 |
-| A24 | PARTIAL | Initial-condition, startup, per-step timestep, restart, snapshot readback and isolated gravity memory admitted (#267, #286, #292, #304); the state kept during startup is reserved after the read; some runs that passed before are now refused (the owner's choice) | A24 |
+| A24 | PARTIAL | Initial-condition, startup, per-step timestep, restart, snapshot readback and isolated gravity and extra tree node memory admitted (#267, #286, #292, #304, #313); the state kept during startup is reserved after the read; some runs that passed before are now refused (the owner's choice) | A24 |
 | B9 | PARTIAL | Derefinement, dust, ladder and feedback cases under MHD (#279); face-flux round-off after restart open; no real coefficient table | No order for the rest |
 | A25 | PARTIAL | Sample fix, C+ electrons kept, adaptive lifecycle, resume, switching and cost tests (#293); no refusal test for the row's memory reservations | No order for the rest |
 
@@ -119,7 +119,7 @@ initial-condition memory every run shares is not admitted, so condition 3 is not
 only after the read). **Restart (owner, 29 December 2026):** restart conditions are checked through a resume option
 of the `chui` command. It exists since #264, but restart through it has not been shown for any row except where a cell
 says so, and the memory of a resume is not fully shown to be admitted. All 706 registered tests passed in the full run at
-`b205bb7f`, which covers everything up to #296. Tests added or changed by #297 and #299 to #306 are **pending** a later
+`b205bb7f`, which covers everything up to #296. Tests added or changed by #297, #299 to #306 and #313 are **pending** a later
 full run. **Lacks** counts the conditions not met. Requirements no
 merged pull request worked on are in the next table.
 
@@ -600,7 +600,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `728cdf41`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296 and #298 are this register's own updates. "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `ddc5308e`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296, #298 and #314 are this register's own updates. "Accepted" is the verdict of a separate review thread on
 the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 For the later pull requests, most are recorded only in their descriptions and in this table.
 A row not listed here was not changed. No row is source complete.
@@ -715,6 +715,7 @@ A row not listed here was not changed. No row is source complete.
 | #304 | A24 | accepted as partial | none | Snapshot readback and isolated gravity work area reserved |
 | #305 | Closing lane | accepted as partial | `MHD-C20-02` | Resume from disk for magnetized composition (test only) |
 | #306 | none | accepted as partial | none | Optimized test preset; a race in the lightcone MPI test fixed |
+| #313 | A24 | accepted as partial | none | Gravity tree nodes beyond the model reserved before allocation |
 | #212 | B10 | accepted as partial | `MHD-F1` | `mhd.dual_energy = entropy_v1`, off by default, not for science runs; false current at patch edges fixed |
 
 ### Full suite evidence
@@ -743,5 +744,5 @@ A row not listed here was not changed. No row is source complete.
 | `b205bb7f` | #285 to #289, #291 to #296 | 706 passed, 0 failed |
 | `728cdf41` | #297, #299 to #306 | `mpi-hdf5-fftw-checked` preset (`-O2`, not the debug build, so no condition is marked from it): 705 passed, 4 failed, the `mhd_composition_chemistry_derefine_restart` and `_hydro` cases on 2 and 4 ranks (test change in #305) |
 
-No full debug run covers #297 or #299 to #306 yet. Branch runs, not counted here: #239 561 of
+No full debug run covers #297, #299 to #306 or #313 yet. Branch runs, not counted here: #239 561 of
 561 at `c18e71b3`; #237 556 of 557 at `7f285f20`, the failure being the magnetic output memory race, which passed alone.
