@@ -1256,7 +1256,7 @@ if(COSMOSIM_ENABLE_TESTS)
           COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_command_resume.py
             ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness>
             $<TARGET_FILE:test_integration_rt_distributed_halo_mpi> ${MPIEXEC_EXECUTABLE} ${chui_split_np}
-            agn_split_export {root})
+            3 agn_split_export {root})
         set_tests_properties(${chui_split_test} PROPERTIES
           LABELS "extended_physics;mpi;distributed;integration;restart" TIMEOUT 600 SKIP_RETURN_CODE 77)
       endforeach()
@@ -2266,7 +2266,7 @@ if(COSMOSIM_ENABLE_TESTS)
           COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_command_resume.py
             ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness>
             $<TARGET_FILE:test_integration_mhd_composition_chemistry_mpi> ${MPIEXEC_EXECUTABLE} ${chui_b3_resume_np}
-            hybrid {root} {root})
+            1 hybrid {root} {root})
         set_tests_properties(${chui_b3_resume_test} PROPERTIES
           LABELS "integration;mhd;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800 SKIP_RETURN_CODE 77)
       endforeach()

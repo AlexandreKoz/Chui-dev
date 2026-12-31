@@ -390,18 +390,20 @@ void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::pa
       "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
       "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
       "[cosmology]\nbox_size_x = 0.002\nbox_size_y = 0.001\nbox_size_z = 0.001\n\n"
-      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.000000003\nmax_global_steps = " +
-      std::string(export_dir.empty() ? "3" : "2") +
-      "\nhierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
+      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = " +
+      // The command takes the deck's own, longer step; leave room for four.
+      std::string(export_dir.empty() ? "0.000000004" : "0.0000001") + "\nmax_global_steps = 4\n"
+      "hierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
       "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
       "gravity_softening = 0.00001 kpc\namr_regrid_mode = automatic\namr_max_level = 1\n"
       "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e30\n\n[physics]\n"
+      "sf_density_threshold_code = 1.0e30\n"  // no stars: the case is about the black hole
       "enable_cooling = false\nenable_black_hole_agn = true\nbh_engine_model = reference_v1\n"
       "bh_supply_model = bondi\nbh_disk_viscous_time_years = 1.0e7\n"
       "bh_kernel_radius_min_kpc_phys = 0.0008\nbh_kernel_radius_max_kpc_phys = 0.0008\n"
       "bh_kernel_target_gas_mass_code = 1.0e8\nagn_feedback_model = channels_v1\n"
       "agn_thermal_mode = reservoir\nagn_thermal_delta_t_k = 10\nagn_thermal_efficiency = 0.005\n"
-      "agn_refinement_enabled = true\nagn_refinement_injection_cells = 1\n\n[output]\n"
+      "agn_refinement_enabled = true\nagn_refinement_injection_cells = 2\n\n[output]\n"
       "run_name = agn_split_mpi\noutput_directory = out\noutput_stem = snapshot\n"
       "restart_stem = restart\nwrite_restarts = true\nrestart_interval_steps = 1\n\n"
       "[parallel]\nmpi_ranks_expected = " + std::to_string(size) +
@@ -441,11 +443,14 @@ void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::pa
     identities.push_back({.gas_cell_id = 9301U + c, .parent_particle_id = 9201U + c,
                           .owning_patch_id = 9101U + c, .local_cell_row = c});
   }
-  state.particles.position_x_comoving[2] = L;
+  // Off the face and the cell centres' symmetry planes, so no two fine cells are
+  // equally far from the black hole.
+  state.particles.position_x_comoving[2] = 0.97 * L;
   state.particles.mass_code[2] = 1.0e10;
   state.particle_sidecar.species_tag[2] = static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole);
   for (std::uint32_t i = 0; i < 3U; ++i) {
-    state.particles.position_y_comoving[i] = state.particles.position_z_comoving[i] = 0.5 * L;
+    state.particles.position_y_comoving[i] = i < 2U ? 0.5 * L : 0.48 * L;
+    state.particles.position_z_comoving[i] = i < 2U ? 0.5 * L : 0.47 * L;
     state.particle_sidecar.particle_id[i] = 9201U + i;
     state.particle_sidecar.sfc_key[i] = 9201U + i;
   }
@@ -473,10 +478,24 @@ void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::pa
     MPI_Barrier(MPI_COMM_WORLD);
     const cosmosim::workflows::ReferenceWorkflowRunner exported(
         core::loadFrozenConfigFromFile(export_dir / "deck.param.txt", {}));
-    for (const auto& [directory, count] : {std::pair{"straight", 2U}, std::pair{"opening", 1U}}) {
+    for (const auto& [directory, count] : {std::pair{"straight", 4U}, std::pair{"opening", 3U}}) {
       static_cast<void>(exported.run(export_dir / directory, cosmosim::workflows::ReferenceWorkflowOptions{
           .write_outputs = true, .initial_state_override = &state, .max_steps_override = count}));
     }
+    // The checkpoint the command resumes from must already hold the refinement.
+    std::uint64_t cells = 0U;
+    std::uint64_t coarse = 0U;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(export_dir / "opening")) {
+      const std::string name = entry.path().filename().string();
+      const std::string mine = size > 1 ? "restart_003_rank00" + std::to_string(rank) + ".hdf5" : "restart_003.hdf5";
+      if (name != mine) continue;
+      const auto restored = cosmosim::io::readRestartCheckpointHdf5(entry.path());
+      cells += restored.state.cells.size();
+      for (std::size_t p = 0; p < restored.state.patches.size(); ++p) coarse += restored.state.patches.level[p] == 0;
+    }
+    const par::MpiContext mpi;
+    require(mpi.allreduceSumUint64(cells) == 16U && mpi.allreduceSumUint64(coarse) == 0U,
+            "the resumed-from checkpoint holds the refined support", rank);
     return;
   }
   cosmosim::workflows::ReferenceWorkflowRunner runner(core::loadFrozenConfigFromString(text, "agn_split_mpi"));
@@ -484,12 +503,12 @@ void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::pa
   if (rank == 0) std::filesystem::remove_all(root);
   MPI_Barrier(MPI_COMM_WORLD);
   cosmosim::workflows::ReferenceWorkflowOptions options{
-      .dt_time_code = 1.0e-9, .write_outputs = true, .initial_state_override = &state, .max_steps_override = 3U};
+      .dt_time_code = 1.0e-9, .write_outputs = true, .initial_state_override = &state, .max_steps_override = 4U};
   const auto direct = runner.run(root + "/direct", options);
-  options.max_steps_override = 2U;
+  options.max_steps_override = 3U;
   const auto first = runner.run(root + "/first", options);
   const std::filesystem::path marker =
-      size > 1 ? first.shared_run_directory / "restart_002.complete" : first.restart_path;
+      size > 1 ? first.shared_run_directory / "restart_003.complete" : first.restart_path;
   const auto resumed = runner.run(root + "/resumed", cosmosim::workflows::ReferenceWorkflowOptions{
       .write_outputs = true, .resume_checkpoint_path = marker, .max_steps_override = 1U});
 
@@ -520,7 +539,8 @@ void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::pa
   for (std::size_t i = 0; i < 16U; ++i) require(got[32U + i] == 1.0, "both halves refined, each cell once", rank);
   require(size == 1 || got[50] >= 2.0, "the refined support is split between ranks", rank);
   require(got[48] > 0.0 && got[49] < 1.0e8, "feedback was applied", rank);
-  require(got[16] > 1.0e-3 && got[31] > 1.0e-3, "energy reached both ends of the support", rank);
+  // Fine cells 1 and 2 along x sit on either side of the black hole's face.
+  require(got[16U + 1U] > 1.0e-3 && got[16U + 2U] > 1.0e-3, "energy reached both halves of the support", rank);
   for (std::size_t i = 0; i < 50U; ++i) require(again[i] == got[i], "resumed run equals the straight run", rank);
 
   const std::string reference = "integration_outputs/agn_split_reference.txt";
@@ -1052,7 +1072,7 @@ int main(int argc, char** argv) {
 #if COSMOSIM_ENABLE_MPI
       MPI_Finalize();
 #endif
-      return 0;
+      return g_failures == 0 ? 0 : 1;
     }
     testAgnRegridWithEmptyRank(rank, size);
     testAgnRegridWithEmptyRank(rank, size, true);

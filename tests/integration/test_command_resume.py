@@ -2,10 +2,9 @@
 """`chui run DECK --resume PATH` against a run that never stopped.
 
 The integration test binary (called with the trailing arguments, `{root}` being
-the work directory) writes the deck, a two-step run that never stopped
-and a one-step checkpoint. The command then takes the second step from that
-checkpoint, and every dataset of its step-2 checkpoint must equal the straight
-run's, on every rank.
+the work directory) writes the deck, a run that never stopped and a checkpoint
+one step short of its end. The command then takes that step from the checkpoint,
+and every dataset of its checkpoint must equal the straight run's, on every rank.
 """
 
 from __future__ import annotations
@@ -43,7 +42,8 @@ def main() -> int:
         print(f"skipped: {import_error}")
         return 77
     chui, harness, writer, mpiexec, ranks = sys.argv[1:6]
-    writer_args = sys.argv[6:]
+    step = int(sys.argv[6])
+    writer_args = sys.argv[7:]
     ranks = int(ranks)
     with tempfile.TemporaryDirectory(prefix="chui_command_resume_") as temp:
         root = Path(temp)
@@ -54,17 +54,17 @@ def main() -> int:
 
         run([mpiexec, "-n", str(ranks), writer, *(arg.replace("{root}", str(root)) for arg in writer_args)])
         suffix = "hdf5" if ranks == 1 else "complete"
-        checkpoints = sorted((root / "opening").rglob(f"restart_001.{suffix}"))
-        require(len(checkpoints) == 1, f"expected one step-1 checkpoint, got {checkpoints}")
+        checkpoints = sorted((root / "opening").rglob(f"restart_{step:03d}.{suffix}"))
+        require(len(checkpoints) == 1, f"expected one checkpoint to resume from, got {checkpoints}")
         command = [sys.executable, chui, "run", "deck.param.txt", "--exe", harness, "--resume", str(checkpoints[0])]
         if ranks > 1:
             command += ["--mpi", str(ranks)]
         run(command)
 
-        straight = sorted((root / "straight").rglob("restart_002*.hdf5"))
-        resumed = sorted(path for path in root.rglob("restart_002*.hdf5")
+        straight = sorted((root / "straight").rglob(f"restart_{step + 1:03d}*.hdf5"))
+        resumed = sorted(path for path in root.rglob(f"restart_{step + 1:03d}*.hdf5")
                          if "straight" not in path.parts and "opening" not in path.parts)
-        require(len(straight) == ranks and len(resumed) == ranks, f"step-2 checkpoints: {straight} {resumed}")
+        require(len(straight) == ranks and len(resumed) == ranks, f"next-step checkpoints: {straight} {resumed}")
         for expected_path, got_path in zip(straight, resumed):
             expected, got = datasets(expected_path), datasets(got_path)
             require(expected.keys() == got.keys(), f"{got_path.name}: datasets differ")
