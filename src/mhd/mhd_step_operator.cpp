@@ -1367,11 +1367,10 @@ void MhdStepOperator::applyBoundaryFaceFluxes(const MhdPatchGeometry& geometry,
                                               double a_stage,
                                               double flux_weight,
                                               MhdGasStateSoa& gas_target,
-                                              const std::function<double(std::size_t, std::size_t, std::size_t,
-                                                                         std::size_t)>& cosmic_ray_work_velocity) {
+                                              const MhdStageVelocity* stage_velocity) {
   const std::array<std::size_t, 3> n{geometry.nx, geometry.ny, geometry.nz};
   const bool cosmic_rays = gas_target.hasCosmicRays();
-  if (cosmic_rays && !cosmic_ray_work_velocity) {
+  if (cosmic_rays && stage_velocity == nullptr) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    makeContext("mhd_ideal", "cosmic ray boundary work needs the stage velocity"));
   }
@@ -1398,7 +1397,7 @@ void MhdStepOperator::applyBoundaryFaceFluxes(const MhdPatchGeometry& geometry,
           }
           if (cosmic_rays) {
             gas_target.totalEnergy()[cell] += sign * weight_per_length *
-                cosmic_ray_work_velocity(c[0], c[1], c[2], axis) * record[gas_target.laneCount()];
+                (*stage_velocity)(c[0], c[1], c[2], axis) * record[gas_target.laneCount()];
           }
         }
       }

@@ -3,7 +3,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <span>
 #include <string>
 #include <utility>
@@ -132,6 +131,18 @@ class MhdGasStateSoa final {
 // flux is not applied by the patch sweep: the level stepper reconciles each
 // shared logical face from its deterministic owner (identical flux on both
 // sides, exact conservation) and then applies it. Storage is O(patch surface).
+// View of the stage-state gas that owns the cells a flux application updates.
+// `first` is the offset of those cells inside `geometry` (a tile's origin).
+struct MhdStageVelocity {
+  const MhdGasStateSoa* gas = nullptr;
+  const MhdPatchGeometry* geometry = nullptr;
+  std::array<std::size_t, 3> first{};
+  [[nodiscard]] double operator()(std::size_t i, std::size_t j, std::size_t k, std::size_t axis) const noexcept {
+    const std::size_t cell = geometry->cellIndex(first[0] + i, first[1] + j, first[2] + k);
+    return gas->lane(1U + axis)[cell] / gas->lane(0U)[cell];
+  }
+};
+
 struct MhdBoundaryFaceFluxes {
   static constexpr std::size_t k_values_per_face = MhdGasStateSoa::k_lane_count;
   std::size_t nx = 0;
@@ -354,15 +365,14 @@ class MhdStepOperator {
   // Apply the (reconciled) boundary-face gas fluxes:
   //   lower plane f=0  -> cell 0       gains +w F/(a dx)
   //   upper plane f=n  -> cell n-1     loses -w F/(a dx)
-  // With cosmic rays, `cosmic_ray_work_velocity(i, j, k, axis)` must give the
-  // stage-state velocity of a boundary cell (its -u . grad P work).
+  // With cosmic rays, `stage_velocity` must view the stage-state gas of the
+  // boundary cells (their -u . grad P work).
   static void applyBoundaryFaceFluxes(const MhdPatchGeometry& geometry,
                                       const MhdBoundaryFaceFluxes& fluxes,
                                       double a_stage,
                                       double flux_weight,
                                       MhdGasStateSoa& gas_target,
-                                      const std::function<double(std::size_t, std::size_t, std::size_t,
-                                                                 std::size_t)>& cosmic_ray_work_velocity = {});
+                                      const MhdStageVelocity* stage_velocity = nullptr);
 
   // Fast-magnetosonic CFL candidate: dt <= cfl / max_cell sum_axis
   // (|u_axis| + c_f,axis) / (a dx_axis) with physical signal speeds from

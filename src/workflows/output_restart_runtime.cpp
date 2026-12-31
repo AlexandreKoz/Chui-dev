@@ -1,4 +1,5 @@
 #include "cosmosim/workflows/output_restart_runtime.hpp"
+#include "workflows/internal/halo_catalogue_output.hpp"
 #include "workflows/internal/mhd_runtime_bridge.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
@@ -887,6 +888,7 @@ bool maybeWriteOutputs(
           report.snapshot_set_path, physical_file_count);
     }
     profiler.counters().addCount("io.snapshot.writes");
+    internal::writeHaloCatalogueIfEnabled(config, state, integrator_state, services, shared_run_directory);
     output_flushed = true;
   }
 

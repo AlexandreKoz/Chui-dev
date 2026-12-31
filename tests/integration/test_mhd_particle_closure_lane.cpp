@@ -28,6 +28,8 @@
 #include <barrier>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <new>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -66,6 +68,9 @@ using cosmosim::mhd::MhdNumericsPolicy;
 using cosmosim::mhd::MhdPatchGeometry;
 using cosmosim::mhd::MhdRemotePatchDescriptor;
 using cosmosim::mhd::MhdStageContext;
+// Counts every global allocation of this test binary (testIdealStageAllocations).
+std::atomic<std::uint64_t> g_allocations{0U};
+
 using cosmosim::mhd::test::GasPrimitive;
 using cosmosim::mhd::test::GasProfile;
 
@@ -76,6 +81,18 @@ constexpr double k_boltzmann = 1.380649e-16;
 constexpr double k_rho = 1.3;
 constexpr double k_pressure = 0.7;
 constexpr double k_model_mu_mp = 0.6;
+
+}  // namespace
+
+void* operator new(std::size_t size) {
+  g_allocations.fetch_add(1U, std::memory_order_relaxed);
+  if (void* memory = std::malloc(size == 0U ? 1U : size)) return memory;
+  throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+
+namespace {
 
 struct PatchSpec {
   std::uint64_t id = 0U;
@@ -1341,7 +1358,28 @@ void testCosmicRayNegativeRefused() {
   CHUI_REQUIRE(refuses(stepper, options));
 }
 
+// Tiles add ideal-stage work but no heap allocation: a step with dozens of
+// tiles allocates about as often as a whole-patch step.
+void testIdealStageAllocations() {
+  const auto perStep = [](bool tiled) {
+    Hierarchy h = makeTwoLevel();
+    h.initialize(movingGas, k_b, {});
+    MhdLevelStepperConfig config{};
+    config.tiled_execution = tiled;
+    config.tile_cells = tiled ? 4U : 0U;
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, h.domain(), h.bindings(0), {}, config);
+    advanceSteps(stepper, 0.001, 2);
+    const std::uint64_t before = g_allocations.load();
+    advanceSteps(stepper, 0.001, 1);
+    return g_allocations.load() - before;
+  };
+  const std::uint64_t whole = perStep(false);
+  const std::uint64_t tiled = perStep(true);
+  CHUI_REQUIRE(tiled <= whole + 16U);
+}
+
 int main() {
+  testIdealStageAllocations();
   testCosmicRayFineGhosts();
   testCosmicRayStableStep();
   testCosmicRayCoupling();
