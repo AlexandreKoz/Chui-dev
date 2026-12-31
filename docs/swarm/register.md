@@ -44,11 +44,11 @@ All 178 rows, by column:
 
 No row is source complete, validated or performance measured.
 
-Conditions lacking, over all 178 requirements and the shared-memory row `A24`:
+Conditions lacking, over the 178 requirements of the four campaigns, `P-04` (bound subhalos, added 31 December) and the shared-memory row `A24`. `P-01`, `P-02`, `P-03`, `P-05`, `P-15` and all `R` items are future research and have no rows:
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 2 | 2 | 7 | 73 | 95 |
+| 0 | 2 | 2 | 7 | 73 | 96 |
 
 ## Order delivery
 
@@ -131,6 +131,7 @@ merged pull request worked on are in the next table.
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete | Lacks |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `A24` | met | part: the state kept during a resume startup is reserved after the read | part: initial-condition, startup, timestep, restart, readback, isolated gravity and tree node memory admitted; open items in `leftovers.md`; the safety reserve is not built | part | part | `integration_ic_memory_admission_mpi_np4`, `integration_startup_memory_admission` | #267, #286, #292, #304, #313 | no | 4 |
+| `P-04` | not shown | not shown | not shown | not shown | not shown: no order has been reviewed against it | none yet | none | no | 5 |
 | `BAR-H02` | met | reflux neighbour test stops at the patch edge | whole row not shown | part | part | `unit_hydro_dual_energy`, `unit_amr_reflux_thermodynamics` | #188, #215 | no | 4 |
 | `BAR-I01` | met | no registered test of mixed-ghost composition (checked by probe, #251) | whole row not shown | part | part | `unit_ism_regime_gate`, `unit_effective_multiphase_ism` | #188, #237, #247, #251 | no | 4 |
 | `BAR-C01` | met | hot long-step cells run out of substeps | composition admitted; whole row not shown | part | part | `unit_thermochemistry_backends`, `unit_gas_composition_cache` | #204, #210, #211, #217, #238, #242, #245, #251 | no | 4 |
