@@ -5199,14 +5199,21 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
           policy.pass == amr::AmrRegridPassKind::kRefineOnly ? physics::AgnRefinementPass::kRefine
                                                              : physics::AgnRefinementPass::kDerefine,
           static_cast<int>(policy.max_level));
-      for (std::uint32_t row = 0U; row < context.state.cells.size(); ++row) {
+      const auto is_selected = [&](std::uint32_t row) {
         const auto* identity = context.state.gas_cell_identity.findByLocalRow(row);
         if (identity == nullptr) {
           throw std::runtime_error("AGN refinement found a gas row without identity");
         }
-        if (std::binary_search(selected.begin(), selected.end(), identity->owning_patch_id)) {
-          forced_rows.push_back(row);
-        }
+        return std::binary_search(selected.begin(), selected.end(), identity->owning_patch_id);
+      };
+      // Sized once, so the list never outgrows its admitted bytes.
+      std::size_t matches = 0U;
+      for (std::uint32_t row = 0U; row < context.state.cells.size(); ++row) {
+        if (is_selected(row)) ++matches;
+      }
+      forced_rows.reserve(forced_rows.size() + matches);
+      for (std::uint32_t row = 0U; row < context.state.cells.size(); ++row) {
+        if (is_selected(row)) forced_rows.push_back(row);
       }
       std::sort(forced_rows.begin(), forced_rows.end());
       forced_rows.erase(std::unique(forced_rows.begin(), forced_rows.end()), forced_rows.end());
@@ -6465,7 +6472,8 @@ std::uint64_t agnRefinementAdmissionBytes(std::uint64_t request_bytes, std::uint
   std::uint64_t total = add(mul(2U, request_bytes),
                             mul(patch_count, 3U * sizeof(physics::AgnRefinementPatch) + sizeof(amr::PatchDescriptor) +
                                                  sizeof(int) + sizeof(std::uint64_t)));
-  total = add(total, mul(cell_count, sizeof(std::uint32_t)));
+  // The forced rows already listed and the matches, at most every row twice.
+  total = add(total, mul(cell_count, 2U * sizeof(std::uint32_t)));
   // Each all-gather also owns a receive buffer of at most one transport round.
   return add(total, std::min(std::max(request_bytes, mul(patch_count, sizeof(physics::AgnRefinementPatch))),
                              round_limit_bytes));
