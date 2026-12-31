@@ -92,6 +92,9 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
 
 - The new orders are approved. `B15` starts now, `B14` after `B12`, and `A29` and `A30` after A12 is merged.
   Overlapping changes are serialized.
+- `A33` (fixed-size root grid blocks) starts first among the RUN 0 orders; `A29` and the A12 gravity work wait for
+  it. `A31` and `A32` start when their files are free. A tracer order for black hole jets (`C14`) is prepared, not
+  started.
 - Synchronized AMR counts as AMR for RUN 1, provided its acceptance gates pass. `B8` no longer blocks RUN 1;
   subcycling stays mandatory in the long term.
 - `mhd.dual_energy=entropy_v1` is conditionally approved for engineering and qualification runs. Scientific use in
@@ -401,8 +404,10 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A30 | RUN 1: a retried step stops on a stale memory baseline (`orders/a30.md`); approved | A | A12 merged |
 | B14 | RUN 1: MHD in cold supersonic gas (`orders/b14.md`); approved | B | B12 |
 | B15 | RUN 1: MHD memory per cell on 4 ranks (`orders/b15.md`); issued | B | None |
-| A31 | RUN 1: black hole seeding occupancy and halo definition (`orders/a31.md`); proposed, not issued | A | None |
-| A32 | RUN 0: chemistry cost once the UV background comes on (`orders/a32.md`); proposed, not issued | A | None |
+| A31 | RUN 1: black hole seeding occupancy and halo definition (`orders/a31.md`); approved | A | Its files free |
+| A32 | RUN 0: chemistry cost once the UV background comes on (`orders/a32.md`); approved | A | Its files free |
+| A33 | RUN 0: fixed-size root grid blocks, so refinement is local (`orders/a33.md`); approved, first among RUN 0 orders | A | None; A29 and the A12 gravity work wait for it |
+| C14 | Tracer of material injected by black hole jets (`orders/c14.md`); prepared, not issued | C | PR 330; owner answers |
 | P-04 | Bound subhalos, catalogue and merger links (`orders/p04.md`, added by its own branch `swarm/p04`); runs beside RUN 0 | A | None; issued 31 December |
 | P-04b | History-based bound tracing, HBT+ (`orders/p04b.md`); later than P-04 | A | P-04 |
 | A23 | Retry, restart and rank follow-up: what A15 leaves open (`orders/a23.md`) | A | A15; after 3 January |
