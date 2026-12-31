@@ -1233,6 +1233,21 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_rt_distributed_halo_mpi_np${chui_rt_np}
         PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration")
     endforeach()
+    # RBA-K10: a refined AGN support split between ranks; np1 writes the reference.
+    foreach(chui_split_np IN ITEMS 1 2 4)
+      set(chui_split_test integration_agn_split_support_mpi_np${chui_split_np})
+      add_test(
+        NAME ${chui_split_test}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_split_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_rt_distributed_halo_mpi> agn_split ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(${chui_split_test}
+        PROPERTIES LABELS "extended_physics;mpi;distributed;integration;restart" TIMEOUT 600)
+      if(chui_split_np EQUAL 1)
+        set_tests_properties(${chui_split_test} PROPERTIES FIXTURES_SETUP agn_split_reference)
+      else()
+        set_tests_properties(${chui_split_test} PROPERTIES FIXTURES_REQUIRED agn_split_reference)
+      endif()
+    endforeach()
     # C5: joint ionization solve through production paths on 1, 2 and 4 ranks.
     add_executable(test_integration_rt_dense_front_mpi tests/integration/test_rt_dense_front_mpi.cpp)
     target_link_libraries(test_integration_rt_dense_front_mpi PRIVATE cosmosim_all)
