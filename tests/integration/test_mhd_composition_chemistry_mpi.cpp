@@ -610,7 +610,7 @@ int main(int argc, char** argv) {
     if (!budgets_only && !retry_only) {
       const auto resumed = run("resumed", {.restart_state_override = &opening.first, .max_steps_override = 1U});
       requireSame(resumed, clean, "restart continuation", lifecycle);
-        // The same continuation read from disk, as `chui --resume` does it.
+      // The same continuation read from disk, as `chui --resume` does it.
       if (name == "hybrid" || lifecycle) {
         std::filesystem::path checkpoint = opening_path;
         if (world_size > 1) {
