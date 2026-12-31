@@ -636,9 +636,14 @@ int main(int argc, char** argv) {
       if (name == "hybrid" || lifecycle) {
         std::filesystem::path checkpoint = opening_path;
         if (world_size > 1) {
+          // The run publishes one marker per step, and directory order is
+          // unspecified: take the marker of the step the opening run returned
+          // (restart_<step>_rank<r>.hdf5 -> restart_<step>.complete).
+          const std::string member = opening_path.stem().string();
+          const std::string marker = member.substr(0, member.rfind("_rank")) + ".complete";
           checkpoint.clear();
           for (const auto& entry : std::filesystem::recursive_directory_iterator(root / "opening")) {
-            if (entry.path().extension() == ".complete") checkpoint = entry.path();
+            if (entry.path().filename() == marker) checkpoint = entry.path();
           }
           CHUI_REQUIRE(!checkpoint.empty());
         }
