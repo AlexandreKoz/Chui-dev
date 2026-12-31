@@ -922,7 +922,9 @@ void testSnapshotValidationAdmission(
       if (owner.label == "io.snapshot.readback") readback_bytes = owner.peak_live_bytes;
     }
     CHUI_REQUIRE(readback_bytes > 0U);
-    RefusingSizePool readback_pool(readback_bytes, 1);
+    // Attaching acquires the baseline; let that pass if the sizes happen to match.
+    RefusingSizePool readback_pool(
+        readback_bytes, readback_bytes == governor.snapshot().baseline_owned_bytes ? 1 : 0);
     governor.attachNodePool(&readback_pool);
     const std::string refused = errorOf([&]() {
       (void)writeOutputs(frozen, state, mpi, governor, root / "readback_refused", true, false);

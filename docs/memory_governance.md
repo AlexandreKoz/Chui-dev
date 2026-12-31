@@ -702,3 +702,27 @@ reserves the exact serialized size before allocating, while the previous checkpo
 and then replaces that image's bytes in the baseline. The checkpoint path agrees a refusal across ranks.
 
 Not yet governed: the radiation and observable providers listed under `EXP-I04`.
+
+## Snapshot roundtrip readback
+
+After a science snapshot is written, the one-file-per-rank readback reserves `io.snapshot.readback`, less the
+configured output overlap, as the larger of 2.25 times the state's owned bytes and 3 times the bytes of the file's
+datasets, plus 256 KiB (`workflows::internal::snapshotReadbackBytes`). The dataset size comes from the file's
+metadata (`io::snapshotDatasetBytesHdf5`). The reader rebuilds a full state, so a run that holds less than it,
+as with compact dark matter, is sized by the file: measured at up to 2.72 times the dataset bytes. This term was
+measured on gas and dark-matter files; star, black-hole, tracer and magnetic payloads were not measured.
+
+A large run whose budget did not cover this memory passed before and is now refused at this reservation.
+
+## Isolated/open PM work area
+
+With an isolated gravity boundary, rank 0 solves the Poisson equation on a grid
+doubled in each direction. It keeps three complex and one real lane on that grid,
+and builds four full-grid fields (plus the gathered density on several ranks)
+before scattering them. The gravity memory estimate carries these as
+`gravity.estimate.pm_isolated_root_workspace` on rank 0, so the gravity phase
+reservation covers them. The size is the same function the solver's
+`parallel.isolated_pm_root_workspace_limit_bytes` guard uses.
+
+Not covered by this: the zoom correction's own isolated solve, and the gap
+between the modelled and the real tree node count.

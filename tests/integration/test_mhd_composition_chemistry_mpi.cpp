@@ -598,12 +598,31 @@ int main(int argc, char** argv) {
     }
 
     ReadBack opening;
+    std::filesystem::path opening_path;
     if (!budgets_only) {
-      opening = run("opening", {.initial_state_override = &initial, .max_steps_override = steps - 1U});
+      wf::ReferenceWorkflowOptions options{.initial_state_override = &initial, .max_steps_override = steps - 1U};
+      options.dt_time_code = k_dt;
+      options.write_outputs = true;
+      const auto report = runner.run(root / "opening", options);
+      opening_path = report.restart_path;
+      opening = read(report);
     }
     if (!budgets_only && !retry_only) {
       const auto resumed = run("resumed", {.restart_state_override = &opening.first, .max_steps_override = 1U});
       requireSame(resumed, clean, "restart continuation", lifecycle);
+      // The same continuation read from disk, as `chui --resume` does it.
+      if (name == "hybrid" || lifecycle) {
+        std::filesystem::path checkpoint = opening_path;
+        if (world_size > 1) {
+          checkpoint.clear();
+          for (const auto& entry : std::filesystem::recursive_directory_iterator(root / "opening")) {
+            if (entry.path().extension() == ".complete") checkpoint = entry.path();
+          }
+          CHUI_REQUIRE(!checkpoint.empty());
+        }
+        const auto from_disk = run("resumed_disk", {.resume_checkpoint_path = checkpoint, .max_steps_override = 1U});
+        requireSame(from_disk, clean, "resume from disk", lifecycle);
+      }
     }
 
     // The last rank (without gas on four) rejects the last step once; the retry

@@ -43,6 +43,7 @@
 
 #if COSMOSIM_ENABLE_HDF5
 #include <hdf5.h>
+#include "io/internal/hdf5_dataset_bytes.hpp"
 #endif
 #if COSMOSIM_ENABLE_MPI && COSMOSIM_HDF5_PARALLEL
 #include <mpi.h>
@@ -2941,6 +2942,20 @@ void writeGadgetArepoSnapshotHdf5(
     const SnapshotWritePayload& payload,
     const SnapshotIoPolicy& policy) {
   writeScienceSnapshotHdf5(output_path, payload, policy);
+}
+
+std::uint64_t snapshotDatasetBytesHdf5(const std::filesystem::path& input_path) {
+#if !COSMOSIM_ENABLE_HDF5
+  static_cast<void>(input_path);
+  throw std::runtime_error("COSMOSIM_ENABLE_HDF5=OFF: snapshot reader unavailable");
+#else
+  Hdf5Handle file(H5Fopen(input_path.string().c_str(), H5F_ACC_RDONLY, H5P_DEFAULT));
+  std::uint64_t bytes = 0U;
+  if (!file.valid() || !internal::hdf5DatasetLogicalBytes(file.get(), bytes)) {
+    throw std::runtime_error("snapshot reader: cannot size the datasets of " + input_path.string());
+  }
+  return bytes;
+#endif
 }
 
 SnapshotReadResult readGadgetArepoSnapshotHdf5(

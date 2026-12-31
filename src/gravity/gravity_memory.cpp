@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "cosmosim/core/openmp_runtime.hpp"
+#include "internal/isolated_pm_memory.hpp"
 #include "internal/tree_pm_transport_planner.hpp"
 #include "cosmosim/parallel/distributed_mesh.hpp"
 
@@ -566,6 +567,12 @@ GravityMemoryEstimate estimateGravityMemory(const GravityMemoryEstimateInput& in
     addEstimate(builder, core::MemorySubsystem::kPmMesh, core::MemoryLifetime::kTransient,
                 "gravity.estimate.zoom_pm_owned_fields", zoom_bytes,
                 "coarse/focused lifetimes are serialized; focused isolated PM retains real potential and defines the modeled correction-grid peak");
+  }
+  if (input.isolated_open_boundary && input.mpi_world_rank == 0) {
+    addEstimate(builder, core::MemorySubsystem::kPmMesh, core::MemoryLifetime::kPersistent,
+                "gravity.estimate.pm_isolated_root_workspace",
+                internal::isolatedPmRootWorkspaceBytes(input.pm_shape, input.mpi_rank_count > 1U),
+                "isolated/open PM solve on rank 0: retained doubled-grid work area, gathered density and full-grid fields");
   }
   if (pm_force_halo_cache_bytes > 0U) {
     builder.addEntry(core::MemoryEntry{
