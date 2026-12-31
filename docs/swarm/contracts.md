@@ -121,3 +121,7 @@ change; every new number comes with read compatibility, a test and an update to 
 
 **May change:** C1 (commit order and recovery, no new schema), C2 (BH state, new number from the lead), A10 (shared
 schemas and collective radiation output), D3 (cosmic-ray state).
+
+## 6. Time stepping
+
+The rules shared by every solver that advances state are in [clock_contract.md](clock_contract.md).
