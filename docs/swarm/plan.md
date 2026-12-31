@@ -1,5 +1,9 @@
 # CHUÍ swarm plan
 
+> CHUI's purpose is physical fidelity, not a list of features. Priorities, in order: correct physics and conservation,
+> reproducibility, honest reporting of limits, then performance. An honest 'partial' is better than a superficial
+> 'complete'. Label every approximation with where it is valid. If a shortcut would change the physics, stop and ask.
+
 Dec 23, 2026 · @Alexandre de Sena Kozlowski
 
 The swarm finishes all four existing CHUÍ campaigns at source level, then hands one frozen commit to integrated validation. It starts from `main` at `2d3f359`. The audits of 23 December 2026 read the commit before it, `6eee1a5`.
@@ -46,7 +50,7 @@ on paper.
 4. `D3` and `C7`.
 5. `C10`.
 
-`B12` is brought forward. `B13` is the new order for MHD with the effective multiphase ISM. **The owner sees the A12
+GPU work in `C9` goes last, because there is no GPU to test it on. `B12` is brought forward. `B13` is the new order for MHD with the effective multiphase ISM. **The owner sees the A12
 design before any solver code is written.** Zoom, galaxy and cluster modes follow the cube.
 
 ### Closing rules
@@ -361,6 +365,7 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A28 | RUN 2 (`orders/a28.md`) | A | A27; what the paper study lists |
 | B13 | MHD with the effective multiphase ISM (`orders/b13.md`) | B | B10, A13 |
 | P-04 | Bound subhalos, catalogue and merger links (`orders/p04.md`, added by its own branch `swarm/p04`); runs beside RUN 0 | A | None; issued 31 December |
+| P-04b | History-based bound tracing, HBT+ (`orders/p04b.md`); later than P-04 | A | P-04 |
 | A23 | Retry, restart and rank follow-up: what A15 leaves open (`orders/a23.md`) | A | A15; after 3 January |
 | A21 | Neutrino particle follow-up: what A9 leaves open under `EXP-N04`, `N05-b` (`orders/a21.md`) | A | A9; A12 for hierarchical steps; after 3 January |
 | A22 | Neutrino phase sampling: `EXP-N02` (`orders/a22.md`) | A | A9; after 3 January |
