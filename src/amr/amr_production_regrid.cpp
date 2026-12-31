@@ -687,6 +687,57 @@ ProductionAmrRegridIdWindow rankStripedAmrRegridIdWindow(
       .gas_cell_id_count = gas_cell_ids_per_rank};
 }
 
+ProductionAmrRegridIdWindow rankIndependentAmrRegridIdWindow(
+    std::uint64_t global_max_patch_id,
+    std::uint64_t global_max_gas_cell_id,
+    const ProductionAmrRegridPlan& plan,
+    std::span<ProductionAmrRegridIdRequest> all_requests) {
+  std::sort(all_requests.begin(), all_requests.end(),
+            [](const ProductionAmrRegridIdRequest& a, const ProductionAmrRegridIdRequest& b) {
+              return a.parent_patch_id < b.parent_patch_id;
+            });
+  constexpr std::uint64_t k_generated_id_tag = std::uint64_t{1} << 63U;
+  ProductionAmrRegridIdWindow window;
+  window.patch_id_count = plan.required_patch_ids;
+  window.gas_cell_id_count = plan.required_gas_cell_ids;
+  window.operation_ids.resize(plan.operations.size());
+  std::uint64_t next_patch = global_max_patch_id + 1U;
+  std::uint64_t next_cell = global_max_gas_cell_id + 1U;
+  std::size_t found = 0U;
+  for (std::size_t i = 0; i < all_requests.size(); ++i) {
+    const ProductionAmrRegridIdRequest& request = all_requests[i];
+    if (i > 0U && all_requests[i - 1U].parent_patch_id == request.parent_patch_id) {
+      throw std::runtime_error("rankIndependentAmrRegridIdWindow: two operations name one parent patch");
+    }
+    for (std::size_t op = 0; op < plan.operations.size(); ++op) {
+      if (plan.operations[op].patch.patch_id == request.parent_patch_id) {
+        window.operation_ids[op] = {next_patch, next_cell};
+        ++found;
+        break;
+      }
+    }
+    if (request.patch_ids > std::numeric_limits<std::uint64_t>::max() - next_patch) {
+      throw std::overflow_error("rankIndependentAmrRegridIdWindow: id space exhausted");
+    }
+    next_patch += request.patch_ids;
+    // The upper half of the gas-cell range belongs to particles born during a run.
+    if (global_max_gas_cell_id < k_generated_id_tag && request.gas_cell_ids > k_generated_id_tag - next_cell) {
+      throw std::overflow_error(
+          "rankIndependentAmrRegridIdWindow: new gas cell IDs would enter the upper half reserved for particles "
+          "born during a run");
+    }
+    next_cell += request.gas_cell_ids;
+  }
+  if (found != plan.operations.size()) {
+    throw std::runtime_error("rankIndependentAmrRegridIdWindow: a local operation has no request");
+  }
+  if (!window.operation_ids.empty()) {
+    window.first_patch_id = window.operation_ids.front().first_patch_id;
+    window.first_gas_cell_id = window.operation_ids.front().first_gas_cell_id;
+  }
+  return window;
+}
+
 ProductionAmrRegridSummary applyProductionAmrRegridPlan(
     core::SimulationState& state,
     const ProductionAmrRegridPlan& plan,
@@ -711,7 +762,15 @@ ProductionAmrRegridSummary applyProductionAmrRegridPlan(
     summary.momentum_z_change_code += d.conserved_momentum_z_after - d.conserved_momentum_z_before;
     summary.total_energy_change_code += d.conserved_total_energy_after - d.conserved_total_energy_before;
   };
-  for (const ProductionAmrRegridOperation& operation : plan.operations) {
+  if (!window.operation_ids.empty() && window.operation_ids.size() != plan.operations.size()) {
+    throw std::runtime_error("production AMR regrid identity window does not match the plan");
+  }
+  for (std::size_t index = 0; index < plan.operations.size(); ++index) {
+    const ProductionAmrRegridOperation& operation = plan.operations[index];
+    if (!window.operation_ids.empty()) {
+      next_patch_id = window.operation_ids[index].first_patch_id;
+      next_gas_cell_id = window.operation_ids[index].first_gas_cell_id;
+    }
     if (operation.kind == AmrRegridOperationKind::kRefine) {
       const auto diagnostics = refineProductionPatchInSimulationState(
           state, operation.patch, next_patch_id, next_gas_cell_id, options);

@@ -200,11 +200,28 @@ struct ProductionAmrRegridPlan {
   std::size_t required_gas_cell_ids = 0;
 };
 
+// First identities of one operation's new patches and cells.
+struct ProductionAmrRegridOperationIds {
+  std::uint64_t first_patch_id = 0;
+  std::uint64_t first_gas_cell_id = 0;
+};
+
 struct ProductionAmrRegridIdWindow {
   std::uint64_t first_patch_id = 0;
   std::uint64_t patch_id_count = 0;
   std::uint64_t first_gas_cell_id = 0;
   std::uint64_t gas_cell_id_count = 0;
+  // Empty: the operations take consecutive identities from the two "first"
+  // values. Otherwise one entry per plan operation, in plan order.
+  std::vector<ProductionAmrRegridOperationIds> operation_ids{};
+};
+
+// One operation's identity needs, exchanged between ranks as raw bytes. The
+// parent patch ID is unique among the operations of all ranks.
+struct ProductionAmrRegridIdRequest {
+  std::uint64_t parent_patch_id = 0;
+  std::uint64_t patch_ids = 0;
+  std::uint64_t gas_cell_ids = 0;
 };
 
 struct ProductionAmrRegridSummary {
@@ -240,6 +257,17 @@ struct ProductionAmrRegridSummary {
     int world_size,
     std::uint64_t patch_ids_per_rank,
     std::uint64_t gas_cell_ids_per_rank);
+
+// Identities above the global maxima in the order of the parent patch IDs over
+// the requests of every rank, so they do not depend on the number of ranks or
+// on which rank owns a parent. `all_requests` is sorted in place and must hold
+// one request for every operation of `plan`. Throws on overflow, on a duplicate
+// parent and on a missing request.
+[[nodiscard]] ProductionAmrRegridIdWindow rankIndependentAmrRegridIdWindow(
+    std::uint64_t global_max_patch_id,
+    std::uint64_t global_max_gas_cell_id,
+    const ProductionAmrRegridPlan& plan,
+    std::span<ProductionAmrRegridIdRequest> all_requests);
 
 // Applies every operation in order. Each operation is an admitted,
 // all-or-nothing candidate commit; an exception leaves the state at the last
