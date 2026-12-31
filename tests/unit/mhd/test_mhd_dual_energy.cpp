@@ -781,6 +781,47 @@ void testCosmicRayLane() {
 
 // Until the step carries the lane, neither the ideal stage nor the level
 // stepper may take a state that has it.
+// One forward stage with uniform cosmic rays: they exert no force, so only the
+// signal speeds (gamma p + 4 e / 9) can change the gas.
+void testCosmicRaySignalSpeeds() {
+  MhdNumericsPolicy policy{};
+  policy.gamma_adiabatic = k_gamma;
+  const MhdStepOperator op(policy);
+  MhdPatchGeometry geometry{};
+  geometry.nx = geometry.ny = geometry.nz = 8U;
+  geometry.dx_comoving = geometry.dy_comoving = geometry.dz_comoving = 0.125;
+  MhdFaceFluxStorage faces(geometry);
+  std::array<std::vector<double>, 2> energy;
+  for (std::size_t run = 0; run < 2U; ++run) {
+    MhdGasStateSoa gas(geometry.cellCount(), false, true);
+    for (std::size_t c = 0; c < geometry.cellCount(); ++c) {
+      MhdConservedState state{};
+      state.rho_comoving = 1.0;
+      state.total_energy_density_comoving = 1.0 + 0.2 * std::sin(6.283185307179586 * 0.125 * static_cast<double>(c % 8U));
+      gas.storeGas(c, state);
+      gas.cosmicRayEnergy()[c] = run == 0U ? 0.0 : 5.0;
+    }
+    MhdStageWorkspace workspace{};
+    workspace.resize(geometry, policy.reconstruction);
+    workspace.primitives.enableCosmicRayLane(true);
+    const MhdFaceFluxView view = makeFaceFluxView(faces, 1U, 1U, 0);
+    CHUI_REQUIRE(op.recoverPrimitives(geometry, gas, view, 1.0, workspace) == 0U);
+    const MhdPatchBoundary boundary = cosmosim::mhd::test::periodicPatchBoundary();
+    MhdStepOperator::fillPhysicalGhosts(boundary, workspace);
+    MhdGasStateSoa next = gas;
+    MhdStageCounters counters{};
+    workspace.boundary_fluxes.resize(geometry, gas.laneCount());
+    op.evaluateIdealStage(geometry, boundary, 1.0, 0.0, false, 1.0e-3, workspace, next, counters);
+    MhdStepOperator::applyBoundaryFaceFluxes(geometry, workspace.boundary_fluxes, 1.0, 1.0e-3, next);
+    energy[run].assign(next.totalEnergy().begin(), next.totalEnergy().end());
+  }
+  double difference = 0.0;
+  for (std::size_t c = 0; c < geometry.cellCount(); ++c) {
+    difference = std::max(difference, std::abs(energy[1][c] - energy[0][c]));
+  }
+  CHUI_REQUIRE(difference > 1.0e-5);
+}
+
 void testCosmicRayRefusals() {
   MhdNumericsPolicy policy{};
   policy.gamma_adiabatic = k_gamma;
@@ -817,6 +858,7 @@ void testCosmicRayRefusals() {
 int main(int argc, char** argv) {
   testCosmicRayLane();
   testCosmicRayRefusals();
+  testCosmicRaySignalSpeeds();
   testSelectionRule();
   testColdAdvection();
   testExpansionFactor();
