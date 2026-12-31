@@ -19,8 +19,10 @@ nothing was built or run for this document. The clock rules that B8, C7 and C10 
 1. **Levels set gas steps.** At the start of a coarse step each level gets a substep count: a power of two, at least
    twice its parent's, larger when its most demanding cell needs it. The count is fixed for that coarse step. One
    parent step may hold at most 64 child steps, the width of the flux register coverage mask.
-2. **Particles keep their own steps.** Dark matter and stars take power-of-two rungs from their own criteria on the
-   same clock, including rungs finer than the deepest gas level.
+2. **Particles keep their own steps.** Dark matter, stars and black holes take power-of-two rungs from their gravity
+   criteria on the same clock, including rungs finer than the deepest gas level. Black hole seeding, accretion,
+   mergers and feedback happen at coarse ends, and the accretion limit bounds the coarse step. Tracers are attached to
+   a host cell and take that cell's step; no workflow moves them on their own today.
 3. **Kicks.** Each active cell or particle gets half a tree kick at the start and end of its own interval. The mesh
    (PM) force is kicked at the coarse ends only. A level's closing kick runs after its children finish and reflux is
    applied, at the existing post-children synchronization point. Momentum uses the velocity kick and is only
@@ -38,7 +40,8 @@ nothing was built or run for this document. The clock rules that B8, C7 and C10 
    closing half-kick for the fine ghosts.
 7. **Neighbours.** Cells on one level share a step. Because a level may now take more than two child steps, cells
    across a coarse-fine face can differ by more than a factor of 2. If any cell breaks its limit mid-step, the whole
-   coarse step is rejected and retried at half length, so rung runs require `global_step_max_retries >= 1`.
+   coarse step is rejected and retried at half length, so rung runs require `global_step_max_retries >= 1`. This
+   does not yet meet work step 4 of the order; see the open questions.
 8. **Synchronization.** Regrid, rebalance, restart, output and every event (stars, feedback, black hole seeds and
    mergers) happen at coarse step ends only. Interior restart stays refused.
 9. **Coarse step cap.** While star-forming gas, young stars or active black holes exist on any rank, the coarse step
@@ -59,6 +62,16 @@ they are.
   temperature. The dual-energy switch stays as it is. If a test goes negative in internal energy, work stops and the
   owner is asked.
 
+## Open questions for the owner
+
+1. **Neighbour limit and wake-up rule.** Work step 4 of the order requires a limit on neighbouring rung differences with
+   a wake-up rule. Proposed in its place: adjacent levels' steps differ by at most 4 times (the factor
+   [SWIFT](https://swift.strw.leidenuniv.nl/docs/TimeStepping/timestep_limiter.html) uses between neighbouring
+   particles), and a broken limit rejects the coarse step instead of waking cells. Particles get no neighbour limit.
+   Until answered, the order's requirement stands.
+2. **MHD ratio.** MHD specification section 7.4 requires ratio-two subcycling. The clock contract keeps MHD at 2, so
+   extra substeps would not apply to MHD runs in B8 unless the specification is amended.
+
 ## Memory and rollback
 
 A cell's rung is its level and both schedulers already exist. New arrays, to be admitted before allocation (planned
@@ -70,7 +83,9 @@ counts, not measured):
 | Per gas cell: mass-flux moment for the work term, own interval and coarse interval | 48 | 0 (zero at coarse ends) |
 | Per particle: tree and PM force, nearest pair, stamp | 64 | 56 |
 
-For 10 million cells: 1.04 GB kept and 480 MB more during a coarse step. A rejected step repeats all its substeps.
+For 10 million cells and 10 million particles: 1.68 GB kept and 1.04 GB more during a coarse step. A rejected step
+repeats all its substeps. Gas rung runs need `hierarchical_max_rung > 0` for particle rungs together with retries,
+which `config.cpp` refuses today; A12 has to lift that refusal (lead-owned).
 Restart needs the cell force saved, so a new schema number (the next free one is 30, assigned by the lead).
 
 ## Tests and limits, set before any run
@@ -83,8 +98,8 @@ The main comparison runs with random star formation off.
 - **Energy drift:** the residual of the expanding-universe (Layzer-Irvine) energy balance, with radiative and feedback
   terms from the source ledgers, divided by K + U + |W| of the fine run at the same time. No potential energy
   diagnostic was found in the code, so one has to be written for the test.
-- **Limit:** drift(rung) - drift(fine) <= 0.01 for both, read as one percentage point of the scale above. (The other
-  reading, drift(rung) <= 1.01 x drift(fine), is stricter.)
+- **Limit:** drift(rung) <= 1.01 x drift(fine) for both. This is the stricter reading of "at most 1% above". The looser
+  one, one percentage point of the scale above, is used only if the owner chooses it.
 - **Convergence:** drift(rung) must shrink when every step is halved.
 - **One rung:** matches the global step bit for bit.
 - **Cap:** runs with `dt_max` of 0.5, 1 and 2 Myr and several random seeds. If stellar mass changes by more than 5%
