@@ -702,3 +702,9 @@ reserves the exact serialized size before allocating, while the previous checkpo
 and then replaces that image's bytes in the baseline. The checkpoint path agrees a refusal across ranks.
 
 Not yet governed: the radiation and observable providers listed under `EXP-I04`.
+
+## Snapshot roundtrip readback
+
+After a science snapshot is written, the one-file-per-rank readback reserves `io.snapshot.readback` as 2.25 times the
+state's owned bytes plus 256 KiB (`workflows::internal::snapshotReadbackBytes`), less the configured output overlap.
+The reader rebuilds a state, its identity maps and staging lanes, measured at up to 2.1 times the state.
