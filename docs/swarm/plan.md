@@ -95,6 +95,9 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
 - `A33` (fixed-size root grid blocks) starts first among the RUN 0 orders; `A29` and the A12 gravity work wait for
   it. `A31` and `A32` start when their files are free. A tracer order for black hole jets (`C14`) is prepared, not
   started.
+- RUN 0 switches off refinement at density and pressure jumps. This is the coordinator's reading of the owner's
+  "yes you may start" as covering that question too, not a separate answer; the owner may correct it. It only delays the
+  full-box refinement: `A33` is the fix.
 - Synchronized AMR counts as AMR for RUN 1, provided its acceptance gates pass. `B8` no longer blocks RUN 1;
   subcycling stays mandatory in the long term.
 - `mhd.dual_energy=entropy_v1` is conditionally approved for engineering and qualification runs. Scientific use in
