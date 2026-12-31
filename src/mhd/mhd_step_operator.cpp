@@ -1048,7 +1048,7 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
   // stepper; it must already be shaped for this patch (never resized here).
   if (workspace.boundary_fluxes.nx != geometry.nx || workspace.boundary_fluxes.ny != geometry.ny ||
       workspace.boundary_fluxes.nz != geometry.nz ||
-      workspace.boundary_fluxes.width != gas_target.laneCount()) {
+      workspace.boundary_fluxes.width != gas_target.recordWidth()) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    makeContext("mhd_ideal", "boundary flux records do not match the patch"));
   }
@@ -1241,7 +1241,9 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
               flux.mass_flux, flux.momentum_flux[0], flux.momentum_flux[1],
               flux.momentum_flux[2], flux.energy_flux, flux.mass_flux * metal_upwind,
               flux.mass_flux * entropy_upwind};
-          std::array<double, MhdGasStateSoa::k_max_lane_count> record_values = values;
+          std::array<double, MhdGasStateSoa::k_max_record_width> record_values{};
+          std::copy(values.begin(), values.end(), record_values.begin());
+          double cr_face_pressure = 0.0;
           if (cosmic_rays) {
             // CR01 donor cell: e of the upwind cell times the mean of the two
             // cell velocities.
@@ -1250,12 +1252,14 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             record_values[lane_count - 1U] = speed * (speed >= 0.0 ? cr_left : cr_right);
             // CR01 force -grad P, P = e/3, as a normal momentum flux: the same
             // central difference, and refluxed at coarse-fine faces.
-            record_values[1U + axis] += (cr_left + cr_right) / 6.0;
+            cr_face_pressure = (cr_left + cr_right) / 6.0;
+            record_values[1U + axis] += cr_face_pressure;
+            record_values[lane_count] = cr_face_pressure;
           }
           if (f == 0 || f == n[axis]) {
             double* record = workspace.boundary_fluxes.at(
                 axis, f == 0 ? 0U : 1U, static_cast<std::size_t>(a), static_cast<std::size_t>(b));
-            std::copy(record_values.begin(), record_values.begin() + lane_count, record);
+            std::copy(record_values.begin(), record_values.begin() + gas_target.recordWidth(), record);
           } else {
             // Positive normal flux leaves the lower cell and enters the upper.
             MhdIndex3 lower_cell = cell;
@@ -1265,6 +1269,12 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             for (std::size_t lane = 0; lane < lane_count; ++lane) {
               lanes[lane][lower_index] -= weight_per_length * record_values[lane];
               lanes[lane][upper_index] += weight_per_length * record_values[lane];
+            }
+            if (cosmic_rays) {
+              // Gas work -u . grad P, one face at a time: each cell's own velocity.
+              const MhdDoubleArray& vn = primitives.velocity(static_cast<MhdAxis>(axis));
+              lanes[4][lower_index] -= weight_per_length * vn[primitives.index(lower_cell)] * cr_face_pressure;
+              lanes[4][upper_index] += weight_per_length * vn[primitives.index(cell)] * cr_face_pressure;
             }
             if (mass_integral != nullptr) {
               const auto i = static_cast<std::size_t>(cell[0]);
@@ -1282,9 +1292,10 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
     }
   }
 
-  // CR01 work terms with central differences (P = e/3): the gas total energy
-  // gains -u . grad P and the cosmic rays -P div u. Their sum is -div(u P) only
-  // to truncation error when u is not uniform (contract CR01).
+  // CR01 compression work with central differences (P = e/3): the cosmic rays
+  // gain -P div u. The gas work -u . grad P is added face by face with the
+  // force. Their sum is -div(u P) only to truncation error when u is not
+  // uniform (contract CR01).
   if (cosmic_rays) {
     const MhdDoubleArray& e = primitives.cosmic_ray_energy;
     for (std::size_t axis = 0; axis < 3U; ++axis) {
@@ -1302,7 +1313,6 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             const std::size_t lower = primitives.index(minus);
             const std::size_t upper = primitives.index(plus);
             const std::size_t index = cellIndex(c);
-            lanes[4][index] -= weight_per_length * u[here] * (e[upper] - e[lower]) / 6.0;
             lanes[lane_count - 1U][index] -= weight_per_length * (e[here] / 3.0) * 0.5 * (u[upper] - u[lower]);
           }
         }
@@ -1356,9 +1366,16 @@ void MhdStepOperator::applyBoundaryFaceFluxes(const MhdPatchGeometry& geometry,
                                               const MhdBoundaryFaceFluxes& fluxes,
                                               double a_stage,
                                               double flux_weight,
-                                              MhdGasStateSoa& gas_target) {
+                                              MhdGasStateSoa& gas_target,
+                                              const std::function<double(std::size_t, std::size_t, std::size_t,
+                                                                         std::size_t)>& cosmic_ray_work_velocity) {
   const std::array<std::size_t, 3> n{geometry.nx, geometry.ny, geometry.nz};
-  if (fluxes.width != gas_target.laneCount()) {
+  const bool cosmic_rays = gas_target.hasCosmicRays();
+  if (cosmic_rays && !cosmic_ray_work_velocity) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   makeContext("mhd_ideal", "cosmic ray boundary work needs the stage velocity"));
+  }
+  if (fluxes.width != gas_target.recordWidth()) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    makeContext("mhd_ideal", "boundary flux records and gas lanes differ"));
   }
@@ -1376,8 +1393,12 @@ void MhdStepOperator::applyBoundaryFaceFluxes(const MhdPatchGeometry& geometry,
           c[t2] = b;
           const std::size_t cell = geometry.cellIndex(c[0], c[1], c[2]);
           const double* record = fluxes.at(axis, side, a, b);
-          for (std::size_t lane = 0; lane < fluxes.width; ++lane) {
+          for (std::size_t lane = 0; lane < gas_target.laneCount(); ++lane) {
             gas_target.lane(lane)[cell] += sign * weight_per_length * record[lane];
+          }
+          if (cosmic_rays) {
+            gas_target.totalEnergy()[cell] += sign * weight_per_length *
+                cosmic_ray_work_velocity(c[0], c[1], c[2], axis) * record[gas_target.laneCount()];
           }
         }
       }

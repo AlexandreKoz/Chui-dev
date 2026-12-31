@@ -636,6 +636,7 @@ class MhdLevelStepper {
   // ---- Per-local-patch runtime -----------------------------------------
   // Gas lanes per cell and per boundary-face record: 6, or 7 with rho s.
   std::size_t m_gas_lanes = MhdGasStateSoa::k_lane_count;
+  std::size_t m_record_width = MhdGasStateSoa::k_lane_count;  // gas lanes, plus the CR face pressure
   // While set, halo cell values carry total energy in the pressure slot.
   bool m_halo_energy_mode = false;
   MhdDualEnergyLedger m_attempt_dual_energy{};

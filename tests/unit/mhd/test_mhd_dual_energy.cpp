@@ -157,7 +157,7 @@ AdvectionResult coldAdvection(bool dual_energy, std::size_t cells) {
     MhdStepOperator::fillPhysicalGhosts(boundary, workspace);
     MhdGasStateSoa next = gas;
     MhdStageCounters counters{};
-    workspace.boundary_fluxes.resize(geometry, gas.laneCount());
+    workspace.boundary_fluxes.resize(geometry, gas.recordWidth());
     op.evaluateIdealStage(geometry, boundary, 1.0, 0.0, false, dt, workspace, next, counters);
     MhdStepOperator::applyBoundaryFaceFluxes(geometry, workspace.boundary_fluxes, 1.0, dt, next);
     gas = next;
@@ -216,7 +216,7 @@ void testExpansionFactor() {
   MhdStepOperator::fillPhysicalGhosts(boundary, workspace);
   MhdGasStateSoa next = gas;
   MhdStageCounters counters{};
-  workspace.boundary_fluxes.resize(geometry, gas.laneCount());
+  workspace.boundary_fluxes.resize(geometry, gas.recordWidth());
   constexpr double hubble = 2.0;
   constexpr double weight = 1.0e-3;
   op.evaluateIdealStage(geometry, boundary, 1.0, hubble, true, weight, workspace, next, counters);
@@ -810,9 +810,10 @@ void testCosmicRaySignalSpeeds() {
     MhdStepOperator::fillPhysicalGhosts(boundary, workspace);
     MhdGasStateSoa next = gas;
     MhdStageCounters counters{};
-    workspace.boundary_fluxes.resize(geometry, gas.laneCount());
+    workspace.boundary_fluxes.resize(geometry, gas.recordWidth());
     op.evaluateIdealStage(geometry, boundary, 1.0, 0.0, false, 1.0e-3, workspace, next, counters);
-    MhdStepOperator::applyBoundaryFaceFluxes(geometry, workspace.boundary_fluxes, 1.0, 1.0e-3, next);
+    MhdStepOperator::applyBoundaryFaceFluxes(geometry, workspace.boundary_fluxes, 1.0, 1.0e-3, next,
+                                             [](std::size_t, std::size_t, std::size_t, std::size_t) { return 0.0; });
     energy[run].assign(next.totalEnergy().begin(), next.totalEnergy().end());
   }
   double difference = 0.0;
@@ -847,7 +848,7 @@ void testCosmicRayRefusals() {
   MhdStageWorkspace workspace{};
   workspace.resize(geometry, policy.reconstruction);
   MhdGasStateSoa next(geometry.cellCount(), false, true);
-  workspace.boundary_fluxes.resize(geometry, next.laneCount());
+  workspace.boundary_fluxes.resize(geometry, next.recordWidth());
   MhdStageCounters counters{};
   CHUI_REQUIRE(refused([&]() {
     op.evaluateIdealStage(geometry, cosmosim::mhd::test::periodicPatchBoundary(), 1.0, 0.0, false, 1.0e-3,
