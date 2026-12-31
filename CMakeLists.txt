@@ -1484,6 +1484,13 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS})
       set_tests_properties(integration_mhd_level_stepper_mpi_${cosmosim_mhd_mpi_ranks}_rank
         PROPERTIES LABELS "mhd;mpi;integration")
+      # B15: the thin slabs of a 16^3 box stay within MP02 on every rank count.
+      add_test(
+        NAME integration_mhd_level_stepper_thin_slabs_mpi_${cosmosim_mhd_mpi_ranks}_rank
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_mhd_mpi_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS} thin-slabs)
+      set_tests_properties(integration_mhd_level_stepper_thin_slabs_mpi_${cosmosim_mhd_mpi_ranks}_rank
+        PROPERTIES LABELS "mhd;mpi;integration")
       foreach(cosmosim_mhd_dual_case IN ITEMS ideal nonideal)
         add_test(
           NAME integration_mhd_level_stepper_dual_${cosmosim_mhd_dual_case}_mpi_${cosmosim_mhd_mpi_ranks}_rank

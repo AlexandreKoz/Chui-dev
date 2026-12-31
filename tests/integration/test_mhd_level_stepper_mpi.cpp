@@ -97,6 +97,18 @@ struct Row {
         patches.push_back({owners[p], 0, {static_cast<std::int64_t>(32U * p), 0, 0}, {32, 24, 24}});
       }
     }
+    fill(current);
+  }
+  // B15: a 16^3 box cut into `slabs` x-slabs, one per rank. This is the root
+  // layout of a 16^3 cube run on 1, 2 and 4 ranks.
+  explicit Row(std::int32_t slabs) {
+    domain.cells = {16, 16, 16};
+    for (std::int32_t p = 0; p < slabs; ++p) {
+      patches.push_back({p, 0, {16 / slabs * p, 0, 0}, {16 / slabs, 16, 16}});
+    }
+    fill(false);
+  }
+  void fill(bool current) {
     gas.reserve(patches.size());
     faces.reserve(patches.size());
     for (std::size_t p = 0; p < patches.size(); ++p) {
@@ -321,6 +333,109 @@ void testBudgets(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool mix
     governor.setBaselineOwnedBytes(0U);
     requireAll(mpi, governor.snapshot().accounted_bytes == 0U, "stepper leaked reservations");
   }
+}
+
+// B15 (MHD-MP02): the thin slabs of a 16^3 box on 4 ranks (4 x 16 x 16, more
+// imported halo cells than owned cells) are admitted within the unchanged
+// 512 B per active cell, with what the production bridge adds (face mass
+// integrals for composition transport and its six-lane gas staging), and every
+// rank count reproduces the one-patch run.
+void testThinSlabs(const MpiContext& mpi, MpiMhdHaloTransport& transport) {
+  const int rank = transport.rank();
+  const std::int32_t world = transport.size();
+  MhdLevelAdvanceOptions options{};
+  options.produce_face_mass_integrals = true;
+
+  Row whole(std::int32_t{1});
+  MhdLevelStepper serial(MhdNumericsPolicy{}, whole.domain, whole.bindings(0, true));
+  const double dt = 0.25 *
+      serial.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), options);
+
+  MemoryGovernor governor(MemoryGovernorPolicy{.hard_limit_bytes = k_governor_limit});
+  {
+    Row row(world);
+    auto config = configFor(transport, governor, k_mhd_default_comm_budget_bytes_per_rank);
+    config.tiled_execution = true;
+    MhdLevelStepper stepper(MhdNumericsPolicy{}, row.domain, row.bindings(rank), row.remote(rank),
+                            config);
+    const MhdPatchGeometry local = row.faces[static_cast<std::size_t>(rank)].geometry();
+    MhdResourceLimits limits{};
+    limits.external_phase_resident_bytes = 6U * mhdAlignedLaneBytes(local.cellCount());
+    std::string refusal;
+    try {
+      stepper.admitMemory(governor, options, limits);
+    } catch (const MhdError& error) {
+      refusal = error.what();
+    }
+    if (rank == 0 && !refusal.empty()) std::cout << "refused: " << refusal << '\n';
+    requireAll(mpi, refusal.empty(), "thin slab refused");
+    const MhdLevelMemoryPlan plan = stepper.planMemory(options, limits);
+    if (rank == 0) {
+      std::cout << "thin slab np" << world << ": " << plan.bytesPerActiveCell()
+                << " B per active cell, tile " << plan.tile_cells << '\n';
+    }
+    requireAll(mpi, plan.bytesPerActiveCell() <=
+                   static_cast<double>(limits.scratch_bytes_per_active_cell),
+               "admitted plan exceeds the per-cell limit");
+
+    for (int step = 0; step < 3; ++step) {
+      const auto interval = cosmosim::mhd::test::isolatedInterval(step * dt, dt);
+      const bool expected = serial.advance(interval, options).accepted;
+      const bool accepted = stepper.advance(interval, options).accepted;
+      requireAll(mpi, expected && accepted, "thin-slab interval not accepted");
+    }
+
+    // Owned cells and faces (and the accepted face mass integrals) against the
+    // same region of the one-patch run.
+    const std::size_t p = static_cast<std::size_t>(rank);
+    const std::size_t x0 = static_cast<std::size_t>(row.patches[p].origin[0]);
+    const MhdPatchGeometry global = whole.faces[0].geometry();
+    double difference = 0.0;
+    const auto compare = [&](double a, double b) {
+      difference = std::max(difference, std::isfinite(a) ? std::abs(a - b)
+                                                         : std::numeric_limits<double>::infinity());
+    };
+    for (std::size_t k = 0; k < local.nz; ++k) {
+      for (std::size_t j = 0; j < local.ny; ++j) {
+        for (std::size_t i = 0; i < local.nx; ++i) {
+          for (std::size_t lane = 0; lane < row.gas[p].laneCount(); ++lane) {
+            compare(row.gas[p].lane(lane)[local.cellIndex(i, j, k)],
+                    whole.gas[0].lane(lane)[global.cellIndex(x0 + i, j, k)]);
+          }
+        }
+      }
+    }
+    const auto compareFaces = [&](std::size_t axis, std::span<const double> mine,
+                                  std::span<const double> all) {
+      const std::array<std::size_t, 3> n{local.nx + (axis == 0U ? 1U : 0U),
+                                         local.ny + (axis == 1U ? 1U : 0U),
+                                         local.nz + (axis == 2U ? 1U : 0U)};
+      for (std::size_t k = 0; k < n[2]; ++k) {
+        for (std::size_t j = 0; j < n[1]; ++j) {
+          for (std::size_t i = 0; i < n[0]; ++i) {
+            const std::size_t a = axis == 0U ? local.faceIndexX(i, j, k)
+                : axis == 1U ? local.faceIndexY(i, j, k) : local.faceIndexZ(i, j, k);
+            const std::size_t b = axis == 0U ? global.faceIndexX(x0 + i, j, k)
+                : axis == 1U ? global.faceIndexY(x0 + i, j, k) : global.faceIndexZ(x0 + i, j, k);
+            compare(mine[a], all[b]);
+          }
+        }
+      }
+    };
+    compareFaces(0U, row.faces[p].fluxX(), whole.faces[0].fluxX());
+    compareFaces(1U, row.faces[p].fluxY(), whole.faces[0].fluxY());
+    compareFaces(2U, row.faces[p].fluxZ(), whole.faces[0].fluxZ());
+    for (std::size_t stage = 0; stage < 2U; ++stage) {
+      for (std::size_t axis = 0; axis < 3U; ++axis) {
+        compareFaces(axis, stepper.faceMassIntegral(0, stage)[axis].span(),
+                     serial.faceMassIntegral(0, stage)[axis].span());
+      }
+    }
+    if (rank == 0) std::cout << "thin slab np" << world << " difference " << difference << '\n';
+    requireAll(mpi, difference <= 1.0e-13, "thin slabs differ from the one-patch run");
+  }
+  governor.setBaselineOwnedBytes(0U);
+  requireAll(mpi, governor.snapshot().accounted_bytes == 0U, "stepper leaked reservations");
 }
 
 // Dual-energy contract acceptance 7: ranks and refinement give the serial
@@ -964,6 +1079,8 @@ int main(int argc, char** argv) {
         const bool nonideal = selected == "dual-nonideal";
         testDualEnergy(mpi, transport, false, nonideal);
         testDualEnergy(mpi, transport, true, nonideal);
+      } else if (selected == "thin-slabs") {
+        testThinSlabs(mpi, transport);
       } else if (selected.empty()) {
         testBudgets(mpi, transport, false);
         testBudgets(mpi, transport, true);
