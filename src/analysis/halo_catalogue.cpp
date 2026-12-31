@@ -166,9 +166,13 @@ HaloSubhaloCatalogue buildHaloCatalogue(std::span<const CatalogueRecord> records
 
   std::vector<std::size_t> order(records.size());
   std::iota(order.begin(), order.end(), 0U);
-  std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return records[a].id < records[b].id; });
+  // Particles by ID, then gas cells by ID.
+  const auto key = [&](std::size_t i) {
+    return std::pair{records[i].species == static_cast<std::uint32_t>(SubfindSpecies::kGas), records[i].id};
+  };
+  std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return key(a) < key(b); });
   for (std::size_t i = 1; i < order.size(); ++i) {
-    if (records[order[i]].id == records[order[i - 1U]].id) {
+    if (key(order[i]) == key(order[i - 1U])) {
       throw std::runtime_error("halo catalogue received one member ID twice");
     }
   }
@@ -220,8 +224,9 @@ HaloSubhaloCatalogue buildHaloCatalogue(std::span<const CatalogueRecord> records
     group.member_count = members[g].size();
     for (const std::size_t i : members[g]) {
       const CatalogueRecord& r = records[i];
+      // The finder needs a unique number per member only to order ties.
       input.push_back(SubfindMember{
-          .state = UnbindingMember{.id = r.id, .position_comoving = r.position_comoving,
+          .state = UnbindingMember{.id = input.size(), .position_comoving = r.position_comoving,
                                    .velocity_peculiar = r.velocity_peculiar, .mass_code = r.mass_code,
                                    .thermal_energy_specific_code = r.thermal_energy_specific_code,
                                    .softening_comoving = r.softening_comoving},
@@ -246,7 +251,7 @@ HaloSubhaloCatalogue buildHaloCatalogue(std::span<const CatalogueRecord> records
       out.mass_by_species_code = sub.mass_by_species_code;
       for (const std::uint32_t m : sub.members) {
         out.member_species.push_back(static_cast<std::uint32_t>(input[m].species));
-        out.member_ids.push_back(input[m].state.id & ~k_gas_cell_member_bit);
+        out.member_ids.push_back(records[members[g][m]].id);
       }
       catalogue.subhalos.push_back(std::move(out));
     }
