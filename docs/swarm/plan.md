@@ -104,6 +104,14 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
   RUN 1 needs B14 and its validation (`orders/a27.md`).
 - RUN 1 seeds black holes by the reference prescription in `orders/a27.md`: FoF halos of 5 × 10¹⁰ h⁻¹ solar masses and
   a seed of 8 × 10⁵ h⁻¹ solar masses.
+- The FoF groups for seeding link dark matter only, with b = 0.2 of the mean dark matter interparticle separation.
+  Gas, stars and black holes join the group of their nearest dark matter particle. The mass threshold applies to the
+  total mass assigned to the group, not to its dark matter alone.
+- Persistent dark matter core-particle tracking against duplicate seeding is approved: 32 particles and a 50% retention
+  threshold, both provisional and configurable reference values, preferring the most bound particles where binding
+  information is reliable. It complements the exactly-once seeding transaction and does not replace it (`orders/a31.md`).
+- Future extensions: HBT-HERONS-style historical subhalo tracking and physically motivated black hole seeding. The
+  interfaces are designed so that both can be added without replacing the baseline FoF infrastructure.
 
 ### Closing work (owner, 31 December)
 
