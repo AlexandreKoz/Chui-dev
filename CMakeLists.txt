@@ -2447,6 +2447,15 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_integration_bh_seed_occupancy PRIVATE cosmosim_all)
   add_test(NAME integration_bh_seed_occupancy COMMAND test_integration_bh_seed_occupancy)
   cosmosim_append_test_labels(integration_bh_seed_occupancy rt_bh_agn integration)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_seed_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_bh_seed_occupancy_mpi_np${chui_seed_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_seed_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_bh_seed_occupancy> ${MPIEXEC_POSTFLAGS})
+      cosmosim_append_test_labels(integration_bh_seed_occupancy_mpi_np${chui_seed_np} rt_bh_agn mpi distributed integration)
+    endforeach()
+  endif()
   add_executable(test_integration_bh_engine_interval tests/integration/test_bh_engine_interval.cpp)
   target_link_libraries(test_integration_bh_engine_interval PRIVATE cosmosim_all)
   add_test(NAME integration_bh_engine_interval COMMAND test_integration_bh_engine_interval)
