@@ -367,10 +367,17 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
       std::string row;
       require(static_cast<bool>(std::getline(table, header)) && header.rfind("bh_id,", 0U) == 0U,
               "AGN history header", rank);
+      require(header.find(",thermal_mode,jet_model,accretion_state,eddington_capped") != std::string::npos,
+              "AGN history mode columns", rank);
       require(static_cast<bool>(std::getline(table, row)) && row.rfind("9202,", 0U) == 0U,
               "AGN history names the black hole", rank);
       require(std::count(row.begin(), row.end(), ',') == std::count(header.begin(), header.end(), ','),
               "AGN history row width", rank);
+      require(row.find(",continuous,") != std::string::npos || row.find(",reservoir,") != std::string::npos,
+              "AGN history names the thermal mode", rank);
+      require(row.find(",thin,") != std::string::npos || row.find(",slim,") != std::string::npos ||
+                  row.find(",low_accretion_continuation,") != std::string::npos,
+              "AGN history names the accretion state", rank);
     }
     require(files == 3U, "one AGN history file per committed step", rank);
     const std::string key = "\"thermal_injected_code\": \"";

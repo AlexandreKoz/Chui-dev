@@ -132,6 +132,7 @@ struct AgnSourceHistory {
   double momentum_residual = 0.0;    // relative to the larger momentum change
   std::uint64_t resolution_inadequate = 0U;
   std::uint64_t held = 0U;  // a mechanical budget was held back
+  std::uint64_t accretion_flags = 0U;  // the engine record's BlackHoleEngineFlag bits
 };
 
 struct AgnInjectionReport {

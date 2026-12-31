@@ -2418,7 +2418,15 @@ class SourceRuntimeImpl final : public SourceRuntime {
            "pending_kick_code,pending_jet_code,pending_wind_code,pending_wind_mass_code,recoil_velocity_x,"
            "recoil_velocity_y,recoil_velocity_z,lobe_imbalance,kernel_radius_proper,support_cells,"
            "coarsest_cell_width_proper,support_temperature,energy_residual,momentum_residual,"
-           "resolution_inadequate,held\n";
+           "resolution_inadequate,held,thermal_mode,jet_model,accretion_state,eddington_capped\n";
+    // AGN specification 8 "mode": the configured couplings of the run and the
+    // accretion state of this black hole.
+    const auto& agn = m_full_config.physics.agn;
+    const char* thermal_mode =
+        agn.thermal_mode == core::AgnThermalModeConfig::kContinuous ? "continuous" : "reservoir";
+    const char* jet_model = agn.jet_model == core::AgnJetModelConfig::kMomentumEntrainment ? "momentum_entrainment"
+        : agn.jet_model == core::AgnJetModelConfig::kMassLoadedDisk ? "mass_loaded_disk"
+                                                                     : "spin_blandford_znajek";
     for (const physics::AgnSourceHistory& h : rows) {
       out << h.bh_id;
       for (const double v : {h.eddington_rate_ratio, h.thermal_code, h.kinetic_budget_code, h.jet_budget_code,
@@ -2429,7 +2437,12 @@ class SourceRuntimeImpl final : public SourceRuntime {
                h.coarsest_cell_width_proper, h.support_temperature, h.energy_residual, h.momentum_residual}) {
         out << ',' << v;
       }
-      out << ',' << h.resolution_inadequate << ',' << h.held << '\n';
+      const char* accretion_state = (h.accretion_flags & physics::kBhFlagSlimState) != 0U ? "slim"
+          : (h.accretion_flags & physics::kBhFlagLowAccretionContinuation) != 0U ? "low_accretion_continuation"
+                                                                                 : "thin";
+      out << ',' << h.resolution_inadequate << ',' << h.held << ',' << thermal_mode << ',' << jet_model << ','
+          << accretion_state << ',' << ((h.accretion_flags & physics::kBhFlagEddingtonCapped) != 0U ? 1 : 0)
+          << '\n';
     }
     return out.str();
   }

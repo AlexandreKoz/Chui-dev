@@ -214,6 +214,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     AgnSourceHistory history;
     history.bh_id = s.id;
     history.eddington_rate_ratio = r.last_eddington_rate_ratio;
+    history.accretion_flags = r.flags;
     history.kernel_radius_proper = r.last_kernel_radius_proper_code;
     const double escaped_before = report.radiation_escaped_code;
     const double coupled_before = report.radiation_locally_coupled_code;

@@ -827,9 +827,12 @@ files of its own steps. Columns: `bh_id`, `eddington_rate_ratio`; applied
 `pending_kick_code`, `pending_jet_code`, `pending_wind_code`,
 `pending_wind_mass_code`; `recoil_velocity_x/y/z`, `lobe_imbalance`,
 `kernel_radius_proper`, `support_cells`, `coarsest_cell_width_proper`,
-`support_temperature` (kernel-mass-weighted, before the deposit),
+`support_temperature` (kelvin, kernel-mass-weighted, before the deposit),
 `energy_residual`, `momentum_residual`, `resolution_inadequate`, `held`. Units
-are code units, energies in the proper frame. There is no tracer distribution:
+are code units, energies in the proper frame. The last four columns are the
+specification's "mode": `thermal_mode` and `jet_model` as configured, and the
+black hole's `accretion_state` (`thin`, `slim` or `low_accretion_continuation`)
+and `eddington_capped`. There is no tracer distribution:
 the code has no injected-material tracer.
 
 ## AGN feedback ledger event (`sources.agn_feedback`)
