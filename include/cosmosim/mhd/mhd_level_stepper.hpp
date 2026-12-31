@@ -157,6 +157,21 @@ using MhdTimelineSampler = std::function<std::pair<double, double>(double time_c
 //    timeline sampler or a constant timeline.
 enum class MhdRetryMode : std::uint8_t { kExternal = 0, kInternalTimeline = 1 };
 
+// Grey cosmic ray anisotropic diffusion (contract CR02), advanced with RKL2
+// (Meyer, Balsara & Aslam 2014, J. Comput. Phys. 257, 594) in a half step
+// either side of the ideal stage, so it never sets the global step. Every stage
+// replaces coarse-face fluxes by the fine ones (conservative refinement, Berger
+// & Colella 1989), so the total is conserved across levels. Values are proper,
+// in code units; the stepper converts them with the scale factor
+// (kappa_c = kappa / a^2, |B_c| threshold = a^2 B). Weak field: isotropic
+// kappa_parallel.
+struct MhdCosmicRayDiffusion {
+  double kappa_parallel = 0.0;
+  double kappa_perpendicular = 0.0;
+  double weak_field_threshold = 0.0;  // proper |B|
+  double cfl = 0.5;                   // explicit bound cfl / (2 kappa sum dx^-2)
+};
+
 struct MhdLevelStepperConfig {
   // Upper bound on simultaneously active patch workspaces (PERF section 6:
   // at most eight 32^3-equivalent patches by default).
@@ -214,6 +229,8 @@ struct MhdLevelStepperConfig {
   // work from and gives no force to the gas here. false keeps the layout and
   // memory exactly.
   bool cosmic_ray_lane = false;
+  // Needs cosmic_ray_lane; the same values on every rank.
+  std::optional<MhdCosmicRayDiffusion> cosmic_ray_diffusion{};
   // MHD-21A: allow admitMemory() to run the kernels tile by tile when the
   // whole-patch plan does not fit the MP02 per-cell cap or the governor. The
   // level-resident images, halo exchange, stage barriers, owners and rollback
@@ -317,6 +334,12 @@ struct MhdLevelAdvanceResult {
   // Counters of the ACCEPTED attempt only (physics budgets).
   MhdStageCounters ideal{};
   MhdTransportStageDiagnostics transport{};
+  // Cosmic ray diffusion of the accepted attempt: operator evaluations (RKL2
+  // stages or explicit steps), super-steps halved to stay non-negative, and the
+  // share of CR energy in cells at or below the weak-field threshold.
+  std::int64_t cosmic_ray_diffusion_stages = 0;
+  std::int64_t cosmic_ray_diffusion_retries = 0;
+  double cosmic_ray_weak_field_fraction = 0.0;
   // Counters over every attempt, accepted or rolled back (cost accounting).
   MhdStageCounters ideal_attempted{};
   MhdTransportStageDiagnostics transport_attempted{};
@@ -662,6 +685,11 @@ class MhdLevelStepper {
     // Non-ideal level-resident lanes.
     MhdDoubleArray energy_rate;
     MhdBoundaryFaceEnergyFluxes energy_records{};
+    // Cosmic ray diffusion RKL2: Y_0, Y_{j-2}, L(Y_0) and L(Y_{j-1}).
+    MhdDoubleArray cr_y0;
+    MhdDoubleArray cr_yjm2;
+    MhdDoubleArray cr_rate0;
+    MhdDoubleArray cr_rate;
     // Dual energy: rho s follows the same stage combination as the energy,
     // with rate (gamma - 1) rho^(1 - gamma) J.E (all empty when off).
     MhdDoubleArray stage0_entropy{};
@@ -701,6 +729,7 @@ class MhdLevelStepper {
     MhdStageCounters counters{};
     MhdTransportStageDiagnostics transport{};
     std::uint64_t slope_fallbacks = 0U;
+    std::array<double, 2> cosmic_tally{};  // weak-field and total CR energy
     double stable_dt = 0.0;
     // MHD-21A: tile-sized kernel outputs (unused with whole patches).
     MhdGasStateSoa tile_increment{};
@@ -814,6 +843,12 @@ class MhdLevelStepper {
   template <class Fn>
   void forEachLocalPatchBatched(Fn&& fn);
   void prepareSlot(std::size_t patch, BatchSlot& slot, double scale_factor);
+  void cosmicRayDiffusionHalf(const MhdStageContext& sub, MhdLevelAdvanceResult& result);
+  // Fills patch.cr_rate with -div F of the current cosmic ray lane, coarse-fine
+  // fluxes matched. Accumulates the weak-field energy when `tally` is true.
+  void cosmicRayDiffusionRate(double scale_factor, bool tally);
+  void cosmicRayFaceRates(std::size_t patch, BatchSlot& slot, const MhdPatchGeometry& shape,
+                          const std::array<std::size_t, 3>& first, double scale_factor, bool tally);
   [[nodiscard]] double prolongedCosmicRay(const ProlongCell& recipe, const BatchSlot& slot) const noexcept;
   void fillExternalGhosts(std::size_t patch, BatchSlot& slot, double scale_factor);
   template <class Fn>

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "cosmosim/mhd/mhd_anisotropic_flux.hpp"
 #include "cosmosim/mhd/mhd_transport.hpp"
 
 namespace cosmosim::cosmic_rays {
@@ -196,13 +197,7 @@ CrComovingValues crComovingValues(const core::UnitSystem& units, const core::Cos
 }
 
 double mcLimiter(double a, double b, double c, double d) noexcept {
-  const bool all_pos = a > 0.0 && b > 0.0 && c > 0.0 && d > 0.0;
-  const bool all_neg = a < 0.0 && b < 0.0 && c < 0.0 && d < 0.0;
-  if (!all_pos && !all_neg) return 0.0;
-  const double sign = all_pos ? 1.0 : -1.0;
-  const double m = std::min({2.0 * std::abs(a), 2.0 * std::abs(b), 2.0 * std::abs(c), 2.0 * std::abs(d),
-                             std::abs(a + b + c + d) / 4.0});
-  return sign * m;
+  return mhd::limitedTransverseSlope(a, b, c, d);
 }
 
 double obliqueFaceForce(const std::array<double, 3>& b, std::size_t a, const std::array<double, 3>& h,
@@ -300,16 +295,9 @@ void anisotropicDiffusionRate(const CrGrid& grid, std::span<const double> e, con
     const auto bp = fieldAt(acc, m, p);
     const auto bq = fieldAt(acc, m, q);
     const std::array<double, 3> bf{0.5 * (bp[0] + bq[0]), 0.5 * (bp[1] + bq[1]), 0.5 * (bp[2] + bq[2])};
-    bool weak = false;
-    const auto b = unitOrZero(bf, model.weak_field_threshold, weak);
     const auto g = faceGradient(acc, e, p, a);
-    double flux = 0.0;
-    if (weak) {
-      flux = -model.kappa_isotropic_weak * g[a];
-    } else {
-      const double bg = b[0] * g[0] + b[1] * g[1] + b[2] * g[2];
-      flux = -model.kappa_parallel * b[a] * bg - model.kappa_perpendicular * (g[a] - b[a] * bg);
-    }
+    double flux = mhd::anisotropicFaceFlux(bf, g, a, model.kappa_parallel, model.kappa_perpendicular,
+                                           model.kappa_isotropic_weak, model.weak_field_threshold);
     if (grid.boundary == CrBoundary::kReflecting && (!acc.inside(p) || !acc.inside(q))) flux = 0.0;
     scatterFlux(acc, p, a, flux / grid.dx[a], rate, outflow);
   });

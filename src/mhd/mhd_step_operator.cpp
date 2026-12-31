@@ -883,7 +883,7 @@ std::size_t MhdStepOperator::recoverPrimitives(const MhdPatchGeometry& geometry,
         workspace.primitives.store(index, primitive);
         if (gas.hasCosmicRays()) {
           const double energy = gas.cosmicRayEnergy()[cell];
-          if (!(energy >= 0.0) || !std::isfinite(energy)) {
+          if (!std::isfinite(energy) || (!(energy >= 0.0) && !workspace.signed_cosmic_rays)) {
             ++bad;
             continue;
           }

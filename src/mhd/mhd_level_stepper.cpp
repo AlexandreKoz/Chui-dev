@@ -5,6 +5,7 @@
 // the source-only campaign). See
 // docs/architecture/chui_mhd_implementation_pass02_status.md.
 
+#include "cosmosim/mhd/mhd_anisotropic_flux.hpp"
 #include "cosmosim/mhd/mhd_level_stepper.hpp"
 
 #include <algorithm>
@@ -390,6 +391,15 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
     }
   }
   const bool cosmic_rays = m_config.cosmic_ray_lane;
+  if (m_config.cosmic_ray_diffusion) {
+    const MhdCosmicRayDiffusion& d = *m_config.cosmic_ray_diffusion;
+    const auto valid = [](double v) { return std::isfinite(v) && v >= 0.0; };
+    if (!cosmic_rays || !valid(d.kappa_parallel) || !valid(d.kappa_perpendicular) ||
+        !valid(d.weak_field_threshold) || !(d.cfl > 0.0 && d.cfl <= 1.0)) {
+      throw MhdError(MhdErrorCode::kInvalidField,
+                     makeContext("mhd_level_stepper", "invalid cosmic ray diffusion settings"));
+    }
+  }
   for (const PatchRuntime& patch : m_local) {
     if (patch.binding.gas != nullptr && patch.binding.gas->hasCosmicRays() != cosmic_rays) {
       throw MhdError(MhdErrorCode::kInvalidField,
@@ -2035,6 +2045,7 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
   const bool integral = options.produce_edge_integrals;
   const bool flux_integrals = options.produce_boundary_flux_integrals;
   const bool mass_integrals = options.produce_face_mass_integrals;
+  const bool cr_diffusion = m_config.cosmic_ray_diffusion.has_value();
   const bool first = m_local.empty() ? false : m_local.front().rollback_gas.size() == 0U;
   const bool grow = first || (nonideal && !m_allocated_nonideal) || (super && !m_allocated_super) ||
       (integral && !m_allocated_integral) || (flux_integrals && !m_allocated_flux_integrals) ||
@@ -2055,6 +2066,13 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       }
       patch.emf.resize(g);
       patch.records.resize(g, m_record_width);
+      if (cr_diffusion) {
+        patch.cr_y0.resize(cells, 0.0);
+        patch.cr_yjm2.resize(cells, 0.0);
+        patch.cr_rate0.resize(cells, 0.0);
+        patch.cr_rate.resize(cells, 0.0);
+        patch.energy_records.resize(g);
+      }
       patch.halo_import.resize(static_cast<std::size_t>(patch.halo.import_doubles), 0.0);
       if (m_config.particle_closure_lane) {
         patch.closure_particle.resize(cells, 0.0);
@@ -3047,6 +3065,251 @@ void MhdLevelStepper::diffusionHalf(const MhdStageContext& sub,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Cosmic ray anisotropic diffusion (RKL2 on the composite grid)
+// ---------------------------------------------------------------------------
+
+void MhdLevelStepper::cosmicRayFaceRates(std::size_t patch_index, BatchSlot& slot, const MhdPatchGeometry& shape,
+                                         const std::array<std::size_t, 3>& first, double scale_factor,
+                                         bool tally) {
+  PatchRuntime& patch = m_local[patch_index];
+  const MhdCosmicRayDiffusion& model = *m_config.cosmic_ray_diffusion;
+  const MhdPrimitivePatch& w = slot.workspace.primitives;
+  const MhdPatchGeometry& g = patch.binding.geometry;
+  const std::array<std::size_t, 3> n{g.nx, g.ny, g.nz};
+  const std::array<double, 3> dx{shape.dx_comoving, shape.dy_comoving, shape.dz_comoving};
+  const double inverse_a2 = 1.0 / (scale_factor * scale_factor);
+  const double kappa_parallel = model.kappa_parallel * inverse_a2;
+  const double kappa_perpendicular = model.kappa_perpendicular * inverse_a2;
+  // The primitive field is B_c / sqrt(a), and |B_c| = a^2 |B|.
+  const double threshold = model.weak_field_threshold * scale_factor * std::sqrt(scale_factor);
+  const MhdDoubleArray& e = w.cosmic_ray_energy;
+  const auto at = [&](const MhdIndex3& c) { return e[w.index(c)]; };
+  const auto field = [&](const MhdIndex3& c) {
+    const std::size_t index = w.index(c);
+    return std::array<double, 3>{w.field(MhdAxis::kX)[index], w.field(MhdAxis::kY)[index],
+                                 w.field(MhdAxis::kZ)[index]};
+  };
+  // Flux through the face between cells `left` and `left + 1` along `axis`.
+  const auto faceFlux = [&](const MhdIndex3& left, std::size_t axis) {
+    MhdIndex3 right = left;
+    right[axis] += 1;
+    std::array<double, 3> gradient{};
+    gradient[axis] = (at(right) - at(left)) / dx[axis];
+    for (std::size_t t = 0; t < 3U; ++t) {
+      if (t == axis) {
+        continue;
+      }
+      MhdIndex3 lp = left, lm = left, rp = right, rm = right;
+      lp[t] += 1;
+      lm[t] -= 1;
+      rp[t] += 1;
+      rm[t] -= 1;
+      gradient[t] = limitedTransverseSlope((at(lp) - at(left)) / dx[t], (at(left) - at(lm)) / dx[t],
+                                           (at(rp) - at(right)) / dx[t], (at(right) - at(rm)) / dx[t]);
+    }
+    const std::array<double, 3> bl = field(left);
+    const std::array<double, 3> br = field(right);
+    return anisotropicFaceFlux({0.5 * (bl[0] + br[0]), 0.5 * (bl[1] + br[1]), 0.5 * (bl[2] + br[2])}, gradient,
+                               axis, kappa_parallel, kappa_perpendicular, kappa_parallel, threshold);
+  };
+  for (std::size_t k = 0; k < shape.nz; ++k) {
+    for (std::size_t j = 0; j < shape.ny; ++j) {
+      for (std::size_t i = 0; i < shape.nx; ++i) {
+        const MhdIndex3 c{static_cast<std::ptrdiff_t>(i), static_cast<std::ptrdiff_t>(j),
+                          static_cast<std::ptrdiff_t>(k)};
+        const std::array<std::size_t, 3> p{first[0] + i, first[1] + j, first[2] + k};
+        double rate = 0.0;
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          MhdIndex3 below = c;
+          below[axis] -= 1;
+          for (std::size_t side = 0; side < 2U; ++side) {
+            const bool on_patch = side == 0U ? p[axis] == 0U : p[axis] + 1U == n[axis];
+            const bool wall = on_patch && (side == 0U ? patch.boundary.lower[axis] : patch.boundary.upper[axis]) ==
+                                              MhdBoundaryKind::kReflectingConductingWall;
+            const double flux = wall ? 0.0 : faceFlux(side == 0U ? below : c, axis);
+            if (on_patch) {
+              patch.energy_records.at(axis, side, p[(axis + 1U) % 3U], p[(axis + 2U) % 3U]) = flux;
+            } else {
+              rate += (side == 0U ? flux : -flux) / dx[axis];
+            }
+          }
+        }
+        const std::size_t cell = g.cellIndex(p[0], p[1], p[2]);
+        patch.cr_rate[cell] = rate;
+        if (tally) {
+          const std::array<double, 3> b = field(c);
+          const double volume = shape.cellVolume();
+          if (!(std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) > threshold)) {
+            slot.cosmic_tally[0] += at(c) * volume;
+          }
+          slot.cosmic_tally[1] += at(c) * volume;
+        }
+      }
+    }
+  }
+}
+
+void MhdLevelStepper::cosmicRayDiffusionRate(double scale_factor, bool tally) {
+  exchangeHalo(scale_factor);
+  collective("cosmic_rays.rate", [&]() {
+    if (!m_tiles.empty()) {
+      forEachBatched(m_tiles.size(), [&](std::size_t index, BatchSlot& slot) {
+        const Tile& tile = m_tiles[index];
+        prepareTile(tile, slot, scale_factor);
+        cosmicRayFaceRates(tile.patch, slot, tileGeometry(tile), {tile.first[0], tile.first[1], tile.first[2]},
+                           scale_factor, tally);
+      });
+    } else {
+      forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
+        prepareSlot(index, slot, scale_factor);
+        cosmicRayFaceRates(index, slot, m_local[index].binding.geometry, {0U, 0U, 0U}, scale_factor, tally);
+      });
+    }
+  });
+  reconcileEnergyRecords();
+  collective("cosmic_rays.boundary", [&]() {
+    for (PatchRuntime& patch : m_local) {
+      const MhdPatchGeometry& g = patch.binding.geometry;
+      const std::array<std::size_t, 3> n{g.nx, g.ny, g.nz};
+      const std::array<double, 3> dx{g.dx_comoving, g.dy_comoving, g.dz_comoving};
+      for (std::size_t axis = 0; axis < 3U; ++axis) {
+        const std::size_t t1 = (axis + 1U) % 3U;
+        const std::size_t t2 = (axis + 2U) % 3U;
+        for (std::size_t side = 0; side < 2U; ++side) {
+          const double sign = side == 0U ? 1.0 : -1.0;
+          for (std::size_t b = 0; b < n[t2]; ++b) {
+            for (std::size_t a = 0; a < n[t1]; ++a) {
+              std::array<std::size_t, 3> c{};
+              c[axis] = side == 0U ? 0U : n[axis] - 1U;
+              c[t1] = a;
+              c[t2] = b;
+              patch.cr_rate[g.cellIndex(c[0], c[1], c[2])] +=
+                  sign * patch.energy_records.at(axis, side, a, b) / dx[axis];
+            }
+          }
+        }
+      }
+    }
+  });
+}
+
+void MhdLevelStepper::cosmicRayDiffusionHalf(const MhdStageContext& sub, MhdLevelAdvanceResult& result) {
+  const MhdCosmicRayDiffusion& model = *m_config.cosmic_ray_diffusion;
+  const double a = 0.5 * (sub.scale_factor + sub.scale_factor_end);
+  const double kappa = std::max(model.kappa_parallel, model.kappa_perpendicular) / (a * a);
+  if (!(kappa > 0.0) || !(sub.dt_code > 0.0)) {
+    return;
+  }
+  double stable = std::numeric_limits<double>::infinity();
+  for (const PatchRuntime& patch : m_local) {
+    const MhdPatchGeometry& g = patch.binding.geometry;
+    const double inverse = 1.0 / (g.dx_comoving * g.dx_comoving) + 1.0 / (g.dy_comoving * g.dy_comoving) +
+        1.0 / (g.dz_comoving * g.dz_comoving);
+    stable = std::min(stable, model.cfl / (2.0 * kappa * inverse));
+  }
+  if (m_transport->size() > 1) {
+    stable = m_transport->allreduceMinDouble(stable);
+  }
+  // Intermediate stages may be negative: admitted by the preparation below.
+  const auto setSigned = [&](bool value) noexcept {
+    for (BatchSlot& slot : m_slots) {
+      slot.workspace.signed_cosmic_rays = value;
+    }
+  };
+  setSigned(true);
+  const RollbackGuard restore([&]() noexcept { setSigned(false); });
+  for (BatchSlot& slot : m_slots) {
+    slot.cosmic_tally = {};
+  }
+  bool tally = true;
+  std::int64_t parts = 1;
+  std::int64_t done = 0;
+  while (done < parts) {
+    const double h = sub.dt_code / static_cast<double>(parts);
+    const double ratio = h / stable;
+    std::int32_t stages = 1;
+    if (ratio > 1.0) {
+      stages = selectRkl2StageCount(ratio, 4096);
+      if (stages <= 0 || stages > 4096) {
+        throw MhdError(MhdErrorCode::kStiffnessBudgetExceeded,
+                       makeContext("mhd_cosmic_rays", "diffusion needs more than 4096 RKL2 stages"));
+      }
+    }
+    for (PatchRuntime& patch : m_local) {
+      copyLane(patch.cr_y0.span(), std::as_const(*patch.binding.gas).cosmicRayEnergy());
+    }
+    cosmicRayDiffusionRate(a, tally);
+    tally = false;
+    ++result.cosmic_ray_diffusion_stages;
+    if (stages == 1) {
+      for (PatchRuntime& patch : m_local) {
+        std::span<double> e = patch.binding.gas->cosmicRayEnergy();
+        for (std::size_t cell = 0; cell < e.size(); ++cell) {
+          e[cell] += h * patch.cr_rate[cell];
+        }
+      }
+    } else {
+      const MhdRkl2Coefficients co = makeRkl2Coefficients(stages);
+      for (PatchRuntime& patch : m_local) {
+        std::span<double> e = patch.binding.gas->cosmicRayEnergy();
+        copyLane(patch.cr_rate0.span(), patch.cr_rate.span());
+        copyLane(patch.cr_yjm2.span(), patch.cr_y0.span());
+        for (std::size_t cell = 0; cell < e.size(); ++cell) {
+          e[cell] = patch.cr_y0[cell] + co.mu_tilde[1] * h * patch.cr_rate0[cell];
+        }
+      }
+      for (std::size_t j = 2U; j <= static_cast<std::size_t>(stages); ++j) {
+        cosmicRayDiffusionRate(a, false);
+        ++result.cosmic_ray_diffusion_stages;
+        for (PatchRuntime& patch : m_local) {
+          std::span<double> e = patch.binding.gas->cosmicRayEnergy();
+          for (std::size_t cell = 0; cell < e.size(); ++cell) {
+            const double previous = e[cell];
+            e[cell] = co.mu[j] * previous + co.nu[j] * patch.cr_yjm2[cell] +
+                (1.0 - co.mu[j] - co.nu[j]) * patch.cr_y0[cell] + co.mu_tilde[j] * h * patch.cr_rate[cell] +
+                co.gamma_tilde[j] * h * patch.cr_rate0[cell];
+            patch.cr_yjm2[cell] = previous;
+          }
+        }
+      }
+    }
+    // Accept only a non-negative result; nothing is clipped.
+    std::uint64_t negative = 0U;
+    for (const PatchRuntime& patch : m_local) {
+      for (const double e : std::as_const(*patch.binding.gas).cosmicRayEnergy()) {
+        negative |= e >= 0.0 ? 0U : 1U;
+      }
+    }
+    if (m_transport->size() > 1) {
+      negative = m_transport->allreduceMaxUint64(negative);
+    }
+    if (negative != 0U) {
+      for (PatchRuntime& patch : m_local) {
+        copyLane(patch.binding.gas->cosmicRayEnergy(), patch.cr_y0.span());
+      }
+      if (stages == 1) {
+        throw MhdError(MhdErrorCode::kNonPositiveState,
+                       makeContext("mhd_cosmic_rays", "the explicit diffusion step gives negative energy"));
+      }
+      ++result.cosmic_ray_diffusion_retries;
+      parts *= 2;
+      done *= 2;
+      continue;
+    }
+    ++done;
+  }
+  std::array<double, 2> total{};
+  for (const BatchSlot& slot : m_slots) {
+    total[0] += slot.cosmic_tally[0];
+    total[1] += slot.cosmic_tally[1];
+  }
+  if (m_transport->size() > 1) {
+    m_transport->allreduceSumDoubles(total);
+  }
+  result.cosmic_ray_weak_field_fraction = total[1] > 0.0 ? total[0] / total[1] : 0.0;
+}
+
 void MhdLevelStepper::hallHalf(const MhdStageContext& sub,
                                MhdTransportStageDiagnostics& diagnostics,
                                MhdLevelAdvanceResult& result) {
@@ -3247,6 +3510,8 @@ MhdLevelCapacityBreakdown MhdLevelStepper::measuredCapacity() const noexcept {
         patch.yjm2_entropy.ownedCapacityBytes() + patch.entropy_rate_y0.ownedCapacityBytes() +
         patch.emf.ownedCapacityBytes() + patch.records.ownedCapacityBytes() +
         patch.energy_rate.ownedCapacityBytes() + patch.energy_records.ownedCapacityBytes() +
+        patch.cr_y0.ownedCapacityBytes() + patch.cr_yjm2.ownedCapacityBytes() +
+        patch.cr_rate0.ownedCapacityBytes() + patch.cr_rate.ownedCapacityBytes() +
         patch.yjm2_energy.ownedCapacityBytes() + patch.energy_rate_y0.ownedCapacityBytes() +
         patch.emf_y0.ownedCapacityBytes() + patch.integral.ownedCapacityBytes() +
         patch.stage0_integral.ownedCapacityBytes() + patch.yjm2_integral.ownedCapacityBytes() +
@@ -3371,6 +3636,9 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
       if (m_config.dual_energy) {
         resident += 2U * lane(cells);  // Y_{j-2} and L(Y_0) of rho s
       }
+    }
+    if (m_config.cosmic_ray_diffusion) {
+      resident += 4U * lane(cells) + (nonideal ? 0U : energy_records);
     }
     if (integrals) {
       resident += 2U * edges3 + (super ? edges3 : 0U);
@@ -3667,19 +3935,30 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
           collective("post_ideal_stage", [&]() { options.post_ideal_stage(); });
         }
       };
+      result.cosmic_ray_diffusion_stages = 0;
+      result.cosmic_ray_diffusion_retries = 0;
+      const auto cosmic_ray_half = [&](double begin, double end) {
+        if (m_config.cosmic_ray_diffusion) {
+          cosmicRayDiffusionHalf(subIntervalContext(attempt, begin, end), result);
+        }
+      };
       if (m_nonideal != nullptr) {
         forecastNonIdeal(attempt, attempt_transport, result, true);
         const MhdStageContext first_half = subIntervalContext(attempt, 0.0, 0.5);
         const MhdStageContext second_half = subIntervalContext(attempt, 0.5, 1.0);
         diffusionHalf(first_half, attempt_transport, result);
         hallHalf(first_half, attempt_transport, result);
+        cosmic_ray_half(0.0, 0.5);
         idealSsprk2(attempt, attempt_ideal, result);
         post_ideal();  // second H/D halves sample the post-ideal closure
+        cosmic_ray_half(0.5, 1.0);
         hallHalf(second_half, attempt_transport, result);
         diffusionHalf(second_half, attempt_transport, result);
       } else {
+        cosmic_ray_half(0.0, 0.5);
         idealSsprk2(attempt, attempt_ideal, result);
         post_ideal();
+        cosmic_ray_half(0.5, 1.0);
       }
       validateAccepted(attempt.scale_factor_end, result);
       result.budget_end = levelBudget(attempt.scale_factor_end);
@@ -4092,7 +4371,7 @@ void MhdLevelStepper::prepareTile(const Tile& tile, BatchSlot& slot, double scal
         primitives.store(local, mirror(state, {map[0].odd(i), map[1].odd(j), map[2].odd(k)}));
         if (cosmic_rays) {
           const double energy = patch.binding.gas->cosmicRayEnergy()[cell];
-          if (!(energy >= 0.0) || !std::isfinite(energy)) {
+          if (!std::isfinite(energy) || (!(energy >= 0.0) && !slot.workspace.signed_cosmic_rays)) {
             ++bad;
             continue;
           }

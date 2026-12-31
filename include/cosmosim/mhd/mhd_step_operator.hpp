@@ -270,6 +270,9 @@ struct MhdFaceMassIntegralTarget {
     bool owns_edge_outputs = true);
 
 struct MhdStageWorkspace {
+  // Cosmic ray super-time-step stages may be negative before the step is
+  // accepted; recoverPrimitives then admits them.
+  bool signed_cosmic_rays = false;
   MhdPrimitivePatch primitives{};
   MhdStaggeredFieldPatch staggered{};
   MhdFaceSignalPatch signals{};
