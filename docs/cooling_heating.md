@@ -31,3 +31,13 @@ gas authority and refresh compatibility mirrors before the next legal source or
 cooling boundary. Element-resolved cooling is not inferred from scalar
 `Metallicity`; `metal_species_mode=core_elements` remains rejected until a
 compatible abundance/yield/cooling schema is implemented.
+
+## Cost of a network solve (A32)
+
+One `ThermochemistrySolver::advanceCell` reads the UVB table once, because the redshift is fixed over the interval, and
+evaluates the rates at the start of an implicit step once for every step length tried from that state. Neither changes an
+equation, rate or tolerance. `ThermochemistryCellOutput` carries two diagnostic counters, `rate_evaluations` and
+`uv_background_lookups`; they are not state and are not written to snapshots or restarts, so callers need no migration.
+
+When the UV background reaches cold neutral gas, a cell takes tens to hundreds of substeps and the step cost rises with
+it. That cost is not removed by this.
