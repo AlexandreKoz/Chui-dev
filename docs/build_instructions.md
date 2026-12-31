@@ -31,7 +31,7 @@ Optional dependencies are feature-gated and preset-driven:
 | `hdf5-release` | Optimized snapshot/restart/IC I/O paths (built and tested in CI since Campaign II) |
 | `pm-hdf5-fftw-debug` | PM/TreePM validation with HDF5+FFTW |
 | `mpi-hdf5-fftw-debug` | Required distributed feature-complete validation surface (MPI+HDF5+FFTW/FFTW-MPI) |
-| `mpi-hdf5-fftw-checked` | Same features and assertions as `mpi-hdf5-fftw-debug`, compiled with `-O2 -g` so the test suite runs faster; harder to step through in a debugger |
+| `mpi-hdf5-fftw-checked` | Same features and assertions as `mpi-hdf5-fftw-debug`, compiled with `-O2 -g` so the test suite runs faster; harder to step through in a debugger. Its test preset runs up to 4 CPUs of tests at once (override with `ctest -j`) |
 | `cuda-debug` | Single-rank CUDA PM development surface |
 | `mpi-cuda-hdf5-fftw-debug` | Distributed gravity + CUDA infrastructure surface |
 | `asan-debug` | Address-sanitizer safety checks |

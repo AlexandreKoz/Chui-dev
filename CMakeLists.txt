@@ -69,6 +69,7 @@ option(COSMOSIM_ENABLE_OPENMP "Enable OpenMP shared-memory backend when availabl
 option(COSMOSIM_ENABLE_HDF5 "Enable HDF5 I/O backend" OFF)
 option(COSMOSIM_ENABLE_FFTW "Enable FFTW backend" OFF)
 option(COSMOSIM_ENABLE_FFTW_THREADS "Use libfftw3_omp for OpenMP-threaded PM FFTs when available" ON)
+option(COSMOSIM_PARALLEL_CTEST "Let ctest run tests side by side (drops RUN_SERIAL)" OFF)
 option(COSMOSIM_ENABLE_CUDA "Enable CUDA/cuFFT backend" OFF)
 option(COSMOSIM_ENABLE_PYTHON "Enable Python tooling integration" OFF)
 option(COSMOSIM_ENABLE_TRACERS "Enable tracer update module" OFF)
@@ -4200,6 +4201,19 @@ foreach(_cosmosim_host_target IN LISTS _cosmosim_host_targets)
     endif()
   endif()
 endforeach()
+
+# Only presets that ask for it change: every test is then scheduled by its
+# PROCESSORS count. The configure-presets test stays alone, because it came within
+# 82 % of its limit when it shared the CPUs.
+if(COSMOSIM_PARALLEL_CTEST)
+  get_property(cosmosim_parallel_tests DIRECTORY PROPERTY TESTS)
+  foreach(cosmosim_parallel_test IN LISTS cosmosim_parallel_tests)
+    set_tests_properties(${cosmosim_parallel_test} PROPERTIES RUN_SERIAL FALSE)
+  endforeach()
+  if(TEST integration_configure_presets)
+    set_tests_properties(integration_configure_presets PROPERTIES RUN_SERIAL TRUE)
+  endif()
+endif()
 
 cosmosim_generate_feature_summary(
   OUTPUT_TEXT "${CMAKE_BINARY_DIR}/cosmosim_feature_summary.txt"
