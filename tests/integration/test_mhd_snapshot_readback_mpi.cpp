@@ -2,7 +2,8 @@
 // whose magnetic output differs from the live state. One 16^3 leaf per rank on
 // a periodic slab (at most three: with four ranks one has no gas), face flux
 // output on. A clean file verifies; a changed MagneticField, MagneticPressure,
-// face flux, face offset or unit attribute is rejected.
+// face flux, face offset or unit attribute is rejected. A second pass splits one
+// patch on the last rank with gas, and changes the last row (a fine value) too.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,7 @@
 
 #include "support/mhd_composition_fixture.hpp"
 #include "support/mpi_test_workspace.hpp"
+#include "cosmosim/amr/amr_production_regrid.hpp"
 #include "cosmosim/core/provenance.hpp"
 #include "cosmosim/core/time_integration.hpp"
 #include "cosmosim/io/snapshot_hdf5.hpp"
@@ -33,8 +35,9 @@ namespace io = cosmosim::io;
 namespace parallel = cosmosim::parallel;
 namespace wi = cosmosim::workflows::internal;
 
-// Rank 0 adds one to the first element of a dataset, or renames a unit.
-void tamperDataset(const std::filesystem::path& path, const char* name) {
+// Adds one to the first element of a dataset, or to the first element of its
+// last row (on a refined state, a value of the split patch).
+void tamperDataset(const std::filesystem::path& path, const char* name, bool last_row = false) {
   const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
   CHUI_REQUIRE(file >= 0);
   const hid_t set = H5Dopen2(file, name, H5P_DEFAULT);
@@ -42,6 +45,11 @@ void tamperDataset(const std::filesystem::path& path, const char* name) {
   const hid_t space = H5Dget_space(set);
   hsize_t start[2] = {0U, 0U};
   hsize_t count[2] = {1U, 1U};
+  if (last_row) {
+    hsize_t dims[2] = {0U, 0U};
+    CHUI_REQUIRE(H5Sget_simple_extent_dims(space, dims, nullptr) >= 1 && dims[0] > 0U);
+    start[0] = dims[0] - 1U;
+  }
   CHUI_REQUIRE(H5Sselect_hyperslab(space, H5S_SELECT_SET, start, nullptr, count, nullptr) >= 0);
   const hsize_t one = 1U;
   const hid_t memory = H5Screate_simple(1, &one, nullptr);
@@ -66,11 +74,11 @@ void tamperUnit(const std::filesystem::path& path) {
   H5Fclose(file);
 }
 
-int run(const parallel::MpiContext& mpi) {
+int run(const parallel::MpiContext& mpi, bool refined) {
   auto workspace = cosmosim::test_support::createMpiSharedWorkspace(
-      "chui_b2_snapshot_readback_np" + std::to_string(mpi.worldSize()));
+      "chui_b2_snapshot_readback_np" + std::to_string(mpi.worldSize()) + (refined ? "_refined" : ""));
   const TableSpec table = writeTable(core::UnitSystem{}, 1.0e-2,
-                                     "chui_b2_readback_np" + std::to_string(mpi.worldSize()) + "_rank" +
+                                     "chui_b2_readback_np" + std::to_string(mpi.worldSize()) + (refined ? "_refined" : "") + "_rank" +
                                          std::to_string(mpi.worldRank()));
   core::FrozenConfig frozen = makeConfig(Backend::kFixedHybrid, Provider::kConstant, table.path,
                                          table.eta_ref_cgs);
@@ -87,6 +95,19 @@ int run(const parallel::MpiContext& mpi) {
     // A rank without gas still carries the run's composition layout.
     ph::enableGasComposition(state, ph::CompositionLayout::make(ph::compositionLayoutRequestFromConfig(config.physics)),
                              {});
+  }
+  if (refined && me == leaves - 1) {
+    // Only the last leaf splits: its cell IDs are the highest, so the new ones
+    // collide with no other rank's.
+    core::MemoryGovernor regrid_governor;
+    regrid_governor.setBaselineOwnedBytes(
+        core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state)));
+    cosmosim::amr::ProductionAmrHydroOptions options;
+    options.regrid_memory_governor = &regrid_governor;
+    const std::size_t coarse_cells = state.cells.size();
+    (void)cosmosim::amr::refineProductionPatchInSimulationState(
+        state, cosmosim::amr::patchDescriptorFromStateRow(state, 0U), options);
+    CHUI_REQUIRE(state.cells.size() > coarse_cells);
   }
   const core::UnitSystem units{};
   const wi::MhdDomainSpec domain{{0.0, 0.0, 0.0}, {static_cast<double>(leaves), 1.0, 1.0},
@@ -132,10 +153,10 @@ int run(const parallel::MpiContext& mpi) {
   const std::filesystem::path path = workspace.root() / "snap.hdf5";
 
   int failures = 0;
-  const auto check = [&](const std::string& label, const char* dataset, bool unit) {
+  const auto check = [&](const std::string& label, const char* dataset, bool unit, bool last_row = false) {
     io::writeScienceSnapshotHdf5(path, payload, policy);
     MPI_Barrier(MPI_COMM_WORLD);
-    if (me == 0 && dataset != nullptr) tamperDataset(path, dataset);
+    if (me == 0 && dataset != nullptr) tamperDataset(path, dataset, last_row);
     if (me == 0 && unit) tamperUnit(path);
     MPI_Barrier(MPI_COMM_WORLD);
     std::string message;
@@ -159,6 +180,10 @@ int run(const parallel::MpiContext& mpi) {
   check("face flux", "/MHD/FaceFlux/face_flux_y_comoving", false);
   check("face offset", "/MHD/FaceFlux/face_offset_x", false);
   check("unit attribute", nullptr, true);
+  if (refined) {
+    check("fine MagneticField", "/PartType0/MagneticField", false, true);
+    check("fine face flux", "/MHD/FaceFlux/face_flux_y_comoving", false, true);
+  }
   // Member files (the sharded layout): each rank verifies its own, under the
   // same function the runtime calls for them.
   io::SnapshotWritePayload member = payload;
@@ -170,7 +195,7 @@ int run(const parallel::MpiContext& mpi) {
   const std::filesystem::path member_path = workspace.root() / ("member." + std::to_string(me) + ".hdf5");
   const auto memberRejects = [&](const char* dataset) {
     io::writeScienceSnapshotHdf5(member_path, member);
-    if (dataset != nullptr && me < leaves) tamperDataset(member_path, dataset);
+    if (dataset != nullptr && me < leaves) tamperDataset(member_path, dataset, refined);
     try {
       io::verifyScienceSnapshotMagneticOutputHdf5(member_path, member);
     } catch (const std::exception&) {
@@ -230,7 +255,8 @@ int main(int argc, char** argv) {
 #if COSMOSIM_ENABLE_HDF5 && COSMOSIM_HDF5_PARALLEL
   try {
     const cosmosim::parallel::MpiContext mpi;
-    status = run(mpi);
+    status = run(mpi, false);
+    if (status == 0) status = run(mpi, true);
   } catch (const std::exception& error) {
     std::fprintf(stderr, "test_mhd_snapshot_readback_mpi: %s\n", error.what());
     MPI_Abort(MPI_COMM_WORLD, 1);
