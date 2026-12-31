@@ -812,8 +812,8 @@ void testCosmicRaySignalSpeeds() {
     MhdStageCounters counters{};
     workspace.boundary_fluxes.resize(geometry, gas.recordWidth());
     op.evaluateIdealStage(geometry, boundary, 1.0, 0.0, false, 1.0e-3, workspace, next, counters);
-    MhdStepOperator::applyBoundaryFaceFluxes(geometry, workspace.boundary_fluxes, 1.0, 1.0e-3, next,
-                                             [](std::size_t, std::size_t, std::size_t, std::size_t) { return 0.0; });
+    const cosmosim::mhd::MhdStageVelocity stage{&gas, &geometry, {}};
+    MhdStepOperator::applyBoundaryFaceFluxes(geometry, workspace.boundary_fluxes, 1.0, 1.0e-3, next, &stage);
     energy[run].assign(next.totalEnergy().begin(), next.totalEnergy().end());
   }
   double difference = 0.0;
