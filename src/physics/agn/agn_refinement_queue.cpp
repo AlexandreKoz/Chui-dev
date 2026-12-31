@@ -36,15 +36,19 @@ core::ModuleSidecarBlock buildAgnRefinementQueueBlock(std::span<const AgnRefinem
   return block;
 }
 
-std::vector<AgnRefinementRequest> loadAgnRefinementQueue(const core::SimulationState& state) {
-  std::vector<AgnRefinementRequest> out;
+std::span<const std::byte> agnRefinementQueuePayload(const core::SimulationState& state) {
   const core::ModuleSidecarBlock* block = state.sidecars.find(k_agn_refinement_queue_module);
-  if (block == nullptr) return out;
+  if (block == nullptr) return {};
   if (block->particle_indexed || block->schema_version != k_agn_refinement_queue_schema ||
       block->payload.size() % sizeof(AgnRefinementQueueRecord) != 0U) {
     throw std::runtime_error("chui_agn_refinement_queue_v1 has an incompatible schema/size (never reinterpreted)");
   }
-  return decodeAgnRefinementQueue(block->payload);
+  return block->payload;
+}
+
+std::vector<AgnRefinementRequest> loadAgnRefinementQueue(const core::SimulationState& state) {
+  const std::span<const std::byte> payload = agnRefinementQueuePayload(state);
+  return decodeAgnRefinementQueue(payload);
 }
 
 std::vector<AgnRefinementRequest> decodeAgnRefinementQueue(std::span<const std::byte> payload) {

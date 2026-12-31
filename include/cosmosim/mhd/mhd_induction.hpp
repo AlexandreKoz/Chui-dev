@@ -75,12 +75,19 @@ struct MhdPrimitivePatch {
   // cell, ghosts included; when absent the property model's single
   // mean_molecular_weight applies. Not part of load()/store().
   MhdDoubleArray inverse_mu_amu;
+  // OPTIONAL padded lane of the grey cosmic ray energy density (comoving
+  // volume). Empty unless enableCosmicRayLane(true). Not part of load()/store().
+  MhdDoubleArray cosmic_ray_energy;
 
   void resize(std::size_t patch_nx, std::size_t patch_ny, std::size_t patch_nz,
               std::size_t ghost_cells);
   // Pass 19: (de)allocate inverse_mu_amu to the current padded extent
   // (released to zero capacity when disabled). Call after resize().
   void enableParticleClosureLane(bool enabled);
+  void enableCosmicRayLane(bool enabled);
+  [[nodiscard]] bool hasCosmicRayLane() const noexcept {
+    return !cosmic_ray_energy.empty() && cosmic_ray_energy.size() == px * py * pz;
+  }
   [[nodiscard]] bool hasParticleClosureLane() const noexcept {
     return !inverse_mu_amu.empty() && inverse_mu_amu.size() == px * py * pz;
   }

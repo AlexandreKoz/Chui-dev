@@ -269,6 +269,8 @@ void testRefinementQueueRoundTrip() {
   const auto loaded = p::loadAgnRefinementQueue(s);
   CHUI_REQUIRE(loaded.size() == 1U && loaded[0].bh_id == 9U && loaded[0].interval_index == 3U);
   CHUI_REQUIRE(loaded[0].required_cell_width_stored == 0.02);
+  CHUI_REQUIRE(p::agnRefinementQueuePayload(s).size() == sizeof(p::AgnRefinementQueueRecord));
+  CHUI_REQUIRE(p::agnRefinementQueuePayload(c::SimulationState{}).empty());
   auto bytes = s.sidecars.find(p::k_agn_refinement_queue_module)->payload;
   const auto one = bytes;
   bytes.insert(bytes.end(), one.begin(), one.end());

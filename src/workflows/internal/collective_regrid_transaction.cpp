@@ -3,6 +3,9 @@
 
 #include "workflows/internal/collective_regrid_transaction.hpp"
 
+#include <string>
+#include <cstring>
+#include <array>
 #include <algorithm>
 #include <exception>
 #include <stdexcept>
@@ -15,16 +18,15 @@
 namespace cosmosim::workflows::internal {
 
 namespace {
-// Pass 17A1 / 18C1 (M16-06, R18-02): admitted non-registry heap work of ONE
-// controller callback (formatter scratch, the block's name and payload).
-// The production V02 controller formats into a fixed buffer, so its heap
-// work is bounded at compile time by k_v02_control_record_heap_bound_bytes
-// (static_assert below). A generic callback must honour the same contract;
-// its produced record is verified against it before any further use.
+// Pass 17A1 / 18C1 (M16-06, R18-02): admitted non-registry heap work of the
+// controller stage (the block's name and payload). The record is bounded by
+// CandidateRegridRecordStage's fixed buffer, which is a stack array.
 constexpr std::uint64_t k_controller_record_work_bound_bytes = 16U * 1024U;
-static_assert(core::k_v02_control_record_heap_bound_bytes + sizeof(core::ModuleSidecarBlock) <=
+static_assert(CandidateRegridRecordStage::k_capacity_bytes + sizeof(core::ModuleSidecarBlock) + 256U <=
                   k_controller_record_work_bound_bytes,
-              "the V02 controller record must fit the admitted controller work bound");
+              "the controller record must fit the admitted controller work bound");
+static_assert(core::k_v02_control_record_capacity_bytes <= CandidateRegridRecordStage::k_capacity_bytes,
+              "the V02 controller record must fit the controller stage buffer");
 }  // namespace
 
 void RegridPreImage::capture(const core::SimulationState& state, core::MemoryGovernor* governor) {
@@ -261,7 +263,7 @@ void runCandidateRegridTransaction(
     core::SimulationState& state, const parallel::MpiContext& mpi,
     core::MemoryGovernor* governor, bool topology_work,
     std::span<const CandidateRegridStage> stages,
-    const CandidateRegridStage& controller, std::string_view controller_name) {
+    const CandidateRegridRecordStage& controller, std::string_view controller_name) {
   // Declaration order is the lifetime proof (destroyed in reverse): every
   // lease outlives the storage it admits, and the publication token (which
   // owns the controller lease once prepared) outlives the candidate and the
@@ -339,44 +341,35 @@ void runCandidateRegridTransaction(
         // Pass 18C1 (R18-02): every controller-stage byte is admitted BEFORE
         // it is allocated, and the live registry is never grown before the
         // final vote:
-        //  * the lease covers record work + the candidate registry's
-        //    insertion bound + the live registry's insertion bound;
-        //  * the callback runs under an enforced StructuralGrowthLimit for
-        //    the candidate registry (bucket, node and key allocations are
-        //    refused before operator new once the bound is reached);
-        //  * the produced block is MOVED out of the private candidate (no
-        //    second payload copy);
+        //  * the lease covers the record's name and payload and the live
+        //    registry's insertion bound;
+        //  * the controller only writes into a fixed stack buffer, so it has
+        //    no storage of its own to admit;
         //  * prepare(block, admitted) builds a PRIVATE replacement table
-        //    under the same kind of enforced limit; the live table changes
-        //    only in the noexcept publish() after global acceptance.
-        // A rejection anywhere therefore discards private storage only (the
-        // prepared block and candidate die before the lease is released) and
+        //    under an enforced limit; the live table changes only in the
+        //    noexcept publish() after global acceptance.
+        // A rejection anywhere therefore discards private storage only and
         // the live registry keeps its exact pre-transaction bytes.
-        const std::uint64_t candidate_insertion_bound =
-            candidate->sidecars.insertionStructuralBoundBytes(controller_name);
         const std::uint64_t live_insertion_bound =
             state.sidecars.insertionStructuralBoundBytes(controller_name);
         const std::uint64_t envelope = core::checkedMemoryBytesAdd(
-            core::checkedMemoryBytesAdd(k_controller_record_work_bound_bytes, candidate_insertion_bound,
-                                        "regrid controller envelope"),
-            live_insertion_bound, "regrid controller envelope");
+            k_controller_record_work_bound_bytes, live_insertion_bound, "regrid controller envelope");
         if (governor != nullptr) {
           controller_lease = governor->reserve(core::MemoryClass::kPhaseResident,
               envelope, "hydro.amr_regrid.controller_candidate");
           controller_lease.commit();
         }
-        {
-          core::ModuleSidecarRegistry::StructuralGrowthLimit limit(candidate_insertion_bound);
-          controller(*candidate);
-        }
+        std::array<char, CandidateRegridRecordStage::k_capacity_bytes> text{};
+        const std::size_t length = controller(std::span<char>(text));
         parallel::internal::injectMpiTestFault(mpi, "regrid_controller_record");
-        std::optional<core::ModuleSidecarBlock> record = candidate->sidecars.take(controller_name);
-        if (!record.has_value()) throw std::logic_error("regrid controller produced no candidate block");
-        // Generic callback contract (the production V02 record is bounded at
-        // compile time, see the static_assert above).
-        if (core::moduleSidecarBlockOwnedBytes(*record) > k_controller_record_work_bound_bytes) {
+        if (length > text.size()) {
           throw core::MemoryAdmissionError("regrid controller record exceeds its admitted work envelope");
         }
+        std::optional<core::ModuleSidecarBlock> record(std::in_place);
+        record->module_name = std::string(controller_name);
+        record->schema_version = controller.schemaVersion();
+        record->payload.resize(length);
+        std::memcpy(record->payload.data(), text.data(), length);
         if (state.sidecars.structuralAdmissionBytes(*record) > live_insertion_bound) {
           throw core::MemoryAdmissionError(
               "regrid controller record needs registry structure beyond its admitted bound");

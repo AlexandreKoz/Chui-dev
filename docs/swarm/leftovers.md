@@ -49,9 +49,8 @@ placement.
 | At AMR reflux the neighbour test sees only the coarse cell's own patch; needs a new exchange between ranks. Moved here by the owner on 29 December | #215 | A23 |
 | C II and O I losses of the metal-ion ladder data get no CMB term; checked by #251: element tables already include the CMB, and the ladder term matters only at high redshift | #238, #251 | Lead |
 | The thermochemistry ledger's transported photoionization counts use end-of-substep states; #251 did not change them | #251 | A7 |
-| On a resume or restart override with gas off the grid the root patch attempt sorts about 40 B per cell unreserved; active views and CFL metadata unconfirmed; the state handover check fails only in tests | #267 | A24 |
-| The restart writer reserves nothing | #259 | Closing lane |
-| The loaded checkpoint and the copied state are not admitted until startup ends; the multi-rank `chui --resume` command line is not run end to end | #264 | Closing lane |
+| Restart reads with pending flux registers or temporal history, and on several ranks, are not measured; the state kept during a resume startup is reserved after the read; active views and CFL metadata unconfirmed; the state handover check fails only in tests; per-step reservation not measured with several levels, MHD or star formation | #267, #286, #292 | A24 |
+| The multi-rank `chui --resume` command line is not run end to end for every row | #264 | Closing lane |
 | The startup layout sort scratch (8 B and one bit per cell) is not admitted | #268 | Closing lane |
 | The caller's deferred and outbound flux register lists are not admitted | #269 | Closing lane |
 | The magnetic runtime's own composition face records are not admitted | #270 | Closing lane |
@@ -59,19 +58,25 @@ placement.
 | No registered multi-rank black hole or AGN run from a parameter file | #271 | Closing lane |
 | Snapshot readback does not load the species sidecar; forest, HI and lightcone products are not run through the lifecycle; other ray memory is not admitted | #273, #276 | Closing lane |
 | Lifecycle harness: regrid conservation omits magnetic and radiation fields, readback omits HDF5 attributes, no MHD or radiation deck tried, no example of the `phase:rank` refusal (composition is compared since #274) | #261 | Closing lane (placed here by the register) |
-| No committed AMR or recursive run or output readback of the chemistry evidence rule; sidecar keys undocumented in `restart_checkpointing.md` | #254 | A25 |
-| The chemistry evidence sample hash repeats the same cells for about ten steps | #254 | A25 |
+| No test refuses the adaptive chemistry row's own memory reservations; its fixed-size objects are not reserved | #293 | No order (A25 is merged) |
+| No test fails if the operator applies the C+ electron rule under a carbon ladder | #293 review | No order (A25 is merged) |
+| The chemistry solver step control amplifies round-off in very hot dense gas, giving rank differences up to 0.3% | #293 | No order; lead |
 | No registered test compares a command-line resume with an uninterrupted run | #264 review | Closing lane |
 | Black hole exchange leases add up across rounds and account far more than is live | #271 review | Closing lane |
 | Ray segment admission charges once per ray while up to three lists can be held (found by reading) | #273 review | Closing lane |
 | `BAR-H01`: CTU is a simplified two-solve transport; the HLLE fallback is not exercised by the lifecycle cases | #275 | Closing lane |
-| `BAR-H01`: at `amr_max_level = 2`, 1 and 2 rank runs differ by about 4e-8 | #280 review | Closing lane |
+| `BAR-H01`: a parameter-file run at `amr_max_level = 2` differs between 1 and 2 ranks; a one-digit velocity change on one rank gives a change of the same size | #287, #288 | Closing lane |
 | Refined-grid snapshot readback runs on one rank and not from a parameter file; ranks, retry, resume and face flux off not shown on a refined grid | #283 | Closing lane |
-| AGN recipient lists, transaction batch, engine and sidecar lists, variable-size exchanges and rank boxes are not admitted | #284 | Closing lane |
-| `integration_mhd_composition_tiled_multi_patch` exceeds its 120 s limit (183 s without it). Choice | full run at `4af7ced5` | No order (B9 is merged); question with the owner |
+| AGN recipient lists and transaction batch, the black hole record store copy, friction and merger exchanges, round replies, sidecar blocks and rank boxes are not admitted | #284, #289 | Closing lane |
+| No test shows the bridge's governor reaches the black hole engine; its refusal is tested on one rank | #289 | Closing lane |
+| AGN output is one total per evaluation, not per-source history; the report keeps the last 4096 events; the flagged ID list and the queue block are not reserved | #294 | Closing lane |
+| `report.budgets`, the friction sample arrays of the kick and sample stages, and the velocity and mass overlays are not reserved | #289 review | Closing lane |
+| Patch load and store, `packPrimitive` and prolongation drop `cr_gamma_pressure_comoving`, so filling it is not enough | #285 review | D3 |
+| The adaptive chemistry lifecycle runs only in `isolated_galaxy` mode and never derefines | #296 review | No order (A25 is merged) |
+| `integration_mhd_composition_tiled_boundary_wall` runs close to its 120 s limit (97 to 117 s, and it timed out once on the #291 review). Choice | #291 review | No order (B9 is merged) |
 | Grey cosmic rays: MHD coupling and pressure, state, AMR, ranks, injection, losses, restart number 29 and output; runs still refused | #278 | D3 |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
-| `diffuseRkl2`: a rank already at its explicit step throws when another rank refuses, so the other can hang; negative energy on entry is refused, so round-off would stop a run (found by reading; #285 is open) | #278 review | D3 |
+| `diffuseRkl2` refuses negative energy on entry, so round-off from advection or streaming would stop a run | #278 review, #285 | D3 |
 | A NaN magnetic field and a negative time step are accepted by the cosmic-ray diffusion (older than #278) | #278 review | D3 |
 | Shadow replay of mixed ISM ghosts keeps the step-start pressure | #188 | A7 |
 | Composition transport still gets one child ID for a mixed ISM ghost | #188 | A7 (placed here by the register) |
