@@ -386,6 +386,10 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A27 | RUN 1 (`orders/a27.md`) | A | A26; what the trial run lists |
 | A28 | RUN 2 (`orders/a28.md`) | A | A27; what the paper study lists |
 | B13 | MHD with the effective multiphase ISM (`orders/b13.md`) | B | B10, A13 |
+| A29 | RUN 0: refined gas cell IDs depend on the rank count (`orders/a29.md`); proposed, not issued | A | None |
+| A30 | RUN 1: a retried step stops on a stale memory baseline (`orders/a30.md`); proposed, not issued | A | None |
+| B14 | RUN 1: MHD in cold supersonic gas (`orders/b14.md`); proposed, not issued | B | B12; an owner choice on MHD dual energy |
+| B15 | RUN 1: MHD memory per cell on 4 ranks (`orders/b15.md`); proposed, not issued | B | None |
 | P-04 | Bound subhalos, catalogue and merger links (`orders/p04.md`, added by its own branch `swarm/p04`); runs beside RUN 0 | A | None; issued 31 December |
 | P-04b | History-based bound tracing, HBT+ (`orders/p04b.md`); later than P-04 | A | P-04 |
 | A23 | Retry, restart and rank follow-up: what A15 leaves open (`orders/a23.md`) | A | A15; after 3 January |
