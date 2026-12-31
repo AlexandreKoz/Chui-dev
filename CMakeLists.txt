@@ -4203,15 +4203,24 @@ foreach(_cosmosim_host_target IN LISTS _cosmosim_host_targets)
 endforeach()
 
 # Only presets that ask for it change: every test is then scheduled by its
-# PROCESSORS count. The configure-presets test stays alone, because it came within
-# 82 % of its limit when it shared the CPUs.
+# PROCESSORS count. Two tests stay alone: configure_presets came within 82 % of
+# its limit when it shared the CPUs, and source_package_completeness copies the
+# whole source tree while other tests may write into it.
 if(COSMOSIM_PARALLEL_CTEST)
   get_property(cosmosim_parallel_tests DIRECTORY PROPERTY TESTS)
   foreach(cosmosim_parallel_test IN LISTS cosmosim_parallel_tests)
     set_tests_properties(${cosmosim_parallel_test} PROPERTIES RUN_SERIAL FALSE)
   endforeach()
-  if(TEST integration_configure_presets)
-    set_tests_properties(integration_configure_presets PROPERTIES RUN_SERIAL TRUE)
+  foreach(cosmosim_parallel_test IN ITEMS integration_configure_presets
+      integration_source_package_completeness)
+    if(TEST ${cosmosim_parallel_test})
+      set_tests_properties(${cosmosim_parallel_test} PROPERTIES RUN_SERIAL TRUE)
+    endif()
+  endforeach()
+  # The install step reads headers that the dependency check's reconfigure rewrites.
+  if(TEST integration_installed_package_consumer)
+    set_tests_properties(integration_installed_package_consumer
+      PROPERTIES RESOURCE_LOCK cosmosim_build_tree_configure)
   endif()
 endif()
 
