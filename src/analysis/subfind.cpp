@@ -300,11 +300,11 @@ SubfindResult findSubhalos(std::span<const SubfindMember> members, const Subfind
   if (has_main) subs.insert(subs.begin(), std::move(main));
 
   // The parent is the smallest surviving candidate that holds this one.
-  std::vector<std::vector<std::uint8_t>> holds(subs.size());
+  std::vector<std::vector<std::uint32_t>> holds(subs.size());
   for (std::size_t s = 0; s < subs.size(); ++s) {
     if (subs[s].candidate == none) continue;
-    holds[s].assign(sorted.size(), 0U);
-    for (const std::uint32_t row : candidates[subs[s].candidate]) holds[s][row] = 1U;
+    holds[s] = candidates[subs[s].candidate];
+    std::sort(holds[s].begin(), holds[s].end());
   }
   result.subhalos.resize(subs.size());
   for (std::size_t s = 0; s < subs.size(); ++s) {
@@ -316,7 +316,7 @@ SubfindResult findSubhalos(std::span<const SubfindMember> members, const Subfind
       for (std::size_t other = 0; other < subs.size(); ++other) {
         if (other == s || subs[other].candidate == none) continue;
         const std::size_t other_size = candidates[subs[other].candidate].size();
-        if (other_size > mine.size() && other_size < parent_size && holds[other][mine.front()] != 0U) {
+        if (other_size > mine.size() && other_size < parent_size && std::binary_search(holds[other].begin(), holds[other].end(), mine.front())) {
           parent = other;
           parent_size = other_size;
         }

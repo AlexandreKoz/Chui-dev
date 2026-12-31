@@ -3,6 +3,7 @@
 //
 // The fault modes break one stage on purpose and must fail; they are registered
 // as tests that expect that failure.
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -32,6 +33,10 @@ constexpr const char* k_name = "lifecycle_amr_gas_three_level";
 // under recursive AMR stepping. Half the gas is warm and stays reduced, the
 // cold half is promoted.
 constexpr const char* k_name = "lifecycle_amr_gas_adaptive";
+#elif defined(CHUI_LIFECYCLE_HALO)
+// P-04: the same case, linking length 1.0 so the dark matter lattice is one group and every snapshot gets
+// a halo and subhalo catalogue with dark matter and AMR gas cells as members.
+constexpr const char* k_name = "lifecycle_halo_catalogue";
 #elif defined(CHUI_LIFECYCLE_SPECIES)
 // The same case with tracked species, so a gas composition goes through every
 // stage.
@@ -177,6 +182,70 @@ void requireAdaptiveEvidence(const lc::StageView& view) {
     reduced = reduced || value == 1.0;
   }
   CHUI_REQUIRE(detailed && reduced);
+}
+#endif
+
+#ifdef CHUI_LIFECYCLE_HALO
+// Every snapshot has a catalogue: one group holding all 64 dark matter
+// particles and at least one bound subhalo with dark matter and gas. For one
+// step, every run, rank count, retried and resumed, writes the same members.
+void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path& work) {
+  if (view.rank != 0 || view.snapshot == nullptr) return;
+  const std::uint64_t step = view.checkpoint.integrator_state.step_index;
+  // Rank 0's run directory; the catalogue sits in the directory all ranks share.
+  const std::filesystem::path path = view.output_directory.parent_path() / k_name / "analysis" /
+      ("halo_catalog_step_" + std::to_string(step) + ".json");
+  std::ifstream input(path);
+  CHUI_REQUIRE(input.good());
+  const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  CHUI_REQUIRE(text.find("\"format\":\"cosmosim_halo_catalog_v3\"") != std::string::npos);
+  CHUI_REQUIRE(text.find("\"dark_matter_count\":64,") != std::string::npos);
+  CHUI_REQUIRE(text.find("\"depth\":0,") != std::string::npos);
+  bool dark_member = false;
+  bool gas_member = false;
+  for (std::size_t at = text.find("\"member_species\":["); at != std::string::npos;
+       at = text.find("\"member_species\":[", at + 1U)) {
+    const std::string listed = text.substr(at + 18U, text.find(']', at + 18U) - at - 18U);
+    dark_member = dark_member || listed.find('0') != std::string::npos;
+    gas_member = gas_member || listed.find('1') != std::string::npos;
+  }
+  CHUI_REQUIRE(dark_member && gas_member);
+  // The size of every subhalo and its dark matter members. Which of two
+  // mirror-symmetric gas cells of this lattice goes to which subhalo depends on
+  // round-off that differs between rank counts; exact membership across ranks is
+  // checked on made-up halos in test_halo_catalogue_mpi.cpp.
+  const auto listOf = [&text](std::size_t at, std::size_t key) {
+    std::vector<std::uint64_t> values;
+    std::istringstream stream(text.substr(at + key, text.find(']', at + key) - at - key));
+    for (std::string token; std::getline(stream, token, ',');) values.push_back(std::stoull(token));
+    return values;
+  };
+  std::string members;
+  std::size_t ids_at = text.find("\"member_ids\":[");
+  for (std::size_t at = text.find("\"member_species\":["); at != std::string::npos;
+       at = text.find("\"member_species\":[", at + 1U), ids_at = text.find("\"member_ids\":[", ids_at + 1U)) {
+    const std::vector<std::uint64_t> species_of = listOf(at, 18U);
+    const std::vector<std::uint64_t> ids = listOf(ids_at, 14U);
+    CHUI_REQUIRE(species_of.size() == ids.size());
+    std::vector<std::uint64_t> dark;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      if (species_of[i] == 0U) dark.push_back(ids[i]);
+    }
+    std::sort(dark.begin(), dark.end());
+    members += std::to_string(ids.size()) + ':';
+    for (const std::uint64_t id : dark) members += ' ' + std::to_string(id);
+    members += '\n';
+  }
+  const bool refined = view.label.rfind("regrid", 0) == 0;
+  if (refined) return;  // those runs use another step length or mesh
+  const std::filesystem::path reference = work / ("catalogue_members_step_" + std::to_string(step) + ".txt");
+  if (std::filesystem::exists(reference)) {
+    std::ifstream stored(reference);
+    const std::string expected((std::istreambuf_iterator<char>(stored)), std::istreambuf_iterator<char>());
+    CHUI_REQUIRE(expected == members);
+  } else {
+    std::ofstream(reference) << members;
+  }
 }
 #endif
 
@@ -331,7 +400,18 @@ int main(int argc, char** argv) {
                                 .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"}},
                                 .message = "memory reservation rejected"});
   double initial_mass = 0.0;
-  test_case.check = [&initial_mass](const lc::StageView& view) {
+#ifdef CHUI_LIFECYCLE_HALO
+  for (const auto& [key, value] : {std::pair{"enable_halo_workflow", "true"},
+                                   std::pair{"halo_fof_min_group_size", "32"},
+                                   std::pair{"halo_fof_linking_length_factor", "1.0"}}) {
+    test_case.overrides.push_back({"analysis", key, value});
+  }
+  const std::filesystem::path work = argv[1];
+#endif
+  test_case.check = [&](const lc::StageView& view) {
+#ifdef CHUI_LIFECYCLE_HALO
+    requireHaloCatalogue(view, work);
+#endif
     const double mass = gasMass(view.global);
     if (view.label == "direct") initial_mass = mass;
     CHUI_REQUIRE(std::abs(mass - initial_mass) <= 1.0e-6 * initial_mass);

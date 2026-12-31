@@ -786,19 +786,15 @@ DistributedHaloCatalogResult FofHaloFinder::buildDistributedCatalogFromView(
   return result;
 }
 
+// This v2 plan lists the halos only. Links between snapshots need particle IDs
+// and are made by the v3 catalogue (linkToPrevious); none is made from list order.
 MergerTreePlan MergerTreePlanner::buildPlan(const HaloCatalog& current, const HaloCatalog* previous) const {
+  (void)previous;
   MergerTreePlan tree_plan;
   tree_plan.schema_version = HaloCatalogSchema::schemaVersion();
   tree_plan.run_name = current.run_name;
   tree_plan.normalized_config_hash = current.normalized_config_hash;
   tree_plan.nodes.reserve(current.halos.size());
-
-  std::unordered_map<std::uint64_t, std::uint64_t> prev_halo_to_node_id;
-  if (previous != nullptr) {
-    for (std::size_t i = 0; i < previous->halos.size(); ++i) {
-      prev_halo_to_node_id.emplace(previous->halos[i].halo_id, (previous->halos[i].snapshot_step_index << 32U) | (i + 1U));
-    }
-  }
 
   for (std::size_t i = 0; i < current.halos.size(); ++i) {
     const auto& halo = current.halos[i];
@@ -807,14 +803,6 @@ MergerTreePlan MergerTreePlanner::buildPlan(const HaloCatalog& current, const Ha
     node.halo_id = halo.halo_id;
     node.snapshot_step_index = halo.snapshot_step_index;
     node.snapshot_scale_factor = halo.snapshot_scale_factor;
-
-    if (previous != nullptr) {
-      const auto it = prev_halo_to_node_id.find(halo.halo_id - (1ULL << 32U));
-      if (it != prev_halo_to_node_id.end()) {
-        node.descendant_tree_node_id = it->second;
-        node.has_descendant = true;
-      }
-    }
 
     tree_plan.nodes.push_back(node);
   }

@@ -681,6 +681,7 @@ add_library(cosmosim_io STATIC
   src/io/mhd_restart_state.cpp)
 add_library(cosmosim_analysis STATIC
   src/analysis/diagnostics.cpp
+  src/analysis/halo_catalogue.cpp
   src/analysis/halo_workflow.cpp
   src/analysis/subfind.cpp
   src/analysis/subhalo_matching.cpp
@@ -795,6 +796,7 @@ add_library(cosmosim_neutrinos STATIC
 add_library(cosmosim_workflows STATIC
   src/workflows/analysis_runtime.cpp
   src/workflows/gravity_runtime.cpp
+  src/workflows/halo_catalogue_output.cpp
   src/workflows/hydro_amr_runtime.cpp
   src/workflows/amr_migration_payload.cpp
   src/workflows/initial_condition_runtime.cpp
@@ -2218,6 +2220,22 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_lifecycle_observables_maps_ranks PROPERTIES
         LABELS "integration;mpi" TIMEOUT 600 FIXTURES_REQUIRED lifecycle_observables_runs)
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
+      add_executable(test_integration_halo_catalogue_mpi tests/integration/test_halo_catalogue_mpi.cpp)
+      target_include_directories(test_integration_halo_catalogue_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
+      target_link_libraries(test_integration_halo_catalogue_mpi PRIVATE cosmosim_all)
+      foreach(chui_halo_np IN ITEMS 1 2 4)
+        set(chui_halo_test integration_halo_catalogue_mpi_np${chui_halo_np})
+        add_test(NAME ${chui_halo_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_halo_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_halo_catalogue_mpi> ${MPIEXEC_POSTFLAGS}
+                  ${CMAKE_CURRENT_BINARY_DIR}/halo_catalogue_mpi)
+        set_tests_properties(${chui_halo_test} PROPERTIES LABELS "integration;mpi" RUN_SERIAL TRUE TIMEOUT 600)
+      endforeach()
+      set_tests_properties(integration_halo_catalogue_mpi_np1 PROPERTIES FIXTURES_SETUP halo_catalogue_reference)
+      set_tests_properties(integration_halo_catalogue_mpi_np2 integration_halo_catalogue_mpi_np4 PROPERTIES
+        FIXTURES_REQUIRED halo_catalogue_reference)
+      chui_add_lifecycle_test(lifecycle_halo_catalogue tests/integration/test_lifecycle_amr_gas.cpp)
+      target_compile_definitions(test_integration_lifecycle_halo_catalogue PRIVATE CHUI_LIFECYCLE_HALO)
       chui_add_lifecycle_test(lifecycle_amr_gas_adaptive tests/integration/test_lifecycle_amr_gas.cpp)
       target_compile_definitions(test_integration_lifecycle_amr_gas_adaptive PRIVATE CHUI_LIFECYCLE_ADAPTIVE)
       if(Python3_Interpreter_FOUND)
