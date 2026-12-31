@@ -105,6 +105,8 @@ owner. Measuring uses a throwaway diagnostic that is not committed.
 
 ## Gate result, 31 December
 
+**Not passed:** the predicted speed-up is 1.0x, below the owner's 2x.
+
 RUN 0 inputs (64^3 gas and dark matter, 10 Mpc/h, z = 24), `swarm/integration` at `3b83b35e`,
 `mpi-hdf5-fftw-checked`, 1 rank and thread, four global steps, per-element limits dumped by an uncommitted diagnostic.
 
@@ -112,14 +114,21 @@ RUN 0 inputs (64^3 gas and dark matter, 10 Mpc/h, z = 24), `swarm/integration` a
   gravity 6.9e-7, expansion 2.1e-6, hydro CFL 2.9e-5.
 - **Refinement:** the first regrid (step 4) refined every cell, 262,144 to 2,097,152, and the step took 1,073 s against
   147 s. Estimate, not measured: the Jeans length at 12 K is about 25 kpc comoving, so four cells per Jeans length
-  needs cells near 6 kpc against 231 kpc at the root. Mandatory refinement bypasses the operation budget.
+  needs cells near 6 kpc against 231 kpc at the root. Mandatory refinement bypasses the operation budget. Measured
+  afterwards: the Jeans rule triggers all 262,144 root cells (0.06 to 0.18 cells per Jeans length against 4 asked),
+  the jump indicator 9,061.
 - **Cells by step size at step 4** (multiples of the smallest): 1x 0.02%, 2x 0.2%, 4x 2.0%, 8x 73.5%, 16x 24.2%,
   32x and more 0.09%. Particles: 4x 0.04%, 8x 71%, 16x and more 29%.
 - **Predicted speed-up: 1.0x.** All gas sits on one level, so it takes the smallest cell's step, and particles cannot
-  take a longer step than the coarse one. Individual cell bins would give at most about 4x fewer cell updates.
+  take a longer step than the coarse one. Individual cell bins would give at most about 4x fewer cell updates: the
+  shares alone would allow about 9x, but the expansion limit (2.1e-6) caps the coarse step at 6.6x the smallest one.
 - **A cause outside A12:** the gas cell gravity limit uses the 3 kpc particle softening for cells 115 kpc wide. With
   the cell width in that limit, and accelerations unchanged, the particle limit would set the step at 1.5e-6, 4.6x
-  longer. Not changed; it is a physics choice.
+  longer.
+
+**Owner's choice after the gate:** soften gas by cell size, AREPO's way. With `gravity_softening_gas_cell_factor = 2.5`
+(floor 3 kpc, cap 0.20 r_s) the measured step before refinement is 2.1e-6, 6.6x longer and set by the expansion
+limit; wall time per step goes from 147 s to 175 s (2 steps).
 
 Only z = 24 was measured. Later collapse gives more levels and could change the answer.
 
