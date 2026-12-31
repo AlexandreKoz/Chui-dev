@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""MHD-C20-02: `chui run DECK --resume PATH` for magnetized gas composition.
+"""`chui run DECK --resume PATH` against a run that never stopped.
 
-The integration test binary writes the deck, a two-step run that never stopped
+The integration test binary (called with the trailing arguments, `{root}` being
+the work directory) writes the deck, a two-step run that never stopped
 and a one-step checkpoint. The command then takes the second step from that
 checkpoint, and every dataset of its step-2 checkpoint must equal the straight
 run's, on every rank.
@@ -42,15 +43,16 @@ def main() -> int:
         print(f"skipped: {import_error}")
         return 77
     chui, harness, writer, mpiexec, ranks = sys.argv[1:6]
+    writer_args = sys.argv[6:]
     ranks = int(ranks)
-    with tempfile.TemporaryDirectory(prefix="chui_mhd_resume_") as temp:
+    with tempfile.TemporaryDirectory(prefix="chui_command_resume_") as temp:
         root = Path(temp)
 
         def run(command: list) -> None:
             done = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
             require(done.returncode == 0, f"{command} failed:\n" + done.stdout[-4000:] + done.stderr[-4000:])
 
-        run([mpiexec, "-n", str(ranks), writer, "hybrid", str(root), str(root)])
+        run([mpiexec, "-n", str(ranks), writer, *(arg.replace("{root}", str(root)) for arg in writer_args)])
         suffix = "hdf5" if ranks == 1 else "complete"
         checkpoints = sorted((root / "opening").rglob(f"restart_001.{suffix}"))
         require(len(checkpoints) == 1, f"expected one step-1 checkpoint, got {checkpoints}")

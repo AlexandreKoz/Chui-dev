@@ -383,15 +383,16 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
 // face between them and a kernel that reaches both. Both are refined, the
 // result matches the one-rank run and a resume from disk matches the run that
 // never stopped. The one-rank run writes the reference the others compare.
-void testAgnSplitGasRefinedSupport(int rank, int size) {
+void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::path& export_dir = {}) {
   constexpr double L = 0.001;
   const std::string text =
       "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
       "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
       "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
       "[cosmology]\nbox_size_x = 0.002\nbox_size_y = 0.001\nbox_size_z = 0.001\n\n"
-      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.000000003\nmax_global_steps = 3\n"
-      "hierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
+      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.000000003\nmax_global_steps = " +
+      std::string(export_dir.empty() ? "3" : "2") +
+      "\nhierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
       "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
       "gravity_softening = 0.00001 kpc\namr_regrid_mode = automatic\namr_max_level = 1\n"
       "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e30\n\n[physics]\n"
@@ -465,6 +466,19 @@ void testAgnSplitGasRefinedSupport(int rank, int size) {
     state.sidecars.upsert(store.buildBlock(state));
   }
 
+  if (!export_dir.empty()) {
+    // The deck, a two-step run and a one-step checkpoint for the `chui --resume`
+    // test, at the deck's own time step.
+    if (rank == 0) std::ofstream(export_dir / "deck.param.txt") << text;
+    MPI_Barrier(MPI_COMM_WORLD);
+    const cosmosim::workflows::ReferenceWorkflowRunner exported(
+        core::loadFrozenConfigFromFile(export_dir / "deck.param.txt", {}));
+    for (const auto& [directory, count] : {std::pair{"straight", 2U}, std::pair{"opening", 1U}}) {
+      static_cast<void>(exported.run(export_dir / directory, cosmosim::workflows::ReferenceWorkflowOptions{
+          .write_outputs = true, .initial_state_override = &state, .max_steps_override = count}));
+    }
+    return;
+  }
   cosmosim::workflows::ReferenceWorkflowRunner runner(core::loadFrozenConfigFromString(text, "agn_split_mpi"));
   const std::string root = "integration_outputs/agn_split_mpi_np" + std::to_string(size);
   if (rank == 0) std::filesystem::remove_all(root);
@@ -1032,8 +1046,9 @@ int main(int argc, char** argv) {
     const par::MpiContext mpi;
     const int rank = mpi.worldRank();
     const int size = std::max(1, mpi.worldSize());
-    if (argc > 1 && std::string_view(argv[1]) == "agn_split") {
-      testAgnSplitGasRefinedSupport(rank, size);
+    const std::string_view mode = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
+    if (mode == "agn_split" || mode == "agn_split_export") {
+      testAgnSplitGasRefinedSupport(rank, size, mode == "agn_split_export" && argc > 2 ? argv[2] : "");
 #if COSMOSIM_ENABLE_MPI
       MPI_Finalize();
 #endif

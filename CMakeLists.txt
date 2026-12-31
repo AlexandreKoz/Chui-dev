@@ -1248,6 +1248,19 @@ if(COSMOSIM_ENABLE_TESTS)
         set_tests_properties(${chui_split_test} PROPERTIES FIXTURES_REQUIRED agn_split_reference)
       endif()
     endforeach()
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      foreach(chui_split_np IN ITEMS 1 2 4)
+        set(chui_split_test integration_agn_split_command_resume_mpi_np${chui_split_np})
+        add_test(NAME ${chui_split_test}
+          COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_command_resume.py
+            ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness>
+            $<TARGET_FILE:test_integration_rt_distributed_halo_mpi> ${MPIEXEC_EXECUTABLE} ${chui_split_np}
+            agn_split_export {root})
+        set_tests_properties(${chui_split_test} PROPERTIES
+          LABELS "extended_physics;mpi;distributed;integration;restart" TIMEOUT 600 SKIP_RETURN_CODE 77)
+      endforeach()
+    endif()
     # C5: joint ionization solve through production paths on 1, 2 and 4 ranks.
     add_executable(test_integration_rt_dense_front_mpi tests/integration/test_rt_dense_front_mpi.cpp)
     target_link_libraries(test_integration_rt_dense_front_mpi PRIVATE cosmosim_all)
@@ -2250,9 +2263,10 @@ if(COSMOSIM_ENABLE_TESTS)
       foreach(chui_b3_resume_np IN ITEMS 1 2 4)
         set(chui_b3_resume_test integration_mhd_composition_command_resume_mpi_np${chui_b3_resume_np})
         add_test(NAME ${chui_b3_resume_test}
-          COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_mhd_composition_command_resume.py
+          COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_command_resume.py
             ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness>
-            $<TARGET_FILE:test_integration_mhd_composition_chemistry_mpi> ${MPIEXEC_EXECUTABLE} ${chui_b3_resume_np})
+            $<TARGET_FILE:test_integration_mhd_composition_chemistry_mpi> ${MPIEXEC_EXECUTABLE} ${chui_b3_resume_np}
+            hybrid {root} {root})
         set_tests_properties(${chui_b3_resume_test} PROPERTIES
           LABELS "integration;mhd;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800 SKIP_RETURN_CODE 77)
       endforeach()
