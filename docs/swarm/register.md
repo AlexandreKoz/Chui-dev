@@ -48,7 +48,7 @@ Conditions lacking, over the 178 requirements of the four campaigns, `P-04` (bou
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 2 | 2 | 7 | 73 | 96 |
+| 0 | 2 | 2 | 6 | 74 | 96 |
 
 ## Order delivery
 
@@ -155,7 +155,7 @@ merged pull request worked on are in the next table.
 | `MHD-MP02` | met | part: open, wall and two-leaf 16^3 non-ideal cases now tested (#279); the whole-row lifecycle is not judged | met: its own buffers | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208, #279 | no | 3 |
 | `MHD-MP03` | met | label overflow and long regrid run untested | counted labels only | part | part | `integration_global_step_gas_retry_mhd_mpi_np4` | #213 | no | 4 |
 | `MHD-MP05` | met | not measured beyond the tiled cases | met: its own buffers | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no | 3 |
-| `RBA-K02` | met | fresh radiation state moved before the vote | met: its own buffers | part | part | `unit_source_transaction` | #175, #181, #214 | no | 3 |
+| `RBA-K02` | met | fresh radiation state moved before the vote | part: the AGN and black hole transaction batch is not admitted | part | part | `unit_source_transaction` | #175, #181, #214 | no | 4 |
 | `RBA-K04` | met | no checkpoint round trip of a populated vector-disk block | not shown | part | part | `integration_bh_engine_interval` | #174 | no | 4 |
 | `RBA-K05` | met | retry injection shown; HDF5 restart shown only by the test route, not through `chui`; output and AMR not shown | distributed halo finder under a small limit untested | pending | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220, #303 | no | 4 |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no | 4 |
