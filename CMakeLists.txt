@@ -2231,6 +2231,17 @@ if(COSMOSIM_ENABLE_TESTS)
       tests/integration/test_mhd_composition_chemistry_mpi.cpp)
     target_include_directories(test_integration_mhd_composition_chemistry_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(test_integration_mhd_composition_chemistry_mpi PRIVATE cosmosim_all)
+    if(Python3_Interpreter_FOUND)
+      foreach(chui_b3_resume_np IN ITEMS 1 2 4)
+        set(chui_b3_resume_test integration_mhd_composition_command_resume_mpi_np${chui_b3_resume_np})
+        add_test(NAME ${chui_b3_resume_test}
+          COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_mhd_composition_command_resume.py
+            ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness>
+            $<TARGET_FILE:test_integration_mhd_composition_chemistry_mpi> ${MPIEXEC_EXECUTABLE} ${chui_b3_resume_np})
+        set_tests_properties(${chui_b3_resume_test} PROPERTIES
+          LABELS "integration;mhd;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800 SKIP_RETURN_CODE 77)
+      endforeach()
+    endif()
     foreach(chui_b3_case IN ITEMS hybrid detailed adaptive equilibrium lifecycle derefine derefine_restart derefine_retry derefine_hydro dust ladder feedback zfast)
       foreach(chui_b3_np IN ITEMS 1 2 4)
         set(chui_b3_test integration_mhd_composition_chemistry_${chui_b3_case}_mpi_np${chui_b3_np})
