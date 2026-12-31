@@ -1746,6 +1746,7 @@ struct ConfigKeySpec {
       {"numerics.amr_refine_vorticity", "0.0"},
       {"numerics.gravity_softening", "1.0 kpc"},
       {"numerics.gravity_softening_gas", ""},
+      {"numerics.gravity_softening_gas_cell_factor", "0.0"},
       {"numerics.gravity_softening_dark_matter", ""},
       {"numerics.gravity_softening_star", ""},
       {"numerics.gravity_softening_black_hole", ""},
@@ -3212,6 +3213,10 @@ void validateConfig(const SimulationConfig& config) {
     }
   };
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_gas_kpc_comoving, "numerics.gravity_softening_gas");
+  if (!std::isfinite(config.numerics.gravity_softening_gas_cell_factor) ||
+      config.numerics.gravity_softening_gas_cell_factor < 0.0) {
+    throw ConfigError("numerics.gravity_softening_gas_cell_factor must be finite and >= 0");
+  }
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_dark_matter_kpc_comoving, "numerics.gravity_softening_dark_matter");
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_star_kpc_comoving, "numerics.gravity_softening_star");
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_black_hole_kpc_comoving, "numerics.gravity_softening_black_hole");
@@ -3994,6 +3999,11 @@ using internal::roundTripDoubleToString;
     stream << '\n';
   };
   emitOptionalSoftening("gravity_softening_gas", frozen.config.numerics.gravity_softening_gas_kpc_comoving);
+  // Written only when set, so earlier normalized dumps and restarts are unchanged.
+  if (frozen.config.numerics.gravity_softening_gas_cell_factor > 0.0) {
+    stream << "gravity_softening_gas_cell_factor = "
+           << frozen.config.numerics.gravity_softening_gas_cell_factor << '\n';
+  }
   emitOptionalSoftening("gravity_softening_dark_matter", frozen.config.numerics.gravity_softening_dark_matter_kpc_comoving);
   emitOptionalSoftening("gravity_softening_star", frozen.config.numerics.gravity_softening_star_kpc_comoving);
   emitOptionalSoftening("gravity_softening_black_hole", frozen.config.numerics.gravity_softening_black_hole_kpc_comoving);
@@ -5417,6 +5427,10 @@ using internal::roundTripDoubleToString;
     return parseLengthKpc(value, frozen.config.units.length_unit, key);
   };
   frozen.config.numerics.gravity_softening_gas_kpc_comoving = parseOptionalSofteningKpc("numerics.gravity_softening_gas");
+  frozen.config.numerics.gravity_softening_gas_cell_factor = parseFloating(
+      requireString(entries, consumed, "numerics.gravity_softening_gas_cell_factor",
+                    defaultFor("numerics.gravity_softening_gas_cell_factor")),
+      "numerics.gravity_softening_gas_cell_factor");
   frozen.config.numerics.gravity_softening_dark_matter_kpc_comoving = parseOptionalSofteningKpc("numerics.gravity_softening_dark_matter");
   frozen.config.numerics.gravity_softening_star_kpc_comoving = parseOptionalSofteningKpc("numerics.gravity_softening_star");
   frozen.config.numerics.gravity_softening_black_hole_kpc_comoving = parseOptionalSofteningKpc("numerics.gravity_softening_black_hole");

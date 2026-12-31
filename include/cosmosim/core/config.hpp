@@ -793,6 +793,9 @@ struct NumericsConfig {
   double amr_refine_vorticity = 0.0;
   double gravity_softening_kpc_comoving = 1.0;
   double gravity_softening_gas_kpc_comoving = -1.0;
+  // > 0: gas softening follows the cell size, factor * (3V/4pi)^(1/3), floored
+  // at the gas softening above (AREPO/IllustrisTNG use 2.5). 0 keeps it fixed.
+  double gravity_softening_gas_cell_factor = 0.0;
   double gravity_softening_dark_matter_kpc_comoving = -1.0;
   double gravity_softening_star_kpc_comoving = -1.0;
   double gravity_softening_black_hole_kpc_comoving = -1.0;
