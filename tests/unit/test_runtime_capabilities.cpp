@@ -27,8 +27,9 @@ void testCapabilityTruth() {
          cosmosim::workflows::RuntimeCapabilityStatus::kSupported);
   assert(report.require("production_fft_power_spectrum").status ==
          cosmosim::workflows::RuntimeCapabilityStatus::kSupported);
+  // P-04: implemented; scientific comparison with another finder is pending.
   assert(report.require("bound_subhalo_finder").status ==
-         cosmosim::workflows::RuntimeCapabilityStatus::kUnsupported);
+         cosmosim::workflows::RuntimeCapabilityStatus::kProvisional);
   assert(report.require("fixed_global_timestep").status ==
          cosmosim::workflows::RuntimeCapabilityStatus::kSupported);
   // Source-implemented collisionless DMO block KDK; qualification pending

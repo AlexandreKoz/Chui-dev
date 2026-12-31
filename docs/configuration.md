@@ -497,6 +497,10 @@ schema v21.
 - `halo_fof_linking_length_factor`, `halo_fof_min_group_size`
 - `halo_include_gas`, `halo_include_stars`, `halo_include_black_holes`
 
+With `enable_halo_workflow = true`, each science snapshot also writes a halo and subhalo catalogue
+(`docs/halo_subhalo_merger_tree_workflow.md`). `halo_fof_min_group_size` counts dark matter particles there, and
+`halo_include_* = false` leaves that species out of the catalogue.
+
 Diagnostics maturity policy:
 
 - `run_health_only`: only infrastructure health counters run.
