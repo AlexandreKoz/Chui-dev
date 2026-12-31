@@ -18,9 +18,9 @@ specifications decide inside their area. The charter is not in the repository.
 
 ### Scope
 
-The four original campaigns stay mandatory. **P-04** is added: bound subhalos, meaning unbinding, nested systems, a
-catalogue and links between snapshots. `P-01`, `P-02`, `P-03`, `P-05`, `P-15` and all `R` items are future research: no
-new work on them.
+The four original campaigns stay mandatory, live dust (`BAR-D01`) included. **P-04** is added: bound subhalos, meaning unbinding, nested systems, a
+catalogue and links between snapshots. `P-01`, `P-02`, `P-03`, `P-05`, `P-14` (GPU gravity), `P-15` and all `R` items are
+future research: no new work on them. Monte Carlo radiation stays in `C9`.
 
 ### Target runs
 
@@ -39,6 +39,9 @@ RUN 0 and RUN 1 count as working only if the physics happens and its numbers are
 al. 2009 and gas thermal energy in the binding check, written from the papers and not by copying code. The minimum
 particle number per subhalo and the counting of AMR gas cells are shown to the owner before merging (`orders/p04.md`).
 
+RUN 0 and RUN 1 use the effective multiphase ISM. B13 comes before the real RUN 1, and RUN 1 is still tried now to list
+its other blockers.
+
 On 31 December, RUN 0 and RUN 1 are tried and every refusal and crash is reported in order, and RUN 2 is worked through
 on paper.
 
@@ -46,7 +49,7 @@ on paper.
 
 1. What stops RUN 0. P-04 runs beside it.
 2. What stops RUN 1.
-3. `A12` and `B8`.
+3. `A12`, then `B11`, then `B8`.
 4. `D3` and `C7`.
 5. `C10`.
 
@@ -65,22 +68,41 @@ design before any solver code is written.** Zoom, galaxy and cluster modes follo
    31 December: it is closed, or what fails is listed exactly.
 5. The owner does scientific validation and convergence. The swarm delivers code, decks, harness and correctness tests:
    conservation, restart, rank independence and analytic checks. A validation-only row is marked **ready for owner**,
-   not complete.
+   not complete. Speed and scaling gates are ready for owner; memory limits stay the swarm's job.
 6. A refusal is never bypassed just to make a run start, and no tolerance or test is loosened.
 7. The daily report says how far each RUN gets, then the requirements source complete.
 
-### Open points for the owner
+### A12 (owner, 31 December)
 
-Recorded on 31 December while writing the decision down. None is resolved here.
+The design is `a12_design.md`, with the shared rules in `clock_contract.md`, both written by the A12 design order.
 
-| # | Point |
+1. Adjacent levels' steps differ by at most 4 times (2 to 4), and a broken limit retries the whole coarse step.
+   Substeps are recomputed after events. If more than 5% of coarse steps are retried, the owner is shown. This replaces
+   the wake-up rule in `orders/a12.md`.
+2. MHD stays at exactly 2. The MHD specification is not amended.
+3. The new gravity work term goes in a separate pull request before the rest of A12, for hydro only. The old method
+   stays behind a switch until the owner has seen before and after: energy drift, cold-gas temperature and RUN 0. MHD
+   changes with B8.
+4. Limits use a fixed margin, not 1.01 times: energy drift at most the fine run's plus 0.01, momentum drift at most the
+   fine run's plus 0.001, on the scales in the design. Both must shrink when steps are halved. Young stars are as the
+   design defines them. For black holes the accretion limit bounds the step; the 1 Myr cap applies only while AGN
+   energy is waiting to be released.
+
+### Closing work (owner, 31 December)
+
+Work on `MHD-C20-02`, `MHD-C20-01` and `MHD-C20-04`, then `RBA-K10`. `BAR-H01` is paused, except its rank-difference bug
+if it affects RUN 0.
+
+### Points settled by the owner on 31 December
+
+| Point | Answer |
 | --- | --- |
-| 1 | Charter section 13 puts physical tracers, qualified zoom and gas-attached dust next, and its gate G5 lists `P-01` to `P-06`, `P-14` and `P-15`. The decision defers `P-01`, `P-02`, `P-03` and `P-05`. The decision is followed. The original campaign's live dust (`BAR-D01`) is read as still mandatory |
-| 2 | `P-06` (Monte Carlo radiation) and `P-14` (GPU gravity) are in neither the mandatory nor the future list. `C9` includes Monte Carlo transport |
-| 3 | MHD with the effective multiphase ISM is refused at startup (`src/core/config.cpp`), and the MHD specification, section 9, allows it only after a dedicated verification gate. If the RUN 0 deck uses the effective model, RUN 1 needs B13 first |
-| 4 | `B8` needs `B11`, which the priority order does not name. RUN 2 also needs non-ideal MHD with AMR, which stays unqualified with `entropy_v1` until B11 merges |
-| 5 | Closing rule 2 leaves arrays under 1% of peak without their own reservation. The charter asks that admission precede allocation and cover the simultaneous live set (`C-08`). It is read as met by the safety reserve admitted at startup |
-| 6 | Closing rule 5 does not say whether performance gates (such as `MHD-MP01` to `MP12` and `BP01` to `BP10`) are validation, to be marked ready for owner |
+| The charter puts tracers, zoom and attached dust next | The decision is followed. Live dust (`BAR-D01`) stays mandatory |
+| `P-06` and `P-14` | Monte Carlo stays in `C9`. GPU gravity is future work, and GPU work in `C9` goes last |
+| ISM model of the runs | RUN 0 and RUN 1 use the effective multiphase ISM |
+| `B11` | The order is `A12`, `B11`, `B8` |
+| Arrays under 1% of peak memory | The safety reserve meets the charter if it is admitted at startup and checked against measured peak memory |
+| Performance gates | Speed and scaling gates are ready for owner. Memory limits stay the swarm's job |
 
 ## How progress is measured (owner, 29 December 2026)
 
@@ -91,7 +113,7 @@ them.
    register as a record.
 2. **A permanent closing lane** adds no features. It takes one small group of requirements at a time and works until all
    five conditions hold, fixing any bug it finds. Since 31 December each requirement has one owner and at most three are
-   open at once.
+   open at once. The order of work is under "Closing work" above.
 3. **First batch,** target 3 January: `MHD-C20-01`, `MHD-C20-02`, `MHD-C20-04`, `EXP-S03-a`, `RBA-K08`, `RBA-K10`,
    `BAR-H01`. A requirement that A12, B8 or C7 will rewrite is swapped out, with the reason. `BAR-C02` was swapped out
    by the owner on 29 December: it waits for verified rates, metal photo-rates and low-temperature data.
@@ -121,8 +143,8 @@ them.
 - **In scope:** the original baryonic specification; ideal and nonideal MHD; BH, AGN, radiation transport and RMHD; all 56 expanded-physics rows, both P0 and P1. Nonideal RMHD, combined recursive stepping and cosmological reduced light speed are mandatory too.
 - **Also in scope:** every shared infrastructure and integration defect that blocks them.
 - **Also in scope:** `P-04`, bound subhalos (31 December).
-- **Out of scope:** new speculative features and rewrites of working solvers; `P-01`, `P-02`, `P-03`, `P-05`, `P-15` and
-  all `R` items.
+- **Out of scope:** new speculative features and rewrites of working solvers; `P-01`, `P-02`, `P-03`, `P-05`, `P-14`,
+  `P-15` and all `R` items.
 - **Checkpoints are not releases.** Passing one never removes or postpones a requirement.
 
 A requirement is source complete when all five of these hold:
@@ -358,7 +380,7 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A17 | Neutrino response follow-up: `EXP-N03`, `N05-a` | A | A8 |
 | B9 | Pass 21B remainder: derefinement with composition, dust, molecules and electron counts under MHD, feedback coupling, a real coefficient table | B | B3, B10 stages 1 to 3 |
 | B10 | The MHD reference deck stop and dual energy (stages 1 to 3). Merges as partial: `MHD-F1` to `F3` stay open | B | B4, B5; the owner's decision on draft #212 |
-| B11 | Pass 23 remainder, moved from B10 stage 4: `MHD-F1` to `F3` (`orders/b11.md`). Not on the same files as B9 at once | B | B10 stages 1 to 3; may move past 3 January |
+| B11 | Pass 23 remainder, moved from B10 stage 4: `MHD-F1` to `F3` (`orders/b11.md`). Not on the same files as B9 at once | B | B10 stages 1 to 3; priority set on 31 December: after A12, before B8 |
 | B12 | B10 acceptance test 1: the HLLD to HLLE fallback rate on the reference deck (`orders/b12.md`) | B | B10; brought forward on 31 December; after the D3 change to `mhd_step_operator.cpp` merges |
 | A26 | RUN 0 (`orders/a26.md`) | A | What the trial run lists |
 | A27 | RUN 1 (`orders/a27.md`) | A | A26; what the trial run lists |

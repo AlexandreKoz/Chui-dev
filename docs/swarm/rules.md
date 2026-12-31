@@ -11,8 +11,8 @@ Audits are evidence to check, not instructions. The CHUÍ Master Project Charter
   cosmological reduced light speed. Nothing speculative, and no rewrite of working code.
 - A startup refusal is a temporary guard. It never closes a mandatory requirement. Never bypass one just to make a run
   start.
-- `P-04` (bound subhalos) is mandatory. `P-01`, `P-02`, `P-03`, `P-05`, `P-15` and all `R` items are future research: do
-  no new work on them.
+- `P-04` (bound subhalos) is mandatory. `P-01`, `P-02`, `P-03`, `P-05`, `P-14`, `P-15` and all `R` items are future
+  research: do no new work on them.
 - Use prefixed IDs: `BAR-`, `MHD-`, `RBA-`, `EXP-`. The bare labels clash between audits.
 
 ## Every worker
