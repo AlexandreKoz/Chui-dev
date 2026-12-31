@@ -1190,6 +1190,9 @@ struct ParallelConfig {
   // process-wide gate; the estimate/report is still produced. The legacy
   // gravity_memory_budget_bytes remains a gravity-subsystem compatibility gate.
   std::uint64_t process_memory_budget_bytes = 0U;
+  // One shared reserve per rank for memory not reserved array by array. It is
+  // admitted at startup and compared with measured peak memory at run end.
+  std::uint64_t process_memory_safety_reserve_bytes = 268435456U;
   // Explicit reserves for library/runtime memory that CHUI does not own and
   // cannot calculate exactly from container extents.
   std::uint64_t process_mpi_unknown_reserve_bytes = 0U;
