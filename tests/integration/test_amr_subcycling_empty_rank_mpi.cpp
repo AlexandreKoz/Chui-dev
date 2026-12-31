@@ -3,6 +3,8 @@
 //
 // "predictive": the same run with automatic regridding and the stellar-forecast
 // refinement on, whose patch lookup every rank enters.
+// "crowded": predictive, with more young stars than cells in one cell, so the
+// forced-row list must hold each host cell once to stay within its admission.
 #include <mpi.h>
 
 #include <cmath>
@@ -115,6 +117,31 @@ co::SimulationState makeState(int world_size) {
   return state;
 }
 
+// Young stars in the first cell of rank 0's patch, more than that rank has cells.
+void addCrowdedStars(co::SimulationState& state) {
+  constexpr std::size_t count = 700U;
+  state.resizeParticles(count);
+  state.star_particles.resize(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    state.particles.position_x_comoving[i] = L / 8.0;
+    state.particles.position_y_comoving[i] = L / 8.0;
+    state.particles.position_z_comoving[i] = L / 8.0;
+    state.particles.mass_code[i] = 1.0e-3;
+    state.particle_sidecar.particle_id[i] = i + 1U;
+    state.particle_sidecar.sfc_key[i] = i + 1U;
+    state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(co::ParticleSpecies::kStar);
+    state.particle_sidecar.owning_rank[i] = 0U;
+    state.star_particles.particle_index[i] = static_cast<std::uint32_t>(i);
+    state.star_particles.formation_scale_factor[i] = 1.0;
+    state.star_particles.birth_mass_code[i] = 1.0e-3;
+    state.star_particles.birth_key[i] = i + 1U;
+    state.star_particles.stellar_age_years_last[i] = 1.0e3;
+  }
+  state.species.count_by_species.fill(0);
+  state.species.count_by_species[static_cast<std::size_t>(co::ParticleSpecies::kStar)] = count;
+  state.rebuildSpeciesIndex();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -125,10 +152,13 @@ int main(int argc, char** argv) {
   MPI_Comm_size(MPI_COMM_WORLD, &world_size);
   try {
     CHUI_REQUIRE(world_size == 2 || world_size == 4);
-    const bool predictive = argc > 1 && std::string(argv[1]) == "predictive";
+    const bool crowded = argc > 1 && std::string(argv[1]) == "crowded";
+    const bool predictive = crowded || (argc > 1 && std::string(argv[1]) == "predictive");
     const auto workspace = cosmosim::test_support::createMpiSharedWorkspace(
-        predictive ? "amr_subcycling_empty_rank_predictive" : "amr_subcycling_empty_rank");
-    const co::SimulationState initial = makeState(world_size);
+        crowded ? "amr_subcycling_empty_rank_crowded"
+                : predictive ? "amr_subcycling_empty_rank_predictive" : "amr_subcycling_empty_rank");
+    co::SimulationState initial = makeState(world_size);
+    if (crowded) addCrowdedStars(initial);
     const wf::ReferenceWorkflowRunner runner(
         co::loadFrozenConfigFromString(configText("empty_rank", world_size, predictive), "empty_rank"));
     const auto report = runner.run(workspace.root() / "run",
@@ -141,7 +171,8 @@ int main(int argc, char** argv) {
     const std::uint64_t local_empty = read.state.cells.size() == 0U ? 1U : 0U;
     std::uint64_t empty_ranks = 0U;
     MPI_Allreduce(&local_empty, &empty_ranks, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
-    CHUI_REQUIRE(empty_ranks == static_cast<std::uint64_t>(world_size) - patchCount(world_size));
+    // The crowded case's particles move the gas during the startup decomposition.
+    if (!crowded) CHUI_REQUIRE(empty_ranks == static_cast<std::uint64_t>(world_size) - patchCount(world_size));
 
     double expected = 0.0;
     for (std::size_t row = 0; row < initial.cells.size(); ++row) expected += initial.cells.mass_code[row];

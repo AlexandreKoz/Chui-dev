@@ -5765,7 +5765,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         }
         forced_rows.reserve(std::min<std::size_t>(
             global_predictive_points.size(), context.state.cells.size()));
+        const std::size_t admitted_rows = forced_rows.capacity();
 
+        constexpr std::uint32_t k_listed_row = core::kInvalidGasCellRow - 1U;
         const auto host_row = [&](const PredictiveRefinementPoint& point) {
           const auto upper = std::upper_bound(
               lookup.begin(), lookup.end(), point.x_comoving,
@@ -5792,7 +5794,12 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
               if (flat >= row_cache.size() || row_cache[flat] == core::kInvalidGasCellRow) {
                 throw std::runtime_error("predictive AMR host cell exceeds cached patch rows");
               }
-              forced_rows.push_back(row_cache[flat]);
+              // Each host cell is listed once, so the list stays within its
+              // admitted min(points, cells) rows however many points share one.
+              if (row_cache[flat] != k_listed_row) {
+                forced_rows.push_back(row_cache[flat]);
+                row_cache[flat] = k_listed_row;
+              }
               return;
             }
             --pos;
@@ -5801,8 +5808,10 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         for (const PredictiveRefinementPoint& point : global_predictive_points) {
           host_row(point);
         }
+        if (forced_rows.capacity() > admitted_rows) {
+          throw std::runtime_error("predictive AMR forced rows exceeded admitted capacity");
+        }
         std::sort(forced_rows.begin(), forced_rows.end());
-        forced_rows.erase(std::unique(forced_rows.begin(), forced_rows.end()), forced_rows.end());
         policy.forced_refine_rows = forced_rows;
       } catch (...) {
         failure = std::current_exception();
