@@ -18,7 +18,8 @@ nothing was built or run for this document. The clock rules that B8, C7 and C10 
 
 1. **Levels set gas steps.** At the start of a coarse step each level gets a substep count: a power of two, 2 to 4 times
    its parent's, larger when its most demanding cell needs it. The count is fixed for that coarse step and recomputed
-   for the next one, after that step's events. The root level takes the coarse step itself.
+   for the next one, after that step's events. The root level takes the coarse step itself. If a level needs more than 4 times its
+   parent's count, the coarser levels or the coarse step shorten until it fits.
 2. **Particles keep their own steps.** Dark matter, stars and black holes take power-of-two rungs from their gravity
    criteria on the same clock, including rungs finer than the deepest gas level. Black hole seeding, accretion,
    mergers and feedback happen at coarse ends, and the accretion limit bounds the coarse step. Tracers are attached to
