@@ -1509,11 +1509,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       }
       source_context.face_mass_flux_sink = composition_flux.get();
     }
-    if (m_gas_gravity_work != nullptr && m_mpi_context.isEnabled() && m_mpi_context.worldSize() > 1) {
-      throw std::runtime_error(
-          "numerics.gas_gravity_work = mass_flux needs the AMR hydro path on more than one rank");
+    if (m_gas_gravity_work != nullptr) {
+      throw std::runtime_error("numerics.gas_gravity_work = mass_flux needs patch-based (AMR) gas");
     }
-    attachGasGravityWork(context, source_context);
     if (source_context.face_mass_flux_sink != nullptr) {
       source_context.face_mass_flux_sink->beginAdvance(m_geometry, m_dense_row_by_geometry_row, {});
     }

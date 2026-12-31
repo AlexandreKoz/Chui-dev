@@ -61,43 +61,52 @@ std::string configText(const std::string& name, const std::string& method, std::
   return s.str();
 }
 
-co::SimulationState makeState() {
-  constexpr std::uint32_t cells = k_n * k_n * k_n;
+// p^3 root patches of (8/p)^3 cells each. The blob sits at `centre` on each axis.
+co::SimulationState makeState(std::uint32_t p, double centre) {
+  const std::uint32_t n = k_n / p;
+  const std::uint32_t cells = n * n * n;
   const double dx = k_box / k_n;
   co::SimulationState state;
-  state.resizeCells(cells);
-  state.resizePatches(1);
-  state.patches.patch_id[0] = 7001;
-  state.patches.first_cell[0] = 0;
-  state.patches.cell_count[0] = cells;
-  state.patches.owning_rank[0] = 0;
-  state.patches.extent_x_comoving[0] = k_box;
-  state.patches.extent_y_comoving[0] = k_box;
-  state.patches.extent_z_comoving[0] = k_box;
-  state.patches.cell_dim_x[0] = k_n;
-  state.patches.cell_dim_y[0] = k_n;
-  state.patches.cell_dim_z[0] = k_n;
+  state.resizeCells(p * p * p * cells);
+  state.resizePatches(p * p * p);
   std::vector<co::GasCellIdentityRecord> ids;
-  for (std::uint32_t row = 0; row < cells; ++row) {
-    const double x = (row % k_n + 0.5) * dx;
-    const double y = ((row / k_n) % k_n + 0.5) * dx;
-    const double z = (row / (k_n * k_n) + 0.5) * dx;
-    const double r2 = (x - 4.0) * (x - 4.0) + (y - 4.0) * (y - 4.0) + (z - 4.0) * (z - 4.0);
-    const double density = 1.0e6 + 2.0e8 * std::exp(-r2 / (2.0 * 1.5 * 1.5));
-    const double u = 5000.0;
-    state.cells.center_x_comoving[row] = x;
-    state.cells.center_y_comoving[row] = y;
-    state.cells.center_z_comoving[row] = z;
-    state.cells.mass_code[row] = density * dx * dx * dx;
-    state.cells.patch_index[row] = 0;
-    state.gas_cells.gas_cell_id[row] = 8001U + row;
-    state.gas_cells.density_code[row] = density;
-    state.gas_cells.internal_energy_code[row] = u;
-    state.gas_cells.pressure_code[row] = (2.0 / 3.0) * density * u;
-    state.gas_cells.temperature_code[row] = u;
-    state.gas_cells.sound_speed_code[row] = std::sqrt((10.0 / 9.0) * u);
-    ids.push_back({.gas_cell_id = 8001U + row, .parent_particle_id = std::nullopt,
-                   .owning_patch_id = 7001, .local_cell_row = row});
+  for (std::uint32_t k = 0; k < p * p * p; ++k) {
+    const std::array<std::uint32_t, 3> at{k % p, (k / p) % p, k / (p * p)};
+    state.patches.patch_id[k] = 7001U + k;
+    state.patches.first_cell[k] = k * cells;
+    state.patches.cell_count[k] = cells;
+    state.patches.owning_rank[k] = 0;
+    state.patches.origin_x_comoving[k] = at[0] * n * dx;
+    state.patches.origin_y_comoving[k] = at[1] * n * dx;
+    state.patches.origin_z_comoving[k] = at[2] * n * dx;
+    state.patches.extent_x_comoving[k] = n * dx;
+    state.patches.extent_y_comoving[k] = n * dx;
+    state.patches.extent_z_comoving[k] = n * dx;
+    state.patches.cell_dim_x[k] = static_cast<std::uint16_t>(n);
+    state.patches.cell_dim_y[k] = static_cast<std::uint16_t>(n);
+    state.patches.cell_dim_z[k] = static_cast<std::uint16_t>(n);
+    for (std::uint32_t c = 0; c < cells; ++c) {
+      const std::uint32_t row = k * cells + c;
+      const double x = state.patches.origin_x_comoving[k] + (c % n + 0.5) * dx;
+      const double y = state.patches.origin_y_comoving[k] + ((c / n) % n + 0.5) * dx;
+      const double z = state.patches.origin_z_comoving[k] + (c / (n * n) + 0.5) * dx;
+      const double r2 = (x - centre) * (x - centre) + (y - centre) * (y - centre) + (z - centre) * (z - centre);
+      const double density = 1.0e6 + 2.0e8 * std::exp(-r2 / (2.0 * 1.2 * 1.2));
+      const double u = 5000.0;
+      state.cells.center_x_comoving[row] = x;
+      state.cells.center_y_comoving[row] = y;
+      state.cells.center_z_comoving[row] = z;
+      state.cells.mass_code[row] = density * dx * dx * dx;
+      state.cells.patch_index[row] = k;
+      state.gas_cells.gas_cell_id[row] = 8001U + row;
+      state.gas_cells.density_code[row] = density;
+      state.gas_cells.internal_energy_code[row] = u;
+      state.gas_cells.pressure_code[row] = (2.0 / 3.0) * density * u;
+      state.gas_cells.temperature_code[row] = u;
+      state.gas_cells.sound_speed_code[row] = std::sqrt((10.0 / 9.0) * u);
+      ids.push_back({.gas_cell_id = 8001U + row, .parent_particle_id = std::nullopt,
+                     .owning_patch_id = 7001U + k, .local_cell_row = row});
+    }
   }
   state.replaceGasCellIdentityRecords(std::move(ids));
   return state;
@@ -143,27 +152,97 @@ Energy energyOf(const co::SimulationState& state) {
   return e;
 }
 
-// Relative energy drift |E(t) - E(0)| / |potential(0)|.
-double drift(const std::filesystem::path& root, const std::string& name, const std::string& method,
-             std::uint32_t steps, const std::string& numerics = "") {
-  constexpr double t_end = 0.004;
-  const auto frozen = co::loadFrozenConfigFromString(configText(name, method, steps, t_end, numerics), name);
-  const co::SimulationState initial = makeState();
+cosmosim::io::RestartReadResult runTo(
+    const std::filesystem::path& root, const std::string& name, const std::string& method, std::uint32_t steps,
+    double dt, const std::string& numerics, const co::SimulationState& initial) {
+  const auto frozen = co::loadFrozenConfigFromString(
+      configText(name, method, steps, dt * steps, numerics), name);
   wf::ReferenceWorkflowOptions options;
   options.write_outputs = true;
   options.initial_state_override = &initial;
-  options.dt_time_code = t_end / steps;
+  options.dt_time_code = dt;
   const auto report = wf::ReferenceWorkflowRunner(frozen).run(root / name, options);
-  const auto read = cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
+  auto read = cosmosim::io::readRestartCheckpointHdf5(report.restart_path);
   CHUI_REQUIRE(read.integrator_state.step_index == steps);
-  const Energy before = energyOf(initial);
+  return read;
+}
+
+// Relative energy drift |E(end) - E(reference)| / |potential|. With refinement the
+// reference is the state after the first regrid (step 2), because splitting a
+// cell changes the discrete potential energy by itself.
+double drift(const std::filesystem::path& root, const std::string& name, const std::string& method,
+             std::uint32_t steps, const std::string& numerics = "") {
+  constexpr double t_end = 0.004;
+  const bool refined = !numerics.empty();
+  const co::SimulationState initial = refined ? makeState(4U, 4.0) : makeState(1U, 4.0);
+  const double dt = t_end / steps;
+  const Energy before = refined
+      ? energyOf(runTo(root, name + "_reference", method, 2U, dt, numerics, initial).state)
+      : energyOf(initial);
+  const auto read = runTo(root, name, method, steps, dt, numerics, initial);
   const Energy after = energyOf(read.state);
   const double value = std::abs(after.total() - before.total()) / std::abs(before.potential);
-  std::printf("%s steps=%u drift=%.6e dE_th=%.4e dE_kin=%.4e dU=%.4e mass_change=%.3e\n", name.c_str(), steps,
-              value, after.thermal - before.thermal, after.kinetic - before.kinetic,
+  std::printf("%s steps=%u cells=%zu patches=%zu drift=%.6e dE_th=%.4e dE_kin=%.4e dU=%.4e mass_change=%.3e\n",
+              name.c_str(), steps, read.state.cells.size(), read.state.patches.size(), value,
+              after.thermal - before.thermal, after.kinetic - before.kinetic,
               after.potential - before.potential, (after.mass - before.mass) / before.mass);
   std::fflush(stdout);
   return value;
+}
+
+// A run stopped half way and resumed from its checkpoint ends in the same gas
+// state: the ledger is rebuilt by the first half kick after the restart.
+void checkRestart(const std::filesystem::path& root, const std::string& numerics) {
+  constexpr std::uint32_t steps = 20;
+  constexpr double dt = 0.004 / 40;
+  const co::SimulationState initial = makeState(4U, 4.0);
+  const auto whole = runTo(root, "restart_whole", "mass_flux", steps, dt, numerics, initial);
+  std::string text = configText("restart_split", "mass_flux", steps, dt * steps, numerics);
+  const std::string interval = "snapshot_interval_steps = " + std::to_string(steps) + "\n";
+  text.replace(text.find(interval), interval.size(),
+               "snapshot_interval_steps = " + std::to_string(steps / 2) + "\n");
+  const auto frozen = co::loadFrozenConfigFromString(text, "restart_split");
+  const wf::ReferenceWorkflowRunner runner(frozen);
+  const auto first = runner.run(root / "restart_split_first",
+                                {.dt_time_code = dt, .write_outputs = true,
+                                 .initial_state_override = &initial, .max_steps_override = steps / 2});
+  const auto middle = cosmosim::io::readRestartCheckpointHdf5(first.restart_path);
+  CHUI_REQUIRE(middle.integrator_state.step_index == steps / 2);
+  const auto second = runner.run(root / "restart_split_second",
+                                 {.dt_time_code = dt, .write_outputs = true,
+                                  .restart_state_override = &middle, .max_steps_override = steps / 2});
+  const auto end = cosmosim::io::readRestartCheckpointHdf5(second.restart_path);
+  CHUI_REQUIRE(end.integrator_state.step_index == steps);
+  CHUI_REQUIRE(end.state.cells.size() == whole.state.cells.size());
+  double worst = 0.0;
+  for (std::size_t row = 0; row < end.state.cells.size(); ++row) {
+    const double u = whole.state.gas_cells.internal_energy_code[row];
+    worst = std::max(worst, std::abs(end.state.gas_cells.internal_energy_code[row] - u) / u);
+  }
+  std::printf("restart: cells=%zu max relative internal-energy difference %.3e\n", end.state.cells.size(), worst);
+  std::fflush(stdout);
+  CHUI_REQUIRE(worst == 0.0);
+}
+
+// Combinations that are not built or tested are refused at load.
+void checkRefusals() {
+  const std::array<std::pair<const char*, const char*>, 2> cases{
+      {{"mpi_ranks_expected = 1\n", "mpi_ranks_expected = 2\n"}, {"[physics]\n", "[mhd]\nenabled = true\n\n[physics]\n"}}};
+  for (const auto& [from, to] : cases) {
+    std::string text = configText("refused", "mass_flux", 1, 1.0e-4, "");
+    const std::size_t at = text.find(from);
+    CHUI_REQUIRE(at != std::string::npos);
+    text.replace(at, std::string_view(from).size(), to);
+    bool refused = false;
+    try {
+      static_cast<void>(co::loadFrozenConfigFromString(text, "refused"));
+    } catch (const co::ConfigError& error) {
+      std::printf("refused with: %s\n", error.what());
+      std::fflush(stdout);
+      refused = std::string(error.what()).find("mass_flux") != std::string::npos;
+    }
+    CHUI_REQUIRE(refused);
+  }
 }
 
 }  // namespace
@@ -175,6 +254,7 @@ int main(int argc, char** argv) {
   static_cast<void>(argc);
   static_cast<void>(argv);
 #endif
+  checkRefusals();
   const auto workspace = cosmosim::test_support::TestTempWorkspace::createProcessLocal("gas_gravity_work");
   const std::filesystem::path root = workspace.root();
   const double kick = drift(root, "velocity_kick", "velocity_kick", 40);
@@ -184,13 +264,14 @@ int main(int argc, char** argv) {
   // Refined centre: coarse-fine faces, reflux and subcycled fine cells.
   // Refinement starts after step 1, so the energy reference stays the same.
   std::string refined =
-      "amr_regrid_mode = automatic\namr_regrid_interval_steps = 1\namr_max_level = 1\n"
-      "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 6.0e7\namr_derefine_hysteresis = 0.01\n";
+      "amr_regrid_mode = automatic\namr_regrid_interval_steps = 2\namr_max_level = 1\n"
+      "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e8\namr_derefine_hysteresis = 0.01\n";
   const double kick_amr = drift(root, "velocity_kick_amr", "velocity_kick", 40, refined);
   const double flux_amr = drift(root, "mass_flux_amr", "mass_flux", 40, refined);
   refined += "amr_time_stepping = recursive_subcycling\n";
   const double kick_sub = drift(root, "velocity_kick_sub", "velocity_kick", 40, refined);
   const double flux_sub = drift(root, "mass_flux_sub", "mass_flux", 40, refined);
+  checkRestart(root, refined);
   std::printf("ratio %.3f half-step ratio %.3f\n", flux / kick, flux_half / kick_half);
   std::printf("amr ratio %.3f subcycled ratio %.3f\n", flux_amr / kick_amr, flux_sub / kick_sub);
   std::fflush(stdout);

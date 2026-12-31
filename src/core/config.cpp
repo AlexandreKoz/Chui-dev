@@ -3218,6 +3218,10 @@ void validateConfig(const SimulationConfig& config) {
     throw ConfigError(
         "numerics.gas_gravity_work = mass_flux is hydro only: disable mhd.enabled and the hydro shadow reference");
   }
+  // Temporary guard (order A12): not yet tested across ranks.
+  if (config.numerics.gas_gravity_work == GasGravityWork::kMassFlux && config.parallel.mpi_ranks_expected > 1) {
+    throw ConfigError("numerics.gas_gravity_work = mass_flux needs parallel.mpi_ranks_expected = 1");
+  }
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_dark_matter_kpc_comoving, "numerics.gravity_softening_dark_matter");
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_star_kpc_comoving, "numerics.gravity_softening_star");
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_black_hole_kpc_comoving, "numerics.gravity_softening_black_hole");
