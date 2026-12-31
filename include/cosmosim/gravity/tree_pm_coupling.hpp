@@ -561,6 +561,8 @@ class TreePmCoordinator {
       parallel::PmSlabLayout pm_layout,
       parallel::MpiContext mpi_context,
       core::MemoryGovernor* memory_governor = nullptr);
+  // Called once the retained tree node capacity is in the caller's baseline.
+  void releaseTreeNodeAdmission() noexcept { m_tree_solver.releaseNodeAdmission(); }
   ~TreePmCoordinator();
 
   [[nodiscard]] const parallel::PmSlabLayout& slabLayout() const noexcept;

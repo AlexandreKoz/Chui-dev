@@ -3238,6 +3238,8 @@ class GravityRuntimeImpl final : public GravityRuntime {
     if (gravity_fallback_reservation.valid()) {
       gravity_fallback_reservation.release();
     }
+    // The node capacity is part of the retained report reconciled below.
+    m_tree_pm_coordinator.releaseTreeNodeAdmission();
     if (gravity_phase_reservation.valid()) {
       const std::uint64_t gravity_baseline_after =
           core::memoryReportBaselineOwnedBytes(memoryReport());

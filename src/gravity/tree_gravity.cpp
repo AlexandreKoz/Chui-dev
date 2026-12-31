@@ -1,4 +1,5 @@
 #include "cosmosim/gravity/tree_gravity.hpp"
+#include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/build_config.hpp"
 
 #include <algorithm>
@@ -472,20 +473,36 @@ void TreeGravitySolver::build(
       m_node_capacity_high_water);
   m_nodes.reserve(reserve_nodes, options.multipole_order == TreeMultipoleOrder::kQuadrupole);
   const auto topology_start = std::chrono::steady_clock::now();
-  const TreeLocalIndex root_index = buildNodeRecursive(
-      pos_x_comoving,
-      pos_y_comoving,
-      pos_z_comoving,
-      mass_code,
-      0,
-      checkedTreeLocalIndex(m_ordering.sorted_particle_index.size(), "tree ordering exceeds local index policy"),
-      center_x_comoving,
-      center_y_comoving,
-      center_z_comoving,
-      0.5 * max_extent * (1.0 + 1.0e-8),
-      0U,
-      options);
-  (void)root_index;
+  const auto build_topology = [&](std::size_t node_limit) {
+    m_node_limit = node_limit;
+    m_node_count = 0U;
+    m_max_depth = 0U;
+    static_cast<void>(buildNodeRecursive(
+        pos_x_comoving,
+        pos_y_comoving,
+        pos_z_comoving,
+        mass_code,
+        0,
+        checkedTreeLocalIndex(m_ordering.sorted_particle_index.size(), "tree ordering exceeds local index policy"),
+        center_x_comoving,
+        center_y_comoving,
+        center_z_comoving,
+        0.5 * max_extent * (1.0 + 1.0e-8),
+        0U,
+        options));
+  };
+  build_topology(reserve_nodes);
+  if (m_node_count > reserve_nodes) {
+    // The model was too small for this distribution. Nothing beyond it was
+    // allocated: admit the counted nodes, then build again. The partition pass
+    // is stable, so the second build sees the same ordering.
+    const std::size_t node_count = m_node_count;
+    const bool quadrupoles = options.multipole_order == TreeMultipoleOrder::kQuadrupole;
+    admitNodes(node_count, reserve_nodes, quadrupoles);
+    m_nodes.clear();
+    m_nodes.reserve(node_count, quadrupoles);
+    build_topology(node_count);
+  }
   if (m_max_depth > kMaximumTreeDepth) {
     throw std::overflow_error("Tree gravity maximum depth contract exceeded after build");
   }
@@ -1078,6 +1095,29 @@ bool TreeGravitySolver::built() const {
   return m_build_valid && !m_nodes.center_x_comoving.empty();
 }
 
+void TreeGravitySolver::admitNodes(
+    std::size_t node_count,
+    std::size_t modeled_nodes,
+    bool include_quadrupoles) {
+  if (m_memory_governor == nullptr) return;
+  constexpr std::size_t k_child_slot_bytes = 8U * sizeof(TreeLocalIndex);
+  // Center, half size, mass, center of mass and the softening envelope.
+  const std::size_t node_bytes = (10U + (include_quadrupoles ? 7U : 0U)) * sizeof(double) +
+      2U * sizeof(TreeLocalIndex) + sizeof(std::uint8_t) + sizeof(TreeLocalCount) + k_child_slot_bytes;
+  // The nodes beyond the model, plus the largest lane, which exists twice while
+  // it is moved to the larger allocation.
+  const std::uint64_t bytes = core::checkedMemoryBytesAdd(
+      static_cast<std::uint64_t>(core::checkedSizeMultiply(
+          node_count - modeled_nodes, node_bytes, "tree node bytes")),
+      static_cast<std::uint64_t>(core::checkedSizeMultiply(
+          modeled_nodes, k_child_slot_bytes, "tree node move bytes")),
+      "tree node admission bytes");
+  auto reservation = m_memory_governor->reserve(
+      core::MemoryClass::kPhaseResident, bytes, "gravity.tree.nodes");
+  reservation.commit();
+  m_node_admissions.push_back(std::move(reservation));
+}
+
 TreeLocalIndex TreeGravitySolver::buildNodeRecursive(
     std::span<const double> pos_x_comoving,
     std::span<const double> pos_y_comoving,
@@ -1095,37 +1135,41 @@ TreeLocalIndex TreeGravitySolver::buildNodeRecursive(
   if (depth > kMaximumTreeDepth) {
     throw std::overflow_error("Tree gravity maximum depth contract exceeded");
   }
-  if (m_nodes.size() >= static_cast<std::size_t>(kInvalidTreeLocalIndex)) {
+  if (m_node_count >= static_cast<std::size_t>(kInvalidTreeLocalIndex)) {
     throw std::overflow_error("Tree node count exceeds the 32-bit node-index contract");
   }
   m_max_depth = std::max(m_max_depth, depth);
-  const TreeLocalIndex node_index = checkedTreeLocalIndex(m_nodes.size(), "tree node count exceeds local index policy");
-  m_nodes.center_x_comoving.push_back(center_x_comoving);
-  m_nodes.center_y_comoving.push_back(center_y_comoving);
-  m_nodes.center_z_comoving.push_back(center_z_comoving);
-  m_nodes.half_size_comoving.push_back(half_size_comoving);
-  m_nodes.mass_code.push_back(0.0);
-  m_nodes.com_x_comoving.push_back(center_x_comoving);
-  m_nodes.com_y_comoving.push_back(center_y_comoving);
-  m_nodes.com_z_comoving.push_back(center_z_comoving);
-  if (options.multipole_order == TreeMultipoleOrder::kQuadrupole) {
-    m_nodes.quad_xx.push_back(0.0);
-    m_nodes.quad_xy.push_back(0.0);
-    m_nodes.quad_xz.push_back(0.0);
-    m_nodes.quad_yy.push_back(0.0);
-    m_nodes.quad_yz.push_back(0.0);
-    m_nodes.quad_zz.push_back(0.0);
-    m_nodes.second_moment_trace.push_back(0.0);
-  }
-  m_nodes.softening_min_comoving.push_back(std::numeric_limits<double>::infinity());
-  m_nodes.softening_max_comoving.push_back(0.0);
-  m_nodes.child_base.push_back(0U);
-  m_nodes.child_count.push_back(0U);
-  for (std::uint8_t i = 0; i < 8U; ++i) {
-    m_nodes.child_index.push_back(kInvalidTreeLocalIndex);
-  }
-  m_nodes.particle_begin.push_back(begin);
-  m_nodes.particle_count.push_back(end - begin);
+  const TreeLocalIndex node_index = checkedTreeLocalIndex(m_node_count, "tree node count exceeds local index policy");
+  const bool stored = m_node_count < m_node_limit;
+  ++m_node_count;
+  if (stored) {
+    m_nodes.center_x_comoving.push_back(center_x_comoving);
+    m_nodes.center_y_comoving.push_back(center_y_comoving);
+    m_nodes.center_z_comoving.push_back(center_z_comoving);
+    m_nodes.half_size_comoving.push_back(half_size_comoving);
+    m_nodes.mass_code.push_back(0.0);
+    m_nodes.com_x_comoving.push_back(center_x_comoving);
+    m_nodes.com_y_comoving.push_back(center_y_comoving);
+    m_nodes.com_z_comoving.push_back(center_z_comoving);
+    if (options.multipole_order == TreeMultipoleOrder::kQuadrupole) {
+      m_nodes.quad_xx.push_back(0.0);
+      m_nodes.quad_xy.push_back(0.0);
+      m_nodes.quad_xz.push_back(0.0);
+      m_nodes.quad_yy.push_back(0.0);
+      m_nodes.quad_yz.push_back(0.0);
+      m_nodes.quad_zz.push_back(0.0);
+      m_nodes.second_moment_trace.push_back(0.0);
+    }
+    m_nodes.softening_min_comoving.push_back(std::numeric_limits<double>::infinity());
+    m_nodes.softening_max_comoving.push_back(0.0);
+    m_nodes.child_base.push_back(0U);
+    m_nodes.child_count.push_back(0U);
+    for (std::uint8_t i = 0; i < 8U; ++i) {
+      m_nodes.child_index.push_back(kInvalidTreeLocalIndex);
+    }
+    m_nodes.particle_begin.push_back(begin);
+    m_nodes.particle_count.push_back(end - begin);
+   }
 
   if ((end - begin) <= options.max_leaf_size || half_size_comoving <= 1.0e-12) {
     return node_index;
@@ -1167,7 +1211,7 @@ TreeLocalIndex TreeGravitySolver::buildNodeRecursive(
       m_construction_index_scratch.begin() + end,
       m_ordering.sorted_particle_index.begin() + begin);
 
-  const TreeLocalIndex child_base = checkedTreeLocalIndex(m_nodes.size(), "tree child base exceeds local index policy");
+  const TreeLocalIndex child_base = checkedTreeLocalIndex(m_node_count, "tree child base exceeds local index policy");
   std::uint8_t non_empty_children = 0;
   const std::size_t child_slot_offset = static_cast<std::size_t>(node_index) * 8U;
 
@@ -1196,12 +1240,14 @@ TreeLocalIndex TreeGravitySolver::buildNodeRecursive(
         child_half,
         depth + 1U,
         options);
-    m_nodes.child_index[child_slot_offset + octant] = built_child_index;
+    if (stored) m_nodes.child_index[child_slot_offset + octant] = built_child_index;
     ++non_empty_children;
   }
 
-  m_nodes.child_base[node_index] = child_base;
-  m_nodes.child_count[node_index] = non_empty_children;
+  if (stored) {
+    m_nodes.child_base[node_index] = child_base;
+    m_nodes.child_count[node_index] = non_empty_children;
+  }
   return node_index;
 }
 

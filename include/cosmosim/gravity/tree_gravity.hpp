@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "cosmosim/core/memory_accounting.hpp"
+#include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/gravity/gravity_state_identity.hpp"
 #include "cosmosim/gravity/tree_ordering.hpp"
 #include "cosmosim/gravity/tree_softening.hpp"
@@ -130,6 +131,14 @@ struct TreeNodeSoa {
 
 class TreeGravitySolver {
  public:
+  // The node count depends on the particle distribution, so a build that needs
+  // more than the leaf-count model counts its nodes first and reserves them
+  // under `gravity.tree.nodes` before allocating. The reservation is held until
+  // releaseNodeAdmission(), which the caller invokes once the retained node
+  // capacity is in its memory baseline.
+  void setMemoryGovernor(core::MemoryGovernor* governor) noexcept { m_memory_governor = governor; }
+  void releaseNodeAdmission() noexcept { m_node_admissions.clear(); }
+
   struct TreeGravitySourceView {
     std::span<const double> pos_x_comoving;
     std::span<const double> pos_y_comoving;
@@ -238,6 +247,7 @@ class TreeGravitySolver {
   [[nodiscard]] ConstructionScratchView beginConstructionWorkspace(
       std::size_t source_count);
   [[nodiscard]] bool built() const;
+  void admitNodes(std::size_t node_count, std::size_t modeled_nodes, bool include_quadrupoles);
   [[nodiscard]] TreeLocalIndex buildNodeRecursive(
       std::span<const double> pos_x_comoving,
       std::span<const double> pos_y_comoving,
@@ -273,6 +283,11 @@ class TreeGravitySolver {
   std::uint64_t m_topology_generation = 0U;
   std::uint64_t m_topology_generation_counter = 0U;
   std::size_t m_node_capacity_high_water = 0U;
+  core::MemoryGovernor* m_memory_governor = nullptr;
+  std::vector<core::MemoryReservation> m_node_admissions;
+  // Nodes with index below the limit are stored; the rest are only counted.
+  std::size_t m_node_limit = 0U;
+  std::size_t m_node_count = 0U;
   std::uint32_t m_max_depth = 0U;
   std::uint64_t m_build_source_fingerprint = 0;
   TreeMultipoleOrder m_build_multipole_order = TreeMultipoleOrder::kMonopole;
