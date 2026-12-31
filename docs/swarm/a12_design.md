@@ -16,9 +16,9 @@ nothing was built or run for this document. The clock rules that B8, C7 and C10 
 
 ## Scheme
 
-1. **Levels set gas steps.** At the start of a coarse step each level gets a substep count: a power of two, at least
-   twice its parent's, larger when its most demanding cell needs it. The count is fixed for that coarse step. One
-   parent step may hold at most 64 child steps, the width of the flux register coverage mask.
+1. **Levels set gas steps.** At the start of a coarse step each level gets a substep count: a power of two, 2 to 4 times
+   its parent's, larger when its most demanding cell needs it. The count is fixed for that coarse step and recomputed
+   for the next one, after that step's events. The root level takes the coarse step itself.
 2. **Particles keep their own steps.** Dark matter, stars and black holes take power-of-two rungs from their gravity
    criteria on the same clock, including rungs finer than the deepest gas level. Black hole seeding, accretion,
    mergers and feedback happen at coarse ends, and the accretion limit bounds the coarse step. Tracers are attached to
@@ -38,39 +38,30 @@ nothing was built or run for this document. The clock rules that B8, C7 and C10 
 6. **Force sources.** Particles are drifted to the current tick. Cells do not move; their mass is interpolated from
    the start and end states already kept for temporal ghosts. The stored coarse end state also needs the parent's
    closing half-kick for the fine ghosts.
-7. **Neighbours.** Cells on one level share a step. Because a level may now take more than two child steps, cells
-   across a coarse-fine face can differ by more than a factor of 2. If any cell breaks its limit mid-step, the whole
-   coarse step is rejected and retried at half length, so rung runs require `global_step_max_retries >= 1`. This
-   does not yet meet work step 4 of the order; see the open questions.
+7. **Neighbours.** Cells on one level share a step, and adjacent levels differ by at most 4 times. There is no mid-step
+   wake-up: if any cell breaks its limit, the whole coarse step is rejected and retried at half length, so rung runs
+   require `global_step_max_retries >= 1`. If more than 5% of coarse steps are retried, show the owner. Particles get
+   no neighbour limit.
 8. **Synchronization.** Regrid, rebalance, restart, output and every event (stars, feedback, black hole seeds and
    mergers) happen at coarse step ends only. Interior restart stays refused.
-9. **Coarse step cap.** While star-forming gas, young stars or active black holes exist on any rank, the coarse step
-   is at most `dt_max` = 1 Myr, set in the deck. Cooling, chemistry and heating stay on each level's own step.
+9. **Coarse step cap.** While any rank holds star-forming gas, young stars, or AGN energy waiting to be released, the
+   coarse step is at most `dt_max` = 1 Myr, set in the deck. An accreting black hole bounds the step through its
+   accretion limit. Cooling, chemistry and heating stay on each level's own step.
 10. **Ranks.** Reuse the per-level ghost exchange. A rank with nothing active still joins every collective.
 
 The work is built into the global-step loop, not the dark-matter block driver, so retry, output and regrid stay as
 they are.
 
-### Readings to correct if wrong
+### Definitions and first delivery
 
-- Decision 4 applies to the global step as well as to rungs, so that a one-rung run still matches the global step
-  bit for bit. This changes present global-step results with gravity. Reference values will be reported, not edited
-  to pass.
-- "Young stars" means stars whose core-collapse supernovae or pre-supernova winds are still to come, by the yield
-  table and `ssp_cc_mass_min_msun`. "Active black hole" means a non-zero accretion rate or unreleased AGN energy.
+- **Gravity work ships first,** as its own pull request before the rest of A12, for hydro only and for global steps too.
+  The old method stays behind a switch until the owner has seen before and after: energy drift, cold-gas temperature
+  and RUN 0. MHD changes with B8.
+- "Young stars" are stars whose core-collapse supernovae or pre-supernova winds are still to come, by the yield table
+  and `ssp_cc_mass_min_msun`.
 - Work from mass flux changes internal energy by a truncation-level amount, which Springel notes can drift the gas
   temperature. The dual-energy switch stays as it is. If a test goes negative in internal energy, work stops and the
   owner is asked.
-
-## Open questions for the owner
-
-1. **Neighbour limit and wake-up rule.** Work step 4 of the order requires a limit on neighbouring rung differences with
-   a wake-up rule. Proposed in its place: adjacent levels' steps differ by at most 4 times (the factor
-   [SWIFT](https://swift.strw.leidenuniv.nl/docs/TimeStepping/timestep_limiter.html) uses between neighbouring
-   particles), and a broken limit rejects the coarse step instead of waking cells. Particles get no neighbour limit.
-   Until answered, the order's requirement stands.
-2. **MHD ratio.** MHD specification section 7.4 requires ratio-two subcycling. The clock contract keeps MHD at 2, so
-   extra substeps would not apply to MHD runs in B8 unless the specification is amended.
 
 ## Memory and rollback
 
@@ -98,8 +89,8 @@ The main comparison runs with random star formation off.
 - **Energy drift:** the residual of the expanding-universe (Layzer-Irvine) energy balance, with radiative and feedback
   terms from the source ledgers, divided by K + U + |W| of the fine run at the same time. No potential energy
   diagnostic was found in the code, so one has to be written for the test.
-- **Limit:** |drift(rung)| <= 1.01 x |drift(fine)| for both; the energy residual can have either sign. This is the stricter reading of "at most 1% above". The looser
-  one, one percentage point of the scale above, is used only if the owner chooses it.
+- **Limits:** |energy drift(rung)| <= |energy drift(fine)| + 0.01 and |momentum drift(rung)| <= |momentum drift(fine)| +
+  0.001, on the scales above.
 - **Convergence:** drift(rung) must shrink when every step is halved.
 - **One rung:** matches the global step bit for bit.
 - **Cap:** runs with `dt_max` of 0.5, 1 and 2 Myr and several random seeds. If stellar mass changes by more than 5%
@@ -122,5 +113,5 @@ Each step starts from a failing test; refusals are removed last.
 5. Regrid, retry, restart, 1, 2 and 4 ranks.
 6. Remove refusals, then time a run at equal error.
 
-B8 follows directly after A12. Shared files: `time_coordinator.cpp`, `gravity_runtime.cpp`, `hydro_amr_runtime.cpp`,
+A12 comes first, then B11, then B8. Shared files: `time_coordinator.cpp`, `gravity_runtime.cpp`, `hydro_amr_runtime.cpp`,
 `source_runtime.cpp`, `amr_hydro_orchestrator.cpp`. The deck key and schema number are lead-owned.

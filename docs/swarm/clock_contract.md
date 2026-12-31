@@ -11,9 +11,8 @@ not implemented, and those runs stay refused with rungs until their orders land.
 2. Physical time, scale factor and kick and drift factors come from one `CosmologicalTimeline`. No module computes
    its own.
 3. A gas level takes `N_L` substeps: `N_L` is a power of two, `N_(L+1) / N_L` is between the refinement ratio (2) and
-   64. Counts are fixed for the coarse step and agreed by all ranks, including empty ones. A participant may require a
-   fixed ratio. MHD requires exactly 2 (MHD specification section 7.4), so a run with MHD uses 2 until the owner amends
-   that specification.
+   4. Counts are fixed for the coarse step, recomputed for the next one after its events, and agreed by all ranks, including empty ones. A participant may require a
+   fixed ratio. MHD uses exactly 2 (MHD specification section 7.4; owner, 31 December).
 4. Particles take their own power-of-two rungs on the same ticks.
 
 ## What each solver declares
