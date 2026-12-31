@@ -423,9 +423,15 @@ MhdRiemann::Result MhdRiemann::solve(MhdAxis axis,
       (sdr * local_right.rho * pt_left - sdl * local_left.rho * pt_right +
        local_left.rho * local_right.rho * sdr * sdl * (local_right.vn - local_left.vn)) /
       denom_contact;
-  if (!std::isfinite(pt_star) || !(pt_star > 0.0)) {
+  // pt_star is a term of the momentum and energy fluxes, not the pressure of a
+  // state, and its sign is not an admissibility condition: with these speeds it
+  // is negative in any cold supersonic expansion, where the star densities and
+  // thermal energies (checked below) are still positive (order B12).
+  if (!std::isfinite(pt_star)) {
     return solveHlle(axis, left, right, shared_normal_b_comoving, gamma_adiabatic);
   }
+  // Positive pressure scale for the two degeneracy thresholds.
+  const double pressure_scale = pt_star > 0.0 ? pt_star : std::max(pt_left, pt_right);
 
   struct StarSide {
     double rho = 0.0;
@@ -446,7 +452,7 @@ MhdRiemann::Result MhdRiemann::solve(MhdAxis axis,
     const double sm_minus_u = speed_contact - state.vn;
     star.rho = state.rho * sd / (speed - speed_contact);
     const double denom = state.rho * sd * (speed - speed_contact) - bn * bn;
-    if (std::abs(denom) <= k_degenerate_relative * pt_star) {
+    if (std::abs(denom) <= k_degenerate_relative * pressure_scale) {
       star.vt1 = state.vt1;
       star.vt2 = state.vt2;
       star.bt1 = state.bt1;
@@ -521,7 +527,7 @@ MhdRiemann::Result MhdRiemann::solve(MhdAxis axis,
   const double speed_star_right = speed_contact + std::abs(bn) / sqrt_rho_right;
   // B_n -> 0 collapses both rotational waves onto the contact; the double-star
   // region has zero width and the flux is F_L* or F_R* (MK05 section 4).
-  const bool vanishing_normal_field = bn * bn <= k_degenerate_relative * pt_star;
+  const bool vanishing_normal_field = bn * bn <= k_degenerate_relative * pressure_scale;
   if (vanishing_normal_field) {
     flux = speed_contact >= 0.0 ? f_star_left : f_star_right;
   } else if (speed_star_left >= 0.0) {
