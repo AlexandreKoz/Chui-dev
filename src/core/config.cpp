@@ -1736,7 +1736,6 @@ struct ConfigKeySpec {
       {"numerics.amr_predictive_event_lookahead_years", "0.0"},
       {"numerics.amr_regrid_interval_steps", "1"},
       {"numerics.amr_regrid_max_operations", "64"},
-      {"numerics.amr_root_block_cells", "0"},
       {"numerics.amr_refine_cell_mass_code", "0.0"},
       {"numerics.amr_refine_jump_threshold", "0.0"},
       {"numerics.amr_refine_jeans_cells", "4.0"},
@@ -5403,9 +5402,14 @@ using internal::roundTripDoubleToString;
   frozen.config.numerics.amr_regrid_max_operations = parseNumber<int>(
       requireString(entries, consumed, "numerics.amr_regrid_max_operations",
                     defaultFor("numerics.amr_regrid_max_operations")), "numerics.amr_regrid_max_operations");
+  // Unset: 8 cells a side (owner, 31 December 2026) for a regridding cosmological
+  // cube, whose gas is a lattice; 0 elsewhere, where the gas need not be one.
   frozen.config.numerics.amr_root_block_cells = parseNumber<int>(
       requireString(entries, consumed, "numerics.amr_root_block_cells",
-                    defaultFor("numerics.amr_root_block_cells")), "numerics.amr_root_block_cells");
+                    frozen.config.mode.mode == SimulationMode::kCosmoCube &&
+                            frozen.config.numerics.amr_regrid_mode == AmrRegridConfigMode::kAutomatic
+                        ? "8" : "0"),
+      "numerics.amr_root_block_cells");
   frozen.config.numerics.amr_refine_cell_mass_code = parseFloating(
       requireString(entries, consumed, "numerics.amr_refine_cell_mass_code",
                     defaultFor("numerics.amr_refine_cell_mass_code")), "numerics.amr_refine_cell_mass_code");
