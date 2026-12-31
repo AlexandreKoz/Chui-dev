@@ -534,6 +534,8 @@ void recorderCases(const par::MpiContext& mpi, const fs::path& base) {
       (void)mpi.allreduceSumUint64(0U);
     };
     const auto before = lightconeFiles(dir);
+    // Every rank has listed the files before rank 0 changes them.
+    (void)mpi.allreduceSumUint64(0U);
     const std::string tau_name = "lightcone_lightcone_tau_e.fits";
     const std::string y_name = "lightcone_lightcone_compton_y.fits";
     const std::string summary_name = "lightcone_lightcone_summary.txt";
@@ -971,6 +973,8 @@ void healpixWorkflowCases(const par::MpiContext& mpi, const fs::path& base) {
   // The summary check covers the HEALPix tables too.
   const fs::path dir = base / "whole" / "run";
   const auto before = lightconeFiles(dir);
+  // Every rank has listed the files before rank 0 changes them.
+  (void)mpi.allreduceSumUint64(0U);
   if (g_rank == 0) fs::remove(dir / "lightcone_lightcone_tau_e.fits");
   (void)mpi.allreduceSumUint64(0U);
   const auto end = cosmosim::io::readRestartCheckpointHdf5(whole.restart_path);
