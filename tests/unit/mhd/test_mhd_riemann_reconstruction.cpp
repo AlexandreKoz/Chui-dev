@@ -2,6 +2,7 @@
 // signed fan bounds, first-order fallback validity, PLM/PPM stencils and
 // characteristic PPM bounds. Source written, NOT EXECUTED.
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -186,6 +187,95 @@ void testCosmicRayPressureSpeed() {
   CHUI_REQUIRE(stiff.flux.max_fast_speed > plain.flux.max_fast_speed);
 }
 
+// B12: in a cold supersonic expansion the HLLD middle total pressure is negative
+// with the Davis/Einfeldt outer speeds, while the star densities and thermal
+// energies stay positive. Such a face must keep HLLD. With B = 0 the HLLD flux
+// is the HLLC flux of the same speeds, computed here independently.
+void testColdSupersonicExpansionKeepsHlld() {
+  const MhdPrimitiveState left = state(1.0, {-10.0, 0.3, -0.2}, 1.0e-4, {0.0, 0.0, 0.0});
+  const MhdPrimitiveState right = state(0.5, {12.0, -0.1, 0.4}, 2.0e-4, {0.0, 0.0, 0.0});
+  const MhdRiemann::Result solved =
+      MhdRiemann::solve(MhdAxis::kX, left, right, 0.0, k_gamma, MhdRiemann::Solver::kHlld);
+  CHUI_REQUIRE(solved.valid && !solved.used_hlle);
+
+  const double s_left = solved.flux.slowest_signal_speed;
+  const double s_right = solved.flux.fastest_signal_speed;
+  const double m_left = left.rho_comoving * (s_left - left.vel_x_peculiar);
+  const double m_right = right.rho_comoving * (s_right - right.vel_x_peculiar);
+  const double s_contact = (right.pressure_comoving - left.pressure_comoving +
+                            m_left * left.vel_x_peculiar - m_right * right.vel_x_peculiar) /
+      (m_left - m_right);
+  const double p_star =
+      left.pressure_comoving + m_left * (s_contact - left.vel_x_peculiar);
+  CHUI_REQUIRE(p_star < 0.0);
+
+  const bool take_left = s_contact >= 0.0;
+  const MhdPrimitiveState& side = take_left ? left : right;
+  const double s = take_left ? s_left : s_right;
+  const std::array<double, 8> f = physicalFluxX(side);
+  const MhdConservedState u = primitiveToConserved(side, k_gamma);
+  const double rho_star =
+      side.rho_comoving * (s - side.vel_x_peculiar) / (s - s_contact);
+  const double energy_star = rho_star *
+      (u.total_energy_density_comoving / side.rho_comoving +
+       (s_contact - side.vel_x_peculiar) *
+           (s_contact + side.pressure_comoving /
+                            (side.rho_comoving * (s - side.vel_x_peculiar))));
+  const std::array<double, 5> expected{
+      f[0] + s * (rho_star - side.rho_comoving),
+      f[1] + s * (rho_star * s_contact - u.momentum_density_x_comoving),
+      f[2] + s * (rho_star * side.vel_y_peculiar - u.momentum_density_y_comoving),
+      f[3] + s * (rho_star * side.vel_z_peculiar - u.momentum_density_z_comoving),
+      f[4] + s * (energy_star - u.total_energy_density_comoving)};
+  const std::array<double, 8> numerical = asArray(solved.flux);
+  for (std::size_t m = 0; m < 5U; ++m) {
+    CHUI_REQUIRE(std::abs(numerical[m] - expected[m]) <= 1.0e-11 * (1.0 + std::abs(expected[m])));
+  }
+}
+
+// B12: a first-order HLLD update of a cold, magnetized double rarefaction
+// (speeds far above the sound speed) never falls back and stays admissible.
+void testColdRarefactionStaysPositive() {
+  constexpr std::size_t n = 64;
+  constexpr double bn = 1.0e-3;
+  std::array<MhdConservedState, n> cells{};
+  for (std::size_t i = 0; i < n; ++i) {
+    cells[i] = primitiveToConserved(
+        state(1.0, {i < n / 2 ? -10.0 : 10.0, 0.0, 0.0}, 1.0e-4, {bn, 1.0e-3, 0.0}), k_gamma);
+  }
+  for (int step = 0; step < 40; ++step) {
+    std::array<MhdPrimitiveState, n> w{};
+    for (std::size_t i = 0; i < n; ++i) {
+      CHUI_REQUIRE(recoverPrimitive(cells[i], k_gamma, w[i]));
+    }
+    std::array<MhdRiemannFlux, n + 1U> flux{};
+    double speed = 0.0;
+    for (std::size_t face = 0; face <= n; ++face) {
+      const MhdRiemann::Result solved = MhdRiemann::solve(
+          MhdAxis::kX, w[face == 0U ? 0U : face - 1U], w[face == n ? n - 1U : face], bn, k_gamma,
+          MhdRiemann::Solver::kHlld);
+      CHUI_REQUIRE(solved.valid && !solved.used_hlle);
+      flux[face] = solved.flux;
+      speed = std::max({speed, std::abs(solved.flux.slowest_signal_speed),
+                        std::abs(solved.flux.fastest_signal_speed)});
+    }
+    const double ratio = 0.4 / speed;  // dt / dx
+    for (std::size_t i = 0; i < n; ++i) {
+      cells[i].rho_comoving -= ratio * (flux[i + 1U].mass_flux - flux[i].mass_flux);
+      cells[i].momentum_density_x_comoving -=
+          ratio * (flux[i + 1U].momentum_flux[0] - flux[i].momentum_flux[0]);
+      cells[i].momentum_density_y_comoving -=
+          ratio * (flux[i + 1U].momentum_flux[1] - flux[i].momentum_flux[1]);
+      cells[i].momentum_density_z_comoving -=
+          ratio * (flux[i + 1U].momentum_flux[2] - flux[i].momentum_flux[2]);
+      cells[i].total_energy_density_comoving -=
+          ratio * (flux[i + 1U].energy_flux - flux[i].energy_flux);
+      cells[i].by_comoving -= ratio * (flux[i + 1U].magnetic_flux[1] - flux[i].magnetic_flux[1]);
+      cells[i].bz_comoving -= ratio * (flux[i + 1U].magnetic_flux[2] - flux[i].magnetic_flux[2]);
+    }
+  }
+}
+
 void testScalarLimiters() {
   const auto linear = MhdStepOperator::reconstructPlmMc(0.0, 1.0, 2.0);
   CHUI_REQUIRE(linear.first == 0.5 && linear.second == 1.5);
@@ -251,6 +341,8 @@ int main() {
   testSignedBoundsAndFallback();
   testAxisRotation();
   testCosmicRayPressureSpeed();
+  testColdSupersonicExpansionKeepsHlld();
+  testColdRarefactionStaysPositive();
   testScalarLimiters();
   testCharacteristicPpm();
   return 0;
