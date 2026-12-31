@@ -8,6 +8,7 @@
 #include "cosmosim/workflows/runtime_services.hpp"
 #include "cosmosim/workflows/time_coordinator.hpp"
 #include "cosmosim/workflows/analysis_runtime.hpp"
+#include "workflows/internal/gas_gravity_work.hpp"
 #include "workflows/internal/initial_condition_runtime.hpp"
 #include "cosmosim/workflows/migration_balance_runtime.hpp"
 #include "workflows/internal/output_restart_runtime.hpp"
@@ -571,12 +572,15 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
     }
     mpi_context.rethrowCollectivePreparationFailure(resume_failure, "keeping earlier run records");
   }
+  internal::GasGravityWorkLedger gas_gravity_work_ledger;
   const RuntimeServices runtime_services{
       .mpi_context = mpi_context,
       .profiler = profiler,
       .memory_governor = &memory_governor,
       .console_reporter = &console_reporter,
-      .deterministic_execution = true};
+      .deterministic_execution = true,
+      .gas_gravity_work = config.numerics.gas_gravity_work == core::GasGravityWork::kMassFlux
+          ? &gas_gravity_work_ledger : nullptr};
   const FailureCoordinator failure_coordinator(runtime_services);
   const internal::MigrationBalanceRuntime migration_balance(
       config, runtime_services);

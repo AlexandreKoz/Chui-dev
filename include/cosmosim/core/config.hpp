@@ -702,7 +702,13 @@ struct CosmologyConfig {
   bool ncdm_temperature_ratio_instantaneous_decoupling = false;
 };
 
+// How gravity does work on gas. kVelocityKick: only the half kicks change the
+// kinetic energy. kMassFlux: the internal energy also takes the difference to
+// the mass-flux work of Springel 2010 (arXiv:0901.4107) eq. 94.
+enum class GasGravityWork : std::uint8_t { kVelocityKick = 0, kMassFlux = 1 };
+
 struct NumericsConfig {
+  GasGravityWork gas_gravity_work = GasGravityWork::kVelocityKick;
   double a_begin = 1.0;
   double a_end = 1.0;
   double z_begin = 0.0;

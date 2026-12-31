@@ -2602,6 +2602,14 @@ if(COSMOSIM_ENABLE_TESTS)
     PROPERTIES RESOURCE_LOCK transform_fuzz_hdf5)
   set_tests_properties(validation_transform_fuzz_invariants_long PROPERTIES LABELS "validation;integration;fuzz")
 
+  if(COSMOSIM_ENABLE_HDF5)
+    # A12: gravity work on gas from the mass flux of the gas update.
+    add_executable(test_integration_gas_gravity_work tests/integration/test_gas_gravity_work.cpp)
+    target_link_libraries(test_integration_gas_gravity_work PRIVATE cosmosim_all)
+    add_test(NAME integration_gas_gravity_work COMMAND test_integration_gas_gravity_work)
+    set_tests_properties(integration_gas_gravity_work PROPERTIES LABELS "integration;runtime_truth;gravity" RUN_SERIAL TRUE)
+  endif()
+
   add_executable(test_integration_softening_ownership_invariants tests/integration/test_softening_ownership_invariants.cpp)
   target_link_libraries(test_integration_softening_ownership_invariants PRIVATE cosmosim_all)
   add_test(NAME integration_softening_ownership_invariants COMMAND test_integration_softening_ownership_invariants)

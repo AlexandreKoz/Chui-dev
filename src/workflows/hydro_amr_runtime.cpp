@@ -57,6 +57,7 @@
 #include "workflows/internal/runtime_stage_resource_access.hpp"
 #include "workflows/internal/cartesian_gas_cell_layout.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
+#include "workflows/internal/gas_gravity_work.hpp"
 #include "workflows/internal/gas_composition_cache.hpp"
 #include "workflows/internal/amr_migration_payload.hpp"
 #include "workflows/internal/amr_geometry_assurance.hpp"
@@ -772,6 +773,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         m_mode_policy(mode_policy),
         m_mpi_context(services.mpi_context),
         m_memory_governor(services.memory_governor),
+        m_gas_gravity_work(services.gas_gravity_work),
         m_units(core::makeUnitSystem(
             config.units.length_unit, config.units.mass_unit, config.units.velocity_unit)),
         m_temperature_k_per_internal_energy_code(temperatureKelvinPerInternalEnergyCode(m_units)),
@@ -1506,7 +1508,14 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
             "hydro.composition_transport.delta_buffer");
       }
       source_context.face_mass_flux_sink = composition_flux.get();
-      composition_flux->beginAdvance(m_geometry, m_dense_row_by_geometry_row, {});
+    }
+    if (m_gas_gravity_work != nullptr && m_mpi_context.isEnabled() && m_mpi_context.worldSize() > 1) {
+      throw std::runtime_error(
+          "numerics.gas_gravity_work = mass_flux needs the AMR hydro path on more than one rank");
+    }
+    attachGasGravityWork(context, source_context);
+    if (source_context.face_mass_flux_sink != nullptr) {
+      source_context.face_mass_flux_sink->beginAdvance(m_geometry, m_dense_row_by_geometry_row, {});
     }
     // Audit F2: a source that cannot integrate the full accepted interval
     // throws StageNumericalRetryRequest from inside the solver. The solver
@@ -1574,8 +1583,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     } catch (const core::StageNumericalRetryRequest& retry) {
       source_retry_failure = retry.what();
     }
-    if (composition_flux != nullptr) {
-      composition_flux->endAdvance();
+    if (source_context.face_mass_flux_sink != nullptr) {
+      source_context.face_mass_flux_sink->endAdvance();
     }
     if (source_retry_failure.empty() && shadow_sample) {
       // Fixed-grid ghosts are self-contained (physical/periodic) or imported
@@ -2747,7 +2756,87 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         .redshift = redshift,
         .dual_energy = m_solver.numericsPolicy().dual_energy.mode != hydro::HydroDualEnergyMode::kOff,
         .dual_energy_eta = m_solver.numericsPolicy().dual_energy.thermal_fraction_switch,
-        .dual_energy_neighbor_eta = m_solver.numericsPolicy().dual_energy.neighbor_energy_switch};
+        .dual_energy_neighbor_eta = m_solver.numericsPolicy().dual_energy.neighbor_energy_switch,
+        .reflux_mass_sink = m_gas_gravity_work};
+  }
+
+  // Put the mass-flux ledger in front of the face-mass sink for this sweep.
+  void attachGasGravityWork(
+      const core::StepContext& context, hydro::HydroSourceContext& source_context) const {
+    internal::GasGravityWorkLedger* ledger = m_gas_gravity_work;
+    if (ledger == nullptr) return;
+    if (!ledger->isOpen(context.state.cells.size())) {
+      throw std::runtime_error("mass-flux gravity work: hydro ran without the opening gravity kick");
+    }
+    ledger->setForward(source_context.face_mass_flux_sink);
+    source_context.face_mass_flux_sink = ledger;
+  }
+
+  // Internal energy takes the mass-flux work g.D/a minus the kinetic energy
+  // the two half kicks add. The closing kick has not run yet; its effect is the
+  // one it will have with the current force. Cells whose thermal energy the
+  // dual-energy switch does not take from the total energy are left alone.
+  void applyGasGravityWork(core::StepContext& context, double scale_factor, double redshift) {
+    internal::GasGravityWorkLedger* ledger = m_gas_gravity_work;
+    if (ledger == nullptr) return;
+    ledger->setForward(nullptr);
+    const auto accel_x = ledger->gravity().cellAccelX();
+    const auto accel_y = ledger->gravity().cellAccelY();
+    const auto accel_z = ledger->gravity().cellAccelZ();
+    const std::size_t cell_count = context.state.cells.size();
+    if (accel_x.size() != cell_count || accel_y.size() != cell_count || accel_z.size() != cell_count) {
+      throw std::runtime_error("mass-flux gravity work: gas force cache does not match the gas rows");
+    }
+    const double k_post = context.timeline_step.second_kick_factor_code;
+    const double drag_post = context.timeline_step.second_hubble_drag_factor;
+    const double a_mid = std::sqrt(context.timeline_step.scale_factor_begin *
+                                   context.timeline_step.scale_factor_end);
+    const amr::AmrThermodynamicCachePolicy cache = amrThermodynamicCachePolicy(scale_factor, redshift);
+    const auto rows = internal::selectAuthoritativeGravitySourceRows(
+        context.state, static_cast<std::uint32_t>(m_mpi_context.worldRank()),
+        static_cast<std::uint32_t>(std::max(m_mpi_context.worldSize(), 1)), "mass-flux gravity work");
+    for (const std::uint32_t row : rows.gas_cell_rows) {
+      const double mass = context.state.cells.mass_code[row];
+      if (!(mass > 0.0)) continue;
+      const auto cell = ledger->cell(row);
+      const std::array<double, 3> g{accel_x[row], accel_y[row], accel_z[row]};
+      const std::array<double, 3> v{context.state.gas_cells.velocity_x_peculiar[row],
+                                    context.state.gas_cells.velocity_y_peculiar[row],
+                                    context.state.gas_cells.velocity_z_peculiar[row]};
+      double work = 0.0;
+      double closing_change = 0.0;
+      double speed_squared = 0.0;
+      for (std::size_t axis = 0; axis < 3U; ++axis) {
+        work += 0.5 * (cell.opening_accel[axis] + g[axis]) * cell.moment[axis] / a_mid;
+        const double dragged = drag_post * v[axis];
+        const double kicked = dragged + k_post * g[axis];
+        closing_change += 0.5 * mass * (kicked * kicked - dragged * dragged);
+        speed_squared += v[axis] * v[axis];
+      }
+      const double u = context.state.gas_cells.internal_energy_code[row];
+      if (cache.dual_energy && u < cache.dual_energy_eta * (u + 0.5 * speed_squared)) continue;
+      const double new_u = u + (work - cell.opening_kinetic_change - closing_change) / mass;
+      if (!(new_u > 0.0) || !std::isfinite(new_u)) {
+        throw std::runtime_error(
+            "mass-flux gravity work would make the internal energy of gas cell " +
+            std::to_string(context.state.gas_cells.gas_cell_id[row]) + " non-positive (u=" +
+            std::to_string(u) + "); use numerics.gas_gravity_work = velocity_kick");
+      }
+      context.state.gas_cells.internal_energy_code[row] = new_u;
+      context.state.gas_cells.pressure_code[row] =
+          (k_gamma_adiabatic - 1.0) * context.state.gas_cells.density_code[row] * new_u;
+      (void)hydro::refreshGasThermodynamicCell(
+          context.state, row,
+          hydro::GasThermodynamicRefreshPolicy{
+              .adiabatic_index = k_gamma_adiabatic,
+              .density_floor_code = 1.0e-14,
+              .pressure_floor_code = 1.0e-14,
+              .scale_factor = scale_factor,
+              .redshift = redshift,
+              .closure = cache.closure,
+              .temperature_k_per_internal_energy_code = cache.temperature_k_per_internal_energy_code});
+    }
+    ledger->close();
   }
 
   // Validation predicate of the fixed-grid hydro transaction: every staged
@@ -4462,6 +4551,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         source_context.face_mass_flux_sink = composition_flux.get();
       }
     }
+    attachGasGravityWork(context, source_context);
     // C04-02/03: on the synchronized distributed path the production donor
     // fraction exchange (completeDistributedCompositionTransport) delivers
     // the step-start fractions of remote donor cells; the shadow holds its
@@ -4747,6 +4837,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     // C04: post-hydro production endpoint of every sampled domain, after the
     // composition commit and BEFORE an automatic regrid can change identity.
     recordShadowChronologyPoint(context, hydro::HydroShadowChronologyPoint::kPostHalfBegin);
+    applyGasGravityWork(context, update.scale_factor, source_context.redshift);
     runAutomaticAmrRegrid(context, amr_options, regrid_remote_neighbors);
     // H01 telemetry: CTU interface outcomes summed over ranks (the per-rank
     // values above are summed over patches and recursive level clocks). The
@@ -6409,6 +6500,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   const core::ModePolicy& m_mode_policy;
   const parallel::MpiContext& m_mpi_context;
   core::MemoryGovernor* m_memory_governor = nullptr;
+  internal::GasGravityWorkLedger* m_gas_gravity_work = nullptr;
   // P1-GEOMETRY: cached exact leaf-tiling proof (identical on every rank).
   internal::AmrGeometryAssurance m_geometry_assurance;
   std::uint64_t m_last_geometry_proof_patches = 0U;

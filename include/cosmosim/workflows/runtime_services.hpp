@@ -17,6 +17,9 @@ class MpiContext;
 namespace cosmosim::workflows {
 
 class RuntimeConsoleReporter;
+namespace internal {
+class GasGravityWorkLedger;
+}
 
 // Process-lifetime dependencies are created by the composition root and
 // borrowed by runtime components. Services must never create replacement MPI
@@ -31,6 +34,9 @@ struct RuntimeServices {
   // scientific state and may be null for tests/embedded workflows.
   RuntimeConsoleReporter* console_reporter = nullptr;
   bool deterministic_execution = true;
+  // Non-null only for numerics.gas_gravity_work = mass_flux: written by the
+  // gravity half kick, consumed by the hydro stage.
+  internal::GasGravityWorkLedger* gas_gravity_work = nullptr;
 };
 
 // Collective-safe phase gate. Every rank must call the gate for a given phase;

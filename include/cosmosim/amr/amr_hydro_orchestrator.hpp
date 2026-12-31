@@ -46,6 +46,8 @@ struct AmrThermodynamicCachePolicy {
   // Neighbourhood test of the hydro solver (HydroDualEnergyPolicy). At reflux
   // the neighbours are the face neighbours inside the coarse cell's own patch.
   double dual_energy_neighbor_eta = 0.0;
+  // Optional observer of the reflux mass correction (gas gravity work).
+  hydro::HydroFaceMassFluxSink* reflux_mass_sink = nullptr;
 };
 
 // CHUI Part 3 Milestone I: reflux interval of one coarse/fine level pair

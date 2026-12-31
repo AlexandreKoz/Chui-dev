@@ -1746,6 +1746,7 @@ struct ConfigKeySpec {
       {"numerics.amr_refine_vorticity", "0.0"},
       {"numerics.gravity_softening", "1.0 kpc"},
       {"numerics.gravity_softening_gas", ""},
+      {"numerics.gas_gravity_work", "velocity_kick"},
       {"numerics.gravity_softening_dark_matter", ""},
       {"numerics.gravity_softening_star", ""},
       {"numerics.gravity_softening_black_hole", ""},
@@ -3212,6 +3213,11 @@ void validateConfig(const SimulationConfig& config) {
     }
   };
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_gas_kpc_comoving, "numerics.gravity_softening_gas");
+  if (config.numerics.gas_gravity_work == GasGravityWork::kMassFlux &&
+      (config.mhd.enabled || config.numerics.hydro_shadow_enabled)) {
+    throw ConfigError(
+        "numerics.gas_gravity_work = mass_flux is hydro only: disable mhd.enabled and the hydro shadow reference");
+  }
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_dark_matter_kpc_comoving, "numerics.gravity_softening_dark_matter");
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_star_kpc_comoving, "numerics.gravity_softening_star");
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_black_hole_kpc_comoving, "numerics.gravity_softening_black_hole");
@@ -3994,6 +4000,10 @@ using internal::roundTripDoubleToString;
     stream << '\n';
   };
   emitOptionalSoftening("gravity_softening_gas", frozen.config.numerics.gravity_softening_gas_kpc_comoving);
+  // Written only when not the default, so earlier dumps and restarts are unchanged.
+  if (frozen.config.numerics.gas_gravity_work == GasGravityWork::kMassFlux) {
+    stream << "gas_gravity_work = mass_flux\n";
+  }
   emitOptionalSoftening("gravity_softening_dark_matter", frozen.config.numerics.gravity_softening_dark_matter_kpc_comoving);
   emitOptionalSoftening("gravity_softening_star", frozen.config.numerics.gravity_softening_star_kpc_comoving);
   emitOptionalSoftening("gravity_softening_black_hole", frozen.config.numerics.gravity_softening_black_hole_kpc_comoving);
@@ -5409,6 +5419,15 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "numerics.gravity_softening", "1.0 kpc"),
       frozen.config.units.length_unit,
       "numerics.gravity_softening");
+  {
+    const std::string value = requireString(
+        entries, consumed, "numerics.gas_gravity_work", defaultFor("numerics.gas_gravity_work"));
+    if (value != "velocity_kick" && value != "mass_flux") {
+      throw ConfigError("numerics.gas_gravity_work must be velocity_kick or mass_flux");
+    }
+    frozen.config.numerics.gas_gravity_work =
+        value == "mass_flux" ? GasGravityWork::kMassFlux : GasGravityWork::kVelocityKick;
+  }
   auto parseOptionalSofteningKpc = [&](const char* key) -> double {
     const std::string value = requireString(entries, consumed, key, defaultFor(key));
     if (trim(value).empty()) {
