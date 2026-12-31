@@ -5402,13 +5402,17 @@ using internal::roundTripDoubleToString;
   frozen.config.numerics.amr_regrid_max_operations = parseNumber<int>(
       requireString(entries, consumed, "numerics.amr_regrid_max_operations",
                     defaultFor("numerics.amr_regrid_max_operations")), "numerics.amr_regrid_max_operations");
-  // Unset: 8 cells a side (owner, 31 December 2026) for a regridding cosmological
-  // cube, whose gas is a lattice; 0 elsewhere, where the gas need not be one.
+  // Unset (owner, 31 December 2026): 8 cells a side, or 16 with MHD, whose ghost
+  // memory per cell does not fit MP02 in 8-cell blocks, for a regridding
+  // cosmological cube, whose gas is a lattice; 0 elsewhere. [mhd] is parsed
+  // later, so the deck entry is read here.
+  const auto mhd_entry = entries.find("mhd.enabled");
+  const bool magnetized = mhd_entry != entries.end() && parseBool(mhd_entry->second.value, "mhd.enabled");
+  const bool blocks_by_default = frozen.config.mode.mode == SimulationMode::kCosmoCube &&
+      frozen.config.numerics.amr_regrid_mode == AmrRegridConfigMode::kAutomatic;
   frozen.config.numerics.amr_root_block_cells = parseNumber<int>(
       requireString(entries, consumed, "numerics.amr_root_block_cells",
-                    frozen.config.mode.mode == SimulationMode::kCosmoCube &&
-                            frozen.config.numerics.amr_regrid_mode == AmrRegridConfigMode::kAutomatic
-                        ? "8" : "0"),
+                    !blocks_by_default ? "0" : magnetized ? "16" : "8"),
       "numerics.amr_root_block_cells");
   frozen.config.numerics.amr_refine_cell_mass_code = parseFloating(
       requireString(entries, consumed, "numerics.amr_refine_cell_mass_code",
