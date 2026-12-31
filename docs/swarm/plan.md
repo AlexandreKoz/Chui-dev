@@ -4,14 +4,84 @@ Dec 23, 2026 · @Alexandre de Sena Kozlowski
 
 The swarm finishes all four existing CHUÍ campaigns at source level, then hands one frozen commit to integrated validation. It starts from `main` at `2d3f359`. The audits of 23 December 2026 read the commit before it, `6eee1a5`.
 
+## Owner decision of 31 December 2026
+
+This section comes first. Where any other part of this plan differs, it wins.
+
+**Goal:** CHUI runs a full-physics cosmological cube that forms galaxies, with the code complete to the owner's
+specification. The CHUÍ Master Project Charter v1.1 (18 December 2026) is the top-level reference; detailed
+specifications decide inside their area. The charter is not in the repository.
+
+### Scope
+
+The four original campaigns stay mandatory. **P-04** is added: bound subhalos, meaning unbinding, nested systems, a
+catalogue and links between snapshots. `P-01`, `P-02`, `P-03`, `P-05`, `P-15` and all `R` items are future research: no
+new work on them.
+
+### Target runs
+
+Each is a `cosmo_cube` of small size on 1, 2 and 4 ranks, with AMR, restart and output.
+
+| Run | Physics | Order |
+| --- | --- | --- |
+| RUN 0 | Dark matter, gas, non-legacy cooling, star formation, feedback, enrichment, halo and subhalo catalogue | A26 (`orders/a26.md`) |
+| RUN 1 | RUN 0 plus ideal MHD, black holes and AGN | A27 (`orders/a27.md`) |
+| RUN 2 | RUN 1 plus ionizing radiation, cosmic rays, non-ideal MHD and massive neutrinos | A28 (`orders/a28.md`) |
+
+On 31 December, RUN 0 and RUN 1 are tried and every refusal and crash is reported in order, and RUN 2 is worked through
+on paper.
+
+### Priority
+
+1. What stops RUN 0. P-04 runs beside it.
+2. What stops RUN 1.
+3. `A12` and `B8`.
+4. `D3` and `C7`.
+5. `C10`.
+
+`B12` is brought forward. `B13` is the new order for MHD with the effective multiphase ISM. **The owner sees the A12
+design before any solver code is written.** Zoom, galaxy and cluster modes follow the cube.
+
+### Closing rules
+
+1. Condition 3 covers a requirement's own memory. Shared memory (A24) is its own row and must close before the final
+   freeze. This replaces rule 10 of 29 December.
+2. Reserve every array that can exceed 1% of peak memory. Cover the rest with one safety reserve, admitted at startup
+   and checked against measured peak memory.
+3. Each requirement's checklist is frozen from its specification. A later finding blocks closure only for wrong
+   results, lost data, a crash, or an unmet item already on the list. Anything else gets a new order.
+4. One owner per requirement, at most three requirements open at once. `MHD-C20-02` is reviewed as a whole on
+   31 December: it is closed, or what fails is listed exactly.
+5. The owner does scientific validation and convergence. The swarm delivers code, decks, harness and correctness tests:
+   conservation, restart, rank independence and analytic checks. A validation-only row is marked **ready for owner**,
+   not complete.
+6. A refusal is never bypassed just to make a run start, and no tolerance or test is loosened.
+7. The daily report says how far each RUN gets, then the requirements source complete.
+
+### Open points for the owner
+
+Recorded on 31 December while writing the decision down. None is resolved here.
+
+| # | Point |
+| --- | --- |
+| 1 | Charter section 13 puts physical tracers, qualified zoom and gas-attached dust next, and its gate G5 lists `P-01` to `P-06`. The decision defers `P-01`, `P-02`, `P-03` and `P-05`. The decision is followed. The original campaign's live dust (`BAR-D01`) is read as still mandatory |
+| 2 | `P-06` (Monte Carlo radiation) and `P-14` (GPU gravity) are in neither the mandatory nor the future list. `C9` includes Monte Carlo transport |
+| 3 | MHD with the effective multiphase ISM is refused at startup (`src/core/config.cpp`), and the MHD specification, section 9, allows it only after a dedicated verification gate. If the RUN 0 deck uses the effective model, RUN 1 needs B13 first |
+| 4 | `B8` needs `B11`, which the priority order does not name. RUN 2 also needs non-ideal MHD with AMR, which stays unqualified with `entropy_v1` until B11 merges |
+| 5 | Closing rule 2 leaves arrays under 1% of peak without their own reservation. The charter asks that admission precede allocation and cover the simultaneous live set (`C-08`). It is read as met by the safety reserve admitted at startup |
+| 6 | Closing rule 5 does not say whether performance gates (such as `MHD-MP01` to `MP12` and `BP01` to `BP10`) are validation, to be marked ready for owner |
+| 7 | `D3` is being worked on now, although the priority order puts it after `A12` and `B8` |
+
 ## How progress is measured (owner, 29 December 2026)
 
-These rules come first. Where an older part of this plan differs, they win.
+These rules come next. Where an older part of this plan differs, they win, and the decision of 31 December wins over
+them.
 
 1. **Progress is counted in requirements source complete, not in merged orders.** Delivery verdicts stay in the
    register as a record.
 2. **A permanent closing lane** adds no features. It takes one small group of requirements at a time and works until all
-   five conditions hold, fixing any bug it finds.
+   five conditions hold, fixing any bug it finds. Since 31 December each requirement has one owner and at most three are
+   open at once.
 3. **First batch,** target 3 January: `MHD-C20-01`, `MHD-C20-02`, `MHD-C20-04`, `EXP-S03-a`, `RBA-K08`, `RBA-K10`,
    `BAR-H01`. A requirement that A12, B8 or C7 will rewrite is swapped out, with the reason. `BAR-C02` was swapped out
    by the owner on 29 December: it waits for verified rates, metal photo-rates and low-temperature data.
@@ -20,26 +90,29 @@ These rules come first. Where an older part of this plan differs, they win.
    and 4 ranks, forced retry, restart, output readback).
 5. **Each requirement gets the exact lifecycle its specification asks for**, written down. "Not applicable" needs a
    quoted reason from the specification and the reviewer's agreement. It is never used to skip something hard.
-6. **The reviewer judges the whole requirement,** not only the pull request.
+6. **The reviewer judges the whole requirement,** not only the pull request, against its frozen checklist (31 December).
 7. **Every order names the requirements it will close.** An order that closes none says what it unblocks.
 8. **The register is to carry a condition row for every requirement,** each marked needs code, needs proof or needs
    data. Until that table is filled, the daily report says how many are unassessed.
-9. **A daily report** gives the requirements source complete, one condition away and two away. No tolerance or
-   condition is loosened.
-10. **Condition 3 includes the shared memory** (particle, gas and initial-condition arrays). Until it is admitted before
-    allocation, no requirement is source complete (owner, 29 December 2026). Order `orders/a24.md` is in design.
+9. **A daily report** gives how far each RUN gets, then the requirements source complete (31 December), then one
+   condition away and two away. No tolerance or condition is loosened.
+10. **Condition 3 covers a requirement's own memory** (31 December, replacing the rule of 29 December). Shared memory
+    (particle, gas and initial-condition arrays, order `orders/a24.md`) is its own row and must close before the final
+    freeze.
 11. **Restart is checked through `chui`.** The closing lane adds a small resume option to the `chui` command, with its
     test, and every restart condition is checked through it (owner, 29 December 2026).
 12. **Convergence studies are not run for now.** The owner wrote on 29 December 2026: "dont need to perform the
     convergence tests worry more about code ok". They are validation (the `Validated` column, `no` everywhere) and stay
     listed as still to do. No source-complete condition changes. A requirement that is itself a convergence result, such
-    as an MHD gate, stays open until it is run.
+    as an MHD gate, stays open until it is run. Since 31 December a validation-only row is marked ready for owner.
 
 ## Goal and scope
 
 - **In scope:** the original baryonic specification; ideal and nonideal MHD; BH, AGN, radiation transport and RMHD; all 56 expanded-physics rows, both P0 and P1. Nonideal RMHD, combined recursive stepping and cosmological reduced light speed are mandatory too.
 - **Also in scope:** every shared infrastructure and integration defect that blocks them.
-- **Out of scope:** new speculative features and rewrites of working solvers.
+- **Also in scope:** `P-04`, bound subhalos (31 December).
+- **Out of scope:** new speculative features and rewrites of working solvers; `P-01`, `P-02`, `P-03`, `P-05`, `P-15` and
+  all `R` items.
 - **Checkpoints are not releases.** Passing one never removes or postpones a requirement.
 
 A requirement is source complete when all five of these hold:
@@ -199,6 +272,8 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 
 ## Scope to 3 January 2027
 
+The priority order of 31 December replaces the order of work in this section. B12 no longer waits for 3 January.
+
 3 January is the first milestone. The owner suggested on 28 December that everything could be finished by "the 27th",
 read as 27 January 2027: the target for the code of 39 orders: the 32 that were undelivered on 28 December; A21, A22, B11 (split from B10) and D11 to D13, added that day; and A23, added on 29 December. C11 and C12, added later on 29 December, have no date and are not counted in these 39, and neither are C13 and B12. Check that date
 again after 3 January against how long the 10 committed orders really took.
@@ -274,7 +349,11 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | B9 | Pass 21B remainder: derefinement with composition, dust, molecules and electron counts under MHD, feedback coupling, a real coefficient table | B | B3, B10 stages 1 to 3 |
 | B10 | The MHD reference deck stop and dual energy (stages 1 to 3). Merges as partial: `MHD-F1` to `F3` stay open | B | B4, B5; the owner's decision on draft #212 |
 | B11 | Pass 23 remainder, moved from B10 stage 4: `MHD-F1` to `F3` (`orders/b11.md`). Not on the same files as B9 at once | B | B10 stages 1 to 3; may move past 3 January |
-| B12 | B10 acceptance test 1: the HLLD to HLLE fallback rate on the reference deck (`orders/b12.md`) | B | B10; after 3 January |
+| B12 | B10 acceptance test 1: the HLLD to HLLE fallback rate on the reference deck (`orders/b12.md`) | B | B10; brought forward on 31 December; after the D3 change to `mhd_step_operator.cpp` merges |
+| A26 | RUN 0 (`orders/a26.md`) | A | What the trial run lists |
+| A27 | RUN 1 (`orders/a27.md`) | A | A26; what the trial run lists |
+| A28 | RUN 2 (`orders/a28.md`) | A | A27; what the paper study lists |
+| B13 | MHD with the effective multiphase ISM (`orders/b13.md`) | B | B10, A13 |
 | A23 | Retry, restart and rank follow-up: what A15 leaves open (`orders/a23.md`) | A | A15; after 3 January |
 | A21 | Neutrino particle follow-up: what A9 leaves open under `EXP-N04`, `N05-b` (`orders/a21.md`) | A | A9; A12 for hierarchical steps; after 3 January |
 | A22 | Neutrino phase sampling: `EXP-N02` (`orders/a22.md`) | A | A9; after 3 January |
