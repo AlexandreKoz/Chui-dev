@@ -76,7 +76,7 @@ placement.
 | `integration_mhd_composition_chemistry_derefine_restart` and `_hydro` fail on 2 and 4 ranks: the disk resume added by #305 can pick the step 1 marker | full run at `728cdf41`, #314 review | Closing lane |
 | Predictive forced refinement rows can outgrow their admitted size, and no test checks the real capacity | #302 review | Closing lane |
 | A checkpoint without the source interval count resumes but not bit-identically; resume of radiation emission and seeding is not tested on its own | #303 | Closing lane |
-| Readback of star, black hole, tracer and magnetic payloads not measured; the gravity tree holds more nodes than estimated (#313 is open); the zoom correction solve not covered | #304 | A24 |
+| Readback of star, black hole, tracer and magnetic payloads not measured; the zoom correction solve not covered; retained tree nodes beyond the model shrink the phase reservation of later solves; tree ordering scratch not re-measured; no test fails if the tree node release is removed | #304, #313 | A24 |
 | `mhd_level_stepper_dual_nonideal_mpi_1_rank` and `_2_rank` pass directly but hit the 300 s limit under ctest on some runs | #295, #301 | No order; lead |
 | Grey cosmic rays: `-P div u` beyond the ideal stage, diffusion, streaming, injection, losses, `SimulationState`, restart number 29, output and deck reach; runs still refused | #278, #295, #301 | D3 |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
