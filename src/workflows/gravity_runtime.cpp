@@ -339,6 +339,10 @@ gravity::TreePmCoordinator makeRuntimeAwareTreePmCoordinator(
       state->particle_sidecar.has_gravity_softening_override.begin(),
       state->particle_sidecar.has_gravity_softening_override.end(),
       [](std::uint8_t flag) { return flag != 0U; });
+  if (config.numerics.gravity_softening_gas_cell_factor > 0.0) {
+    return per_particle ? "comoving_species_plus_particle_override_plus_gas_cell_size"
+                        : "comoving_species_plus_gas_cell_size";
+  }
   if (per_particle && per_species) {
     return "comoving_species_plus_particle_override";
   }

@@ -1,8 +1,8 @@
 // A12: gas softening that follows the cell size (AREPO's way), used by both the
 // gas gravity force and the gas gravity time-step limit.
 //
-// Three 1 kpc gas cells have r_cell = (3/4pi)^(1/3) kpc. A run with the factor
-// 2.5 and a 0.01 kpc floor must equal a run with that softening fixed in the
+// Three 0.001 kpc gas cells have r_cell = 0.001 (3/4pi)^(1/3) kpc. A run with the
+// factor 2.5 and a 1e-6 kpc floor must equal a run with that softening fixed in the
 // deck, and must differ from a run that keeps the floor.
 #include <array>
 #include <cmath>
@@ -40,7 +40,7 @@ std::string configText(const std::string& name, double gas_softening_kpc, double
        "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 1.0\nmax_global_steps = 2\n"
        "hierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
        "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
-       "gravity_softening = 0.01 kpc\ngravity_softening_gas = "
+       "gravity_softening = 0.000001 kpc\ngravity_softening_gas = "
     << gas_softening_kpc << " kpc\n";
   if (cell_factor > 0.0) {
     s << "gravity_softening_gas_cell_factor = " << cell_factor << '\n';
@@ -113,11 +113,11 @@ int main(int argc, char** argv) {
 #endif
   const auto workspace = cosmosim::test_support::TestTempWorkspace::createProcessLocal("gas_cell_softening");
   const std::filesystem::path root = workspace.root();
-  const double cell_softening_kpc = 2.5 * std::cbrt(3.0 / (4.0 * std::numbers::pi_v<double>));
+  const double cell_softening_kpc = 2.5 * 0.001 * std::cbrt(3.0 / (4.0 * std::numbers::pi_v<double>));
 
-  const auto by_cell = run(root, "by_cell", 0.01, 2.5);
+  const auto by_cell = run(root, "by_cell", 0.000001, 2.5);
   const auto fixed_equal = run(root, "fixed_equal", cell_softening_kpc, 0.0);
-  const auto floor_only = run(root, "floor_only", 0.01, 0.0);
+  const auto floor_only = run(root, "floor_only", 0.000001, 0.0);
 
   std::printf("time by_cell=%.17g fixed_equal=%.17g floor_only=%.17g\n",
               by_cell.integrator_state.current_time_code, fixed_equal.integrator_state.current_time_code,
@@ -128,11 +128,19 @@ int main(int argc, char** argv) {
                 fixed_equal.state.gas_cells.velocity_x_peculiar[row],
                 floor_only.state.gas_cells.velocity_x_peculiar[row]);
   }
+  std::fflush(stdout);
+  // Cells wider than the TreePM envelope allows are capped at 0.20 r_s; without
+  // the cap this run would be refused.
+  const auto capped = run(root, "capped", 0.000001, 1.0e15);
+  CHUI_REQUIRE(capped.integrator_state.step_index >= 1U);
   // Time-step limit and force both use the cell-size softening.
   CHUI_REQUIRE(near(by_cell.integrator_state.current_time_code, fixed_equal.integrator_state.current_time_code));
+  // The middle cell's force cancels to near zero, so velocities are compared on
+  // the scale of the outer cells.
+  const double velocity_scale = std::abs(fixed_equal.state.gas_cells.velocity_x_peculiar[0]);
   for (std::size_t row = 0; row < 3; ++row) {
-    CHUI_REQUIRE(near(by_cell.state.gas_cells.velocity_x_peculiar[row],
-                      fixed_equal.state.gas_cells.velocity_x_peculiar[row]));
+    CHUI_REQUIRE(std::abs(by_cell.state.gas_cells.velocity_x_peculiar[row] -
+                          fixed_equal.state.gas_cells.velocity_x_peculiar[row]) <= 1.0e-12 * velocity_scale);
   }
   CHUI_REQUIRE(by_cell.integrator_state.current_time_code > floor_only.integrator_state.current_time_code);
 #if COSMOSIM_ENABLE_MPI
