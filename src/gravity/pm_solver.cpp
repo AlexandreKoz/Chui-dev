@@ -27,6 +27,7 @@
 #include "cosmosim/core/checked_arithmetic.hpp"
 #include "cosmosim/core/device_buffer.hpp"
 #include "cosmosim/gravity/tree_pm_split_kernel.hpp"
+#include "internal/isolated_pm_memory.hpp"
 #if COSMOSIM_HAVE_OPENMP
 #include <omp.h>
 #endif
@@ -1375,42 +1376,6 @@ struct PmRoutingReservation {
       checkedAddBytes(reservation.send_bytes, reservation.receive_bytes, "PM routing phase arena bytes"),
       "PM routing phase arena bytes");
   return reservation;
-}
-
-[[nodiscard]] std::uint64_t estimateIsolatedRootWorkspaceBytes(
-    const PmGridShape& shape,
-    bool distributed_slabs) {
-  const std::size_t physical_cells =
-      checkedProduct(checkedProduct(shape.nx, shape.ny, "isolated PM physical grid"),
-                     shape.nz,
-                     "isolated PM physical grid");
-  const std::size_t pad_nx = checkedProduct(2U, shape.nx, "isolated PM padded nx");
-  const std::size_t pad_ny = checkedProduct(2U, shape.ny, "isolated PM padded ny");
-  const std::size_t pad_nz = checkedProduct(2U, shape.nz, "isolated PM padded nz");
-  const std::size_t padded_cells =
-      checkedProduct(checkedProduct(pad_nx, pad_ny, "isolated PM padded grid"),
-                     pad_nz,
-                     "isolated PM padded grid");
-  std::uint64_t bytes = 0;
-  if (distributed_slabs) {
-    bytes = checkedAddBytes(
-        bytes,
-        checkedBytesForCount(physical_cells, sizeof(double), "isolated PM root density gather"),
-        "isolated PM root workspace");
-  }
-  bytes = checkedAddBytes(
-      bytes,
-      checkedBytesForCount(padded_cells, sizeof(std::complex<double>) * 3U, "isolated PM padded complex workspace"),
-      "isolated PM root workspace");
-  bytes = checkedAddBytes(
-      bytes,
-      checkedBytesForCount(padded_cells, sizeof(double), "isolated PM padded real workspace"),
-      "isolated PM root workspace");
-  bytes = checkedAddBytes(
-      bytes,
-      checkedBytesForCount(physical_cells, sizeof(double) * 4U, "isolated PM extracted fields"),
-      "isolated PM root workspace");
-  return bytes;
 }
 
 [[nodiscard]] std::string isolatedPmGuardMessage(
@@ -5021,7 +4986,7 @@ void PmSolver::solvePoissonIsolatedOpen(PmGridStorage& grid, const PmSolveOption
           }
           const bool distributed_layout = !rank_local_serial_layout;
           const std::uint64_t workspace_estimate =
-              estimateIsolatedRootWorkspaceBytes(m_shape, distributed_layout);
+              internal::isolatedPmRootWorkspaceBytes(m_shape, distributed_layout);
           if (options.isolated_open_root_workspace_limit_bytes == 0U ||
               workspace_estimate > options.isolated_open_root_workspace_limit_bytes) {
             throw std::runtime_error(isolatedPmGuardMessage(
@@ -5108,7 +5073,7 @@ void PmSolver::solvePoissonIsolatedOpen(PmGridStorage& grid, const PmSolveOption
   const int guard_world_size = distributed_slabs ? grid.slabLayout().world_size : 1;
   const int guard_world_rank = distributed_slabs ? grid.slabLayout().world_rank : 0;
   const std::uint64_t isolated_root_workspace_estimate_bytes =
-      estimateIsolatedRootWorkspaceBytes(m_shape, distributed_slabs);
+      internal::isolatedPmRootWorkspaceBytes(m_shape, distributed_slabs);
   if (options.isolated_open_root_workspace_limit_bytes == 0U ||
       isolated_root_workspace_estimate_bytes > options.isolated_open_root_workspace_limit_bytes) {
     throw std::runtime_error(isolatedPmGuardMessage(

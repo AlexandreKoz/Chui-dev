@@ -285,6 +285,10 @@ void writeScienceSnapshotHdf5(
     const SnapshotWritePayload& payload,
     const SnapshotIoPolicy& policy = {});
 
+// Bytes every dataset of a snapshot file holds (element count times width), read
+// from metadata only. Used to size memory before the file is read back.
+[[nodiscard]] std::uint64_t snapshotDatasetBytesHdf5(const std::filesystem::path& input_path);
+
 [[nodiscard]] SnapshotReadResult readCosmoSimScienceSnapshotHdf5(
     const std::filesystem::path& input_path,
     const core::SimulationConfig& config,

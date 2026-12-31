@@ -26,6 +26,7 @@
 #include "cosmosim/core/build_config.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
+#include "workflows/internal/snapshot_readback_admission.hpp"
 #include "cosmosim/core/cuda_runtime.hpp"
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/core/provenance.hpp"
@@ -700,7 +701,9 @@ bool maybeWriteOutputs(
           services,
           (collective_single_file || structural_member_verification)
               ? snapshotPartitionVerificationPeakBytes()
-              : simulationOwnedCapacityBytes(state),
+              : internal::snapshotReadbackBytes(
+                    simulationOwnedCapacityBytes(state),
+                    io::snapshotDatasetBytesHdf5(report.snapshot_path)),
           collective_single_file ? "io.snapshot.partition_readback"
                                  : "io.snapshot.readback");
     } catch (...) {
