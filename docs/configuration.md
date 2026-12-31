@@ -407,6 +407,9 @@ How the work done by gravity reaches the gas internal energy.
 - Accuracy evidence is a non-cosmological test (`integration_gas_gravity_work`): the error of the total energy is
   about ten times smaller than with `velocity_kick`, uniform and with one refinement level. The expansion factor
   follows the kick convention and has no separate energy test.
+- Known limit on cold cosmological gas: on a 16^3 version of the cosmological cube at z = 24 with
+  `hydro_dual_energy_eta = 0.01`, the run stops at the first step because the correction exceeds the thermal energy of
+  a cold cell. The same deck runs with `hydro_dual_energy_eta = 0.1`. Which value is right is an open choice.
 - The key is written to the normalized config only when it is `mass_flux`.
 
 ## Migration notes (axis-aware TreePM geometry)
