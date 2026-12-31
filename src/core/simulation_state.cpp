@@ -919,6 +919,55 @@ bool gasCellIdentityMapMatchesSidecarLanes(const SimulationState& state) {
   return true;
 }
 
+void SimulationState::reorderParticleBoundGasCells(std::span<const std::uint32_t> new_to_old_cell) {
+  if (new_to_old_cell.size() != cells.size() || gas_composition.enabled() ||
+      !gasCellIdentityMatchesParticleOrder()) {
+    throw std::invalid_argument("reorderParticleBoundGasCells needs particle-bound cells without composition");
+  }
+  const auto gas_globals = particle_species_index.globalIndices(ParticleSpecies::kGas);
+  ParticleReorderMap map;
+  map.new_to_old_index.resize(particles.size());
+  std::iota(map.new_to_old_index.begin(), map.new_to_old_index.end(), 0U);
+  for (std::size_t cell = 0; cell < new_to_old_cell.size(); ++cell) {
+    map.new_to_old_index[gas_globals[cell]] = gas_globals[new_to_old_cell[cell]];
+  }
+  map.old_to_new_index.resize(particles.size());
+  for (std::size_t index = 0; index < particles.size(); ++index) {
+    map.old_to_new_index[map.new_to_old_index[index]] = static_cast<std::uint32_t>(index);
+  }
+  std::vector<std::uint32_t> old_to_new_cell(cells.size());
+  for (std::size_t cell = 0; cell < new_to_old_cell.size(); ++cell) {
+    old_to_new_cell[new_to_old_cell[cell]] = static_cast<std::uint32_t>(cell);
+  }
+  const auto permute = [&](auto& lane) {
+    if (!lane.empty()) reorderAlignedVector(lane, new_to_old_cell);
+  };
+  permute(cells.center_x_comoving);
+  permute(cells.center_y_comoving);
+  permute(cells.center_z_comoving);
+  permute(cells.mass_code);
+  permute(cells.time_bin);
+  permute(cells.patch_index);
+  permute(gas_cells.density_code);
+  permute(gas_cells.pressure_code);
+  permute(gas_cells.internal_energy_code);
+  permute(gas_cells.metal_mass_code);
+  permute(gas_cells.temperature_code);
+  permute(gas_cells.sound_speed_code);
+  // With the cells held aside the particle permutation sees a gas-free cell set.
+  CellSoa held_cells = std::move(cells);
+  cells = CellSoa{};
+  reorderParticles(*this, map);
+  cells = std::move(held_cells);
+  for (auto& host : tracers.host_cell_index) {
+    if (host < old_to_new_cell.size()) host = old_to_new_cell[host];
+  }
+  for (auto& host : black_holes.host_cell_index) {
+    if (host < old_to_new_cell.size()) host = old_to_new_cell[host];
+  }
+  refreshGasCellIdentityFromParticleOrder();
+}
+
 void SimulationState::refreshGasCellIdentityFromParticleOrder() {
   cosmosim::core::refreshGasCellIdentityFromParticleOrder(*this);
 }

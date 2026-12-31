@@ -37,6 +37,11 @@ constexpr const char* k_name = "lifecycle_amr_gas_adaptive";
 // P-04: the same case, linking length 1.0 so the dark matter lattice is one group and every snapshot gets
 // a halo and subhalo catalogue with dark matter and AMR gas cells as members.
 constexpr const char* k_name = "lifecycle_halo_catalogue";
+#elif defined(CHUI_LIFECYCLE_BLOCKS)
+// A33: the root grid in blocks of 4 cells and one cell over the mass threshold.
+// Only its block refines (at step 2) and derefines again (at step 4), with the
+// same patches on every rank count.
+constexpr const char* k_name = "lifecycle_amr_gas_blocks";
 #elif defined(CHUI_LIFECYCLE_SPECIES)
 // The same case with tracked species, so a gas composition goes through every
 // stage.
@@ -87,7 +92,10 @@ void writeGasIc(const std::filesystem::path& directory) {
     for (std::uint32_t j = 0; j < n; ++j) {
       for (std::uint32_t i = 0; i < n; ++i) {
         const double x = (i + 0.5) * dx;
-        const double rho = 8.0e16 * (1.0 + 0.25 * x / box);
+        double rho = 8.0e16 * (1.0 + 0.25 * x / box);
+#ifdef CHUI_LIFECYCLE_BLOCKS
+        if (i == 1U && j == 1U && k == 1U) rho *= 8.0;
+#endif
         position.insert(position.end(), {x, (j + 0.5) * dx, (k + 0.5) * dx});
         velocity.insert(velocity.end(), {x < 0.5 * box ? 1.0 : -1.0, 0.0, 0.0});
         mass.push_back(rho * dx * dx * dx);
@@ -422,6 +430,28 @@ int main(int argc, char** argv) {
   test_case.refusals.push_back({.name = "memory_budget",
                                 .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"}},
                                 .message = "memory reservation rejected"});
+#ifdef CHUI_LIFECYCLE_BLOCKS
+  for (const auto& [key, value] : {std::pair{"amr_root_block_cells", "4"},
+                                   std::pair{"amr_refine_cell_mass_code", "4000000.0"},
+                                   std::pair{"amr_derefine_hysteresis", "0.5"}}) {
+    test_case.overrides.push_back({"numerics", key, value});
+  }
+  // Patches now follow the deck, not the rank count: all of them are compared.
+  test_case.rank_omits = {
+      {"cell.gas_cell_id", "gas cell IDs still differ between rank counts (order A29)"},
+      {"cell.identity_local_row", "a row number is local to its rank"},
+      {"cell.patch_index", "a patch row number is local to its rank"},
+      {"patch.first_cell", "a row number is local to its rank"},
+      {"patch.owning_rank", placement},
+      {"gas_mirror.owning_rank", placement},
+      {"particle.owning_rank", placement},
+      {"gravity_state.owning_rank_by_item", placement},
+      {"gravity_state.slab_begin", "the PM slabs divide the grid among the ranks"},
+      {"gravity_state.slab_end", "the PM slabs divide the grid among the ranks"},
+      {"gravity_state.world_size", "it is the rank count"},
+      {"metadata.config_hash*", "the deck states mpi_ranks_expected, so its hash differs"},
+  };
+#endif
   double initial_mass = 0.0;
 #ifdef CHUI_LIFECYCLE_HALO
   for (const auto& [key, value] : {std::pair{"enable_halo_workflow", "true"},
@@ -438,6 +468,13 @@ int main(int argc, char** argv) {
     const double mass = gasMass(view.global);
     if (view.label == "direct") initial_mass = mass;
     CHUI_REQUIRE(std::abs(mass - initial_mass) <= 1.0e-6 * initial_mass);
+#ifdef CHUI_LIFECYCLE_BLOCKS
+    std::size_t cells = 0U;
+    for (const auto& [key, value] : view.global) cells += key.first == "cell.mass" ? 1U : 0U;
+    // One block of 64 cells refined into 512; the other seven stay.
+    if (view.label == "regrid_refined") CHUI_REQUIRE(cells == 960U);
+    if (view.label == "direct") CHUI_REQUIRE(cells == 512U);
+#endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
     requireAdaptiveEvidence(view);
 #endif

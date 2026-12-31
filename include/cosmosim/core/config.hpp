@@ -779,6 +779,8 @@ struct NumericsConfig {
   double amr_predictive_event_lookahead_years = 0.0;
   int amr_regrid_interval_steps = 1;
   int amr_regrid_max_operations = 64;
+  // Cells a side of the fixed root grid blocks; 0 keeps one root patch per rank.
+  int amr_root_block_cells = 0;
   double amr_refine_cell_mass_code = 0.0;
   double amr_refine_jump_threshold = 0.0;
   double amr_refine_jeans_cells = 4.0;

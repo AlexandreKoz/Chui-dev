@@ -2213,6 +2213,8 @@ if(COSMOSIM_ENABLE_TESTS)
     if(COSMOSIM_ENABLE_HDF5)
       include(tests/support/lifecycle_test.cmake)
       chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
+      chui_add_lifecycle_test(lifecycle_amr_gas_blocks tests/integration/test_lifecycle_amr_gas.cpp)
+      target_compile_definitions(test_integration_lifecycle_amr_gas_blocks PRIVATE CHUI_LIFECYCLE_BLOCKS)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
       add_test(NAME integration_lifecycle_observables_maps_ranks
         COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
