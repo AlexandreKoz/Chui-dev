@@ -148,7 +148,6 @@ ism_regime_model = effective_or_resolved
 fb_supernova_model = mechanical_resolved_unresolved
 
 [analysis]
-# No run writes a halo catalogue yet (order P-04); these keys are the intended settings.
 enable_halo_workflow = true
 halo_on_the_fly = true
 halo_fof_linking_length_factor = 0.2
