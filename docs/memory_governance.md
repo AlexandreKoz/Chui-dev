@@ -726,3 +726,12 @@ reservation covers them. The size is the same function the solver's
 
 Not covered by this: the zoom correction's own isolated solve, and the gap
 between the modelled and the real tree node count.
+
+## Tree nodes
+
+The gravity estimate models `1 + 2 * ceil(sources / leaf size)` tree nodes. The real count depends on the particle
+distribution: measured at 1.1 to 5.3 times that model. A build that reaches the modelled (or previously retained)
+size stops storing nodes and only counts them, reserves the excess as `gravity.tree.nodes`, then allocates the
+counted size and builds again. The TreePM coordinator passes its governor to its tree, and the gravity runtime
+releases the reservation once the node capacity is in the process baseline. A build whose node count exceeds every
+earlier one walks the topology twice.

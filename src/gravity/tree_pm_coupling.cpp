@@ -1944,7 +1944,9 @@ TreePmCoordinator::TreePmCoordinator(
       m_tree_solver(),
       m_communication_arena(memory_governor),
       m_let_domain_hierarchy_cache(std::make_unique<LetDomainHierarchyCacheOpaque>()),
-      m_sparse_peer_graph_cache(std::make_unique<SparsePeerGraphCacheOpaque>()) {}
+      m_sparse_peer_graph_cache(std::make_unique<SparsePeerGraphCacheOpaque>()) {
+  m_tree_solver.setMemoryGovernor(memory_governor);
+}
 
 TreePmCoordinator::~TreePmCoordinator() = default;
 
