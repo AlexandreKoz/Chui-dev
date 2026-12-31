@@ -98,7 +98,7 @@ The main comparison runs with random star formation off.
 - **Energy drift:** the residual of the expanding-universe (Layzer-Irvine) energy balance, with radiative and feedback
   terms from the source ledgers, divided by K + U + |W| of the fine run at the same time. No potential energy
   diagnostic was found in the code, so one has to be written for the test.
-- **Limit:** drift(rung) <= 1.01 x drift(fine) for both. This is the stricter reading of "at most 1% above". The looser
+- **Limit:** |drift(rung)| <= 1.01 x |drift(fine)| for both; the energy residual can have either sign. This is the stricter reading of "at most 1% above". The looser
   one, one percentage point of the scale above, is used only if the owner chooses it.
 - **Convergence:** drift(rung) must shrink when every step is halved.
 - **One rung:** matches the global step bit for bit.
