@@ -708,3 +708,16 @@ Not yet governed: the radiation and observable providers listed under `EXP-I04`.
 After a science snapshot is written, the one-file-per-rank readback reserves `io.snapshot.readback` as 2.25 times the
 state's owned bytes plus 256 KiB (`workflows::internal::snapshotReadbackBytes`), less the configured output overlap.
 The reader rebuilds a state, its identity maps and staging lanes, measured at up to 2.1 times the state.
+
+## Isolated/open PM work area
+
+With an isolated gravity boundary, rank 0 solves the Poisson equation on a grid
+doubled in each direction. It keeps three complex and one real lane on that grid,
+and builds four full-grid fields (plus the gathered density on several ranks)
+before scattering them. The gravity memory estimate carries these as
+`gravity.estimate.pm_isolated_root_workspace` on rank 0, so the gravity phase
+reservation covers them. The size is the same function the solver's
+`parallel.isolated_pm_root_workspace_limit_bytes` guard uses.
+
+Not covered by this: the zoom correction's own isolated solve, and the gap
+between the modelled and the real tree node count.

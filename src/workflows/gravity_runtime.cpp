@@ -1653,6 +1653,9 @@ class GravityRuntimeImpl final : public GravityRuntime {
                     m_tree_pm_options.pm_options.boundary_condition ==
                         gravity::PmBoundaryCondition::kPeriodic &&
                     !m_runtime_topology.usesCuda(),
+                .isolated_open_boundary =
+                    m_tree_pm_options.pm_options.boundary_condition ==
+                    gravity::PmBoundaryCondition::kIsolatedOpen,
                 .pm_force_gradient_backend = m_tree_pm_options.pm_options.force_gradient_backend,
                 .relative_force_mac_enabled =
                     (m_tree_pm_options.acceptance_policy == gravity::TreePmAcceptancePolicy::kAdaptiveRelative ||
@@ -2026,6 +2029,9 @@ class GravityRuntimeImpl final : public GravityRuntime {
                 m_tree_pm_options.pm_options.boundary_condition ==
                     gravity::PmBoundaryCondition::kPeriodic &&
                 !m_runtime_topology.usesCuda(),
+            .isolated_open_boundary =
+                m_tree_pm_options.pm_options.boundary_condition ==
+                gravity::PmBoundaryCondition::kIsolatedOpen,
             .pm_force_gradient_backend = m_tree_pm_options.pm_options.force_gradient_backend,
             .relative_force_mac_enabled =
                 (m_tree_pm_options.acceptance_policy == gravity::TreePmAcceptancePolicy::kAdaptiveRelative ||
