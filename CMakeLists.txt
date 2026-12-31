@@ -69,6 +69,7 @@ option(COSMOSIM_ENABLE_OPENMP "Enable OpenMP shared-memory backend when availabl
 option(COSMOSIM_ENABLE_HDF5 "Enable HDF5 I/O backend" OFF)
 option(COSMOSIM_ENABLE_FFTW "Enable FFTW backend" OFF)
 option(COSMOSIM_ENABLE_FFTW_THREADS "Use libfftw3_omp for OpenMP-threaded PM FFTs when available" ON)
+option(COSMOSIM_PARALLEL_CTEST "Let ctest run tests side by side (drops RUN_SERIAL)" OFF)
 option(COSMOSIM_ENABLE_CUDA "Enable CUDA/cuFFT backend" OFF)
 option(COSMOSIM_ENABLE_PYTHON "Enable Python tooling integration" OFF)
 option(COSMOSIM_ENABLE_TRACERS "Enable tracer update module" OFF)
@@ -4224,6 +4225,28 @@ foreach(_cosmosim_host_target IN LISTS _cosmosim_host_targets)
     endif()
   endif()
 endforeach()
+
+# Only presets that ask for it change: every test is then scheduled by its
+# PROCESSORS count. Two tests stay alone: configure_presets came within 82 % of
+# its limit when it shared the CPUs, and source_package_completeness copies the
+# whole source tree while other tests may write into it.
+if(COSMOSIM_PARALLEL_CTEST)
+  get_property(cosmosim_parallel_tests DIRECTORY PROPERTY TESTS)
+  foreach(cosmosim_parallel_test IN LISTS cosmosim_parallel_tests)
+    set_tests_properties(${cosmosim_parallel_test} PROPERTIES RUN_SERIAL FALSE)
+  endforeach()
+  foreach(cosmosim_parallel_test IN ITEMS integration_configure_presets
+      integration_source_package_completeness)
+    if(TEST ${cosmosim_parallel_test})
+      set_tests_properties(${cosmosim_parallel_test} PROPERTIES RUN_SERIAL TRUE)
+    endif()
+  endforeach()
+  # The install step reads headers that the dependency check's reconfigure rewrites.
+  if(TEST integration_installed_package_consumer)
+    set_tests_properties(integration_installed_package_consumer
+      PROPERTIES RESOURCE_LOCK cosmosim_build_tree_configure)
+  endif()
+endif()
 
 cosmosim_generate_feature_summary(
   OUTPUT_TEXT "${CMAKE_BINARY_DIR}/cosmosim_feature_summary.txt"

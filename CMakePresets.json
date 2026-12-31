@@ -88,7 +88,8 @@
       "displayName": "MPI + HDF5 + FFTW Debug, optimized",
       "description": "Same features and assertions as mpi-hdf5-fftw-debug, compiled with -O2 so the test suite runs faster.",
       "cacheVariables": {
-        "CMAKE_CXX_FLAGS_DEBUG": "-O2 -g"
+        "CMAKE_CXX_FLAGS_DEBUG": "-O2 -g",
+        "COSMOSIM_PARALLEL_CTEST": "ON"
       }
     },
     {
@@ -413,6 +414,13 @@
       "configurePreset": "mpi-hdf5-fftw-checked",
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 4
+      },
+      "environment": {
+        "OMPI_MCA_hwloc_base_binding_policy": "none",
+        "OMP_WAIT_POLICY": "passive"
       }
     },
     {
