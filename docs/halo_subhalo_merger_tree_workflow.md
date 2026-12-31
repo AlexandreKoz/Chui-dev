@@ -1,50 +1,61 @@
-# Halo/Subhalo and Merger-Tree Workflow (v2 production FOF)
+# Halo and subhalo catalogue (P-04)
 
-## Scope and ownership boundaries
+## What a run writes
 
-- **On-the-fly mode** (`analysis.halo_on_the_fly=true`) is intended to run analysis products during the simulation loop, but in v1 the planner is a standalone callable integrated at snapshot boundaries.
-- **Post-processing mode** (`analysis.halo_on_the_fly=false`) is the conservative default and assumes a snapshot-aligned invocation.
-- Simulation state ownership remains in `core::SimulationState`; halo workflow owns only derived catalog artifacts and schema-governed metadata.
+With `analysis.enable_halo_workflow = true`, every science snapshot is followed by a catalogue of the same accepted
+state in `<output_directory>/<run_name>/analysis/`:
 
-## v1 schema decisions (explicit and centralized)
+- `<halo_catalog_stem>_step_<N>.json`, format `cosmosim_halo_catalog_v3`;
+- `<halo_catalog_stem>_step_<N>.tracers`, the dark matter, star and black hole IDs of each subhalo, which the next
+  catalogue reads to link subhalos.
 
-- Halo catalog format: `cosmosim_halo_catalog_v1`.
-- Merger-tree plan format: `cosmosim_merger_tree_plan_v1`.
-- Shared schema version: `1`.
-- Required provenance fields:
-  - `run_name`
-  - `normalized_config_hash`
-  - `snapshot_step_index`
-  - `snapshot_scale_factor`
-- Stable output naming:
-  - `${analysis.halo_catalog_stem}_step_${step}.json`
-  - `${analysis.merger_tree_stem}_step_${step}.json`
+Each file is written under a temporary name and renamed. A failure on any rank stops the run on all ranks.
 
-## Baseline finder and limitations
+## Method
 
-- Finder: Friends-of-Friends with periodic minimum-image metric in comoving coordinates.
-- Candidate species: dark matter always; gas, stars, BH toggled by config; tracers excluded.
-- Group IDs are deterministic per snapshot by sorting accepted groups with minimum particle ID.
-- Production FOF candidate generation uses a periodic cell-linked spatial hash and searches only neighboring cells, giving approximately O(N) candidate staging for well-behaved cosmological distributions rather than all-pairs O(N^2).
-- The former all-pairs implementation remains explicitly available as a deterministic small-N reference oracle.
-- MPI rank-boundary correctness is implemented through a provisional root-merge path: compact rank-local particle records are gathered to the root, one global spatial-hash union is computed, and stable particle-ID membership labels are broadcast back to owners. This is correctness-preserving but root assembly remains a distributed scaling limit.
-- No physical bound-subhalo finder is implemented. The v2 catalog emits an empty subhalo collection rather than fabricating each host halo as its own subhalo.
-- Merger-tree entries are a **plan scaffold** and do not yet provide validated progenitor/descendant matching.
+SUBFIND (Springel et al. 2001, section 4) with the baryon extension of Dolag et al. (2009, section 3), written from
+those papers.
 
-## Config keys
+- Groups: friends-of-friends on dark matter, linking length `halo_fof_linking_length_factor` times the mean dark
+  matter spacing, periodic. Gas cells, stars and black holes join the group of their nearest dark matter particle. A
+  group needs `halo_fof_min_group_size` dark matter particles.
+- Density: SPH kernel over 32 neighbours, separately for dark matter, gas and stars (black holes count with the stars),
+  then added. The smoothing length is never below the softening.
+- Candidates: members are added in order of falling density, searching 20 neighbours; the 3 nearest denser ones mark
+  peaks and saddle points. The smaller branch at a saddle point is a candidate.
+- Unbinding: kinetic energy of the peculiar velocity plus Hubble flow about the lowest-potential member, in proper
+  units, relative to the mean velocity; Plummer-softened potential of the candidate's own members (pair softening is
+  the larger one); gas adds its thermal energy. Magnetic and cosmic-ray energy are not counted. One pass removes at most
+  a quarter of the members with positive energy, the most unbound first. Up to 2000 members the potential is an exact
+  pair sum, above that an octree with opening angle 0.5.
+- A subhalo needs 20 bound members, counting every species. Each leaf gas cell is one member, whatever its level,
+  with its mass, centre, velocity, thermal energy and the gas softening. Covered cells and ghosts are not members.
+- Links: the score `1 / (1 + rank^0.5)` of the 16 most bound dark matter, star and black hole particles
+  (Springel et al. 2021, equation 112). The primary descendant and progenitor take the largest score. Mergers give a
+  shared descendant, splits a shared progenitor; no link is made from position or order.
 
-- `analysis.enable_halo_workflow` (bool)
-- `analysis.halo_on_the_fly` (bool)
-- `analysis.halo_catalog_stem` (stable stem)
-- `analysis.merger_tree_stem` (stable stem)
-- `analysis.halo_fof_linking_length_factor` in `(0,1]`
-- `analysis.halo_fof_min_group_size >= 2`
-- `analysis.halo_include_gas` (bool)
-- `analysis.halo_include_stars` (bool)
-- `analysis.halo_include_black_holes` (bool)
+## Fields
 
-## Restart and interoperability notes
+Groups: `group_id`, `dark_matter_count`, `member_count`, `mass_code`, `mass_by_species_code` (dark matter, gas, star,
+black hole), `first_subhalo`, `subhalo_count`. Subhalos: `subhalo_id`, `group_id`, `parent_id` (0 for the main one),
+`depth`, `central`, `progenitor_id` (0 if none), `bound_mass_code`, `mass_by_species_code`, `centre_comoving`,
+`velocity_peculiar`, `member_species` (0 dark matter, 1 gas, 2 star, 3 black hole) and `member_ids`, most bound first.
+A gas member's ID is its gas cell ID, which refinement changes. Top level: `previous_step_index`, `descendants`
+(pairs of earlier and present subhalo ID) and `subhalos_with_stars`.
 
-- No persistent solver state is added to restart payloads in v1.
-- Catalog outputs are external analysis products and include snapshot linkage and config provenance for reproducibility.
-- HDF5 catalog output is intentionally deferred; JSON schema is explicit for fast iteration and testability.
+## Limits
+
+- The members are gathered and analysed on one rank. That rank reserves 1024 bytes per member before the gather, and
+  the run stops if the memory budget refuses.
+- Links come from the tracer file of the latest earlier step in the same directory. A run resumed into another
+  directory starts without links.
+- Very fast unbound material can shift the mean velocity of a candidate enough to remove bound members early. This is
+  a property of the published unbinding.
+- Subhalos on exactly mirror-symmetric data can exchange equal gas cells between rank counts, because round-off breaks
+  the tie.
+- No comparison with an external finder has been made.
+
+## The older v2 planner
+
+`HaloWorkflowPlanner` still writes the FoF-only `cosmosim_halo_catalog_v2` for callers of the library; a run does not
+call it. Its merger-tree plan lists halos and links none.

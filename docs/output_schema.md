@@ -330,6 +330,12 @@ Run-health payload now includes additive gravity integrity counters:
 - `non_finite_gravity_softening`
 - `non_positive_particle_mass`
 
+## Halo and subhalo catalogue (`cosmosim_halo_catalog_v3`)
+
+A JSON file and an ID tracer file per science snapshot, in `<run_directory>/analysis/`. Fields, units and method are
+in `docs/halo_subhalo_merger_tree_workflow.md`. Neither file is a restart input. The v2 writer remains for library
+callers.
+
 ## 5) Change procedure for schema-affecting work
 
 When changing snapshot/restart/provenance fields:
