@@ -924,6 +924,13 @@ streaming verifier expects v26 for magnetized payloads.
 * `chui_bh_engine_v1` **schema 4** (order C6) appends the captured composition (per-element and total-metal mass a
   seed took from the gas). Schema 1-3 rows load with it zero. Writers emit schema 4 only, so older builds refuse the
   block. The restart format number is unchanged.
+* **`chui_bh_seed_cores_v1`** (order A31, schema 1, run-level block): the core dark matter particle IDs of every
+  halo seed, as uint64 words `halo_key, step, count, ids...`, identical on every rank. It is restart truth: without
+  it a halo whose black hole left could be seeded again. Checkpoints without the block load; their black holes have
+  no remembered core. Older builds keep the block as opaque module data but do not use it. The restart format number
+  is unchanged.
+* Reproducibility (order A31): `halo_fof` and `halo_fof_serial` now define halos from dark matter alone, so seeding
+  differs from earlier builds.
 * Reproducibility (order C6): seeding, dynamical friction and mergers of `reference_v1` do not depend on the rank
   count. One-rank friction results differ from earlier builds only when black holes share background particles or
   distances tie exactly.

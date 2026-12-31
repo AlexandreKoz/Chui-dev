@@ -36,6 +36,7 @@ Units: kernel radii are PHYSICAL kpc (`*_kpc_phys`), masses code units
 | Truth | Owner | Lifetime / persistence |
 |---|---|---|
 | Horizon mass, disk mass/composition/J, pending budgets, cumulative ledgers | `chui_bh_engine_v1` module sidecar (per BH particle ID) | restart (generic module block), migrates with the particle |
+| Core particle IDs of each seed | `chui_bh_seed_cores_v1` module block (run level) | restart (generic module block), same on every rank |
 | Radiation moments `E, F` per group | `SimulationState::radiation` (`RadiationMomentSoa`) | restart v27 `/state/radiation` |
 | Gas mass/momentum/energy/composition | hydro lanes (unchanged authority); mutated only through `SourceTransactionBatch` | — |
 | Magnetic face flux | MHD (never touched by BH/AGN/RT) | — |
@@ -55,11 +56,27 @@ The legacy BH callback does not run when `reference_v1` is selected.
 
 The results do not depend on the decomposition.
 
-* **Seeding (`halo_fof`).** Ranks exchange only the particles near another rank's particles (bucket width at
-  least the linking length), label each friends-of-friends group by its minimum particle ID, and sum each halo on
-  rank `label % world`. Linking length, halo key, occupancy and donor rules equal `halo_fof_serial`. The seed is
-  created on the rank that owns the donor cell. No rank gathers the particle catalog. Occupancy bits and halo
-  donor candidates are exchanged per rank and per halo.
+* **Halo definition (`halo_fof`, order A31).** Friends-of-friends links dark matter only, with
+  `analysis.halo_fof_linking_length_factor` (reference 0.2) times the mean dark matter spacing. Each owned leaf gas
+  cell, star and black hole joins the group of its nearest dark matter particle (equal distances: the smaller ID).
+  `analysis.halo_include_gas` and `halo_include_stars` decide whether gas and stars join. The seeding threshold
+  applies to the total mass of the group; `analysis.halo_fof_min_group_size` counts dark matter particles. Gas
+  particles only mirror the cells and are not members. The donor is the densest gas cell of the group, and the
+  halo key is its minimum dark matter particle ID. `halo_fof_serial` is the same provider on one rank.
+* **Ranks.** Ranks exchange only the dark matter near another rank's dark matter (bucket width at least the linking
+  length) and the elements whose nearest dark matter particle may be remote. Each halo is summed on rank
+  `label % world`. No rank gathers the particle catalog. The seed is created on the rank that owns the donor cell.
+* **Seeded-halo memory (order A31).** Each seed remembers up to 32 dark matter particles of its halo, the ones
+  nearest the seeding site. A halo is not seeded if a black hole belongs to it, or if it holds at least half of the
+  particles remembered for one seed. So a halo stays seeded after its black hole leaves; after a split, only a part
+  keeping at least half of a core is protected. The count and the limit are provisional reference values (owner,
+  31 December 2026), after the tagged-mass limit of Bhowmick et al. 2021 (arXiv:2105.08055). Using central dark
+  matter particles is CHUI's adaptation and is not validated against that paper. Particles are chosen by distance,
+  not binding energy, which is not known at seeding. Black holes that no seed of this kind created (initial
+  conditions, older restarts) have no core: their halo is protected only while they belong to it. The registry is
+  the run-level block `chui_bh_seed_cores_v1`, identical on every rank. Each seed adds 280 bytes per rank. It
+  supplements the exactly-once seeding transaction and does not replace it. A history-based tracker or another
+  seeding model can replace the occupancy rule without changing the transaction.
 * **Seed composition.** The elements and metals removed from the gas are recorded in the new black hole's
   captured-composition ledger (`captured_element_mass_code`, `captured_metal_mass_code`, engine block schema 4).
   They do not enter the disk or feedback. A merger adds the two ledgers.
