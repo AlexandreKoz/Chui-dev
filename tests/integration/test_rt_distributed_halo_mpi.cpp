@@ -323,6 +323,17 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
             "resumed feedback cursor", rank);
     require(resumed_record.pending_thermal_energy_code == direct_record.pending_thermal_energy_code,
             "resumed thermal reservoir", rank);
+    // A checkpoint written before chui_source_interval_v1 existed numbers on
+    // from the stored cursors.
+    auto older = cosmosim::io::readRestartCheckpointHdf5(first.restart_path);
+    require(older.state.sidecars.take("chui_source_interval_v1").has_value(), "interval record in the checkpoint", rank);
+    const auto from_older = runner.run(root + "/from_older", cosmosim::workflows::ReferenceWorkflowOptions{
+        .write_outputs = true, .restart_state_override = &older, .max_steps_override = 1U});
+    const auto older_record = record(from_older.restart_path);
+    require(older_record.mechanical_event_cursor == direct_record.mechanical_event_cursor,
+            "older checkpoint: feedback cursor", rank);
+    require(older_record.pending_thermal_energy_code == direct_record.pending_thermal_energy_code,
+            "older checkpoint: thermal reservoir", rank);
     require(queue(resumed.restart_path) == queue(direct.restart_path), "resumed refinement queue", rank);
     require(cosmosim::io::readRestartCheckpointHdf5(resumed.restart_path).integrator_state.step_index ==
                 cosmosim::io::readRestartCheckpointHdf5(direct.restart_path).integrator_state.step_index,

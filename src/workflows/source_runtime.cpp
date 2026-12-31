@@ -3086,23 +3086,30 @@ class SourceRuntimeImpl final : public SourceRuntime {
   // newest one. Collective.
   [[nodiscard]] std::uint64_t restoredSourceIntervalSequence(const core::SimulationState& state) const {
     std::uint64_t stored = 0U;
-    if (const core::ModuleSidecarBlock* block = state.sidecars.find(k_source_interval_module); block != nullptr) {
-      if (block->particle_indexed || block->schema_version != 1U || block->payload.size() != sizeof(stored)) {
-        throw std::runtime_error("chui_source_interval_v1 has an incompatible schema/size (never reinterpreted)");
-      }
-      std::memcpy(&stored, block->payload.data(), sizeof(stored));
-    } else {
-      const physics::BlackHoleEngineStore store(state);
-      for (std::size_t b = 0; b < state.black_holes.size(); ++b) {
-        const std::uint64_t id = state.particle_sidecar.particle_id[state.black_holes.particle_index[b]];
-        if (!store.has(id)) continue;
-        const physics::BlackHoleEngineRecord record = store.get(id);
-        for (const std::uint64_t cursor : {record.radiation_emission_cursor, record.mechanical_event_cursor}) {
-          std::uint64_t last = 0U;
-          if (physics::bhEventCursorInterval(cursor, last)) stored = std::max(stored, last);
+    std::exception_ptr failure;
+    try {
+      if (const core::ModuleSidecarBlock* block = state.sidecars.find(k_source_interval_module); block != nullptr) {
+        if (block->particle_indexed || block->schema_version != 1U || block->payload.size() != sizeof(stored)) {
+          throw std::runtime_error("chui_source_interval_v1 has an incompatible schema/size (never reinterpreted)");
+        }
+        std::memcpy(&stored, block->payload.data(), sizeof(stored));
+      } else {
+        const physics::BlackHoleEngineStore store(state);
+        for (std::size_t b = 0; b < state.black_holes.size(); ++b) {
+          const std::uint64_t id = state.particle_sidecar.particle_id[state.black_holes.particle_index[b]];
+          if (!store.has(id)) continue;
+          const physics::BlackHoleEngineRecord record = store.get(id);
+          for (const std::uint64_t cursor : {record.radiation_emission_cursor, record.mechanical_event_cursor}) {
+            std::uint64_t last = 0U;
+            if (physics::bhEventCursorInterval(cursor, last)) stored = std::max(stored, last);
+          }
         }
       }
+    } catch (...) {
+      failure = std::current_exception();
     }
+    // A bad record on one rank must stop every rank before the reduction.
+    m_mpi_context.rethrowCollectivePreparationFailure(failure, "source interval count restore");
     return m_mpi_context.allreduceMaxUint64(stored);
   }
 
