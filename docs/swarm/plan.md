@@ -64,7 +64,7 @@ Recorded on 31 December while writing the decision down. None is resolved here.
 
 | # | Point |
 | --- | --- |
-| 1 | Charter section 13 puts physical tracers, qualified zoom and gas-attached dust next, and its gate G5 lists `P-01` to `P-06`. The decision defers `P-01`, `P-02`, `P-03` and `P-05`. The decision is followed. The original campaign's live dust (`BAR-D01`) is read as still mandatory |
+| 1 | Charter section 13 puts physical tracers, qualified zoom and gas-attached dust next, and its gate G5 lists `P-01` to `P-06`, `P-14` and `P-15`. The decision defers `P-01`, `P-02`, `P-03` and `P-05`. The decision is followed. The original campaign's live dust (`BAR-D01`) is read as still mandatory |
 | 2 | `P-06` (Monte Carlo radiation) and `P-14` (GPU gravity) are in neither the mandatory nor the future list. `C9` includes Monte Carlo transport |
 | 3 | MHD with the effective multiphase ISM is refused at startup (`src/core/config.cpp`), and the MHD specification, section 9, allows it only after a dedicated verification gate. If the RUN 0 deck uses the effective model, RUN 1 needs B13 first |
 | 4 | `B8` needs `B11`, which the priority order does not name. RUN 2 also needs non-ideal MHD with AMR, which stays unqualified with `entropy_v1` until B11 merges |
@@ -118,7 +118,7 @@ A requirement is source complete when all five of these hold:
 
 1. A real run can reach it from a `.param.txt` file.
 2. It works through the lifecycle its specification requires: AMR, MPI, retry, restart and output.
-3. Its memory is admitted before allocation.
+3. Its own memory is admitted before allocation, as closing rules 1 and 2 of 31 December define it.
 4. A registered test covers it and passes.
 5. An independent reviewer has accepted it.
 
@@ -353,6 +353,7 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A27 | RUN 1 (`orders/a27.md`) | A | A26; what the trial run lists |
 | A28 | RUN 2 (`orders/a28.md`) | A | A27; what the paper study lists |
 | B13 | MHD with the effective multiphase ISM (`orders/b13.md`) | B | B10, A13 |
+| P-04 | Bound subhalos, catalogue and merger links (`orders/p04.md`, added by its own branch `swarm/p04`); runs beside RUN 0 | A | None; issued 31 December |
 | A23 | Retry, restart and rank follow-up: what A15 leaves open (`orders/a23.md`) | A | A15; after 3 January |
 | A21 | Neutrino particle follow-up: what A9 leaves open under `EXP-N04`, `N05-b` (`orders/a21.md`) | A | A9; A12 for hierarchical steps; after 3 January |
 | A22 | Neutrino phase sampling: `EXP-N02` (`orders/a22.md`) | A | A9; after 3 January |
