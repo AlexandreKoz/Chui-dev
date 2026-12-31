@@ -72,9 +72,10 @@ placement.
 | `report.budgets`, the friction sample arrays of the kick and sample stages, and the velocity and mass overlays are not reserved | #289 review | Closing lane |
 | Patch load and store, `packPrimitive` and prolongation drop `cr_gamma_pressure_comoving`, so filling it is not enough | #285 review | D3 |
 | The adaptive chemistry lifecycle runs only in `isolated_galaxy` mode and never derefines | #296 review | No order (A25 is merged) |
-| Without dual energy, cold supersonic gas with a cosmic-ray gradient across levels is refused; the coupling test covers the x axis only | #301 | D3 |
+| AGN per-source history (specification 8) is not written | #294, #310 | Closing lane |
+| The safety reserve for arrays under 1% of peak memory is not built (owner, 31 December) | owner decision | A24 |
+| Very cold gas without dual energy still stops after about 44 steps on two levels; with a magnetic field, a cosmic-ray wave in very cold gas across levels is refused; `stageVelocity` allocates per patch or tile | #307 | D3 |
 | `integration_mhd_composition_chemistry_derefine_restart` and `_hydro` fail on 2 and 4 ranks: the disk resume added by #305 can pick the step 1 marker | full run at `728cdf41`, #314 review | Closing lane |
-| Predictive forced refinement rows can outgrow their admitted size, and no test checks the real capacity | #302 review | Closing lane |
 | A checkpoint without the source interval count resumes but not bit-identically; resume of radiation emission and seeding is not tested on its own | #303 | Closing lane |
 | Readback of star, black hole, tracer and magnetic payloads not measured; the zoom correction solve not covered; retained tree nodes beyond the model shrink the phase reservation of later solves; tree ordering scratch not re-measured; no test fails if the tree node release is removed | #304, #313 | A24 |
 | `mhd_level_stepper_dual_nonideal_mpi_1_rank` and `_2_rank` pass directly but hit the 300 s limit under ctest on some runs | #295, #301 | No order; lead |
