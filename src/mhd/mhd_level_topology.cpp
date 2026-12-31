@@ -662,7 +662,7 @@ std::size_t MhdLevelStepper::itemValueCount(const Item& item) const {
       return 1U;
     case ItemKind::kGasRecordOwner:
     case ItemKind::kGasRecordFine:
-      return core::checkedSizeMultiply(m_gas_lanes,
+      return core::checkedSizeMultiply(m_record_width,
                                        itemElementCount(item), "MHD gas record values");
     default:
       return itemElementCount(item);
