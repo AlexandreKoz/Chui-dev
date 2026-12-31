@@ -284,6 +284,7 @@ struct OutputOptions {
   bool radiation = false;
   bool remainder = true;  // radiation: carry a photochemistry remainder
   int ranks = 0;  // parallel.mpi_ranks_expected; 0 = the world size
+  bool structural = false;  // output.snapshot_verification = structural
 };
 
 core::FrozenConfig makeConfig(const OutputOptions& options, const std::filesystem::path& table) {
@@ -294,6 +295,7 @@ core::FrozenConfig makeConfig(const OutputOptions& options, const std::filesyste
     text.insert(at + section.size(), line);
   };
   insert("[output]\n", "snapshot_layout = " + options.layout + "\n");
+  if (options.structural) insert("[output]\n", "snapshot_verification = structural\n");
   if (!options.magnetized) {
     text.erase(text.find("[mhd]\n"));
   } else {
@@ -551,6 +553,8 @@ void runCase(
     const std::string& table_sha,
     const parallel::MpiContext& mpi) {
   const core::FrozenConfig frozen = makeConfig(options, table);
+  CHUI_REQUIRE((frozen.config.output.snapshot_verification == core::SnapshotVerificationPolicy::kStructural) ==
+               options.structural);
   const std::string provider_sha = options.radiation ? std::string() : table_sha;
   core::SimulationState state = makeState(frozen, options.magnetized, provider_sha);
   if (options.radiation) addRadiation(state, options.remainder);
@@ -1277,6 +1281,12 @@ void run() {
 
   runCase("sharded_face_on", {.layout = "sharded", .face_flux = true}, root, table, table_sha, mpi);
   runCase("sharded_face_off", {.layout = "sharded", .face_flux = false}, root, table, table_sha, mpi);
+  // The structural policy replaces the full member readback with header checks;
+  // the magnetic verification of each member still runs.
+  runCase("structural_face_on", {.layout = "sharded", .face_flux = true, .structural = true}, root, table,
+          table_sha, mpi);
+  runCase("structural_face_off", {.layout = "sharded", .face_flux = false, .structural = true}, root, table,
+          table_sha, mpi);
 #if COSMOSIM_HDF5_PARALLEL
   runCase("single_face_on", {.layout = "single", .face_flux = true}, root, table, table_sha, mpi);
   runCase("single_face_off", {.layout = "single", .face_flux = false}, root, table, table_sha, mpi);
