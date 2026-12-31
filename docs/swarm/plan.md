@@ -415,6 +415,7 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A30 | RUN 1: a retried step stops on a stale memory baseline (`orders/a30.md`); approved | A | A12 merged |
 | B14 | RUN 1: MHD in cold supersonic gas (`orders/b14.md`); approved | B | B12 |
 | B15 | RUN 1: MHD memory per cell on 4 ranks (`orders/b15.md`); issued | B | None |
+| B16 | Thermal energy check on the HLLD double-star states, MHD specification 6.2 (`orders/b16.md`); approved | B | B12 |
 | A31 | RUN 1: black hole seeding occupancy and halo definition (`orders/a31.md`); approved | A | Its files free |
 | A32 | RUN 0: chemistry cost once the UV background comes on (`orders/a32.md`); approved | A | Its files free |
 | A33 | RUN 0: fixed-size root grid blocks, so refinement is local (`orders/a33.md`); approved, first among RUN 0 orders | A | None; A29 and the A12 gravity work wait for it |
