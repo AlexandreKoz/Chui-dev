@@ -705,9 +705,14 @@ Not yet governed: the radiation and observable providers listed under `EXP-I04`.
 
 ## Snapshot roundtrip readback
 
-After a science snapshot is written, the one-file-per-rank readback reserves `io.snapshot.readback` as 2.25 times the
-state's owned bytes plus 256 KiB (`workflows::internal::snapshotReadbackBytes`), less the configured output overlap.
-The reader rebuilds a state, its identity maps and staging lanes, measured at up to 2.1 times the state.
+After a science snapshot is written, the one-file-per-rank readback reserves `io.snapshot.readback`, less the
+configured output overlap, as the larger of 2.25 times the state's owned bytes and 3 times the bytes of the file's
+datasets, plus 256 KiB (`workflows::internal::snapshotReadbackBytes`). The dataset size comes from the file's
+metadata (`io::snapshotDatasetBytesHdf5`). The reader rebuilds a full state, so a run that holds less than it,
+as with compact dark matter, is sized by the file: measured at up to 2.72 times the dataset bytes. This term was
+measured on gas and dark-matter files; star, black-hole, tracer and magnetic payloads were not measured.
+
+A large run whose budget did not cover this memory passed before and is now refused at this reservation.
 
 ## Isolated/open PM work area
 

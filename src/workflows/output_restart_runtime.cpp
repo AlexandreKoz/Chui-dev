@@ -701,7 +701,9 @@ bool maybeWriteOutputs(
           services,
           (collective_single_file || structural_member_verification)
               ? snapshotPartitionVerificationPeakBytes()
-              : internal::snapshotReadbackBytes(simulationOwnedCapacityBytes(state)),
+              : internal::snapshotReadbackBytes(
+                    simulationOwnedCapacityBytes(state),
+                    io::snapshotDatasetBytesHdf5(report.snapshot_path)),
           collective_single_file ? "io.snapshot.partition_readback"
                                  : "io.snapshot.readback");
     } catch (...) {
