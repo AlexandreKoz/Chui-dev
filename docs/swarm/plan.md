@@ -28,6 +28,13 @@ Each is a `cosmo_cube` of small size on 1, 2 and 4 ranks, with AMR, restart and 
 | RUN 1 | RUN 0 plus ideal MHD, black holes and AGN | A27 (`orders/a27.md`) |
 | RUN 2 | RUN 1 plus ionizing radiation, cosmic rays, non-ideal MHD and massive neutrinos | A28 (`orders/a28.md`) |
 
+RUN 0 and RUN 1 count as working only if the physics happens and its numbers are reported (`orders/a26.md`,
+`orders/a27.md`). The box starts at about 10 Mpc/h with 64^3. No physical threshold is lowered to force a result.
+
+**P-04 method (owner, 31 December):** SUBFIND (Springel et al. 2001), with gas, stars and black holes as in Dolag et
+al. 2009 and gas thermal energy in the binding check, written from the papers and not by copying code. The minimum
+particle number per subhalo and the counting of AMR gas cells are shown to the owner before merging (`orders/p04.md`).
+
 On 31 December, RUN 0 and RUN 1 are tried and every refusal and crash is reported in order, and RUN 2 is worked through
 on paper.
 
