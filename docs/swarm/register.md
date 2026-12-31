@@ -48,7 +48,7 @@ Conditions lacking, over all 178 requirements and the shared-memory row `A24`:
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 1 | 3 | 6 | 74 | 95 |
+| 0 | 2 | 2 | 7 | 73 | 95 |
 
 ## Order delivery
 
@@ -122,8 +122,10 @@ convergence is marked "ready for owner" and is not counted as complete. No row q
 **Restart (owner, 29 December 2026):** restart conditions are checked through a resume option
 of the `chui` command. It exists since #264, but restart through it has not been shown for any row except where a cell
 says so, and the memory of a resume is not fully shown to be admitted. All 706 registered tests passed in the full run at
-`b205bb7f`, which covers everything up to #296. Tests added or changed by #297 and #299 to #313 are **pending** a later
-full run. **Lacks** counts the conditions not met. Requirements no
+`b205bb7f`, which covers everything up to #296. The owner's project instructions name the
+`mpi-hdf5-fftw-checked` preset for full runs once #306 merged; that run at `728cdf41` passed 705 of 709 and covers
+#297 and #299 to #306 (the four failures are the composition derefine restart and hydro cases). Tests added or changed
+by #307 to #313 are **pending** a later full run. **Lacks** counts the conditions not met. Requirements no
 merged pull request worked on are in the next table.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete | Lacks |
@@ -140,7 +142,7 @@ merged pull request worked on are in the next table.
 | `BAR-A04` | met | whole row not shown | not shown | part | part | `integration_amr_predictive_empty_rank_mpi_np4` | #201 | no | 4 |
 | `BAR-G01` | met | particle copies stale inside a step | not shown | part | part | `integration_gas_particle_mirror_mpi_np4`, `unit_pm_solver`, `integration_dmo_first_step_gravity_limit_mpi_np4`, `validation_dmo_plane_wave_linear_growth` | #195, #202, #223, #239, #243 | no | 4 |
 | `BAR-T01` | partial | stale_within_cadence retry refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_hydro_mpi_np4` | #187, #202 | no | 5 |
-| `MHD-C20-01` | met | part: refined-hierarchy set and resume through the marker not shown | met: its own memory, commit metadata, marker read and restart writer (#260, #286) | pending | met | `integration_mhd_output_set_mpi_np4` | #171, #260, #286, #304 | no | 2 |
+| `MHD-C20-01` | met | part: refined-hierarchy set and resume through the marker not shown | met: its own memory, commit metadata, marker read and restart writer (#260, #286) | met | met | `integration_mhd_output_set_mpi_np4` | #171, #260, #286, #304 | no | 1 |
 | `MHD-C20-02` | met | met: resume through `chui --resume` on 1, 2 and 4 ranks (#308, single level) and resume of a refined hierarchy from inside the code (#305); the rest as reviewed | met: its own memory, donor buffers and the regrid controller record (#297) | pending | part: the review of the whole row that the owner asked for on 31 December is not in yet | `integration_mhd_composition_donor_stream_mpi_np4`, `integration_mhd_composition_command_resume_mpi_np4` | #208, #297, #305, #308 | no | 2 |
 | `MHD-C20-03` | partial | whole row not shown (retry limits) | not shown | part | part | `integration_amr_regrid_kick_mhd_mpi_np4` | #177, #187 | no | 5 |
 | `MHD-C20-04` | met | part: readback on a two-level hierarchy on one rank, not from a parameter file (#283); ranks, retry and resume on a refined grid not shown | met: its own memory, set metadata, validator IDs and streaming buffer (#263, #282) | met | met | `integration_mhd_snapshot_readback_mpi_np4` | #208, #247, #263, #281, #282, #283 | no | 1 |
@@ -157,7 +159,7 @@ merged pull request worked on are in the next table.
 | `RBA-K05` | met | retry injection shown; HDF5 restart shown only by the test route, not through `chui`; output and AMR not shown | distributed halo finder under a small limit untested | pending | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220, #303 | no | 4 |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no | 4 |
 | `RBA-K07` | met | tidal context not evaluated | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #174, #220 | no | 4 |
-| `RBA-K08` | met | part: a resume no longer skips feedback, shown on 2 and 4 ranks (#303); whole row not shown | part: support exchange (#271), injection owner lists (#284), engine owner lists and friction samples (#289) reserved; recipient lists, the transaction batch, the record store copy, friction and merger exchanges, sidecar blocks and rank boxes are not | pending | part | `unit_rt_bh_agn_pass02`, `integration_bh_support_exchange_memory_mpi_np4`, `integration_bh_engine_interval` | #214, #271, #284, #289, #303 | no | 4 |
+| `RBA-K08` | met | part: a resume no longer skips feedback, shown on 2 and 4 ranks (#303); whole row not shown | part: support exchange (#271), injection owner lists (#284), engine owner lists and friction samples (#289) reserved; recipient lists, the transaction batch, the record store copy, friction and merger exchanges, sidecar blocks and rank boxes are not | met | part | `unit_rt_bh_agn_pass02`, `integration_bh_support_exchange_memory_mpi_np4`, `integration_bh_engine_interval` | #214, #271, #284, #289, #303 | no | 3 |
 | `RBA-K10` | met | part: split gas and resume of a refined support, also through `chui`, shown on 1, 2 and 4 ranks (#310); per-source history (AGN specification 8) is missing | met: its own memory, the refinement queue and forced rows (#299, #302, #309) | pending | met | `unit_rt_bh_agn_pass03`, `integration_bh_engine_interval`, `integration_rt_distributed_halo_mpi_np4` | #185, #294, #299, #302, #303, #309, #310 | no | 2 |
 | `RBA-K11` | met | grey row-order path untested | not shown | part | part | `unit_rt_photochemistry_runtime`, `unit_rmhd_integration` | #194, #199 | no | 4 |
 | `RBA-K12` | partial | no RMHD deck runs | not shown | part | part | `unit_rt_bh_agn_pass02` | #182 | no | 5 |
@@ -754,5 +756,5 @@ A row not listed here was not changed. No row is source complete.
 | `b205bb7f` | #285 to #289, #291 to #296 | 706 passed, 0 failed |
 | `728cdf41` | #297, #299 to #306 | `mpi-hdf5-fftw-checked` preset (`-O2`, not the debug build, so no condition is marked from it): 705 passed, 4 failed, the `mhd_composition_chemistry_derefine_restart` and `_hydro` cases on 2 and 4 ranks (test change in #305) |
 
-No full debug run covers #297 or #299 to #313 yet. Branch runs, not counted here: #239 561 of
+The full `mpi-hdf5-fftw-checked` run at `728cdf41` passed 705 of 709 and covers #297 and #299 to #306; no full run covers #307 to #313 yet. Branch runs, not counted here: #239 561 of
 561 at `c18e71b3`; #237 556 of 557 at `7f285f20`, the failure being the magnetic output memory race, which passed alone.
