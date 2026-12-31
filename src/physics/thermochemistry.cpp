@@ -609,74 +609,119 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
   // Backward Euler step with Newton iteration and positivity damping.
   std::uint64_t newton_iterations = 0;
   double max_newton_residual = 0.0;
-  // Rates and their finite differences at the start of an implicit step do
-  // not depend on the step length, and the full step, the first half step and
-  // every retry start from the same state: evaluate them there once.
+  // Derivatives df/dx by finite differences at `at`, where f_at = f(at).
+  const auto differentiate = [&](const Vec& at, const Vec& f_at, Mat& dfdx) -> bool {
+    Vec f_pert{};
+    for (std::size_t j = 0; j < m; ++j) {
+      Vec xp = at;
+      const double typical = (j == w_index) ? 1.0 : std::max(1.0e-6, atol[j] * 1.0e4);
+      const double delta = 1.0e-7 * std::max(std::abs(at[j]), typical);
+      xp[j] += delta;
+      rhs_failed = false;
+      rhs(xp, f_pert);
+      if (rhs_failed) return false;
+      for (std::size_t i = 0; i < m; ++i) dfdx[i * k_max_unknowns + j] = (f_pert[i] - f_at[i]) / delta;
+    }
+    return true;
+  };
+
+  // Rates and derivatives at the start of the current substep. They depend on
+  // no step length, so the full step, both half steps and every retry from
+  // this state share them.
   struct Linearization {
     bool valid = false;
     Vec at{}, f{};
-    Mat f_pert{};  // row i, column j: f_i with unknown j perturbed
+    Mat dfdx{};
   } base;
-  const auto be_step = [&](const Vec& x0, double h, Vec& x) -> bool {
+  const auto linearize = [&](const Vec& at) {
+    if (base.valid && std::memcmp(base.at.data(), at.data(), sizeof(Vec)) == 0) return;
+    base.valid = false;
+    base.at = at;
+    rhs_failed = false;
+    rhs(at, base.f);
+    base.valid = !rhs_failed && differentiate(at, base.f, base.dfdx);
+  };
+
+  // One Newton update of x for x = x0 + h f(x) with the derivatives dfdx.
+  // Returns false on a singular matrix; `norm` is the applied update in units
+  // of the tolerances and `damped` says positivity shortened it.
+  const auto newton_update = [&](const Vec& x0, double h, const Vec& f, const Mat& dfdx, Vec& x, double& norm,
+                                 bool& damped) -> bool {
+    Vec step{};
+    for (std::size_t i = 0; i < m; ++i) step[i] = -(x[i] - x0[i] - h * f[i]);
+    Mat jac{};
+    for (std::size_t j = 0; j < m; ++j) {
+      for (std::size_t i = 0; i < m; ++i) {
+        jac[i * k_max_unknowns + j] = (i == j ? 1.0 : 0.0) - h * dfdx[i * k_max_unknowns + j];
+      }
+    }
+    if (!luSolve(jac, step, m)) return false;
+    double lambda = 1.0;
+    for (std::size_t i = 0; i < m; ++i) {
+      if (x[i] + step[i] < 0.0 && step[i] < 0.0) {
+        lambda = std::min(lambda, x[i] > 0.0 ? 0.9 * x[i] / -step[i] : 0.0);
+      }
+    }
+    if (lambda <= 0.0) lambda = 1.0;  // species already at zero: allow, positivity checked after
+    damped = lambda < 1.0;
+    norm = 0.0;
+    for (std::size_t i = 0; i < m; ++i) {
+      x[i] += lambda * step[i];
+      norm = std::max(norm, std::abs(lambda * step[i]) /
+                                (atol[i] + m_config.relative_tolerance * std::abs(x[i])));
+    }
+    max_newton_residual = std::max(max_newton_residual, norm);
+    return true;
+  };
+
+  // Iteration with the derivatives held at the substep start. It converges
+  // linearly, not quadratically, so the last update no longer bounds the error
+  // by its square: the update must be 10000 times smaller than the full Newton
+  // test, and it must keep shrinking. Anything else gives up.
+  const auto be_step_held = [&](const Vec& x0, double h, Vec& x) -> bool {
+    if (!base.valid) return false;
     x = x0;
-    Vec f{}, f_pert{};
+    Vec f{};
+    double previous = std::numeric_limits<double>::infinity();
     for (std::uint32_t it = 0; it < m_config.max_newton_iterations; ++it) {
-      ++newton_iterations;
-      const bool reuse = it == 0U && base.valid && std::memcmp(base.at.data(), x.data(), sizeof(Vec)) == 0;
-      if (reuse) {
+      if (it == 0U && std::memcmp(base.at.data(), x.data(), sizeof(Vec)) == 0) {
         f = base.f;
       } else {
         rhs_failed = false;
         rhs(x, f);
         if (rhs_failed) return false;
       }
-      Vec residual{};
-      for (std::size_t i = 0; i < m; ++i) residual[i] = -(x[i] - x0[i] - h * f[i]);
-      if (it == 0U && !reuse) base.valid = false;  // columns are about to be overwritten
-      Mat jac{};
-      for (std::size_t j = 0; j < m; ++j) {
-        Vec xp = x;
-        const double typical = (j == w_index) ? 1.0 : std::max(1.0e-6, atol[j] * 1.0e4);
-        const double delta = 1.0e-7 * std::max(std::abs(x[j]), typical);
-        xp[j] += delta;
-        if (reuse) {
-          for (std::size_t i = 0; i < m; ++i) f_pert[i] = base.f_pert[i * k_max_unknowns + j];
-        } else {
-          rhs_failed = false;
-          rhs(xp, f_pert);
-          if (rhs_failed) return false;
-        }
-        if (it == 0U && !reuse) {
-          for (std::size_t i = 0; i < m; ++i) base.f_pert[i * k_max_unknowns + j] = f_pert[i];
-        }
-        for (std::size_t i = 0; i < m; ++i) {
-          jac[i * k_max_unknowns + j] = (i == j ? 1.0 : 0.0) - h * (f_pert[i] - f[i]) / delta;
-        }
-      }
-      if (it == 0U && !reuse) {
-        base.at = x;
-        base.f = f;
-        base.valid = true;
-      }
-      Vec step = residual;
-      if (!luSolve(jac, step, m)) return false;
-      double lambda = 1.0;
-      for (std::size_t i = 0; i < m; ++i) {
-        if (x[i] + step[i] < 0.0 && step[i] < 0.0) {
-          lambda = std::min(lambda, x[i] > 0.0 ? 0.9 * x[i] / -step[i] : 0.0);
-        }
-      }
-      if (lambda <= 0.0) lambda = 1.0;  // species already at zero: allow, positivity checked after
+      ++newton_iterations;
       double norm = 0.0;
-      for (std::size_t i = 0; i < m; ++i) {
-        x[i] += lambda * step[i];
-        norm = std::max(norm, std::abs(lambda * step[i]) /
-                                  (atol[i] + m_config.relative_tolerance * std::abs(x[i])));
-      }
-      max_newton_residual = std::max(max_newton_residual, norm);
+      bool damped = false;
+      if (!newton_update(x0, h, f, base.dfdx, x, norm, damped) || damped) return false;
+      if (norm < 1.0e-6) return true;
+      if (!(norm < 0.5 * previous)) return false;
+      previous = norm;
+    }
+    return false;
+  };
+
+  // Full Newton iteration: derivatives at every iterate.
+  const auto be_step_full = [&](const Vec& x0, double h, Vec& x) -> bool {
+    x = x0;
+    Vec f{};
+    Mat dfdx{};
+    for (std::uint32_t it = 0; it < m_config.max_newton_iterations; ++it) {
+      ++newton_iterations;
+      rhs_failed = false;
+      rhs(x, f);
+      if (rhs_failed || !differentiate(x, f, dfdx)) return false;
+      double norm = 0.0;
+      bool damped = false;
+      if (!newton_update(x0, h, f, dfdx, x, norm, damped)) return false;
       if (norm < 1.0e-2) return true;
     }
     return false;
+  };
+
+  const auto be_step = [&](const Vec& x0, double h, Vec& x) -> bool {
+    return be_step_held(x0, h, x) || be_step_full(x0, h, x);
   };
 
   // --- initial unknowns ---------------------------------------------------------
@@ -750,6 +795,7 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
     bool final_step = false;
     if (h >= remaining * (1.0 - 1.0e-12)) { h = remaining; final_step = true; }
     Vec x_full{}, x_half{}, x_half2{};
+    linearize(x);
     const bool ok = be_step(x, h, x_full) && be_step(x, 0.5 * h, x_half) && be_step(x_half, 0.5 * h, x_half2);
     bool positive = ok;
     if (ok) {

@@ -34,10 +34,18 @@ compatible abundance/yield/cooling schema is implemented.
 
 ## Cost of a network solve (A32)
 
-One `ThermochemistrySolver::advanceCell` reads the UVB table once, because the redshift is fixed over the interval, and
-evaluates the rates at the start of an implicit step once for every step length tried from that state. Neither changes an
-equation, rate or tolerance. `ThermochemistryCellOutput` carries two diagnostic counters, `rate_evaluations` and
-`uv_background_lookups`; they are not state and are not written to snapshots or restarts, so callers need no migration.
+One `ThermochemistrySolver::advanceCell` reads the UVB table once, because the redshift is fixed over the interval.
+
+Each implicit (backward Euler) step is solved by iterating with the finite-difference derivatives taken once at the
+start of the substep, shared by the full step, both half steps and retries (owner decision, 31 December 2026). This
+changes how the step equation is solved, not the equation, the rates, the step control or their tolerances. Because the
+iteration converges linearly, it is accepted only when its last update is 10,000 times below the full Newton test; if
+it stops shrinking, is shortened for positivity or does not finish, the step is solved by the full Newton iteration.
+On 33,472 cell solves recorded at z = 7.4 the results differ from the full Newton solver by at most 7e-12 in thermal
+energy (relative), 3e-14 in abundance (per H) and 1.4e-7 relative for species above 1e-8 per H.
+
+`ThermochemistryCellOutput` carries two diagnostic counters, `rate_evaluations` and `uv_background_lookups`; they are
+not state and are not written to snapshots or restarts, so callers need no migration.
 
 When the UV background reaches cold neutral gas, a cell takes tens to hundreds of substeps and the step cost rises with
-it. That cost is not removed by this.
+it. The number of substeps is unchanged by this; only the cost of each is lower.

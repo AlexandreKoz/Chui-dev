@@ -4,10 +4,11 @@
 //
 // Invariants:
 //  * the UVB table is read once per cell solve (the redshift does not change);
-//  * rates at the start of an implicit step are evaluated once, not again for
-//    every step length tried from that state;
-//  * the result is that of the solver before this change (reference values
-//    recorded from it): the saving changes no equation, rate or tolerance.
+//  * the finite-difference derivatives are reused: fewer than 4 rate
+//    evaluations per Newton iteration, where rebuilding them each time takes
+//    one per unknown plus one (10 here);
+//  * the result is that of the solver before A32 (reference values recorded
+//    from it): no equation, rate or tolerance changed.
 //
 // The UVB rows are SYNTHETIC round numbers for this test, not a published table.
 #include <cmath>
@@ -82,11 +83,7 @@ int main() {
               ledger.radiative_loss_erg, ledger.heating_gain_erg);
 
   require(output.uv_background_lookups == 1U, "one UVB table read per cell solve");
-  // Without reuse every Newton iteration costs one evaluation per unknown plus
-  // one (species + energy + 1), and the initial step estimate costs one.
-  const std::uint64_t per_iteration = solver.speciesCount() + 2U;
-  require(output.rate_evaluations < 1U + per_iteration * ledger.newton_iterations,
-          "start-of-step rates are reused");
+  require(output.rate_evaluations < 4U * ledger.newton_iterations, "derivatives are reused");
 
   requireClose(output.specific_internal_energy_erg_g, 2629426578262.7661, 2629426578262.7661, "thermal energy");
   requireClose(output.species_cm3[idx(S::kHII)] / n_h, 0.99976730108501, 1.0, "H+ fraction");
