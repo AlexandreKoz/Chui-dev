@@ -2234,6 +2234,13 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_halo_catalogue_mpi_np1 PROPERTIES FIXTURES_SETUP halo_catalogue_reference)
       set_tests_properties(integration_halo_catalogue_mpi_np2 integration_halo_catalogue_mpi_np4 PROPERTIES
         FIXTURES_REQUIRED halo_catalogue_reference)
+      add_executable(test_integration_halo_catalogue_amr tests/integration/test_halo_catalogue_amr.cpp)
+      target_include_directories(test_integration_halo_catalogue_amr PRIVATE
+        ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests/integration ${PROJECT_SOURCE_DIR}/tests/support)
+      target_link_libraries(test_integration_halo_catalogue_amr PRIVATE cosmosim_all)
+      add_test(NAME integration_halo_catalogue_amr
+        COMMAND test_integration_halo_catalogue_amr ${CMAKE_CURRENT_BINARY_DIR}/halo_catalogue_amr)
+      set_tests_properties(integration_halo_catalogue_amr PROPERTIES LABELS "integration;amr" TIMEOUT 600)
       chui_add_lifecycle_test(lifecycle_halo_catalogue tests/integration/test_lifecycle_amr_gas.cpp)
       target_compile_definitions(test_integration_lifecycle_halo_catalogue PRIVATE CHUI_LIFECYCLE_HALO)
       chui_add_lifecycle_test(lifecycle_amr_gas_adaptive tests/integration/test_lifecycle_amr_gas.cpp)

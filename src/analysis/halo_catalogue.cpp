@@ -286,9 +286,11 @@ void writeHaloCatalogue(const HaloSubhaloCatalogue& catalogue, const std::filesy
   std::filesystem::create_directories(directory);
   const CatalogueConfig& config = catalogue.config;
   const std::string name = stem + "_step_" + std::to_string(config.step_index);
-  // Tracers first: a catalogue that exists always has its tracer file.
+  // Tracers first: a catalogue that exists always has its tracer file. If the
+  // catalogue then fails, the tracer file goes too.
   publish(directory / (name + ".tracers"), [&](std::ostream& out) {
-    out << "cosmosim_subhalo_tracers_v1 " << config.step_index << ' ' << catalogue.subhalos.size() << '\n';
+    out << "cosmosim_subhalo_tracers_v1 " << config.step_index << ' ' << config.normalized_config_hash << ' '
+        << catalogue.subhalos.size() << '\n';
     for (const CatalogueSubhalo& s : catalogue.subhalos) {
       std::size_t count = 0;
       for (const std::uint32_t species : s.member_species) count += isTracer(species) ? 1U : 0U;
@@ -299,7 +301,7 @@ void writeHaloCatalogue(const HaloSubhaloCatalogue& catalogue, const std::filesy
       out << '\n';
     }
   });
-  publish(directory / (name + ".json"), [&](std::ostream& out) {
+  const auto write_catalogue = [&](std::ostream& out) {
     out << std::setprecision(std::numeric_limits<double>::max_digits10);
     std::size_t with_stars = 0;
     for (const CatalogueSubhalo& s : catalogue.subhalos) with_stars += s.mass_by_species_code[2] > 0.0 ? 1U : 0U;
@@ -353,11 +355,18 @@ void writeHaloCatalogue(const HaloSubhaloCatalogue& catalogue, const std::filesy
       writeArray(out, catalogue.descendants[i]);
     }
     out << "]\n}\n";
-  });
+  };
+  try {
+    publish(directory / (name + ".json"), write_catalogue);
+  } catch (...) {
+    std::error_code ignored;
+    std::filesystem::remove(directory / (name + ".tracers"), ignored);
+    throw;
+  }
 }
 
 std::optional<TracerFile> readPreviousTracers(const std::filesystem::path& directory, const std::string& stem,
-                                              std::uint64_t before_step) {
+                                              std::uint64_t before_step, std::uint64_t config_hash) {
   std::error_code error;
   if (!std::filesystem::is_directory(directory, error)) return std::nullopt;
   const std::string prefix = stem + "_step_";
@@ -370,15 +379,28 @@ std::optional<TracerFile> readPreviousTracers(const std::filesystem::path& direc
     const char* last = name.data() + name.size() - std::string_view(".tracers").size();
     const auto parsed = std::from_chars(first, last, step);
     if (parsed.ec != std::errc{} || parsed.ptr != last || step >= before_step) continue;
-    if (!best || step > *best) best = step;
+    if (best && step <= *best) continue;
+    // Only a committed catalogue of this configuration can be linked to.
+    if (!std::filesystem::is_regular_file(std::filesystem::path(entry.path()).replace_extension(".json"), error)) {
+      continue;
+    }
+    std::ifstream header(entry.path());
+    std::string magic;
+    std::uint64_t header_step = 0;
+    std::uint64_t header_hash = 0;
+    if (!(header >> magic >> header_step >> header_hash)) {
+      throw std::runtime_error("unreadable subhalo tracer file " + entry.path().string());
+    }
+    if (header_hash == config_hash) best = step;
   }
   if (!best) return std::nullopt;
   const std::filesystem::path path = directory / (prefix + std::to_string(*best) + ".tracers");
   std::ifstream in(path);
   std::string magic;
   TracerFile file;
+  std::uint64_t hash = 0;
   std::size_t count = 0;
-  if (!(in >> magic >> file.step_index >> count) || magic != "cosmosim_subhalo_tracers_v1" ||
+  if (!(in >> magic >> file.step_index >> hash >> count) || magic != "cosmosim_subhalo_tracers_v1" ||
       file.step_index != *best) {
     throw std::runtime_error("unreadable subhalo tracer file " + path.string());
   }

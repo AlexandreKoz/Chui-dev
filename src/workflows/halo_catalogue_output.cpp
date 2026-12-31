@@ -181,7 +181,8 @@ void writeHaloCatalogueIfEnabled(const core::SimulationConfig& config, const cor
           analysis::buildHaloCatalogue(records, catalogueConfig(config, state, integrator_state));
       const std::filesystem::path directory = shared_run_directory / "analysis";
       const std::string& stem = config.analysis.halo_catalog_stem;
-      if (const auto previous = analysis::readPreviousTracers(directory, stem, integrator_state.step_index)) {
+      if (const auto previous = analysis::readPreviousTracers(
+              directory, stem, integrator_state.step_index, catalogue.config.normalized_config_hash)) {
         analysis::linkToPrevious(catalogue, *previous);
       }
       analysis::writeHaloCatalogue(catalogue, directory, stem);

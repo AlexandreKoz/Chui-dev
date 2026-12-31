@@ -198,6 +198,23 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
   std::ifstream input(path);
   CHUI_REQUIRE(input.good());
   const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  // Restart links. The resumed run writes into its own directory, so the
+  // catalogues of the run it resumes are copied there first, as if it had
+  // resumed in place. Its last catalogue, links included, is the direct run's.
+  const std::filesystem::path labels = view.output_directory.parent_path().parent_path();
+  if (view.label == "restart_opening") {
+    std::filesystem::create_directories(labels / "restart_resumed" / k_name);
+    std::filesystem::copy(path.parent_path(), labels / "restart_resumed" / k_name / "analysis",
+                          std::filesystem::copy_options::recursive);
+  }
+  if (view.label == "restart_resumed") {
+    std::ifstream direct(labels / "direct" / k_name / "analysis" / path.filename());
+    CHUI_REQUIRE(direct.good());
+    const std::string expected((std::istreambuf_iterator<char>(direct)), std::istreambuf_iterator<char>());
+    CHUI_REQUIRE(text == expected);
+    CHUI_REQUIRE(text.find("\"previous_step_index\":" + std::to_string(step - 1U)) != std::string::npos);
+    CHUI_REQUIRE(text.find("\"descendants\":[[") != std::string::npos);
+  }
   CHUI_REQUIRE(text.find("\"format\":\"cosmosim_halo_catalog_v3\"") != std::string::npos);
   CHUI_REQUIRE(text.find("\"dark_matter_count\":64,") != std::string::npos);
   CHUI_REQUIRE(text.find("\"depth\":0,") != std::string::npos);

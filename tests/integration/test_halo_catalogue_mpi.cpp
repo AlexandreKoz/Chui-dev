@@ -234,6 +234,26 @@ int main(int argc, char** argv) {
       integrator.step_index = 4;
       REQUIRE(refused(config, state, integrator, services, blocked));
     }
+    // Another run's catalogue in the same folder is not linked to.
+    {
+      core::SimulationState other = state;
+      other.metadata.normalized_config_hash = state.metadata.normalized_config_hash + 1U;
+      integrator.step_index = 5;
+      workflows::internal::writeHaloCatalogueIfEnabled(config, other, integrator, services, run);
+      if (mpi.isRoot()) {
+        const std::string text = slurp(run / "analysis" / "halo_catalog_step_5.json");
+        REQUIRE(text.find("\"previous_step_index\":null") != std::string::npos);
+      }
+    }
+    // A catalogue that cannot be written leaves no ID file behind.
+    {
+      const std::filesystem::path blocked_json = run / "analysis" / "halo_catalog_step_6.json";
+      if (mpi.isRoot()) std::filesystem::create_directories(blocked_json / "not_empty");
+      MPI_Barrier(MPI_COMM_WORLD);
+      integrator.step_index = 6;
+      REQUIRE(refused(config, state, integrator, services, run));
+      REQUIRE(!std::filesystem::exists(run / "analysis" / "halo_catalog_step_6.tracers"));
+    }
   }
   MPI_Finalize();
   return 0;

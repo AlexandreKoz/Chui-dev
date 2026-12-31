@@ -101,8 +101,10 @@ void linkToPrevious(HaloSubhaloCatalogue& catalogue, const TracerFile& previous)
 void writeHaloCatalogue(const HaloSubhaloCatalogue& catalogue, const std::filesystem::path& directory,
                         const std::string& stem);
 
-// The latest tracer file of an earlier step in `directory`, if any.
+// The latest tracer file of an earlier step in `directory` that has its
+// catalogue and was written with this configuration, if any.
 [[nodiscard]] std::optional<TracerFile> readPreviousTracers(const std::filesystem::path& directory,
-                                                            const std::string& stem, std::uint64_t before_step);
+                                                            const std::string& stem, std::uint64_t before_step,
+                                                            std::uint64_t config_hash);
 
 }  // namespace cosmosim::analysis

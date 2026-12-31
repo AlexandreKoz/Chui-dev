@@ -9,7 +9,8 @@ state in `<output_directory>/<run_name>/analysis/`:
 - `<halo_catalog_stem>_step_<N>.tracers`, the dark matter, star and black hole IDs of each subhalo, which the next
   catalogue reads to link subhalos.
 
-Each file is written under a temporary name and renamed. A failure on any rank stops the run on all ranks.
+Each file is written under a temporary name and renamed. A failure on any rank stops the run on all ranks, and a
+catalogue that cannot be written leaves no tracer file.
 
 ## Method
 
@@ -47,8 +48,10 @@ A gas member's ID is its gas cell ID, which refinement changes. Top level: `prev
 
 - The members are gathered and analysed on one rank. That rank reserves 1024 bytes per member before the gather, and
   the run stops if the memory budget refuses.
-- Links come from the tracer file of the latest earlier step in the same directory. A run resumed into another
-  directory starts without links.
+- Links come from the latest earlier step in the same directory that has its catalogue and was written with the same
+  configuration hash. A run resumed into another directory starts without links.
+- Gas cell IDs come from per-rank ID ranges, so the IDs of gas members can differ between rank counts. Dark matter,
+  star and black hole IDs do not, and links use only those.
 - Very fast unbound material can shift the mean velocity of a candidate enough to remove bound members early. This is
   a property of the published unbinding.
 - Subhalos on exactly mirror-symmetric data can exchange equal gas cells between rank counts, because round-off breaks
