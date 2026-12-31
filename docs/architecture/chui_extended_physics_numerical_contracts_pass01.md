@@ -377,8 +377,10 @@ crossing-beam M1 vs VET comparison, MPI/regrid RT, RT–MHD coupling.
   bound gas state on every rank. `e_c = a^3 e_phys` is advected with the CR01 donor-cell flux, refluxed at
   coarse-fine faces, restricted by the mean of eight cells and prolonged with a minmod slope (the AMR patch
   transfers of `MhdAmrSynchronizer` use the mean and a constant). Expansion: `de_c/dt = -H e_c`. A refused step
-  restores it and a negative value refuses the step. Not yet coupled: `-P div u`, the gas force, diffusion,
-  streaming, sources, restart and output, and no deck can switch it on.
+  restores it and a negative value refuses the step. CR01 coupling in each ideal stage: the force `-grad P`
+  (`P = e/3`) is a normal momentum flux `(P_L+P_R)/2`, so it is refluxed and total momentum is conserved across
+  levels; the gas total energy gains `-u . grad P` and the cosmic rays `-P div u` with central differences. Not yet
+  coupled: diffusion, streaming, sources, restart and output, and no deck can switch it on.
 * **Streaming (recalled lead: Sharma, Colella & Martin 2010 regularization).**
   `v_st = −v_s b tanh(l_reg b·∇e / e)`, `F_st = (e + P)v_st`; heating `H = v_s tanh(·)(γ−1)b·∇e ≥ 0` removed
   from the CR and added to the gas in the same step (exact balance; no double counting); explicit bound

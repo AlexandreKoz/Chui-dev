@@ -1248,6 +1248,9 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             const MhdDoubleArray& vn = primitives.velocity(normal);
             const double speed = 0.5 * (vn[primitives.index(left_cell)] + vn[primitives.index(cell)]);
             record_values[lane_count - 1U] = speed * (speed >= 0.0 ? cr_left : cr_right);
+            // CR01 force -grad P, P = e/3, as a normal momentum flux: the same
+            // central difference, and refluxed at coarse-fine faces.
+            record_values[1U + axis] += (cr_left + cr_right) / 6.0;
           }
           if (f == 0 || f == n[axis]) {
             double* record = workspace.boundary_fluxes.at(
@@ -1274,6 +1277,34 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             }
           }
           previous = current;
+        }
+      }
+    }
+  }
+
+  // CR01 work terms with central differences (P = e/3): the gas total energy
+  // gains -u . grad P and the cosmic rays -P div u. Their sum is -div(u P) only
+  // to truncation error when u is not uniform (contract CR01).
+  if (cosmic_rays) {
+    const MhdDoubleArray& e = primitives.cosmic_ray_energy;
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      const double weight_per_length = flux_weight / (a_stage * spacingAlong(geometry, axis));
+      const MhdDoubleArray& u = primitives.velocity(static_cast<MhdAxis>(axis));
+      for (std::ptrdiff_t k = 0; k < n[2]; ++k) {
+        for (std::ptrdiff_t j = 0; j < n[1]; ++j) {
+          for (std::ptrdiff_t i = 0; i < n[0]; ++i) {
+            const MhdIndex3 c{i, j, k};
+            MhdIndex3 minus = c;
+            MhdIndex3 plus = c;
+            minus[axis] -= 1;
+            plus[axis] += 1;
+            const std::size_t here = primitives.index(c);
+            const std::size_t lower = primitives.index(minus);
+            const std::size_t upper = primitives.index(plus);
+            const std::size_t index = cellIndex(c);
+            lanes[4][index] -= weight_per_length * u[here] * (e[upper] - e[lower]) / 6.0;
+            lanes[lane_count - 1U][index] -= weight_per_length * (e[here] / 3.0) * 0.5 * (u[upper] - u[lower]);
+          }
         }
       }
     }

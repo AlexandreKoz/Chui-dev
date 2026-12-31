@@ -613,6 +613,10 @@ void testAgnRefinementAdmissionCountsReceiveBuffer() {
   CHUI_REQUIRE(wf::agnRefinementAdmissionBytes(k_requests, k_patches, 100U, 1U << 20U) - serial ==
                std::max<std::uint64_t>(k_requests, patch_bytes));
   CHUI_REQUIRE(wf::agnRefinementAdmissionBytes(k_requests, k_patches, 100U, 256U) - serial == 256U);
+  // RBA-K10: the forced row list is sized to the rows already forced plus the
+  // matches, so up to two entries per cell.
+  CHUI_REQUIRE(wf::agnRefinementAdmissionBytes(k_requests, k_patches, 101U, 0U) - serial ==
+               2U * sizeof(std::uint32_t));
 }
 
 }  // namespace

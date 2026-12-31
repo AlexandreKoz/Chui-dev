@@ -1084,3 +1084,11 @@ the earlier code would have.
 Order A25 also changed what a reduced cell counts: it keeps the electrons of its stored C+, in the chemistry and in the
 mean molecular weight (not with a carbon ion ladder). A run with adaptive chemistry resumed from an earlier checkpoint continues with this rule, so it
 does not reproduce what the earlier code would have computed for its reduced cells.
+
+## Source interval record (`chui_source_interval_v1`, schema 1)
+
+With black holes or radiation transport on the CHUI bridge, the state carries the number of source intervals opened so
+far (one `uint64`, not particle indexed, written on every rank). The black hole records store exactly-once cursors in
+that numbering, so a resumed run must continue it; before this record it restarted at zero and feedback was skipped as
+already committed until the count caught up. A checkpoint without the record continues past the newest stored cursor,
+which keeps feedback running but is not bit-identical to the uninterrupted run.
