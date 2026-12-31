@@ -379,6 +379,186 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
   }
 }
 
+// RBA-K10 split gas: two root cells on different ranks, the black hole on the
+// face between them and a kernel that reaches both. Both are refined, the
+// result matches the one-rank run and a resume from disk matches the run that
+// never stopped. The one-rank run writes the reference the others compare.
+void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::path& export_dir = {}) {
+  constexpr double L = 0.001;
+  const std::string text =
+      "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
+      "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
+      "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
+      "[cosmology]\nbox_size_x = 0.002\nbox_size_y = 0.001\nbox_size_z = 0.001\n\n"
+      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = " +
+      // The command takes the deck's own, longer step; leave room for four.
+      std::string(export_dir.empty() ? "0.000000004" : "0.0000001") + "\nmax_global_steps = 4\n"
+      "hierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
+      "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
+      "gravity_softening = 0.00001 kpc\namr_regrid_mode = automatic\namr_max_level = 1\n"
+      "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e30\n\n[physics]\n"
+      "sf_density_threshold_code = 1.0e30\n"  // no stars: the case is about the black hole
+      "enable_cooling = false\nenable_black_hole_agn = true\nbh_engine_model = reference_v1\n"
+      "bh_supply_model = bondi\nbh_disk_viscous_time_years = 1.0e7\n"
+      "bh_kernel_radius_min_kpc_phys = 0.0008\nbh_kernel_radius_max_kpc_phys = 0.0008\n"
+      "bh_kernel_target_gas_mass_code = 1.0e8\nagn_feedback_model = channels_v1\n"
+      "agn_thermal_mode = reservoir\nagn_thermal_delta_t_k = 10\nagn_thermal_efficiency = 0.005\n"
+      "agn_refinement_enabled = true\nagn_refinement_injection_cells = 2\n\n[output]\n"
+      "run_name = agn_split_mpi\noutput_directory = out\noutput_stem = snapshot\n"
+      "restart_stem = restart\nwrite_restarts = true\nrestart_interval_steps = 1\n\n"
+      "[parallel]\nmpi_ranks_expected = " + std::to_string(size) +
+      "\nomp_threads = 1\ngpu_devices = 0\ndeterministic_reduction = true\n"
+      "decomposition_runtime_rebalance_enabled = false\n";
+
+  core::SimulationState state;
+  state.resizeParticles(3);
+  state.resizeCells(2);
+  state.resizePatches(2);
+  const double mass = 1.0e15 * L * L * L;
+  state.species.count_by_species.fill(0);
+  std::vector<core::GasCellIdentityRecord> identities;
+  for (std::uint32_t c = 0; c < 2U; ++c) {
+    state.patches.patch_id[c] = 9101U + c;
+    state.patches.first_cell[c] = c;
+    state.patches.cell_count[c] = 1U;
+    state.patches.owning_rank[c] = size > 1 ? c : 0U;
+    state.patches.origin_x_comoving[c] = c * L;
+    state.patches.extent_x_comoving[c] = state.patches.extent_y_comoving[c] = state.patches.extent_z_comoving[c] = L;
+    state.patches.cell_dim_x[c] = state.patches.cell_dim_y[c] = state.patches.cell_dim_z[c] = 1U;
+    state.particles.position_x_comoving[c] = (c + 0.5) * L;
+    state.particles.mass_code[c] = mass;
+    state.particle_sidecar.species_tag[c] = static_cast<std::uint32_t>(core::ParticleSpecies::kGas);
+    state.particle_sidecar.owning_rank[c] = size > 1 ? c : 0U;
+    state.cells.center_x_comoving[c] = (c + 0.5) * L;
+    state.cells.center_y_comoving[c] = state.cells.center_z_comoving[c] = 0.5 * L;
+    state.cells.mass_code[c] = mass;
+    state.cells.patch_index[c] = c;
+    state.gas_cells.gas_cell_id[c] = 9301U + c;
+    state.gas_cells.parent_particle_id[c] = 9201U + c;
+    state.gas_cells.density_code[c] = 1.0e15;
+    state.gas_cells.pressure_code[c] = 1.0e3;
+    state.gas_cells.internal_energy_code[c] = 1.0e-3;
+    state.gas_cells.temperature_code[c] = 100.0;
+    state.gas_cells.sound_speed_code[c] = 1.0e-3;
+    identities.push_back({.gas_cell_id = 9301U + c, .parent_particle_id = 9201U + c,
+                          .owning_patch_id = 9101U + c, .local_cell_row = c});
+  }
+  // Off the face and the cell centres' symmetry planes, so no two fine cells are
+  // equally far from the black hole.
+  state.particles.position_x_comoving[2] = 0.97 * L;
+  state.particles.mass_code[2] = 1.0e10;
+  state.particle_sidecar.species_tag[2] = static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole);
+  for (std::uint32_t i = 0; i < 3U; ++i) {
+    state.particles.position_y_comoving[i] = i < 2U ? 0.5 * L : 0.48 * L;
+    state.particles.position_z_comoving[i] = i < 2U ? 0.5 * L : 0.47 * L;
+    state.particle_sidecar.particle_id[i] = 9201U + i;
+    state.particle_sidecar.sfc_key[i] = 9201U + i;
+  }
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)] = 2;
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kBlackHole)] = 1;
+  state.black_holes.resize(1);
+  state.black_holes.particle_index[0] = 2U;
+  state.black_holes.host_cell_index[0] = 0U;
+  state.black_holes.subgrid_mass_code[0] = 1.0e10;
+  state.rebuildSpeciesIndex();
+  state.replaceGasCellIdentityRecords(std::move(identities));
+  {
+    cosmosim::physics::BlackHoleEngineStore store(state);
+    cosmosim::physics::BlackHoleEngineRecord record{};
+    record.horizon_mass_code = 1.0e10;
+    record.pending_thermal_energy_code = 1.0e8;
+    store.put(9203U, record);
+    state.sidecars.upsert(store.buildBlock(state));
+  }
+
+  if (!export_dir.empty()) {
+    // The deck, a two-step run and a one-step checkpoint for the `chui --resume`
+    // test, at the deck's own time step.
+    if (rank == 0) std::ofstream(export_dir / "deck.param.txt") << text;
+    MPI_Barrier(MPI_COMM_WORLD);
+    const cosmosim::workflows::ReferenceWorkflowRunner exported(
+        core::loadFrozenConfigFromFile(export_dir / "deck.param.txt", {}));
+    for (const auto& [directory, count] : {std::pair{"straight", 4U}, std::pair{"opening", 3U}}) {
+      static_cast<void>(exported.run(export_dir / directory, cosmosim::workflows::ReferenceWorkflowOptions{
+          .write_outputs = true, .initial_state_override = &state, .max_steps_override = count}));
+    }
+    // The checkpoint the command resumes from must already hold the refinement.
+    std::uint64_t cells = 0U;
+    std::uint64_t coarse = 0U;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(export_dir / "opening")) {
+      const std::string name = entry.path().filename().string();
+      const std::string mine = size > 1 ? "restart_003_rank00" + std::to_string(rank) + ".hdf5" : "restart_003.hdf5";
+      if (name != mine) continue;
+      const auto restored = cosmosim::io::readRestartCheckpointHdf5(entry.path());
+      cells += restored.state.cells.size();
+      for (std::size_t p = 0; p < restored.state.patches.size(); ++p) coarse += restored.state.patches.level[p] == 0;
+    }
+    const par::MpiContext mpi;
+    require(mpi.allreduceSumUint64(cells) == 16U && mpi.allreduceSumUint64(coarse) == 0U,
+            "the resumed-from checkpoint holds the refined support", rank);
+    return;
+  }
+  cosmosim::workflows::ReferenceWorkflowRunner runner(core::loadFrozenConfigFromString(text, "agn_split_mpi"));
+  const std::string root = "integration_outputs/agn_split_mpi_np" + std::to_string(size);
+  if (rank == 0) std::filesystem::remove_all(root);
+  MPI_Barrier(MPI_COMM_WORLD);
+  cosmosim::workflows::ReferenceWorkflowOptions options{
+      .dt_time_code = 1.0e-9, .write_outputs = true, .initial_state_override = &state, .max_steps_override = 4U};
+  const auto direct = runner.run(root + "/direct", options);
+  options.max_steps_override = 3U;
+  const auto first = runner.run(root + "/first", options);
+  const std::filesystem::path marker =
+      size > 1 ? first.shared_run_directory / "restart_003.complete" : first.restart_path;
+  const auto resumed = runner.run(root + "/resumed", cosmosim::workflows::ReferenceWorkflowOptions{
+      .write_outputs = true, .resume_checkpoint_path = marker, .max_steps_override = 1U});
+
+  // 16 fine cells (mass, internal energy, count), the record and the ranks with gas.
+  const auto gather = [&](const std::filesystem::path& checkpoint) {
+    const auto restored = cosmosim::io::readRestartCheckpointHdf5(checkpoint);
+    std::vector<double> values(51, 0.0);
+    for (std::size_t row = 0; row < restored.state.cells.size(); ++row) {
+      const auto slot = [&](double x) { return static_cast<std::size_t>(x / (0.5 * L)); };
+      const std::size_t i = slot(restored.state.cells.center_x_comoving[row]) +
+          4U * slot(restored.state.cells.center_y_comoving[row]) + 8U * slot(restored.state.cells.center_z_comoving[row]);
+      require(i < 16U, "fine cell inside the box", rank);
+      values[i] += restored.state.cells.mass_code[row];
+      values[16U + i] += restored.state.gas_cells.internal_energy_code[row];
+      values[32U + i] += 1.0;
+    }
+    const cosmosim::physics::BlackHoleEngineStore store(restored.state);
+    if (store.has(9203U)) {
+      values[48] = static_cast<double>(store.get(9203U).mechanical_event_cursor);
+      values[49] = store.get(9203U).pending_thermal_energy_code;
+    }
+    values[50] = restored.state.cells.size() > 0U ? 1.0 : 0.0;
+    MPI_Allreduce(MPI_IN_PLACE, values.data(), static_cast<int>(values.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    return values;
+  };
+  const std::vector<double> got = gather(direct.restart_path);
+  const std::vector<double> again = gather(resumed.restart_path);
+  for (std::size_t i = 0; i < 16U; ++i) require(got[32U + i] == 1.0, "both halves refined, each cell once", rank);
+  require(size == 1 || got[50] >= 2.0, "the refined support is split between ranks", rank);
+  require(got[48] > 0.0 && got[49] < 1.0e8, "feedback was applied", rank);
+  // Fine cells 1 and 2 along x sit on either side of the black hole's face.
+  require(got[16U + 1U] > 1.0e-3 && got[16U + 2U] > 1.0e-3, "energy reached both halves of the support", rank);
+  for (std::size_t i = 0; i < 50U; ++i) require(again[i] == got[i], "resumed run equals the straight run", rank);
+
+  const std::string reference = "integration_outputs/agn_split_reference.txt";
+  if (size == 1) {
+    std::ofstream out(reference);
+    out.precision(17);
+    for (std::size_t i = 0; i < 50U; ++i) out << got[i] << '\n';
+  } else {
+    std::ifstream in(reference);
+    for (std::size_t i = 0; i < 50U; ++i) {
+      double expected = 0.0;
+      require(static_cast<bool>(in >> expected), "one-rank reference present", rank);
+      require(std::abs(got[i] - expected) <= 1.0e-12 * std::max(std::abs(expected), 1.0e-300),
+              "matches the one-rank run at value " + std::to_string(i), rank);
+    }
+  }
+}
+
 // Order C6: black hole seeding, dynamical friction and mergers give the same
 // result on any rank count. One epoch of the source bridge runs on a slab
 // decomposition of a 4 kpc periodic box and is compared, particle by particle
@@ -886,6 +1066,14 @@ int main(int argc, char** argv) {
     const par::MpiContext mpi;
     const int rank = mpi.worldRank();
     const int size = std::max(1, mpi.worldSize());
+    const std::string_view mode = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
+    if (mode == "agn_split" || mode == "agn_split_export") {
+      testAgnSplitGasRefinedSupport(rank, size, mode == "agn_split_export" && argc > 2 ? argv[2] : "");
+#if COSMOSIM_ENABLE_MPI
+      MPI_Finalize();
+#endif
+      return g_failures == 0 ? 0 : 1;
+    }
     testAgnRegridWithEmptyRank(rank, size);
     testAgnRegridWithEmptyRank(rank, size, true);
     testAgnRegridWithEmptyRank(rank, size, false, true);
