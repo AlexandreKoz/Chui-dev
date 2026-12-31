@@ -134,6 +134,9 @@ namespace {
 
 [[nodiscard]] std::string describeSofteningPolicy(
     const core::SimulationConfig& config) {
+  if (config.numerics.gravity_softening_gas_cell_factor > 0.0) {
+    return "comoving_species_plus_gas_cell_size";
+  }
   return hasSpeciesSpecificSoftening(config)
       ? "comoving_species"
       : "comoving_fixed";
