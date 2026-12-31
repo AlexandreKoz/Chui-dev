@@ -3437,6 +3437,9 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
         plan.required_gas_cell_ids > window.gas_cell_id_count) {
       fail("regrid", "regrid plan exceeds its identity window");
     }
+    if (!window.operation_ids.empty() && window.operation_ids.size() != plan.operations.size()) {
+      fail("regrid", "regrid identity window does not match the plan");
+    }
     // Corrective pass 04 (A03-01/A03-02): the gas AMR owner and the magnetic
     // owner must account against ONE process governor.
     if (m_governor == nullptr || options.regrid_memory_governor != m_governor) {
@@ -3558,6 +3561,10 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
   for (std::size_t op_index = 0; op_index < plan.operations.size(); ++op_index) {
     const amr::ProductionAmrRegridOperation& operation = plan.operations[op_index];
     const amr::PatchDescriptor& target = operation.patch;
+    if (!window.operation_ids.empty()) {
+      next_patch_id = window.operation_ids[op_index].first_patch_id;
+      next_gas_cell_id = window.operation_ids[op_index].first_gas_cell_id;
+    }
     const mhd::MhdPatchGeometry parent_geometry = geometryFromDescriptor(target);
     const std::size_t parent_cells = parent_geometry.cellCount();
     core::MemoryReservation layout_reservation;

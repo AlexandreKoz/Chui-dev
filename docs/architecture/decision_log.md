@@ -1741,3 +1741,15 @@ A resumed run restarted the source interval count at zero while the black hole r
 N" cursors, so AGN feedback and emission were skipped as already done. New non-particle-indexed module sidecar
 `chui_source_interval_v1` (schema 1); older checkpoints continue past the newest stored cursor. Migration: none for
 users. Restart contents gain one 8-byte record for runs with black holes or bridge radiation.
+
+## 2026-12-31 — AMR regrid identities no longer depend on the rank count (FIXED)
+
+New patch and gas-cell IDs were taken from per-rank windows (`rankStripedAmrRegridIdWindow`), so a child's ID
+depended on which rank owned its parent and on the number of ranks. Star formation keys its random draws on the
+gas-cell ID, so one run formed different stars on 4 ranks than on 1.
+
+The runtime now exchanges one `ProductionAmrRegridIdRequest` per operation and assigns IDs above the global maxima
+in the order of the parent patch IDs (`rankIndependentAmrRegridIdWindow`); `ProductionAmrRegridIdWindow` gained
+`operation_ids` for the non-consecutive ranges. Migration note: additive header change; an empty `operation_ids`
+keeps the old consecutive behaviour. Checkpoints store IDs and resume unchanged. Multi-rank runs now assign
+different (rank-independent) IDs than before, so their later random draws differ from earlier builds.

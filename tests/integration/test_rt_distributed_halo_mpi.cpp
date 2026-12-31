@@ -397,7 +397,6 @@ void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::pa
       "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
       "gravity_softening = 0.00001 kpc\namr_regrid_mode = automatic\namr_max_level = 1\n"
       "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e30\n\n[physics]\n"
-      "sf_density_threshold_code = 1.0e30\n"  // no stars: the case is about the black hole
       "enable_cooling = false\nenable_black_hole_agn = true\nbh_engine_model = reference_v1\n"
       "bh_supply_model = bondi\nbh_disk_viscous_time_years = 1.0e7\n"
       "bh_kernel_radius_min_kpc_phys = 0.0008\nbh_kernel_radius_max_kpc_phys = 0.0008\n"
@@ -512,10 +511,10 @@ void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::pa
   const auto resumed = runner.run(root + "/resumed", cosmosim::workflows::ReferenceWorkflowOptions{
       .write_outputs = true, .resume_checkpoint_path = marker, .max_steps_override = 1U});
 
-  // 16 fine cells (mass, internal energy, count), the record and the ranks with gas.
+  // 16 fine cells (mass, internal energy, count, ID), the record and the ranks with gas.
   const auto gather = [&](const std::filesystem::path& checkpoint) {
     const auto restored = cosmosim::io::readRestartCheckpointHdf5(checkpoint);
-    std::vector<double> values(51, 0.0);
+    std::vector<double> values(67, 0.0);
     for (std::size_t row = 0; row < restored.state.cells.size(); ++row) {
       const auto slot = [&](double x) { return static_cast<std::size_t>(x / (0.5 * L)); };
       const std::size_t i = slot(restored.state.cells.center_x_comoving[row]) +
@@ -524,6 +523,8 @@ void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::pa
       values[i] += restored.state.cells.mass_code[row];
       values[16U + i] += restored.state.gas_cells.internal_energy_code[row];
       values[32U + i] += 1.0;
+      // New cell IDs key random draws, so they must not depend on the rank count.
+      values[51U + i] += static_cast<double>(restored.state.gas_cells.gas_cell_id[row]);
     }
     const cosmosim::physics::BlackHoleEngineStore store(restored.state);
     if (store.has(9203U)) {
@@ -541,18 +542,19 @@ void testAgnSplitGasRefinedSupport(int rank, int size, const std::filesystem::pa
   require(got[48] > 0.0 && got[49] < 1.0e8, "feedback was applied", rank);
   // Fine cells 1 and 2 along x sit on either side of the black hole's face.
   require(got[16U + 1U] > 1.0e-3 && got[16U + 2U] > 1.0e-3, "energy reached both halves of the support", rank);
-  for (std::size_t i = 0; i < 50U; ++i) require(again[i] == got[i], "resumed run equals the straight run", rank);
+  for (std::size_t i = 0; i < 67U; ++i) require(again[i] == got[i], "resumed run equals the straight run", rank);
 
   const std::string reference = "integration_outputs/agn_split_reference.txt";
   if (size == 1) {
     std::ofstream out(reference);
     out.precision(17);
-    for (std::size_t i = 0; i < 50U; ++i) out << got[i] << '\n';
+    for (std::size_t i = 0; i < 67U; ++i) out << got[i] << '\n';
   } else {
     std::ifstream in(reference);
-    for (std::size_t i = 0; i < 50U; ++i) {
+    for (std::size_t i = 0; i < 67U; ++i) {
       double expected = 0.0;
       require(static_cast<bool>(in >> expected), "one-rank reference present", rank);
+      if (i == 50U) continue;  // the number of ranks holding gas
       require(std::abs(got[i] - expected) <= 1.0e-12 * std::max(std::abs(expected), 1.0e-300),
               "matches the one-rank run at value " + std::to_string(i), rank);
     }

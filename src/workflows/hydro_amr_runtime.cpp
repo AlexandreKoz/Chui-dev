@@ -5955,12 +5955,47 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       }
       return;
     }
+    // New identities follow the parent patch IDs over all ranks, so they (and
+    // the random draws keyed on them) do not depend on the number of ranks.
+    const std::uint64_t operation_count =
+        m_mpi_context.allreduceSumUint64(static_cast<std::uint64_t>(plan.operations.size()));
+    core::MemoryReservation id_reservation; // outlives the window
+    std::vector<amr::ProductionAmrRegridIdRequest> id_requests;
+    failure = nullptr;
+    try {
+      if (m_memory_governor != nullptr) {
+        // Local records, the gathered bytes, their typed copy and the window.
+        id_reservation = m_memory_governor->reserve(
+            core::MemoryClass::kScratchArena,
+            core::checkedMemoryBytesMultiply(
+                operation_count, 4U * sizeof(amr::ProductionAmrRegridIdRequest),
+                "AMR regrid identity exchange"),
+            "hydro.amr_regrid.identity_exchange");
+        id_reservation.commit();
+      }
+      id_requests.reserve(plan.operations.size());
+      for (const amr::ProductionAmrRegridOperation& operation : plan.operations) {
+        id_requests.push_back({.parent_patch_id = operation.patch.patch_id,
+                               .patch_ids = operation.new_patch_ids,
+                               .gas_cell_ids = operation.new_gas_cell_ids});
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    m_mpi_context.rethrowCollectivePreparationFailure(
+        failure, "automatic AMR identity-request preparation");
+    const std::vector<std::uint8_t> gathered_ids = m_mpi_context.allgatherBytesBounded(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(id_requests.data()),
+                                      id_requests.size() * sizeof(amr::ProductionAmrRegridIdRequest)));
     amr::ProductionAmrRegridIdWindow window;
     failure = nullptr;
     try {
-      window = amr::rankStripedAmrRegridIdWindow(
-          global_max_patch, global_max_cell, m_mpi_context.worldRank(),
-          std::max(1, m_mpi_context.worldSize()), patch_window, cell_window);
+      if (gathered_ids.size() != operation_count * sizeof(amr::ProductionAmrRegridIdRequest)) {
+        throw std::runtime_error("AMR identity all-gather returned a partial record");
+      }
+      id_requests.resize(static_cast<std::size_t>(operation_count));
+      if (!gathered_ids.empty()) std::memcpy(id_requests.data(), gathered_ids.data(), gathered_ids.size());
+      window = amr::rankIndependentAmrRegridIdWindow(global_max_patch, global_max_cell, plan, id_requests);
     } catch (...) {
       failure = std::current_exception();
     }
