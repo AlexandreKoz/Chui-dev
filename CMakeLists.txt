@@ -2608,6 +2608,11 @@ if(COSMOSIM_ENABLE_TESTS)
     target_link_libraries(test_integration_gas_gravity_work PRIVATE cosmosim_all)
     add_test(NAME integration_gas_gravity_work COMMAND test_integration_gas_gravity_work)
     set_tests_properties(integration_gas_gravity_work PROPERTIES LABELS "integration;runtime_truth;gravity" RUN_SERIAL TRUE)
+    # A12: gas softening by cell size, in the force and in the time-step limit.
+    add_executable(test_integration_gas_cell_softening tests/integration/test_gas_cell_softening.cpp)
+    target_link_libraries(test_integration_gas_cell_softening PRIVATE cosmosim_all)
+    add_test(NAME integration_gas_cell_softening COMMAND test_integration_gas_cell_softening)
+    set_tests_properties(integration_gas_cell_softening PROPERTIES LABELS "integration;runtime_truth;gravity" RUN_SERIAL TRUE)
   endif()
 
   add_executable(test_integration_softening_ownership_invariants tests/integration/test_softening_ownership_invariants.cpp)

@@ -88,6 +88,23 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
    design defines them. For black holes the accretion limit bounds the step; the 1 Myr cap applies only while AGN
    energy is waiting to be released.
 
+### RUN 0 and RUN 1 orders and choices (owner, 31 December)
+
+- The new orders are approved. `B15` starts now, `B14` after `B12`, and `A29` and `A30` after A12 is merged.
+  Overlapping changes are serialized.
+- `A33` (fixed-size root grid blocks) starts first among the RUN 0 orders; `A29` and the A12 gravity work wait for
+  it. `A31` and `A32` start when their files are free. A tracer order for black hole jets (`C14`) is prepared, not
+  started.
+- RUN 0 switches off refinement at density and pressure jumps. This is the coordinator's reading of the owner's
+  "yes you may start" as covering that question too, not a separate answer; the owner may correct it. It only delays the
+  full-box refinement: `A33` is the fix.
+- Synchronized AMR counts as AMR for RUN 1, provided its acceptance gates pass. `B8` no longer blocks RUN 1;
+  subcycling stays mandatory in the long term.
+- `mhd.dual_energy=entropy_v1` is conditionally approved for engineering and qualification runs. Scientific use in
+  RUN 1 needs B14 and its validation (`orders/a27.md`).
+- RUN 1 seeds black holes by the reference prescription in `orders/a27.md`: FoF halos of 5 × 10¹⁰ h⁻¹ solar masses and
+  a seed of 8 × 10⁵ h⁻¹ solar masses.
+
 ### Closing work (owner, 31 December)
 
 Work on `MHD-C20-02`, `MHD-C20-01` and `MHD-C20-04`, then `RBA-K10`. `BAR-H01` is paused, except its rank-difference bug
@@ -386,10 +403,14 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A27 | RUN 1 (`orders/a27.md`) | A | A26; what the trial run lists |
 | A28 | RUN 2 (`orders/a28.md`) | A | A27; what the paper study lists |
 | B13 | MHD with the effective multiphase ISM (`orders/b13.md`) | B | B10, A13 |
-| A29 | RUN 0: refined gas cell IDs depend on the rank count (`orders/a29.md`); proposed, not issued | A | None |
-| A30 | RUN 1: a retried step stops on a stale memory baseline (`orders/a30.md`); proposed, not issued | A | None |
-| B14 | RUN 1: MHD in cold supersonic gas (`orders/b14.md`); proposed, not issued | B | B12; an owner choice on MHD dual energy |
-| B15 | RUN 1: MHD memory per cell on 4 ranks (`orders/b15.md`); proposed, not issued | B | None |
+| A29 | RUN 0: refined gas cell IDs depend on the rank count (`orders/a29.md`); approved | A | A12 merged |
+| A30 | RUN 1: a retried step stops on a stale memory baseline (`orders/a30.md`); approved | A | A12 merged |
+| B14 | RUN 1: MHD in cold supersonic gas (`orders/b14.md`); approved | B | B12 |
+| B15 | RUN 1: MHD memory per cell on 4 ranks (`orders/b15.md`); issued | B | None |
+| A31 | RUN 1: black hole seeding occupancy and halo definition (`orders/a31.md`); approved | A | Its files free |
+| A32 | RUN 0: chemistry cost once the UV background comes on (`orders/a32.md`); approved | A | Its files free |
+| A33 | RUN 0: fixed-size root grid blocks, so refinement is local (`orders/a33.md`); approved, first among RUN 0 orders | A | None; A29 and the A12 gravity work wait for it |
+| C14 | Tracer of material injected by black hole jets (`orders/c14.md`); prepared, not issued | C | PR 330; owner answers |
 | P-04 | Bound subhalos, catalogue and merger links (`orders/p04.md`, added by its own branch `swarm/p04`); runs beside RUN 0 | A | None; issued 31 December |
 | P-04b | History-based bound tracing, HBT+ (`orders/p04b.md`); later than P-04 | A | P-04 |
 | A23 | Retry, restart and rank follow-up: what A15 leaves open (`orders/a23.md`) | A | A15; after 3 January |

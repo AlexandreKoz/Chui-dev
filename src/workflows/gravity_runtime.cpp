@@ -43,6 +43,8 @@
 #include "workflows/internal/runtime_stage_resource_access.hpp"
 #include "workflows/internal/particle_ghost_runtime.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
+#include "workflows/internal/gas_cell_softening.hpp"
+#include "workflows/internal/cartesian_gas_cell_layout.hpp"
 #include "workflows/internal/gas_gravity_work.hpp"
 #include "workflows/internal/gravity_force_endpoint.hpp"
 
@@ -262,6 +264,33 @@ gravity::TreePmCoordinator makeRuntimeAwareTreePmCoordinator(
   throw std::runtime_error("unhandled PM decomposition mode enum value");
 }
 
+// Comoving widths of one gas cell: from its AMR patch, or from the fixed
+// Cartesian layout for a state without patch geometry (built once, on demand).
+[[nodiscard]] std::array<double, 3> gasCellWidthsComoving(
+    const core::SimulationState& state,
+    const core::SimulationConfig& config,
+    std::uint32_t cell_row,
+    std::optional<internal::CartesianGasCellRowLayout>& uniform_layout) {
+  const std::size_t patch = state.cells.patch_index[cell_row];
+  if (patch < state.patches.size() && state.patches.cell_dim_x[patch] > 0U &&
+      state.patches.extent_x_comoving[patch] > 0.0) {
+    return {state.patches.extent_x_comoving[patch] / state.patches.cell_dim_x[patch],
+            state.patches.extent_y_comoving[patch] / state.patches.cell_dim_y[patch],
+            state.patches.extent_z_comoving[patch] / state.patches.cell_dim_z[patch]};
+  }
+  if (!uniform_layout.has_value()) {
+    internal::CartesianGasCellLayoutBuildResult result =
+        internal::buildCartesianGasCellRowLayout(state, config);
+    if (!result.ok()) {
+      throw std::runtime_error("cell-size gas softening needs gas cell geometry: " + result.diagnostic);
+    }
+    uniform_layout = std::move(result.layout);
+  }
+  return {uniform_layout->spec.cell_width_x_comoving,
+          uniform_layout->spec.cell_width_y_comoving,
+          uniform_layout->spec.cell_width_z_comoving};
+}
+
 [[nodiscard]] gravity::TreeSofteningSpeciesPolicy speciesSofteningByTag(
     const core::SimulationConfig& config) {
   gravity::TreeSofteningSpeciesPolicy values{};
@@ -311,6 +340,10 @@ gravity::TreePmCoordinator makeRuntimeAwareTreePmCoordinator(
       state->particle_sidecar.has_gravity_softening_override.begin(),
       state->particle_sidecar.has_gravity_softening_override.end(),
       [](std::uint8_t flag) { return flag != 0U; });
+  if (config.numerics.gravity_softening_gas_cell_factor > 0.0) {
+    return per_particle ? "comoving_species_plus_particle_override_plus_gas_cell_size"
+                        : "comoving_species_plus_gas_cell_size";
+  }
   if (per_particle && per_species) {
     return "comoving_species_plus_particle_override";
   }
@@ -4105,10 +4138,16 @@ class GravityRuntimeImpl final : public GravityRuntime {
     m_local_source_species_tag.reserve(source_capacity);
     m_local_source_particle_row.reserve(source_capacity);
     m_local_source_cell_row.reserve(source_capacity);
-    if (has_softening_values) {
+    // Cell-size gas softening needs a per-source value and mask even when no
+    // particle carries a softening sidecar.
+    const double gas_cell_softening_factor = m_config.numerics.gravity_softening_gas_cell_factor;
+    const bool cell_size_softening = gas_cell_softening_factor > 0.0;
+    const bool emit_softening_values = has_softening_values || cell_size_softening;
+    const bool emit_softening_masks = has_softening_masks || cell_size_softening;
+    if (emit_softening_values) {
       m_local_source_softening_comoving.reserve(source_capacity);
     }
-    if (has_softening_masks) {
+    if (emit_softening_masks) {
       m_local_source_softening_override_mask.reserve(source_capacity);
     }
     const double gas_softening_comoving = m_tree_pm_species_softening.enabled
@@ -4183,10 +4222,10 @@ class GravityRuntimeImpl final : public GravityRuntime {
       m_local_source_species_tag.push_back(species_tag);
       m_local_source_particle_row.push_back(particle_row);
       m_local_source_cell_row.push_back(cell_row);
-      if (has_softening_values) {
+      if (emit_softening_values) {
         m_local_source_softening_comoving.push_back(softening_value);
       }
-      if (has_softening_masks) {
+      if (emit_softening_masks) {
         m_local_source_softening_override_mask.push_back(softening_override);
       }
       return source_index;
@@ -4339,6 +4378,9 @@ class GravityRuntimeImpl final : public GravityRuntime {
 
     // Gas-cell state is authoritative. The shared selector excludes covered
     // coarse cells and never relies on optional parent-particle lineage.
+    const double gas_softening_ceiling =
+        cell_size_softening ? internal::gasCellSofteningCeilingComoving(m_config) : 0.0;
+    std::optional<internal::CartesianGasCellRowLayout> uniform_layout;
     for (const std::uint32_t cell_index :
          authoritative_source_rows.gas_cell_rows) {
       m_owned_leaf_cell_mask[cell_index] = 1U;
@@ -4350,8 +4392,12 @@ class GravityRuntimeImpl final : public GravityRuntime {
           gas_source.z_comoving,
           gas_source.mass_code,
           gas_species_tag,
-          gas_softening_comoving,
-          0U,
+          cell_size_softening
+              ? internal::gasCellSofteningComoving(
+                    gasCellWidthsComoving(state, m_config, cell_index, uniform_layout),
+                    gas_cell_softening_factor, gas_softening_comoving, gas_softening_ceiling)
+              : gas_softening_comoving,
+          cell_size_softening ? 1U : 0U,
           no_row,
           cell_index);
       m_owned_local_index_by_cell[cell_index] = static_cast<int>(source_index);

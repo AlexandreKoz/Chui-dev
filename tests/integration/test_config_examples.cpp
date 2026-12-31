@@ -186,7 +186,8 @@ void checkRmhdAndRtBhAgnDecks(const std::filesystem::path& config_root) {
 void checkCosmologicalGasDecksUseDualEnergy(const std::filesystem::path& config_root) {
   for (const char* name : {"cosmo_cube", "cosmo_cube/cube_effective_multiphase_tng_like_v01",
                            "chui_part2/cosmo_cube_part2", "chui_part3/cosmo_cube_part3",
-                           "chui_final/cosmo_cube_final", "chui_final/cosmo_cube_wss09_experimental_final"}) {
+                           "chui_final/cosmo_cube_final", "chui_final/cosmo_cube_wss09_experimental_final",
+                           "cosmo_cube/cube_run0_v01"}) {
     const auto frozen =
         cosmosim::core::loadFrozenConfigFromFile(config_root / (std::string(name) + ".param.txt"));
     assert(frozen.config.numerics.hydro_dual_energy ==
@@ -195,11 +196,49 @@ void checkCosmologicalGasDecksUseDualEnergy(const std::filesystem::path& config_
   }
 }
 
+// RUN 0 refines by cell mass (owner's choice): 8 times the mean starting gas cell
+// mass of its 64^3 grid, with the Jeans rule off.
+void checkRun0RefinesByCellMass(const std::filesystem::path& config_root) {
+  const auto config =
+      cosmosim::core::loadFrozenConfigFromFile(config_root / "cosmo_cube/cube_run0_v01.param.txt").config;
+  const double h = config.cosmology.hubble_param;
+  const double box = config.cosmology.box_size_x_mpc_comoving;
+  // Critical density 2.77537e11 h^2 Msun/Mpc^3.
+  const double mean_cell_mass =
+      2.77537e11 * h * h * config.cosmology.omega_baryon * box * box * box / (64.0 * 64.0 * 64.0);
+  assert(config.numerics.amr_refine_jeans_cells == 0.0);
+  assert(std::abs(config.numerics.amr_refine_cell_mass_code / (8.0 * mean_cell_mass) - 1.0) < 1.0e-3);
+  (void)mean_cell_mass;
+}
+
+// RUN 1 is refused until order B13 admits MHD with the effective multiphase ISM.
+// Its black-hole seed values are the owner's h^-1 figures converted to Msun.
+void checkRun1DeckWaitsForB13(const std::filesystem::path& config_root) {
+  const std::filesystem::path deck = config_root / "cosmo_cube/cube_run1_v01.param.txt";
+  std::ifstream input(deck);
+  std::stringstream text;
+  text << input.rdbuf();
+  assert(text.str().find("bh_seed_halo_mass_threshold_code = 7.38552437e10") != std::string::npos);
+  assert(text.str().find("bh_seed_mass_code = 1.18168390e6") != std::string::npos);
+  assert(std::abs(7.38552437e10 * 0.677 / 5.0e10 - 1.0) < 1.0e-6);
+  assert(std::abs(1.18168390e6 * 0.677 / 8.0e5 - 1.0) < 1.0e-6);
+  bool refused_for_mhd_eos = false;
+  try {
+    (void)cosmosim::core::loadFrozenConfigFromFile(deck);
+  } catch (const cosmosim::core::ConfigError& error) {
+    refused_for_mhd_eos =
+        std::string(error.what()).find("incompatible with the effective multiphase ISM EOS") != std::string::npos;
+  }
+  assert(refused_for_mhd_eos);
+  (void)refused_for_mhd_eos;
+}
+
 // Gas at z = 24 is near 12 K, so these decks must not floor it at the default
 // 100 K (owner's choice of 1 K).
 void checkNewerCosmologicalDecksKeepColdGas(const std::filesystem::path& config_root) {
   for (const char* name : {"chui_part2/cosmo_cube_part2", "chui_part3/cosmo_cube_part3",
-                           "chui_final/cosmo_cube_final", "chui_final/cosmo_cube_wss09_experimental_final"}) {
+                           "chui_final/cosmo_cube_final", "chui_final/cosmo_cube_wss09_experimental_final",
+                           "cosmo_cube/cube_run0_v01"}) {
     const auto frozen =
         cosmosim::core::loadFrozenConfigFromFile(config_root / (std::string(name) + ".param.txt"));
     assert(frozen.config.physics.temperature_floor_k == 1.0);
@@ -207,6 +246,8 @@ void checkNewerCosmologicalDecksKeepColdGas(const std::filesystem::path& config_
 }
 
 int main() {
+  checkRun1DeckWaitsForB13(std::filesystem::path(COSMOSIM_SOURCE_DIR) / "configs");
+  checkRun0RefinesByCellMass(std::filesystem::path(COSMOSIM_SOURCE_DIR) / "configs");
   checkNewerCosmologicalDecksKeepColdGas(std::filesystem::path(COSMOSIM_SOURCE_DIR) / "configs");
   const std::filesystem::path source_dir = COSMOSIM_SOURCE_DIR;
   checkCosmologicalGasDecksUseDualEnergy(source_dir / "configs");
