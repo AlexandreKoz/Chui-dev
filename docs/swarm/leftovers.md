@@ -73,6 +73,7 @@ placement.
 | Patch load and store, `packPrimitive` and prolongation drop `cr_gamma_pressure_comoving`, so filling it is not enough | #285 review | D3 |
 | The adaptive chemistry lifecycle runs only in `isolated_galaxy` mode and never derefines | #296 review | No order (A25 is merged) |
 | Without dual energy, cold supersonic gas with a cosmic-ray gradient across levels is refused; the coupling test covers the x axis only | #301 | D3 |
+| `integration_mhd_composition_chemistry_derefine_restart` and `_hydro` fail on 2 and 4 ranks: the disk resume added by #305 can pick the step 1 marker | full run at `728cdf41`, #314 review | Closing lane |
 | Predictive forced refinement rows can outgrow their admitted size, and no test checks the real capacity | #302 review | Closing lane |
 | A checkpoint without the source interval count resumes but not bit-identically; resume of radiation emission and seeding is not tested on its own | #303 | Closing lane |
 | Readback of star, black hole, tracer and magnetic payloads not measured; the gravity tree holds more nodes than estimated (#313 is open); the zoom correction solve not covered | #304 | A24 |

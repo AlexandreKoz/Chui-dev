@@ -176,7 +176,7 @@ merged pull request worked on are in the next table.
 | `EXP-R01` | partial | MHD refused (C7); coarse-fine first-order path untested (C13) | stage lanes admitted | part | part | `unit_rt_photochemistry_runtime`, `unit_radiation_core`, `integration_rt_dense_front_n1000_mpi_np4` | #218, #245, #255 | no | 5 |
 | `EXP-R02-a` | partial | real runs cover collisional ionization and a black hole source only in part (C13) | not shown | part | part | `unit_rt_photochemistry_runtime`, `integration_rt_ionization_workflow_mpi_np4`, `unit_radiation_core`, `integration_rt_dense_front_n1000_mpi_np4` | #175, #181, #184, #245, #255 | no | 5 |
 | `EXP-I05` | partial | not every shipped deck runs | not shown | part | part | `integration_config_examples`, `python_monofonic_ics` | #180, #198, #204 | no | 5 |
-| `MHD-21B` | met | part: derefinement, dust, ladder and feedback cases pass on 1, 2 and 4 ranks (#279); face fluxes differ by round-off after restart on 2 and 4 ranks; no real coefficient table | part: equilibrium closure solver and table reserved (#279); shared memory is not (A24) | part | part | `integration_mhd_composition_chemistry_lifecycle_mpi_np4`, `unit_equilibrium_particle_closure` | #222, #279 | no | 4 |
+| `MHD-21B` | met | part: derefinement, dust, ladder and feedback cases passed on 1, 2 and 4 ranks (#279), but the derefinement restart and hydro cases fail on 2 and 4 ranks at `728cdf41` since #305; face fluxes differ by round-off after restart on 2 and 4 ranks; no real coefficient table | part: equilibrium closure solver and table reserved (#279); shared memory is not (A24) | part | part | `integration_mhd_composition_chemistry_lifecycle_mpi_np4`, `unit_equilibrium_particle_closure` | #222, #279 | no | 4 |
 | `BAR-F01` | not shown | no registered test on several ranks | per-source scratch not admitted | part | part | `unit_stellar_population_feedback` | #229 | no | 5 |
 | `EXP-N04` | met | no run with AMR gas; no rejected step with gas | not shown for every new buffer | part | part | `integration_initial_condition_manifest_runtime`, `integration_neutrino_particles_runtime_mpi_np4` | #232 | no | 4 |
 | `EXP-N05-b` | met | no run with AMR gas | not shown for every new buffer | part | part | `integration_neutrino_particles_runtime_mpi_np4`, `unit_neutrino_methods` | #232 | no | 4 |
@@ -712,9 +712,9 @@ A row not listed here was not changed. No row is source complete.
 | #301 | D3 | accepted as partial | `EXP-CR02-a` | Cosmic-ray force and work on the gas in the MHD step |
 | #302 | Closing lane | accepted as partial | `RBA-K10` | Forced refinement row list reserved at its full size |
 | #303 | Closing lane | accepted as partial | `RBA-K08`, `RBA-K10` | A resume no longer skips black hole feedback |
-| #304 | A24 | accepted | none | Snapshot readback and isolated gravity work area reserved |
+| #304 | A24 | accepted as partial | none | Snapshot readback and isolated gravity work area reserved |
 | #305 | Closing lane | accepted as partial | `MHD-C20-02` | Resume from disk for magnetized composition (test only) |
-| #306 | none | accepted | none | Optimized test preset; a race in the lightcone MPI test fixed |
+| #306 | none | accepted as partial | none | Optimized test preset; a race in the lightcone MPI test fixed |
 | #212 | B10 | accepted as partial | `MHD-F1` | `mhd.dual_energy = entropy_v1`, off by default, not for science runs; false current at patch edges fixed |
 
 ### Full suite evidence
@@ -741,6 +741,7 @@ A row not listed here was not changed. No row is source complete.
 | `08cd9139` | #261, #264, #268 to #271 | 628 passed within limits on at least one attempt; `mhd_level_stepper_dual_nonideal_mpi_2_rank` timed out twice on a slow machine (same time on `53143fb8`) |
 | `4af7ced5` | #254, #260, #261, #263, #264, #267 to #276, #278 to #284 | 690 passed, 1 failed: `integration_mhd_composition_tiled_multi_patch` times out at 120 s (183 s without the limit, 192 s at B9's own merge `2b1b5cb1`); the limit is unchanged |
 | `b205bb7f` | #285 to #289, #291 to #296 | 706 passed, 0 failed |
+| `728cdf41` | #297, #299 to #306 | `mpi-hdf5-fftw-checked` preset (`-O2`, not the debug build, so no condition is marked from it): 705 passed, 4 failed, the `mhd_composition_chemistry_derefine_restart` and `_hydro` cases on 2 and 4 ranks (test change in #305) |
 
-No full run covers #297 or #299 to #306 yet. Branch runs, not counted here: #239 561 of
+No full debug run covers #297 or #299 to #306 yet. Branch runs, not counted here: #239 561 of
 561 at `c18e71b3`; #237 556 of 557 at `7f285f20`, the failure being the magnetic output memory race, which passed alone.
