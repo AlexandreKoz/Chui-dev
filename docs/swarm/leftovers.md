@@ -38,7 +38,6 @@ placement.
 | A rank with particles and no gas builds the particle ID map with no reservation | #195 review | A14 |
 | `EXP-I04`: radiation exchange tables are not admitted | #210, #217 | A14 |
 | No run refuses at a small limit for the AGN gather buffer, and no one-rank refusal test on several ranks for the donor list or the 21 cm table | #241 | A14 |
-| The generic controller's non-production donor callbacks have no pre-allocation bound | audit C20-02, #224 review | A14 |
 | Time-step row maps (8 B per cell) are outside the governor | #186 review | A14 |
 | Each closing kick reserves 96 B per particle even when no map is built | #195 review | A14 |
 | Topology reservations are not admitted (`EXP-A06-07`); the 21 cm collision table is, by #241 | #172, #179 | A14 |
@@ -69,12 +68,17 @@ placement.
 | Refined-grid snapshot readback runs on one rank and not from a parameter file; ranks, retry, resume and face flux off not shown on a refined grid | #283 | Closing lane |
 | AGN recipient lists and transaction batch, the black hole record store copy, friction and merger exchanges, round replies, sidecar blocks and rank boxes are not admitted | #284, #289 | Closing lane |
 | No test shows the bridge's governor reaches the black hole engine; its refusal is tested on one rank | #289 | Closing lane |
-| AGN output is one total per evaluation, not per-source history; the report keeps the last 4096 events; the flagged ID list and the queue block are not reserved | #294 | Closing lane |
+| AGN output is one total per evaluation, not per-source history; the report keeps the last 4096 events; the flagged ID list is not reserved | #294 | Closing lane |
 | `report.budgets`, the friction sample arrays of the kick and sample stages, and the velocity and mass overlays are not reserved | #289 review | Closing lane |
 | Patch load and store, `packPrimitive` and prolongation drop `cr_gamma_pressure_comoving`, so filling it is not enough | #285 review | D3 |
 | The adaptive chemistry lifecycle runs only in `isolated_galaxy` mode and never derefines | #296 review | No order (A25 is merged) |
-| `integration_mhd_composition_tiled_boundary_wall` runs close to its 120 s limit (97 to 117 s, and it timed out once on the #291 review). Choice | #291 review | No order (B9 is merged) |
-| Grey cosmic rays: MHD coupling and pressure, state, AMR, ranks, injection, losses, restart number 29 and output; runs still refused | #278 | D3 |
+| Without dual energy, cold supersonic gas with a cosmic-ray gradient across levels is refused; the coupling test covers the x axis only | #301 | D3 |
+| `integration_mhd_composition_chemistry_derefine_restart` and `_hydro` fail on 2 and 4 ranks: the disk resume added by #305 can pick the step 1 marker | full run at `728cdf41`, #314 review | Closing lane |
+| Predictive forced refinement rows can outgrow their admitted size, and no test checks the real capacity | #302 review | Closing lane |
+| A checkpoint without the source interval count resumes but not bit-identically; resume of radiation emission and seeding is not tested on its own | #303 | Closing lane |
+| Readback of star, black hole, tracer and magnetic payloads not measured; the gravity tree holds more nodes than estimated (#313 is open); the zoom correction solve not covered | #304 | A24 |
+| `mhd_level_stepper_dual_nonideal_mpi_1_rank` and `_2_rank` pass directly but hit the 300 s limit under ctest on some runs | #295, #301 | No order; lead |
+| Grey cosmic rays: `-P div u` beyond the ideal stage, diffusion, streaming, injection, losses, `SimulationState`, restart number 29, output and deck reach; runs still refused | #278, #295, #301 | D3 |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
 | `diffuseRkl2` refuses negative energy on entry, so round-off from advection or streaming would stop a run | #278 review, #285 | D3 |
 | A NaN magnetic field and a negative time step are accepted by the cosmic-ray diffusion (older than #278) | #278 review | D3 |
