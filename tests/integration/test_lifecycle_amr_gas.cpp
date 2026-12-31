@@ -208,12 +208,18 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
                           std::filesystem::copy_options::recursive);
   }
   if (view.label == "restart_resumed") {
-    std::ifstream direct(labels / "direct" / k_name / "analysis" / path.filename());
-    CHUI_REQUIRE(direct.good());
-    const std::string expected((std::istreambuf_iterator<char>(direct)), std::istreambuf_iterator<char>());
-    CHUI_REQUIRE(text == expected);
-    CHUI_REQUIRE(text.find("\"previous_step_index\":" + std::to_string(step - 1U)) != std::string::npos);
-    CHUI_REQUIRE(text.find("\"descendants\":[[") != std::string::npos);
+    // The final step, and the one before it: that one links across the restart.
+    for (const std::uint64_t at_step : {step - 1U, step}) {
+      const std::filesystem::path name = "halo_catalog_step_" + std::to_string(at_step) + ".json";
+      std::ifstream resumed(path.parent_path() / name);
+      std::ifstream direct(labels / "direct" / k_name / "analysis" / name);
+      CHUI_REQUIRE(resumed.good() && direct.good());
+      const std::string got((std::istreambuf_iterator<char>(resumed)), std::istreambuf_iterator<char>());
+      const std::string expected((std::istreambuf_iterator<char>(direct)), std::istreambuf_iterator<char>());
+      CHUI_REQUIRE(got == expected);
+      CHUI_REQUIRE(got.find("\"previous_step_index\":" + std::to_string(at_step - 1U)) != std::string::npos);
+      CHUI_REQUIRE(got.find("\"descendants\":[[") != std::string::npos);
+    }
   }
   CHUI_REQUIRE(text.find("\"format\":\"cosmosim_halo_catalog_v3\"") != std::string::npos);
   CHUI_REQUIRE(text.find("\"dark_matter_count\":64,") != std::string::npos);
