@@ -39,8 +39,8 @@ constexpr const char* k_name = "lifecycle_amr_gas_adaptive";
 constexpr const char* k_name = "lifecycle_halo_catalogue";
 #elif defined(CHUI_LIFECYCLE_BLOCKS)
 // A33: the root grid in blocks of 4 cells and one cell over the mass threshold.
-// Only its block refines (at step 2) and derefines again (at step 4), with the
-// same patches on every rank count.
+// Only its block refines (at step 2), derefines (at step 4) and refines again
+// (at step 6), with the same patches on every rank count.
 constexpr const char* k_name = "lifecycle_amr_gas_blocks";
 #elif defined(CHUI_LIFECYCLE_SPECIES)
 // The same case with tracked species, so a gas composition goes through every
@@ -436,6 +436,10 @@ int main(int argc, char** argv) {
                                    std::pair{"amr_derefine_hysteresis", "0.5"}}) {
     test_case.overrides.push_back({"numerics", key, value});
   }
+  test_case.steps = 6;
+  // Open boundaries let gas flow in; shorter steps keep six of them within the
+  // mass check of this case.
+  test_case.dt_time_code = 1.0e-11;
   // Patches now follow the deck, not the rank count: all of them are compared.
   test_case.rank_omits = {
       {"cell.gas_cell_id", "gas cell IDs still differ between rank counts (order A29)"},
@@ -473,7 +477,8 @@ int main(int argc, char** argv) {
     for (const auto& [key, value] : view.global) cells += key.first == "cell.mass" ? 1U : 0U;
     // One block of 64 cells refined into 512; the other seven stay.
     if (view.label == "regrid_refined") CHUI_REQUIRE(cells == 960U);
-    if (view.label == "direct") CHUI_REQUIRE(cells == 512U);
+    if (view.label == "direct") CHUI_REQUIRE(cells == 960U);
+    if (view.label == "regrid_before") CHUI_REQUIRE(cells == 512U);
 #endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
     requireAdaptiveEvidence(view);

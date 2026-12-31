@@ -641,6 +641,45 @@ void syncTracerSidecarRows(
   remapSidecarParticleIndex(sidecar.particle_index, old_to_new_index);
 }
 
+namespace {
+
+// Moves every particle lane and sidecar row. The caller checks the gas-cell
+// contract and the ownership invariants.
+void applyParticlePermutation(
+    SimulationState& state,
+    const ParticleReorderMap& reorder_map,
+    const SidecarSyncPolicy& sync_policy) {
+  const std::span<const std::uint32_t> new_to_old_index = reorder_map.new_to_old_index;
+
+  reorderAlignedVector(state.particles.position_x_comoving, new_to_old_index);
+  reorderAlignedVector(state.particles.position_y_comoving, new_to_old_index);
+  reorderAlignedVector(state.particles.position_z_comoving, new_to_old_index);
+  reorderAlignedVector(state.particles.velocity_x_peculiar, new_to_old_index);
+  reorderAlignedVector(state.particles.velocity_y_peculiar, new_to_old_index);
+  reorderAlignedVector(state.particles.velocity_z_peculiar, new_to_old_index);
+  reorderAlignedVector(state.particles.mass_code, new_to_old_index);
+  reorderOptionalParentLane(state.particles.time_bin, new_to_old_index);
+
+  reorderAlignedVector(state.particle_sidecar.particle_id, new_to_old_index);
+  reorderOptionalParentLane(state.particle_sidecar.sfc_key, new_to_old_index);
+  reorderOptionalParentLane(state.particle_sidecar.species_tag, new_to_old_index);
+  reorderOptionalParentLane(state.particle_sidecar.particle_flags, new_to_old_index);
+  reorderOptionalParentLane(state.particle_sidecar.owning_rank, new_to_old_index);
+  reorderOptionalParentLane(state.particle_sidecar.last_drift_time_code, new_to_old_index);
+  reorderOptionalParentLane(state.particle_sidecar.last_drift_scale_factor, new_to_old_index);
+  reorderOptionalParentLane(state.particle_sidecar.gravity_softening_comoving, new_to_old_index);
+  reorderOptionalParentLane(state.particle_sidecar.has_gravity_softening_override, new_to_old_index);
+  reorderOptionalParentLane(state.particle_sidecar.neutrino_density_contrast, new_to_old_index);
+
+  syncStarSidecarRows(state.star_particles, reorder_map.old_to_new_index, sync_policy.star_particles);
+  syncBlackHoleSidecarRows(state.black_holes, reorder_map.old_to_new_index, sync_policy.black_holes);
+  syncTracerSidecarRows(state.tracers, reorder_map.old_to_new_index, sync_policy.tracers);
+
+  state.rebuildSpeciesIndex();
+}
+
+}  // namespace
+
 void reorderParticles(
     SimulationState& state,
     const ParticleReorderMap& reorder_map,
@@ -675,33 +714,7 @@ void reorderParticles(
     }
   }
 
-  const std::span<const std::uint32_t> new_to_old_index = reorder_map.new_to_old_index;
-
-  reorderAlignedVector(state.particles.position_x_comoving, new_to_old_index);
-  reorderAlignedVector(state.particles.position_y_comoving, new_to_old_index);
-  reorderAlignedVector(state.particles.position_z_comoving, new_to_old_index);
-  reorderAlignedVector(state.particles.velocity_x_peculiar, new_to_old_index);
-  reorderAlignedVector(state.particles.velocity_y_peculiar, new_to_old_index);
-  reorderAlignedVector(state.particles.velocity_z_peculiar, new_to_old_index);
-  reorderAlignedVector(state.particles.mass_code, new_to_old_index);
-  reorderOptionalParentLane(state.particles.time_bin, new_to_old_index);
-
-  reorderAlignedVector(state.particle_sidecar.particle_id, new_to_old_index);
-  reorderOptionalParentLane(state.particle_sidecar.sfc_key, new_to_old_index);
-  reorderOptionalParentLane(state.particle_sidecar.species_tag, new_to_old_index);
-  reorderOptionalParentLane(state.particle_sidecar.particle_flags, new_to_old_index);
-  reorderOptionalParentLane(state.particle_sidecar.owning_rank, new_to_old_index);
-  reorderOptionalParentLane(state.particle_sidecar.last_drift_time_code, new_to_old_index);
-  reorderOptionalParentLane(state.particle_sidecar.last_drift_scale_factor, new_to_old_index);
-  reorderOptionalParentLane(state.particle_sidecar.gravity_softening_comoving, new_to_old_index);
-  reorderOptionalParentLane(state.particle_sidecar.has_gravity_softening_override, new_to_old_index);
-  reorderOptionalParentLane(state.particle_sidecar.neutrino_density_contrast, new_to_old_index);
-
-  syncStarSidecarRows(state.star_particles, reorder_map.old_to_new_index, sync_policy.star_particles);
-  syncBlackHoleSidecarRows(state.black_holes, reorder_map.old_to_new_index, sync_policy.black_holes);
-  syncTracerSidecarRows(state.tracers, reorder_map.old_to_new_index, sync_policy.tracers);
-
-  state.rebuildSpeciesIndex();
+  applyParticlePermutation(state, reorder_map, sync_policy);
   debugAssertSpeciesSidecarOwnershipInvariants(state);
   state.bumpParticleIndexGeneration();
 }
@@ -954,11 +967,7 @@ void SimulationState::reorderParticleBoundGasCells(std::span<const std::uint32_t
   permute(gas_cells.metal_mass_code);
   permute(gas_cells.temperature_code);
   permute(gas_cells.sound_speed_code);
-  // With the cells held aside the particle permutation sees a gas-free cell set.
-  CellSoa held_cells = std::move(cells);
-  cells = CellSoa{};
-  reorderParticles(*this, map);
-  cells = std::move(held_cells);
+  applyParticlePermutation(*this, map, SidecarSyncPolicy{});
   for (auto& host : tracers.host_cell_index) {
     if (host < old_to_new_cell.size()) host = old_to_new_cell[host];
   }
@@ -966,6 +975,10 @@ void SimulationState::reorderParticleBoundGasCells(std::span<const std::uint32_t
     if (host < old_to_new_cell.size()) host = old_to_new_cell[host];
   }
   refreshGasCellIdentityFromParticleOrder();
+  bumpParticleIndexGeneration();
+  if (!validateOwnershipInvariants()) {
+    throw std::runtime_error("reorderParticleBoundGasCells broke the species sidecar ownership");
+  }
 }
 
 void SimulationState::refreshGasCellIdentityFromParticleOrder() {
