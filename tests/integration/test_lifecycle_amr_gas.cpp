@@ -328,7 +328,8 @@ int main(int argc, char** argv) {
       {"metadata.config_hash*", "the deck states mpi_ranks_expected, so its hash differs"},
   };
   test_case.refusals.push_back({.name = "memory_budget",
-                                .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"}},
+                                .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"},
+                                              {"parallel", "process_memory_safety_reserve_bytes", "0"}},
                                 .message = "memory reservation rejected"});
   double initial_mass = 0.0;
   test_case.check = [&initial_mass](const lc::StageView& view) {
