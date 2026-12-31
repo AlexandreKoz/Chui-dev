@@ -70,7 +70,6 @@ Recorded on 31 December while writing the decision down. None is resolved here.
 | 4 | `B8` needs `B11`, which the priority order does not name. RUN 2 also needs non-ideal MHD with AMR, which stays unqualified with `entropy_v1` until B11 merges |
 | 5 | Closing rule 2 leaves arrays under 1% of peak without their own reservation. The charter asks that admission precede allocation and cover the simultaneous live set (`C-08`). It is read as met by the safety reserve admitted at startup |
 | 6 | Closing rule 5 does not say whether performance gates (such as `MHD-MP01` to `MP12` and `BP01` to `BP10`) are validation, to be marked ready for owner |
-| 7 | `D3` is being worked on now, although the priority order puts it after `A12` and `B8` |
 
 ## How progress is measured (owner, 29 December 2026)
 
