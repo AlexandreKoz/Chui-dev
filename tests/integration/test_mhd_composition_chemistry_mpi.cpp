@@ -500,6 +500,8 @@ void requireUniformField(const co::SimulationState& state) {
 }  // namespace
 
 // argv[1]: case name; argv[2]: directory for the one-rank reference file.
+// argv[3], if given: only write the deck, a straight two-step run and a one-step
+// checkpoint there, for test_mhd_composition_command_resume.py.
 int main(int argc, char** argv) {
   MPI_Init(&argc, &argv);
   int rank = 0;
@@ -566,6 +568,26 @@ int main(int argc, char** argv) {
                                                        .z_fastest = z_fastest,
                                                        .density_scale = feedback ? 1.0e3 : 1.0,
                                                        .star = feedback});
+    if (argc > 3) {
+      const std::filesystem::path export_dir = argv[3];
+      if (rank == 0) {
+        std::filesystem::copy_file(table.path, export_dir / "table.h5");
+        std::ofstream(export_dir / "deck.param.txt")
+            << configText("resume", world_size, backend, export_dir / "table.h5", lifecycle, derefine, mhd, feedback);
+      }
+      MPI_Barrier(MPI_COMM_WORLD);
+      // The deck's own time step, as the command takes it.
+      const wf::ReferenceWorkflowRunner exported(co::loadFrozenConfigFromFile(export_dir / "deck.param.txt", {}));
+      for (const auto& [directory, count] : {std::pair{"straight", steps}, std::pair{"opening", steps - 1U}}) {
+        wf::ReferenceWorkflowOptions options{.initial_state_override = &initial, .max_steps_override = count};
+        options.write_outputs = true;
+        static_cast<void>(exported.run(export_dir / directory, options));
+      }
+      std::filesystem::remove(table.path);
+      MPI_Barrier(MPI_COMM_WORLD);
+      MPI_Finalize();
+      return 0;
+    }
     const wf::ReferenceWorkflowRunner runner(frozen);
     // A checkpoint keeps the composition in its module block; restore it as a
     // resumed run does and re-derive the mean molecular weight cache.
