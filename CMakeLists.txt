@@ -682,6 +682,7 @@ add_library(cosmosim_io STATIC
 add_library(cosmosim_analysis STATIC
   src/analysis/diagnostics.cpp
   src/analysis/halo_workflow.cpp
+  src/analysis/subfind.cpp
   src/analysis/subhalo_matching.cpp
   src/analysis/subhalo_unbinding.cpp
   src/analysis/zoom_contamination.cpp)
@@ -2615,6 +2616,10 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_unit_subhalo_unbinding tests/unit/test_subhalo_unbinding.cpp)
   target_link_libraries(test_unit_subhalo_unbinding PRIVATE cosmosim_all)
   add_test(NAME unit_subhalo_unbinding COMMAND test_unit_subhalo_unbinding)
+
+  add_executable(test_unit_subfind tests/unit/test_subfind.cpp)
+  target_link_libraries(test_unit_subfind PRIVATE cosmosim_all)
+  add_test(NAME unit_subfind COMMAND test_unit_subfind)
 
   add_executable(test_unit_pm_solver tests/unit/test_pm_solver.cpp)
   target_link_libraries(test_unit_pm_solver PRIVATE cosmosim_gravity)
