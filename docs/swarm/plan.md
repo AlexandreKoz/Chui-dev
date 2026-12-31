@@ -297,7 +297,7 @@ These orders follow the first five and place all 56 expanded-physics rows. The p
 | D6 | Lyman-alpha, CMB, lensing and SZ | `EXP-L01` to `L03`, `C01` to `C03-b` | C5, D5 |
 | D7 | HI, radio continuum, polarization and dispersion | `EXP-RA01` to `RA05-b` | B6, D4, D5 |
 | D8 | Virtual observatory and its file formats | `EXP-O01` to `O04` | D7 |
-| B8 | Recursive magnetic AMR subcycling, including across ranks | MHD recursive AMR tier | A2, B4, B5, B11 |
+| B8 | Recursive magnetic AMR subcycling, including across ranks | MHD recursive AMR tier | A2, B4, B5, B11, A12 (`orders/b8.md`) |
 | C10 | Nonideal RMHD, combined recursive stepping and cosmological reduced light speed | RBA conditional tier, now mandatory | B3, B8, C7 |
 | A12 | **Required, not started:** hierarchical time steps for gas runs (`orders/a12.md`) | extends `BAR-T02`; mandatory (owner, 28 December 2026) | A2, A3, A4, owner's go-ahead; proposed after B10 and A13 |
 | Lead | Configuration, example decks, CMake and capability table | `EXP-I02`, `I05`, `I06` | Every order |
