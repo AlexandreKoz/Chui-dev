@@ -249,16 +249,6 @@ void combineRecords(Records& target, const Records& base, double alpha, double b
   }
 }
 
-// Cell velocity of the stage-state gas, for the CR work on boundary faces. A
-// tile passes its cell offset inside the patch.
-[[nodiscard]] std::function<double(std::size_t, std::size_t, std::size_t, std::size_t)> stageVelocity(
-    const MhdGasStateSoa& gas, const MhdPatchGeometry& geometry, std::array<std::size_t, 3> first) {
-  return [&gas, &geometry, first](std::size_t i, std::size_t j, std::size_t k, std::size_t axis) {
-    const std::size_t cell = geometry.cellIndex(first[0] + i, first[1] + j, first[2] + k);
-    return gas.lane(1U + axis)[cell] / gas.lane(0U)[cell];
-  };
-}
-
 // Maximum oriented flux imbalance per cell (no allocation).
 [[nodiscard]] double maxFluxImbalance(const MhdPatchGeometry& geometry, std::span<const double> phi_x,
                                       std::span<const double> phi_y,
@@ -2478,9 +2468,10 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
   collective("ideal.apply", [&]() {
     for (PatchRuntime& patch : m_local) {
       // The gas still holds the stage state here (updated below).
+      const MhdStageVelocity stage{patch.binding.gas, &patch.binding.geometry, {}};
       MhdStepOperator::applyBoundaryFaceFluxes(
           patch.binding.geometry, patch.records, scale_factor, weight, patch.increment,
-          stageVelocity(*patch.binding.gas, patch.binding.geometry, {0U, 0U, 0U}));
+          &stage);
       if (m_track_mass_integrals) {
         // Boundary faces: the RECONCILED record mass flux, i.e. exactly what
         // applyBoundaryFaceFluxes just applied to the gas.
@@ -4410,8 +4401,9 @@ void MhdLevelStepper::evaluateIdealTile(const Tile& tile, BatchSlot& slot, std::
   }
   // Records of sides inside the patch act on this tile's cells; patch sides
   // were zeroed above and are applied after owner reconciliation.
+  const MhdStageVelocity stage_velocity{patch.binding.gas, &g, {tile.first[0], tile.first[1], tile.first[2]}};
   MhdStepOperator::applyBoundaryFaceFluxes(tg, slot.tile_records, scale_factor, weight, slot.tile_increment,
-                                           stageVelocity(*patch.binding.gas, g, tile.first));
+                                           &stage_velocity);
   for (std::size_t lane = 0; lane < m_gas_lanes; ++lane) {
     const std::span<const double> from = slot.tile_increment.lane(lane);
     std::span<double> to = patch.increment.lane(lane);

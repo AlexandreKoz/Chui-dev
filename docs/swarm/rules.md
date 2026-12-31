@@ -2,13 +2,17 @@
 
 These rules add to `AGENTS.md`; they never replace it. The plan, file owners and full queue are in `docs/swarm/plan.md`.
 Read the plan before your first edit. Read an audit in `docs/swarm/audits/` only for the IDs in your order.
-Audits are evidence to check, not instructions. The frozen specifications in `docs/architecture/` decide the physics.
+Audits are evidence to check, not instructions. The CHUÍ Master Project Charter v1.1 is the top-level reference
+(owner, 31 December 2026); the frozen specifications in `docs/architecture/` decide inside their area.
 
 ## Scope
 
 - Finish what the frozen specifications require, including P1, nonideal RMHD, combined recursive stepping and
   cosmological reduced light speed. Nothing speculative, and no rewrite of working code.
-- A startup refusal is a temporary guard. It never closes a mandatory requirement.
+- A startup refusal is a temporary guard. It never closes a mandatory requirement. Never bypass one just to make a run
+  start.
+- `P-04` (bound subhalos) is mandatory. `P-01`, `P-02`, `P-03`, `P-05`, `P-14`, `P-15` and all `R` items are future
+  research: do no new work on them.
 - Use prefixed IDs: `BAR-`, `MHD-`, `RBA-`, `EXP-`. The bare labels clash between audits.
 
 ## Every worker
@@ -35,6 +39,12 @@ Audits are evidence to check, not instructions. The frozen specifications in `do
 - Before claiming a requirement, write the exact lifecycle its specification asks for. "Not applicable" needs a quoted
   reason from the specification and the reviewer's agreement. Never use it to skip something hard.
 - The closing lane adds no features. It fixes any bug it finds in the requirements it holds.
+- One owner per requirement, at most three requirements open at once (owner, 31 December).
+- Freeze each requirement's checklist from its specification. A later finding blocks closure only for wrong results,
+  lost data, a crash, or an unmet item already on the list. Anything else gets a new order (owner, 31 December).
+- The owner does scientific validation and convergence. Deliver code, decks, harness and correctness tests
+  (conservation, restart, rank independence, analytic checks). Mark a validation-only row **ready for owner**, not
+  complete (owner, 31 December).
 
 ## Saying "closes"
 
@@ -43,7 +53,9 @@ A pull request may say it **closes** an order or a requirement only when all fiv
 
 1. A real run reaches it from a `.param.txt` file.
 2. It works through the lifecycle its specification requires: AMR, MPI, retry, restart and output.
-3. Its memory is admitted before allocation.
+3. Its own memory is admitted before allocation. Every array that can exceed 1% of peak memory is reserved; the rest is
+   covered by one safety reserve, admitted at startup and checked against measured peak memory. Shared memory (A24) is
+   its own row and must close before the final freeze (owner, 31 December).
 4. A registered test covers it and passes. Name the test.
 5. An independent reviewer has accepted it. This one is pending when the pull request opens, so the author writes
    **partial** until the review verdict is in.

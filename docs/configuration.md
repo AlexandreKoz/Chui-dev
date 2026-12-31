@@ -210,6 +210,7 @@ Einstein-de Sitter (`omega_matter=1`, `omega_lambda=0`) is accepted.
     output events and cosmological limits clip the coarse interval. See the
     P6 operator and restart contract in `docs/time_integration.md`.
 - `gravity_softening` / `gravity_softening_kpc_comoving`
+- `gravity_softening_gas_cell_factor` (default `0`, off): gas softening follows the cell size, `factor * r_cell` with `r_cell = (3V/4π)^(1/3)` (comoving), as in AREPO; IllustrisTNG uses 2.5. `gravity_softening_gas` is the floor. The value is capped at the certified TreePM envelope `0.20 r_s`, so cells wider than about `0.13 r_s` (for factor 2.5) get the cap instead of the AREPO value. It sets both the gas force softening and the gas gravity time-step limit. A positive value is written to the normalized config; restarts require the same value.
   - the production gravity timestep combines this comoving length with
     comoving-coordinate acceleration `|A|/a^3`, not directly with scale-free
     TreePM `|A|` or the peculiar-velocity response `|A|/a^2`; after step commit
@@ -496,6 +497,10 @@ schema v21.
 - `diagnostics_stem`, `halo_catalog_stem`, `merger_tree_stem`
 - `halo_fof_linking_length_factor`, `halo_fof_min_group_size`
 - `halo_include_gas`, `halo_include_stars`, `halo_include_black_holes`
+
+With `enable_halo_workflow = true`, each science snapshot also writes a halo and subhalo catalogue
+(`docs/halo_subhalo_merger_tree_workflow.md`). `halo_fof_min_group_size` counts dark matter particles there, and
+`halo_include_* = false` leaves that species out of the catalogue.
 
 Diagnostics maturity policy:
 
