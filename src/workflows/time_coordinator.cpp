@@ -44,6 +44,7 @@
 #include "cosmosim/workflows/runtime_console_reporter.hpp"
 #include "workflows/internal/cartesian_gas_cell_layout.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
+#include "workflows/internal/gas_cell_softening.hpp"
 #include "workflows/internal/mpi_stage_collective_decision.hpp"
 #include "workflows/internal/runtime_stage_resource_access.hpp"
 #include "workflows/internal/star_formation_geometry.hpp"
@@ -779,6 +780,9 @@ enum class SchedulerElementFamily {
   };
   if (element_family == SchedulerElementFamily::kGasCells) {
     const std::array<double, 3> hydro_domain_extent_code = core::hydroDomainExtentCode(config);
+    const double gas_cell_softening_factor = config.numerics.gravity_softening_gas_cell_factor;
+    const double gas_cell_softening_ceiling = gas_cell_softening_factor > 0.0
+        ? internal::gasCellSofteningCeilingComoving(config) : 0.0;
     for_each_requested_element([&](std::uint32_t cell_index) {
       const std::uint32_t gas_index = view.gas_cells.gas_particle_index_by_cell[cell_index];
       if (gas_index != std::numeric_limits<std::uint32_t>::max() && gas_index >= particle_count) {
@@ -818,10 +822,16 @@ enum class SchedulerElementFamily {
       const double ay = (cell_index < view.gas_cells.accel_y_comoving.size()) ? view.gas_cells.accel_y_comoving[cell_index] : 0.0;
       const double az = (cell_index < view.gas_cells.accel_z_comoving.size()) ? view.gas_cells.accel_z_comoving[cell_index] : 0.0;
       const double amag = std::sqrt(ax * ax + ay * ay + az * az);
-      const double eps = gas_index != std::numeric_limits<std::uint32_t>::max() &&
-              !view.particles.gravity_softening_comoving.empty()
-          ? view.particles.gravity_softening_comoving[gas_index]
-          : species_softening.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)];
+      // The gravity limit uses the same softening as the gas force.
+      const double eps = gas_cell_softening_factor > 0.0
+          ? internal::gasCellSofteningComoving(
+                cell_widths, gas_cell_softening_factor,
+                species_softening.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)],
+                gas_cell_softening_ceiling)
+          : (gas_index != std::numeric_limits<std::uint32_t>::max() &&
+                     !view.particles.gravity_softening_comoving.empty()
+                 ? view.particles.gravity_softening_comoving[gas_index]
+                 : species_softening.epsilon_comoving_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)]);
       const double gravity_dt = core::computeComovingGravityTimeStep(
           {.softening_length_comoving_code = std::max(eps, 1.0e-12),
            .scale_free_acceleration_magnitude_code = amag,
