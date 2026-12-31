@@ -814,6 +814,24 @@ switch on POSIX (power-loss durable); elsewhere the guarantee is process-crash r
   (counter-aligned disk, slim state, binding-limited, NR remnant); they were
   zero before.
 
+## AGN per-source history (`diagnostics/agn_source_history_step########.csv`)
+
+With `physics.agn_feedback_model=channels_v1` and outputs on, every accepted step
+with a black hole that has a pending feedback channel or radiation to dispose of
+writes one file in the shared run directory, one row per black hole in ID order
+(AGN specification 8). A rejected step writes nothing; a resumed run writes the
+files of its own steps. Columns: `bh_id`, `eddington_rate_ratio`; applied
+`thermal_code`, `kinetic_budget_code`, `jet_budget_code`, `wind_budget_code`,
+`wind_mass_code`, `jet_mass_code`, `radiation_escaped_code`,
+`radiation_coupled_code`; reservoirs left `pending_thermal_code`,
+`pending_kick_code`, `pending_jet_code`, `pending_wind_code`,
+`pending_wind_mass_code`; `recoil_velocity_x/y/z`, `lobe_imbalance`,
+`kernel_radius_proper`, `support_cells`, `coarsest_cell_width_proper`,
+`support_temperature` (kernel-mass-weighted, before the deposit),
+`energy_residual`, `momentum_residual`, `resolution_inadequate`, `held`. Units
+are code units, energies in the proper frame. There is no tracer distribution:
+the code has no injected-material tracer.
+
 ## AGN feedback ledger event (`sources.agn_feedback`)
 
 With `physics.agn_feedback_model=channels_v1`, every AGN evaluation that has a

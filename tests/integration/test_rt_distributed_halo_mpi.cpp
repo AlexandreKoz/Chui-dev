@@ -356,6 +356,23 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
       ++entries;
     }
     require(entries == 3U, "one AGN ledger entry per committed step", rank);
+    // Specification 8: one history file per committed step, the rejected
+    // attempt included in none of them.
+    std::size_t files = 0U;
+    for (const auto& entry : std::filesystem::directory_iterator(report.shared_run_directory / "diagnostics")) {
+      if (entry.path().filename().string().rfind("agn_source_history_step", 0U) != 0U) continue;
+      ++files;
+      std::ifstream table(entry.path());
+      std::string header;
+      std::string row;
+      require(static_cast<bool>(std::getline(table, header)) && header.rfind("bh_id,", 0U) == 0U,
+              "AGN history header", rank);
+      require(static_cast<bool>(std::getline(table, row)) && row.rfind("9202,", 0U) == 0U,
+              "AGN history names the black hole", rank);
+      require(std::count(row.begin(), row.end(), ',') == std::count(header.begin(), header.end(), ','),
+              "AGN history row width", rank);
+    }
+    require(files == 3U, "one AGN history file per committed step", rank);
     const std::string key = "\"thermal_injected_code\": \"";
     const std::size_t at = events.find(key);
     require(at != std::string::npos && std::stod(events.substr(at + key.size())) > 0.0,

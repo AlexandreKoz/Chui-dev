@@ -58,6 +58,7 @@ enum Acc : std::size_t {
   kLobeMinusWm = 39,
   kOverlapDeferred = 40,   // cells where a higher-priority momentum source wins (A05)
   kUnresolvedMass = 41,    // sum w m over cells wider than the required width (A14)
+  kSumWeightMassT = 42,    // sum w m T (source history)
 };
 // Commit parameters.
 enum Par : std::size_t {
@@ -113,6 +114,7 @@ struct Pending {
   double wind_mass = 0.0;
   double jet_mass = 0.0;        // pass 02 (A11): mass-loaded jet release
   double kick_amplitude = 0.0;  // pass 02 (A05): staged for the jet cross term
+  std::size_t history_row = 0U;
 };
 
 void mergeStats(std::array<double, k_bh_reply_accumulator_count>& into,
@@ -175,7 +177,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     if (ctx.memory_governor == nullptr) return;
     constexpr std::size_t k_owner_bytes = sizeof(Pending) + sizeof(BhSupportQuery) + sizeof(AgnRefinementRequest) +
         sizeof(ConservedIncrement) + sizeof(std::array<double, 4>) + sizeof(Vec3) + sizeof(double) +
-        sizeof(BlackHoleEngineRecord) + sizeof(std::uint8_t);
+        sizeof(BlackHoleEngineRecord) + sizeof(std::uint8_t) + sizeof(AgnSourceHistory);
     owner_lists_lease = ctx.memory_governor->reserve(core::MemoryClass::kPhaseResident,
         state.black_holes.size() * k_owner_bytes, "bh.agn_injection.owner_lists");
     owner_lists_lease.commit();
@@ -188,6 +190,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   });
   std::vector<Pending> sources;
   sources.reserve(state.black_holes.size());
+  report.source_history.reserve(state.black_holes.size());
   for (std::size_t b = 0; b < state.black_holes.size(); ++b) {
     Pending s;
     s.bh_row = static_cast<std::uint32_t>(b);
@@ -208,6 +211,12 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
                   state.particles.velocity_z_peculiar[s.particle_row]};
     // Radiation channel disposition (exactly once).
     BlackHoleEngineRecord& r = s.record;
+    AgnSourceHistory history;
+    history.bh_id = s.id;
+    history.eddington_rate_ratio = r.last_eddington_rate_ratio;
+    history.kernel_radius_proper = r.last_kernel_radius_proper_code;
+    const double escaped_before = report.radiation_escaped_code;
+    const double coupled_before = report.radiation_locally_coupled_code;
     switch (m_config.radiation_coupling) {
       case core::AgnRadiationCouplingConfig::kNone:
         r.cumulative_escaped_radiation_energy_code += r.pending_radiation_energy_code;
@@ -229,10 +238,17 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     }
     const bool any = r.pending_thermal_energy_code > 0.0 || r.pending_kick_energy_code > 0.0 ||
         r.pending_jet_energy_code > 0.0 || r.pending_wind_energy_code > 0.0 || r.pending_wind_mass_code > 0.0;
+    history.radiation_escaped_code = report.radiation_escaped_code - escaped_before;
+    history.radiation_coupled_code = report.radiation_locally_coupled_code - coupled_before;
     if (!any) {
       store.put(s.id, r);
+      if (history.radiation_escaped_code > 0.0 || history.radiation_coupled_code > 0.0) {
+        report.source_history.push_back(history);
+      }
       continue;
     }
+    s.history_row = report.source_history.size();
+    report.source_history.push_back(history);
     sources.push_back(s);
   }
   std::sort(sources.begin(), sources.end(), [](const Pending& a, const Pending& b) { return a.id < b.id; });
@@ -343,6 +359,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
             acc[kSumOmega] += omega;
             acc[kSumWeightMass] += w * m;
             acc[kSumWeightMassCv] += w * m * cv;
+            acc[kSumWeightMassT] += w * m * t;
             for (std::size_t a = 0; a < 3; ++a) {
               acc[kKickNet + a] += omega * rhat[a];
               acc[kWindDirection + a] += w * m * rhat[a];
@@ -538,6 +555,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     const double m_bh = q.bh_mass_code;
     if (m_config.refinement_enabled && coarsest > required) {
       ++report.unresolved_injection;
+      report.source_history[s.history_row].resolution_inadequate = 1U;
       if (m_config.unresolved_policy == core::AgnUnresolvedPolicyConfig::kHoldUntilResolved) {
         r.flags |= kBhFlagPendingFeedbackHeld;
         ++report.held_unresolved;
@@ -618,6 +636,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
           q.parameters[kLobeMinusNorm] = wm;
           s.jet_q = r.pending_jet_energy_code;
           report.max_lobe_imbalance = std::max(report.max_lobe_imbalance, std::abs(wp - wm) / (wp + wm));
+          report.source_history[s.history_row].lobe_imbalance = std::abs(wp - wm) / (wp + wm);
           report.max_jet_effective_velocity_code =
               std::max(report.max_jet_effective_velocity_code, a * st[kMaxLobeOmegaOverMass] / std::min(wp, wm));
         } else {
@@ -738,6 +757,8 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   // vote only noexcept assignments and the no-allocation batch commit run.
   std::vector<Vec3> v_new_by_source(sources.size());
   std::vector<double> m_new_by_source(sources.size(), 0.0);
+  std::vector<double> energy_residual_by_source(sources.size(), 0.0);
+  std::vector<double> momentum_residual_by_source(sources.size(), 0.0);
   std::vector<BlackHoleEngineRecord> staged(sources.size());
   core::ModuleSidecarRegistry::PreparedGroup prepared_sidecars;  // engine records + refinement queue
   try {
@@ -757,6 +778,16 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
                        (m_old * s.velocity[2] - gas.momentum_code[2]) / m_new};
       v_new_by_source[i] = v_new;
       m_new_by_source[i] = m_new;
+      {
+        double difference = 0.0;
+        double scale = 0.0;
+        for (std::size_t a = 0; a < 3U; ++a) {
+          const double change = m_new * v_new[a] - m_old * s.velocity[a];
+          difference = std::max(difference, std::abs(change + gas.momentum_code[a]));
+          scale = std::max({scale, std::abs(change), std::abs(gas.momentum_code[a])});
+        }
+        momentum_residual_by_source[i] = scale > 0.0 ? difference / scale : 0.0;
+      }
       const double dk_bh = 0.5 * m_new * dot(v_new, v_new) - 0.5 * m_old * dot(s.velocity, s.velocity);
       const double released = s.thermal_q + s.kick_q + s.jet_q + s.wind_q;
       const double mass_released = s.wind_mass + s.jet_mass;
@@ -773,6 +804,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
       if (released > 0.0) {
         const double residual = std::abs(gas.total_energy_code + dk_bh - released) / released;
         report.max_energy_closure_residual = std::max(report.max_energy_closure_residual, residual);
+        energy_residual_by_source[i] = residual;
         if (!(residual <= 1.0e-10)) {
           local_ok = false;
           failure = "AGN energy closure fails before commit for BH " + std::to_string(s.id) + " (residual " +
@@ -882,7 +914,33 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     report.wind_budget_injected_code += s.wind_q;
     report.wind_mass_injected_code += s.wind_mass;
     report.jet_mass_injected_code += s.jet_mass;
+    AgnSourceHistory& history = report.source_history[s.history_row];
+    history.thermal_code = shares[i][0];
+    history.kinetic_budget_code = s.kick_q;
+    history.jet_budget_code = s.jet_q;
+    history.wind_budget_code = s.wind_q;
+    history.wind_mass_code = s.wind_mass;
+    history.jet_mass_code = s.jet_mass;
+    history.pending_thermal_code = staged[i].pending_thermal_energy_code;
+    history.pending_kick_code = staged[i].pending_kick_energy_code;
+    history.pending_jet_code = staged[i].pending_jet_energy_code;
+    history.pending_wind_code = staged[i].pending_wind_energy_code;
+    history.pending_wind_mass_code = staged[i].pending_wind_mass_code;
+    history.recoil_velocity_x = v_new[0] - s.velocity[0];
+    history.recoil_velocity_y = v_new[1] - s.velocity[1];
+    history.recoil_velocity_z = v_new[2] - s.velocity[2];
+    history.support_cells = s.stats[kCells];
+    history.coarsest_cell_width_proper = s.stats[kMaxCellWidth];
+    history.support_temperature =
+        s.stats[kSumWeightMass] > 0.0 ? s.stats[kSumWeightMassT] / s.stats[kSumWeightMass] : 0.0;
+    history.energy_residual = energy_residual_by_source[i];
+    history.momentum_residual = momentum_residual_by_source[i];
+    history.held = (staged[i].flags & kBhFlagPendingFeedbackHeld) != 0U ? 1U : 0U;
+    // No recipient cell at all is inadequate too.
+    if (m_config.refinement_enabled && !(s.stats[kCells] > 0.0)) history.resolution_inadequate = 1U;
   }
+  std::sort(report.source_history.begin(), report.source_history.end(),
+            [](const AgnSourceHistory& a, const AgnSourceHistory& b) { return a.bh_id < b.bh_id; });
   if (prepared_sidecars.valid()) state.sidecars.publish(prepared_sidecars);
   if (!sources.empty()) state.notifyParticleMassMutation();
   return report;
