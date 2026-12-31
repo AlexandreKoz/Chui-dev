@@ -81,6 +81,17 @@
       }
     },
     {
+      "name": "mpi-hdf5-fftw-checked",
+      "inherits": [
+        "mpi-hdf5-fftw-debug"
+      ],
+      "displayName": "MPI + HDF5 + FFTW Debug, optimized",
+      "description": "Same features and assertions as mpi-hdf5-fftw-debug, compiled with -O2 so the test suite runs faster.",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_DEBUG": "-O2 -g"
+      }
+    },
+    {
       "name": "mpi-serial-hdf5-fftw-debug",
       "displayName": "MPI + serial HDF5 + FFTW Debug (legacy sharded compatibility)",
       "inherits": [
@@ -296,6 +307,10 @@
       "configurePreset": "mpi-hdf5-fftw-debug"
     },
     {
+      "name": "build-mpi-hdf5-fftw-checked",
+      "configurePreset": "mpi-hdf5-fftw-checked"
+    },
+    {
       "name": "build-mpi-hdf5-fftw-release",
       "configurePreset": "mpi-hdf5-fftw-release"
     },
@@ -389,6 +404,13 @@
     {
       "name": "test-mpi-hdf5-fftw-debug",
       "configurePreset": "mpi-hdf5-fftw-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-mpi-hdf5-fftw-checked",
+      "configurePreset": "mpi-hdf5-fftw-checked",
       "output": {
         "outputOnFailure": true
       }
