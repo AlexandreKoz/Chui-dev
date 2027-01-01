@@ -5,7 +5,7 @@ It was not re-derived from the code, except where noted. On 29 December 2026 the
 and `RA03-a` was set to `no` (those functions are kernels that no run calls) and of `EXP-F02` to `partial`
 (photoionization now runs without MHD). `BAR-H01` and `C02` were set to `partial`: the closing lane could not show that a
 run reaches everything the v10 route asks of them, and unclear counts as not met. Rows touched by pull requests merged into
-`swarm/integration` up to `ed6ca65f` are updated from those pull requests and their reviews; see
+`swarm/integration` up to `7422710e` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -103,8 +103,8 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | B12 | PARTIAL | Fewer HLLE fallbacks on the reference deck (#329); double-star states are settled by B16 | B12 |
 | B15 | PARTIAL | 16^3 ideal MHD admitted on 4 ranks (#331); with `entropy_v1` it is still refused | B15 |
 | B16 | PARTIAL | HLLE fallback when an Alfven speed leaves the HLLD fan (#341); one bad update left in the author's sweep | B16 |
-| A33 | PARTIAL | Fixed-size root grid blocks (#342, #346); block-face indicators and some layouts are not covered | A33 |
-| A31 | PARTIAL | No second seeding of a halo (#340); the seeding search is too slow for RUN 1 at large size | A31 |
+| A33 | PARTIAL | Fixed-size root grid blocks (#342, #346); jumps on patch faces are flagged (#355) and the run decks no longer cycle refinement (#360); some layouts are refused | A33 |
+| A31 | PARTIAL | No second seeding of a halo (#340); seeding is faster and its memory reserved (#352, #353); 256^3 does not fit on this machine | A31 |
 | A32 | PARTIAL | Slow chemistry steps about 3 times faster (#337), not gone | A32 |
 | A34 | PARTIAL | Ownership no longer depends on timing (#349) | A34 |
 | A35 | PARTIAL | Cause found, no code change (#354); the owner accepted it as solver accuracy | none |
@@ -619,7 +619,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `ed6ca65f`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296, #298, #314, #315, #316, #339, #345 and #351 are this register's own updates. "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `7422710e`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296, #298, #314, #315, #316, #339, #345 and #351 are this register's own updates. "Accepted" is the verdict of a separate review thread on
 the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 For the later pull requests, most are recorded only in their descriptions and in this table.
 A row not listed here was not changed. The rows that are source complete are `MHD-C20-01`, `C20-02`, `C20-04`, `RBA-K10` and `EXP-S03-a`.
@@ -781,6 +781,8 @@ A row not listed here was not changed. The rows that are source complete are `MH
 | #357 | A24 | accepted as partial | none | Star history record and AMR composition buffer reserved |
 | #358 | C14 | accepted | none | Jet tracer checked across several rank faces (test only) |
 | #359 | A24 | accepted as partial | none | Tests for both reservations |
+| #360 | A33 | accepted as partial | none | RUN 0 and RUN 1 decks coarsen at 0.125 of the split mass |
+| #361 | none | accepted | none | Owner decisions of 1 January |
 | #212 | B10 | accepted as partial | `MHD-F1` | `mhd.dual_energy = entropy_v1`, off by default, not for science runs; false current at patch edges fixed |
 
 ### Full suite evidence

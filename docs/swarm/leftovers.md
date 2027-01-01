@@ -92,7 +92,7 @@ placement.
 | Chemistry: in the hardest random states the solver misses a tight reference by up to 2% (older behaviour); the slow steps are faster, not gone | #337 review | A32 |
 | Black hole seeding still takes 13 s per event at 224^3 on 4 ranks (author's figure); 256^3 does not fit on this machine | #340, #352 | A31 |
 | The `rt_distributed_halo` AGN resume case aborts if run by hand on one rank: one rank writes a single file and the test looks for a set marker (registered on 2 and 4 ranks only) | #340 review | No order |
-| Refined cells are derefined and refined again on alternate regrids (a cell between 1 and 4 times the mass threshold): needs an owner decision before RUN 1; MHD internal energy differs between ranks by up to 3e-7; patch-face cells of the whole run are held on every rank | #355 | A33 |
+| The RUN 0 and RUN 1 decks use hysteresis 0.125 (owner, 1 January; #360); the default and other decks keep 0.5, where a cell between 1 and 4 times the mass threshold still refines and coarsens on alternate regrids; MHD internal energy differs between ranks by up to 3e-7; patch-face cells of the whole run are held on every rank | #355, #360 | A33 |
 | Late collapse, shocks and AGN jets are untested with mass-only refinement | #344 | A33 |
 | On 4 ranks, one-cell root patches with refinement stop mid-run with "directed AMR fine-to-coarse boundary depth exceeds source patch dimension" (a deliberate check with a terse message; 1 and 2 ranks run). RUN 0 and RUN 1 use blocks of 8 or 16 cells | C14, at `f7851bca` | No order |
 | The AGN energy closure check can stop a run on a good injection: a cell's energy change is a difference of two large kinetic energies (cell kinetic energy about 1e6 times the energy released) | C14 | C15 |
