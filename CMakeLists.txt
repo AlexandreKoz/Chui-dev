@@ -2285,6 +2285,7 @@ if(COSMOSIM_ENABLE_TESTS)
       target_compile_definitions(test_integration_lifecycle_amr_gas_blocks_derefined
         PRIVATE CHUI_LIFECYCLE_BLOCKS CHUI_LIFECYCLE_BLOCKS_LATE)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
+      chui_add_lifecycle_test(lifecycle_agn tests/integration/test_lifecycle_agn.cpp)
       add_test(NAME integration_lifecycle_observables_maps_ranks
         COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
                 ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
