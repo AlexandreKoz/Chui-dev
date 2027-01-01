@@ -26,6 +26,17 @@ struct MhdPrimitiveState {
   // pressure_comoving. It only stiffens the fast signal speed (and so the
   // HLL-family bounds and the time step); it is in no flux or energy. 0 = none.
   double cr_gamma_pressure_comoving = 0.0;
+  // Effective equation of state (mhd_eos.hpp). pressure_comoving stays the
+  // THERMAL pressure (gamma - 1) rho e, which alone enters the total energy.
+  // The force pressure is pressure_comoving + eos_pressure_offset_comoving,
+  // and a positive eos_bulk_modulus_comoving (rho c^2) replaces gamma P in the
+  // sound speed. Both are zero for an ideal gas.
+  double eos_pressure_offset_comoving = 0.0;
+  double eos_bulk_modulus_comoving = 0.0;
+
+  [[nodiscard]] double forcePressure() const noexcept {
+    return pressure_comoving + eos_pressure_offset_comoving;
+  }
 
   [[nodiscard]] double magneticEnergyDensity() const noexcept {
     return 0.5 * (bx_comoving * bx_comoving + by_comoving * by_comoving +

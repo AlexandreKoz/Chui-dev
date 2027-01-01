@@ -712,6 +712,7 @@ target_link_libraries(cosmosim_analysis PUBLIC cosmosim_parallel)
 add_library(cosmosim_mhd STATIC
   src/mhd/internal/mhd_sha256.cpp
   src/mhd/mhd_amr.cpp
+  src/mhd/mhd_eos.cpp
   src/mhd/mhd_geometry.cpp
   src/mhd/mhd_induction.cpp
   src/mhd/mhd_initial_conditions.cpp
@@ -2123,6 +2124,10 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_unit_effective_multiphase_ism tests/unit/test_effective_multiphase_ism.cpp)
   target_link_libraries(test_unit_effective_multiphase_ism PRIVATE cosmosim_all)
   add_test(NAME unit_effective_multiphase_ism COMMAND test_unit_effective_multiphase_ism)
+  add_executable(test_unit_mhd_effective_eos tests/unit/mhd/test_mhd_effective_eos.cpp)
+  target_link_libraries(test_unit_mhd_effective_eos PRIVATE cosmosim_all)
+  add_test(NAME unit_mhd_effective_eos COMMAND test_unit_mhd_effective_eos)
+  set_tests_properties(unit_mhd_effective_eos PROPERTIES LABELS "mhd;unit")
   add_executable(test_unit_black_hole_agn tests/unit/test_black_hole_agn.cpp)
   target_link_libraries(test_unit_black_hole_agn PRIVATE cosmosim_all)
   add_test(NAME unit_black_hole_agn COMMAND test_unit_black_hole_agn)
