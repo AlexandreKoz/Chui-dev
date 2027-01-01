@@ -184,6 +184,10 @@ int main(int argc, char** argv) {
       {"sidecar.effective_multiphase_ism.schema_version", "one entry per rank that holds a ledger"},
       {"sidecar.star_formation", "each rank keeps its own counters; the stars are compared as particle.*"},
       {"sidecar.star_formation.schema_version", "one entry per rank that holds counters"},
+      // Two root blocks, so on 4 ranks two hold no cells and these run-wide
+      // entries are keyed by rank. The face fluxes are compared as face.*.
+      {"magnetic.*", "a rank without cells holds no magnetic state"},
+      {"sidecar.chui_stellar_population_v1.schema_version", "one entry per rank that holds stars"},
   };
   // Quantities that cancel to nearly zero. Measured between 1, 2 and 4 ranks:
   // 5e-14 on the transverse face fluxes (up to 1.1; the imposed flux is about
