@@ -276,6 +276,41 @@ void testColdRarefactionStaysPositive() {
   }
 }
 
+// B16 (spec 6.2, wave-speed sanity): an Alfven speed outside the outer speeds
+// leaves the HLLD fan out of order. Such a face must use HLLE. Without that, the
+// first-order update of the middle cell here has negative thermal energy.
+void testAlfvenSpeedOutsideFanFallsBack() {
+  constexpr double bn = -1.0;
+  const std::array<MhdPrimitiveState, 3> w{
+      state(0.1, {1.0, 1.0, 0.0}, 0.01, {bn, -2.0, 0.0}),
+      state(0.1, {5.0, 0.0, 0.0}, 0.01, {bn, -1.0, 0.0}),
+      state(1.0, {0.0, 0.0, 0.0}, 1.0, {bn, 0.0, 0.0})};
+  std::array<MhdRiemannFlux, 2> flux{};
+  double speed = 0.0;
+  bool fell_back = false;
+  for (std::size_t face = 0; face < 2U; ++face) {
+    const MhdRiemann::Result solved = MhdRiemann::solve(
+        MhdAxis::kX, w[face], w[face + 1U], bn, k_gamma, MhdRiemann::Solver::kHlld);
+    CHUI_REQUIRE(solved.valid);
+    fell_back = fell_back || solved.used_hlle;
+    flux[face] = solved.flux;
+    speed = std::max({speed, std::abs(solved.flux.slowest_signal_speed),
+                      std::abs(solved.flux.fastest_signal_speed)});
+  }
+  CHUI_REQUIRE(fell_back);
+  const double ratio = 0.4 / speed;  // dt / dx
+  MhdConservedState cell = primitiveToConserved(w[1], k_gamma);
+  cell.rho_comoving -= ratio * (flux[1].mass_flux - flux[0].mass_flux);
+  cell.momentum_density_x_comoving -=
+      ratio * (flux[1].momentum_flux[0] - flux[0].momentum_flux[0]);
+  cell.momentum_density_y_comoving -=
+      ratio * (flux[1].momentum_flux[1] - flux[0].momentum_flux[1]);
+  cell.total_energy_density_comoving -= ratio * (flux[1].energy_flux - flux[0].energy_flux);
+  cell.by_comoving -= ratio * (flux[1].magnetic_flux[1] - flux[0].magnetic_flux[1]);
+  MhdPrimitiveState updated{};
+  CHUI_REQUIRE(recoverPrimitive(cell, k_gamma, updated));
+}
+
 void testScalarLimiters() {
   const auto linear = MhdStepOperator::reconstructPlmMc(0.0, 1.0, 2.0);
   CHUI_REQUIRE(linear.first == 0.5 && linear.second == 1.5);
@@ -343,6 +378,7 @@ int main() {
   testCosmicRayPressureSpeed();
   testColdSupersonicExpansionKeepsHlld();
   testColdRarefactionStaysPositive();
+  testAlfvenSpeedOutsideFanFallsBack();
   testScalarLimiters();
   testCharacteristicPpm();
   return 0;

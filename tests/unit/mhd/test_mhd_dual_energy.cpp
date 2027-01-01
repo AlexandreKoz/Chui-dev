@@ -322,17 +322,18 @@ void testLevelStepper() {
   const LevelRun one = coldLevel(true, {16, 8, 8});
   const LevelRun many = coldLevel(true, {8, 4, 4});
   const LevelRun tiled = coldLevel(true, {16, 8, 8}, 4U);
+  const LevelRun thin = coldLevel(true, {16, 8, 8}, 2U);  // B15
   std::printf("level cold: off refused=%d err=%.3e, on refused=%d err=%.3e cells=%llu\n",
               off.refused ? 1 : 0, off.worst_pressure_error, one.refused ? 1 : 0,
               one.worst_pressure_error,
               static_cast<unsigned long long>(one.ledger.entropy_cells));
   CHUI_REQUIRE(off.refused || off.worst_pressure_error > 1.0);
-  CHUI_REQUIRE(!one.refused && !many.refused && !tiled.refused);
+  CHUI_REQUIRE(!one.refused && !many.refused && !tiled.refused && !thin.refused);
   // Eight cells per wavelength: measured 6.7e-2 here and 2.8e-2 on the doubled
   // grid (truncation error of the advected entropy).
   CHUI_REQUIRE(one.worst_pressure_error < 0.1);
   CHUI_REQUIRE(one.ledger.entropy_cells > 0U);
-  for (const LevelRun* other : {&many, &tiled}) {
+  for (const LevelRun* other : {&many, &tiled, &thin}) {
     CHUI_REQUIRE(other->state.size() == one.state.size());
     double worst = 0.0;
     for (std::size_t i = 0; i < one.state.size(); ++i) {
