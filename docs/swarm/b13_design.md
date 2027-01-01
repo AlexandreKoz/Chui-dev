@@ -43,8 +43,8 @@ The gate still needs a wave-propagation case (a linear fast wave at the closure'
 - The refusal stays for non-ideal MHD and cosmic rays with the closure until each is tested; RUN 1 uses neither.
 - PPM projects on eigenvectors built with `c^2` but the thermal pressure. This changes dissipation, not the order.
 
-## Open choice (owner)
+## Dual energy (owner, 1 January)
 
-`mhd.dual_energy=entropy_v1` replaces `E - K - M` in very cold flow (below 0.1% of E) with an ideal-gas entropy lane.
-In a cell under the closure its compression work would use `(gamma - 1) rho e`, while hydro's dual energy uses the
-effective pressure.
+`mhd.dual_energy=entropy_v1` replaces `E - K - M` in very cold flow (below 0.1% of E) with an entropy lane. In a cell
+under the closure that lane does its compression and expansion work with `P_eff`, as hydro's dual energy does. Part of
+step 3, with its own test.
