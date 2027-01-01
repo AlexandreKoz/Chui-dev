@@ -392,6 +392,27 @@ pencil FFTW-MPI paths are implemented; their current np1--np4 correctness
 evidence remains a small-cluster validation boundary, not a large-scale
 performance claim.
 
+### `numerics.gas_gravity_work`
+
+How the work done by gravity reaches the gas internal energy.
+
+| Value | Meaning |
+|---|---|
+| `velocity_kick` (default) | The two half kicks change the velocity; the internal energy is not corrected. |
+| `mass_flux` | Over each step a cell gains `W = g . D / a`, with `g` the mean of the opening and closing accelerations and `D` the sum over its faces of (mass out) times (face position minus cell position), using the mass flux of the gas update, including reflux and subcycles (Springel 2010, arXiv:0901.4107, eq. 94). The internal energy takes `W` minus the kinetic energy the half kicks added. |
+
+- Valid for patch-based gas without MHD or the hydro shadow reference, on one MPI rank. Other combinations are
+  refused. (Hydro runs do not support `hierarchical_max_rung > 0` at all.)
+- Cells whose thermal energy the dual-energy switch does not take from the total energy are left alone.
+- A step stops with an error if the correction would make a cell's internal energy non-positive.
+- Accuracy evidence is a non-cosmological test (`integration_gas_gravity_work`): the error of the total energy is
+  about ten times smaller than with `velocity_kick`, uniform and with one refinement level. The expansion factor
+  follows the kick convention and has no separate energy test.
+- Known limit on cold cosmological gas: on a 16^3 version of the cosmological cube at z = 24 with
+  `hydro_dual_energy_eta = 0.01`, the run stops at the first step because the correction exceeds the thermal energy of
+  a cold cell. The same deck runs with `hydro_dual_energy_eta = 0.1`. Which value is right is an open choice.
+- The key is written to the normalized config only when it is `mass_flux`.
+
 ## Migration notes (axis-aware TreePM geometry)
 
 - Existing scalar configs remain valid:
