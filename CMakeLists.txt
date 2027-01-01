@@ -1519,6 +1519,23 @@ if(COSMOSIM_ENABLE_TESTS)
     # 64 KiB budget below one ghost slab (plane fragments decoded into the
     # import buffer, bitwise vs serial) and agreed in-collective consumer
     # failures.
+    add_executable(test_integration_mhd_mixed_regrid_mpi
+      tests/integration/test_mhd_mixed_regrid_mpi.cpp)
+    target_link_libraries(test_integration_mhd_mixed_regrid_mpi PRIVATE cosmosim_workflows)
+    target_include_directories(test_integration_mhd_mixed_regrid_mpi PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    foreach(cosmosim_mhd_mixed_ranks IN ITEMS 1 2 4)
+      foreach(cosmosim_mhd_mixed_case IN ITEMS mixed cold)
+        add_test(
+          NAME integration_mhd_${cosmosim_mhd_mixed_case}_regrid_mpi_${cosmosim_mhd_mixed_ranks}_rank
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_mhd_mixed_ranks} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_mhd_mixed_regrid_mpi> ${MPIEXEC_POSTFLAGS}
+                  ${cosmosim_mhd_mixed_case})
+        set_tests_properties(
+          integration_mhd_${cosmosim_mhd_mixed_case}_regrid_mpi_${cosmosim_mhd_mixed_ranks}_rank
+          PROPERTIES LABELS "mhd;mpi;integration")
+      endforeach()
+    endforeach()
     add_executable(test_integration_mhd_level_stepper_mpi
       tests/integration/test_mhd_level_stepper_mpi.cpp)
     target_link_libraries(test_integration_mhd_level_stepper_mpi PRIVATE cosmosim_workflows)
