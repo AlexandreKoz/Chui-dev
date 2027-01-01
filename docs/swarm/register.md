@@ -5,7 +5,7 @@ It was not re-derived from the code, except where noted. On 29 December 2026 the
 and `RA03-a` was set to `no` (those functions are kernels that no run calls) and of `EXP-F02` to `partial`
 (photoionization now runs without MHD). `BAR-H01` and `C02` were set to `partial`: the closing lane could not show that a
 run reaches everything the v10 route asks of them, and unclear counts as not met. Rows touched by pull requests merged into
-`swarm/integration` up to `cd890f1f` are updated from those pull requests and their reviews; see
+`swarm/integration` up to `ed6ca65f` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -106,12 +106,15 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | A33 | PARTIAL | Fixed-size root grid blocks (#342, #346); block-face indicators and some layouts are not covered | A33 |
 | A31 | PARTIAL | No second seeding of a halo (#340); the seeding search is too slow for RUN 1 at large size | A31 |
 | A32 | PARTIAL | Slow chemistry steps about 3 times faster (#337), not gone | A32 |
+| A34 | PARTIAL | Ownership no longer depends on timing (#349) | A34 |
+| A35 | PARTIAL | Cause found, no code change (#354); the owner accepted it as solver accuracy | none |
+| C14 | PARTIAL | Jet tracer (#350, #356, #358); tracer conservation is not asserted | C14 |
 
 | Total | Count |
 | --- | --- |
-| Merged orders | 48 |
+| Merged orders | 51 |
 | Delivered | 12 |
-| Partial | 36 |
+| Partial | 39 |
 | Requirements source complete (of 178) | 5 |
 
 ## Source-complete conditions
@@ -134,12 +137,12 @@ says so, and the memory of a resume is not fully shown to be admitted. All 706 r
 `mpi-hdf5-fftw-checked` preset for full runs once #306 merged. The last full run, at `91bd6d2e`, passed 727 of 731 and
 covers everything up to #323; its four failures were the composition derefine restart and hydro cases, a test fault
 fixed by #322. A later full run at `9cdd7dd6`
-passed 732 of 732 and covers everything up to #332, so no test was pending a full run then. The latest full run, at `d6eb2a48`, passed 736 of 736 and covers everything up to #341. Tests added or changed by #337, #338, #340, #342, #346, #347 and #348 are **pending** a later full run, except the tests named on `EXP-S03-a`, run at `3cbd04ca` (12 of 12 passed), and on `RBA-K10` and `RBA-K05`, run again at `cd890f1f` (12 of 12 passed). **Lacks** counts the conditions not met. Requirements no
+passed 732 of 732 and covers everything up to #332, so no test was pending a full run then. The latest full run, at `cd890f1f`, passed 748 of 748 and covers everything up to #348. Tests added or changed by #349, #350, #352, #353 and #355 to #359 are **pending** a later full run, except the tests named on `RBA-K10` and `RBA-K05`, run again at `ed6ca65f` (12 of 12 passed). **Lacks** counts the conditions not met. Requirements no
 merged pull request worked on are in the next table.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete | Lacks |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `A24` | met | part: the state kept during a resume startup is reserved after the read | part: initial-condition, startup, timestep, restart, readback, isolated gravity and tree node memory admitted, and the 256 MiB safety reserve (#334); not every array above 1% of peak is reserved | part | part | `integration_ic_memory_admission_mpi_np4`, `integration_startup_memory_admission` | #267, #286, #292, #304, #313, #334 | no | 4 |
+| `A24` | met | part: the state kept during a resume startup is reserved after the read | part: initial-condition, startup, timestep, restart, readback, isolated gravity and tree node memory admitted, and the 256 MiB safety reserve (#334); not every array above 1% of peak is reserved | part | part | `integration_ic_memory_admission_mpi_np4`, `integration_startup_memory_admission` | #267, #286, #292, #304, #313, #334, #357, #359 | no | 4 |
 | `P-04` | met: `analysis.enable_halo_workflow` from a parameter file (#323) | part: gas member IDs depend on the rank count (order A29); a run resumed into another directory starts without links | part: members are reserved at an estimated 1024 bytes each, not measured against peak memory | met | part: accepted as partial (#323) | the `lifecycle_halo_catalogue` tests | #323, #333 | no | 3 |
 | `BAR-H02` | met | reflux neighbour test stops at the patch edge | whole row not shown | part | part | `unit_hydro_dual_energy`, `unit_amr_reflux_thermodynamics` | #188, #215 | no | 4 |
 | `BAR-I01` | met | no registered test of mixed-ghost composition (checked by probe, #251) | whole row not shown | part | part | `unit_ism_regime_gate`, `unit_effective_multiphase_ism` | #188, #237, #247, #251 | no | 4 |
@@ -616,7 +619,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `cd890f1f`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296, #298, #314, #315, #316, #339 and #345 are this register's own updates. "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `ed6ca65f`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296, #298, #314, #315, #316, #339, #345 and #351 are this register's own updates. "Accepted" is the verdict of a separate review thread on
 the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 For the later pull requests, most are recorded only in their descriptions and in this table.
 A row not listed here was not changed. The rows that are source complete are `MHD-C20-01`, `C20-02`, `C20-04`, `RBA-K10` and `EXP-S03-a`.
@@ -768,6 +771,16 @@ A row not listed here was not changed. The rows that are source complete are `MH
 | #346 | A33 | accepted as partial | none | Joint error control keeps its ranking with root blocks |
 | #347 | Closing lane | accepted | `EXP-S03-a` | Ray geometry for sightlines |
 | #348 | A12 | accepted as partial | none | Tighter gas gravity work test |
+| #349 | A34 | accepted as partial | none | Wall-clock time no longer decides particle ownership |
+| #350 | C14 | accepted as partial | none | Tracer of material injected by black hole jets |
+| #352 | A31 | accepted as partial | none | Black hole seeding 2 to 7 times faster, same results |
+| #353 | A31 | accepted | none | Seeding search tree memory reserved |
+| #354 | A35 | accepted as partial | none | Rank energy difference traced to amplified round-off (owner accepted) |
+| #355 | A33 | accepted as partial | none | Jumps on patch faces are flagged |
+| #356 | C14 | accepted | none | Jet tracer mixing checked on a refined run (test only) |
+| #357 | A24 | accepted as partial | none | Star history record and AMR composition buffer reserved |
+| #358 | C14 | accepted | none | Jet tracer checked across several rank faces (test only) |
+| #359 | A24 | accepted as partial | none | Tests for both reservations |
 | #212 | B10 | accepted as partial | `MHD-F1` | `mhd.dual_energy = entropy_v1`, off by default, not for science runs; false current at patch edges fixed |
 
 ### Full suite evidence
@@ -796,5 +809,5 @@ A row not listed here was not changed. The rows that are source complete are `MH
 | `b205bb7f` | #285 to #289, #291 to #296 | 706 passed, 0 failed |
 | `728cdf41` | #297, #299 to #306 | `mpi-hdf5-fftw-checked` preset (`-O2`, not the debug build, so no condition is marked from it): 705 passed, 4 failed, the `mhd_composition_chemistry_derefine_restart` and `_hydro` cases on 2 and 4 ranks (test change in #305) |
 
-The latest full `mpi-hdf5-fftw-checked` run, at `d6eb2a48`, passed 736 of 736 and covers everything up to #341; no full run covers #337, #338, #340, #342, #346, #347 or #348 yet. Branch runs, not counted here: #239 561 of
+The latest full `mpi-hdf5-fftw-checked` run, at `cd890f1f`, passed 748 of 748 and covers everything up to #348; no full run covers #349, #350, #352, #353 or #355 to #359 yet. Branch runs, not counted here: #239 561 of
 561 at `c18e71b3`; #237 556 of 557 at `7f285f20`, the failure being the magnetic output memory race, which passed alone.

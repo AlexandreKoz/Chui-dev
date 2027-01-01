@@ -72,12 +72,13 @@ placement.
 | `report.budgets`, the friction sample arrays of the kick and sample stages, and the velocity and mass overlays are not reserved | #289 review | Closing lane |
 | Patch load and store, `packPrimitive` and prolongation drop `cr_gamma_pressure_comoving`, so filling it is not enough | #285 review | D3 |
 | The adaptive chemistry lifecycle runs only in `isolated_galaxy` mode and never derefines | #296 review | No order (A25 is merged) |
-| The AGN history has no tracer distribution: the code has no injected-material tracer (owner: write the history without it for now) | #330 | C14 |
+| The jet tracer is in the AGN history (#350), but tracer conservation is not asserted and there is no one-rank deck run or snapshot readback of it | #350, #356, #358 | C14 |
 | Gas kicks after refinement are reduced, not removed: the softening is capped at 0.20 r_s; the registered test has one level, no particles, one rank | #325 | A12 |
 | The 1% own-memory threshold for `MHD-C20-02` was judged from how arrays scale, not measured | #322 review | A24 |
 | Halo catalogue: a run resumed into another directory has no links; 1024 bytes per gathered member is an estimate; fast one-sided unbound material can strip real members | #323 | P-04 |
 | One bad first-order update remains at a strong field (strength 30), cause not traced; B16 settled the double-star states with a wave-speed check, not a thermal one, and order file `b16.md` still describes the thermal check | #341 | B16 |
 | Gas cell IDs depend on the rank count, so halo catalogue gas members do too | #321, #323 | A29 |
+| The MHD crash with a growing stellar population is not shown fixed end to end; the stellar evolution path publishes no memory growth; star insertion is quadratic when many stars form in one step | #357, #359 | A24 |
 | The safety reserve is built, but nothing shows 256 MiB covers the unreserved arrays, its "not covered" branch has no test, and not every array above 1% of peak is reserved | #334 | A24 |
 | Very cold gas without dual energy still stops after about 44 steps on two levels; with a magnetic field, a cosmic-ray wave in very cold gas across levels is refused; `stageVelocity` allocates per patch or tile | #307 | D3 |
 | A checkpoint without the source interval count resumes but not bit-identically; resume of radiation emission and seeding is not tested on its own | #303 | Closing lane |
@@ -88,14 +89,13 @@ placement.
 | Mass-flux gravity work stops at step 1 on the RUN 0 cold-gas setting; one rank only; MHD and the shadow reference refused (refusal) | #338 | A12 |
 | Root blocks: a jump on a block face is not flagged; composition-carrying and generated ICs refused (refusal); 16^3 MHD with 8-cell blocks is over the memory limit | #342 | A33 |
 | Joint error control with blocks: a patch refused by a rank ceiling is not replaced; no registered end-to-end test | #346 | A33 |
-| Gas energy differs between 1 and 2 ranks with cooling on in a dense comoving box: 2e-9 after one step and 3.8e-5 after two on current code (1.4e-4 after one step before #337); cause not established | #347 | A35 |
 | Chemistry: in the hardest random states the solver misses a tight reference by up to 2% (older behaviour); the slow steps are faster, not gone | #337 review | A32 |
-| Black hole seeding takes 76 to 86 s per event at 224^3 on 4 ranks (author's figure); RUN 1 needs a faster search or a decided cadence | #340 review | A31 |
+| Black hole seeding still takes 13 s per event at 224^3 on 4 ranks (author's figure); 256^3 does not fit on this machine | #340, #352 | A31 |
 | The `rt_distributed_halo` AGN resume case aborts if run by hand on one rank: one rank writes a single file and the test looks for a set marker (registered on 2 and 4 ranks only) | #340 review | No order |
+| Refined cells are derefined and refined again on alternate regrids (a cell between 1 and 4 times the mass threshold): needs an owner decision before RUN 1; MHD internal energy differs between ranks by up to 3e-7; patch-face cells of the whole run are held on every rank | #355 | A33 |
 | Late collapse, shocks and AGN jets are untested with mass-only refinement | #344 | A33 |
 | On 4 ranks, one-cell root patches with refinement stop mid-run with "directed AMR fine-to-coarse boundary depth exceeds source patch dimension" (a deliberate check with a terse message; 1 and 2 ranks run). RUN 0 and RUN 1 use blocks of 8 or 16 cells | C14, at `f7851bca` | No order |
-| The AGN energy closure check can stop a run on a good injection: a cell's energy change is a difference of two large kinetic energies (cell kinetic energy about 1e6 times the energy released) | C14 | No order |
-| `c6` restart: a 4-rank resumed run sometimes differs from the direct run (black hole seeding and mergers), also without #330; differences are round-off sized (up to 3e-14, 3 of 40 runs under load); cause not found | #330, #345 reviews | A34 |
+| The AGN energy closure check can stop a run on a good injection: a cell's energy change is a difference of two large kinetic energies (cell kinetic energy about 1e6 times the energy released) | C14 | C15 |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
 | `diffuseRkl2` refuses negative energy on entry, so round-off from advection or streaming would stop a run | #278 review, #285 | D3 |
 | A NaN magnetic field and a negative time step are accepted by the cosmic-ray diffusion (older than #278) | #278 review | D3 |
