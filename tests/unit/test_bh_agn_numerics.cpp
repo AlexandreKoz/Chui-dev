@@ -197,6 +197,7 @@ void testKickQuadraticAndMagneticInjection() {
   CHUI_REQUIRE(!p::solveEnergyConsistentAmplitude(0.0, -1.0, 3.0, amp));
   // Kinetic increment of a momentum kick at fixed mass: v.dp + |dp|^2/2m.
   CHUI_REQUIRE(close(p::cellKineticIncrement(2.0, {2.0, 0.0, 0.0}, 0.0, {1.0, 0.0, 0.0}), 1.0 + 0.25, 1.0e-15));
+  CHUI_REQUIRE(close(p::cellKineticIncrement(2.0, {2.0, 0.0, 0.0}, 1.0, {1.0, 0.0, 0.0}), 9.0 / 6.0 - 1.0, 1.0e-15));
   p::MagneticPatchGeometry g;
   g.nx = g.ny = g.nz = 8U;
   g.width = {1.0, 1.0, 1.0};

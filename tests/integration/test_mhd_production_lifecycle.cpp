@@ -911,10 +911,10 @@ void testIntervalIsUnitInvariantAtHighRedshift() {
 // gas lanes, face fluxes and the ledger sidecar) by a fresh bridge is bitwise
 // the run that was not interrupted. Cold supersonic flow, so the selection
 // takes the tracer.
-void testDualEnergyThroughBridge() {
+void testDualEnergyThroughBridge(const std::string& mode) {
   const core::FrozenConfig frozen = core::loadFrozenConfigFromString(
       std::string(k_config) +
-          "dual_energy = entropy_v1\n[mhd_io]\ninitial_field_seed = circular_alfven\n"
+          "dual_energy = " + mode + "\n[mhd_io]\ninitial_field_seed = circular_alfven\n"
           "initial_field_uniform_b_x_comoving = 0.05\ninitial_field_amplitude_comoving = 0.01\n"
           "initial_field_length_comoving = 1.0\n",
       "mhd_dual_lifecycle");
@@ -981,7 +981,8 @@ int main() {
   testMagneticPatchMigrationCommit();
   testCertifiedFaceFluxImportAndFaceFluxOutput();
   testIntervalIsUnitInvariantAtHighRedshift();
-  testDualEnergyThroughBridge();
+  testDualEnergyThroughBridge("entropy_v1");
+  testDualEnergyThroughBridge("entropy_shock_v1");
   return 0;
 #endif
 }

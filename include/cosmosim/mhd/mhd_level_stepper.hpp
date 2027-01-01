@@ -708,6 +708,8 @@ class MhdLevelStepper {
     MhdBoundaryFaceFluxes tile_records{};
     MhdDoubleArray tile_energy_rate;
     std::array<MhdDoubleArray, 3> tile_mass{};
+    // entropy_shock_v1: rho and velocity of one patch's face ghost layers.
+    MhdDoubleArray shock_stencil;
   };
 
   // MHD-21A: one box of a local patch's cells.
@@ -805,10 +807,12 @@ class MhdLevelStepper {
   [[nodiscard]] static std::size_t itemElementCount(const Item& item);
   [[nodiscard]] std::size_t itemValueCount(const Item& item) const;
   // Dual-energy selection on the current gas and face state (no-op when off).
-  void selectDualEnergy(double scale_factor, double ledger_weight);
+  // detect_shocks: after an ideal stage, apply the entropy_shock_v1 sensor.
+  void selectDualEnergy(double scale_factor, double ledger_weight, bool detect_shocks = false);
   // Largest total energy over each cell and its face neighbours, written into
   // `patch.increment.totalEnergy()` (free between stages).
-  void neighbourhoodEnergy(std::size_t patch_index, BatchSlot& slot, double scale_factor);
+  void neighbourhoodEnergy(std::size_t patch_index, BatchSlot& slot, double scale_factor,
+                           bool detect_shocks);
 
   // Batch processing.
   template <class Fn>
@@ -846,6 +850,13 @@ class MhdLevelStepper {
 
   // Transaction.
   void ensureAllocated(const MhdLevelAdvanceOptions& options);
+  // Face ghost layers of one patch in BatchSlot::shock_stencil (one field).
+  struct ShockGhostLayout {
+    std::array<std::array<std::size_t, 2>, 3> offset{};  // [axis][low, high]
+    std::size_t cells = 0U;
+  };
+  [[nodiscard]] static ShockGhostLayout shockGhostLayout(const MhdPatchGeometry& g) noexcept;
+  [[nodiscard]] std::size_t shockStencilCount() const noexcept;
   void snapshotRollback();
   void restoreRollback() noexcept;
   void snapshotStage0(bool gas_all_lanes);
