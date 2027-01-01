@@ -13,6 +13,9 @@
 #include <utility>
 #include <unordered_map>
 #include <exception>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -1546,6 +1549,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     checkpoint.last_element_diffusion = m_last_element_diffusion;
     m_rollback_checkpoint = std::move(checkpoint);
     m_held_agn_events.clear();
+    m_held_agn_history.clear();
   }
 
   void restoreRollbackCheckpoint() override {
@@ -1583,6 +1587,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     m_last_element_diffusion = c.last_element_diffusion;
     m_particle_id_registry.invalidateForRollback();
     m_held_agn_events.clear();  // the rejected trial applied nothing
+    m_held_agn_history.clear();
     // The chemistry promotion bias is re-derived from the restored sidecar
     // before the next fidelity decision (G0.4); nothing to restore here.
   }
@@ -1591,6 +1596,13 @@ class SourceRuntimeImpl final : public SourceRuntime {
   void discardRollbackCheckpoint() noexcept override {
     m_rollback_checkpoint.reset();
     for (core::RuntimeEvent& event : m_held_agn_events) m_held_agn_profiler->recordEvent(std::move(event));
+    try {
+      writeAgnSourceHistory(m_held_agn_history_step, m_held_agn_history);
+    } catch (const std::exception& error) {
+      // The step is already accepted: say so instead of losing the run.
+      std::fprintf(stderr, "[CHUI] AGN source history lost: %s\n", error.what());
+    }
+    m_held_agn_history.clear();
     m_held_agn_events.clear();
   }
 
@@ -2372,7 +2384,99 @@ class SourceRuntimeImpl final : public SourceRuntime {
   // AGN specification 8: the applied ledger and the "resolution inadequate"
   // flag of one evaluation, over all ranks. Collective; ledger values are the
   // injector's (code units, budgets in the proper frame).
+  // AGN specification 8: one row per black hole and evaluation, every rank's
+  // rows in ID order. Collective; the root writes one file per step.
+  [[nodiscard]] std::string gatherAgnSourceHistoryCsv(const physics::AgnInjectionReport& r) {
+    static_assert(std::is_trivially_copyable_v<physics::AgnSourceHistory>);
+    const std::uint64_t count = m_mpi_context.allreduceSumUint64(r.source_history.size());
+    if (count == 0U) return {};
+    // Every rank holds the gathered rows and the root the text of them.
+    constexpr std::size_t k_line_bytes = 768U;
+    core::MemoryReservation lease;
+    std::exception_ptr admission_failure;
+    try {
+      if (m_memory_governor != nullptr) {
+        lease = m_memory_governor->reserve(core::MemoryClass::kScratchArena,
+            count * (sizeof(physics::AgnSourceHistory) + k_line_bytes), "workflow.agn_source_history");
+        lease.commit();
+      }
+    } catch (...) {
+      admission_failure = std::current_exception();
+    }
+    m_mpi_context.rethrowCollectivePreparationFailure(admission_failure, "AGN source history admission");
+    const std::vector<std::uint8_t> gathered = m_mpi_context.allgatherBytesBounded(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(r.source_history.data()),
+        r.source_history.size() * sizeof(physics::AgnSourceHistory)));
+    if (!m_mpi_context.isRoot()) return {};
+    std::vector<physics::AgnSourceHistory> rows(gathered.size() / sizeof(physics::AgnSourceHistory));
+    std::memcpy(rows.data(), gathered.data(), rows.size() * sizeof(physics::AgnSourceHistory));
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.bh_id < b.bh_id; });
+    std::ostringstream out;
+    out << std::setprecision(17)
+        << "bh_id,eddington_rate_ratio,thermal_code,kinetic_budget_code,jet_budget_code,wind_budget_code,"
+           "wind_mass_code,jet_mass_code,radiation_escaped_code,radiation_coupled_code,pending_thermal_code,"
+           "pending_kick_code,pending_jet_code,pending_wind_code,pending_wind_mass_code,recoil_velocity_x,"
+           "recoil_velocity_y,recoil_velocity_z,lobe_imbalance,kernel_radius_proper,support_cells,"
+           "coarsest_cell_width_proper,support_temperature,energy_residual,momentum_residual,"
+           "resolution_inadequate,held,thermal_mode,jet_model,accretion_state,eddington_capped\n";
+    // AGN specification 8 "mode": the configured couplings of the run and the
+    // accretion state of this black hole.
+    const auto& agn = m_full_config.physics.agn;
+    const char* thermal_mode =
+        agn.thermal_mode == core::AgnThermalModeConfig::kContinuous ? "continuous" : "reservoir";
+    const char* jet_model = agn.jet_model == core::AgnJetModelConfig::kMomentumEntrainment ? "momentum_entrainment"
+        : agn.jet_model == core::AgnJetModelConfig::kMassLoadedDisk ? "mass_loaded_disk"
+                                                                     : "spin_blandford_znajek";
+    for (const physics::AgnSourceHistory& h : rows) {
+      out << h.bh_id;
+      for (const double v : {h.eddington_rate_ratio, h.thermal_code, h.kinetic_budget_code, h.jet_budget_code,
+               h.wind_budget_code, h.wind_mass_code, h.jet_mass_code, h.radiation_escaped_code,
+               h.radiation_coupled_code, h.pending_thermal_code, h.pending_kick_code, h.pending_jet_code,
+               h.pending_wind_code, h.pending_wind_mass_code, h.recoil_velocity_x, h.recoil_velocity_y,
+               h.recoil_velocity_z, h.lobe_imbalance, h.kernel_radius_proper, h.support_cells,
+               h.coarsest_cell_width_proper, h.support_temperature, h.energy_residual, h.momentum_residual}) {
+        out << ',' << v;
+      }
+      const char* accretion_state = (h.accretion_flags & physics::kBhFlagSlimState) != 0U ? "slim"
+          : (h.accretion_flags & physics::kBhFlagLowAccretionContinuation) != 0U ? "low_accretion_continuation"
+                                                                                 : "thin";
+      out << ',' << h.resolution_inadequate << ',' << h.held << ',' << thermal_mode << ',' << jet_model << ','
+          << accretion_state << ',' << ((h.accretion_flags & physics::kBhFlagEddingtonCapped) != 0U ? 1 : 0)
+          << '\n';
+    }
+    return out.str();
+  }
+
+  // Runs without outputs have no run directory and write nothing.
+  void writeAgnSourceHistory(std::uint64_t step, const std::string& csv) const {
+    if (csv.empty()) return;
+    const std::filesystem::path run =
+        std::filesystem::path(m_full_config.output.output_directory) / m_full_config.output.run_name;
+    if (!std::filesystem::is_directory(run)) return;
+    std::filesystem::create_directories(run / "diagnostics");
+    std::ostringstream name;
+    name << "agn_source_history_step" << std::setw(8) << std::setfill('0') << step << ".csv";
+    std::ofstream out(run / "diagnostics" / name.str(), std::ios::trunc);
+    out << csv;
+    out.close();
+    if (!out) throw std::runtime_error("cannot write " + name.str());
+  }
+
   void publishAgnFeedbackLedger(core::StepContext& context, const physics::AgnInjectionReport& r) {
+    // A step that can still be rejected must not write its history yet.
+    const std::string history = gatherAgnSourceHistoryCsv(r);
+    if (m_rollback_checkpoint.has_value()) {
+      m_held_agn_history = history;
+      m_held_agn_history_step = context.integrator_state.step_index;
+    } else {
+      std::exception_ptr write_failure;
+      try {
+        writeAgnSourceHistory(context.integrator_state.step_index, history);
+      } catch (...) {
+        write_failure = std::current_exception();
+      }
+      m_mpi_context.rethrowCollectivePreparationFailure(write_failure, "AGN source history write");
+    }
     std::array<double, 13> sums{
         static_cast<double>(r.sources), r.thermal_injected_code, r.kinetic_budget_injected_code,
         r.jet_budget_injected_code, r.wind_budget_injected_code, r.wind_mass_injected_code,
@@ -6068,6 +6172,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
   };
   std::optional<ControllerCheckpoint> m_rollback_checkpoint;
   std::vector<core::RuntimeEvent> m_held_agn_events;
+  std::string m_held_agn_history;
+  std::uint64_t m_held_agn_history_step = 0U;
   core::ProfilerSession* m_held_agn_profiler = nullptr;
   DistributedParticleIdRegistry m_particle_id_registry;
   const parallel::MpiContext& m_mpi_context;

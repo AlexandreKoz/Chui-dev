@@ -23,9 +23,10 @@ inline constexpr std::size_t k_min_subhalo_members = 20;  // bound members, all 
 // Upper bound of the memory one gathered member costs on the assembling rank,
 // from the wire record to the written catalogue.
 inline constexpr std::uint64_t k_catalogue_root_bytes_per_member = 1024;
-// Gas cell IDs carry this bit, so they cannot collide with particle IDs.
-inline constexpr std::uint64_t k_gas_cell_member_bit = std::uint64_t{1} << 63U;
-
+// `id` is the particle ID, or the gas cell ID for gas. Particle IDs use all 64
+// bits (stars and black holes born in a run have the top bit set), and a gas
+// cell may carry the same number as a particle, so a member is named by its ID
+// together with its species.
 struct CatalogueRecord {
   std::uint64_t id = 0;
   std::uint32_t species = 0;  // SubfindSpecies
