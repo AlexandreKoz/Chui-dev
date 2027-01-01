@@ -85,7 +85,11 @@ placement.
 | `mhd_level_stepper_dual_nonideal_mpi_1_rank` and `_2_rank` pass directly but hit the 300 s limit under ctest on some runs | #295, #301 | No order; lead |
 | Grey cosmic rays: `-P div u` beyond the ideal stage, diffusion, streaming, injection, losses, `SimulationState`, restart number 29, output and deck reach; runs still refused | #278, #295, #301 | D3 |
 | 16^3 on 4 ranks with `entropy_v1` is still refused (521 B per cell, limit 512), and so are 8-cell root blocks on several ranks (refusal) | #331 | B15 |
-| `c6` restart: a 4-rank resumed run sometimes differs from the direct run (black hole seeding and mergers), also without #330; cause not investigated | #330 review | No order |
+| Mass-flux gravity work stops at step 1 on the RUN 0 cold-gas setting; one rank only; MHD and the shadow reference refused (refusal) | #338 | A12 |
+| Root blocks: a jump on a block face is not flagged; composition-carrying and generated ICs refused (refusal); 16^3 MHD with 8-cell blocks is over the memory limit | #342 | A33 |
+| Joint error control with blocks: a patch refused by a rank ceiling is not replaced; no registered end-to-end test | #346 | A33 |
+| Gas energy differs by about 1.5e-4 between 1 and 2 ranks after one step with cooling on in a dense comoving box; cause not established | #347 | No order |
+| `c6` restart: a 4-rank resumed run sometimes differs from the direct run (black hole seeding and mergers), also without #330; differences are round-off sized (up to 3e-14, 3 of 40 runs under load); cause not found | #330, #345 reviews | No order |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
 | `diffuseRkl2` refuses negative energy on entry, so round-off from advection or streaming would stop a run | #278 review, #285 | D3 |
 | A NaN magnetic field and a negative time step are accepted by the cosmic-ray diffusion (older than #278) | #278 review | D3 |
