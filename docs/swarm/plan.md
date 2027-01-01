@@ -94,8 +94,7 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
   Overlapping changes are serialized.
 - `A33` (fixed-size root grid blocks) starts first among the RUN 0 orders; `A29` and the A12 gravity work wait for
   it. `A31` and `A32` start when their files are free. A tracer order for black hole jets (`C14`) was prepared, and
-  the owner started it later the same day ("happy i am go"), accepting the six choices in `orders/c14.md`. The cutoff for
-  its volume and radius is still open.
+  the owner started it later the same day ("happy i am go"), accepting the six choices in `orders/c14.md`.
 - RUN 0 and RUN 1 refine by cell mass only, with refinement at density and pressure jumps switched off (owner,
   31 December). The limits the owner was told: shocks, and RUN 1's jets, are refined only where enough mass collects,
   and late collapse has not been tested. The RUN 1 deck still has the jump rule on. Refinement stays non-local until
@@ -103,7 +102,13 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
 - `A33` uses root blocks of 16 cells a side with MHD and 8 otherwise (owner, 31 December).
 - `A32` may reuse the solver's derivatives, although results then differ by about 1e-9 (`orders/a32.md`).
 - `B16` builds a wave-speed check instead of the double-star thermal check (owner, 31 December; `orders/b16.md`).
-- `C14` counts gas pushed by a momentum jet as jet material (owner, 31 December; `orders/c14.md`).
+- `C14` counts gas pushed by a momentum jet as jet material (owner, 31 December; `orders/c14.md`). Tracer volume and
+  radius count gas with at least 1% jet material, and the history splits the shared tracer by nearest black hole (owner,
+  1 January).
+- The mass-flux gravity work of PR 338 stays switched off for RUN 0, which uses the old method (owner, 1 January). In
+  the test box the energy error is about 10 times larger than it could be.
+- `B14` keeps designing the `entropy_v1` rule rather than accept a worse cold flow result: the test limit stays at 10%
+  (owner, 1 January).
 - Synchronized AMR counts as AMR for RUN 1, provided its acceptance gates pass. `B8` no longer blocks RUN 1;
   subcycling stays mandatory in the long term.
 - `mhd.dual_energy=entropy_v1` is conditionally approved for engineering and qualification runs. Scientific use in
