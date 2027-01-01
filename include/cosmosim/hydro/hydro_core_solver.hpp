@@ -405,6 +405,17 @@ class HydroFaceMassFluxSink {
   }
   virtual void recordFaceMassTransfer(std::size_t face_index, std::size_t owner_cell,
                                       std::size_t neighbor_cell, double mass_transfer_code) = 0;
+  // AMR reflux changes the mass that crossed one face of a coarse cell by
+  // extra_mass_out_code (positive leaves the cell). cell_row is a
+  // SimulationState row.
+  virtual void recordRefluxMassTransfer(std::size_t cell_row, std::size_t axis, bool upper_face,
+                                        double extra_mass_out_code, double cell_width_comoving) {
+    (void)cell_row;
+    (void)axis;
+    (void)upper_face;
+    (void)extra_mass_out_code;
+    (void)cell_width_comoving;
+  }
 };
 
 // Closure record of one imported ghost cell, formed by the AMR ghost filler

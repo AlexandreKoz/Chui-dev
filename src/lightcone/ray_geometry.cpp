@@ -492,6 +492,11 @@ std::vector<RaySegment> LeafGeometry::traceStraightRay(const std::array<double, 
 std::vector<RaySegment> mergeRankSegments(std::vector<std::vector<RaySegment>> per_rank) {
   std::vector<RaySegment> merged;
   for (auto& list : per_rank) merged.insert(merged.end(), list.begin(), list.end());
+  orderRaySegments(merged);
+  return merged;
+}
+
+void orderRaySegments(std::vector<RaySegment>& merged) {
   std::sort(merged.begin(), merged.end(), [](const RaySegment& a, const RaySegment& b) {
     if (a.s_begin != b.s_begin) return a.s_begin < b.s_begin;
     if (a.patch_id != b.patch_id) return a.patch_id < b.patch_id;
@@ -503,7 +508,6 @@ std::vector<RaySegment> mergeRankSegments(std::vector<std::vector<RaySegment>> p
       throw std::runtime_error("ray segments from different ranks overlap (two owners of one path interval)");
     }
   }
-  return merged;
 }
 
 void requireContiguousSegments(std::span<const RaySegment> merged, double length) {

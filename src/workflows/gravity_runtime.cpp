@@ -45,6 +45,7 @@
 #include "workflows/internal/gas_cell_ownership.hpp"
 #include "workflows/internal/gas_cell_softening.hpp"
 #include "workflows/internal/cartesian_gas_cell_layout.hpp"
+#include "workflows/internal/gas_gravity_work.hpp"
 #include "workflows/internal/gravity_force_endpoint.hpp"
 
 #if COSMOSIM_ENABLE_HDF5
@@ -3424,7 +3425,26 @@ class GravityRuntimeImpl final : public GravityRuntime {
                                        sourceKickFactorForStage(context));
       return;
     }
+    internal::GasGravityWorkLedger* ledger = m_services.gas_gravity_work;
+    const bool record = ledger != nullptr && context.stage == core::IntegrationStage::kGravityKickPre;
+    double drag_only_speed_squared = 0.0;
+    if (record) {
+      for (const double v : {context.state.gas_cells.velocity_x_peculiar.at(cell_index),
+                             context.state.gas_cells.velocity_y_peculiar.at(cell_index),
+                             context.state.gas_cells.velocity_z_peculiar.at(cell_index)}) {
+        drag_only_speed_squared += hubble_drag * v * hubble_drag * v;
+      }
+    }
     applyGasCellKdkKick(context.state, cell_index, ax, ay, az, kick_factor, hubble_drag);
+    if (record) {
+      const double vx = context.state.gas_cells.velocity_x_peculiar[cell_index];
+      const double vy = context.state.gas_cells.velocity_y_peculiar[cell_index];
+      const double vz = context.state.gas_cells.velocity_z_peculiar[cell_index];
+      ledger->recordOpeningKick(
+          cell_index, {ax, ay, az},
+          0.5 * context.state.cells.mass_code[cell_index] *
+              (vx * vx + vy * vy + vz * vz - drag_only_speed_squared));
+    }
   }
 
   // The closing kick is the last gas mutation of a step, before analysis, output
@@ -3437,7 +3457,17 @@ class GravityRuntimeImpl final : public GravityRuntime {
     }
   }
 
+  // Mass-flux gravity work: the opening half kick records what it did to each
+  // gas cell; the hydro stage turns it into the internal-energy correction.
+  void openGasGravityWork(core::StepContext& context) {
+    if (m_services.gas_gravity_work != nullptr &&
+        context.stage == core::IntegrationStage::kGravityKickPre) {
+      m_services.gas_gravity_work->open(context.state.cells.size(), m_services.memory_governor, this);
+    }
+  }
+
   void applyActiveKickFromFreshForce(core::StepContext& context) {
+    openGasGravityWork(context);
     const double kick_factor = kickFactorForStage(context);
     const double hubble_drag = hubbleDragFactorForStage(context);
     for (const std::uint32_t particle_index :
@@ -3525,6 +3555,7 @@ class GravityRuntimeImpl final : public GravityRuntime {
   }
 
   void applyCachedKick(core::StepContext& context) {
+    openGasGravityWork(context);
     if (!m_force_cache_valid) {
       throw std::runtime_error("gravity kick requested before a coherent force-refresh boundary");
     }
