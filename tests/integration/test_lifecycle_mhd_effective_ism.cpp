@@ -5,10 +5,13 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <string>
 #include <vector>
 
 #include <hdf5.h>
+#include <mpi.h>
 
 #include "../support/lifecycle_gas_ic.hpp"
 #include "../support/lifecycle_harness.hpp"
@@ -80,6 +83,38 @@ void writeIc(const std::filesystem::path& directory) {
   CHUI_REQUIRE(H5Fclose(file) >= 0);
 }
 
+// The energy the relaxation added, summed over the ranks, is the same on every
+// rank count. The one rank run writes it and the others compare.
+void requireSameLedger(const lc::StageView& view, const std::filesystem::path& work) {
+  if (view.label != "direct") return;
+  std::array<double, 2> totals{};  // cumulative energy added and cells adjusted
+  const auto* block = view.checkpoint.state.sidecars.find("effective_multiphase_ism");
+  if (block != nullptr) {
+    const std::string text(reinterpret_cast<const char*>(block->payload.data()), block->payload.size());
+    const auto read = [&](const std::string& key) {
+      const auto at = text.find("\n" + key + "=");
+      CHUI_REQUIRE(at != std::string::npos);
+      return std::stod(text.substr(at + key.size() + 2U));
+    };
+    totals = {read("cumulative.energy_added_code"), read("cumulative.adjusted_cell_count")};
+  }
+  CHUI_REQUIRE(MPI_Allreduce(MPI_IN_PLACE, totals.data(), 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD) == MPI_SUCCESS);
+  CHUI_REQUIRE(totals[0] > 0.0 && totals[1] > 0.0);
+  if (view.rank != 0) return;
+  const std::filesystem::path path = work / "ism_ledger_totals.txt";
+  if (view.world_size == 1) {
+    std::ofstream(path) << std::setprecision(17) << totals[0] << ' ' << totals[1] << '\n';
+  } else {
+    std::ifstream stored(path);
+    CHUI_REQUIRE(stored.good());
+    std::array<double, 2> expected{};
+    stored >> expected[0] >> expected[1];
+    // The sidecar prints six digits.
+    CHUI_REQUIRE(std::abs(totals[0] - expected[0]) <= 2.0e-5 * expected[0]);
+    CHUI_REQUIRE(totals[1] == expected[1]);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -129,12 +164,48 @@ int main(int argc, char** argv) {
       {"dataset:PartType0/MagneticField", "derived from the face fluxes"},
       {"dataset:PartType0/MagneticPressure", "derived from the face fluxes"},
   };
+  // Across rank counts, as in the gas case with fixed root blocks.
+  test_case.ranks.fallback = {.relative = 1.0e-11,
+                              .reason = "rank counts change the order of reductions and FFT sums"};
+  const std::string placement = "which rank holds an item depends on the rank count";
+  test_case.rank_omits = {
+      {"cell.identity_local_row", "a row number is local to its rank"},
+      {"cell.patch_index", "a patch row number is local to its rank"},
+      {"patch.first_cell", "a row number is local to its rank"},
+      {"patch.owning_rank", placement},
+      {"gas_mirror.owning_rank", placement},
+      {"particle.owning_rank", placement},
+      {"gravity_state.owning_rank_by_item", placement},
+      {"gravity_state.slab_begin", "the PM slabs divide the grid among the ranks"},
+      {"gravity_state.slab_end", "the PM slabs divide the grid among the ranks"},
+      {"gravity_state.world_size", "it is the rank count"},
+      {"metadata.config_hash*", "the deck states mpi_ranks_expected, so its hash differs"},
+      {"sidecar.effective_multiphase_ism", "each rank keeps its own energy ledger; the check compares the sum"},
+      {"sidecar.effective_multiphase_ism.schema_version", "one entry per rank that holds a ledger"},
+      {"sidecar.star_formation", "each rank keeps its own counters; the stars are compared as particle.*"},
+      {"sidecar.star_formation.schema_version", "one entry per rank that holds counters"},
+  };
+  // Quantities that cancel to nearly zero. Measured between 1, 2 and 4 ranks:
+  // 5e-14 on the transverse face fluxes (up to 1.1; the imposed flux is about
+  // 400), 2.7e-11 on a cell force (up to 4e4), 1e-18 on the divergence.
+  for (const char* flux : {"face.flux_x", "face.flux_y"}) {
+    test_case.ranks.fields[flux] = {.relative = 1.0e-11, .absolute = 1.0e-12,
+                                    .reason = "round-off of fluxes that are zero in the initial field"};
+  }
+  for (const char* axis : {"force.cell_x", "force.cell_y", "force.cell_z"}) {
+    test_case.ranks.fields[axis] = {.relative = 1.0e-11, .absolute = 1.0e-10,
+                                    .reason = "round-off of cell forces that nearly cancel"};
+  }
+  test_case.ranks.fields["magnetic.divergence_max_normalized"] = {
+      .absolute = 1.0e-15, .reason = "itself a round-off residual"};
   test_case.refusals.push_back({.name = "memory_budget",
                                 .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"},
                                               {"parallel", "process_memory_safety_reserve_bytes", "0"}},
                                 .message = "memory reservation rejected"});
   double initial_mass = 0.0;
+  const std::filesystem::path work = argv[1];
   test_case.check = [&](const lc::StageView& view) {
+    requireSameLedger(view, work);
     double mass = 0.0;
     for (const auto& [key, value] : view.global) {
       // Gas cells and the stars born from them; there is no other particle.
