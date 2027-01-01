@@ -9,8 +9,10 @@
 #include <cstddef>
 #include <cstdio>
 #include <memory>
+#include <numbers>
 
 #include "../../support/test_require.hpp"
+#include "mhd_test_fixtures.hpp"
 #include "cosmosim/core/config.hpp"
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/mhd/mhd_eos.hpp"
@@ -164,6 +166,70 @@ void testFluxesAndFastSpeed(const physics::EffectiveIsmThermodynamicClosure& clo
   CHUI_REQUIRE(near(bounds.speed_right, v[0] + fast, 1.0e-12));
 }
 
+// A right-moving fast wave across B in a magnetically dominated gas, advanced
+// half a period by the level stepper. It moves at sqrt(dP/drho + B^2/rho), and
+// the dual-energy entropy lane does its work with P_eff (owner, 1 January 2027):
+// dp_thermal = (p + (gamma - 1) P_eff) drho / rho, not gamma p drho / rho.
+void testFastWave(const physics::EffectiveIsmThermodynamicClosure& closure) {
+  const auto& table = closure.table();
+  const double rho0 = 30.0 * table.thresholdDensityPhysCode();
+  const auto entry = table.lookup(rho0).entry;
+  const double p0 = 0.5 * (k_gamma - 1.0) * rho0 * entry.specific_internal_energy_eff_code;
+  const double force0 = 2.0 * p0;
+  const double c2 = entry.signal_speed_squared_code;
+  const double b0 = std::sqrt(4.0e3 * rho0 * c2);  // thermal energy under 0.1 percent of E
+  const double speed = std::sqrt(c2 + b0 * b0 / rho0);
+  constexpr double epsilon = 1.0e-4;
+  constexpr std::int64_t n = 64;
+  const double dx = 1.0 / n;
+  const double k = 2.0 * std::numbers::pi;
+  const auto profile = [&](std::array<double, 3> x) {
+    const double d = epsilon * std::sin(k * x[0]);
+    test::GasPrimitive w{};
+    w.rho = rho0 * (1.0 + d);
+    w.velocity = {speed * d, 0.0, 0.0};
+    w.pressure = p0 + (p0 + (k_gamma - 1.0) * force0) * d;
+    return w;
+  };
+  test::TestLevel level({n, 8, 8}, {n, 8, 8}, {dx, dx, dx}, test::periodicDomain());
+  // B_y = b0 (1 + d(x)): A_z = -b0 * integral(d).
+  const MhdEdgePotential potential = [&](MhdAxis axis, std::array<double, 3> start, double length) {
+    return axis == MhdAxis::kZ ? b0 * epsilon * std::cos(k * start[0]) / k * length : 0.0;
+  };
+  level.initialize(profile, {0.0, b0, 0.0}, potential, 1.0, k_gamma);
+  level.enableEntropy(profile, k_gamma);
+  MhdNumericsPolicy policy{};
+  policy.gamma_adiabatic = k_gamma;
+  policy.thermodynamic_closure = &closure;
+  MhdLevelStepperConfig config{};
+  config.dual_energy = MhdDualEnergyThresholds{};
+  MhdLevelStepper stepper = level.makeStepper(policy, config);
+  const double duration = 0.5 / speed;
+  const int steps = static_cast<int>(std::ceil(duration / (0.2 * dx / speed)));
+  const double dt = duration / steps;
+  std::uint64_t entropy_selections = 0U;
+  for (int step = 0; step < steps; ++step) {
+    const MhdLevelAdvanceResult result = stepper.advance(test::isolatedInterval(step * dt, dt), {});
+    CHUI_REQUIRE(result.accepted);
+    entropy_selections += result.dual_energy.entropy_cells;
+  }
+  CHUI_REQUIRE(entropy_selections > 0U);
+  double density_error = 0.0;
+  double entropy_error = 0.0;
+  for (std::int64_t i = 0; i < n; ++i) {
+    const double d = -epsilon * std::sin(k * (static_cast<double>(i) + 0.5) * dx);
+    const double rho = level.cellValue(0U, {i, 3, 3});
+    const double thermal = level.cellValue(6U, {i, 3, 3}) * std::pow(rho, k_gamma - 1.0);
+    const double expected = p0 + (p0 + (k_gamma - 1.0) * force0) * d;
+    density_error = std::max(density_error, std::abs(rho / rho0 - 1.0 - d) / epsilon);
+    entropy_error = std::max(entropy_error, std::abs(thermal - expected) / (p0 * epsilon));
+  }
+  std::printf("fast wave: density %.3g, entropy-lane pressure %.3g (of the amplitude)\n",
+              density_error, entropy_error);
+  CHUI_REQUIRE(density_error < 0.05);
+  CHUI_REQUIRE(entropy_error < 0.1);
+}
+
 }  // namespace
 
 int main() {
@@ -172,6 +238,7 @@ int main() {
   testMagneticEnergyRecovery(closure);
   testBranches(closure);
   testFluxesAndFastSpeed(closure);
+  testFastWave(closure);
   std::puts("unit_mhd_effective_eos: pass");
   return 0;
 }
