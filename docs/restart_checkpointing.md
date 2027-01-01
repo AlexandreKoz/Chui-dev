@@ -134,7 +134,10 @@ measured rebalance commits an actual particle-ownership change, is persisted in
 `/distributed_gravity/state` and provenance, and is restored before TreePM use.
 The dense-row acceleration cache is invalidated immediately on such a commit,
 so a checkpoint written after migration honestly stores `cache.valid=false`
-rather than stale row-indexed force history.
+rather than stale row-indexed force history. The global-step (rung-zero) loop
+then evaluates the force again before it chooses the next timestep, both in the
+run that continues and in a run resumed from that checkpoint, so the two apply
+the same gravity limit.
 
 `provenance_v6` introduced the normalized tree-opening criterion, theta,
 relative-force tolerance, and relative-acceleration floor. Current writers emit
