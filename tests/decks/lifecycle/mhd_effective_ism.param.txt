@@ -1,6 +1,7 @@
 # Lifecycle deck of order B13: ideal MHD with the effective multiphase ISM, on
-# AMR. A periodic-free isolated gas box of star-forming density (n_H about
-# 1 cm^-3, above the effective threshold). ICs are an HDF5 file the test writes.
+# AMR. A walled isolated box (mass stays in) of dense star-forming gas (n_H about
+# 70 cm^-3, Jeans length under the resolution, so the cells are tagged
+# effective). ICs are an HDF5 file the test writes.
 schema_version = 1
 
 [units]
@@ -25,7 +26,7 @@ ic_bridge_mass_scale_factor_exponent = 0
 ic_bridge_velocity_hubble_exponent = 0
 ic_bridge_velocity_scale_factor_exponent = 0
 zoom_high_res_region = false
-hydro_boundary = open
+hydro_boundary = reflective
 gravity_boundary = isolated_monopole
 
 [cosmology]
@@ -38,16 +39,19 @@ max_global_steps = 4
 hierarchical_max_rung = 0
 global_step_max_retries = 1
 treepm_pm_grid = 16
+# A short tree cutoff keeps the run short; force accuracy is not what this tests.
+treepm_asmth_cells = 0.5
+treepm_rcut_cells = 1.5
 treepm_enable_window_deconvolution = false
 treepm_update_cadence_steps = 1
 treepm_allow_diagnostic_naive_dft = true
-gravity_softening = 0.01 kpc
+gravity_softening = 0.005 kpc
 amr_regrid_mode = automatic
 amr_regrid_interval_steps = 2
 amr_max_level = 1
 amr_refine_jeans_cells = 0
-# Between the lightest and the heaviest root cell: the dense half refines.
-amr_refine_cell_mass_code = 8200.0
+# Below every root cell mass: the whole grid refines.
+amr_refine_cell_mass_code = 500000.0
 amr_derefine_hysteresis = 0.01
 
 [physics]
@@ -57,8 +61,16 @@ thermochemistry_allow_unqualified_rates = true
 uv_background_model = none
 metal_species_mode = core_elements
 enable_star_formation = true
+# Without these every cell spawns nine tiny stars every step (default 0.1 Msun).
+sf_stochastic_spawning = true
+sf_target_star_particle_mass_code = 2.0e4
+sf_min_star_particle_mass_code = 2.0e4
 star_formation_model = effective_multiphase_tng_like
 ism_regime_model = effective_or_resolved
+# The run is a few ten thousand years on a coarse grid: allow the switch at once
+# and require many cells per Jeans length, so the dense gas is tagged effective.
+ism_regime_min_dwell_years = 0
+ism_jeans_resolution_cells = 64
 enable_stellar_evolution = false
 enable_feedback = false
 enable_black_hole_agn = false
@@ -89,5 +101,6 @@ reconstruction = ppm
 active_batch_target_patches = 1
 
 [mhd_io]
+output_face_flux = true
 initial_field_seed = uniform
-initial_field_uniform_b_x_comoving = 1.0
+initial_field_uniform_b_z_comoving = 1.0e5

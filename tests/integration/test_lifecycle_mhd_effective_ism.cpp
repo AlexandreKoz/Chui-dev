@@ -35,7 +35,7 @@ void writeIc(const std::filesystem::path& directory) {
     for (std::uint32_t j = 0; j < n; ++j) {
       for (std::uint32_t i = 0; i < n; ++i) {
         const double x = (i + 0.5) * dx;
-        const double rho = 3.0e7 * (1.0 + 0.25 * x / box);
+        const double rho = 3.0e9 * (1.0 + 0.25 * x / box);
         position.insert(position.end(), {x, (j + 0.5) * dx, (k + 0.5) * dx});
         velocity.insert(velocity.end(), {x < 0.5 * box ? 1.0 : -1.0, 0.0, 0.0});
         mass.push_back(rho * dx * dx * dx);
@@ -89,6 +89,44 @@ int main(int argc, char** argv) {
   test_case.steps = 4;
   test_case.restart_step = 2;
   test_case.retry_step = 1;  // the step that regrids
+  // As in the gas case: a very short step leaves only the refinement between the
+  // two runs, and the same round-off allowances apply.
+  test_case.regrid_dt_time_code = 1.0e-24;
+  test_case.regrid.fallback = {.relative = 1.0e-12, .reason = "round-off of the AMR transfer sums"};
+  for (const char* axis : {"conserved.momentum_x", "conserved.momentum_y", "conserved.momentum_z"}) {
+    test_case.regrid.fields[axis] = {.relative = 1.0e-12, .absolute = 1.0e-6,
+                                     .reason = "round-off; y and z momentum are zero in the initial gas"};
+  }
+  // What the science snapshot and its reader do not carry, as in the gas case,
+  // and the magnetic rows that only a checkpoint holds.
+  const std::string no_patches = "the snapshot stores no AMR patch table; OwningPatchIDs is compared as a dataset";
+  const std::string derived = "a derived diagnostic the reader does not load";
+  const std::string restart_only = "restart state the science snapshot does not carry";
+  test_case.readback_omits = {
+      {"patch.*", no_patches},
+      {"cell.level", no_patches},
+      {"cell.patch_index", no_patches},
+      {"gas_mirror.*",
+       "gas is written from the cells and compared as cell.*; the particle rows that mirror it are not written"},
+      {"cell.identity_local_row", "the merged snapshot numbers cell rows over all ranks"},
+      {"particle.owning_rank", "the merged snapshot reader puts every particle on rank 0"},
+      {"particle.sfc_key*", "the snapshot does not store the space filling curve key"},
+      {"particle.last_drift_time", "the snapshot does not store drift epochs"},
+      {"species.count_1", "the reader counts one gas particle for every cell"},
+      {"metadata.config_hash*", "the reader keeps the configuration hash in its provenance, not in the state"},
+      {"metadata.step_index", "the reader does not restore the step index into the state"},
+      {"face_patch.*", restart_only},
+      {"magnetic.*", restart_only},
+      {"sidecar.*", restart_only},
+      {"dataset:PartType0/CHUI_MeanMolecularWeight", "mu is derived and a checkpoint does not store it"},
+      {"dataset:PartType0/StarFormationRate", derived},
+      {"dataset:PartType0/ColdCloudMassFraction", derived},
+      {"dataset:PartType0/EffectivePressure", derived},
+      {"dataset:PartType0/EffectiveInternalEnergy", derived},
+      {"dataset:PartType0/IsOnEffectiveEos", derived},
+      {"dataset:PartType0/MagneticField", "derived from the face fluxes"},
+      {"dataset:PartType0/MagneticPressure", "derived from the face fluxes"},
+  };
   test_case.refusals.push_back({.name = "memory_budget",
                                 .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"},
                                               {"parallel", "process_memory_safety_reserve_bytes", "0"}},
@@ -97,7 +135,8 @@ int main(int argc, char** argv) {
   test_case.check = [&](const lc::StageView& view) {
     double mass = 0.0;
     for (const auto& [key, value] : view.global) {
-      if (key.first == "cell.mass") mass += value;
+      // Gas cells and the stars born from them; there is no other particle.
+      if (key.first == "cell.mass" || key.first == "particle.mass") mass += value;
     }
     if (view.label == "direct") initial_mass = mass;
     CHUI_REQUIRE(std::abs(mass - initial_mass) <= 1.0e-6 * initial_mass);
