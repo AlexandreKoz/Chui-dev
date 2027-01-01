@@ -72,18 +72,20 @@ placement.
 | `report.budgets`, the friction sample arrays of the kick and sample stages, and the velocity and mass overlays are not reserved | #289 review | Closing lane |
 | Patch load and store, `packPrimitive` and prolongation drop `cr_gamma_pressure_comoving`, so filling it is not enough | #285 review | D3 |
 | The adaptive chemistry lifecycle runs only in `isolated_galaxy` mode and never derefines | #296 review | No order (A25 is merged) |
-| AGN per-source history (specification 8) is not written | #294, #310 | Closing lane |
+| The AGN history has no tracer distribution: the code has no injected-material tracer (owner: write the history without it for now) | #330 | C14 |
 | Gas kicks after refinement are reduced, not removed: the softening is capped at 0.20 r_s; the registered test has one level, no particles, one rank | #325 | A12 |
 | The 1% own-memory threshold for `MHD-C20-02` was judged from how arrays scale, not measured | #322 review | A24 |
 | Halo catalogue: a run resumed into another directory has no links; 1024 bytes per gathered member is an estimate; fast one-sided unbound material can strip real members | #323 | P-04 |
-| A few faces with positive middle total pressure give inadmissible updates; double-star states have no thermal-energy check (specification 6.2; the #339 review says #341, not merged yet, shows it can never trigger) | #329 review | B12 |
+| One bad first-order update remains at a strong field (strength 30), cause not traced; B16 settled the double-star states with a wave-speed check, not a thermal one, and order file `b16.md` still describes the thermal check | #341 | B16 |
 | Gas cell IDs depend on the rank count, so halo catalogue gas members do too | #321, #323 | A29 |
-| The safety reserve for arrays under 1% of peak memory is not built (owner, 31 December) | owner decision | A24 |
+| The safety reserve is built, but nothing shows 256 MiB covers the unreserved arrays, its "not covered" branch has no test, and not every array above 1% of peak is reserved | #334 | A24 |
 | Very cold gas without dual energy still stops after about 44 steps on two levels; with a magnetic field, a cosmic-ray wave in very cold gas across levels is refused; `stageVelocity` allocates per patch or tile | #307 | D3 |
 | A checkpoint without the source interval count resumes but not bit-identically; resume of radiation emission and seeding is not tested on its own | #303 | Closing lane |
 | Readback of star, black hole, tracer and magnetic payloads not measured; the zoom correction solve not covered; retained tree nodes beyond the model shrink the phase reservation of later solves; tree ordering scratch not re-measured; no test fails if the tree node release is removed | #304, #313 | A24 |
 | `mhd_level_stepper_dual_nonideal_mpi_1_rank` and `_2_rank` pass directly but hit the 300 s limit under ctest on some runs | #295, #301 | No order; lead |
 | Grey cosmic rays: `-P div u` beyond the ideal stage, diffusion, streaming, injection, losses, `SimulationState`, restart number 29, output and deck reach; runs still refused | #278, #295, #301 | D3 |
+| 16^3 on 4 ranks with `entropy_v1` is still refused (521 B per cell, limit 512), and so are 8-cell root blocks on several ranks (refusal) | #331 | B15 |
+| `c6` restart: a 4-rank resumed run sometimes differs from the direct run (black hole seeding and mergers), also without #330; cause not investigated | #330 review | No order |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
 | `diffuseRkl2` refuses negative energy on entry, so round-off from advection or streaming would stop a run | #278 review, #285 | D3 |
 | A NaN magnetic field and a negative time step are accepted by the cosmic-ray diffusion (older than #278) | #278 review | D3 |
