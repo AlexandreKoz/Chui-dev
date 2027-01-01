@@ -1052,7 +1052,7 @@ Dual energy (`[mhd]`, `docs/architecture/chui_mhd_dual_energy_contract_v01.md`):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `dual_energy` | `off` | `off` or `entropy_v1`. `entropy_v1` advects `rho s` and takes the thermal energy from it where `E - K - M` is unreliable; it adds one lane per cell to the MHD memory plan |
+| `dual_energy` | `off` | `off`, `entropy_v1` or `entropy_shock_v1`. `entropy_v1` advects `rho s` and takes the thermal energy from it where `E - K - M` is unreliable; it adds one lane per cell to the MHD memory plan. `entropy_shock_v1` also keeps the heat of sensed shocks (contract section 8): it needs `reconstruction=ppm`, is sensitive to round-off in fast cold flow and is not qualified for science runs |
 | `dual_energy_eta` | `1.0e-3` | Use `E - K - M` only if it is at least this fraction of the cell total energy; `(0, 1)` |
 | `dual_energy_neighbor_eta` | `1.0e-3` | ... and at least this fraction of the largest total energy of the cell and its face neighbours; `[0, 1)`, `0` disables the neighbour test |
 

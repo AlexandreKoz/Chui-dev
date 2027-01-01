@@ -1491,7 +1491,7 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS} thin-slabs)
       set_tests_properties(integration_mhd_level_stepper_thin_slabs_mpi_${cosmosim_mhd_mpi_ranks}_rank
         PROPERTIES LABELS "mhd;mpi;integration")
-      foreach(cosmosim_mhd_dual_case IN ITEMS ideal nonideal)
+      foreach(cosmosim_mhd_dual_case IN ITEMS ideal nonideal shock)
         add_test(
           NAME integration_mhd_level_stepper_dual_${cosmosim_mhd_dual_case}_mpi_${cosmosim_mhd_mpi_ranks}_rank
           COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_mhd_mpi_ranks} ${MPIEXEC_PREFLAGS}
@@ -1856,6 +1856,12 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_mhd_dual_energy PRIVATE cosmosim_mhd cosmosim_hydro)
   add_test(NAME unit_mhd_dual_energy COMMAND test_unit_mhd_dual_energy)
   set_tests_properties(unit_mhd_dual_energy PROPERTIES LABELS "mhd;unit")
+  add_test(NAME unit_mhd_dual_energy_shock COMMAND test_unit_mhd_dual_energy shock)
+  set_tests_properties(unit_mhd_dual_energy_shock PROPERTIES LABELS "mhd;unit")
+  add_test(NAME unit_mhd_dual_energy_shock_heat COMMAND test_unit_mhd_dual_energy shock-heat)
+  add_test(NAME unit_mhd_dual_energy_shock_loss COMMAND test_unit_mhd_dual_energy shock-heat-off)
+  set_tests_properties(unit_mhd_dual_energy_shock_heat unit_mhd_dual_energy_shock_loss
+    PROPERTIES LABELS "mhd;unit")
 
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
   target_link_libraries(test_unit_mhd_uct_face_consistency PRIVATE cosmosim_mhd)

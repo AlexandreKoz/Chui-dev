@@ -163,10 +163,13 @@ struct MhdBoundaryFaceFluxes {
   [[nodiscard]] std::uint64_t ownedCapacityBytes() const noexcept;
 };
 
-// Dual-energy contract v01 (mhd.dual_energy = entropy_v1): thresholds.
+// Dual-energy contract v01 (mhd.dual_energy = entropy_v1 or entropy_shock_v1).
 struct MhdDualEnergyThresholds {
   double eta = 1.0e-3;   // local: U_E >= eta E
   double eta2 = 1.0e-3;  // neighbourhood: U_E >= eta2 max(E over cell and face neighbours)
+  // entropy_shock_v1: cells the shock sensor flags keep U_E when it exceeds the
+  // entropy value (contract section 8). Needs PPM (three ghost layers).
+  bool shock_sensor = false;
 };
 
 // Every energy change the selection makes, in energy (density times volume),

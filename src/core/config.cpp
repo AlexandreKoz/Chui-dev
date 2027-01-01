@@ -795,8 +795,9 @@ parseInitialConditionMissingFieldPolicy(
   const std::string lower = toLower(value);
   if (lower == "off") return MhdDualEnergyConfigMode::kOff;
   if (lower == "entropy_v1") return MhdDualEnergyConfigMode::kEntropyV1;
+  if (lower == "entropy_shock_v1") return MhdDualEnergyConfigMode::kEntropyShockV1;
   throw ConfigError("key 'mhd.dual_energy': invalid value '" + value +
-                    "' (expected off or entropy_v1)");
+                    "' (expected off, entropy_v1 or entropy_shock_v1)");
 }
 
 [[nodiscard]] MhdPrecisionConfigMode parseMhdPrecisionConfigMode(const std::string& value) {
@@ -2544,6 +2545,12 @@ void validateMhdConfig(const MhdConfig& mhd) {
           "mhd.dual_energy=off; remove them or set mhd.dual_energy=entropy_v1");
     }
   } else {
+    if (mhd.dual_energy == MhdDualEnergyConfigMode::kEntropyShockV1 &&
+        mhd.reconstruction != MhdReconstructionConfigMode::kPpm) {
+      throw ConfigError(
+          "mhd.dual_energy=entropy_shock_v1 requires mhd.reconstruction=ppm: the shock sensor "
+          "reads three cells beyond each patch face");
+    }
     if (!std::isfinite(mhd.dual_energy_eta) || !(mhd.dual_energy_eta > 0.0) ||
         !(mhd.dual_energy_eta < 1.0)) {
       throw ConfigError("mhd.dual_energy_eta must be finite and in (0, 1)");
@@ -6877,6 +6884,7 @@ std::string mhdDualEnergyConfigModeToString(MhdDualEnergyConfigMode value) {
   switch (value) {
     case MhdDualEnergyConfigMode::kOff: return "off";
     case MhdDualEnergyConfigMode::kEntropyV1: return "entropy_v1";
+    case MhdDualEnergyConfigMode::kEntropyShockV1: return "entropy_shock_v1";
   }
   throw ConfigError("unhandled MhdDualEnergyConfigMode enum value during serialization");
 }

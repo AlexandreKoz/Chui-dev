@@ -560,6 +560,26 @@ void testConfigAndCapabilityAdmission() {
                      supported_text + "dual_energy = entropy_v1\ndual_energy_neighbor_eta = 0\n",
                      "mhd_dual_no_neighbor")
                      .config.mhd.dual_energy_neighbor_eta == 0.0);
+    // entropy_shock_v1: a mode of its own, and only with three ghost layers.
+    const auto sensed = cosmosim::core::loadFrozenConfigFromString(
+        supported_text + "dual_energy = entropy_shock_v1\n", "mhd_dual_shock");
+    CHUI_REQUIRE(sensed.config.mhd.dual_energy ==
+                 cosmosim::core::MhdDualEnergyConfigMode::kEntropyShockV1);
+    CHUI_REQUIRE(sensed.provenance.config_hash_hex != dual.provenance.config_hash_hex);
+    const auto sensed_again = cosmosim::core::loadFrozenConfigFromString(sensed.normalized_text,
+                                                                       "mhd_dual_shock_normalized");
+    CHUI_REQUIRE(sensed_again.normalized_text == sensed.normalized_text);
+    std::string plm = sensed.normalized_text;
+    const std::size_t at = plm.find("reconstruction = ppm\n", plm.find("[mhd]"));
+    CHUI_REQUIRE(at != std::string::npos);
+    plm.replace(at, std::string("reconstruction = ppm").size(), "reconstruction = plm_mc");
+    bool plm_refused = false;
+    try {
+      (void)cosmosim::core::loadFrozenConfigFromString(plm, "mhd_dual_shock_plm");
+    } catch (const std::exception& error) {
+      plm_refused = std::string(error.what()).find("entropy_shock_v1") != std::string::npos;
+    }
+    CHUI_REQUIRE(plm_refused);
   }
   const auto off_report = cosmosim::workflows::buildRuntimeCapabilityReport(off.config);
   CHUI_REQUIRE(!off_report.require("mhd_production_dispatch").requested);
