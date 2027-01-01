@@ -25,8 +25,10 @@ namespace cosmosim::workflows::internal {
 
 [[nodiscard]] inline std::uint64_t populationRecordSidecarBytes(const core::SimulationState& state) {
   const core::ModuleSidecarBlock* block = state.sidecars.find(physics::k_stellar_population_module);
-  if (block == nullptr) return 0U;
-  return static_cast<std::uint64_t>(block->payload.capacity()) +
+  // The first store also grows the registry that holds the block.
+  const std::uint64_t registry = state.sidecars.structuralOwnedBytes();
+  if (block == nullptr) return registry;
+  return registry + static_cast<std::uint64_t>(block->payload.capacity()) +
       static_cast<std::uint64_t>(block->particle_id_by_row.capacity()) * sizeof(std::uint64_t);
 }
 
