@@ -100,6 +100,41 @@ struct AgnRefinementRequest {
   double coarsest_cell_width_stored = 0.0;
 };
 
+// AGN specification 8: one black hole's part in one evaluation, kept by its
+// owner rank. Energies and masses are the applied amounts in code units (proper
+// frame); "pending_*" is the reservoir left after the evaluation. Rows exist for
+// every black hole with a pending channel or radiation to dispose of.
+struct AgnSourceHistory {
+  std::uint64_t bh_id = 0U;
+  double eddington_rate_ratio = 0.0;
+  double thermal_code = 0.0;
+  double kinetic_budget_code = 0.0;
+  double jet_budget_code = 0.0;
+  double wind_budget_code = 0.0;
+  double wind_mass_code = 0.0;
+  double jet_mass_code = 0.0;
+  double radiation_escaped_code = 0.0;
+  double radiation_coupled_code = 0.0;
+  double pending_thermal_code = 0.0;
+  double pending_kick_code = 0.0;
+  double pending_jet_code = 0.0;
+  double pending_wind_code = 0.0;
+  double pending_wind_mass_code = 0.0;
+  double recoil_velocity_x = 0.0;  // change of the black hole's peculiar velocity
+  double recoil_velocity_y = 0.0;
+  double recoil_velocity_z = 0.0;
+  double lobe_imbalance = 0.0;
+  double kernel_radius_proper = 0.0;
+  double support_cells = 0.0;
+  double coarsest_cell_width_proper = 0.0;
+  double support_temperature = 0.0;  // kernel-mass-weighted, before the deposit
+  double energy_residual = 0.0;      // |gas + black hole change - released| / released
+  double momentum_residual = 0.0;    // relative to the larger momentum change
+  std::uint64_t resolution_inadequate = 0U;
+  std::uint64_t held = 0U;  // a mechanical budget was held back
+  std::uint64_t accretion_flags = 0U;  // the engine record's BlackHoleEngineFlag bits
+};
+
 struct AgnInjectionReport {
   std::uint64_t sources = 0U;
   std::uint64_t held_no_support = 0U;
@@ -129,6 +164,7 @@ struct AgnInjectionReport {
   // dependent stage (RT) reads temperature/pressure caches.
   std::vector<SourceTouchedRow> thermodynamic_touches;
   std::vector<AgnRefinementRequest> refinement_requests;
+  std::vector<AgnSourceHistory> source_history;  // this rank's black holes, ordered by ID
   bool gas_mutated = false;
 };
 
