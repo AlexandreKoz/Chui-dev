@@ -1135,6 +1135,21 @@ if(COSMOSIM_ENABLE_TESTS)
     NAME integration_reference_workflow_cosmological_composition
     COMMAND test_integration_reference_workflow_cosmological_composition)
 
+  # Observes the run's own governor through GNU ld --wrap on MemoryGovernor::reserve.
+  if(UNIX AND NOT APPLE)
+    add_executable(
+      test_integration_composition_delta_admission
+      tests/integration/test_composition_delta_admission.cpp)
+    target_link_libraries(test_integration_composition_delta_admission PRIVATE cosmosim_all)
+    target_link_options(test_integration_composition_delta_admission PRIVATE
+      "LINKER:--wrap=_ZN8cosmosim4core14MemoryGovernor7reserveENS0_11MemoryClassEmSt17basic_string_viewIcSt11char_traitsIcEE")
+    add_test(
+      NAME integration_composition_delta_admission
+      COMMAND test_integration_composition_delta_admission)
+    set_tests_properties(integration_composition_delta_admission
+      PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 LABELS "integration;memory")
+  endif()
+
   add_executable(
     test_integration_restart_equivalence_reference_workflow_hydro
     tests/integration/test_restart_equivalence_reference_workflow_hydro.cpp)
