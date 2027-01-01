@@ -100,7 +100,8 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
   and late collapse has not been tested. The RUN 1 deck still has the jump rule on. Refinement stays non-local until
   `A33`.
 - `A33` uses root blocks of 16 cells a side with MHD and 8 otherwise (owner, 31 December).
-- `A32` may reuse the solver's derivatives, although results then differ by about 1e-9 (`orders/a32.md`).
+- `A32` may reuse the solver's derivatives (`orders/a32.md`). The differences measured afterwards in PR 337 are larger
+  than the card said, and whether they are acceptable is an open question for the owner.
 - `B16` builds a wave-speed check instead of the double-star thermal check (owner, 31 December; `orders/b16.md`).
 - `C14` counts gas pushed by a momentum jet as jet material (owner, 31 December; `orders/c14.md`). Tracer volume and
   radius count gas with at least 1% jet material, and the history splits the shared tracer by nearest black hole (owner,
