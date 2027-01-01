@@ -149,8 +149,11 @@ bool solveEnergyConsistentAmplitude(double c, double b, double q, double& a) noe
 }
 
 double cellKineticIncrement(double m, const std::array<double, 3>& p, double dm, const std::array<double, 3>& dp) noexcept {
-  const Vec3 p2{p[0] + dp[0], p[1] + dp[1], p[2] + dp[2]};
-  return dot(p2, p2) / (2.0 * (m + dm)) - dot(p, p) / (2.0 * m);
+  // |p + dp|^2 / (2 (m + dm)) - |p|^2 / (2 m), rearranged so the two kinetic
+  // energies are never subtracted: a fast cell's is far larger than the change,
+  // and the round-off of their difference alone would fail the energy closure.
+  const Vec3 two_p_dp{2.0 * p[0] + dp[0], 2.0 * p[1] + dp[1], 2.0 * p[2] + dp[2]};
+  return (dot(dp, two_p_dp) - dm * dot(p, p) / m) / (2.0 * (m + dm));
 }
 
 AgnFeedbackInjector::AgnFeedbackInjector(core::AgnFeedbackConfig config) : m_config(std::move(config)) {
@@ -839,7 +842,16 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
         }
         momentum_residual_by_source[i] = scale > 0.0 ? difference / scale : 0.0;
       }
-      const double dk_bh = 0.5 * m_new * dot(v_new, v_new) - 0.5 * m_old * dot(s.velocity, s.velocity);
+      // m' v'^2 / 2 - m v^2 / 2 from the velocity change, for the same reason as
+      // cellKineticIncrement: a moving black hole's kinetic energy can dwarf
+      // the release. v' - v = (gas.mass v - gas.momentum) / m'.
+      Vec3 dv{};
+      Vec3 two_v_dv{};
+      for (std::size_t a = 0; a < 3U; ++a) {
+        dv[a] = (gas.mass_code * s.velocity[a] - gas.momentum_code[a]) / m_new;
+        two_v_dv[a] = 2.0 * s.velocity[a] + dv[a];
+      }
+      const double dk_bh = 0.5 * m_new * dot(dv, two_v_dv) - 0.5 * gas.mass_code * dot(s.velocity, s.velocity);
       const double released = s.thermal_q + s.kick_q + s.jet_q + s.wind_q;
       const double mass_released = s.wind_mass + s.jet_mass;
       const bool overdraw = s.thermal_q > r.pending_thermal_energy_code * (1.0 + 1.0e-12) ||
