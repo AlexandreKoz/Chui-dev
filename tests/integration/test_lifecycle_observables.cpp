@@ -288,7 +288,8 @@ int main(int argc, char** argv) {
       .relative = 1.0e-11, .absolute = 1.0e-14,
       .reason = "round-off of the reduction order on a velocity that nearly cancels"};
   test_case.refusals.push_back({.name = "memory_budget",
-                                .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"}},
+                                .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"},
+                                              {"parallel", "process_memory_safety_reserve_bytes", "0"}},
                                 .message = "memory reservation rejected"});
   std::map<std::string, std::string> direct;
   std::map<std::string, std::map<std::string, std::string>> retried;

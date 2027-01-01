@@ -2078,6 +2078,7 @@ struct ConfigKeySpec {
       {"parallel.gravity_backend_unknown_reserve_bytes", "0"},
       {"parallel.gravity_memory_safety_margin_fraction", "0.0"},
       {"parallel.process_memory_budget_bytes", "0"},
+      {"parallel.process_memory_safety_reserve_bytes", "268435456"},
       {"parallel.process_mpi_unknown_reserve_bytes", "0"},
       {"parallel.process_fftw_unknown_reserve_bytes", "0"},
       {"parallel.process_hdf5_unknown_reserve_bytes", "0"},
@@ -4474,6 +4475,8 @@ using internal::roundTripDoubleToString;
          << frozen.config.parallel.gravity_memory_safety_margin_fraction << '\n';
   stream << "process_memory_budget_bytes = "
          << frozen.config.parallel.process_memory_budget_bytes << '\n';
+  stream << "process_memory_safety_reserve_bytes = "
+         << frozen.config.parallel.process_memory_safety_reserve_bytes << '\n';
   stream << "process_mpi_unknown_reserve_bytes = "
          << frozen.config.parallel.process_mpi_unknown_reserve_bytes << '\n';
   stream << "process_fftw_unknown_reserve_bytes = "
@@ -6258,6 +6261,10 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "parallel.process_memory_budget_bytes",
                     defaultFor("parallel.process_memory_budget_bytes")),
       "parallel.process_memory_budget_bytes");
+  frozen.config.parallel.process_memory_safety_reserve_bytes = parseNumber<std::uint64_t>(
+      requireString(entries, consumed, "parallel.process_memory_safety_reserve_bytes",
+                    defaultFor("parallel.process_memory_safety_reserve_bytes")),
+      "parallel.process_memory_safety_reserve_bytes");
   frozen.config.parallel.process_mpi_unknown_reserve_bytes = parseNumber<std::uint64_t>(
       requireString(entries, consumed, "parallel.process_mpi_unknown_reserve_bytes",
                     defaultFor("parallel.process_mpi_unknown_reserve_bytes")),

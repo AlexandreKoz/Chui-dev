@@ -348,7 +348,7 @@ int main() {
   // is allocated: the first governed allocation is the generated initial state.
   const auto refusalForBudget = [&](const std::string& run_name, std::uint64_t budget_bytes) {
     std::string budget_config = buildConfigText(1, run_name, "cic");
-    budget_config += "\n[parallel]\nprocess_memory_budget_bytes = " +
+    budget_config += "\n[parallel]\nprocess_memory_safety_reserve_bytes = 0\nprocess_memory_budget_bytes = " +
         std::to_string(budget_bytes) + "\n";
     const auto budget_frozen = cosmosim::core::loadFrozenConfigFromString(
         budget_config, "test_reference_workflow_process_memory_budget");
@@ -421,6 +421,7 @@ int main() {
         // sweep was rejected and the fixture failed its own completed_steps
         // assertion.
         "process_memory_budget_bytes = 1400000000\n"
+        "process_memory_safety_reserve_bytes = 0\n"
         "process_output_restart_overlap_bytes = 1331000000\n"
         "process_memory_safety_margin_fraction = 0.0\n";
     const auto pressure_frozen = cosmosim::core::loadFrozenConfigFromString(
