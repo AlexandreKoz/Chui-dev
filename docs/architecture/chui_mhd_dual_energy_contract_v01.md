@@ -35,7 +35,7 @@ Add one conserved tracer per cell, `rho*s` with `s = p / rho^gamma` (name `MhdEn
 
 ## 3. Configuration and persistence
 
-- `mhd.dual_energy = off | entropy_v1`, default `off`. `off` is bit-identical to today and allocates nothing.
+- `mhd.dual_energy = off | entropy_v1 | entropy_shock_v1` (section 8), default `off`. `off` is bit-identical to today and allocates nothing.
   `numerics.hydro_dual_energy` stays refused with MHD. `eta` and `eta2` are new `mhd.` keys.
 - As implemented (B10; approved by the owner, 2026-12-28): the tracer is not a second stored quantity. `rho s` is an exact function of the persisted
   density and specific internal energy (`p = (gamma-1) rho u`), so it is rebuilt from them at the start of every
@@ -158,3 +158,37 @@ Where the worst cell is (2026-12-28; gravity off, a = 0.040003, one root patch a
 So the error follows neither an edge nor, beyond a small effect at 16, extrema or the limiter. It is the smooth
 truncation error, and `/E` is largest where the flow is nearly at rest. The owner's two cases did not cover this, and
 they settled condition 1 on that evidence (2026-12-28).
+
+## 8. `entropy_shock_v1` (owner, 2027-01-01; opt-in, not for science runs)
+
+`mhd.dual_energy=entropy_shock_v1` is `entropy_v1` with one more rule, so that shocks in cold supersonic gas keep their
+heat at small time steps. `entropy_v1` itself is unchanged. The thresholds `eta` and `eta2` are the same keys.
+
+**Rule.** After each ideal SSPRK2 stage, a flagged cell with `U_E > 0` and `U_E > U_s` keeps `E` and resets `rho s`
+from `U_E`. Every other cell follows section 2. The non-ideal stages do not use the sensor. With `d` the axis of the
+most negative `du_d/dx_d`, `h_d` its cell width, `c_s` the sound speed of the entropy value and offsets in cells along
+an axis, a cell is flagged when all of these hold:
+
+1. `-div u h_d > c_s` and `-div u > |curl u|` (central differences).
+2. `w = u_d(-3) - u_d(+3) > 0` and `n = u_d(-1) - u_d(+1) > R / 2`, where `R` is the largest `max - min` of any
+   velocity component over offsets -3 to +3 along any axis (so `n > w / 2` too).
+3. `max(rho(-2), rho(+2)) > 1.5 min(rho(-2), rho(+2))` along `d`. The ratio 1.5 is fixed (owner, 2027-01-01).
+
+A stencil that reaches beyond a wall or open face is never flagged. The mode needs `mhd.reconstruction=ppm` (three
+ghost layers). It adds four doubles per face ghost cell of the largest patch to each batch slot, and no stored state:
+restart and output are as for `entropy_v1`, and a restart under the other mode is refused.
+
+**Measured.** Straight strong shock, bulk speed 10, step factor 0.03: 0.99 of the exact post-shock pressure
+(`entropy_v1`: 0.00). Cold smooth flow: the same result as `entropy_v1`.
+
+**Limits.**
+
+- **Sensitive to round-off in fast cold flow.** The flag is all or nothing. In the shock above at bulk speed 10 and
+  step factor 0.03, a relative change of 1e-12 in the initial velocity moves `rho s` by up to 10% in the worst cell (3%
+  mean) by t = 6, and two patch layouts differ by up to 3.5%. At step factor 0.3, or at bulk speed 0, both stay at or
+  below 1e-8. Runs with the same patch layout on different rank counts do the same arithmetic in principle, but this
+  has not been shown for a full run, and tiling follows available memory.
+- It still heats cold compressing gas with no shock in the cosmological probe: after 3 steps at 32^3, 0.6% of cells
+  were over twice as hot as under `entropy_v1`.
+- Shocks weaker than the density ratio are not flagged. Magnetized shocks keep part of their excess heat only at
+  small step factors (1.14 to 0.68 of exact at 0.1 to 0.03). Bulk speed 30 is still refused.

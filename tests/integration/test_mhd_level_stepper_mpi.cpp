@@ -161,7 +161,7 @@ struct Row {
   }
   // Dual energy: the same flow with thermal energy at about 1e-6 of the total,
   // and the entropy lane rho s = p rho^(1 - gamma).
-  void makeColdDualEnergy() {
+  void makeColdDualEnergy(bool streams = false) {
     constexpr double cold_pressure = 6.0e-7;
     for (std::size_t p = 0; p < patches.size(); ++p) {
       const MhdPatchGeometry g = faces[p].geometry();
@@ -173,9 +173,27 @@ struct Row {
                                           g.origin_y_comoving + (j + 0.5) * g.dy_comoving,
                                           g.origin_z_comoving + (k + 0.5) * g.dz_comoving};
             const std::size_t cell = g.cellIndex(i, j, k);
-            gas[p].totalEnergy()[cell] += (cold_pressure - profile(x).pressure) / (k_gamma - 1.0);
-            gas[p].entropy()[cell] =
-                cold_pressure * std::pow(gas[p].rho()[cell], 1.0 - k_gamma);
+            double pressure = cold_pressure;
+            if (streams) {
+              // A strong shock of speed 1 at x = 0.5 running into cold gas,
+              // carried at 10: each step's heat is below eta of E, so only the
+              // sensor keeps it.
+              const bool behind = x[0] < 0.5;
+              const double rho = behind ? 4.0 : 1.0;
+              const double speed = behind ? 10.75 : 10.0;
+              pressure = behind ? 0.75 : cold_pressure;
+              const std::array<double, 3> b = faces[p].cellFieldComoving(i, j, k);
+              gas[p].rho()[cell] = rho;
+              gas[p].momentumX()[cell] = rho * speed;
+              gas[p].momentumY()[cell] = 0.0;
+              gas[p].momentumZ()[cell] = 0.0;
+              gas[p].totalEnergy()[cell] = pressure / (k_gamma - 1.0) + 0.5 * rho * speed * speed +
+                  0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+              gas[p].metalMass()[cell] = 0.02 * rho;
+            } else {
+              gas[p].totalEnergy()[cell] += (cold_pressure - profile(x).pressure) / (k_gamma - 1.0);
+            }
+            gas[p].entropy()[cell] = pressure * std::pow(gas[p].rho()[cell], 1.0 - k_gamma);
           }
         }
       }
@@ -441,11 +459,15 @@ void testThinSlabs(const MpiContext& mpi, MpiMhdHaloTransport& transport) {
 // Dual-energy contract acceptance 7: ranks and refinement give the serial
 // answer, within the admitted memory, and the ledger closes the total energy.
 void testDualEnergy(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool mixed,
-                    bool nonideal) {
+                    bool nonideal, bool shock = false) {
   const int rank = transport.rank();
   const auto owners = ownersFor(transport.size());
+  // entropy_shock_v1: the cold flow gets cold colliding streams along x, so the
+  // sensor fires and reads across patch, rank and level faces.
+  MhdDualEnergyThresholds thresholds{};
+  thresholds.shock_sensor = shock;
   MhdLevelStepperConfig serial_config{};
-  serial_config.dual_energy = MhdDualEnergyThresholds{};
+  serial_config.dual_energy = thresholds;
   cosmosim::core::UnitSystem units{};
   units.length_unit = "cm";
   units.mass_unit = "g";
@@ -461,21 +483,29 @@ void testDualEnergy(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool 
   MhdLevelAdvanceOptions options{};
   options.nonideal = nonideal ? &rate : nullptr;
   Row reference(owners, mixed, nonideal);
-  reference.makeColdDualEnergy();
+  reference.makeColdDualEnergy(shock);
   MhdLevelStepper serial(MhdNumericsPolicy{}, reference.domain, reference.bindings(0, true), {},
                          serial_config);
+  // The same flow without the sensor: it must differ, or nothing was sensed.
+  Row blind(owners, mixed, nonideal);
+  blind.makeColdDualEnergy(shock);
+  MhdLevelStepperConfig blind_config{};
+  blind_config.dual_energy = MhdDualEnergyThresholds{};
+  MhdLevelStepper unsensed(MhdNumericsPolicy{}, blind.domain, blind.bindings(0, true), {},
+                           blind_config);
   MemoryGovernor governor(MemoryGovernorPolicy{.hard_limit_bytes = k_governor_limit});
   {
     Row row(owners, mixed, nonideal);
-    row.makeColdDualEnergy();
+    row.makeColdDualEnergy(shock);
     auto config = configFor(transport, governor, k_mhd_default_comm_budget_bytes_per_rank);
-    config.dual_energy = MhdDualEnergyThresholds{};
+    config.dual_energy = thresholds;
     // As in production: the stepper picks tiles that fit MP02 (512 B/cell).
     config.tiled_execution = true;
     MhdLevelStepper stepper(MhdNumericsPolicy{}, row.domain, row.bindings(rank), row.remote(rank),
                             config);
     stepper.admitMemory(governor, options);
-    const double dt = 0.25 *
+    // Shock case: steps small enough that entropy_v1 drops the shock heat.
+    const double dt = (shock ? 0.005 : 0.25) *
         serial.estimateStableTimeStep(cosmosim::mhd::test::isolatedInterval(0.0, 1.0), options);
     const double energy_begin = serial.levelBudget(1.0).energy_total;
     double booked = 0.0;
@@ -494,6 +524,19 @@ void testDualEnergy(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool 
       booked += result.dual_energy.signed_kinetic_dominated +
           result.dual_energy.signed_magnetic_dominated;
       entropy_cells += result.dual_energy.entropy_cells;
+      if (shock) {
+        requireAll(mpi, unsensed.advance(interval, options).accepted, "blind interval refused");
+      }
+    }
+    if (shock) {
+      double changed = 0.0;
+      for (std::size_t p = 0; p < blind.patches.size(); ++p) {
+        for (std::size_t c = 0; c < blind.faces[p].geometry().cellCount(); ++c) {
+          changed = std::max(changed, std::abs(blind.gas[p].entropy()[c] -
+                                               reference.gas[p].entropy()[c]));
+        }
+      }
+      requireAll(mpi, changed > 1.0e-5, "the shock sensor never changed the state");
     }
     requireAll(mpi, entropy_cells > 0U, "cold flow never selected the entropy");
     // Cold flow amplifies round-off by about 1 / (thermal / E).
@@ -502,7 +545,7 @@ void testDualEnergy(const MpiContext& mpi, MpiMhdHaloTransport& transport, bool 
     const double energy_end = stepper.levelBudget(1.0).energy_total;
     const double drift = energy_end - energy_begin;
     if (rank == 0) {
-      std::cout << "dual energy mixed=" << mixed << " nonideal=" << nonideal << " drift " << drift << " booked " << booked
+      std::cout << "dual energy shock=" << shock << " mixed=" << mixed << " nonideal=" << nonideal << " drift " << drift << " booked " << booked
                 << " total " << energy_begin << '\n';
     }
     requireAll(mpi, std::abs(drift - booked) <= 1.0e-11 * energy_begin,
@@ -1079,6 +1122,9 @@ int main(int argc, char** argv) {
         const bool nonideal = selected == "dual-nonideal";
         testDualEnergy(mpi, transport, false, nonideal);
         testDualEnergy(mpi, transport, true, nonideal);
+      } else if (selected == "dual-shock") {
+        testDualEnergy(mpi, transport, false, false, true);
+        testDualEnergy(mpi, transport, true, false, true);
       } else if (selected == "thin-slabs") {
         testThinSlabs(mpi, transport);
       } else if (selected.empty()) {

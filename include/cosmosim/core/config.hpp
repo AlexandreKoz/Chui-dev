@@ -110,6 +110,7 @@ enum class MhdPrecisionConfigMode {
 enum class MhdDualEnergyConfigMode {
   kOff,
   kEntropyV1,
+  kEntropyShockV1,  // entropy_v1 plus a shock sensor (contract section 8)
 };
 
 enum class MhdNonIdealIntegrationConfigMode {
