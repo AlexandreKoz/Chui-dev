@@ -66,7 +66,7 @@ placement.
 | `BAR-H01`: CTU is a simplified two-solve transport; the HLLE fallback is not exercised by the lifecycle cases | #275 | Closing lane |
 | `BAR-H01`: a parameter-file run at `amr_max_level = 2` differs between 1 and 2 ranks; a one-digit velocity change on one rank gives a change of the same size | #287, #288 | Closing lane |
 | Refined-grid snapshot readback runs on one rank and not from a parameter file; ranks, retry, resume and face flux off not shown on a refined grid | #283 | Closing lane |
-| AGN recipient lists and transaction batch, the black hole record store copy, friction and merger exchanges, round replies, sidecar blocks and rank boxes are not admitted | #284, #289 | Closing lane |
+| The black hole record store copy, friction and merger exchanges, round replies, sidecar blocks and rank boxes are not reserved one by one; they rest on the safety reserve and none is measured at size | #284, #289, #366 | A24 |
 | No test shows the bridge's governor reaches the black hole engine; its refusal is tested on one rank | #289 | Closing lane |
 | AGN output is one total per evaluation, not per-source history; the report keeps the last 4096 events; the flagged ID list is not reserved | #294 | Closing lane |
 | `report.budgets`, the friction sample arrays of the kick and sample stages, and the velocity and mass overlays are not reserved | #289 review | Closing lane |
@@ -93,9 +93,10 @@ placement.
 | Black hole seeding still takes 13 s per event at 224^3 on 4 ranks (author's figure); 256^3 does not fit on this machine | #340, #352 | A31 |
 | The `rt_distributed_halo` AGN resume case aborts if run by hand on one rank: one rank writes a single file and the test looks for a set marker (registered on 2 and 4 ranks only) | #340 review | No order |
 | The RUN 0 and RUN 1 decks use hysteresis 0.125 (owner, 1 January; #360); the default and other decks keep 0.5, where a cell between 1 and 4 times the mass threshold still refines and coarsens on alternate regrids; MHD internal energy differs between ranks by up to 3e-7; patch-face cells of the whole run are held on every rank | #355, #360 | A33 |
+| `entropy_shock_v1`: a 1e-12 change in starting velocity moves fast cold shocked gas by up to 10%, it heats cold compressing gas without a shock, and restart on 2 ranks is not at round-off | #367 | B14 |
+| A three-level derefinement is not shown to give the same hierarchy on every rank count | #365 | A29 |
 | Late collapse, shocks and AGN jets are untested with mass-only refinement | #344 | A33 |
 | On 4 ranks, one-cell root patches with refinement stop mid-run with "directed AMR fine-to-coarse boundary depth exceeds source patch dimension" (a deliberate check with a terse message; 1 and 2 ranks run). RUN 0 and RUN 1 use blocks of 8 or 16 cells | C14, at `f7851bca` | No order |
-| The AGN energy closure check can stop a run on a good injection: a cell's energy change is a difference of two large kinetic energies (cell kinetic energy about 1e6 times the energy released) | C14 | C15 |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
 | `diffuseRkl2` refuses negative energy on entry, so round-off from advection or streaming would stop a run | #278 review, #285 | D3 |
 | A NaN magnetic field and a negative time step are accepted by the cosmic-ray diffusion (older than #278) | #278 review | D3 |
