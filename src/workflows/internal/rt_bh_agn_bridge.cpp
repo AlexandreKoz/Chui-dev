@@ -439,9 +439,7 @@ struct FofCoreMember {
 // Bucketed local dark matter positions for periodic nearest-particle searches.
 class FofBuckets {
  public:
-  FofBuckets(double box, std::size_t side) : m_width(box / static_cast<double>(side)), m_box(box), m_side(side),
-                                             m_cells(side * side * side) {}
-  [[nodiscard]] std::size_t side() const { return m_side; }
+  FofBuckets(double box, std::size_t side) : m_width(box / static_cast<double>(side)), m_box(box), m_side(side) {}
   [[nodiscard]] double width() const { return m_width; }
   [[nodiscard]] std::size_t coordinate(double x) const {
     double w = std::fmod(x, m_box);
@@ -451,8 +449,7 @@ class FofBuckets {
   [[nodiscard]] std::size_t cell(const std::array<double, 3>& x) const {
     return (coordinate(x[2]) * m_side + coordinate(x[1])) * m_side + coordinate(x[0]);
   }
-  void add(const std::array<double, 3>& x, std::uint32_t item) { m_cells[cell(x)].push_back(item); }
-  // Calls visit(items) for each bucket within `reach` of x until it returns true.
+  // Calls visit(cell) for each bucket within `reach` of x until it returns true.
   template <typename Visit>
   void around(const std::array<double, 3>& x, std::size_t reach, Visit&& visit) const {
     const std::size_t span = std::min(2U * reach + 1U, m_side);
@@ -462,8 +459,7 @@ class FofBuckets {
       for (std::size_t dy = 0; dy < span; ++dy) {
         const std::size_t y = (coordinate(x[1]) + shift + dy) % m_side;
         for (std::size_t dx = 0; dx < span; ++dx) {
-          const std::size_t c = (z * m_side + y) * m_side + (coordinate(x[0]) + shift + dx) % m_side;
-          if (visit(c, m_cells[c])) return;
+          if (visit((z * m_side + y) * m_side + (coordinate(x[0]) + shift + dx) % m_side)) return;
         }
       }
     }
@@ -473,7 +469,109 @@ class FofBuckets {
   double m_width;
   double m_box;
   std::size_t m_side;
-  std::vector<std::vector<std::uint32_t>> m_cells;
+};
+
+// k-d tree over the local dark matter for nearest-particle searches. Its cost
+// does not depend on how clustered the particles are. visit() is offered every
+// particle that can be as near as `bound`, which the caller lowers as it goes,
+// so the result is the exact minimum of the caller's own distance and tie rule.
+class FofKdTree {
+ public:
+  FofKdTree(std::vector<std::array<double, 3>> positions, const physics::PeriodicBox& box) : m_box(box) {
+    // Bounds are built from wrapped positions; the slack covers that rounding.
+    m_entries.reserve(positions.size());
+    for (std::uint32_t slot = 0; slot < positions.size(); ++slot) {
+      m_entries.push_back(Entry{m_box.wrap(positions[slot]), slot});
+    }
+    for (std::size_t a = 0; a < 3; ++a) m_scale = std::max(m_scale, std::abs(m_box.extent[a]));
+    if (!m_entries.empty()) {
+      m_nodes.reserve(2U * (m_entries.size() / k_leaf + 1U));
+      build(0U, static_cast<std::uint32_t>(m_entries.size()));
+    }
+  }
+
+  template <typename Visit>
+  void nearest(const std::array<double, 3>& x, const double& bound, Visit&& visit) const {
+    if (m_nodes.empty()) return;
+    const std::array<double, 3> at = m_box.wrap(x);
+    const auto limit = [&] { return bound * (1.0 + 1.0e-9) + 1.0e-18 * m_scale * m_scale; };
+    std::array<std::pair<double, std::uint32_t>, 128> stack;  // depth is below 2 * 32
+    std::size_t top = 0U;
+    stack[top++] = {distance2(m_nodes[0], at), 0U};
+    while (top > 0U) {
+      const auto [near, index] = stack[--top];
+      if (near > limit()) continue;
+      const Node& node = m_nodes[index];
+      if (node.right == 0U) {
+        for (std::uint32_t i = node.begin; i < node.end; ++i) visit(m_entries[i].slot);
+        continue;
+      }
+      std::pair<double, std::uint32_t> first{distance2(m_nodes[index + 1U], at), index + 1U};
+      std::pair<double, std::uint32_t> second{distance2(m_nodes[node.right], at), node.right};
+      if (second.first < first.first) std::swap(first, second);
+      stack[top++] = second;
+      stack[top++] = first;  // the nearer child is visited first
+    }
+  }
+
+ private:
+  static constexpr std::uint32_t k_leaf = 8U;
+  struct Entry {
+    std::array<double, 3> position;
+    std::uint32_t slot;
+  };
+  struct Node {
+    std::array<double, 3> low;
+    std::array<double, 3> high;
+    std::uint32_t begin;
+    std::uint32_t end;
+    std::uint32_t right;  // 0: leaf; the left child follows its parent
+  };
+
+  std::uint32_t build(std::uint32_t begin, std::uint32_t end) {
+    Node node{m_entries[begin].position, m_entries[begin].position, begin, end, 0U};
+    for (std::uint32_t i = begin + 1U; i < end; ++i) {
+      for (std::size_t a = 0; a < 3; ++a) {
+        node.low[a] = std::min(node.low[a], m_entries[i].position[a]);
+        node.high[a] = std::max(node.high[a], m_entries[i].position[a]);
+      }
+    }
+    const auto index = static_cast<std::uint32_t>(m_nodes.size());
+    m_nodes.push_back(node);
+    if (end - begin <= k_leaf) return index;
+    std::size_t axis = 0U;
+    for (std::size_t a = 1; a < 3; ++a) {
+      if (node.high[a] - node.low[a] > node.high[axis] - node.low[axis]) axis = a;
+    }
+    const std::uint32_t middle = begin + (end - begin) / 2U;
+    std::nth_element(m_entries.begin() + begin, m_entries.begin() + middle, m_entries.begin() + end,
+                     [axis](const Entry& l, const Entry& r) { return l.position[axis] < r.position[axis]; });
+    build(begin, middle);
+    const std::uint32_t right = build(middle, end);
+    m_nodes[index].right = right;
+    return index;
+  }
+
+  // Squared distance from a point to a node's bounds, minimum image if periodic.
+  [[nodiscard]] double distance2(const Node& node, const std::array<double, 3>& at) const {
+    double sum = 0.0;
+    for (std::size_t a = 0; a < 3; ++a) {
+      if (at[a] >= node.low[a] && at[a] <= node.high[a]) continue;
+      double d = at[a] < node.low[a] ? node.low[a] - at[a] : at[a] - node.high[a];
+      const double length = m_box.extent[a];
+      if (m_box.periodic && length > 0.0) {
+        d = std::min(d, at[a] < node.low[a] ? at[a] + length - node.high[a] : node.low[a] + length - at[a]);
+        d = std::max(d, 0.0);
+      }
+      sum += d * d;
+    }
+    return sum;
+  }
+
+  physics::PeriodicBox m_box;
+  double m_scale = 0.0;
+  std::vector<Entry> m_entries;
+  std::vector<Node> m_nodes;
 };
 
 }  // namespace
@@ -707,18 +805,29 @@ std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::haloSeedCandidate
       std::clamp(std::floor(std::cbrt(static_cast<double>(global_count))), 1.0, 64.0));
   constexpr double k_far = std::numeric_limits<double>::max();
   std::optional<FofBuckets> buckets_near;
+  std::optional<FofKdTree> tree;
+  core::MemoryReservation tree_lease;
   std::vector<std::uint8_t> dark_buckets;
   const std::size_t dark_bytes = (side * side * side + 7U) / 8U + 1U;  // last byte: any dark matter
   collectiveStage(exchange, "bh.seed.fof.attach.index", [&] {
     buckets_near.emplace(box, side);
     dark_buckets.assign(dark_bytes, 0U);
+    if (m_governor != nullptr) {
+      // Tree entries, nodes and the positions handed to the tree.
+      tree_lease = m_governor->reserve(core::MemoryClass::kPhaseResident,
+                                       core::checkedMemoryBytesMultiply(owned.size(), 80U, "halo_fof tree"),
+                                       "bh.seed.halo_fof.tree");
+    }
+    std::vector<std::array<double, 3>> positions;
+    positions.reserve(owned.size());
     for (std::uint32_t slot = 0; slot < owned.size(); ++slot) {
       const auto x = positionOf(owned[slot]);
-      buckets_near->add(x, slot);
+      positions.push_back(x);
       const std::size_t cell = buckets_near->cell(x);
       dark_buckets[cell / 8U] |= static_cast<std::uint8_t>(1U << (cell % 8U));
     }
     dark_buckets.back() = owned.empty() ? 0U : 1U;
+    tree.emplace(std::move(positions), m_box);
   });
   const std::vector<std::uint8_t> all_dark_buckets = exchange.allgatherBytes(dark_buckets);
   const auto squared = [&](const std::array<double, 3>& a, const std::array<double, 3>& b) {
@@ -727,25 +836,16 @@ std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::haloSeedCandidate
   };
   // Improves (distance2, id, label) with the local dark matter.
   const auto nearestLocal = [&](const std::array<double, 3>& x, FofNearReply& best) {
-    if (owned.empty()) return;
-    for (std::size_t reach = 1U;; reach *= 2U) {
-      buckets_near->around(x, reach, [&](std::size_t, const std::vector<std::uint32_t>& items) {
-        for (const std::uint32_t slot : items) {
-          const std::uint32_t p = owned[slot];
-          const double r2 = squared(x, positionOf(p));
-          const std::uint64_t id = state.particle_sidecar.particle_id[p];
-          if (r2 < best.distance2 || (r2 == best.distance2 && id < best.id)) {
-            best.distance2 = r2;
-            best.id = id;
-            best.label = label[slot];
-          }
-        }
-        return false;
-      });
-      // Every particle closer than reach * width has been seen.
-      const double seen = static_cast<double>(reach) * buckets_near->width();
-      if (best.distance2 <= seen * seen || 2U * reach + 1U >= side) return;
-    }
+    tree->nearest(x, best.distance2, [&](std::uint32_t slot) {
+      const std::uint32_t p = owned[slot];
+      const double r2 = squared(x, positionOf(p));
+      const std::uint64_t id = state.particle_sidecar.particle_id[p];
+      if (r2 < best.distance2 || (r2 == best.distance2 && id < best.id)) {
+        best.distance2 = r2;
+        best.id = id;
+        best.label = label[slot];
+      }
+    });
   };
   std::vector<FofNearReply> nearest(attached_count);
   std::vector<std::vector<FofNearQuery>> near_send(world);
@@ -765,7 +865,7 @@ std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::haloSeedCandidate
         if (r == rank || bits[dark_bytes - 1U] == 0U) continue;
         bool wanted = 2U * reach + 1U >= side;
         if (!wanted) {
-          buckets_near->around(x, reach, [&](std::size_t cell, const std::vector<std::uint32_t>&) {
+          buckets_near->around(x, reach, [&](std::size_t cell) {
             wanted = (bits[cell / 8U] & (1U << (cell % 8U))) != 0U;
             return wanted;
           });
