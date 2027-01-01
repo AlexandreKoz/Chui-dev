@@ -37,6 +37,10 @@ constexpr const char* k_name = "lifecycle_amr_gas_adaptive";
 // P-04: the same case, linking length 1.0 so the dark matter lattice is one group and every snapshot gets
 // a halo and subhalo catalogue with dark matter and AMR gas cells as members.
 constexpr const char* k_name = "lifecycle_halo_catalogue";
+#elif defined(CHUI_LIFECYCLE_BLOCKS_LATE)
+// A29: the root-block case below, restarted after the derefinement instead of
+// from the refined blocks.
+constexpr const char* k_name = "lifecycle_amr_gas_blocks_derefined";
 #elif defined(CHUI_LIFECYCLE_BLOCKS)
 // A33: the root grid in blocks of 4 cells and two cells over the mass threshold.
 // Only their blocks refine (at step 2), derefine (at step 4) and refine again
@@ -458,8 +462,10 @@ int main(int argc, char** argv) {
     test_case.overrides.push_back({"numerics", key, value});
   }
   test_case.steps = 6;
+#ifdef CHUI_LIFECYCLE_BLOCKS_LATE
   // The restart opens after the derefinement and resumes into the refinement.
   test_case.restart_step = 4;
+#endif
   // Open boundaries let gas flow in; shorter steps keep six of them within the
   // mass check of this case.
   test_case.dt_time_code = 1.0e-11;
@@ -503,7 +509,9 @@ int main(int argc, char** argv) {
     if (view.label == "regrid_before") CHUI_REQUIRE(cells == 512U);
     // Step 2: two blocks refined. Step 4: both derefined.
     if (view.label == "regrid_refined") requireNewCellIds(view.global, 1065U, 512U);
+#ifdef CHUI_LIFECYCLE_BLOCKS_LATE
     if (view.label == "restart_opening") requireNewCellIds(view.global, 2089U, 64U);
+#endif
 #endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
     requireAdaptiveEvidence(view);
