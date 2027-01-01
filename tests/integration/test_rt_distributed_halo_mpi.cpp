@@ -57,6 +57,7 @@
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/star_formation.hpp"
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
 #include "../support/test_require.hpp"
 #include "workflows/internal/rt_bh_agn_bridge.hpp"
@@ -203,7 +204,12 @@ int faultAfter(int rc) {
 // must hold one entry per committed step (RBA-K10).
 // With resume_case a run stopped after two steps and resumed from disk must
 // hold the same refinement queue as an uninterrupted one (RBA-K10).
-void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, bool resume_case = false) {
+// With jet_case (C14) the deck switches the jet tracer on and the black hole
+// holds a momentum-jet budget: after regrid its lobes push all eight children,
+// so every gas cell must end as pure jet material on every rank count, through
+// a rejected step and through a resume.
+void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, bool resume_case = false,
+                                bool jet_case = false) {
   constexpr double L = 0.001;
   const std::string text =
       "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
@@ -215,14 +221,20 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
       "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
       "gravity_softening = 0.00001 kpc\namr_regrid_mode = automatic\namr_max_level = 1\n"
       "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e30\n\n[physics]\n"
-      "enable_cooling = false\nenable_black_hole_agn = true\nbh_engine_model = reference_v1\n"
+      + std::string(jet_case ? "enable_cooling = true\n" : "enable_cooling = false\n") +
+      "enable_black_hole_agn = true\nbh_engine_model = reference_v1\n"
       "bh_supply_model = bondi\nbh_disk_viscous_time_years = 1.0e7\n"
       + std::string(retry_case || resume_case ? "bh_kernel_radius_min_kpc_phys = 0.0008\nbh_kernel_radius_max_kpc_phys = 0.0008\n"
                                : "bh_kernel_radius_min_kpc_phys = 0.0003\nbh_kernel_radius_max_kpc_phys = 0.0003\n") +
       "bh_kernel_target_gas_mass_code = 1.0e8\nagn_feedback_model = channels_v1\n"
       "agn_thermal_mode = reservoir\n" + std::string(retry_case || resume_case ? "agn_thermal_delta_t_k = 10\n" : "agn_thermal_delta_t_k = 1.0e12\n") +
       "agn_thermal_efficiency = 0.005\n"
-      "agn_refinement_enabled = true\nagn_refinement_injection_cells = 1\n\n[output]\n"
+      + std::string(jet_case ? "agn_jet_efficiency = 0.01\nagn_jet_half_opening_deg = 60\nagn_jet_tracer = true\n"
+                               "thermochemistry_backend = equilibrium_primordial\nmetal_species_mode = core_elements\n"
+                               "thermochemistry_allow_unqualified_rates = true\nuv_background_model = none\n"
+                             : "") +
+      "agn_refinement_enabled = true\n" + std::string(jet_case ? "agn_refinement_injection_cells = 4\n\n[output]\n"
+                                                           : "agn_refinement_injection_cells = 1\n\n[output]\n") +
       "run_name = agn_regrid_mpi\noutput_directory = out\noutput_stem = snapshot\n"
       "restart_stem = restart\n" +
       std::string(resume_case ? "write_restarts = true\nrestart_interval_steps = 1\n\n" : "write_restarts = false\n\n") +
@@ -276,6 +288,10 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
     cosmosim::physics::BlackHoleEngineRecord record{};
     record.horizon_mass_code = 1.0e10;
     record.pending_thermal_energy_code = retry_case || resume_case ? 1.0e8 : 1.0;
+    if (jet_case) {
+      record.pending_jet_energy_code = 1.0e6;
+      record.disk_angular_momentum_code = {0.0, 0.0, 1.0};
+    }
     store.put(9202U, record);
     state.sidecars.upsert(store.buildBlock(state));
   }
@@ -283,7 +299,7 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
   const auto frozen = core::loadFrozenConfigFromString(text, "agn_regrid_mpi");
   cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
   const std::string output_root = std::string(retry_case ? "integration_outputs/agn_retry_mpi_np" : "integration_outputs/agn_regrid_mpi_np") +
-      std::to_string(size);
+      std::to_string(size) + (jet_case ? "_jet" : "");
   // A committed snapshot is never overwritten, so a rerun starts clean.
   if (rank == 0) std::filesystem::remove_all(output_root);
   MPI_Barrier(MPI_COMM_WORLD);
@@ -294,7 +310,8 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
     options.global_step_test_reject_step = 1U;
   }
   if (resume_case) {
-    const std::string root = "integration_outputs/agn_resume_mpi_np" + std::to_string(size);
+    const std::string root =
+        "integration_outputs/agn_resume_mpi_np" + std::to_string(size) + (jet_case ? "_jet" : "");
     if (rank == 0) std::filesystem::remove_all(root);
     MPI_Barrier(MPI_COMM_WORLD);
     const auto queue = [](const std::filesystem::path& checkpoint) {
@@ -340,6 +357,32 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
     require(older_record.pending_thermal_energy_code == direct_record.pending_thermal_energy_code,
             "older checkpoint: thermal reservoir", rank);
     require(queue(resumed.restart_path) == queue(direct.restart_path), "resumed refinement queue", rank);
+    if (jet_case) {
+      // {jet mass, gas mass} over all ranks, from the checkpoint on disk.
+      const auto layout = cosmosim::physics::CompositionLayout::make(
+          cosmosim::physics::compositionLayoutRequestFromConfig(frozen.config.physics));
+      const auto totals = [rank, &layout](const std::filesystem::path& checkpoint) {
+        auto restored = cosmosim::io::readRestartCheckpointHdf5(checkpoint);
+        require(cosmosim::physics::restoreGasCompositionFromModuleSidecar(restored.state, layout),
+                "checkpoint carries the gas composition", rank);
+        const auto& sidecar = restored.state.gas_composition;
+        const std::uint32_t lane = sidecar.descriptor().jet_tracer_lane;
+        require(sidecar.enabled() && lane != core::GasCompositionLayoutDescriptor::k_no_lane,
+                "checkpoint carries the jet tracer lane", rank);
+        std::array<double, 2> out{};
+        for (std::size_t row = 0; row < restored.state.cells.size(); ++row) {
+          out[0] += sidecar.value(lane, row);
+          out[1] += restored.state.cells.mass_code[row];
+        }
+        // Ranks may hold no gas: compare global totals.
+        const cosmosim::parallel::MpiContext world;
+        return std::array<double, 2>{world.allreduceSumDouble(out[0]), world.allreduceSumDouble(out[1])};
+      };
+      const auto a = totals(direct.restart_path);
+      const auto b = totals(resumed.restart_path);
+      require(a[1] > 0.0 && std::abs(a[0] - a[1]) <= 1.0e-10 * a[1], "all gas is jet material", rank);
+      require(std::abs(a[0] - b[0]) <= 1.0e-12 * a[0], "resumed jet tracer", rank);
+    }
     require(cosmosim::io::readRestartCheckpointHdf5(resumed.restart_path).integrator_state.step_index ==
                 cosmosim::io::readRestartCheckpointHdf5(direct.restart_path).integrator_state.step_index,
             "resumed run reaches the same step", rank);
@@ -385,6 +428,31 @@ void testAgnRegridWithEmptyRank(int rank, int size, bool retry_case = false, boo
               "AGN history names the accretion state", rank);
     }
     require(files == 3U, "one AGN history file per committed step", rank);
+    if (jet_case) {
+      std::ifstream table(report.shared_run_directory / "diagnostics" / "agn_source_history_step00000002.csv");
+      std::string header;
+      std::string row;
+      std::getline(table, header);
+      std::getline(table, row);
+      const auto column = [&](const std::string& name) {
+        std::stringstream names(header);
+        std::stringstream values(row);
+        std::string key;
+        std::string value;
+        while (std::getline(names, key, ',') && std::getline(values, value, ',')) {
+          if (key == name) return std::stod(value);
+        }
+        return -1.0;
+      };
+      // Eight children of the 1e6 Msun root cell, all pushed. The black hole
+      // accretes a few Msun first and drifts slightly, hence the margins.
+      const double mass = 1.0e15 * L * L * L;
+      require(std::abs(column("jet_tracer_mass_code") - mass) <= 1.0e-5 * mass, "history tracer mass", rank);
+      require(std::abs(column("jet_tracer_volume_code") - L * L * L) <= 1.0e-10 * L * L * L,
+              "history tracer volume", rank);
+      require(std::abs(column("jet_tracer_radius_code") - 0.25 * std::sqrt(3.0) * L) <= 1.0e-4 * L,
+              "history tracer radius", rank);
+    }
     const std::string key = "\"thermal_injected_code\": \"";
     const std::size_t at = events.find(key);
     require(at != std::string::npos && std::stod(events.substr(at + key.size())) > 0.0,
@@ -1240,6 +1308,8 @@ int main(int argc, char** argv) {
     testAgnRegridWithEmptyRank(rank, size);
     testAgnRegridWithEmptyRank(rank, size, true);
     testAgnRegridWithEmptyRank(rank, size, false, true);
+    testAgnRegridWithEmptyRank(rank, size, true, false, true);
+    testAgnRegridWithEmptyRank(rank, size, false, true, true);
     c6::test(mpi, rank, size);
     c6::testWorkflowRestart(rank, size);
     const std::vector<Leaf> all = tiling();

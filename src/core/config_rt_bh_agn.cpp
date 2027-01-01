@@ -540,6 +540,14 @@ void validateAgn(const SimulationConfig& config) {
     require(agn.jet_model == AgnJetModelConfig::kMomentumEntrainment,
             "physics.agn_jet_model requires physics.agn_jet_efficiency > 0 (inert key otherwise)");
   }
+  if (agn.jet_tracer) {
+    require(agn.jet_efficiency > 0.0 || agn.jet_model == AgnJetModelConfig::kSpinBlandfordZnajek,
+            "physics.agn_jet_tracer=true requires a jet (physics.agn_jet_efficiency > 0 or agn_jet_model=spin_bz); "
+            "it would stay zero otherwise");
+    require(p.thermochemistry_backend != ThermochemistryBackendMode::kLegacyCooling,
+            "physics.agn_jet_tracer=true is carried in the gas composition: physics.thermochemistry_backend must not "
+            "be legacy_cooling");
+  }
   if (agn.jet_model != AgnJetModelConfig::kSpinBlandfordZnajek) {
     require(agn.jet_mad_flux_fraction == 0.0 && agn.jet_bz_kappa == 0.053,
             "physics.agn_jet_mad_flux_fraction / physics.agn_jet_bz_kappa require physics.agn_jet_model=spin_bz");

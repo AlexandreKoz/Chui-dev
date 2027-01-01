@@ -502,7 +502,8 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
               for (std::size_t a = 0; a < 3; ++a) dp[a] += dpj[a];
               de += dk;
               acc[kJetShare] += dk;
-              inc.tag_jet_material = s != 0.0;
+              inc.tag_jet_material = s != 0.0 && state.gas_composition.enabled() &&
+                  state.gas_composition.descriptor().jet_tracer_lane != core::GasCompositionLayoutDescriptor::k_no_lane;
             }
           }
           // Mass-loaded wind (BH rest frame radial at v_w, Galilean boost).

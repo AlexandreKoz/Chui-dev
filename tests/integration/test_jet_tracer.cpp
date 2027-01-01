@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <string>
 #include <vector>
 
 #include "cosmosim/core/config.hpp"
@@ -15,6 +16,7 @@
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/physics/agn/agn_injection.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
+#include "cosmosim/physics/baryonic_runtime_config.hpp"
 #include "cosmosim/physics/black_hole/bh_engine_state.hpp"
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
 
@@ -240,6 +242,44 @@ void testHistorySplitsByNearestHole() {
   CHUI_REQUIRE(std::abs(b.jet_tracer_radius_code - 0.25) <= 1.0e-12);
 }
 
+// Adaptive sparse chemistry: a momentum jet adds no element mass, so it must
+// commit with the tracer off (review of PR 350) and with it on.
+void testMomentumJetWithSparseChemistry() {
+  for (const bool traced : {false, true}) {
+    Setup s;
+    arm(s, 1.0e9, 0.0);
+    s.state.gas_composition.clear();
+    p::enableGasComposition(s.state, p::CompositionLayout::make(
+        {.network = p::CompositionNetworkKind::kDetailedCarbonOxygen,
+         .adaptive_sparse_detailed = true, .jet_tracer = traced}), {});
+    CHUI_REQUIRE(s.state.gas_composition.sparseStorageEnabled());
+    c::AgnFeedbackConfig agn;
+    agn.model = c::AgnFeedbackModelConfig::kChannelsV1;
+    agn.jet_half_opening_deg = 40.0;
+    agn.jet_efficiency = 0.01;
+    const auto report = p::AgnFeedbackInjector(agn).apply(s.state, s.ctx, s.exchange);
+    CHUI_REQUIRE(report.jet_budget_injected_code > 0.0);
+    CHUI_REQUIRE((report.source_history.front().jet_tracer_mass_code > 0.0) == traced);
+  }
+}
+
+// The deck key: off leaves the normalized text unchanged; on selects the lane.
+void testDeckKey() {
+  const std::string base = "schema_version = 1\n[mode]\nmode = isolated_galaxy\n[physics]\n"
+      "enable_black_hole_agn = true\nbh_engine_model = reference_v1\nbh_supply_model = bondi\n"
+      "bh_kernel_radius_min_kpc_phys = 0.1\nbh_kernel_radius_max_kpc_phys = 1.0\n"
+      "bh_kernel_target_gas_mass_code = 1.0e-3\nbh_disk_viscous_time_years = 1.0e6\n"
+      "agn_feedback_model = channels_v1\nagn_jet_efficiency = 0.01\n"
+      "thermochemistry_backend = equilibrium_primordial\nmetal_species_mode = core_elements\n"
+      "thermochemistry_allow_unqualified_rates = true\nuv_background_model = none\n[numerics]\ntreepm_enable_window_deconvolution = false\n";
+  const auto off = c::loadFrozenConfigFromString(base, "jet_tracer_off");
+  CHUI_REQUIRE(off.normalized_text.find("agn_jet_tracer") == std::string::npos);
+  CHUI_REQUIRE(p::compositionLayoutRequestFromConfig(off.config.physics).jet_tracer == false);
+  const auto on = c::loadFrozenConfigFromString(base + "[physics]\nagn_jet_tracer = true\n", "jet_tracer_on");
+  CHUI_REQUIRE(on.normalized_text.find("agn_jet_tracer = true") != std::string::npos);
+  CHUI_REQUIRE(p::compositionLayoutRequestFromConfig(on.config.physics).jet_tracer == true);
+}
+
 }  // namespace
 
 int main() {
@@ -247,5 +287,7 @@ int main() {
   testEntrainmentJetTagsPushedGas();
   testMassLoadedJetCountsInjectedMass();
   testHistorySplitsByNearestHole();
+  testMomentumJetWithSparseChemistry();
+  testDeckKey();
   return 0;
 }

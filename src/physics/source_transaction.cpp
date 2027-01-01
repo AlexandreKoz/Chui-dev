@@ -276,11 +276,12 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
   // SPARSE lane could activate a sparse row (allocation) after authorization.
   // Every composition lane a committed row can touch must therefore be stored
   // densely; otherwise the batch is refused here, before the vote.
+  // (The C14 jet tracer lane is outside every sparse range, so a momentum jet
+  // tag alone needs nothing from the other lanes.)
   if (state.gas_composition.enabled()) {
     bool composition_touched = false;
     for (const RowAggregate& r : m_rows) {
       if (r.retained_fraction < 1.0 || r.delta.metal_mass_code != 0.0) composition_touched = true;
-      if (r.tag_jet_material || r.delta.jet_tracer_mass_code != 0.0) composition_touched = true;
       for (std::size_t e = 0; e < k_chemical_element_count; ++e) {
         if (r.delta.element_mass_code[e] != 0.0) composition_touched = true;
       }
