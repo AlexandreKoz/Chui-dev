@@ -5920,6 +5920,49 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       forceAgnRefinementRows(context, amr_options, policy, agn_refinement_reservation, forced_rows);
     }
 
+    // Jump indicators read across patch faces, so every rank needs the boundary
+    // cells of the others. Admitted before allocation.
+    core::MemoryReservation face_cell_reservation;  // outlives the gathered cells
+    std::vector<double> remote_face_cells;
+    if (amr::productionAmrUsesFaceNeighbours(policy)) {
+      failure = nullptr;
+      std::uint64_t local_cells = 0U;
+      std::size_t stride = 0U;
+      try {
+        local_cells = amr::countProductionAmrFaceCells(context.state);
+        stride = amr::productionAmrFaceCellStride(context.state, policy);
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      m_mpi_context.rethrowCollectivePreparationFailure(failure, "AMR face-cell count");
+      const std::uint64_t global_cells = m_mpi_context.allreduceSumUint64(local_cells);
+      std::vector<double> local;
+      try {
+        if (m_memory_governor != nullptr) {
+          // Send and gathered copies, the planner's own copy and its index.
+          face_cell_reservation = m_memory_governor->reserve(
+              core::MemoryClass::kPhaseResident,
+              core::checkedMemoryBytesMultiply(
+                  global_cells + 2U * local_cells, stride * sizeof(double) + 5U * sizeof(std::uint64_t),
+                  "AMR face-cell exchange"),
+              "hydro.amr_regrid.face_cells");
+          face_cell_reservation.commit();
+        }
+        local.reserve(local_cells * stride);
+        amr::appendProductionAmrFaceCells(context.state, policy, local);
+        remote_face_cells.reserve(global_cells * stride);
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      m_mpi_context.rethrowCollectivePreparationFailure(failure, "AMR face-cell admission");
+      const std::vector<std::uint8_t> bytes = m_mpi_context.allgatherBytesBounded(
+          std::span<const std::uint8_t>(
+              reinterpret_cast<const std::uint8_t*>(local.data()), local.size() * sizeof(double)));
+      remote_face_cells.resize(bytes.size() / sizeof(double));
+      if (!bytes.empty()) std::memcpy(remote_face_cells.data(), bytes.data(), bytes.size());
+      policy.remote_face_cells = remote_face_cells;
+    }
+
     amr::ProductionAmrRegridPlan plan;
     // Fixed root blocks (A33): the refined set must not depend on the rank
     // count, so the optional budget is one budget over all ranks and 2:1

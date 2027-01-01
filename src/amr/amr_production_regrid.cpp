@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -74,9 +75,149 @@ struct PhysicsIndicatorValues {
   double vorticity = 0.0;
 };
 
+[[nodiscard]] double pairJump(double rho, double pressure, double rho_o, double p_o) {
+  const double rho_min = std::max(std::min(rho, rho_o), 1.0e-300);
+  const double p_min = std::max(std::min(pressure, p_o), 1.0e-300);
+  return std::max(std::abs(rho - rho_o) / rho_min, std::abs(pressure - p_o) / p_min);
+}
+
+constexpr std::size_t k_face_base = 12U;  // lo[3], h[3], rho, p, Z, v[3]
+
+[[nodiscard]] double metallicityOf(const core::SimulationState& state, std::uint32_t row) {
+  const double mass = state.cells.mass_code[row];
+  return mass > 0.0 ? std::max(state.gas_cells.metal_mass_code[row], 0.0) / mass : 0.0;
+}
+
+[[nodiscard]] std::size_t speciesLanes(
+    const core::SimulationState& state, const ProductionAmrRegridPolicy& policy) {
+  const auto& comp = state.gas_composition;
+  return policy.physics.species_jump > 0.0 && comp.enabled() ? comp.descriptor().species_lane_count : 0U;
+}
+
+[[nodiscard]] double trackedGasMass(const core::GasCompositionSidecar& comp, std::uint32_t row) {
+  double mass = 0.0;
+  const auto& d = comp.descriptor();
+  for (std::uint32_t l = 0; l < d.element_lane_count; ++l) mass += comp.value(d.element_lane_begin + l, row);
+  for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) mass += comp.value(d.dust_lane_begin + l, row);
+  return mass;
+}
+
+// Boundary cells of every rank, looked up by position on the finest lattice.
+// Widths are the base cell width times a power of two (2:1 refinement).
+class FaceNeighbours {
+ public:
+  FaceNeighbours(std::span<const double> own, std::span<const double> remote, std::size_t stride,
+                 const ProductionAmrRegridPolicy& policy) {
+    m_reference.fill(std::numeric_limits<double>::infinity());
+    m_unit.fill(std::numeric_limits<double>::infinity());
+    const std::array<std::span<const double>, 2> sets{own, remote};
+    for (const auto set : sets) {
+      for (std::size_t at = 0; at + stride <= set.size(); at += stride) {
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          m_reference[axis] = std::min(m_reference[axis], set[at + axis]);
+          m_unit[axis] = std::min(m_unit[axis], set[at + 3U + axis]);
+        }
+      }
+    }
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      m_period[axis] = policy.periodic
+          ? std::llround(policy.periodic_box_extent_comoving[axis] / m_unit[axis]) : 0;
+    }
+    m_cells.reserve((own.size() + remote.size()) / std::max<std::size_t>(stride, 1U));
+    for (const auto set : sets) {
+      for (std::size_t at = 0; at + stride <= set.size(); at += stride) {
+        const double* cell = set.data() + at;
+        m_cells.push_back({key(units(cell, cell + 3U), scale(cell + 3U)), cell});
+      }
+    }
+    std::sort(m_cells.begin(), m_cells.end(),
+              [](const Entry& a, const Entry& b) { return a.key < b.key; });
+  }
+
+  // Calls fn(record) for every cell of another patch across the face of the
+  // cell (lo, h) on the given axis and side: one cell of the same or twice the
+  // width, or four of half the width.
+  template <class Fn>
+  void across(const std::array<double, 3>& lo, const std::array<double, 3>& h,
+              std::size_t axis, int side, Fn&& fn) const {
+    const std::array<std::int64_t, 3> at = units(lo.data(), h.data());
+    const std::int64_t own = scale(h.data());
+    std::array<std::int64_t, 3> size{};
+    for (std::size_t a = 0; a < 3U; ++a) size[a] = std::llround(h[a] / m_unit[a]);
+    const std::int64_t beyond = side > 0 ? at[axis] + size[axis] : at[axis] - 1;
+    for (const std::int64_t width : {own, own * 2}) {
+      std::array<std::int64_t, 3> probe = at;
+      probe[axis] = beyond;
+      for (std::size_t a = 0; a < 3U; ++a) {
+        const std::int64_t t = size[a] / own * width;
+        probe[a] = floorDivide(wrap(probe[a], a), t) * t;
+      }
+      if (const double* cell = find(probe, width)) {
+        fn(cell);
+        return;
+      }
+    }
+    if (own < 2) return;
+    const std::size_t u = (axis + 1U) % 3U, v = (axis + 2U) % 3U;
+    for (const std::int64_t du : {std::int64_t{0}, size[u] / 2}) {
+      for (const std::int64_t dv : {std::int64_t{0}, size[v] / 2}) {
+        std::array<std::int64_t, 3> probe = at;
+        probe[axis] = wrap(side > 0 ? beyond : at[axis] - size[axis] / 2, axis);
+        probe[u] += du;
+        probe[v] += dv;
+        if (const double* cell = find(probe, own / 2)) fn(cell);
+      }
+    }
+  }
+
+ private:
+  using Key = std::array<std::int64_t, 4>;
+  struct Entry {
+    Key key{};
+    const double* cell = nullptr;
+  };
+  [[nodiscard]] static Key key(const std::array<std::int64_t, 3>& at, std::int64_t width) {
+    return {at[0], at[1], at[2], width};
+  }
+  [[nodiscard]] static std::int64_t floorDivide(std::int64_t value, std::int64_t divisor) {
+    return value / divisor - (value % divisor < 0 ? 1 : 0);
+  }
+  [[nodiscard]] std::int64_t wrap(std::int64_t value, std::size_t axis) const {
+    const std::int64_t n = m_period[axis];
+    return n > 0 ? ((value % n) + n) % n : value;
+  }
+  [[nodiscard]] std::array<std::int64_t, 3> units(const double* lo, const double* /*h*/) const {
+    std::array<std::int64_t, 3> at{};
+    for (std::size_t a = 0; a < 3U; ++a) {
+      at[a] = wrap(std::llround((lo[a] - m_reference[a]) / m_unit[a]), a);
+    }
+    return at;
+  }
+  [[nodiscard]] std::int64_t scale(const double* h) const { return std::llround(h[0] / m_unit[0]); }
+  [[nodiscard]] const double* find(const std::array<std::int64_t, 3>& at, std::int64_t width) const {
+    const Key wanted = key(at, width);
+    const auto found = std::lower_bound(m_cells.begin(), m_cells.end(), wanted,
+        [](const Entry& e, const Key& k) { return e.key < k; });
+    return found != m_cells.end() && found->key == wanted ? found->cell : nullptr;
+  }
+  std::array<double, 3> m_reference{};
+  std::array<double, 3> m_unit{};
+  std::array<std::int64_t, 3> m_period{};
+  std::vector<Entry> m_cells;
+};
+
+[[nodiscard]] std::array<double, 3> patchCellWidths(const PatchDescriptor& patch) {
+  std::array<double, 3> h{};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    h[axis] = patch.extent_comov[axis] / static_cast<double>(patch.cell_dims[axis]);
+  }
+  return h;
+}
+
 [[nodiscard]] PhysicsIndicatorValues physicsIndicators(
     const core::SimulationState& state, const PatchDescriptor& patch, std::span<const std::uint32_t> rows,
-    std::size_t cell, double width, const ProductionAmrRegridPolicy& policy) {
+    std::size_t cell, double width, const ProductionAmrRegridPolicy& policy,
+    const FaceNeighbours* faces) {
   const PhysicsRefinementIndicators& ind = policy.physics;
   PhysicsIndicatorValues out;
   const std::size_t nx = patch.cell_dims[0], ny = patch.cell_dims[1], nz = patch.cell_dims[2];
@@ -90,30 +231,19 @@ struct PhysicsIndicatorValues {
       out.cooling_resolution = ind.cooling_length_cells * a * width / (cs * t_cool);
     }
   }
-  const auto metallicity = [&](std::uint32_t r) {
-    const double m = state.cells.mass_code[r];
-    return m > 0.0 ? std::max(state.gas_cells.metal_mass_code[r], 0.0) / m : 0.0;
-  };
   const auto& comp = state.gas_composition;
   const bool species = ind.species_jump > 0.0 && comp.enabled() && comp.descriptor().species_lane_count > 0U;
-  const auto gas_mass = [&](std::uint32_t r) {
-    double m = 0.0;
-    const auto& d = comp.descriptor();
-    for (std::uint32_t l = 0; l < d.element_lane_count; ++l) m += comp.value(d.element_lane_begin + l, r);
-    for (std::uint32_t l = 0; l < d.dust_lane_count; ++l) m += comp.value(d.dust_lane_begin + l, r);
-    return m;
+  const double z_row = metallicityOf(state, row);
+  const double m_row = species ? trackedGasMass(comp, row) : 0.0;
+  const auto metallicity_step = [&](double z_o) {
+    out.metallicity = std::max(out.metallicity,
+                               std::abs(z_row - z_o) / std::max({z_row, z_o, ind.metallicity_floor}));
   };
-  const double z_row = metallicity(row);
-  const double m_row = species ? gas_mass(row) : 0.0;
   const auto visit = [&](std::size_t ii, std::size_t jj, std::size_t kk) {
     const std::uint32_t other = rows[ii + nx * (jj + ny * kk)];
-    if (ind.metallicity_jump > 0.0) {
-      const double z_o = metallicity(other);
-      out.metallicity = std::max(out.metallicity,
-                                 std::abs(z_row - z_o) / std::max({z_row, z_o, ind.metallicity_floor}));
-    }
+    if (ind.metallicity_jump > 0.0) metallicity_step(metallicityOf(state, other));
     if (species) {
-      const double m_o = gas_mass(other);
+      const double m_o = trackedGasMass(comp, other);
       if (m_row > 0.0 && m_o > 0.0) {
         const auto& d = comp.descriptor();
         for (std::uint32_t l = 0; l < d.species_lane_count; ++l) {
@@ -129,25 +259,70 @@ struct PhysicsIndicatorValues {
   if (j + 1U < ny) visit(i, j + 1U, k);
   if (k > 0U) visit(i, j, k - 1U);
   if (k + 1U < nz) visit(i, j, k + 1U);
+  const std::array<std::size_t, 3> idx{i, j, k};
+  const std::array<std::size_t, 3> dims{nx, ny, nz};
+  const std::array<double, 3> h = patchCellWidths(patch);
+  std::array<double, 3> lo_corner{};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    lo_corner[axis] = patch.origin_comov[axis] + static_cast<double>(idx[axis]) * h[axis];
+  }
+  // Across the patch faces of this cell. face_velocity[axis][side] is the mean
+  // over the cells found there, face_distance the centre separation.
+  std::array<std::array<std::array<double, 3>, 2>, 3> face_velocity{};
+  std::array<std::array<double, 2>, 3> face_distance{};
+  if (faces != nullptr) {
+    const std::size_t lanes = speciesLanes(state, policy);
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      for (std::size_t side = 0; side < 2U; ++side) {
+        if (side == 0U ? idx[axis] > 0U : idx[axis] + 1U < dims[axis]) continue;
+        std::size_t count = 0U;
+        faces->across(lo_corner, h, axis, side == 0U ? -1 : 1, [&](const double* other) {
+          if (ind.metallicity_jump > 0.0) metallicity_step(other[8]);
+          if (species && m_row > 0.0) {
+            const auto& d = comp.descriptor();
+            for (std::size_t l = 0; l < lanes; ++l) {
+              const double fraction = other[k_face_base + l];
+              if (!std::isfinite(fraction)) continue;
+              out.species = std::max(out.species, std::abs(comp.value(
+                  d.species_lane_begin + static_cast<std::uint32_t>(l), row) / m_row - fraction));
+            }
+          }
+          for (std::size_t c = 0; c < 3U; ++c) face_velocity[axis][side][c] += other[9U + c];
+          face_distance[axis][side] += 0.5 * (h[axis] + other[3U + axis]);
+          ++count;
+        });
+        if (count > 0U) {
+          for (double& value : face_velocity[axis][side]) value /= static_cast<double>(count);
+          face_distance[axis][side] /= static_cast<double>(count);
+        }
+      }
+    }
+  }
   if (ind.vorticity > 0.0 && cs > 0.0) {
-    // Central differences inside the patch, one-sided at its faces.
-    const std::array<std::size_t, 3> idx{i, j, k};
-    const std::array<std::size_t, 3> dims{nx, ny, nz};
+    // Central differences, across patch faces too; one-sided at a domain face.
     const std::array<std::span<const double>, 3> v{state.gas_cells.velocity_x_peculiar,
                                                    state.gas_cells.velocity_y_peculiar,
                                                    state.gas_cells.velocity_z_peculiar};
     std::array<std::array<double, 3>, 3> grad{};  // grad[component][axis]
     for (std::size_t axis = 0; axis < 3U; ++axis) {
-      if (dims[axis] < 2U) continue;
-      std::array<std::size_t, 3> lo = idx, hi = idx;
-      if (idx[axis] > 0U) --lo[axis];
-      if (idx[axis] + 1U < dims[axis]) ++hi[axis];
-      const double span = static_cast<double>(hi[axis] - lo[axis]) *
-          (patch.extent_comov[axis] / static_cast<double>(dims[axis]));
+      std::array<std::array<double, 3>, 2> value{};
+      double span = 0.0;
+      for (std::size_t side = 0; side < 2U; ++side) {
+        std::array<std::size_t, 3> at = idx;
+        const bool inside = side == 0U ? idx[axis] > 0U : idx[axis] + 1U < dims[axis];
+        if (inside) {
+          at[axis] = side == 0U ? at[axis] - 1U : at[axis] + 1U;
+          span += h[axis];
+        } else if (face_distance[axis][side] > 0.0) {
+          value[side] = face_velocity[axis][side];
+          span += face_distance[axis][side];
+          continue;
+        }
+        const std::uint32_t other = rows[at[0] + nx * (at[1] + ny * at[2])];
+        for (std::size_t c = 0; c < 3U; ++c) value[side][c] = v[c][other];
+      }
       if (!(span > 0.0)) continue;
-      const std::uint32_t r_lo = rows[lo[0] + nx * (lo[1] + ny * lo[2])];
-      const std::uint32_t r_hi = rows[hi[0] + nx * (hi[1] + ny * hi[2])];
-      for (std::size_t c = 0; c < 3U; ++c) grad[c][axis] = (v[c][r_hi] - v[c][r_lo]) / span;
+      for (std::size_t c = 0; c < 3U; ++c) grad[c][axis] = (value[1][c] - value[0][c]) / span;
     }
     const double wx = grad[2][1] - grad[1][2];
     const double wy = grad[0][2] - grad[2][0];
@@ -162,6 +337,7 @@ struct PhysicsIndicatorValues {
     const PatchDescriptor& patch,
     const ProductionAmrRegridPolicy& policy,
     bool& forced,
+    const FaceNeighbours* faces,
     bool* mandatory_refine = nullptr,
     double* optional_benefit = nullptr) {
   const std::vector<std::uint32_t> rows =
@@ -188,12 +364,32 @@ struct PhysicsIndicatorValues {
       derefine_all = false;
       continue;
     }
+    double jump = amrRegridJumpIndicator(state, patch, rows, cell);
+    if (faces != nullptr && policy.criteria.use_gradient_indicator) {
+      const std::array<double, 3> h = patchCellWidths(patch);
+      const std::array<std::size_t, 3> dims{patch.cell_dims[0], patch.cell_dims[1], patch.cell_dims[2]};
+      const std::array<std::size_t, 3> idx{
+          cell % dims[0], (cell / dims[0]) % dims[1], cell / (dims[0] * dims[1])};
+      std::array<double, 3> lo{};
+      for (std::size_t axis = 0; axis < 3U; ++axis) {
+        lo[axis] = patch.origin_comov[axis] + static_cast<double>(idx[axis]) * h[axis];
+      }
+      for (std::size_t axis = 0; axis < 3U; ++axis) {
+        for (const int side : {-1, 1}) {
+          if (side < 0 ? idx[axis] > 0U : idx[axis] + 1U < dims[axis]) continue;
+          faces->across(lo, h, axis, side, [&](const double* other) {
+            jump = std::max(jump, pairJump(state.gas_cells.density_code[row],
+                                           state.gas_cells.pressure_code[row], other[6], other[7]));
+          });
+        }
+      }
+    }
     const CellMetrics metrics{
         // Comoving Jeans length c_s sqrt(pi a / (G rho_com)): feed rho_com / a.
         .density_code = state.gas_cells.density_code[row] / a,
         .pressure_code = state.gas_cells.pressure_code[row],
         .sound_speed_code = state.gas_cells.sound_speed_code[row],
-        .gradient_indicator = amrRegridJumpIndicator(state, patch, rows, cell),
+        .gradient_indicator = jump,
         .particle_count = 0U};
     RefinementCriteria criteria = policy.criteria;
     criteria.use_particle_count = false;
@@ -214,7 +410,7 @@ struct PhysicsIndicatorValues {
         mandatory = RefinementDecision::kKeep;
       }
     }
-    const PhysicsIndicatorValues physics = physicsIndicators(state, patch, rows, cell, width, policy);
+    const PhysicsIndicatorValues physics = physicsIndicators(state, patch, rows, cell, width, policy, faces);
     const double hysteresis = criteria.derefine_hysteresis;
     if (policy.physics.cooling_length_cells > 0.0) {
       if (physics.cooling_resolution > 1.0) {
@@ -301,9 +497,7 @@ double amrRegridJumpIndicator(
     const std::uint32_t other = patch_local_rows[ii + nx * (jj + ny * kk)];
     const double rho_o = state.gas_cells.density_code[other];
     const double p_o = state.gas_cells.pressure_code[other];
-    const double rho_min = std::max(std::min(rho, rho_o), 1.0e-300);
-    const double p_min = std::max(std::min(pressure, p_o), 1.0e-300);
-    indicator = std::max({indicator, std::abs(rho - rho_o) / rho_min, std::abs(pressure - p_o) / p_min});
+    indicator = std::max(indicator, pairJump(rho, pressure, rho_o, p_o));
   };
   if (i > 0U) visit(i - 1U, j, k);
   if (i + 1U < nx) visit(i + 1U, j, k);
@@ -328,6 +522,78 @@ double amrRegridJumpIndicator(
       static_cast<long double>(std::max<std::uint64_t>(rhs_cell_steps, 1U));
   if (lhs_ratio == rhs_ratio) return 0;
   return lhs_ratio > rhs_ratio ? -1 : 1;
+}
+
+bool productionAmrUsesFaceNeighbours(const ProductionAmrRegridPolicy& policy) {
+  return policy.criteria.use_gradient_indicator || policy.physics.metallicity_jump > 0.0 ||
+      policy.physics.species_jump > 0.0 || policy.physics.vorticity > 0.0;
+}
+
+std::size_t productionAmrFaceCellStride(
+    const core::SimulationState& state, const ProductionAmrRegridPolicy& policy) {
+  return k_face_base + speciesLanes(state, policy);
+}
+
+namespace {
+template <class Fn>
+void forEachFaceCell(const core::SimulationState& state, Fn&& fn) {
+  if (!hasProductionAmrHydroCoverage(state)) return;
+  for (const PatchDescriptor& patch : buildProductionAmrPatchDescriptors(state)) {
+    const std::size_t nx = patch.cell_dims[0], ny = patch.cell_dims[1], nz = patch.cell_dims[2];
+    for (std::size_t cell = 0; cell < cellCount(patch); ++cell) {
+      const std::array<std::size_t, 3> idx{cell % nx, (cell / nx) % ny, cell / (nx * ny)};
+      if (idx[0] == 0U || idx[0] + 1U == nx || idx[1] == 0U || idx[1] + 1U == ny ||
+          idx[2] == 0U || idx[2] + 1U == nz) {
+        fn(patch, cell, idx);
+      }
+    }
+  }
+}
+}  // namespace
+
+std::size_t countProductionAmrFaceCells(const core::SimulationState& state) {
+  std::size_t count = 0U;
+  forEachFaceCell(state, [&](const PatchDescriptor&, std::size_t, const std::array<std::size_t, 3>&) {
+    ++count;
+  });
+  return count;
+}
+
+void appendProductionAmrFaceCells(
+    const core::SimulationState& state, const ProductionAmrRegridPolicy& policy,
+    std::vector<double>& out) {
+  const std::size_t lanes = speciesLanes(state, policy);
+  std::uint64_t patch_id = 0U;
+  std::vector<std::uint32_t> rows;
+  forEachFaceCell(state, [&](const PatchDescriptor& patch, std::size_t cell,
+                             const std::array<std::size_t, 3>& idx) {
+    if (rows.empty() || patch.patch_id != patch_id) {
+      rows = rowsForPatchLocalCellOrder(state, patch, "production AMR regrid face cells");
+      patch_id = patch.patch_id;
+    }
+    const std::uint32_t row = rows[cell];
+    const std::array<double, 3> h = patchCellWidths(patch);
+    for (std::size_t axis = 0; axis < 3U; ++axis) {
+      out.push_back(patch.origin_comov[axis] + static_cast<double>(idx[axis]) * h[axis]);
+    }
+    out.insert(out.end(), h.begin(), h.end());
+    out.push_back(state.gas_cells.density_code[row]);
+    out.push_back(state.gas_cells.pressure_code[row]);
+    out.push_back(metallicityOf(state, row));
+    out.push_back(state.gas_cells.velocity_x_peculiar[row]);
+    out.push_back(state.gas_cells.velocity_y_peculiar[row]);
+    out.push_back(state.gas_cells.velocity_z_peculiar[row]);
+    if (lanes > 0U) {
+      const auto& comp = state.gas_composition;
+      const double mass = trackedGasMass(comp, row);
+      const auto& d = comp.descriptor();
+      for (std::size_t l = 0; l < lanes; ++l) {
+        out.push_back(mass > 0.0
+            ? comp.value(d.species_lane_begin + static_cast<std::uint32_t>(l), row) / mass
+            : std::numeric_limits<double>::quiet_NaN());
+      }
+    }
+  });
 }
 
 std::vector<std::uint64_t> selectProductionAmrOptionalPatchIds(
@@ -413,6 +679,17 @@ ProductionAmrRegridPlan planProductionAmrRegrid(
                            policy.admitted_optional_patch_ids.end(), id);
   };
 
+  std::vector<double> own_face_cells;
+  std::optional<FaceNeighbours> face_neighbours;
+  if (productionAmrUsesFaceNeighbours(policy)) {
+    own_face_cells.reserve(
+        countProductionAmrFaceCells(state) * productionAmrFaceCellStride(state, policy));
+    appendProductionAmrFaceCells(state, policy, own_face_cells);
+    face_neighbours.emplace(own_face_cells, policy.remote_face_cells,
+                            productionAmrFaceCellStride(state, policy), policy);
+  }
+  const FaceNeighbours* faces = face_neighbours ? &*face_neighbours : nullptr;
+
   // One operation per target patch: the planner below visits each local leaf
   // exactly once, so a duplicated descriptor would duplicate an operation and
   // its ID reservation. Fail closed on corrupt patch metadata instead.
@@ -454,7 +731,7 @@ ProductionAmrRegridPlan planProductionAmrRegrid(
       bool forced = false;
       bool mandatory = false;
       double benefit = 0.0;
-      const bool wanted = patchDecision(state, patch, policy, forced, &mandatory, &benefit) ==
+      const bool wanted = patchDecision(state, patch, policy, forced, faces, &mandatory, &benefit) ==
           RefinementDecision::kRefine;
       const bool for_balance = inBalanceSet(patch.patch_id);
       if (!wanted && !for_balance) continue;
@@ -630,7 +907,7 @@ ProductionAmrRegridPlan planProductionAmrRegrid(
       bool all_derefine = true;
       for (const PatchDescriptor& child : children) {
         bool forced = false;
-        if (patchDecision(state, child, policy, forced) != RefinementDecision::kDerefine) {
+        if (patchDecision(state, child, policy, forced, faces) != RefinementDecision::kDerefine) {
           all_derefine = false;
           break;
         }

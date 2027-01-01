@@ -153,7 +153,23 @@ struct ProductionAmrRegridPolicy {
   // emitted. With max_operations unlimited this makes one budget over all ranks.
   bool restrict_optional_patch_ids = false;
   std::span<const std::uint64_t> admitted_optional_patch_ids{};
+  // Boundary cells of the other ranks' leaf patches, as written by
+  // appendProductionAmrFaceCells. The jump, metallicity, species and vorticity
+  // indicators look across patch faces; the planner adds this rank's own cells.
+  std::span<const double> remote_face_cells{};
 };
+
+// True when an indicator that reads neighbouring cells is switched on.
+[[nodiscard]] bool productionAmrUsesFaceNeighbours(const ProductionAmrRegridPolicy& policy);
+// Doubles per boundary cell: low corner, widths, density, pressure,
+// metallicity, velocity and, with the species indicator, one fraction per lane.
+[[nodiscard]] std::size_t productionAmrFaceCellStride(
+    const core::SimulationState& state, const ProductionAmrRegridPolicy& policy);
+// Cells of this rank's leaf patches that touch a face of their patch.
+[[nodiscard]] std::size_t countProductionAmrFaceCells(const core::SimulationState& state);
+void appendProductionAmrFaceCells(
+    const core::SimulationState& state, const ProductionAmrRegridPolicy& policy,
+    std::vector<double>& out);
 
 // What one optional operation is ranked on when one budget spans all ranks.
 // Exchanged between ranks as raw bytes.
