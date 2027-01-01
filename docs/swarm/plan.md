@@ -435,7 +435,7 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A27 | RUN 1 (`orders/a27.md`) | A | A26; what the trial run lists |
 | A28 | RUN 2 (`orders/a28.md`) | A | A27; what the paper study lists |
 | B13 | MHD with the effective multiphase ISM (`orders/b13.md`) | B | B10, A13 |
-| A29 | RUN 0: refined gas cell IDs depend on the rank count (`orders/a29.md`); approved | A | A33 |
+| A29 | RUN 0: refined gas cell IDs depend on the rank count (`orders/a29.md`); approved | A | A33 (merged, PR 342, partial) |
 | A30 | RUN 1: a retried step stops on a stale memory baseline (`orders/a30.md`); approved | A | None |
 | B14 | RUN 1: MHD in cold supersonic gas (`orders/b14.md`); approved | B | B12, B16 |
 | B15 | RUN 1: MHD memory per cell on 4 ranks (`orders/b15.md`); issued | B | None |
