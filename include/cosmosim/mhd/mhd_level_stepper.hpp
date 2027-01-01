@@ -221,8 +221,8 @@ struct MhdLevelStepperConfig {
   // whole-patch reference execution.
   bool tiled_execution = false;
   // With tiled_execution: 0 lets admitMemory() choose (whole patch first, then
-  // 16 and 8 cells per axis); 4..32 forces that tile size from construction
-  // (tests and measurements).
+  // 16, 8, 4 and 2 cells per axis); 2..32 forces that tile size from
+  // construction (tests and measurements).
   std::uint32_t tile_cells = 0U;
 };
 

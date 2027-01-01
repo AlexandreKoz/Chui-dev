@@ -424,11 +424,10 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
   m_slots.resize(m_local.empty() ? 0U : slots);
   if (m_config.tile_cells != 0U) {
     if (!m_config.tiled_execution || m_config.tile_cells < internal::k_min_tile_cells ||
-        m_config.tile_cells > internal::k_max_tile_cells ||
-        m_config.tile_cells < m_policy.ghostCells()) {
+        m_config.tile_cells > internal::k_max_tile_cells) {
       throw MhdError(MhdErrorCode::kInvalidField,
                      makeContext("mhd_level_stepper",
-                                 "tile_cells requires tiled_execution and lies in [4, 32]"));
+                                 "tile_cells requires tiled_execution and lies in [2, 32]"));
     }
     setTiling(m_config.tile_cells, m_config.batch_patches);
   }
@@ -3936,7 +3935,7 @@ void MhdLevelStepper::setTiling(std::size_t tile_cells, std::size_t slot_count) 
   m_slots.resize(m_local.empty() ? 0U : slots);
 }
 
-// Next admission candidate: tiles of 16 then 8 cells per axis (or only the
+// Next admission candidate: tiles of 16, 8, 4 then 2 cells per axis (or only the
 // forced size), halving the slot count within one size.
 bool MhdLevelStepper::narrowTiling() {
   if (m_tile_cells != 0U && m_slots.size() > 1U) {
@@ -3950,9 +3949,11 @@ bool MhdLevelStepper::narrowTiling() {
   const std::size_t previous_slots = m_slots.size();
   // The smallest tile is tried only after the wider ones are refused: open and
   // wall boundaries (and several leaves) retain more per cell, so 16^3 leaves
-  // need it to stay within the scratch limit.
+  // need it to stay within the scratch limit. Two-cell tiles recompute far
+  // more ghost values per cell and are for patches that are mostly surface,
+  // such as the 4-cell slabs of a 16^3 box on 4 ranks (B15).
   for (const std::size_t candidate :
-       {std::size_t{16U}, std::size_t{8U}, internal::k_min_tile_cells}) {
+       {std::size_t{16U}, std::size_t{8U}, std::size_t{4U}, internal::k_min_tile_cells}) {
     if (previous != 0U && candidate >= previous) {
       continue;
     }
