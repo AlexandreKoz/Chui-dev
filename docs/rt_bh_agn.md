@@ -59,7 +59,8 @@ The results do not depend on the decomposition.
 * **Halo definition (`halo_fof`, order A31).** Friends-of-friends links dark matter only, with
   `analysis.halo_fof_linking_length_factor` (reference 0.2) times the mean dark matter spacing. Each owned leaf gas
   cell, star and black hole joins the group of its nearest dark matter particle (equal distances: the smaller ID).
-  `analysis.halo_include_gas` and `halo_include_stars` decide whether gas and stars join. The seeding threshold
+  Gas, stars and black holes always join for seeding: `analysis.halo_include_gas`, `halo_include_stars` and
+  `halo_include_black_holes` choose what the halo catalogue lists and do not change seeding. The seeding threshold
   applies to the total mass of the group; `analysis.halo_fof_min_group_size` counts dark matter particles. Gas
   particles only mirror the cells and are not members. The donor is the densest gas cell of the group, and the
   halo key is its minimum dark matter particle ID. `halo_fof_serial` is the same provider on one rank.

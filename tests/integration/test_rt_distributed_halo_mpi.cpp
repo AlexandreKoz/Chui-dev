@@ -989,8 +989,19 @@ void writeTwoHaloIc(const core::SimulationConfig& config, const std::filesystem:
                        {box * (start + static_cast<double>(i % (k_dm / 2U)) / 72.0), 0.25 * box, 0.25 * box});
     dm_id.push_back(1U + k_gas + i);
   }
-  const std::vector<double> dm_velocity(3U * k_dm, 0.0);
-  const std::vector<double> dm_mass(k_dm, units.massSiToCode(1.0e36));
+  std::vector<double> dm_velocity(3U * k_dm, 0.0);
+  // Two more particles 6.8 Mpc apart, closing at 16000 km/s: they come within
+  // the linking length (about 3 Mpc) only after the step-4 checkpoint. They sit
+  // off one end of the gas line, so that they get a gas cell and not the merged
+  // black hole (at the middle), which would mark their halo as seeded, so a third
+  // halo is seeded after the resume.
+  for (const double side : {-1.0, 1.0}) {
+    dm_position.insert(dm_position.end(), {box * (0.094 + side * 0.068), 0.84 * box, 0.5 * box});
+    dm_velocity.insert(dm_velocity.end(), {-side * 8000.0, 0.0, 0.0});
+    dm_id.push_back(1U + k_gas + dm_id.size());
+  }
+  constexpr std::size_t k_all_dm = k_dm + 2U;
+  const std::vector<double> dm_mass(k_all_dm, units.massSiToCode(1.0e36));
 
   const auto attribute = [](hid_t object, const char* name, hid_t type, const void* values, hsize_t count) {
     const hid_t space = count == 0U ? H5Screate(H5S_SCALAR) : H5Screate_simple(1, &count, nullptr);
@@ -1011,8 +1022,8 @@ void writeTwoHaloIc(const core::SimulationConfig& config, const std::filesystem:
   const hid_t file = H5Fcreate(path.string().c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
   CHUI_REQUIRE(file >= 0);
   const hid_t header = H5Gcreate2(file, "Header", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-  const std::array<std::uint32_t, 6> here{k_gas, k_dm, 0, 0, 0, 0};
-  const std::array<std::uint64_t, 6> total{k_gas, k_dm, 0, 0, 0, 0};
+  const std::array<std::uint32_t, 6> here{k_gas, k_all_dm, 0, 0, 0, 0};
+  const std::array<std::uint64_t, 6> total{k_gas, k_all_dm, 0, 0, 0, 0};
   const std::array<double, 6> mass_table{};
   const double one = 1.0;
   const double zero = 0.0;
@@ -1040,10 +1051,10 @@ void writeTwoHaloIc(const core::SimulationConfig& config, const std::filesystem:
   dataset(gas, "InternalEnergy", H5T_NATIVE_DOUBLE, energy.data(), k_gas, 1);
   H5Gclose(gas);
   const hid_t dm = H5Gcreate2(file, "PartType1", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-  dataset(dm, "Coordinates", H5T_NATIVE_DOUBLE, dm_position.data(), k_dm, 3);
-  dataset(dm, "Velocities", H5T_NATIVE_DOUBLE, dm_velocity.data(), k_dm, 3);
-  dataset(dm, "ParticleIDs", H5T_NATIVE_UINT64, dm_id.data(), k_dm, 1);
-  dataset(dm, "Masses", H5T_NATIVE_DOUBLE, dm_mass.data(), k_dm, 1);
+  dataset(dm, "Coordinates", H5T_NATIVE_DOUBLE, dm_position.data(), k_all_dm, 3);
+  dataset(dm, "Velocities", H5T_NATIVE_DOUBLE, dm_velocity.data(), k_all_dm, 3);
+  dataset(dm, "ParticleIDs", H5T_NATIVE_UINT64, dm_id.data(), k_all_dm, 1);
+  dataset(dm, "Masses", H5T_NATIVE_DOUBLE, dm_mass.data(), k_all_dm, 1);
   H5Gclose(dm);
   CHUI_REQUIRE(H5Fclose(file) >= 0);
 }
@@ -1168,6 +1179,21 @@ void testWorkflowRestart(int rank, int size) {
   require(sumOverRanks(static_cast<std::uint64_t>(cosmosim::physics::retiredParticleIds(checkpoint.state).size())) > 0U,
           "c6 restart: a merger happened before the checkpoint", rank);
   require(direct.final_state_digest == resumed.final_state_digest, "c6 restart: final state digest", rank);
+  // Live and merged-away black holes: one more of them means a seed was made.
+  const auto blackHolesEver = [](const core::SimulationState& state) {
+    std::uint64_t n = cosmosim::physics::retiredParticleIds(state).size();
+    for (const std::uint32_t tag : state.particle_sidecar.species_tag) {
+      n += tag == static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole) ? 1U : 0U;
+    }
+    return sumOverRanks(n);
+  };
+  require(!resumed.restart_path.empty(), "c6 restart: the resumed run wrote a checkpoint", rank);
+  if (resumed.restart_path.empty()) return;
+  const std::uint64_t at_checkpoint = blackHolesEver(checkpoint.state);
+  const std::uint64_t at_end =
+      blackHolesEver(cosmosim::io::readRestartCheckpointHdf5(resumed.restart_path).state);
+  if (rank == 0) std::cout << "c6 restart: black holes ever " << at_checkpoint << " -> " << at_end << std::endl;
+  require(at_end > at_checkpoint, "c6 restart: a seed was made after the resume", rank);
 #else
   (void)rank;
   (void)size;

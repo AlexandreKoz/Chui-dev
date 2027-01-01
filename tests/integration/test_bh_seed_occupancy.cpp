@@ -51,6 +51,7 @@ void require(bool ok, const std::string& what) {
 struct Particle {
   std::uint64_t id;
   std::array<double, 3> x;
+  bool star = false;  // a 5e10 star; dark matter particles are 2e6
 };
 
 // 40 dark matter particles on a 5 x 4 x 2 lattice (spacing 0.2) around `centre`:
@@ -132,17 +133,23 @@ core::SimulationState makeState(const std::vector<Particle>& dark, int rank, int
     s.particles.position_x_comoving[i] = mine[i].x[0];
     s.particles.position_y_comoving[i] = mine[i].x[1];
     s.particles.position_z_comoving[i] = mine[i].x[2];
-    s.particles.mass_code[i] = 2.0e6;
+    s.particles.mass_code[i] = mine[i].star ? 5.0e10 : 2.0e6;
     s.particle_sidecar.particle_id[i] = mine[i].id;
-    s.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(core::ParticleSpecies::kDarkMatter);
+    const auto species = mine[i].star ? core::ParticleSpecies::kStar : core::ParticleSpecies::kDarkMatter;
+    s.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(species);
     s.particle_sidecar.owning_rank[i] = static_cast<std::uint32_t>(rank);
-    ++s.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kDarkMatter)];
+    ++s.species.count_by_species[static_cast<std::size_t>(species)];
+    if (mine[i].star) {
+      const std::size_t row = s.star_particles.size();
+      s.star_particles.resize(row + 1U);
+      s.star_particles.particle_index[row] = static_cast<std::uint32_t>(i);
+    }
   }
   s.rebuildSpeciesIndex();
   return s;
 }
 
-core::SimulationConfig config(int ranks, double threshold, bool include_gas) {
+core::SimulationConfig config(int ranks, double threshold, bool include_gas, bool include_stars = true) {
   const std::string text =
       "mode.mode = isolated_galaxy\nnumerics.treepm_enable_window_deconvolution = false\n"
       "cosmology.box_size = 8.0 mpc\nnumerics.gravity_softening = 100.0 kpc\n"
@@ -154,6 +161,7 @@ core::SimulationConfig config(int ranks, double threshold, bool include_gas) {
       "physics.bh_seed_mass_code = 1.0e5\nanalysis.halo_fof_min_group_size = 16\n"
       "physics.bh_seed_halo_mass_threshold_code = " + std::to_string(threshold) + "\n" +
       "analysis.halo_include_gas = " + (include_gas ? "true" : "false") + "\n" +
+      "analysis.halo_include_stars = " + (include_stars ? "true" : "false") + "\n" +
       "parallel.mpi_ranks_expected = " + std::to_string(ranks) + "\n";
   return core::loadFrozenConfigFromString(text, "a31_bridge").config;
 }
@@ -173,6 +181,7 @@ class KeyIdRegistry final : public phys::ParticleIdPrecommit {
 struct Event {
   double threshold = 1.0e7;
   bool include_gas = true;
+  bool include_stars = true;
   bool fail_growth = false;
 };
 
@@ -182,7 +191,8 @@ std::uint64_t sum(const par::MpiContext& mpi, std::uint64_t value) {
 
 // New black holes over all ranks; -1 if the event was refused.
 long seedingEvent(core::SimulationState& state, const par::MpiContext& mpi, std::uint64_t step, Event event = {}) {
-  const core::SimulationConfig cfg = config(std::max(1, mpi.worldSize()), event.threshold, event.include_gas);
+  const core::SimulationConfig cfg = config(std::max(1, mpi.worldSize()), event.threshold, event.include_gas,
+                                            event.include_stars);
   const core::UnitSystem units =
       core::makeUnitSystem(cfg.units.length_unit, cfg.units.mass_unit, cfg.units.velocity_unit);
   const double box = core::comovingMpcToCode(cfg, cfg.cosmology.box_size_mpc_comoving);
@@ -290,16 +300,33 @@ std::vector<std::byte> run(const par::MpiContext& mpi) {
   require(seedingEvent(retried, mpi, 1U) == 1, at("the retry seeds once"));
   require(registryBytes(retried) == after_one, at("the retried registry equals an undisturbed one"));
 
-  // The threshold applies to the total group mass: the dark matter alone
-  // (8e7) is below 1e8, with its gas it is above.
-  Event dark_only;
-  dark_only.threshold = 1.0e8;
-  dark_only.include_gas = false;
-  core::SimulationState light = makeState(one, rank, size);
-  require(seedingEvent(light, mpi, 1U, dark_only) == 0, at("dark matter alone is below the threshold"));
-  Event total;
-  total.threshold = 1.0e8;
-  require(seedingEvent(light, mpi, 2U, total) == 1, at("with its gas the halo is above the threshold"));
+  // The threshold applies to the total group mass, whatever the halo
+  // catalogue output includes: the dark matter (8e7) is below 1e8, with its gas
+  // (about 5e9) it is above, and nothing reaches 1e12.
+  for (const bool include_gas : {true, false}) {
+    const std::string name = include_gas ? "gas listed" : "gas left out of the catalogue";
+    Event between;
+    between.threshold = 1.0e8;
+    between.include_gas = include_gas;
+    core::SimulationState light = makeState(one, rank, size);
+    require(seedingEvent(light, mpi, 1U, between) == 1, at(name + ": the total mass is above the threshold"));
+    Event above = between;
+    above.threshold = 1.0e12;
+    core::SimulationState heavy = makeState(one, rank, size);
+    require(seedingEvent(heavy, mpi, 1U, above) == 0, at(name + ": the total mass is below the threshold"));
+  }
+  // Stars count too: 2e10 is above dark matter and gas, below them plus a star.
+  std::vector<Particle> with_star = one;
+  with_star.push_back({4000U, {2.05, 2.05, 2.05}, true});
+  Event stars;
+  stars.threshold = 2.0e10;
+  core::SimulationState without = makeState(one, rank, size);
+  require(seedingEvent(without, mpi, 1U, stars) == 0, at("without a star the halo is below the threshold"));
+  for (const bool include_stars : {true, false}) {
+    stars.include_stars = include_stars;
+    core::SimulationState starry = makeState(with_star, rank, size);
+    require(seedingEvent(starry, mpi, 1U, stars) == 1, at("the star mass counts towards the threshold"));
+  }
 
   // Gas without dark matter is no halo.
   core::SimulationState empty = makeState({}, rank, size);

@@ -520,12 +520,12 @@ std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::haloSeedCandidate
       const auto species = static_cast<core::ParticleSpecies>(state.particleSpeciesTag(p));
       if (species == core::ParticleSpecies::kDarkMatter) {
         owned.push_back(p);
-      } else if (species == core::ParticleSpecies::kBlackHole ||
-                 (species == core::ParticleSpecies::kStar && m_config.analysis.halo_include_stars)) {
+      } else if (species == core::ParticleSpecies::kBlackHole || species == core::ParticleSpecies::kStar) {
         attached.push_back(p);
       }  // gas particles mirror the cells; neutrinos and tracers are not members
     }
-    if (!m_config.analysis.halo_include_gas) return;
+    // The seeding threshold is on the total group mass, so the catalogue's
+    // analysis.halo_include_* choices do not apply here.
     const physics::BhOwnedLeafView leaves{in.owned_leaf_mask};
     for (std::uint32_t row = 0; row < state.cells.size(); ++row) {
       if (leaves.owned(row)) gas.push_back(row);
