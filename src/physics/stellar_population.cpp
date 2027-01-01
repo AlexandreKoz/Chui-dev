@@ -777,6 +777,8 @@ StellarPopulationStore::StellarPopulationStore(const core::SimulationState& stat
   std::vector<std::pair<std::uint64_t, std::size_t>> order;
   for (std::size_t r = 0; r < block->rowCount(); ++r) order.emplace_back(block->particle_id_by_row[r], r);
   std::sort(order.begin(), order.end());
+  m_ids.reserve(order.size());
+  m_records.reserve(order.size());
   for (const auto& [id, r] : order) {
     StellarPopulationRecord record{};
     const auto bytes = block->rowPayload(r);
@@ -840,6 +842,13 @@ void StellarPopulationStore::store(core::SimulationState& state) const {
     if (p < state.particle_sidecar.particle_id.size()) live.push_back(state.particle_sidecar.particle_id[p]);
   }
   std::sort(live.begin(), live.end());
+  // Exact capacity: an appending rebuild would keep up to twice the rows.
+  std::size_t kept = 0U;
+  for (const std::uint64_t id : m_ids) {
+    if (std::binary_search(live.begin(), live.end(), id)) ++kept;
+  }
+  block.particle_id_by_row.reserve(kept);
+  block.payload.reserve(kept * sizeof(StellarPopulationRecord));
   for (std::size_t i = 0; i < m_ids.size(); ++i) {
     if (!std::binary_search(live.begin(), live.end(), m_ids[i])) continue;
     block.particle_id_by_row.push_back(m_ids[i]);

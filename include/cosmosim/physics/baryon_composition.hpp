@@ -119,6 +119,9 @@ struct CompositionLayoutRequest {
   // state; the operator initializes a promoted row from ionization
   // equilibrium, an explicit counted mapping).
   std::uint8_t metal_ion_element_mask = 0U;
+  // C14: append the jet material passive scalar (lane "jet_tracer_mass").
+  // Off leaves the layout name and signature unchanged.
+  bool jet_tracer = false;
 };
 
 struct CompositionLane {
@@ -179,12 +182,13 @@ class CompositionLayout {
 inline constexpr std::size_t k_dust_reservoir_count = 2U;
 // Largest lane count CompositionLayout::make can construct: 11 elements +
 // 10 detailed light species + 58 C/O/Si/Fe ion stages (k_metal_ion_stage_capacity,
-// metal_ion_network.hpp) + 2 dust reservoirs + 1 SGS energy lane = 82.
+// metal_ion_network.hpp) + 2 dust reservoirs + 1 SGS energy lane + 1 jet
+// tracer lane = 83.
 // Distributed wire protocols size their chunking against this bound
 // (parallel::k_max_composition_layout_lanes must be >= it; asserted in
 // workflows/hydro_amr_runtime.cpp and checked at layout construction).
 inline constexpr std::size_t k_max_constructible_composition_lane_count =
-    k_chemical_element_count + k_detailed_species_count + (7U + 9U + 15U + 27U) + k_dust_reservoir_count + 1U;
+    k_chemical_element_count + k_detailed_species_count + (7U + 9U + 15U + 27U) + k_dust_reservoir_count + 2U;
 enum class DustReservoir : std::uint8_t { kSilicate = 0, kCarbonaceous = 1 };
 [[nodiscard]] const std::array<double, k_chemical_element_count>& dustElementMassFractions(
     DustReservoir reservoir);

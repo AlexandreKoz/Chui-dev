@@ -84,8 +84,13 @@ cosmosim::amr::PatchDescriptor descriptor() {
 void testPeriodicDonorCellCompositionAdvection() {
   auto state = makeState();
   const auto layout = ph::CompositionLayout::make(
-      {.network = ph::CompositionNetworkKind::kHybridLight});
+      {.network = ph::CompositionNetworkKind::kHybridLight, .jet_tracer = true});
   ph::enableGasComposition(state, layout, {});
+  // C14: one cell of pure jet material; advection must keep the total and
+  // every cell's fraction in [0, 1].
+  const std::uint32_t jet_lane = layout.descriptor().jet_tracer_lane;
+  state.gas_composition.setValue(jet_lane, 1U, state.cells.mass_code[1]);
+  const double jet_total_before = state.cells.mass_code[1];
 
   cosmosim::amr::AmrHydroGeometryOptions options;
   options.physical_boundary_kind = hy::HydroBoundaryKind::kPeriodic;
@@ -151,6 +156,14 @@ void testPeriodicDonorCellCompositionAdvection() {
                  1.0e-13 * state.cells.mass_code[r]);
   }
   CHUI_REQUIRE(std::abs(o_total_after - o_total_before) < 1.0e-16);
+  double jet_total_after = 0.0;
+  for (std::uint32_t r = 0; r < k_nx; ++r) {
+    const double jet = state.gas_composition.value(jet_lane, r);
+    CHUI_REQUIRE(jet >= 0.0 && jet <= state.cells.mass_code[r] * (1.0 + 1.0e-13));
+    jet_total_after += jet;
+  }
+  CHUI_REQUIRE(state.gas_composition.value(jet_lane, 2U) > 0.0);  // carried downstream
+  CHUI_REQUIRE(std::abs(jet_total_after - jet_total_before) < 1.0e-16);
 }
 
 // Physical-boundary ghosts: only a periodic face may name the cell on the

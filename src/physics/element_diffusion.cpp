@@ -93,6 +93,8 @@ ElementDiffusionReport advanceElementResolvedDiffusion(
     // C02 ion-stage lanes diffuse with their element so the ladder
     // distribution travels with the nuclei (appended: dust offsets unchanged).
     for (std::uint32_t l = 0; l < d.ion_lane_count; ++l) lanes.push_back(d.ion_lane_begin + l);
+    // C14: jet material mixes with the gas that carries it.
+    if (d.jet_tracer_lane != core::GasCompositionLayoutDescriptor::k_no_lane) lanes.push_back(d.jet_tracer_lane);
     n_lanes = lanes.size();
     workspace.assign((2U * n_lanes + 2U) * rows, 0.0);
     values = workspace.data();

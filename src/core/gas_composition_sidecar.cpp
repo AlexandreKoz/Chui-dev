@@ -28,6 +28,9 @@ bool GasCompositionLayoutDescriptor::isConsistent() const noexcept {
   if (sgs_energy_lane != k_no_lane && sgs_energy_lane >= lane_count) {
     return false;
   }
+  if (jet_tracer_lane != k_no_lane && jet_tracer_lane >= lane_count) {
+    return false;
+  }
   return element_lane_count != 0U && layout_signature != 0U;
 }
 
@@ -39,7 +42,7 @@ bool GasCompositionLayoutDescriptor::operator==(
       species_lane_begin == rhs.species_lane_begin && species_lane_count == rhs.species_lane_count &&
       dust_lane_begin == rhs.dust_lane_begin && dust_lane_count == rhs.dust_lane_count &&
       ion_lane_begin == rhs.ion_lane_begin && ion_lane_count == rhs.ion_lane_count &&
-      sgs_energy_lane == rhs.sgs_energy_lane;
+      sgs_energy_lane == rhs.sgs_energy_lane && jet_tracer_lane == rhs.jet_tracer_lane;
 }
 
 void GasCompositionSidecar::configure(

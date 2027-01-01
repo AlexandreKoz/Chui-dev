@@ -1953,6 +1953,7 @@ struct ConfigKeySpec {
       {"physics.agn_jet_velocity_km_s", "0.0"},
       {"physics.agn_jet_half_opening_deg", "15.0"},
       {"physics.agn_jet_model", "momentum_entrainment"},
+      {"physics.agn_jet_tracer", "false"},
       {"physics.agn_jet_mad_flux_fraction", "0.0"},
       {"physics.agn_jet_bz_kappa", "0.053"},
       {"physics.agn_unresolved_policy", "inject_unresolved_volumetric"},
@@ -4346,6 +4347,10 @@ using internal::roundTripDoubleToString;
     }
     stream << "agn_magnetic_injection = " << (frozen.config.physics.agn.magnetic_injection ? "true" : "false") << '\n';
     stream << "agn_nozzle = " << (frozen.config.physics.agn.nozzle ? "true" : "false") << '\n';
+    // C14: emitted only when on, so existing dumps and their hashes are unchanged.
+    if (frozen.config.physics.agn.jet_tracer) {
+      stream << "agn_jet_tracer = true\n";
+    }
   }
   stream << "enable_tracers = " << (frozen.config.physics.enable_tracers ? "true" : "false") << '\n';
   stream << "tracer_track_mass = " << (frozen.config.physics.tracer_track_mass ? "true" : "false") << '\n';
@@ -6001,6 +6006,7 @@ using internal::roundTripDoubleToString;
   frozen.config.physics.agn.refinement_injection_cells = parseFloating(requireString(entries, consumed, "physics.agn_refinement_injection_cells", defaultFor("physics.agn_refinement_injection_cells")), "physics.agn_refinement_injection_cells");
   frozen.config.physics.agn.magnetic_injection = parseBool(requireString(entries, consumed, "physics.agn_magnetic_injection", defaultFor("physics.agn_magnetic_injection")), "physics.agn_magnetic_injection");
   frozen.config.physics.agn.nozzle = parseBool(requireString(entries, consumed, "physics.agn_nozzle", defaultFor("physics.agn_nozzle")), "physics.agn_nozzle");
+  frozen.config.physics.agn.jet_tracer = parseBool(requireString(entries, consumed, "physics.agn_jet_tracer", defaultFor("physics.agn_jet_tracer")), "physics.agn_jet_tracer");
   if (frozen.config.physics.bh_engine.model != BhEngineModelConfig::kLegacyHostCell &&
       (entries.contains("physics.bh_epsilon_f") || entries.contains("physics.bh_feedback_coupling_efficiency"))) {
     throw ConfigError(
