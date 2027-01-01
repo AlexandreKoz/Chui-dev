@@ -521,7 +521,7 @@ class MhdRuntimeBridge {
   MhdRuntimeTelemetry m_telemetry{};
   bool m_warned_unqualified = false;
   [[nodiscard]] bool dualEnergy() const noexcept {
-    return m_config.mhd.dual_energy == core::MhdDualEnergyConfigMode::kEntropyV1;
+    return m_config.mhd.dual_energy != core::MhdDualEnergyConfigMode::kOff;
   }
   [[nodiscard]] std::uint64_t gasStagingLanes() const noexcept { return dualEnergy() ? 7U : 6U; }
   void recordDualEnergyLedger(core::SimulationState& state) noexcept;
