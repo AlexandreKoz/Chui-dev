@@ -89,6 +89,10 @@ placement.
 | Root blocks: a jump on a block face is not flagged; composition-carrying and generated ICs refused (refusal); 16^3 MHD with 8-cell blocks is over the memory limit | #342 | A33 |
 | Joint error control with blocks: a patch refused by a rank ceiling is not replaced; no registered end-to-end test | #346 | A33 |
 | Gas energy differs by about 1.5e-4 between 1 and 2 ranks after one step with cooling on in a dense comoving box; cause not established | #347 | No order |
+| Chemistry: in the hardest random states the solver misses a tight reference by up to 2% (older behaviour); the slow steps are faster, not gone | #337 review | A32 |
+| Black hole seeding takes 76 to 86 s per event at 224^3 on 4 ranks (author's figure); RUN 1 needs a faster search or a decided cadence | #340 review | A31 |
+| The `rt_distributed_halo` AGN resume case aborts if run by hand on one rank: one rank writes a single file and the test looks for a set marker (registered on 2 and 4 ranks only) | #340 review | No order |
+| Late collapse, shocks and AGN jets are untested with mass-only refinement | #344 | A33 |
 | `c6` restart: a 4-rank resumed run sometimes differs from the direct run (black hole seeding and mergers), also without #330; differences are round-off sized (up to 3e-14, 3 of 40 runs under load); cause not found | #330, #345 reviews | No order |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
 | `diffuseRkl2` refuses negative energy on entry, so round-off from advection or streaming would stop a run | #278 review, #285 | D3 |
