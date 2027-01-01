@@ -1806,6 +1806,12 @@ RefluxDiagnostics applyFluxRegistersToSimulationState(
         hydro::HydroCoreSolver::conservedFromPrimitive(old_primitive, adiabatic_index);
     ConservedState delta_flux = entry.fine_face_flux_code - entry.coarse_face_flux_code;
     delta_flux *= (entry.coarse_area_comov * entry.dt_code / volume);
+    if (thermodynamic_cache.reflux_mass_sink != nullptr) {
+      const auto axis = static_cast<std::size_t>(entry.axis);
+      thermodynamic_cache.reflux_mass_sink->recordRefluxMassTransfer(
+          row, axis, entry.orientation == hydro::HydroFaceSide::kUpper, delta_flux.mass_code * volume,
+          patch_it->extent_comov[axis] / static_cast<double>(patch_it->cell_dims[axis]));
+    }
     conserved.mass_density_comoving -= delta_flux.mass_code;
     conserved.momentum_density_x_comoving -= delta_flux.momentum_x_code;
     conserved.momentum_density_y_comoving -= delta_flux.momentum_y_code;

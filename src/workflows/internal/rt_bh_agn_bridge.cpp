@@ -383,70 +383,6 @@ std::uint64_t RtBhAgnSourceBridge::radiationPeakEstimateBytes(const core::Simula
   return bytes;
 }
 
-std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::serialHaloCandidates(const core::SimulationState& state,
-                                                                                   const RtBhAgnEpochInputs& in) const {
-  if (m_mpi.isEnabled() && m_mpi.worldSize() > 1) {
-    throw std::runtime_error("halo_fof_serial seeding is a single-rank provider (distributed seeding FAIL_CLOSED)");
-  }
-  analysis::FofConfig fof;
-  fof.linking_length_factor_mean_interparticle = m_config.analysis.halo_fof_linking_length_factor;
-  fof.min_group_size = static_cast<std::uint64_t>(std::max(m_config.analysis.halo_fof_min_group_size, 1));
-  fof.include_gas = m_config.analysis.halo_include_gas;
-  fof.include_stars = m_config.analysis.halo_include_stars;
-  fof.include_black_holes = true;  // occupancy needs BH membership
-  const analysis::FofHaloFinder finder(fof);
-  const analysis::HaloCatalog catalog = finder.buildCatalog(state, m_config, in.step_index, in.scale_factor_end);
-  std::unordered_map<std::uint64_t, std::size_t> index;
-  std::vector<physics::BhHaloSeedCandidate> out;
-  std::vector<double> radius2;
-  for (const analysis::HaloCatalogEntry& h : catalog.halos) {
-    physics::BhHaloSeedCandidate c;
-    c.halo_key = h.min_particle_id;
-    c.halo_mass_code = h.total_mass_code;
-    c.center_stored = h.center_of_mass_comov;
-    index[h.halo_id] = out.size();
-    out.push_back(c);
-    radius2.push_back(0.0);
-  }
-  for (std::size_t pi = 0; pi < catalog.halo_id_by_particle.size() && pi < state.particles.size(); ++pi) {
-    const auto it = index.find(catalog.halo_id_by_particle[pi]);
-    if (it == index.end()) continue;
-    physics::BhHaloSeedCandidate& c = out[it->second];
-    if (state.particleSpeciesTag(pi) == static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole)) c.occupied = true;
-    const auto d = m_box.delta(c.center_stored, {state.particles.position_x_comoving[pi],
-                                                  state.particles.position_y_comoving[pi],
-                                                  state.particles.position_z_comoving[pi]});
-    radius2[it->second] = std::max(radius2[it->second], d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-  }
-  // Donor: densest owned leaf gas cell within the member radius (ties: lower id).
-  std::vector<physics::BhSupportQuery> queries(out.size());
-  for (std::size_t i = 0; i < out.size(); ++i) {
-    queries[i].position_stored = out[i].center_stored;
-    queries[i].support_radius_stored = std::sqrt(radius2[i]);
-    queries[i].query_index = i;
-  }
-  std::vector<double> best(out.size(), -1.0);
-  if (!queries.empty()) {
-    const physics::BhProximityFilter filter(queries, m_box);
-    const physics::BhOwnedLeafView leaves{in.owned_leaf_mask};
-    std::vector<std::uint32_t> hits;
-    for (std::size_t row = 0; row < state.cells.size(); ++row) {
-      if (!leaves.owned(row)) continue;
-      filter.matches({state.cells.center_x_comoving[row], state.cells.center_y_comoving[row],
-                      state.cells.center_z_comoving[row]}, hits);
-      for (const std::uint32_t qi : hits) {
-        const double rho = state.gas_cells.density_code[row];
-        const std::uint64_t id = state.gas_cells.gas_cell_id[row];
-        if (rho > best[qi] || (rho == best[qi] && id < out[qi].donor_gas_cell_id)) {
-          best[qi] = rho;
-          out[qi].donor_gas_cell_id = id;
-        }
-      }
-    }
-  }
-  return out;
-}
-
 namespace {
 
 struct FofGhost {
@@ -455,30 +391,96 @@ struct FofGhost {
   double mass = 0.0;
 };
 
+// Gas cell, star or black hole asking a rank for its nearest dark matter
+// particle, and the answer.
+struct FofNearQuery {
+  std::array<double, 3> position{};
+  double distance2 = 0.0;  // best so far
+  std::uint64_t element = 0U;
+};
+
+struct FofNearReply {
+  std::uint64_t element = 0U;
+  double distance2 = 0.0;
+  std::uint64_t id = 0U;     // the dark matter particle
+  std::uint64_t label = 0U;  // its group
+};
+
+// One rank's share of a group.
 struct FofPartial {
   std::uint64_t label = 0U;
-  std::uint64_t count = 0U;
-  std::array<double, 3> anchor{};
-  std::array<double, 3> weighted_offset{};  // sum of m * periodic offset from the anchor
-  double mass = 0.0;
+  std::uint64_t dark_matter_count = 0U;
+  double mass = 0.0;  // every assigned member
+  double donor_density = -1.0;
+  std::uint64_t donor_cell_id = 0U;
+  std::array<double, 3> donor_position{};
   std::uint32_t source_rank = 0U;
   std::uint32_t has_black_hole = 0U;
 };
 
-struct FofCenter {
+// How many particles of one remembered seed core a group holds.
+struct FofCoreHit {
   std::uint64_t label = 0U;
-  std::array<double, 3> center{};
+  std::uint64_t record = 0U;
+  std::uint64_t count = 0U;
 };
 
-struct FofRadius {
+struct FofCoreRequest {
   std::uint64_t label = 0U;
-  double radius2 = 0.0;
+  std::array<double, 3> seed_site{};
+};
+
+struct FofCoreMember {
+  std::uint64_t label = 0U;
+  double distance2 = 0.0;
+  std::uint64_t id = 0U;
+};
+
+// Bucketed local dark matter positions for periodic nearest-particle searches.
+class FofBuckets {
+ public:
+  FofBuckets(double box, std::size_t side) : m_width(box / static_cast<double>(side)), m_box(box), m_side(side),
+                                             m_cells(side * side * side) {}
+  [[nodiscard]] std::size_t side() const { return m_side; }
+  [[nodiscard]] double width() const { return m_width; }
+  [[nodiscard]] std::size_t coordinate(double x) const {
+    double w = std::fmod(x, m_box);
+    if (w < 0.0) w += m_box;
+    return std::min(m_side - 1U, static_cast<std::size_t>(w / m_width));
+  }
+  [[nodiscard]] std::size_t cell(const std::array<double, 3>& x) const {
+    return (coordinate(x[2]) * m_side + coordinate(x[1])) * m_side + coordinate(x[0]);
+  }
+  void add(const std::array<double, 3>& x, std::uint32_t item) { m_cells[cell(x)].push_back(item); }
+  // Calls visit(items) for each bucket within `reach` of x until it returns true.
+  template <typename Visit>
+  void around(const std::array<double, 3>& x, std::size_t reach, Visit&& visit) const {
+    const std::size_t span = std::min(2U * reach + 1U, m_side);
+    const std::size_t shift = m_side - reach % m_side;
+    for (std::size_t dz = 0; dz < span; ++dz) {
+      const std::size_t z = (coordinate(x[2]) + shift + dz) % m_side;
+      for (std::size_t dy = 0; dy < span; ++dy) {
+        const std::size_t y = (coordinate(x[1]) + shift + dy) % m_side;
+        for (std::size_t dx = 0; dx < span; ++dx) {
+          const std::size_t c = (z * m_side + y) * m_side + (coordinate(x[0]) + shift + dx) % m_side;
+          if (visit(c, m_cells[c])) return;
+        }
+      }
+    }
+  }
+
+ private:
+  double m_width;
+  double m_box;
+  std::size_t m_side;
+  std::vector<std::vector<std::uint32_t>> m_cells;
 };
 
 }  // namespace
 
-std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::distributedHaloCandidates(
-    const core::SimulationState& state, const RtBhAgnEpochInputs& in, physics::BhSupportExchange& exchange) const {
+std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::haloSeedCandidates(
+    const core::SimulationState& state, const RtBhAgnEpochInputs& in, physics::BhSupportExchange& exchange,
+    std::vector<physics::BhSeedCoreRecord>& halo_cores) const {
   using physics::allgatherRecord;
   using physics::collectiveStage;
   using physics::exchangeRecords;
@@ -487,42 +489,46 @@ std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::distributedHaloCa
   analysis::FofConfig fof;
   fof.linking_length_factor_mean_interparticle = m_config.analysis.halo_fof_linking_length_factor;
   fof.min_group_size = 1U;  // the global minimum is applied to the merged groups
-  fof.include_gas = m_config.analysis.halo_include_gas;
-  fof.include_stars = m_config.analysis.halo_include_stars;
+  fof.include_gas = false;  // only dark matter links (b in mean dark matter spacings)
+  fof.include_stars = false;
   const std::uint64_t min_group_size =
       static_cast<std::uint64_t>(std::max(m_config.analysis.halo_fof_min_group_size, 1));
-  const auto included = [&](std::uint32_t tag) {
-    switch (static_cast<core::ParticleSpecies>(tag)) {
-      case core::ParticleSpecies::kDarkMatter:
-      case core::ParticleSpecies::kBlackHole:  // occupancy needs BH membership
-        return true;
-      case core::ParticleSpecies::kGas:
-        return fof.include_gas;
-      case core::ParticleSpecies::kStar:
-        return fof.include_stars;
-      default:
-        return false;
-    }
-  };
   const auto positionOf = [&](std::uint32_t p) {
     return std::array<double, 3>{state.particles.position_x_comoving[p], state.particles.position_y_comoving[p],
                                  state.particles.position_z_comoving[p]};
   };
-  std::vector<std::uint32_t> owned;
+  std::vector<std::uint32_t> owned;     // dark matter rows: the linking particles
+  std::vector<std::uint32_t> attached;  // star and black hole rows
+  std::vector<std::uint32_t> gas;       // owned leaf cell rows
   core::MemoryReservation particle_lease;
   collectiveStage(exchange, "bh.seed.fof.local", [&] {
-    if (state.particles.size() > std::numeric_limits<std::uint32_t>::max()) {
-      throw std::overflow_error("halo_fof: local particle count exceeds uint32");
+    if (state.particles.size() > std::numeric_limits<std::uint32_t>::max() ||
+        state.cells.size() > std::numeric_limits<std::uint32_t>::max()) {
+      throw std::overflow_error("halo_fof: local element count exceeds uint32");
     }
     if (m_governor != nullptr) {
-      // Index, label, group and view arrays of the owned particles.
-      particle_lease = m_governor->reserve(core::MemoryClass::kPhaseResident,
-                                           core::checkedMemoryBytesMultiply(state.particles.size(), 160U, "halo_fof"),
-                                           "bh.seed.halo_fof");
+      // Index, label, group, bucket and view arrays of the owned elements.
+      particle_lease = m_governor->reserve(
+          core::MemoryClass::kPhaseResident,
+          core::checkedMemoryBytesMultiply(core::checkedMemoryBytesAdd(state.particles.size(), state.cells.size(),
+                                                                       "halo_fof elements"),
+                                           160U, "halo_fof"),
+          "bh.seed.halo_fof");
     }
-    owned.reserve(state.particles.size());
     for (std::uint32_t p = 0; p < state.particles.size(); ++p) {
-      if (state.particleOwningRank(p) == rank && included(state.particleSpeciesTag(p))) owned.push_back(p);
+      if (state.particleOwningRank(p) != rank) continue;
+      const auto species = static_cast<core::ParticleSpecies>(state.particleSpeciesTag(p));
+      if (species == core::ParticleSpecies::kDarkMatter) {
+        owned.push_back(p);
+      } else if (species == core::ParticleSpecies::kBlackHole || species == core::ParticleSpecies::kStar) {
+        attached.push_back(p);
+      }  // gas particles mirror the cells; neutrinos and tracers are not members
+    }
+    // The seeding threshold is on the total group mass, so the catalogue's
+    // analysis.halo_include_* choices do not apply here.
+    const physics::BhOwnedLeafView leaves{in.owned_leaf_mask};
+    for (std::uint32_t row = 0; row < state.cells.size(); ++row) {
+      if (leaves.owned(row)) gas.push_back(row);
     }
   });
   std::uint64_t global_count = 0U;
@@ -688,169 +694,288 @@ std::vector<physics::BhHaloSeedCandidate> RtBhAgnSourceBridge::distributedHaloCa
     converged = exchange.allAgree(!changed);
   }
 
+  // Every gas cell, star and black hole joins the group of its nearest dark
+  // matter particle (equal distances: the smaller particle ID).
+  const std::size_t attached_count = attached.size() + gas.size();
+  const auto elementPosition = [&](std::size_t i) {
+    if (i < attached.size()) return positionOf(attached[i]);
+    const std::uint32_t row = gas[i - attached.size()];
+    return std::array<double, 3>{state.cells.center_x_comoving[row], state.cells.center_y_comoving[row],
+                                 state.cells.center_z_comoving[row]};
+  };
+  const auto side = static_cast<std::size_t>(
+      std::clamp(std::floor(std::cbrt(static_cast<double>(global_count))), 1.0, 64.0));
+  constexpr double k_far = std::numeric_limits<double>::max();
+  std::optional<FofBuckets> buckets_near;
+  std::vector<std::uint8_t> dark_buckets;
+  const std::size_t dark_bytes = (side * side * side + 7U) / 8U + 1U;  // last byte: any dark matter
+  collectiveStage(exchange, "bh.seed.fof.attach.index", [&] {
+    buckets_near.emplace(box, side);
+    dark_buckets.assign(dark_bytes, 0U);
+    for (std::uint32_t slot = 0; slot < owned.size(); ++slot) {
+      const auto x = positionOf(owned[slot]);
+      buckets_near->add(x, slot);
+      const std::size_t cell = buckets_near->cell(x);
+      dark_buckets[cell / 8U] |= static_cast<std::uint8_t>(1U << (cell % 8U));
+    }
+    dark_buckets.back() = owned.empty() ? 0U : 1U;
+  });
+  const std::vector<std::uint8_t> all_dark_buckets = exchange.allgatherBytes(dark_buckets);
+  const auto squared = [&](const std::array<double, 3>& a, const std::array<double, 3>& b) {
+    const auto d = m_box.delta(a, b);
+    return d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+  };
+  // Improves (distance2, id, label) with the local dark matter.
+  const auto nearestLocal = [&](const std::array<double, 3>& x, FofNearReply& best) {
+    if (owned.empty()) return;
+    for (std::size_t reach = 1U;; reach *= 2U) {
+      buckets_near->around(x, reach, [&](std::size_t, const std::vector<std::uint32_t>& items) {
+        for (const std::uint32_t slot : items) {
+          const std::uint32_t p = owned[slot];
+          const double r2 = squared(x, positionOf(p));
+          const std::uint64_t id = state.particle_sidecar.particle_id[p];
+          if (r2 < best.distance2 || (r2 == best.distance2 && id < best.id)) {
+            best.distance2 = r2;
+            best.id = id;
+            best.label = label[slot];
+          }
+        }
+        return false;
+      });
+      // Every particle closer than reach * width has been seen.
+      const double seen = static_cast<double>(reach) * buckets_near->width();
+      if (best.distance2 <= seen * seen || 2U * reach + 1U >= side) return;
+    }
+  };
+  std::vector<FofNearReply> nearest(attached_count);
+  std::vector<std::vector<FofNearQuery>> near_send(world);
+  collectiveStage(exchange, "bh.seed.fof.attach.query", [&] {
+    if (all_dark_buckets.size() != dark_bytes * world) throw std::runtime_error("halo_fof: bucket size mismatch");
+    for (std::size_t i = 0; i < attached_count; ++i) {
+      const auto x = elementPosition(i);
+      FofNearReply& best = nearest[i];
+      best = FofNearReply{i, k_far, std::numeric_limits<std::uint64_t>::max(), 0U};
+      nearestLocal(x, best);
+      std::size_t reach = side;
+      if (best.distance2 < k_far) {
+        reach = static_cast<std::size_t>(std::sqrt(best.distance2) / buckets_near->width()) + 1U;
+      }
+      for (std::uint32_t r = 0; r < world; ++r) {
+        const std::uint8_t* bits = all_dark_buckets.data() + r * dark_bytes;
+        if (r == rank || bits[dark_bytes - 1U] == 0U) continue;
+        bool wanted = 2U * reach + 1U >= side;
+        if (!wanted) {
+          buckets_near->around(x, reach, [&](std::size_t cell, const std::vector<std::uint32_t>&) {
+            wanted = (bits[cell / 8U] & (1U << (cell % 8U))) != 0U;
+            return wanted;
+          });
+        }
+        if (wanted) near_send[r].push_back(FofNearQuery{x, best.distance2, i});
+      }
+    }
+  });
+  const auto near_queries = exchangeRecords(exchange, "bh.seed.fof.attach.queries", near_send);
+  near_send.clear();
+  std::vector<std::vector<FofNearReply>> near_reply(world);
+  collectiveStage(exchange, "bh.seed.fof.attach.evaluate", [&] {
+    for (std::uint32_t r = 0; r < world; ++r) {
+      for (const FofNearQuery& q : near_queries[r]) {
+        FofNearReply best{q.element, q.distance2, std::numeric_limits<std::uint64_t>::max(), 0U};
+        nearestLocal(q.position, best);
+        if (best.id != std::numeric_limits<std::uint64_t>::max()) near_reply[r].push_back(best);
+      }
+    }
+  });
+  const auto near_answers = exchangeRecords(exchange, "bh.seed.fof.attach.replies", near_reply);
+
   // Each halo is summed on the rank label % world.
   std::map<std::uint64_t, FofPartial> local_partials;
   std::vector<std::vector<FofPartial>> partial_send(world);
   collectiveStage(exchange, "bh.seed.fof.partial", [&] {
-    for (std::uint32_t slot = 0; slot < owned.size(); ++slot) {
-      const std::uint32_t p = owned[slot];
-      const auto x = positionOf(p);
-      auto [it, inserted] = local_partials.try_emplace(label[slot]);
-      FofPartial& h = it->second;
-      if (inserted) {
-        h.label = label[slot];
-        h.anchor = x;
-        h.source_rank = rank;
-      }
-      const double m = state.particles.mass_code[p];
-      const auto d = m_box.delta(h.anchor, x);
-      for (std::size_t a = 0; a < 3; ++a) h.weighted_offset[a] += m * d[a];
-      h.mass += m;
-      ++h.count;
-      if (state.particleSpeciesTag(p) == static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole)) {
-        h.has_black_hole = 1U;
+    for (const auto& list : near_answers) {
+      for (const FofNearReply& a : list) {
+        FofNearReply& best = nearest.at(a.element);
+        if (a.distance2 < best.distance2 || (a.distance2 == best.distance2 && a.id < best.id)) best = a;
       }
     }
-    for (const auto& [id, h] : local_partials) partial_send[id % world].push_back(h);
+    const auto at = [&](std::uint64_t group_key) -> FofPartial& {
+      auto [it, inserted] = local_partials.try_emplace(group_key);
+      if (inserted) {
+        it->second.label = group_key;
+        it->second.source_rank = rank;
+      }
+      return it->second;
+    };
+    for (std::uint32_t slot = 0; slot < owned.size(); ++slot) {
+      FofPartial& h = at(label[slot]);
+      h.mass += state.particles.mass_code[owned[slot]];
+      ++h.dark_matter_count;
+    }
+    for (std::size_t i = 0; i < attached_count; ++i) {
+      FofPartial& h = at(nearest[i].label);  // global_count > 0: always found
+      if (i < attached.size()) {
+        const std::uint32_t p = attached[i];
+        h.mass += state.particles.mass_code[p];
+        if (state.particleSpeciesTag(p) == static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole)) {
+          h.has_black_hole = 1U;
+        }
+        continue;
+      }
+      const std::uint32_t row = gas[i - attached.size()];
+      h.mass += state.cells.mass_code[row];
+      // Donor: densest gas cell of the group (ties: lower cell ID).
+      const double rho = state.gas_cells.density_code[row];
+      const std::uint64_t id = state.gas_cells.gas_cell_id[row];
+      if (rho > h.donor_density || (rho == h.donor_density && id < h.donor_cell_id)) {
+        h.donor_density = rho;
+        h.donor_cell_id = id;
+        h.donor_position = elementPosition(i);
+      }
+    }
+    for (const auto& [key, h] : local_partials) partial_send[key % world].push_back(h);
   });
   const auto partials = exchangeRecords(exchange, "bh.seed.fof.partials", partial_send);
+
+  // Remembered seed cores: count how many of each are in each group. The
+  // registry is the same on every rank.
+  std::vector<physics::BhSeedCoreRecord> registry;
+  std::vector<std::vector<FofCoreHit>> hit_send(world);
+  collectiveStage(exchange, "bh.seed.fof.core.count", [&] {
+    registry = physics::bhSeedCoreRecords(state);
+    std::unordered_multimap<std::uint64_t, std::size_t> remembered;
+    for (std::size_t r = 0; r < registry.size(); ++r) {
+      for (const std::uint64_t id : registry[r].particle_ids) remembered.emplace(id, r);
+    }
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> hits;
+    for (std::uint32_t slot = 0; slot < owned.size() && !remembered.empty(); ++slot) {
+      const auto range = remembered.equal_range(state.particle_sidecar.particle_id[owned[slot]]);
+      for (auto it = range.first; it != range.second; ++it) ++hits[{label[slot], it->second}];
+    }
+    for (const auto& [key, count] : hits) {
+      hit_send[key.first % world].push_back(FofCoreHit{key.first, key.second, count});
+    }
+  });
+  const auto core_hits = exchangeRecords(exchange, "bh.seed.fof.core.hits", hit_send);
 
   struct Halo {
     FofPartial sum;
     physics::BhHaloSeedCandidate candidate;
-    double radius2 = 0.0;
-    std::vector<std::uint32_t> sources;
+    std::vector<std::uint32_t> sources;  // ranks holding dark matter of it
+    std::vector<FofCoreMember> core;
   };
   std::map<std::uint64_t, Halo> halos;  // homed on this rank, by label
-  std::vector<std::vector<FofCenter>> center_send(world);
-  collectiveStage(exchange, "bh.seed.fof.centers", [&] {
+  std::vector<std::vector<FofCoreRequest>> request_send(world);
+  const double retention = m_config.physics.bh_engine.seed_core_retention;
+  const std::size_t core_size = m_config.physics.bh_engine.seed_core_particles;
+  collectiveStage(exchange, "bh.seed.fof.halos", [&] {
     for (const auto& list : partials) {
       for (const FofPartial& part : list) {
         auto [it, inserted] = halos.try_emplace(part.label);
         Halo& h = it->second;
+        if (part.dark_matter_count > 0U) h.sources.push_back(part.source_rank);
         if (inserted) {
           h.sum = part;
-        } else {
-          const auto d = m_box.delta(h.sum.anchor, part.anchor);
-          for (std::size_t a = 0; a < 3; ++a) h.sum.weighted_offset[a] += part.mass * d[a] + part.weighted_offset[a];
-          h.sum.mass += part.mass;
-          h.sum.count += part.count;
-          h.sum.has_black_hole |= part.has_black_hole;
+          h.candidate.owner_rank = part.source_rank;
+          continue;
         }
-        h.sources.push_back(part.source_rank);
+        h.sum.mass += part.mass;
+        h.sum.dark_matter_count += part.dark_matter_count;
+        h.sum.has_black_hole |= part.has_black_hole;
+        if (part.donor_density > h.sum.donor_density ||
+            (part.donor_density == h.sum.donor_density && part.donor_cell_id < h.sum.donor_cell_id)) {
+          h.sum.donor_density = part.donor_density;
+          h.sum.donor_cell_id = part.donor_cell_id;
+          h.sum.donor_position = part.donor_position;
+          h.candidate.owner_rank = part.source_rank;
+        }
       }
+    }
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> held;  // (label, record)
+    for (const auto& list : core_hits) {
+      for (const FofCoreHit& hit : list) held[{hit.label, hit.record}] += hit.count;
     }
     for (auto it = halos.begin(); it != halos.end();) {
       Halo& h = it->second;
-      if (h.sum.count < min_group_size) {
+      if (h.sum.dark_matter_count < min_group_size) {
         it = halos.erase(it);
         continue;
       }
       h.candidate.halo_key = h.sum.label;
       h.candidate.halo_mass_code = h.sum.mass;
+      h.candidate.center_stored = h.sum.donor_position;
+      h.candidate.donor_gas_cell_id = h.sum.donor_cell_id;
       h.candidate.occupied = h.sum.has_black_hole != 0U;
-      h.candidate.owner_rank = rank;
-      std::array<double, 3> center{};
-      for (std::size_t a = 0; a < 3; ++a) center[a] = h.sum.anchor[a] + h.sum.weighted_offset[a] / h.sum.mass;
-      h.candidate.center_stored = m_box.wrap(center);
-      for (const std::uint32_t r : h.sources) center_send[r].push_back(FofCenter{h.sum.label, h.candidate.center_stored});
+      for (auto at = held.lower_bound({it->first, 0U}); at != held.end() && at->first.first == it->first; ++at) {
+        const std::size_t size = registry.at(at->first.second).particle_ids.size();
+        if (at->second >= physics::bhSeedCoreRequiredCount(size, retention)) h.candidate.occupied = true;
+      }
+      if (!h.candidate.occupied && h.sum.donor_density >= 0.0 &&
+          h.sum.mass >= m_config.physics.bh_seed_halo_mass_threshold_code) {
+        for (const std::uint32_t r : h.sources) {
+          request_send[r].push_back(FofCoreRequest{it->first, h.sum.donor_position});
+        }
+      }
       ++it;
     }
   });
-  const auto centers = exchangeRecords(exchange, "bh.seed.fof.center", center_send);
+  const auto requests = exchangeRecords(exchange, "bh.seed.fof.core.requests", request_send);
 
-  std::vector<std::vector<FofRadius>> radius_send(world);
-  collectiveStage(exchange, "bh.seed.fof.radius", [&] {
-    std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::size_t>> slot_of;  // label -> (home, index)
-    std::unordered_map<std::uint64_t, std::array<double, 3>> center_of;
+  // Core of a halo that may seed: its dark matter particles nearest the
+  // seeding site. Binding energies are not known here.
+  std::vector<std::vector<FofCoreMember>> member_send(world);
+  collectiveStage(exchange, "bh.seed.fof.core.select", [&] {
+    std::map<std::uint64_t, std::pair<std::uint32_t, std::array<double, 3>>> wanted;  // label -> (home, site)
     for (std::uint32_t r = 0; r < world; ++r) {
-      for (const FofCenter& c : centers[r]) {
-        slot_of.emplace(c.label, std::pair{r, radius_send[r].size()});
-        center_of.emplace(c.label, c.center);
-        radius_send[r].push_back(FofRadius{c.label, 0.0});
-      }
+      for (const FofCoreRequest& q : requests[r]) wanted.emplace(q.label, std::pair{r, q.seed_site});
     }
-    for (std::uint32_t slot = 0; slot < owned.size(); ++slot) {
-      const auto it = slot_of.find(label[slot]);
-      if (it == slot_of.end()) continue;
-      const auto d = m_box.delta(center_of.at(label[slot]), positionOf(owned[slot]));
-      FofRadius& out = radius_send[it->second.first][it->second.second];
-      out.radius2 = std::max(out.radius2, d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    std::map<std::uint64_t, std::vector<std::pair<double, std::uint64_t>>> members;
+    for (std::uint32_t slot = 0; slot < owned.size() && !wanted.empty(); ++slot) {
+      const auto it = wanted.find(label[slot]);
+      if (it == wanted.end()) continue;
+      members[label[slot]].emplace_back(squared(it->second.second, positionOf(owned[slot])),
+                                        state.particle_sidecar.particle_id[owned[slot]]);
     }
-  });
-  const auto radii = exchangeRecords(exchange, "bh.seed.fof.radii", radius_send);
-
-  // Donor: densest owned leaf gas cell within the member radius (ties: lower id).
-  std::vector<physics::BhSupportQuery> queries;
-  std::vector<Halo*> query_halo;
-  collectiveStage(exchange, "bh.seed.fof.donor.query", [&] {
-    for (const auto& list : radii) {
-      for (const FofRadius& r : list) {
-        Halo& h = halos.at(r.label);
-        h.radius2 = std::max(h.radius2, r.radius2);
-      }
-    }
-    for (auto& [id, h] : halos) {
-      (void)id;
-      physics::BhSupportQuery q;
-      q.query_index = queries.size();
-      q.origin_rank = rank;
-      q.round = physics::BhSupportRound::kSeedDonor;
-      q.position_stored = h.candidate.center_stored;
-      q.support_radius_stored = std::sqrt(h.radius2);
-      queries.push_back(q);
-      query_halo.push_back(&h);
-    }
-  });
-  const std::vector<physics::BhSupportQuery> routed = exchange.routeQueries(queries);
-  std::vector<physics::BhSupportReply> replies;
-  collectiveStage(exchange, "bh.seed.fof.donor.evaluate", [&] {
-    replies.resize(routed.size());
-    std::vector<double> best(routed.size(), -1.0);
-    for (std::size_t i = 0; i < routed.size(); ++i) {
-      replies[i].bh_id = routed[i].bh_id;
-      replies[i].query_index = routed[i].query_index;
-      replies[i].round = routed[i].round;
-      replies[i].responder_rank = rank;
-    }
-    if (routed.empty()) return;
-    const physics::BhProximityFilter filter(routed, m_box);
-    const physics::BhOwnedLeafView leaves{in.owned_leaf_mask};
-    std::vector<std::uint32_t> hits;
-    for (std::size_t row = 0; row < state.cells.size(); ++row) {
-      if (!leaves.owned(row)) continue;
-      filter.matches({state.cells.center_x_comoving[row], state.cells.center_y_comoving[row],
-                      state.cells.center_z_comoving[row]}, hits);
-      for (const std::uint32_t qi : hits) {
-        const double rho = state.gas_cells.density_code[row];
-        const std::uint64_t id = state.gas_cells.gas_cell_id[row];
-        if (rho > best[qi] || (rho == best[qi] && id < replies[qi].rows)) {
-          best[qi] = rho;
-          replies[qi].rows = id;
-          replies[qi].accumulators[0] = rho;
-        }
+    for (auto& [key, list] : members) {
+      const std::size_t keep = std::min(core_size, list.size());
+      std::partial_sort(list.begin(), list.begin() + static_cast<std::ptrdiff_t>(keep), list.end());
+      for (std::size_t i = 0; i < keep; ++i) {
+        member_send[wanted.at(key).first].push_back(FofCoreMember{key, list[i].first, list[i].second});
       }
     }
   });
-  // returnReplies matches the reply list against the queries it routed.
-  const std::vector<physics::BhSupportReply> answers = exchange.returnReplies(replies);
+  const auto members = exchangeRecords(exchange, "bh.seed.fof.core.members", member_send);
+  std::vector<std::uint8_t> core_bytes;
   std::vector<std::vector<physics::BhHaloSeedCandidate>> candidate_send(world);
-  collectiveStage(exchange, "bh.seed.fof.donor.choose", [&] {
-    std::vector<double> best(queries.size(), -1.0);
-    for (const physics::BhSupportReply& a : answers) {
-      if (a.rows == 0U) continue;
-      physics::BhHaloSeedCandidate& c = query_halo.at(a.query_index)->candidate;
-      const double rho = a.accumulators[0];
-      if (rho > best[a.query_index] || (rho == best[a.query_index] && a.rows < c.donor_gas_cell_id)) {
-        best[a.query_index] = rho;
-        c.donor_gas_cell_id = a.rows;
-        c.owner_rank = a.responder_rank;
-      }
+  collectiveStage(exchange, "bh.seed.fof.core.merge", [&] {
+    for (const auto& list : members) {
+      for (const FofCoreMember& m : list) halos.at(m.label).core.push_back(m);
     }
-    for (const Halo* h : query_halo) candidate_send[h->candidate.owner_rank].push_back(h->candidate);
+    for (auto& [key, h] : halos) {
+      (void)key;
+      std::sort(h.core.begin(), h.core.end(), [](const FofCoreMember& a, const FofCoreMember& b) {
+        return std::tie(a.distance2, a.id) < std::tie(b.distance2, b.id);
+      });
+      if (h.core.size() > core_size) h.core.resize(core_size);
+      const std::size_t old = core_bytes.size();
+      core_bytes.resize(old + h.core.size() * sizeof(FofCoreMember));
+      if (!h.core.empty()) {
+        std::memcpy(core_bytes.data() + old, h.core.data(), h.core.size() * sizeof(FofCoreMember));
+      }
+      candidate_send[h.candidate.owner_rank].push_back(h.candidate);
+    }
   });
+  const std::vector<std::uint8_t> all_cores = exchange.allgatherBytes(core_bytes);
   const auto received = exchangeRecords(exchange, "bh.seed.fof.candidates", candidate_send);
   return collectiveStage(exchange, "bh.seed.fof.collect", [&] {
+    halo_cores.clear();
+    for (std::size_t at = 0; at + sizeof(FofCoreMember) <= all_cores.size(); at += sizeof(FofCoreMember)) {
+      FofCoreMember m;
+      std::memcpy(&m, all_cores.data() + at, sizeof(FofCoreMember));
+      if (halo_cores.empty() || halo_cores.back().halo_key != m.label) {
+        halo_cores.push_back(physics::BhSeedCoreRecord{m.label, 0U, {}});
+      }
+      halo_cores.back().particle_ids.push_back(m.id);
+    }
     std::vector<physics::BhHaloSeedCandidate> out;
     for (const auto& list : received) out.insert(out.end(), list.begin(), list.end());
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.halo_key < b.halo_key; });
@@ -895,9 +1020,12 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
     const core::BlackHoleEngineConfig& bh = m_config.physics.bh_engine;
     if (bh.seed_model != core::BhSeedModelConfig::kNone && bh.seed_cadence_steps > 0U &&
         in.step_index % bh.seed_cadence_steps == 0U) {
-      const auto candidates = bh.seed_model == core::BhSeedModelConfig::kHaloFof
-          ? distributedHaloCandidates(state, in, *exchange)
-          : serialHaloCandidates(state, in);
+      // halo_fof_serial is the same provider, admitted on one rank only.
+      if (bh.seed_model == core::BhSeedModelConfig::kHaloFofSerial && exchange->worldSize() > 1U) {
+        throw std::runtime_error("halo_fof_serial seeding is a single-rank provider (use halo_fof)");
+      }
+      std::vector<physics::BhSeedCoreRecord> halo_cores;
+      const auto candidates = haloSeedCandidates(state, in, *exchange, halo_cores);
       physics::BhSeedingParameters sp;
       sp.halo_mass_threshold_code = m_config.physics.bh_seed_halo_mass_threshold_code;
       sp.seed_mass_code = m_config.physics.bh_seed_mass_code;
@@ -906,7 +1034,7 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
       physics::ParticleIdPrecommit& ids = in.id_precommit != nullptr ? *in.id_precommit : local_registry;
       physics::PreparedHaloSeeding prepared =
           physics::prepareHaloSeeding(state, candidates, sp, in.step_index, in.interval_index, in.time_end_code, ids,
-                                      *exchange, in.particle_scheduler);
+                                      *exchange, in.particle_scheduler, halo_cores);
       report.seeded_particles_scheduled = prepared.scheduler.has_value();
       physics::publishHaloSeeding(state, prepared, in.particle_scheduler);
       const physics::BhSeedingReport& seeds = prepared.report;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -279,6 +280,12 @@ double ThermochemistrySolver::particleDensity(const ThermochemistryCellInput& in
 
 RateEnvironment ThermochemistrySolver::environment(const ThermochemistryCellInput& input, const NetworkState& n,
                                                    double temperature_k) const {
+  return environmentWithRates(input, n, temperature_k, nullptr);
+}
+
+RateEnvironment ThermochemistrySolver::environmentWithRates(const ThermochemistryCellInput& input,
+                                                            const NetworkState& n, double temperature_k,
+                                                            const UvBackgroundRates* uvb_at_redshift) const {
   RateEnvironment env;
   const double rho = input.mass_density_cgs;
   const auto nuclei = [&](ChemicalElement e) {
@@ -307,7 +314,9 @@ RateEnvironment ThermochemistrySolver::environment(const ThermochemistryCellInpu
   env.h2_column_cm2 = m_species_count > idx(S::kH2) ? n[idx(S::kH2)] * length : 0.0;
   env.visual_extinction_mag = env.hydrogen_nuclei_cm3 * length / k_nh_per_av * env.dust_to_gas_relative_mw;
   if (m_config.uv_background != nullptr) {
-    const UvBackgroundRates uvb = m_config.uv_background->ratesAtRedshift(input.redshift);
+    const UvBackgroundRates uvb = uvb_at_redshift != nullptr
+        ? *uvb_at_redshift
+        : m_config.uv_background->ratesAtRedshift(input.redshift);
     const double shield = m_config.self_shielding
         ? rahmati2013ShieldingFactor(env.hydrogen_nuclei_cm3, env.temperature_k, uvb.gamma_hi_s)
         : 1.0;
@@ -371,9 +380,17 @@ NetworkState ThermochemistrySolver::equilibriumPrimordialState(double temperatur
 CoolingHeatingTerms ThermochemistrySolver::coolingHeating(const ThermochemistryCellInput& input,
                                                           const NetworkState& n, double temperature_k,
                                                           bool atomic_h_he_terms) const {
-  const std::size_t stored = std::max<std::size_t>(m_species_count, k_hybrid_species_count);
   RateEnvironment env = environment(input, n, temperature_k);
   env.atomic_h_he_terms = atomic_h_he_terms;
+  return coolingHeatingInEnvironment(input, n, temperature_k, env);
+}
+
+CoolingHeatingTerms ThermochemistrySolver::coolingHeatingInEnvironment(const ThermochemistryCellInput& input,
+                                                                       const NetworkState& n,
+                                                                       double temperature_k,
+                                                                       RateEnvironment env) const {
+  const std::size_t stored = std::max<std::size_t>(m_species_count, k_hybrid_species_count);
+  const bool atomic_h_he_terms = env.atomic_h_he_terms;
   const double n_e = totalElectronDensity(input, n);
   CoolingHeatingTerms terms = cooling::primordial(env, n, stored, n_e);
   if (!m_config.cosmological && atomic_h_he_terms) {
@@ -513,9 +530,24 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
     return m_config.temperature_floor_k * k_boltzmann_erg_per_k / (gm1 * 1.22 * k_amu_g);
   }();
 
+  // The redshift is fixed over the solve, so the table is read once.
+  UvBackgroundRates uvb_at_redshift;
+  const UvBackgroundRates* uvb = nullptr;
+  if (m_config.uv_background != nullptr) {
+    uvb_at_redshift = m_config.uv_background->ratesAtRedshift(input.redshift);
+    uvb = &uvb_at_redshift;
+    ++output.uv_background_lookups;
+  }
+  const auto cooling_heating = [&](const NetworkState& n, double t, bool atomic_h_he_terms) {
+    RateEnvironment env = environmentWithRates(input, n, t, uvb);
+    env.atomic_h_he_terms = atomic_h_he_terms;
+    return coolingHeatingInEnvironment(input, n, t, env);
+  };
+
   const bool radiation_owns = network && m_config.h_he_owned_by_radiation;
   bool rhs_failed = false;
   const auto rhs = [&](const Vec& x, Vec& f) {
+    ++output.rate_evaluations;
     f.fill(0.0);
     const double u = x[w_index] * u_scale;
     if (!(u > 0.0) || !std::isfinite(u)) { rhs_failed = true; return; }
@@ -533,12 +565,15 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
     } else {
       t = equilibrium_temperature(u, n);
     }
-    const CoolingHeatingTerms terms = coolingHeating(input, n, t, !radiation_owns);
+    // One environment serves the energy equation and the reactions.
+    RateEnvironment env = environmentWithRates(input, n, t, uvb);
+    env.atomic_h_he_terms = !radiation_owns;
+    const CoolingHeatingTerms terms = coolingHeatingInEnvironment(input, n, t, env);
     double du = terms.net();
     if (!network) du = terms.heating - terms.radiative_cooling - terms.chemical_cooling;
     f[w_index] = du / (rho * u_scale);
     if (network) {
-      const RateEnvironment env = environment(input, n, t);
+      env.atomic_h_he_terms = true;  // reactions see the default environment
       const double ne = totalElectronDensity(input, n);
       for (const ReactionDefinition& reaction : m_manifest->reactions) {
         // R01-R09: atomic H/He ionization and recombination.
@@ -574,48 +609,119 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
   // Backward Euler step with Newton iteration and positivity damping.
   std::uint64_t newton_iterations = 0;
   double max_newton_residual = 0.0;
-  const auto be_step = [&](const Vec& x0, double h, Vec& x) -> bool {
+  // Derivatives df/dx by finite differences at `at`, where f_at = f(at).
+  const auto differentiate = [&](const Vec& at, const Vec& f_at, Mat& dfdx) -> bool {
+    Vec f_pert{};
+    for (std::size_t j = 0; j < m; ++j) {
+      Vec xp = at;
+      const double typical = (j == w_index) ? 1.0 : std::max(1.0e-6, atol[j] * 1.0e4);
+      const double delta = 1.0e-7 * std::max(std::abs(at[j]), typical);
+      xp[j] += delta;
+      rhs_failed = false;
+      rhs(xp, f_pert);
+      if (rhs_failed) return false;
+      for (std::size_t i = 0; i < m; ++i) dfdx[i * k_max_unknowns + j] = (f_pert[i] - f_at[i]) / delta;
+    }
+    return true;
+  };
+
+  // Rates and derivatives at the start of the current substep. They depend on
+  // no step length, so the full step, both half steps and every retry from
+  // this state share them.
+  struct Linearization {
+    bool valid = false;
+    Vec at{}, f{};
+    Mat dfdx{};
+  } base;
+  const auto linearize = [&](const Vec& at) {
+    if (base.valid && std::memcmp(base.at.data(), at.data(), sizeof(Vec)) == 0) return;
+    base.valid = false;
+    base.at = at;
+    rhs_failed = false;
+    rhs(at, base.f);
+    base.valid = !rhs_failed && differentiate(at, base.f, base.dfdx);
+  };
+
+  // One Newton update of x for x = x0 + h f(x) with the derivatives dfdx.
+  // Returns false on a singular matrix; `norm` is the applied update in units
+  // of the tolerances and `damped` says positivity shortened it.
+  const auto newton_update = [&](const Vec& x0, double h, const Vec& f, const Mat& dfdx, Vec& x, double& norm,
+                                 bool& damped) -> bool {
+    Vec step{};
+    for (std::size_t i = 0; i < m; ++i) step[i] = -(x[i] - x0[i] - h * f[i]);
+    Mat jac{};
+    for (std::size_t j = 0; j < m; ++j) {
+      for (std::size_t i = 0; i < m; ++i) {
+        jac[i * k_max_unknowns + j] = (i == j ? 1.0 : 0.0) - h * dfdx[i * k_max_unknowns + j];
+      }
+    }
+    if (!luSolve(jac, step, m)) return false;
+    double lambda = 1.0;
+    for (std::size_t i = 0; i < m; ++i) {
+      if (x[i] + step[i] < 0.0 && step[i] < 0.0) {
+        lambda = std::min(lambda, x[i] > 0.0 ? 0.9 * x[i] / -step[i] : 0.0);
+      }
+    }
+    if (lambda <= 0.0) lambda = 1.0;  // species already at zero: allow, positivity checked after
+    damped = lambda < 1.0;
+    norm = 0.0;
+    for (std::size_t i = 0; i < m; ++i) {
+      x[i] += lambda * step[i];
+      norm = std::max(norm, std::abs(lambda * step[i]) /
+                                (atol[i] + m_config.relative_tolerance * std::abs(x[i])));
+    }
+    max_newton_residual = std::max(max_newton_residual, norm);
+    return true;
+  };
+
+  // Iteration with the derivatives held at the substep start. It converges
+  // linearly, not quadratically, so the last update no longer bounds the error
+  // by its square: the update must be 10000 times smaller than the full Newton
+  // test, and it must keep shrinking. Anything else gives up.
+  const auto be_step_held = [&](const Vec& x0, double h, Vec& x) -> bool {
+    if (!base.valid) return false;
     x = x0;
-    Vec f{}, f_pert{};
+    Vec f{};
+    double previous = std::numeric_limits<double>::infinity();
+    for (std::uint32_t it = 0; it < m_config.max_newton_iterations; ++it) {
+      if (it == 0U && std::memcmp(base.at.data(), x.data(), sizeof(Vec)) == 0) {
+        f = base.f;
+      } else {
+        rhs_failed = false;
+        rhs(x, f);
+        if (rhs_failed) return false;
+      }
+      ++newton_iterations;
+      double norm = 0.0;
+      bool damped = false;
+      if (!newton_update(x0, h, f, base.dfdx, x, norm, damped) || damped) return false;
+      if (norm < 1.0e-6) return true;
+      if (!(norm < 0.5 * previous)) return false;
+      previous = norm;
+    }
+    return false;
+  };
+
+  // Full Newton iteration: derivatives at every iterate.
+  const auto be_step_full = [&](const Vec& x0, double h, Vec& x) -> bool {
+    x = x0;
+    Vec f{};
+    Mat dfdx{};
     for (std::uint32_t it = 0; it < m_config.max_newton_iterations; ++it) {
       ++newton_iterations;
       rhs_failed = false;
       rhs(x, f);
-      if (rhs_failed) return false;
-      Vec residual{};
-      for (std::size_t i = 0; i < m; ++i) residual[i] = -(x[i] - x0[i] - h * f[i]);
-      Mat jac{};
-      for (std::size_t j = 0; j < m; ++j) {
-        Vec xp = x;
-        const double typical = (j == w_index) ? 1.0 : std::max(1.0e-6, atol[j] * 1.0e4);
-        const double delta = 1.0e-7 * std::max(std::abs(x[j]), typical);
-        xp[j] += delta;
-        rhs_failed = false;
-        rhs(xp, f_pert);
-        if (rhs_failed) return false;
-        for (std::size_t i = 0; i < m; ++i) {
-          jac[i * k_max_unknowns + j] = (i == j ? 1.0 : 0.0) - h * (f_pert[i] - f[i]) / delta;
-        }
-      }
-      Vec step = residual;
-      if (!luSolve(jac, step, m)) return false;
-      double lambda = 1.0;
-      for (std::size_t i = 0; i < m; ++i) {
-        if (x[i] + step[i] < 0.0 && step[i] < 0.0) {
-          lambda = std::min(lambda, x[i] > 0.0 ? 0.9 * x[i] / -step[i] : 0.0);
-        }
-      }
-      if (lambda <= 0.0) lambda = 1.0;  // species already at zero: allow, positivity checked after
+      if (rhs_failed || !differentiate(x, f, dfdx)) return false;
       double norm = 0.0;
-      for (std::size_t i = 0; i < m; ++i) {
-        x[i] += lambda * step[i];
-        norm = std::max(norm, std::abs(lambda * step[i]) /
-                                  (atol[i] + m_config.relative_tolerance * std::abs(x[i])));
-      }
-      max_newton_residual = std::max(max_newton_residual, norm);
+      bool damped = false;
+      if (!newton_update(x0, h, f, dfdx, x, norm, damped)) return false;
       if (norm < 1.0e-2) return true;
     }
     return false;
+  };
+
+  const auto be_step = [&](const Vec& x0, double h, Vec& x) -> bool {
+    return be_step_held(x0, h, x) || be_step_full(x0, h, x);
   };
 
   // --- initial unknowns ---------------------------------------------------------
@@ -689,6 +795,7 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
     bool final_step = false;
     if (h >= remaining * (1.0 - 1.0e-12)) { h = remaining; final_step = true; }
     Vec x_full{}, x_half{}, x_half2{};
+    linearize(x);
     const bool ok = be_step(x, h, x_full) && be_step(x, 0.5 * h, x_half) && be_step(x_half, 0.5 * h, x_half2);
     bool positive = ok;
     if (ok) {
@@ -759,7 +866,7 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
         ledger.transported_photoionizations[2] += h * input.transported_photo.gamma_heii_s * n[idx(S::kHeII)];
       }
       if (m_config.backend != ThermochemistryBackend::kAnalyticReference) {
-        const CoolingHeatingTerms terms = coolingHeating(input, n, t, !radiation_owns);
+        const CoolingHeatingTerms terms = cooling_heating(n, t, !radiation_owns);
         if (terms.metal_table_clamped) ++metal_clamp_count;  // once per accepted substep
         // Weight the rates like the accepted state: two half steps, or
         // 2 x (two half steps) - full step when it is extrapolated.
@@ -773,7 +880,7 @@ void ThermochemistrySolver::advanceCell(const ThermochemistryCellInput& input, d
           } else {
             t_at = equilibrium_temperature(u_at, n_at);
           }
-          const CoolingHeatingTerms rates_at = coolingHeating(input, n_at, t_at, !radiation_owns);
+          const CoolingHeatingTerms rates_at = cooling_heating(n_at, t_at, !radiation_owns);
           radiative += weight * h * rates_at.radiative_cooling;
           heating += weight * h * rates_at.heating;
         };
