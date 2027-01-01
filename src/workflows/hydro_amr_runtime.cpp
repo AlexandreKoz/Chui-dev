@@ -5945,6 +5945,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
       return ids;
     };
+    std::vector<std::uint64_t> admitted_ids;
     while (fixed_blocks) {
       failure = nullptr;
       try {
@@ -5954,20 +5955,28 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         failure = std::current_exception();
       }
       m_mpi_context.rethrowCollectivePreparationFailure(failure, "fixed-block AMR regrid closure");
-      const std::vector<std::uint64_t> candidates = gatherIds(plan.optional_candidate_ids);
-      const std::uint64_t limit = candidates.size() <= global_budget
-          ? std::numeric_limits<std::uint64_t>::max()
-          : (global_budget == 0U ? 0U : candidates[global_budget - 1U]);
+      const std::vector<std::uint8_t> bytes = m_mpi_context.allgatherBytesBounded(
+          std::span<const std::uint8_t>(
+              reinterpret_cast<const std::uint8_t*>(plan.optional_candidates.data()),
+              plan.optional_candidates.size() * sizeof(amr::ProductionAmrOptionalRank)));
+      std::vector<amr::ProductionAmrOptionalRank> candidates(
+          bytes.size() / sizeof(amr::ProductionAmrOptionalRank));
+      if (!candidates.empty()) std::memcpy(candidates.data(), bytes.data(), bytes.size());
+      std::vector<std::uint64_t> selected = amr::selectProductionAmrOptionalPatchIds(
+          std::move(candidates), global_budget, policy.optional_control.enabled);
       const std::vector<std::uint64_t> blockers = gatherIds(plan.balance_blockers);
       std::vector<std::uint64_t> grown = balance_ids;
       grown.insert(grown.end(), blockers.begin(), blockers.end());
       std::sort(grown.begin(), grown.end());
       grown.erase(std::unique(grown.begin(), grown.end()), grown.end());
-      if (grown.size() == balance_ids.size() && limit == policy.optional_patch_id_limit) {
+      if (grown.size() == balance_ids.size() && policy.restrict_optional_patch_ids &&
+          selected == admitted_ids) {
         break;
       }
       balance_ids = std::move(grown);
-      policy.optional_patch_id_limit = limit;
+      admitted_ids = std::move(selected);
+      policy.admitted_optional_patch_ids = admitted_ids;
+      policy.restrict_optional_patch_ids = true;
     }
     failure = nullptr;
     try {
