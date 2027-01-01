@@ -72,6 +72,7 @@
 #include "workflows/internal/distributed_element_diffusion.hpp"
 #include "workflows/internal/metal_diffusion_topology.hpp"
 #include "workflows/internal/runtime_stage_resource_access.hpp"
+#include "workflows/internal/population_record_admission.hpp"
 #include "workflows/internal/retained_population_growth.hpp"
 #include "workflows/internal/star_formation_geometry.hpp"
 #include "workflows/internal/star_formation_gradients.hpp"
@@ -2811,6 +2812,10 @@ class SourceRuntimeImpl final : public SourceRuntime {
         m_mpi_context.rethrowCollectivePreparationFailure(
             metadata_failure, "source birth/report metadata admission");
         m_star_formation.setBirthTimeCode(plan.event_time_code);
+        struct PopulationRecordGuard {
+          internal::PopulationRecordAdmission& admission;
+          ~PopulationRecordGuard() { admission.cancel(); }
+        } population_record_guard{m_population_record_admission};
         const physics::StarFormationStepReport batch_report =
             m_star_formation.applyFromInputs(
                 context.state,
@@ -2820,6 +2825,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
                 context.integrator_state.step_index,
                 &m_particle_id_registry,
                 metadata_arena->resource());
+        m_population_record_admission.finish(context.state);
         if (batch_report.counters.spawned_particles >
             std::numeric_limits<std::uint64_t>::max() - local_spawned_particles) {
           throw std::overflow_error(
@@ -4499,6 +4505,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     // rows) precedes one collective vote, so a local failure cannot strand
     // peers in the first collective of the distributed feedback path.
     std::optional<physics::StellarPopulationStore> store_storage;
+    core::MemoryReservation store_reservation;
     std::vector<std::uint32_t> star_rows;
     {
       std::exception_ptr prologue_failure;
@@ -4510,6 +4517,12 @@ class SourceRuntimeImpl final : public SourceRuntime {
           if (row < m_owned_leaf_mask.size() && m_owned_leaf_mask[row] != 0U) owned_leaf.push_back(row);
         }
         deposition.setCandidates(state, std::move(owned_leaf));
+        if (m_memory_governor != nullptr) {
+          store_reservation = m_memory_governor->reserve(core::MemoryClass::kPhaseResident,
+              internal::populationRecordStoreBytes(state.star_particles.size()),
+              "sources.stellar_evolution.population_record");
+          store_reservation.commit();
+        }
         store_storage.emplace(state);
         if (!context.active_set.particles_are_subset || context.active_set.particle_indices.empty()) {
           star_rows.reserve(state.star_particles.size());
@@ -4957,6 +4970,9 @@ class SourceRuntimeImpl final : public SourceRuntime {
           }
           plan.execute(m_memory_governor, core::MemoryClass::kCanonicalPersistent,
                        "sources.population_growth");
+          if (species == core::ParticleSpecies::kStar) {
+            m_population_record_admission.begin(state, count, m_memory_governor);
+          }
         }
       } catch (...) {
         local_failure = std::current_exception();
@@ -6182,6 +6198,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
   const RuntimeServices* m_runtime_services = nullptr;
   core::MemoryGovernor* m_memory_governor = nullptr;
   core::HierarchicalTimeBinScheduler* m_growth_scheduler = nullptr;
+  internal::PopulationRecordAdmission m_population_record_admission;
   core::MemoryReservation m_feedback_index_reservation;
   core::MemoryReservation m_feedback_event_reservation;
   core::MemoryReservation m_contiguous_star_batch_reservation;

@@ -4535,6 +4535,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     // reflux payloads, which are Part 3 deliverables: refuse collectively
     // BEFORE any patch advances instead of silently dropping species.
     std::unique_ptr<physics::CompositionFluxAccumulator> composition_flux;
+    core::MemoryReservation composition_delta_reservation;
     // CHUI Part 3: distributed composition transport is supported through the
     // donor-fraction / remote-correction exchanges (Part 2 refused it here).
     bool distributed_composition = false;
@@ -4548,6 +4549,24 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         composition_flux = std::make_unique<physics::CompositionFluxAccumulator>(context.state);
         source_context.face_mass_flux_sink = composition_flux.get();
       }
+    }
+    // A24: the transport delta buffer (lanes x cells) is filled after the
+    // sweep; admit it before any patch advances, on every rank together.
+    {
+      std::exception_ptr delta_failure;
+      try {
+        if (composition_flux != nullptr && m_memory_governor != nullptr) {
+          composition_delta_reservation = m_memory_governor->reserve(
+              core::MemoryClass::kPhaseResident,
+              physics::CompositionFluxAccumulator::deltaBufferBytes(
+                  context.state.gas_composition.laneCount(), context.state.cells.size()),
+              "hydro.amr.composition_delta_buffer");
+          composition_delta_reservation.commit();
+        }
+      } catch (...) {
+        delta_failure = std::current_exception();
+      }
+      m_mpi_context.rethrowCollectivePreparationFailure(delta_failure, "AMR composition delta buffer admission");
     }
     attachGasGravityWork(context, source_context);
     // C04-02/03: on the synchronized distributed path the production donor
