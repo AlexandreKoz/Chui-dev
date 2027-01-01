@@ -2219,6 +2219,19 @@ if(COSMOSIM_ENABLE_TESTS)
                 ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
       set_tests_properties(integration_lifecycle_observables_maps_ranks PROPERTIES
         LABELS "integration;mpi" TIMEOUT 600 FIXTURES_REQUIRED lifecycle_observables_runs)
+      # EXP-S03-a: the maps of an AMR run after `chui run --resume`.
+      find_package(Python3 QUIET COMPONENTS Interpreter)
+      if(Python3_Interpreter_FOUND)
+        foreach(chui_obs_np IN ITEMS 1 2 4)
+          add_test(NAME integration_observables_command_resume_mpi_np${chui_obs_np}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_observables_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_obs_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables/np1/inputs)
+          set_tests_properties(integration_observables_command_resume_mpi_np${chui_obs_np} PROPERTIES
+            LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED lifecycle_observables_runs)
+        endforeach()
+      endif()
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
       add_executable(test_integration_halo_catalogue_mpi tests/integration/test_halo_catalogue_mpi.cpp)
       target_include_directories(test_integration_halo_catalogue_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)

@@ -235,7 +235,7 @@ ObservableMemoryPlan planObservableMemory(const core::SimulationConfig& config, 
   // up to five times on the root (send, gather round, gathered bytes, decoded
   // records, stable-sort scratch).
   const bool distributed = world_size > 1;
-  per_segment += sizeof(lightcone::RaySegment);  // the ordered merge holds a second list
+  per_segment += sizeof(lightcone::RaySegment);  // traced list and ordering list, one entry each
   const std::uint64_t sample_bytes = mul(distributed ? 5U : 2U, sizeof(RaySample), "ray sample bytes");
   const std::uint64_t segment_bytes = mul(max_segments, per_segment, "observable sightline segment bytes");
   const std::uint64_t ray_bytes = mul(max_segments, sample_bytes, "observable ray sample bytes");
