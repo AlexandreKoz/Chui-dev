@@ -68,7 +68,8 @@ The results do not depend on the decomposition.
   `label % world`. No rank gathers the particle catalog. The seed is created on the rank that owns the donor cell.
 * **Seeded-halo memory (order A31).** Each seed remembers up to 32 dark matter particles of its halo, the ones
   nearest the seeding site. A halo is not seeded if a black hole belongs to it, or if it holds at least half of the
-  particles remembered for one seed. So a halo stays seeded after its black hole leaves; after a split, only a part
+  particles remembered for one seed (the settings are `physics.bh_seed_core_particles` and
+  `physics.bh_seed_core_retention`). So a halo stays seeded after its black hole leaves; after a split, only a part
   keeping at least half of a core is protected. The count and the limit are provisional reference values (owner,
   31 December 2026), after the tagged-mass limit of Bhowmick et al. 2021 (arXiv:2105.08055). Using central dark
   matter particles is CHUI's adaptation and is not validated against that paper. Particles are chosen by distance,

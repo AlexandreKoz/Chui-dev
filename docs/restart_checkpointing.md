@@ -928,7 +928,8 @@ streaming verifier expects v26 for magnetized payloads.
   halo seed, as uint64 words `halo_key, step, count, ids...`, identical on every rank. It is restart truth: without
   it a halo whose black hole left could be seeded again. Checkpoints without the block load; their black holes have
   no remembered core. Older builds keep the block as opaque module data but do not use it. The restart format number
-  is unchanged.
+  is unchanged. A checkpoint written before `physics.bh_seed_core_particles` and `physics.bh_seed_core_retention`
+  existed resumes with their defaults (`inert_added_keys_v1`); with seeding on, other values are refused.
 * Reproducibility (order A31): `halo_fof` and `halo_fof_serial` now define halos from dark matter alone, so seeding
   differs from earlier builds.
 * Reproducibility (order C6): seeding, dynamical friction and mergers of `reference_v1` do not depend on the rank

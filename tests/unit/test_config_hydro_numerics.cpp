@@ -130,6 +130,28 @@ void testRestartWithPreviousChemistryTolerance() {
                    .find("thermochemistry_abundance_absolute_tolerance = 1e-12") != std::string::npos);
 }
 
+// A checkpoint written before the seeded-halo memory settings existed resumes.
+void testRestartWithoutSeedCoreKeys() {
+  const auto current = co::loadFrozenConfigFromString("[mode]\nmode = zoom_in\n[physics]\nenable_black_hole_agn = true\nbh_engine_model = reference_v1\n"
+                                                   "bh_supply_model = bondi\nbh_kernel_radius_min_kpc_phys = 0.1\n"
+                                                   "bh_kernel_radius_max_kpc_phys = 1.0\nbh_kernel_target_gas_mass_code = 1.0e-3\n"
+                                                   "bh_disk_viscous_time_years = 1.0e6\nagn_feedback_model = channels_v1\n"
+                                                   "agn_thermal_efficiency = 0.015\n", "restart");
+  cosmosim::io::RestartReadResult old;
+  old.normalized_config_text = current.normalized_text;
+  for (const std::string key : {"\nbh_seed_core_particles = ", "\nbh_seed_core_retention = "}) {
+    const auto position = old.normalized_config_text.find(key);
+    CHUI_REQUIRE(position != std::string::npos);
+    old.normalized_config_text.erase(position, old.normalized_config_text.find('\n', position + 1U) - position);
+  }
+  old.normalized_config_hash_hex = co::stableConfigHashHex(old.normalized_config_text);
+  old.provenance = co::makeProvenanceRecord(old.normalized_config_hash_hex, "test", 0, old.normalized_config_text);
+  old.payload_integrity_verified = true;
+  const std::string record = cosmosim::io::restartConfigurationCompatibilityRecord(old, current);
+  CHUI_REQUIRE(record.find("added_key=physics.bh_seed_core_particles") != std::string::npos);
+  CHUI_REQUIRE(record.find("added_key=physics.bh_seed_core_retention") != std::string::npos);
+}
+
 // A13 changed three effective-multiphase defaults and the table itself. A run
 // without that model resumes across the changed defaults; a run that evolved
 // gas with the old table does not, even with identical parameters.
@@ -183,6 +205,7 @@ int main() {
   testRoundTrip();
   testRestartWithoutNeighbourThresholdKey();
   testRestartWithPreviousChemistryTolerance();
+  testRestartWithoutSeedCoreKeys();
   testFailClosedValidation();
   return 0;
 }
