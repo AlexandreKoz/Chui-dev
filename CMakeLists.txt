@@ -2285,6 +2285,7 @@ if(COSMOSIM_ENABLE_TESTS)
       target_compile_definitions(test_integration_lifecycle_amr_gas_blocks_derefined
         PRIVATE CHUI_LIFECYCLE_BLOCKS CHUI_LIFECYCLE_BLOCKS_LATE)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
+      chui_add_lifecycle_test(lifecycle_agn tests/integration/test_lifecycle_agn.cpp)
       add_test(NAME integration_lifecycle_observables_maps_ranks
         COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
                 ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
@@ -2301,6 +2302,24 @@ if(COSMOSIM_ENABLE_TESTS)
           set_tests_properties(integration_observables_command_resume_mpi_np${chui_obs_np} PROPERTIES
             LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
             FIXTURES_REQUIRED lifecycle_observables_runs)
+        endforeach()
+      endif()
+      if(Python3_Interpreter_FOUND)
+        foreach(chui_agn_np IN ITEMS 1 2 4)
+          add_test(NAME integration_agn_channels_command_resume_mpi_np${chui_agn_np}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_agn_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_agn_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_agn/np${chui_agn_np}/inputs)
+          set_tests_properties(integration_agn_channels_command_resume_mpi_np${chui_agn_np} PROPERTIES
+            LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED lifecycle_agn_runs)
+          add_test(NAME integration_agn_overlap_command_resume_mpi_np${chui_agn_np}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_agn_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_agn_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_agn/np${chui_agn_np}/inputs two_holes)
+          set_tests_properties(integration_agn_overlap_command_resume_mpi_np${chui_agn_np} PROPERTIES
+            LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED lifecycle_agn_runs)
         endforeach()
       endif()
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
