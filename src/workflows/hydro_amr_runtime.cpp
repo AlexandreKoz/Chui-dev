@@ -5939,12 +5939,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
       std::vector<double> local;
       try {
         if (m_memory_governor != nullptr) {
-          // Send and gathered copies, the planner's own copy and its index.
           face_cell_reservation = m_memory_governor->reserve(
               core::MemoryClass::kPhaseResident,
-              core::checkedMemoryBytesMultiply(
-                  global_cells + 2U * local_cells, stride * sizeof(double) + 5U * sizeof(std::uint64_t),
-                  "AMR face-cell exchange"),
+              amr::productionAmrFaceExchangeBytes(local_cells, global_cells, stride),
               "hydro.amr_regrid.face_cells");
           face_cell_reservation.commit();
         }

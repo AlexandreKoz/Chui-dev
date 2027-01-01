@@ -727,9 +727,22 @@ void testJumpOnPatchFaceIsFlagged() {
   CHUI_REQUIRE(remote.operations.size() == 1U);
 }
 
+// A33: the reservation must cover every copy alive during the allgather
+// (send, result, gathered and receive buffer), on any rank count.
+void testFaceExchangeReservationCoversTransport() {
+  constexpr std::size_t stride = 12U;
+  constexpr std::uint64_t local = 1000U;
+  for (const std::uint64_t ranks : {1U, 2U, 4U, 64U}) {
+    const std::uint64_t global = ranks * local;
+    CHUI_REQUIRE(amr::productionAmrFaceExchangeBytes(local, global, stride) >=
+                 (3U * global + local) * stride * sizeof(double));
+  }
+}
+
 }  // namespace
 
 int main() {
+  testFaceExchangeReservationCoversTransport();
   testJumpOnPatchFaceIsFlagged();
   testOneBudgetKeepsBenefitRanking();
   testPhysicsIndicators();

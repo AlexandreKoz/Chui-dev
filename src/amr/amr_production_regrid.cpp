@@ -534,6 +534,24 @@ std::size_t productionAmrFaceCellStride(
   return k_face_base + speciesLanes(state, policy);
 }
 
+std::uint64_t productionAmrFaceExchangeBytes(
+    std::uint64_t local_cells, std::uint64_t global_cells, std::size_t stride) {
+  // During the allgather: the send copy (L), the result vector, the transport's
+  // gathered bytes and its receive buffer (3 G). While planning: the send copy,
+  // the result and the planner's own copy (2 L + G) and one index entry a cell.
+  constexpr std::uint64_t k_index_bytes = 5U * sizeof(std::uint64_t);
+  const std::uint64_t copies = core::checkedMemoryBytesAdd(
+      core::checkedMemoryBytesMultiply(global_cells, 3U, "AMR face-cell copies"),
+      core::checkedMemoryBytesMultiply(local_cells, 2U, "AMR face-cell copies"),
+      "AMR face-cell copies");
+  return core::checkedMemoryBytesAdd(
+      core::checkedMemoryBytesMultiply(copies, stride * sizeof(double), "AMR face-cell payload"),
+      core::checkedMemoryBytesMultiply(
+          core::checkedMemoryBytesAdd(local_cells, global_cells, "AMR face-cell index"),
+          k_index_bytes, "AMR face-cell index"),
+      "AMR face-cell exchange");
+}
+
 namespace {
 template <class Fn>
 void forEachFaceCell(const core::SimulationState& state, Fn&& fn) {

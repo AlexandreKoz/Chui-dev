@@ -167,6 +167,10 @@ struct ProductionAmrRegridPolicy {
     const core::SimulationState& state, const ProductionAmrRegridPolicy& policy);
 // Cells of this rank's leaf patches that touch a face of their patch.
 [[nodiscard]] std::size_t countProductionAmrFaceCells(const core::SimulationState& state);
+// Peak bytes of one face-cell exchange and the planning that reads it, for
+// `local_cells` of this rank among `global_cells` of all ranks.
+[[nodiscard]] std::uint64_t productionAmrFaceExchangeBytes(
+    std::uint64_t local_cells, std::uint64_t global_cells, std::size_t stride);
 void appendProductionAmrFaceCells(
     const core::SimulationState& state, const ProductionAmrRegridPolicy& policy,
     std::vector<double>& out);
