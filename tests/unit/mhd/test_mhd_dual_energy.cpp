@@ -237,7 +237,7 @@ struct LevelRun {
 // The cold flow of testColdAdvection on the level stepper, with a weak uniform
 // field, carried diagonally so it crosses x, y and z patch faces.
 LevelRun coldLevel(bool dual_energy, std::array<std::int64_t, 3> patch_cells,
-                   std::uint32_t tile_cells = 0U) {
+                   std::uint32_t tile_cells = 0U, bool shock_sensor = false) {
   constexpr std::array<std::int64_t, 3> cells{16, 8, 8};
   constexpr std::array<double, 3> spacing{1.0 / 16.0, 1.0 / 8.0, 1.0 / 8.0};
   constexpr double pressure = 6.0e-7;
@@ -259,6 +259,7 @@ LevelRun coldLevel(bool dual_energy, std::array<std::int64_t, 3> patch_cells,
   policy.gamma_adiabatic = k_gamma;
   MhdLevelStepperConfig config{};
   if (dual_energy) config.dual_energy = MhdDualEnergyThresholds{};
+  if (shock_sensor) config.dual_energy->shock_sensor = true;
   if (tile_cells != 0U) {
     config.tiled_execution = true;
     config.tile_cells = tile_cells;
@@ -348,6 +349,24 @@ void testLevelStepper() {
     CHUI_REQUIRE(std::abs(other->ledger.absolute_kinetic_dominated -
                           one.ledger.absolute_kinetic_dominated) <=
                  1.0e-9 * one.ledger.absolute_kinetic_dominated);
+  }
+}
+
+// entropy_shock_v1 leaves the cold flow (no shock) as entropy_v1 has it, with
+// any patch or tile layout.
+void testColdFlowWithShockSensor() {
+  const LevelRun plain = coldLevel(true, {16, 8, 8});
+  for (const LevelRun& sensed : {coldLevel(true, {16, 8, 8}, 0U, true),
+                                 coldLevel(true, {8, 4, 4}, 0U, true),
+                                 coldLevel(true, {16, 8, 8}, 4U, true)}) {
+    CHUI_REQUIRE(!sensed.refused && sensed.worst_pressure_error < 0.1);
+    CHUI_REQUIRE(sensed.state.size() == plain.state.size());
+    double worst = 0.0;
+    for (std::size_t i = 0; i < plain.state.size(); ++i) {
+      worst = std::max(worst, std::abs(sensed.state[i] - plain.state[i]));
+    }
+    std::printf("level cold with sensor: difference from entropy_v1 %.3e\n", worst);
+    CHUI_REQUIRE(worst < 1.0e-8);
   }
 }
 
@@ -523,10 +542,10 @@ double streamVelocity(std::size_t i, double bulk) {
 
 // Cells within 3 of the contact, which starts at cell face N/2 and moves at U.
 template <class Pressure>
-Streams samplePostShock(double bulk, Pressure pressure) {
+Streams samplePostShock(double bulk, double time, Pressure pressure) {
   Streams out{};
   const double n = static_cast<double>(k_stream_cells);
-  const double contact = std::fmod(0.5 * n + bulk * k_stream_time, n);
+  const double contact = std::fmod(0.5 * n + bulk * time, n);
   const double exact = exactPostShockPressure();
   int count = 0;
   for (std::size_t i = 0; i < k_stream_cells; ++i) {
@@ -543,15 +562,23 @@ Streams samplePostShock(double bulk, Pressure pressure) {
   return out;
 }
 
-Streams mhdStreams(double bulk, bool dual) {
-  const auto profile = [bulk](const std::array<double, 3>& x) {
+// `axis` is the flow direction; `patch_cells` along it cuts the box into patches.
+Streams mhdStreams(double bulk, bool dual, bool shock_sensor = false, double step_factor = 0.3,
+                   std::int64_t patch_cells = k_stream_cells, std::size_t axis = 0U,
+                   double end_time = k_stream_time, std::vector<double>* entropy_out = nullptr,
+                   std::int64_t transverse = 4) {
+  const auto profile = [bulk, axis](const std::array<double, 3>& x) {
     cosmosim::mhd::test::GasPrimitive w{};
-    w.velocity = {streamVelocity(static_cast<std::size_t>(x[0]), bulk), 0.0, 0.0};
+    w.velocity[axis] = streamVelocity(static_cast<std::size_t>(x[axis]), bulk);
     w.pressure = k_stream_p0;
     return w;
   };
-  cosmosim::mhd::test::TestLevel level({k_stream_cells, 4, 4}, {k_stream_cells, 4, 4},
-                                       {1.0, 1.0, 1.0}, cosmosim::mhd::test::periodicDomain());
+  std::array<std::int64_t, 3> cells{transverse, transverse, transverse};
+  std::array<std::int64_t, 3> patch{transverse, transverse, transverse};
+  cells[axis] = k_stream_cells;
+  patch[axis] = patch_cells;
+  cosmosim::mhd::test::TestLevel level(cells, patch, {1.0, 1.0, 1.0},
+                                       cosmosim::mhd::test::periodicDomain());
   level.initialize(profile, {0.0, 0.0, 0.0}, [](MhdAxis, std::array<double, 3>, double) { return 0.0; },
                    1.0, k_gamma);
   MhdNumericsPolicy policy{};
@@ -560,11 +587,12 @@ Streams mhdStreams(double bulk, bool dual) {
   if (dual) {
     level.enableEntropy(profile, k_gamma);
     config.dual_energy = MhdDualEnergyThresholds{};
+    config.dual_energy->shock_sensor = shock_sensor;
   }
   MhdLevelStepper stepper = level.makeStepper(policy, config);
-  const double dt = 0.3 / (std::abs(bulk) + 2.5);
-  const int steps = static_cast<int>(std::ceil(k_stream_time / dt));
-  const double exact_dt = k_stream_time / steps;
+  const double dt = step_factor / (std::abs(bulk) + 2.5);
+  const int steps = static_cast<int>(std::ceil(end_time / dt));
+  const double exact_dt = end_time / steps;
   try {
     for (int step = 0; step < steps; ++step) {
       if (!stepper.advance(cosmosim::mhd::test::isolatedInterval(step * exact_dt, exact_dt), {}).accepted) {
@@ -575,16 +603,72 @@ Streams mhdStreams(double bulk, bool dual) {
     std::printf("streams mhd U=%g refused: %.200s\n", bulk, error.what());
     return {0.0, 0.0, true};
   }
-  const MhdGasStateSoa& gas = level.gas(0);
-  const MhdPatchGeometry& g = level.binding(0).geometry;
-  return samplePostShock(bulk, [&](std::size_t i) {
-    const std::size_t c = g.cellIndex(i, 0, 0);
+  const auto entropy = [&](std::size_t i) {
+    std::array<std::int64_t, 3> c{0, 0, 0};
+    c[axis] = static_cast<std::int64_t>(i);
+    return level.cellValue(dual ? 6U : 4U, c);
+  };
+  if (entropy_out != nullptr) {
+    for (std::size_t i = 0; i < k_stream_cells; ++i) entropy_out->push_back(entropy(i));
+  }
+  return samplePostShock(bulk, end_time, [&](std::size_t i) {
+    std::array<std::int64_t, 3> c{0, 0, 0};
+    c[axis] = static_cast<std::int64_t>(i);
+    const double rho = level.cellValue(0U, c);
     if (dual) {
-      return gas.entropy()[c] * std::pow(gas.rho()[c], k_gamma - 1.0);  // p = s rho^gamma
+      return level.cellValue(6U, c) * std::pow(rho, k_gamma - 1.0);  // lane is rho s
     }
-    return (k_gamma - 1.0) *
-        (gas.totalEnergy()[c] - 0.5 * gas.momentumX()[c] * gas.momentumX()[c] / gas.rho()[c]);
+    const double momentum = level.cellValue(1U + axis, c);
+    return (k_gamma - 1.0) * (level.cellValue(4U, c) - 0.5 * momentum * momentum / rho);
   });
+}
+
+// Owner decision of 1 January 2027: straight shocks in cold supersonic gas keep
+// their heat at small time steps with entropy_shock_v1. entropy_v1 loses it all.
+// A 1D problem, with three transverse cells (the ghost depth) to keep the 7500
+// steps short. The two runs are separate ctest entries.
+void testShockHeat(bool shock_sensor) {
+  constexpr double factor = 0.03;
+  const Streams run = mhdStreams(10.0, true, shock_sensor, factor, k_stream_cells, 0U,
+                                 k_stream_time, nullptr, 3);
+  std::printf("shock heat U=10 factor %g, sensor %d: %.4f\n", factor, shock_sensor ? 1 : 0,
+              run.heat);
+  CHUI_REQUIRE(!run.refused);
+  if (shock_sensor) {
+    CHUI_REQUIRE(std::abs(run.heat - 1.0) < 0.05);
+  } else {
+    CHUI_REQUIRE(run.heat < 0.1);
+  }
+}
+
+void testShockSensorLayouts() {
+  constexpr double factor = 0.03;
+  constexpr double short_time = 6.0;  // enough to compare decompositions
+  // Patches along each flow direction: the sensor reads across patch faces on
+  // every axis. Run at rest: in fast cold flow round-off flips single flags, and
+  // 1e-12 in the initial velocity already moves the result by percents (contract
+  // section 8), so layouts cannot be compared to round-off there.
+  std::vector<double> unsensed;
+  std::vector<double> one;
+  (void)mhdStreams(0.0, true, false, factor, k_stream_cells, 0U, short_time, &unsensed);
+  (void)mhdStreams(0.0, true, true, factor, k_stream_cells, 0U, short_time, &one);
+  double effect = 0.0;
+  for (std::size_t i = 0; i < one.size(); ++i) {
+    effect = std::max(effect, std::abs(unsensed[i] - one[i]) / std::abs(one[i]));
+  }
+  CHUI_REQUIRE(effect > 0.1);
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    std::vector<double> many;
+    const Streams cut = mhdStreams(0.0, true, true, factor, 8, axis, short_time, &many);
+    CHUI_REQUIRE(!cut.refused && many.size() == one.size());
+    double worst = 0.0;
+    for (std::size_t i = 0; i < one.size(); ++i) {
+      worst = std::max(worst, std::abs(many[i] - one[i]) / std::abs(one[i]));
+    }
+    std::printf("shock sensor axis %zu, 8-cell patches: entropy difference %.3e, effect %.3e\n",
+                axis, worst, effect);
+    CHUI_REQUIRE(worst < 1.0e-8);
+  }
 }
 
 Streams hydroStreams(double bulk, bool dual, double eta = MhdDualEnergyThresholds{}.eta) {
@@ -651,7 +735,7 @@ Streams hydroStreams(double bulk, bool dual, double eta = MhdDualEnergyThreshold
   } catch (const std::exception&) {
     return {0.0, 0.0, true};
   }
-  return samplePostShock(bulk, [&](std::size_t i) {
+  return samplePostShock(bulk, k_stream_time, [&](std::size_t i) {
     const auto u = conserved.loadCell(i);
     if (dual) {
       // The thermal energy the hydro selection hands to the canonical state.
@@ -858,6 +942,16 @@ void testCosmicRayRefusals() {
 }
 
 int main(int argc, char** argv) {
+  // entropy_shock_v1 has ctest entries of its own, to stay inside the time limit.
+  if (argc > 1 && std::string_view(argv[1]) == "shock") {
+    testColdFlowWithShockSensor();
+    testShockSensorLayouts();
+    return 0;
+  }
+  if (argc > 1 && std::string_view(argv[1]).starts_with("shock-heat")) {
+    testShockHeat(std::string_view(argv[1]) == "shock-heat");
+    return 0;
+  }
   testCosmicRayLane();
   testCosmicRayRefusals();
   testCosmicRaySignalSpeeds();

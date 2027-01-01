@@ -1444,7 +1444,8 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     stepper_config.tiled_execution = true;
     if (dualEnergy()) {
       stepper_config.dual_energy = mhd::MhdDualEnergyThresholds{
-          m_config.mhd.dual_energy_eta, m_config.mhd.dual_energy_neighbor_eta};
+          m_config.mhd.dual_energy_eta, m_config.mhd.dual_energy_neighbor_eta,
+          m_config.mhd.dual_energy == core::MhdDualEnergyConfigMode::kEntropyShockV1};
     }
     m_stepper = std::make_unique<mhd::MhdLevelStepper>(m_policy, m_level_domain, std::move(bindings),
                                                        m_remote, stepper_config);
@@ -1481,8 +1482,9 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
   if (dualEnergy() && m_config.mhd.nonideal.enabled && m_stepper->levelCount() > 1 &&
       !m_warned_unqualified && m_transport.rank() == 0) {
     m_warned_unqualified = true;
-    std::cerr << "WARNING: unqualified run: mhd.dual_energy=entropy_v1 with non-ideal MHD and "
-                 "AMR is not yet qualified (order B11)\n";
+    std::cerr << "WARNING: unqualified run: mhd.dual_energy="
+              << core::mhdDualEnergyConfigModeToString(m_config.mhd.dual_energy)
+              << " with non-ideal MHD and AMR is not yet qualified (order B11)\n";
   }
   if (m_composition_transport) {
     resolveCompositionNeighbours(state);

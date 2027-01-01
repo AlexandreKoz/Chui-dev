@@ -20,6 +20,7 @@
 #include "cosmosim/core/openmp_runtime.hpp"
 #include "cosmosim/core/terminal_fault.hpp"
 #include "mhd/internal/mhd_nonideal_slot_layout.hpp"
+#include "mhd/internal/mhd_shock_sensor.hpp"
 #include "mhd/internal/mhd_tile_plan.hpp"
 
 #if COSMOSIM_HAVE_OPENMP
@@ -381,6 +382,12 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
                !(m_config.dual_energy->eta2 >= 0.0) || !std::isfinite(m_config.dual_energy->eta2))) {
     throw MhdError(MhdErrorCode::kInvalidField,
                    makeContext("mhd_level_stepper", "dual-energy thresholds must be positive"));
+  }
+  if (dual && m_config.dual_energy->shock_sensor &&
+      m_policy.ghostCells() < static_cast<std::size_t>(internal::k_shock_sensor_reach)) {
+    throw MhdError(MhdErrorCode::kInvalidField,
+                   makeContext("mhd_level_stepper",
+                               "the dual-energy shock sensor needs PPM reconstruction"));
   }
   for (const PatchRuntime& patch : m_local) {
     if (patch.binding.gas != nullptr && patch.binding.gas->hasEntropy() != dual) {
@@ -1221,6 +1228,9 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
       const std::size_t cell = g.cellIndex(ui, uj, uk);
       std::array<double, 9> energy{};
       energy[0] = gas.rho()[cell];
+      energy[1] = gas.momentumX()[cell] / energy[0];  // for the shock sensor
+      energy[2] = gas.momentumY()[cell] / energy[0];
+      energy[3] = gas.momentumZ()[cell] / energy[0];
       energy[4] = gas.totalEnergy()[cell];
       append(energy);
       for (std::size_t extra = 9U; extra < m_cell_values; ++extra) {
@@ -1315,6 +1325,9 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
     if (m_halo_energy_mode) {
       std::array<double, 9> energy{};
       energy[0] = mean.rho_comoving;
+      energy[1] = mean.momentum_density_x_comoving / mean.rho_comoving;
+      energy[2] = mean.momentum_density_y_comoving / mean.rho_comoving;
+      energy[3] = mean.momentum_density_z_comoving / mean.rho_comoving;
       energy[4] = mean.total_energy_density_comoving;
       append(energy);
       for (std::size_t extra = 9U; extra < m_cell_values; ++extra) {
@@ -2203,6 +2216,9 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       slot.face_samples.resize(static_cast<std::size_t>(max_face_samples), 0.0);
     }
     slot.values.reserve(max_item_values);
+    if (shockStencilCount() > slot.shock_stencil.size()) {
+      slot.shock_stencil.resize(shockStencilCount(), 0.0);
+    }
   }
   m_exchange_scratch.reserve(maxLocalExchangeValues());
   m_allocated_nonideal = m_allocated_nonideal || nonideal;
@@ -2224,6 +2240,32 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       throw MhdError(MhdErrorCode::kMemoryBudgetExceeded, std::move(failure));
     }
   }
+}
+
+MhdLevelStepper::ShockGhostLayout MhdLevelStepper::shockGhostLayout(
+    const MhdPatchGeometry& g) noexcept {
+  constexpr auto reach = static_cast<std::size_t>(internal::k_shock_sensor_reach);
+  const std::array<std::size_t, 3> plane{g.ny * g.nz, g.nz * g.nx, g.nx * g.ny};
+  ShockGhostLayout layout{};
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    for (std::size_t side = 0; side < 2U; ++side) {
+      layout.offset[axis][side] = layout.cells;
+      layout.cells += reach * plane[axis];
+    }
+  }
+  return layout;
+}
+
+// rho and three velocities per ghost cell, for the largest local patch.
+std::size_t MhdLevelStepper::shockStencilCount() const noexcept {
+  if (!m_config.dual_energy || !m_config.dual_energy->shock_sensor) {
+    return 0U;
+  }
+  std::size_t largest = 0U;
+  for (const PatchRuntime& patch : m_local) {
+    largest = std::max(largest, shockGhostLayout(patch.binding.geometry).cells);
+  }
+  return 4U * largest;
 }
 
 void MhdLevelStepper::snapshotRollback() {
@@ -2515,11 +2557,12 @@ void MhdLevelStepper::idealStage(double alpha, double beta, double weight, doubl
   });
   reconcileFaces(false, nullptr);
   // Stage 1 enters the final state with weight 1/2 (Y = Y0/2 + ...).
-  selectDualEnergy(scale_factor, alpha == 0.0 ? 0.5 : 1.0);
+  selectDualEnergy(scale_factor, alpha == 0.0 ? 0.5 : 1.0,
+                   m_config.dual_energy && m_config.dual_energy->shock_sensor);
 }
 
 void MhdLevelStepper::neighbourhoodEnergy(std::size_t patch_index, BatchSlot& slot,
-                                          double scale_factor) {
+                                          double scale_factor, bool detect_shocks) {
   PatchRuntime& patch = m_local[patch_index];
   const MhdPatchGeometry& g = patch.binding.geometry;
   const std::span<const double> energy = std::as_const(*patch.binding.gas).totalEnergy();
@@ -2554,8 +2597,46 @@ void MhdLevelStepper::neighbourhoodEnergy(std::size_t patch_index, BatchSlot& sl
       }
     }
   }
+  // Shock sensor input beyond the patch faces: rho and velocity of up to three
+  // ghost layers per face. NaN marks a cell that does not exist.
+  constexpr std::int64_t reach = internal::k_shock_sensor_reach;
+  const ShockGhostLayout ghosts = shockGhostLayout(g);
+  const auto ghostSlot = [&](std::size_t axis, const std::array<std::int64_t, 3>& p) {
+    const bool low = p[axis] < 0;
+    const auto depth = static_cast<std::size_t>(low ? -p[axis] - 1 : p[axis] - n[axis]);
+    const std::size_t t1 = (axis + 1U) % 3U;
+    const std::size_t t2 = (axis + 2U) % 3U;
+    const auto width = static_cast<std::size_t>(n[t1]);
+    return ghosts.offset[axis][low ? 0U : 1U] +
+        depth * width * static_cast<std::size_t>(n[t2]) +
+        static_cast<std::size_t>(p[t2]) * width + static_cast<std::size_t>(p[t1]);
+  };
+  const std::span<double> stencil = detect_shocks ? slot.shock_stencil.span() : std::span<double>{};
+  if (detect_shocks) {
+    std::fill(stencil.begin(), stencil.end(), std::numeric_limits<double>::quiet_NaN());
+  }
   // Neighbours held by other patches: only ghosts across one face count.
-  const auto take = [&](std::array<std::int64_t, 3> ghost, double value) {
+  const auto take = [&](std::array<std::int64_t, 3> ghost, double rho,
+                        const std::array<double, 3>& velocity, double value) {
+    if (detect_shocks) {
+      std::size_t beyond = 0U;
+      std::size_t face = 0U;
+      bool reached = true;
+      for (std::size_t axis = 0; axis < 3U; ++axis) {
+        if (ghost[axis] < 0 || ghost[axis] >= n[axis]) {
+          ++beyond;
+          face = axis;
+        }
+        reached = reached && ghost[axis] >= -reach && ghost[axis] < n[axis] + reach;
+      }
+      if (beyond == 1U && reached) {
+        const std::size_t index = ghostSlot(face, ghost);
+        stencil[index] = rho;
+        for (std::size_t component = 0; component < 3U; ++component) {
+          stencil[(component + 1U) * ghosts.cells + index] = velocity[component];
+        }
+      }
+    }
     std::size_t outside = 0U;
     for (std::size_t axis = 0; axis < 3U; ++axis) {
       if (ghost[axis] == -1 || ghost[axis] == n[axis]) {
@@ -2595,7 +2676,8 @@ void MhdLevelStepper::neighbourhoodEnergy(std::size_t patch_index, BatchSlot& sl
     for (std::int64_t k = item.dst_box.lo[2]; k < item.dst_box.hi[2]; ++k) {
       for (std::int64_t j = item.dst_box.lo[1]; j < item.dst_box.hi[1]; ++j) {
         for (std::int64_t i = item.dst_box.lo[0]; i < item.dst_box.hi[0]; ++i) {
-          take({i, j, k}, values[cursor + 4U]);
+          take({i, j, k}, values[cursor],
+               {values[cursor + 1U], values[cursor + 2U], values[cursor + 3U]}, values[cursor + 4U]);
           cursor += m_cell_values;
         }
       }
@@ -2603,13 +2685,58 @@ void MhdLevelStepper::neighbourhoodEnergy(std::size_t patch_index, BatchSlot& sl
   }
   std::uint64_t ignored_fallbacks = 0U;
   for (const ProlongCell& recipe : plan.prolong_cells) {
+    const MhdPrimitiveState w = prolongedPrimitive(recipe, slot, ignored_fallbacks);
     take({static_cast<std::int64_t>(recipe.dst[0]), static_cast<std::int64_t>(recipe.dst[1]),
           static_cast<std::int64_t>(recipe.dst[2])},
-         prolongedPrimitive(recipe, slot, ignored_fallbacks).pressure_comoving);
+         w.rho_comoving, {w.vel_x_peculiar, w.vel_y_peculiar, w.vel_z_peculiar},
+         w.pressure_comoving);
+  }
+  if (!detect_shocks) {
+    return;
+  }
+  // One flag per cell, in an increment lane the stage has already consumed.
+  const MhdGasStateSoa& gas = *patch.binding.gas;
+  const std::span<const double> entropy = gas.entropy();
+  const std::array<std::span<const double>, 3> momentum{gas.momentumX(), gas.momentumY(),
+                                                        gas.momentumZ()};
+  const std::span<double> flag = patch.increment.rho();
+  const double gamma = m_policy.gamma_adiabatic;
+  const std::array<double, 3> spacing{g.dx_comoving, g.dy_comoving, g.dz_comoving};
+  for (c[2] = 0; c[2] < n[2]; ++c[2]) {
+    for (c[1] = 0; c[1] < n[1]; ++c[1]) {
+      for (c[0] = 0; c[0] < n[0]; ++c[0]) {
+        const std::size_t cell = at(c);
+        // Field 0 is rho, 1..3 the velocity, of the cell `offset` away.
+        const auto read = [&](std::size_t field, std::size_t axis, int offset) {
+          std::array<std::int64_t, 3> other = c;
+          other[axis] += offset;
+          if (other[axis] < 0 || other[axis] >= n[axis]) {
+            if (patch.boundary.lower[axis] != MhdBoundaryKind::kPeriodic) {
+              return stencil[field * ghosts.cells + ghostSlot(axis, other)];
+            }
+            other[axis] = ((other[axis] % n[axis]) + n[axis]) % n[axis];
+          }
+          const std::size_t from = at(other);
+          return field == 0U ? gas.rho()[from] : momentum[field - 1U][from] / gas.rho()[from];
+        };
+        const double rho = gas.rho()[cell];
+        // The lane holds rho s, so p = lane * rho^(gamma - 1).
+        const double pressure = std::max(0.0, entropy[cell] * std::pow(rho, gamma - 1.0));
+        flag[cell] = internal::isShockCell(
+                         [&](std::size_t component, std::size_t axis, int offset) {
+                           return read(component + 1U, axis, offset);
+                         },
+                         [&](std::size_t axis, int offset) { return read(0U, axis, offset); },
+                         spacing, std::sqrt(gamma * pressure / rho))
+            ? 1.0
+            : 0.0;
+      }
+    }
   }
 }
 
-void MhdLevelStepper::selectDualEnergy(double scale_factor, double ledger_weight) {
+void MhdLevelStepper::selectDualEnergy(double scale_factor, double ledger_weight,
+                                       bool detect_shocks) {
   if (!m_config.dual_energy) {
     return;
   }
@@ -2620,7 +2747,7 @@ void MhdLevelStepper::selectDualEnergy(double scale_factor, double ledger_weight
     exchangeHalo(scale_factor);
     collective("dual_energy.neighbourhood", [&]() {
       forEachLocalPatchBatched([&](std::size_t index, BatchSlot& slot) {
-        neighbourhoodEnergy(index, slot, scale_factor);
+        neighbourhoodEnergy(index, slot, scale_factor, detect_shocks);
       });
     });
   }
@@ -2646,6 +2773,16 @@ void MhdLevelStepper::selectDualEnergy(double scale_factor, double ledger_weight
                 g, faceLane(patch, 0U), faceLane(patch, 1U), faceLane(patch, 2U), i, j, k);
             const double magnetic =
                 0.5 * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]) / scale_factor;
+            if (detect_shocks && std::as_const(patch.increment).rho()[cell] != 0.0) {
+              // A shock keeps the heat in E; rho s is reset from it.
+              const double from_total = gas.totalEnergy()[cell] - kinetic - magnetic;
+              const double from_entropy =
+                  gas.entropy()[cell] * std::pow(rho, gamma - 1.0) / (gamma - 1.0);
+              if (from_total > 0.0 && from_total > from_entropy) {
+                gas.entropy()[cell] = mhdEntropyDensityFromThermal(rho, from_total, gamma);
+                continue;
+              }
+            }
             if (!mhdApplyDualEnergyCell(rho, kinetic, magnetic, gas.totalEnergy()[cell],
                                         largest[cell], gamma, *m_config.dual_energy, volume,
                                         gas.totalEnergy()[cell], gas.entropy()[cell], ledger)) {
@@ -3269,7 +3406,8 @@ MhdLevelCapacityBreakdown MhdLevelStepper::measuredCapacity() const noexcept {
         slot.cell_samples.ownedCapacityBytes() + slot.face_samples.ownedCapacityBytes() +
         slot.values.capacity() * sizeof(double) + slot.tile_increment.ownedCapacityBytes() +
         slot.tile_emf.ownedCapacityBytes() + slot.tile_records.ownedCapacityBytes() +
-        slot.tile_energy_rate.ownedCapacityBytes() + slot.tile_mass[0].ownedCapacityBytes() +
+        slot.tile_energy_rate.ownedCapacityBytes() + slot.shock_stencil.ownedCapacityBytes() +
+        slot.tile_mass[0].ownedCapacityBytes() +
         slot.tile_mass[1].ownedCapacityBytes() + slot.tile_mass[2].ownedCapacityBytes();
     measured.max_slot_signal_bytes =
         std::max(measured.max_slot_signal_bytes, slot.workspace.signals.ownedCapacityBytes());
@@ -3439,6 +3577,7 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
   per_slot += padded_lanes * lane(max_padded_cells) +
       lane(m_cell_values * static_cast<std::size_t>(max_cell_samples)) +
       lane(static_cast<std::size_t>(max_face_samples)) + max_item_values * sizeof(double);
+  per_slot += shockStencilCount() == 0U ? 0U : lane(shockStencilCount());
   plan.batch_patches = static_cast<std::uint32_t>(m_slots.size());
   plan.batch_scratch_bytes = per_slot * m_slots.size() + maxLocalExchangeValues() * sizeof(double);
   // Pass 09 (M07-07): smallest batch (consecutive groups of m_slots.size()
