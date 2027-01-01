@@ -529,6 +529,7 @@ HDF5); an absent dataset means the physics is disabled, never zero.
 | `CHUI_SpeciesMassFractions` | [N, S] | species lane mass / same basis (hybrid/detailed networks only) |
 | `CHUI_DustMassFractions` | [N, D] | dust reservoir mass / same basis |
 | `CHUI_IonStageMassFractions` | [N, I] | C02 metal-ion ladders only (`physics.chemistry_metal_ion_elements != none`): gas-phase nuclei mass of each ionization stage / same basis; stage names in `CHUI_IonStageNames` (`ion_C_I` .. `ion_Fe_XXVII`, selected elements only). Distribution carrier: the authoritative element total is `CHUI_ElementMassFractions` (minus CO-bound C/O) |
+| `CHUI_JetMaterialMassFraction` | [N] | C14, only when the jet tracer lane exists: jet material mass / same basis, in [0, 1]. Mass-loaded jets add the injected mass; `momentum_entrainment` jets add no mass, so the gas they push counts fully and then dilutes by mixing (owner, 31 December 2026). Selected by `physics.agn_jet_tracer` |
 | `CHUI_SgsSpecificEnergy` | [N] | SGS energy / gas mass (code units), when the SGS lane exists |
 | `CHUI_MeanMolecularWeight` | [N] | cached mu (amu); NaN = unknown (rebuilt by chemistry) |
 | `CHUI_ChemistryModelTag`, `CHUI_IsmRegimeTag` | [N] u8 | adaptive chemistry fidelity / ISM regime tags |
@@ -834,8 +835,14 @@ files of its own steps. Columns: `bh_id`, `eddington_rate_ratio`; applied
 are code units, energies in the proper frame. The last four columns are the
 specification's "mode": `thermal_mode` and `jet_model` as configured, and the
 black hole's `accretion_state` (`thin`, `slim` or `low_accretion_continuation`)
-and `eddington_capped`. There is no tracer distribution:
-the code has no injected-material tracer.
+and `eddington_capped`. Appended last, zero without the jet tracer lane:
+`jet_tracer_mass_code`, `jet_tracer_volume_code`, `jet_tracer_radius_code`
+(C14). Each gas cell belongs to its nearest black hole (periodic distance, ties
+to the lower ID), so overlapping jets can be misassigned. Mass counts all jet
+material after the deposit; volume and radius (proper, to the farthest cell
+centre) count cells with at least 1% jet material (owner, 31 December 2026).
+With the tracer, a black hole that holds jet material gets a row even with
+nothing to release.
 
 ## AGN feedback ledger event (`sources.agn_feedback`)
 

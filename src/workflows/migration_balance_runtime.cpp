@@ -2566,6 +2566,23 @@ bool reconcilePublishedMigrationAccounting(
   return false;
 }
 
+// A34: which measurements may move ownership. Wall-clock and device times
+// differ between two runs of one deck, so under deterministic_reduction they
+// would move the domain cuts, change the summation order and leave a rerun or
+// a resumed run different by round-off. The work counters stay.
+[[nodiscard]] parallel::DecompositionRuntimeMeasurements ownershipMeasurements(
+    const core::SimulationConfig& config,
+    parallel::DecompositionRuntimeMeasurements measurements) {
+  if (config.parallel.deterministic_reduction) {
+    measurements.tree_wall_ms_recent = 0.0;
+    measurements.pm_wall_ms_recent = 0.0;
+    measurements.amr_wall_ms_recent = 0.0;
+    measurements.hydro_wall_ms_recent = 0.0;
+    measurements.gpu_kernel_ms_recent = 0.0;
+  }
+  return measurements;
+}
+
 [[nodiscard]] bool applyMeasuredRuntimeRebalancePlan(
     core::SimulationState& state,
     core::HierarchicalTimeBinScheduler& scheduler,
@@ -2791,7 +2808,7 @@ bool reconcilePublishedMigrationAccounting(
         source_view,
         decomposition_config,
         rebalance_config,
-        measurements,
+        ownershipMeasurements(config, measurements),
         makeWorkflowFeedbackCoefficients(config));
   }
   rebalance.exact_debug_audit_enabled = config.parallel.decomposition_debug_exact_ownership_audit;

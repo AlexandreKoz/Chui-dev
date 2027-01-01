@@ -19,7 +19,7 @@
 //
 // P0-49-01 (schema 2): the former fixed 32-lane POD could not represent the
 // selectable C02 ion-rich layouts (e.g. C+O = 37 lanes, C/O/Si/Fe + dust +
-// SGS = 82 lanes). A layout of L lanes is now split into
+// SGS = 82 lanes, 83 with the jet tracer). A layout of L lanes is now split into
 // ceil(L / k_composition_lane_chunk_width) fixed-size chunk records. Each
 // chunk carries the wire schema version, the stream kind, the authoritative
 // layout signature (GasCompositionLayoutDescriptor::layout_signature), the

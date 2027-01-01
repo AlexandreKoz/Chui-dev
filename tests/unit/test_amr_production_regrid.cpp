@@ -666,9 +666,84 @@ void testOneBudgetKeepsBenefitRanking() {
   CHUI_REQUIRE((amr::selectProductionAmrOptionalPatchIds(ranks, 2U, false) == std::vector<std::uint64_t>{1U, 2U}));
 }
 
+// A33: a jump that sits exactly on a patch face must be flagged, whether the
+// other patch is on this rank or another one.
+void testJumpOnPatchFaceIsFlagged() {
+  const auto make = [](std::initializer_list<std::uint32_t> patches) {
+    core::SimulationState state;
+    state.resizeCells(8U * patches.size());
+    state.resizePatches(patches.size());
+    std::vector<core::GasCellIdentityRecord> identity;
+    std::uint32_t slot = 0U;
+    for (const std::uint32_t p : patches) {
+      amr::writePatchDescriptorToStateRow(state, slot, {.patch_id = p + 1U, .parent_patch_id = 0U, .level = 0U,
+          .morton_key = p, .origin_comov = {static_cast<double>(p), 0.0, 0.0},
+          .extent_comov = {1.0, 1.0, 1.0}, .cell_dims = {2U, 2U, 2U}});
+      state.patches.first_cell[slot] = 8U * slot;
+      state.patches.cell_count[slot] = 8U;
+      state.patches.owning_rank[slot] = 0U;
+      for (std::uint32_t r = 0U; r < 8U; ++r) {
+        const std::uint32_t row = 8U * slot + r;
+        state.cells.center_x_comoving[row] = p + 0.25 + 0.5 * (r % 2U);
+        state.cells.center_y_comoving[row] = 0.25 + 0.5 * ((r / 2U) % 2U);
+        state.cells.center_z_comoving[row] = 0.25 + 0.5 * (r / 4U);
+        state.cells.patch_index[row] = slot;
+        state.cells.mass_code[row] = 0.125;
+        state.gas_cells.gas_cell_id[row] = 100U + 8U * p + r;
+        state.gas_cells.density_code[row] = p == 0U ? 1.0 : 3.0;  // uniform inside each patch
+        state.gas_cells.pressure_code[row] = 1.0;
+        state.gas_cells.internal_energy_code[row] = 1.5;
+        identity.push_back({.gas_cell_id = 100U + 8U * p + r, .parent_particle_id = std::nullopt,
+                            .owning_patch_id = p + 1U, .local_cell_row = row});
+      }
+      ++slot;
+    }
+    state.gas_cell_identity.assign(std::move(identity));
+    return state;
+  };
+  amr::ProductionAmrRegridPolicy policy;
+  policy.criteria.use_mass_threshold = false;
+  policy.criteria.use_jeans_condition = false;
+  policy.criteria.use_particle_count = false;
+  policy.criteria.use_gradient_indicator = true;
+  policy.criteria.gradient_threshold = 0.5;
+  policy.max_level = 2;
+  policy.pass = amr::AmrRegridPassKind::kRefineOnly;
+
+  // Both patches on one rank.
+  const auto both = amr::planProductionAmrRegrid(make({0U, 1U}), {}, policy);
+  CHUI_REQUIRE(both.operations.size() == 2U);
+
+  // One patch per rank: the other rank's boundary cells come through the policy.
+  const auto left = make({0U});
+  const auto right = make({1U});
+  CHUI_REQUIRE(amr::planProductionAmrRegrid(left, {}, policy).operations.empty());
+  std::vector<double> face_cells;
+  amr::appendProductionAmrFaceCells(right, policy, face_cells);
+  CHUI_REQUIRE(face_cells.size() ==
+               amr::countProductionAmrFaceCells(right) * amr::productionAmrFaceCellStride(right, policy));
+  policy.remote_face_cells = face_cells;
+  const auto remote = amr::planProductionAmrRegrid(left, {}, policy);
+  CHUI_REQUIRE(remote.operations.size() == 1U);
+}
+
+// A33: the reservation must cover every copy alive during the allgather
+// (send, result, gathered and receive buffer), on any rank count.
+void testFaceExchangeReservationCoversTransport() {
+  constexpr std::size_t stride = 12U;
+  constexpr std::uint64_t local = 1000U;
+  for (const std::uint64_t ranks : {1U, 2U, 4U, 64U}) {
+    const std::uint64_t global = ranks * local;
+    CHUI_REQUIRE(amr::productionAmrFaceExchangeBytes(local, global, stride) >=
+                 (3U * global + local) * stride * sizeof(double));
+  }
+}
+
 }  // namespace
 
 int main() {
+  testFaceExchangeReservationCoversTransport();
+  testJumpOnPatchFaceIsFlagged();
   testOneBudgetKeepsBenefitRanking();
   testPhysicsIndicators();
   testRefineDerefineConservesHydroAndComposition();

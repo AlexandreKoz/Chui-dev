@@ -1135,6 +1135,21 @@ if(COSMOSIM_ENABLE_TESTS)
     NAME integration_reference_workflow_cosmological_composition
     COMMAND test_integration_reference_workflow_cosmological_composition)
 
+  # Observes the run's own governor through GNU ld --wrap on MemoryGovernor::reserve.
+  if(UNIX AND NOT APPLE)
+    add_executable(
+      test_integration_composition_delta_admission
+      tests/integration/test_composition_delta_admission.cpp)
+    target_link_libraries(test_integration_composition_delta_admission PRIVATE cosmosim_all)
+    target_link_options(test_integration_composition_delta_admission PRIVATE
+      "LINKER:--wrap=_ZN8cosmosim4core14MemoryGovernor7reserveENS0_11MemoryClassEmSt17basic_string_viewIcSt11char_traitsIcEE")
+    add_test(
+      NAME integration_composition_delta_admission
+      COMMAND test_integration_composition_delta_admission)
+    set_tests_properties(integration_composition_delta_admission
+      PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 LABELS "integration;memory")
+  endif()
+
   add_executable(
     test_integration_restart_equivalence_reference_workflow_hydro
     tests/integration/test_restart_equivalence_reference_workflow_hydro.cpp)
@@ -1238,6 +1253,24 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_rt_distributed_halo_mpi> ${MPIEXEC_POSTFLAGS})
       set_tests_properties(integration_rt_distributed_halo_mpi_np${chui_rt_np}
         PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration")
+    endforeach()
+    # C14: the jet tracer dilutes on a refined run, and again with 2x2 patches
+    # so that it crosses rank faces; np1 writes each reference.
+    foreach(chui_jet_case IN ITEMS mixing faces)
+      foreach(chui_jet_np IN ITEMS 1 2 4)
+        set(chui_jet_test integration_agn_jet_${chui_jet_case}_mpi_np${chui_jet_np})
+        add_test(
+          NAME ${chui_jet_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_jet_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_rt_distributed_halo_mpi> agn_jet_${chui_jet_case} ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(${chui_jet_test}
+          PROPERTIES LABELS "extended_physics;mpi;distributed;integration" TIMEOUT 600)
+        if(chui_jet_np EQUAL 1)
+          set_tests_properties(${chui_jet_test} PROPERTIES FIXTURES_SETUP agn_jet_${chui_jet_case}_reference)
+        else()
+          set_tests_properties(${chui_jet_test} PROPERTIES FIXTURES_REQUIRED agn_jet_${chui_jet_case}_reference)
+        endif()
+      endforeach()
     endforeach()
     # RBA-K10: a refined AGN support split between ranks; np1 writes the reference.
     foreach(chui_split_np IN ITEMS 1 2 4)
@@ -1434,6 +1467,20 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_migration_failure_boundaries_mpi_np${chui_migration_np}
         PROPERTIES PROCESSORS ${chui_migration_np} TIMEOUT 300
                    LABELS "mpi;distributed;migration;fault_injection;integration")
+    endforeach()
+  endif()
+  # A34: ownership must not depend on wall-clock timing.
+  add_executable(test_integration_rebalance_timing_mpi tests/integration/test_rebalance_timing_mpi.cpp)
+  target_link_libraries(test_integration_rebalance_timing_mpi PRIVATE cosmosim_all)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_timing_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_rebalance_timing_mpi_np${chui_timing_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_timing_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_rebalance_timing_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_rebalance_timing_mpi_np${chui_timing_np}
+        PROPERTIES PROCESSORS ${chui_timing_np} TIMEOUT 300
+                   LABELS "mpi;distributed;migration;integration")
     endforeach()
   endif()
 
@@ -2013,6 +2060,12 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_hydro_riemann PRIVATE cosmosim_all)
   add_test(NAME unit_hydro_riemann COMMAND test_unit_hydro_riemann)
 
+  # Order A31: the seeding search tree.
+  add_executable(test_unit_fof_kd_tree tests/unit/test_fof_kd_tree.cpp)
+  target_include_directories(test_unit_fof_kd_tree PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(test_unit_fof_kd_tree PRIVATE cosmosim_all)
+  add_test(NAME unit_fof_kd_tree COMMAND test_unit_fof_kd_tree)
+
   # CHUI Part 1 (hydro numerics, F1/F3/F4/F7, memory, transactions).
   # Authored without execution; first human run pending.
   foreach(chui_part1_test
@@ -2482,6 +2535,10 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_integration_bh_engine_interval PRIVATE cosmosim_all)
   add_test(NAME integration_bh_engine_interval COMMAND test_integration_bh_engine_interval)
   cosmosim_append_test_labels(integration_bh_engine_interval rt_bh_agn integration)
+  add_executable(test_integration_jet_tracer tests/integration/test_jet_tracer.cpp)
+  target_link_libraries(test_integration_jet_tracer PRIVATE cosmosim_all)
+  add_test(NAME integration_jet_tracer COMMAND test_integration_jet_tracer)
+  cosmosim_append_test_labels(integration_jet_tracer rt_bh_agn integration)
   add_executable(test_integration_stellar_feedback_box tests/integration/test_stellar_feedback_box.cpp)
   target_link_libraries(test_integration_stellar_feedback_box PRIVATE cosmosim_all)
   add_test(NAME integration_stellar_feedback_box COMMAND test_integration_stellar_feedback_box)
@@ -3109,6 +3166,13 @@ target_link_libraries(test_integration_memory_safety_reserve PRIVATE cosmosim_al
 target_compile_options(test_integration_memory_safety_reserve PRIVATE -UNDEBUG)
 add_test(NAME integration_memory_safety_reserve COMMAND test_integration_memory_safety_reserve)
 set_tests_properties(integration_memory_safety_reserve PROPERTIES TIMEOUT 300 LABELS "integration;memory")
+
+    add_executable(test_integration_population_record_admission tests/integration/test_population_record_admission.cpp)
+target_link_libraries(test_integration_population_record_admission PRIVATE cosmosim_all)
+target_include_directories(test_integration_population_record_admission PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(test_integration_population_record_admission PRIVATE -UNDEBUG)
+add_test(NAME integration_population_record_admission COMMAND test_integration_population_record_admission)
+set_tests_properties(integration_population_record_admission PROPERTIES TIMEOUT 300 LABELS "integration;memory")
 
     add_executable(test_integration_isolated_pm_memory_estimate tests/integration/test_isolated_pm_memory_estimate.cpp)
 target_link_libraries(test_integration_isolated_pm_memory_estimate PRIVATE cosmosim_all)

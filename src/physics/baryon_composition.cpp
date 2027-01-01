@@ -161,6 +161,12 @@ CompositionLayout CompositionLayout::make(const CompositionLayoutRequest& reques
     layout.m_lanes.push_back({"sgs_turbulent_energy", "energy_code"});
     name += "_sgs_v1";
   }
+  std::uint32_t jet_lane = core::GasCompositionLayoutDescriptor::k_no_lane;
+  if (request.jet_tracer) {
+    jet_lane = static_cast<std::uint32_t>(layout.m_lanes.size());
+    layout.m_lanes.push_back({"jet_tracer_mass", "mass_code"});
+    name += "_jet_tracer_v1";
+  }
   static_assert(k_metal_ion_stage_capacity == 7U + 9U + 15U + 27U);
   if (layout.m_lanes.size() > k_max_constructible_composition_lane_count) {
     throw std::logic_error("CompositionLayout::make exceeded the constructible composition lane bound");
@@ -183,6 +189,7 @@ CompositionLayout CompositionLayout::make(const CompositionLayoutRequest& reques
   d.ion_lane_begin = ion_count == 0U ? 0U : ion_begin;
   d.ion_lane_count = ion_count;
   d.sgs_energy_lane = sgs_lane;
+  d.jet_tracer_lane = jet_lane;
   if (request.adaptive_sparse_detailed) {
     layout.m_sparse_default_source_lanes = {
         d.element_lane_begin + static_cast<std::uint32_t>(ChemicalElement::kC),
@@ -205,6 +212,7 @@ CompositionLayout CompositionLayout::fromDescriptor(const core::GasCompositionLa
                                                                 : CompositionNetworkKind::kDetailedCarbonOxygen;
   request.dust = descriptor.dust_lane_count == 0U ? CompositionDustKind::kNone : CompositionDustKind::kTwoReservoirV1;
   request.sgs_energy = descriptor.sgs_energy_lane != core::GasCompositionLayoutDescriptor::k_no_lane;
+  request.jet_tracer = descriptor.jet_tracer_lane != core::GasCompositionLayoutDescriptor::k_no_lane;
   request.metal_ion_element_mask =
       MetalIonElementSet::fromStageCount(descriptor.ion_lane_count).mask();
   CompositionLayout layout = make(request);

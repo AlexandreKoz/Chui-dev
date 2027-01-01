@@ -133,7 +133,17 @@ struct AgnSourceHistory {
   std::uint64_t resolution_inadequate = 0U;
   std::uint64_t held = 0U;  // a mechanical budget was held back
   std::uint64_t accretion_flags = 0U;  // the engine record's BlackHoleEngineFlag bits
+  // C14, zero without the jet tracer lane. Jet material in the gas cells that
+  // are closer to this black hole than to any other (ties: lower ID), after the
+  // deposit. Mass counts all of it; volume (proper) and radius (proper, to the
+  // farthest cell centre) count cells with at least k_agn_jet_tracer_cutoff.
+  double jet_tracer_mass_code = 0.0;
+  double jet_tracer_volume_code = 0.0;
+  double jet_tracer_radius_code = 0.0;
 };
+
+// Owner, 31 December 2026: 1% of the cell's mass.
+inline constexpr double k_agn_jet_tracer_cutoff = 0.01;
 
 struct AgnInjectionReport {
   std::uint64_t sources = 0U;

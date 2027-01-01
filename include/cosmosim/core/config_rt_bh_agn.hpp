@@ -217,6 +217,7 @@ struct AgnFeedbackConfig {
   AgnUnresolvedPolicyConfig unresolved_policy = AgnUnresolvedPolicyConfig::kInjectUnresolvedVolumetric;  // pass 02 (A14)
   bool magnetic_injection = false;  // P1: rejected at admission
   bool nozzle = false;              // P1: rejected at admission
+  bool jet_tracer = false;          // C14: jet material passive scalar on the gas
   bool operator==(const AgnFeedbackConfig&) const = default;
 };
 
