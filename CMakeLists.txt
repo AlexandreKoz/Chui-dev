@@ -2027,6 +2027,12 @@ if(COSMOSIM_ENABLE_TESTS)
   target_link_libraries(test_unit_hydro_riemann PRIVATE cosmosim_all)
   add_test(NAME unit_hydro_riemann COMMAND test_unit_hydro_riemann)
 
+  # Order A31: the seeding search tree.
+  add_executable(test_unit_fof_kd_tree tests/unit/test_fof_kd_tree.cpp)
+  target_include_directories(test_unit_fof_kd_tree PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(test_unit_fof_kd_tree PRIVATE cosmosim_all)
+  add_test(NAME unit_fof_kd_tree COMMAND test_unit_fof_kd_tree)
+
   # CHUI Part 1 (hydro numerics, F1/F3/F4/F7, memory, transactions).
   # Authored without execution; first human run pending.
   foreach(chui_part1_test
