@@ -282,6 +282,24 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
 }
 #endif
 
+#ifdef CHUI_LIFECYCLE_BLOCKS
+// A29: the ranks comparison sees the last step only, so the IDs given at the
+// earlier regrids are fixed here, the same for every rank count. The initial
+// particle and cell IDs end at 1064. New IDs go to the parents in patch ID
+// order: the block in the low corner of the box before the one in the high.
+void requireNewCellIds(const lc::Record& record, std::uint64_t first, std::size_t per_block) {
+  std::array<std::size_t, 2> found{};
+  for (const auto& [key, value] : record) {
+    if (key.first != "cell.gas_cell_id" || value <= 1064.0) continue;
+    const std::size_t block = std::stod(key.second.substr(1U)) < 0.001 ? 0U : 1U;
+    const std::uint64_t id = static_cast<std::uint64_t>(value);
+    CHUI_REQUIRE(id >= first + block * per_block && id < first + (block + 1U) * per_block);
+    ++found[block];
+  }
+  CHUI_REQUIRE(found[0] == per_block && found[1] == per_block);
+}
+#endif
+
 // One value of one product of one run is changed, on rank 0 (on every cell for
 // the faults that scale a field).
 struct Damage {
@@ -440,6 +458,8 @@ int main(int argc, char** argv) {
     test_case.overrides.push_back({"numerics", key, value});
   }
   test_case.steps = 6;
+  // The restart opens after the derefinement and resumes into the refinement.
+  test_case.restart_step = 4;
   // Open boundaries let gas flow in; shorter steps keep six of them within the
   // mass check of this case.
   test_case.dt_time_code = 1.0e-11;
@@ -481,6 +501,9 @@ int main(int argc, char** argv) {
     if (view.label == "regrid_refined") CHUI_REQUIRE(cells == 1408U);
     if (view.label == "direct") CHUI_REQUIRE(cells == 1408U);
     if (view.label == "regrid_before") CHUI_REQUIRE(cells == 512U);
+    // Step 2: two blocks refined. Step 4: both derefined.
+    if (view.label == "regrid_refined") requireNewCellIds(view.global, 1065U, 512U);
+    if (view.label == "restart_opening") requireNewCellIds(view.global, 2089U, 64U);
 #endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
     requireAdaptiveEvidence(view);
