@@ -1436,6 +1436,20 @@ if(COSMOSIM_ENABLE_TESTS)
                    LABELS "mpi;distributed;migration;fault_injection;integration")
     endforeach()
   endif()
+  # A34: ownership must not depend on wall-clock timing.
+  add_executable(test_integration_rebalance_timing_mpi tests/integration/test_rebalance_timing_mpi.cpp)
+  target_link_libraries(test_integration_rebalance_timing_mpi PRIVATE cosmosim_all)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_timing_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_rebalance_timing_mpi_np${chui_timing_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_timing_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_rebalance_timing_mpi> ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(integration_rebalance_timing_mpi_np${chui_timing_np}
+        PROPERTIES PROCESSORS ${chui_timing_np} TIMEOUT 300
+                   LABELS "mpi;distributed;migration;integration")
+    endforeach()
+  endif()
 
   # Pass 18C2 (R18-05): helper-level exact plan/state migration proof on
   # 1/2/4 ranks (wrong owner, equal-energy flux, scheduler/sidecar tamper,

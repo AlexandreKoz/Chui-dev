@@ -577,6 +577,7 @@ Distributed-memory determinism contract (infrastructure scope):
 - `mpi_ranks_expected` must match across all ranks for a valid distributed run contract.
 - `deterministic_reduction=true` means rank-local contributions are compared against a rank-ordered deterministic reference sum in tests and smoke paths.
 - `deterministic_reduction=false` is allowed only when reduction error is evaluated explicitly against a documented policy mode in code/tests.
+- With `deterministic_reduction=true` (the default), runtime rebalance ignores wall-clock and GPU kernel times, so `decomposition_measured_wall_ms_weight` has no effect and load balance follows work counters, memory and positions. With `false`, timing counts and two runs of one deck need not agree bit for bit.
 - The normalized frozen config hash (`provenance.config_hash_hex`) is computed over the normalized config text itself and must match both the stored normalized-config hash field and the provenance hash field in continuation artifacts.
 
 ## `[units]`

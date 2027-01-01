@@ -588,3 +588,12 @@ all query results would require population-scale variable peer lists; changing
 the graph per batch needs a protocol/scheduling qualification. P6 preserves
 reusable QueryScratch, sparse routing and the bounded arena and leaves this
 control-path cost as explicit debt.
+
+## Timing and ownership (order A34)
+
+With `parallel.deterministic_reduction = true` (the default), runtime rebalance ignores every wall-clock and
+device-time measurement (tree, PM, AMR and hydro wall milliseconds, GPU kernel milliseconds), whatever
+`parallel.decomposition_measured_wall_ms_weight` says. Domain cuts then follow work counters, memory and positions
+only. Timing moved the cuts, so particles changed rank differently in each run, sums were taken in a different order
+and a resumed run differed from a direct run by round-off. With `deterministic_reduction = false` timing counts as
+before, and two runs of one deck need not agree bit for bit. Covered by `integration_rebalance_timing_mpi_np{2,4}`.
