@@ -99,8 +99,13 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
   of the split mass (owner, 1 January; PR 360).
 - The gas energy difference between rank counts in dense cooling gas is accepted as solver accuracy, with no code or
   tolerance change (owner, 1 January; `orders/a35.md`).
-- A new order is approved to fix the stop of the AGN energy closure check on round-off, with its tolerance unchanged
-  (owner, 1 January). The thread that builds it chooses its ID.
+- `C15` fixes the stop of the AGN energy closure check on round-off (owner, 1 January; `orders/c15.md`). It was approved
+  with the tolerance unchanged. Later the same day the owner chose to let the check also allow the round-off of the large
+  terms that cancel, for black hole kicks: physics is unchanged, but the 1e-10 test is looser for very small releases.
+- `B13` also uses the multiphase effective pressure in MHD's cold-flow energy backup, as the gas-only solver does
+  (owner, 1 January).
+- In `B11`, a merge of cells that would give negative heat is skipped on all ranks, counted in the log, and the run
+  carries on with the fine cells (owner, 1 January).
 - `A33` (fixed-size root grid blocks) starts first among the RUN 0 orders; `A29` and the A12 gravity work wait for
   it. `A31` and `A32` start when their files are free. A tracer order for black hole jets (`C14`) was prepared, and
   the owner started it later the same day ("happy i am go"), accepting the six choices in `orders/c14.md`.
