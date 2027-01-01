@@ -641,6 +641,7 @@ int main() {
       std::string budget_config =
           buildConfigText(/*cadence_steps=*/1, world_size,
                           "treepm_mpi_startup_planner_budget_reject");
+      budget_config += "process_memory_safety_reserve_bytes = 0\n";
       budget_config += "process_memory_budget_bytes = " + std::to_string(budget_bytes) + "\n";
       const cosmosim::core::FrozenConfig budget_frozen =
           cosmosim::core::loadFrozenConfigFromString(

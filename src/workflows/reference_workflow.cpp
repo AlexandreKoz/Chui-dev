@@ -521,6 +521,21 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
       mpi_context.rethrowCollectivePreparationFailure(attach_failure, "node memory pool attach");
     }
   }
+  // The shared safety reserve is admitted before anything else is read, so a
+  // limit without room for it is refused at startup.
+  core::MemoryReservation safety_reserve_reservation;
+  {
+    std::exception_ptr safety_reserve_failure;
+    try {
+      safety_reserve_reservation = memory_governor.reserve(
+          core::MemoryClass::kExternalRuntime,
+          config.parallel.process_memory_safety_reserve_bytes, "workflow.safety_reserve");
+      safety_reserve_reservation.commit();
+    } catch (...) {
+      safety_reserve_failure = std::current_exception();
+    }
+    mpi_context.rethrowCollectivePreparationFailure(safety_reserve_failure, "memory safety reserve");
+  }
   std::optional<io::RestartReadResult> resumed_checkpoint;
   core::MemoryReservation resumed_checkpoint_reservation;
   std::uint64_t resumed_checkpoint_bytes = 0U;
@@ -1305,6 +1320,34 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
                      report.global_particle_partition_identity_match ? "true" : "false"},
                     {"final_state_digest", std::to_string(report.final_state_digest)}},
     });
+    // Measured peak must stay within what was reserved, safety reserve included.
+    // The peak is the process lifetime high-water mark reported by the OS.
+    const core::ProcessMemoryObservation measured = core::observeProcessMemory();
+    if (measured.peak_rss_bytes.has_value()) {
+      const std::uint64_t peak_accounted_bytes = memory_governor.snapshot().peak_accounted_bytes;
+      const bool covered = *measured.peak_rss_bytes <= peak_accounted_bytes;
+      profiler.recordEvent(core::RuntimeEvent{
+          .event_kind = "memory.safety_reserve_check",
+          .severity = covered ? core::RuntimeEventSeverity::kInfo : core::RuntimeEventSeverity::kWarning,
+          .subsystem = "core.memory_governor",
+          .step_index = integrator_state.step_index,
+          .simulation_time_code = integrator_state.current_time_code,
+          .scale_factor = integrator_state.current_scale_factor,
+          .message = covered ? "measured peak memory is within the reservations"
+                             : "measured peak memory exceeds the reservations and safety reserve",
+          .payload = {{"measured_peak_rss_bytes", std::to_string(*measured.peak_rss_bytes)},
+                      {"peak_accounted_bytes", std::to_string(peak_accounted_bytes)},
+                      {"safety_reserve_bytes",
+                       std::to_string(config.parallel.process_memory_safety_reserve_bytes)},
+                      {"covered", covered ? "true" : "false"}},
+      });
+      if (!covered) {
+        console_reporter.emitWarning("core.memory_governor",
+            "measured peak memory " + std::to_string(*measured.peak_rss_bytes) +
+            " bytes exceeds the " + std::to_string(peak_accounted_bytes) +
+            " bytes reserved, safety reserve included");
+      }
+    }
     traceRuntimePhase("final_artifact_flush_begin");
     flushCommonArtifacts(m_frozen_config, profiler, report);
     // Release cached graph communicators before the caller's MPI-session owner

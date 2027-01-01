@@ -3910,6 +3910,14 @@ std::string restartConfigurationCompatibilityRecord(
     }
     defaults_before_a13 = std::move(candidate);
   }
+  // A24: the safety reserve only decides whether a run is admitted, so an
+  // older checkpoint without the key continues under any value of it.
+  const std::string reserve_key = "\nprocess_memory_safety_reserve_bytes = ";
+  if (const auto position = defaults_before_a13.find(reserve_key);
+      position != std::string::npos && restart.normalized_config_text.find(reserve_key) == std::string::npos) {
+    defaults_before_a13.erase(position, defaults_before_a13.find('\n', position + 1U) - position);
+    a13_changes += "added_key=parallel.process_memory_safety_reserve_bytes\n";
+  }
   // A new key or a changed default that cannot act on this run: project the
   // current text back to what the older build wrote and require equality.
   if (restart.payload_integrity_verified) {
