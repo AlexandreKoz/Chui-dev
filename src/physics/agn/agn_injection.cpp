@@ -889,14 +889,15 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
         const double residual = std::abs(gas.total_energy_code + dk_bh - released) / released;
         report.max_energy_closure_residual = std::max(report.max_energy_closure_residual, residual);
         energy_residual_by_source[i] = residual;
-        // Round-off room, kicks only (owner, 1 January 2027). A kick's momentum
-        // need not shrink with its energy, so kinetic terms far larger than the
-        // release cancel down to it, and their round-off alone can exceed 1e-10
+        // Round-off room, kicks and momentum jets (owner, 1 January 2027). A
+        // kick's momentum need not shrink with its energy, and in fast gas the
+        // jet lobes' v . dp terms dwarf the release: kinetic terms far larger
+        // than it cancel down to it, and their round-off alone can exceed 1e-10
         // of the release. The room is the first-order bound of a sum of n terms
         // of total size S: n eps S, with n the support cells plus 16 for the
         // operations inside each term.
         double roundoff_room = 0.0;
-        if (s.kick_q > 0.0) {
+        if (s.kick_q > 0.0 || (s.jet_q > 0.0 && s.jet_mass == 0.0)) {
           const double bh_scale = 0.5 * m_new * kineticTermScale(s.velocity, dv);
           roundoff_room = (s.stats[kCells] + 16.0) * std::numeric_limits<double>::epsilon() *
               (term_scale_by_source[i] + bh_scale);
