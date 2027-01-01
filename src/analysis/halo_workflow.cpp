@@ -285,8 +285,42 @@ std::uint64_t linkSpatialHash(
     }
   }
 
-  for (std::uint32_t a = 0; a < candidate_indices.size(); ++a) {
-    const SpatialCell center = cell_by_candidate[a];
+  // Cells are visited in key order, so each of the 27 neighbour keys moves
+  // forward through the sorted members; a search starts where the last one for
+  // that offset ended and doubles its step. The pairs tested are unchanged.
+  std::array<std::size_t, 27> cursor{};
+  const auto first_at_or_after = [&](std::size_t from, std::uint64_t key) {
+    const std::size_t count = cell_members.size();
+    std::size_t low = 0U;
+    std::size_t high = count;
+    std::size_t step = 1U;
+    if (from < count && cell_members[from].cell_key < key) {
+      low = from + 1U;
+      while (low + step < count && cell_members[low + step].cell_key < key) {
+        low += step + 1U;
+        step *= 2U;
+      }
+      high = std::min(count, low + step);
+    } else {
+      high = std::min(from, count);
+      while (high >= step && cell_members[high - step].cell_key >= key) {
+        high -= step;
+        step *= 2U;
+      }
+      low = high >= step ? high - step : 0U;
+    }
+    const auto found = std::lower_bound(
+        cell_members.begin() + static_cast<std::ptrdiff_t>(low),
+        cell_members.begin() + static_cast<std::ptrdiff_t>(high), key,
+        [](const CellMember& member, std::uint64_t value) { return member.cell_key < value; });
+    return static_cast<std::size_t>(found - cell_members.begin());
+  };
+  std::vector<std::pair<std::size_t, std::size_t>> ranges;
+  ranges.reserve(27U);
+  for (std::size_t own = 0U, next = 0U; own < cell_members.size(); own = next) {
+    const std::uint64_t own_key = cell_members[own].cell_key;
+    for (next = own + 1U; next < cell_members.size() && cell_members[next].cell_key == own_key; ++next) {}
+    const SpatialCell center = cell_by_candidate[cell_members[own].local_index];
     std::array<std::uint64_t, 27> neighbor_keys{};
     std::size_t neighbor_count = 0;
     for (int dx = -1; dx <= 1; ++dx) {
@@ -302,31 +336,37 @@ std::uint64_t linkSpatialHash(
         }
       }
     }
-    std::sort(neighbor_keys.begin(), neighbor_keys.begin() + static_cast<std::ptrdiff_t>(neighbor_count));
-    const auto unique_end = std::unique(
-        neighbor_keys.begin(), neighbor_keys.begin() + static_cast<std::ptrdiff_t>(neighbor_count));
-    for (auto it = neighbor_keys.begin(); it != unique_end; ++it) {
-      const std::uint64_t key = *it;
-      const auto first = std::lower_bound(
-          cell_members.begin(), cell_members.end(), key,
-          [](const CellMember& member, std::uint64_t value) { return member.cell_key < value; });
-      const auto last = std::upper_bound(
-          first, cell_members.end(), key,
-          [](std::uint64_t value, const CellMember& member) { return value < member.cell_key; });
-      for (auto member = first; member != last; ++member) {
-        const std::uint32_t b = member->local_index;
-        if (b <= a) {
-          continue;
-        }
-        ++pair_checks;
-        const double r2 = periodicDistanceSquared(
-            particles, candidate_indices[a], candidate_indices[b], box_size_comov);
-        if (r2 <= linking_length_sq && ds.unite(a, b)) {
-          ++pair_links;
+    ranges.clear();
+    for (std::size_t offset = 0U; offset < neighbor_count; ++offset) {
+      const std::uint64_t key = neighbor_keys[offset];
+      // Fewer than three cells per axis repeat a key; test it once.
+      const auto seen = neighbor_keys.begin() + static_cast<std::ptrdiff_t>(offset);
+      if (std::find(neighbor_keys.begin(), seen, key) != seen) continue;
+      const std::size_t first = first_at_or_after(cursor[offset], key);
+      std::size_t last = first;
+      while (last < cell_members.size() && cell_members[last].cell_key == key) ++last;
+      cursor[offset] = first;
+      if (last > first) ranges.emplace_back(first, last);
+    }
+    for (std::size_t in_cell = own; in_cell < next; ++in_cell) {
+      const std::uint32_t a = cell_members[in_cell].local_index;
+      for (const auto& [first, last] : ranges) {
+        for (std::size_t at = first; at < last; ++at) {
+          const std::uint32_t b = cell_members[at].local_index;
+          if (b <= a) {
+            continue;
+          }
+          ++pair_checks;
+          const double r2 = periodicDistanceSquared(
+              particles, candidate_indices[a], candidate_indices[b], box_size_comov);
+          if (r2 <= linking_length_sq && ds.unite(a, b)) {
+            ++pair_links;
+          }
         }
       }
     }
   }
+
   return occupied_cells;
 }
 
