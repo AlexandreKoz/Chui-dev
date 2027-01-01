@@ -191,11 +191,42 @@ void testComovingGasAndBlackHole() {
   expectInjected({.kick = 1.0e9}, 10098960.2, {3.0e4, -2.0e4, 5.0e4}, {3.0e4, -2.0e4, 5.0e4}, 1.0e-4);
 }
 
+// A kick into inflowing gas with a very small release: the energy-consistent
+// amplitude tends to -B/C, so the momentum does not shrink with the release and
+// far larger terms cancel down to it. The check allows their round-off (owner,
+// 1 January 2027); 1e-10 of the release alone cannot be met in double precision.
+void testSmallKickIntoInflow() {
+  for (const double energy : {1.0, 1.0e-3}) {
+    Setup s;
+    arm(s, {.kick = energy}, 1.0e7, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0});
+    for (std::size_t r = 0; r < s.state.cells.size(); ++r) {
+      // Towards a point off the black hole, with some rotation.
+      const double x = s.state.cells.center_x_comoving[r] - 2.1;
+      const double y = s.state.cells.center_y_comoving[r] - 1.95;
+      const double z = s.state.cells.center_z_comoving[r] - 2.03;
+      s.state.gas_cells.velocity_x_peculiar[r] = -3.1 * x - 7.0 * y;
+      s.state.gas_cells.velocity_y_peculiar[r] = -3.1 * y + 7.0 * x;
+      s.state.gas_cells.velocity_z_peculiar[r] = -3.1 * z;
+    }
+    const auto report = p::AgnFeedbackInjector(channels()).apply(s.state, s.ctx, s.exchange);
+    CHUI_REQUIRE(report.kinetic_budget_injected_code == energy);
+    // Momentum of finite size, whatever the release: the case being tested.
+    CHUI_REQUIRE(std::abs(s.state.gas_cells.velocity_x_peculiar[0]) > 1.0);
+  }
+  // A black hole moving fast through gas at rest: the same round-off, through
+  // dp . v_bh.
+  Setup s;
+  arm(s, {.kick = 1.0}, 10098960.2, {0.0, 0.0, 0.0}, {3.0e4, -2.0e4, 5.0e4});
+  const auto report = p::AgnFeedbackInjector(channels()).apply(s.state, s.ctx, s.exchange);
+  CHUI_REQUIRE(report.kinetic_budget_injected_code == 1.0);
+}
+
 }  // namespace
 
 int main() {
   testFastGas();
   testMovingBlackHole();
   testComovingGasAndBlackHole();
+  testSmallKickIntoInflow();
   return 0;
 }
