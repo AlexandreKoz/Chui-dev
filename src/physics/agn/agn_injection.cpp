@@ -188,6 +188,53 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
       queue_lease.commit();
     }
   });
+  // C14: every black hole takes part in the nearest-hole split of the jet
+  // tracer. Gathered and admitted before any mutation.
+  struct TracerCentre {
+    std::uint64_t id = 0U;
+    Vec3 position{};
+  };
+  struct TracerShare {
+    double mass = 0.0;
+    double volume = 0.0;
+    double radius = 0.0;
+  };
+  const std::uint32_t tracer_lane = state.gas_composition.enabled()
+      ? state.gas_composition.descriptor().jet_tracer_lane
+      : core::GasCompositionLayoutDescriptor::k_no_lane;
+  // A rank may hold no gas: the split runs when any rank carries the lane.
+  const bool tracer = !exchange.allAgree(tracer_lane == core::GasCompositionLayoutDescriptor::k_no_lane);
+  std::vector<TracerCentre> centres;
+  std::vector<TracerShare> shares_local;
+  core::MemoryReservation tracer_lease;
+  if (tracer) {
+    std::vector<TracerCentre> local;
+    collectiveStage(exchange, "agn.jet_tracer.centres", [&] {
+      local.reserve(state.black_holes.size());
+      for (std::size_t b = 0; b < state.black_holes.size(); ++b) {
+        const std::size_t p = state.black_holes.particle_index[b];
+        local.push_back({state.particle_sidecar.particle_id[p],
+                         {state.particles.position_x_comoving[p], state.particles.position_y_comoving[p],
+                          state.particles.position_z_comoving[p]}});
+      }
+    });
+    const std::vector<std::uint8_t> all = exchange.allgatherBytes(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(local.data()), local.size() * sizeof(TracerCentre)));
+    collectiveStage(exchange, "agn.jet_tracer.admission", [&] {
+      const std::size_t count = all.size() / sizeof(TracerCentre);
+      if (ctx.memory_governor != nullptr) {
+        tracer_lease = ctx.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+            count * (sizeof(TracerCentre) + (exchange.worldSize() + 1U) * sizeof(TracerShare)),
+            "bh.agn_injection.jet_tracer");
+        tracer_lease.commit();
+      }
+      centres.resize(count);
+      if (count > 0U) std::memcpy(centres.data(), all.data(), count * sizeof(TracerCentre));
+      std::sort(centres.begin(), centres.end(),
+                [](const TracerCentre& a, const TracerCentre& b) { return a.id < b.id; });
+      shares_local.resize(count);
+    });
+  }
   std::vector<Pending> sources;
   sources.reserve(state.black_holes.size());
   report.source_history.reserve(state.black_holes.size());
@@ -440,6 +487,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
                 inc.delta.element_mass_code[el] += dmj * par[kWindElementFraction + el];
               }
               inc.delta.metal_mass_code += dmj * par[kWindMetalFraction];
+              inc.delta.jet_tracer_mass_code += dmj;
             }
           }
           // Jets: balanced lobes (momentum entrainment, A05 staged after kicks).
@@ -454,6 +502,8 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
               for (std::size_t a = 0; a < 3; ++a) dp[a] += dpj[a];
               de += dk;
               acc[kJetShare] += dk;
+              inc.tag_jet_material = s != 0.0 && state.gas_composition.enabled() &&
+                  state.gas_composition.descriptor().jet_tracer_lane != core::GasCompositionLayoutDescriptor::k_no_lane;
             }
           }
           // Mass-loaded wind (BH rest frame radial at v_w, Galilean boost).
@@ -940,9 +990,73 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     // No recipient cell at all is inadequate too.
     if (m_config.refinement_enabled && !(s.stats[kCells] > 0.0)) history.resolution_inadequate = 1U;
   }
+  if (prepared_sidecars.valid()) state.sidecars.publish(prepared_sidecars);
+  if (tracer && !centres.empty()) {
+    if (tracer_lane != core::GasCompositionLayoutDescriptor::k_no_lane) {
+      for (std::size_t row = 0; row < state.cells.size(); ++row) {
+        if (!ctx.leaves.owned(row)) continue;
+        const double jet = state.gas_composition.value(tracer_lane, row);
+        if (!(jet > 0.0)) continue;
+        const Vec3 x{state.cells.center_x_comoving[row], state.cells.center_y_comoving[row],
+                     state.cells.center_z_comoving[row]};
+        std::size_t nearest = 0U;
+        double best = std::numeric_limits<double>::infinity();
+        for (std::size_t i = 0; i < centres.size(); ++i) {
+          const Vec3 d = ctx.box.delta(centres[i].position, x);
+          const double d2 = dot(d, d);
+          if (d2 < best) {
+            best = d2;
+            nearest = i;
+          }
+        }
+        TracerShare& share = shares_local[nearest];
+        share.mass += jet;
+        if (!(jet >= k_agn_jet_tracer_cutoff * state.cells.mass_code[row])) continue;
+        std::array<double, 3> hw_s{};
+        if (!bhCellHalfWidthStored(state, static_cast<std::uint32_t>(row), hw_s)) continue;
+        share.volume += 8.0 * ctx.frame.properLength(hw_s[0]) * ctx.frame.properLength(hw_s[1]) *
+            ctx.frame.properLength(hw_s[2]);
+        share.radius = std::max(share.radius, ctx.frame.properLength(std::sqrt(best)));
+      }
+    }
+    const std::vector<std::uint8_t> all = exchange.allgatherBytes(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(shares_local.data()), shares_local.size() * sizeof(TracerShare)));
+    for (std::size_t b = 0; b < state.black_holes.size(); ++b) {
+      const std::uint64_t id = state.particle_sidecar.particle_id[state.black_holes.particle_index[b]];
+      const auto centre = std::lower_bound(centres.begin(), centres.end(), id,
+          [](const TracerCentre& a, std::uint64_t value) { return a.id < value; });
+      const std::size_t index = static_cast<std::size_t>(centre - centres.begin());
+      TracerShare total;
+      for (std::size_t at = index; at < all.size() / sizeof(TracerShare); at += centres.size()) {
+        TracerShare part;
+        std::memcpy(&part, all.data() + at * sizeof(TracerShare), sizeof(TracerShare));
+        total.mass += part.mass;
+        total.volume += part.volume;
+        total.radius = std::max(total.radius, part.radius);
+      }
+      auto history = std::find_if(report.source_history.begin(), report.source_history.end(),
+                                  [id](const AgnSourceHistory& h) { return h.bh_id == id; });
+      if (history == report.source_history.end()) {
+        // A hole with nothing to release still reports where its jet gas is.
+        if (!(total.mass > 0.0)) continue;
+        AgnSourceHistory row;
+        row.bh_id = id;
+        if (store.has(id)) {
+          const BlackHoleEngineRecord record = store.get(id);
+          row.eddington_rate_ratio = record.last_eddington_rate_ratio;
+          row.accretion_flags = record.flags;
+          row.kernel_radius_proper = record.last_kernel_radius_proper_code;
+        }
+        report.source_history.push_back(row);
+        history = std::prev(report.source_history.end());
+      }
+      history->jet_tracer_mass_code = total.mass;
+      history->jet_tracer_volume_code = total.volume;
+      history->jet_tracer_radius_code = total.radius;
+    }
+  }
   std::sort(report.source_history.begin(), report.source_history.end(),
             [](const AgnSourceHistory& a, const AgnSourceHistory& b) { return a.bh_id < b.bh_id; });
-  if (prepared_sidecars.valid()) state.sidecars.publish(prepared_sidecars);
   if (!sources.empty()) state.notifyParticleMassMutation();
   return report;
 }

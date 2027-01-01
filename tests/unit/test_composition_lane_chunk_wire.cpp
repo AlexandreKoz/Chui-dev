@@ -1,8 +1,8 @@
 // CHUI patch 50 — P0-49-01 chunked composition wire (NOT RUN — USER-RESERVED).
 //
 // Invariants:
-//  * every constructible composition layout (up to the C/O/Si/Fe + dust + SGS
-//    82-lane layout) is representable: split -> exchange (single rank) ->
+//  * every constructible composition layout (up to the C/O/Si/Fe + dust + SGS +
+//    jet tracer 83-lane layout) is representable: split -> exchange (single rank) ->
 //    reassemble returns the exact lane vector and per-cell scalar;
 //  * reassembly is order independent and refuses a missing chunk, a duplicate
 //    chunk, a foreign layout signature, a stale sequence and a misaddressed
@@ -49,6 +49,7 @@ void testStaticBound() {
   request.metal_ion_element_mask = 0x0FU;  // C, O, Si, Fe
   request.dust = ph::CompositionDustKind::kTwoReservoirV1;
   request.sgs_energy = true;
+  request.jet_tracer = true;
   const ph::CompositionLayout layout = ph::CompositionLayout::make(request);
   CHUI_REQUIRE(layout.descriptor().lane_count == ph::k_max_constructible_composition_lane_count);
   CHUI_REQUIRE(par::compositionLaneChunkCount(layout.descriptor().lane_count) == 3U);
@@ -56,7 +57,7 @@ void testStaticBound() {
 
 void testRoundTripAndRefusals() {
   const par::MpiContext serial(false, 1, 0);
-  for (const std::uint32_t lanes : {1U, 31U, 32U, 33U, 37U, 64U, 79U, 82U}) {
+  for (const std::uint32_t lanes : {1U, 31U, 32U, 33U, 37U, 64U, 79U, 82U, 83U}) {
     const par::CompositionLaneStreamIdentity identity{
         .stream = par::CompositionLaneStream::kCorrection,
         .layout_signature = 0x1234ULL,

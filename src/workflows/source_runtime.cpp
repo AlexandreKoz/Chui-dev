@@ -2418,7 +2418,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
            "pending_kick_code,pending_jet_code,pending_wind_code,pending_wind_mass_code,recoil_velocity_x,"
            "recoil_velocity_y,recoil_velocity_z,lobe_imbalance,kernel_radius_proper,support_cells,"
            "coarsest_cell_width_proper,support_temperature,energy_residual,momentum_residual,"
-           "resolution_inadequate,held,thermal_mode,jet_model,accretion_state,eddington_capped\n";
+           "resolution_inadequate,held,thermal_mode,jet_model,accretion_state,eddington_capped,"
+           "jet_tracer_mass_code,jet_tracer_volume_code,jet_tracer_radius_code\n";
     // AGN specification 8 "mode": the configured couplings of the run and the
     // accretion state of this black hole.
     const auto& agn = m_full_config.physics.agn;
@@ -2442,6 +2443,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
                                                                                  : "thin";
       out << ',' << h.resolution_inadequate << ',' << h.held << ',' << thermal_mode << ',' << jet_model << ','
           << accretion_state << ',' << ((h.accretion_flags & physics::kBhFlagEddingtonCapped) != 0U ? 1 : 0)
+          << ',' << h.jet_tracer_mass_code << ',' << h.jet_tracer_volume_code << ',' << h.jet_tracer_radius_code
           << '\n';
     }
     return out.str();

@@ -38,6 +38,7 @@ ConservedIncrement& ConservedIncrement::operator+=(const ConservedIncrement& rhs
   total_energy_code += rhs.total_energy_code;
   for (std::size_t e = 0; e < k_chemical_element_count; ++e) element_mass_code[e] += rhs.element_mass_code[e];
   metal_mass_code += rhs.metal_mass_code;
+  jet_tracer_mass_code += rhs.jet_tracer_mass_code;
   return *this;
 }
 
@@ -51,6 +52,7 @@ ConservedIncrement ConservedIncrement::negated() const {
   out.total_energy_code = -total_energy_code;
   for (std::size_t e = 0; e < k_chemical_element_count; ++e) out.element_mass_code[e] = -element_mass_code[e];
   out.metal_mass_code = -metal_mass_code;
+  out.jet_tracer_mass_code = -jet_tracer_mass_code;
   return out;
 }
 
@@ -218,7 +220,8 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
           return false;
         }
       }
-      rows.push_back(RowAggregate{cell.gas_cell_id, cell.local_row, cell.delta, 1.0 - cell.withdrawal_fraction});
+      rows.push_back(RowAggregate{cell.gas_cell_id, cell.local_row, cell.delta, 1.0 - cell.withdrawal_fraction,
+                                  cell.tag_jet_material});
     }
   }
   std::sort(rows.begin(), rows.end(),
@@ -227,6 +230,7 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
   for (const RowAggregate& r : rows) {
     if (!m_rows.empty() && m_rows.back().gas_cell_id == r.gas_cell_id) {
       m_rows.back().delta += r.delta;
+      m_rows.back().tag_jet_material = m_rows.back().tag_jet_material || r.tag_jet_material;
       // Withdrawal fractions are all evaluated against the same pre-state,
       // so they add: retained = 1 - sum f.
       m_rows.back().retained_fraction -= (1.0 - r.retained_fraction);
@@ -272,6 +276,8 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
   // SPARSE lane could activate a sparse row (allocation) after authorization.
   // Every composition lane a committed row can touch must therefore be stored
   // densely; otherwise the batch is refused here, before the vote.
+  // (The C14 jet tracer lane is outside every sparse range, so a momentum jet
+  // tag alone needs nothing from the other lanes.)
   if (state.gas_composition.enabled()) {
     bool composition_touched = false;
     for (const RowAggregate& r : m_rows) {
@@ -430,6 +436,16 @@ std::vector<std::uint32_t> SourceTransactionBatch::commit(core::SimulationState&
         if (r.delta.element_mass_code[e] > 0.0) {
           state.gas_composition.addValue(layout->elementLane(static_cast<ChemicalElement>(e)), row,
                                          r.delta.element_mass_code[e]);
+        }
+      }
+      if (const std::uint32_t jet = state.gas_composition.descriptor().jet_tracer_lane;
+          jet != core::GasCompositionLayoutDescriptor::k_no_lane) {
+        // m is the pre-deposit gas mass; any withdrawal is already scaled in.
+        if (r.tag_jet_material) {
+          state.gas_composition.setValue(jet, row, m * std::clamp(r.retained_fraction, 0.0, 1.0));
+        }
+        if (r.delta.jet_tracer_mass_code > 0.0) {
+          state.gas_composition.addValue(jet, row, r.delta.jet_tracer_mass_code);
         }
       }
       // Injected material enters as neutral atoms (convention of the stellar

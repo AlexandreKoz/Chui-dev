@@ -39,6 +39,7 @@ CompositionLayoutRequest compositionLayoutRequestFromConfig(const core::PhysicsC
       ? CompositionDustKind::kTwoReservoirV1
       : CompositionDustKind::kNone;
   request.sgs_energy = physics.sgs_turbulence_model == core::SgsTurbulenceModelConfig::kBudgetedV1;
+  request.jet_tracer = physics.agn.jet_tracer;
   request.adaptive_sparse_detailed =
       physics.chemistry_adaptive_selection == core::ChemistryAdaptiveSelectionConfig::kLocalV1;
   request.metal_ion_element_mask =

@@ -100,6 +100,9 @@ struct ConservedIncrement {
   double total_energy_code = 0.0;                 // thermal + kinetic (no rest mass)
   std::array<double, k_chemical_element_count> element_mass_code{};
   double metal_mass_code = 0.0;                   // legacy total-metal lane
+  // C14: injected jet material (part of mass_code). Passive label, no ledger
+  // of its own; ignored when the composition layout has no jet tracer lane.
+  double jet_tracer_mass_code = 0.0;
 
   ConservedIncrement& operator+=(const ConservedIncrement& rhs);
   [[nodiscard]] ConservedIncrement negated() const;
@@ -117,6 +120,9 @@ struct GasCellIncrement {
   // element_mass_code/metal increments are derived from the lanes in
   // prepare() (the caller sets mass/momentum/energy consistently).
   double withdrawal_fraction = 0.0;
+  // C14: a momentum jet pushed this cell, so all of the gas it held before the
+  // deposit counts as jet material. Idempotent across overlapping sources.
+  bool tag_jet_material = false;
 };
 
 // Donor reservoir totals (same units as ConservedIncrement) before/after the
@@ -240,6 +246,7 @@ class SourceTransactionBatch {
     std::uint32_t row = 0U;
     ConservedIncrement delta{};
     double retained_fraction = 1.0;  // product of (1 - withdrawal_fraction)
+    bool tag_jet_material = false;
   };
   void reject(std::string reason);
 
