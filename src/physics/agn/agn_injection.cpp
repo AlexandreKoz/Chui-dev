@@ -956,7 +956,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
         blocks.push_back(buildAgnRefinementQueueBlock(report.refinement_requests));
       }
       prepared_sidecars = state.sidecars.prepareGroup(std::move(blocks));
-      report.thermodynamic_touches.reserve(batch.size() > 0U ? state.gas_cells.size() : 0U);
+      report.thermodynamic_touches.reserve(batch.size() > 0U ? batch.preparedRowCount() : 0U);
     }
   } catch (const std::exception& e) {
     local_ok = false;
