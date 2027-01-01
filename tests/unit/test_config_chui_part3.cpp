@@ -37,6 +37,23 @@ void testDefaultsKeepHistoricalBehaviour() {
   }
 }
 
+// A33: unset block size is 8 for a regridding cube, 16 with MHD, else 0.
+void testRootBlockDefaults() {
+  const std::string cube = "[mode]\nmode = cosmo_cube\n";
+  const std::string regrid = "[numerics]\namr_regrid_mode = automatic\n";
+  const auto blocks = [](const std::string& text) {
+    const auto frozen = co::loadFrozenConfigFromString(text, "a33_blocks");
+    const auto reparsed = co::loadFrozenConfigFromString(frozen.normalized_text, "a33_blocks_reparse");
+    CHUI_REQUIRE(reparsed.config.numerics.amr_root_block_cells == frozen.config.numerics.amr_root_block_cells);
+    return frozen.config.numerics.amr_root_block_cells;
+  };
+  CHUI_REQUIRE(blocks(cube) == 0);
+  CHUI_REQUIRE(blocks(cube + regrid) == 8);
+  CHUI_REQUIRE(blocks(cube + regrid + "[mhd]\nenabled = true\n") == 16);
+  CHUI_REQUIRE(blocks(cube + regrid + "amr_root_block_cells = 0\n") == 0);
+  CHUI_REQUIRE(rejects(cube + regrid + "amr_root_block_cells = 2\n"));
+}
+
 void testRegridRoundTrip() {
   const std::string text =
       "[mode]\nmode = cosmo_cube\n[numerics]\namr_regrid_mode = automatic\namr_regrid_interval_steps = 4\n"
@@ -138,6 +155,7 @@ void testPatch58DataPolicyKeys() {
 }  // namespace
 
 int main() {
+  testRootBlockDefaults();
   testPatch58DataPolicyKeys();
   testPhysicsIndicatorKeys();
   testDefaultsKeepHistoricalBehaviour();

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <chrono>
 #include <cmath>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -15,6 +16,7 @@
 #include "cosmosim/io/restart_checkpoint.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "cosmosim/core/profiling.hpp"
+#include "cosmosim/core/root_block_layout.hpp"
 #include "cosmosim/core/cosmology.hpp"
 #include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/memory_governor.hpp"
@@ -228,11 +230,93 @@ void materializeRootHydroPatchIfMissing(
   state.bumpCellIndexGeneration();
 }
 
+// One root patch per fixed block this rank holds. Patch IDs and morton keys
+// come from the block number, so they are the same on any rank count and the
+// octants of different blocks never share a key.
+void materializeRootBlockPatches(
+    core::SimulationState& state,
+    const core::SimulationConfig& config,
+    std::uint64_t global_gas_cells,
+    int world_rank) {
+  const core::RootBlockLayout layout = core::makeRootBlockLayout(
+      core::boxSizeCode(config), global_gas_cells,
+      static_cast<std::uint32_t>(config.numerics.amr_root_block_cells));
+  const std::size_t cell_count = state.cells.size();
+  const std::uint64_t block_cells = layout.block_cells;
+  const std::uint64_t cells_per_block = block_cells * block_cells * block_cells;
+  if (cell_count % cells_per_block != 0U) {
+    throw std::runtime_error("numerics.amr_root_block_cells: this rank does not hold whole blocks");
+  }
+  // (block number, position inside the block) gives the dense row order.
+  std::vector<std::uint64_t> key(cell_count);
+  for (std::size_t row = 0; row < cell_count; ++row) {
+    const double x = state.cells.center_x_comoving[row];
+    const double y = state.cells.center_y_comoving[row];
+    const double z = state.cells.center_z_comoving[row];
+    const std::uint64_t local =
+        ((layout.cellIndex(z, 2) % block_cells) * block_cells + layout.cellIndex(y, 1) % block_cells) *
+            block_cells + layout.cellIndex(x, 0) % block_cells;
+    key[row] = layout.blockOrdinal(x, y, z) * cells_per_block + local;
+  }
+  std::vector<std::uint32_t> order(cell_count);
+  std::iota(order.begin(), order.end(), 0U);
+  std::sort(order.begin(), order.end(), [&key](std::uint32_t a, std::uint32_t b) { return key[a] < key[b]; });
+  for (std::size_t row = 0; row < cell_count; ++row) {
+    if (key[order[row]] % cells_per_block != row % cells_per_block ||
+        key[order[row]] / cells_per_block != key[order[row - row % cells_per_block]] / cells_per_block) {
+      throw std::runtime_error("numerics.amr_root_block_cells: a block has missing or repeated gas cells");
+    }
+  }
+  state.reorderParticleBoundGasCells(order);
+
+  const std::size_t patch_count = cell_count / cells_per_block;
+  state.patches.resize(patch_count);
+  std::vector<core::GasCellIdentityRecord> records(
+      state.gas_cell_identity.records().begin(), state.gas_cell_identity.records().end());
+  for (std::size_t patch = 0; patch < patch_count; ++patch) {
+    const std::size_t first = patch * cells_per_block;
+    const std::uint64_t ordinal = key[order[first]] / cells_per_block;
+    const std::uint64_t bz = ordinal % layout.blocks[2];
+    const std::uint64_t by = (ordinal / layout.blocks[2]) % layout.blocks[1];
+    const std::uint64_t bx = ordinal / (layout.blocks[1] * layout.blocks[2]);
+    const double width = static_cast<double>(block_cells) * layout.cell_width;
+    state.patches.patch_id[patch] = ordinal + 1U;
+    state.patches.level[patch] = 0;
+    state.patches.parent_patch_id[patch] = 0U;
+    state.patches.morton_key[patch] = ordinal;
+    state.patches.first_cell[patch] = static_cast<std::uint32_t>(first);
+    state.patches.cell_count[patch] = static_cast<std::uint32_t>(cells_per_block);
+    state.patches.owning_rank[patch] = static_cast<std::uint32_t>(world_rank);
+    state.patches.origin_x_comoving[patch] = static_cast<double>(bx) * width;
+    state.patches.origin_y_comoving[patch] = static_cast<double>(by) * width;
+    state.patches.origin_z_comoving[patch] = static_cast<double>(bz) * width;
+    state.patches.extent_x_comoving[patch] = width;
+    state.patches.extent_y_comoving[patch] = width;
+    state.patches.extent_z_comoving[patch] = width;
+    state.patches.cell_dim_x[patch] = static_cast<std::uint16_t>(block_cells);
+    state.patches.cell_dim_y[patch] = static_cast<std::uint16_t>(block_cells);
+    state.patches.cell_dim_z[patch] = static_cast<std::uint16_t>(block_cells);
+    for (std::size_t row = first; row < first + cells_per_block; ++row) {
+      state.cells.patch_index[row] = static_cast<std::uint32_t>(patch);
+    }
+  }
+  // Records are matched by local row, which the reorder has just rebuilt.
+  for (core::GasCellIdentityRecord& record : records) {
+    record.owning_patch_id = state.patches.patch_id[state.cells.patch_index[record.local_cell_row]];
+  }
+  state.replaceGasCellIdentityRecords(std::move(records));
+  if (!state.patches.isConsistent() || !state.validateOwnershipInvariants()) {
+    throw std::runtime_error("materializeRootBlockPatches produced inconsistent root patches");
+  }
+  state.bumpCellIndexGeneration();
+}
+
 void finalizeStateMetadata(
     const core::FrozenConfig& frozen_config,
     core::SimulationState& state,
     int world_rank,
     bool restoring,
+    std::uint64_t global_gas_cells,
     core::MemoryGovernor* memory_governor) {
   state.metadata.run_name = frozen_config.config.output.run_name;
   state.metadata.normalized_config_hash =
@@ -284,6 +368,19 @@ void finalizeStateMetadata(
   // The layout build holds sorted coordinates, faces, row maps and validation
   // markers beside the patch row and the gas identity map. Measured at about
   // 290 bytes per cell; test_integration_root_patch_memory_admission checks it.
+  if (config.numerics.amr_root_block_cells > 0) {
+    // Sort keys, the row order, the old-to-new maps, one lane copy at a time and
+    // the rebuilt identity records live beside the patch rows.
+    buildUnderReservation(
+        state, memory_governor,
+        core::checkedMemoryBytesAdd(
+            core::checkedMemoryBytesMultiply(state.cells.size(), 320U, "root block patches"),
+            core::checkedMemoryBytesMultiply(state.particles.size(), 24U, "root block patches"),
+            "root block patches") + 4096U,
+        "workflow.root_hydro_patch",
+        [&] { materializeRootBlockPatches(state, config, global_gas_cells, world_rank); });
+    return;
+  }
   buildUnderReservation(
       state, memory_governor,
       core::checkedMemoryBytesAdd(
@@ -357,6 +454,10 @@ InitialConditionStartupResult InitialConditionRuntime::materialize(
       io::writeIcManifestJson(*ic_result.report.manifest, manifest_path);
     }
   }
+  std::uint64_t global_gas_cells = 0U;
+  if (m_frozen_config.config.numerics.amr_root_block_cells > 0) {
+    global_gas_cells = m_services.mpi_context.allreduceSumUint64(ic_result.state.cells.size());
+  }
   {
     // A refused reservation must stop every rank, not only the one over budget.
     std::exception_ptr metadata_failure;
@@ -366,6 +467,7 @@ InitialConditionStartupResult InitialConditionRuntime::materialize(
           ic_result.state,
           m_services.mpi_context.worldRank(),
           restoring,
+          global_gas_cells,
           m_services.memory_governor);
     } catch (...) {
       metadata_failure = std::current_exception();

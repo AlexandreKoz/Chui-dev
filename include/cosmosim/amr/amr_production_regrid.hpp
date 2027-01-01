@@ -145,6 +145,13 @@ struct ProductionAmrRegridPolicy {
   AmrForceResolutionAction force_resolution_action =
       AmrForceResolutionAction::kLimitOptionalRejectMandatory;
   OptionalRefinementControl optional_control{};
+  // Fixed root blocks (A33). Sorted patch IDs, the same on every rank, that are
+  // refined so that a finer neighbour keeps 2:1 face balance. A candidate next
+  // to a coarser patch listed here is not blocked: both refine in this pass.
+  std::span<const std::uint64_t> balance_refine_patch_ids{};
+  // Optional operations on patches with a larger ID are truncated. With
+  // max_operations unlimited this makes one budget over all ranks.
+  std::uint64_t optional_patch_id_limit = ~std::uint64_t{0};
 };
 
 enum class AmrRegridOperationKind : std::uint8_t {
@@ -196,6 +203,12 @@ struct ProductionAmrRegridPlan {
   double optional_min_admitted_benefit = 0.0;
   std::size_t mandatory_blocked_by_max_level = 0;
   std::size_t mandatory_blocked_by_balance = 0;
+  // Coarser neighbours (local or remote) that stop a mandatory refinement and
+  // are not yet in balance_refine_patch_ids.
+  std::vector<std::uint64_t> balance_blockers;
+  // Parent patches of the optional operations that passed every other check,
+  // including those the ID limit or max_operations then truncated.
+  std::vector<std::uint64_t> optional_candidate_ids;
   std::size_t required_patch_ids = 0;
   std::size_t required_gas_cell_ids = 0;
 };
