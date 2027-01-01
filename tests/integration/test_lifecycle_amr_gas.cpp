@@ -38,9 +38,9 @@ constexpr const char* k_name = "lifecycle_amr_gas_adaptive";
 // a halo and subhalo catalogue with dark matter and AMR gas cells as members.
 constexpr const char* k_name = "lifecycle_halo_catalogue";
 #elif defined(CHUI_LIFECYCLE_BLOCKS)
-// A33: the root grid in blocks of 4 cells and one cell over the mass threshold.
-// Only its block refines (at step 2), derefines (at step 4) and refines again
-// (at step 6), with the same patches on every rank count.
+// A33: the root grid in blocks of 4 cells and two cells over the mass threshold.
+// Only their blocks refine (at step 2), derefine (at step 4) and refine again
+// (at step 6), with the same patches and gas cell IDs on every rank count (A29).
 constexpr const char* k_name = "lifecycle_amr_gas_blocks";
 #elif defined(CHUI_LIFECYCLE_SPECIES)
 // The same case with tracked species, so a gas composition goes through every
@@ -94,7 +94,9 @@ void writeGasIc(const std::filesystem::path& directory) {
         const double x = (i + 0.5) * dx;
         double rho = 8.0e16 * (1.0 + 0.25 * x / box);
 #ifdef CHUI_LIFECYCLE_BLOCKS
-        if (i == 1U && j == 1U && k == 1U) rho *= 8.0;
+        // Two blocks far apart, so that on 2 and 4 ranks two ranks refine at
+        // once and the new IDs show whether they depend on the rank count (A29).
+        if ((i == 1U && j == 1U && k == 1U) || (i == 5U && j == 5U && k == 5U)) rho *= 8.0;
 #endif
         position.insert(position.end(), {x, (j + 0.5) * dx, (k + 0.5) * dx});
         velocity.insert(velocity.end(), {x < 0.5 * box ? 1.0 : -1.0, 0.0, 0.0});
@@ -443,7 +445,6 @@ int main(int argc, char** argv) {
   test_case.dt_time_code = 1.0e-11;
   // Patches now follow the deck, not the rank count: all of them are compared.
   test_case.rank_omits = {
-      {"cell.gas_cell_id", "gas cell IDs still differ between rank counts (order A29)"},
       {"cell.identity_local_row", "a row number is local to its rank"},
       {"cell.patch_index", "a patch row number is local to its rank"},
       {"patch.first_cell", "a row number is local to its rank"},
@@ -476,9 +477,9 @@ int main(int argc, char** argv) {
 #ifdef CHUI_LIFECYCLE_BLOCKS
     std::size_t cells = 0U;
     for (const auto& [key, value] : view.global) cells += key.first == "cell.mass" ? 1U : 0U;
-    // One block of 64 cells refined into 512; the other seven stay.
-    if (view.label == "regrid_refined") CHUI_REQUIRE(cells == 960U);
-    if (view.label == "direct") CHUI_REQUIRE(cells == 960U);
+    // Two blocks of 64 cells refined into 512 each; the other six stay.
+    if (view.label == "regrid_refined") CHUI_REQUIRE(cells == 1408U);
+    if (view.label == "direct") CHUI_REQUIRE(cells == 1408U);
     if (view.label == "regrid_before") CHUI_REQUIRE(cells == 512U);
 #endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
