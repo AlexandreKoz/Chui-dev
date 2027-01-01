@@ -616,7 +616,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `cd890f1f`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296, #298, #314, #315, #316 and #339 are this register's own updates. "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `cd890f1f`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296, #298, #314, #315, #316, #339 and #345 are this register's own updates. "Accepted" is the verdict of a separate review thread on
 the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 For the later pull requests, most are recorded only in their descriptions and in this table.
 A row not listed here was not changed. The rows that are source complete are `MHD-C20-01`, `C20-02`, `C20-04`, `RBA-K10` and `EXP-S03-a`.

@@ -88,7 +88,7 @@ placement.
 | Mass-flux gravity work stops at step 1 on the RUN 0 cold-gas setting; one rank only; MHD and the shadow reference refused (refusal) | #338 | A12 |
 | Root blocks: a jump on a block face is not flagged; composition-carrying and generated ICs refused (refusal); 16^3 MHD with 8-cell blocks is over the memory limit | #342 | A33 |
 | Joint error control with blocks: a patch refused by a rank ceiling is not replaced; no registered end-to-end test | #346 | A33 |
-| Gas energy differs by about 1.5e-4 between 1 and 2 ranks after one step with cooling on in a dense comoving box; cause not established | #347 | A35 |
+| Gas energy differs between 1 and 2 ranks with cooling on in a dense comoving box: 2e-9 after one step and 3.8e-5 after two on current code (1.4e-4 after one step before #337); cause not established | #347 | A35 |
 | Chemistry: in the hardest random states the solver misses a tight reference by up to 2% (older behaviour); the slow steps are faster, not gone | #337 review | A32 |
 | Black hole seeding takes 76 to 86 s per event at 224^3 on 4 ranks (author's figure); RUN 1 needs a faster search or a decided cadence | #340 review | A31 |
 | The `rt_distributed_halo` AGN resume case aborts if run by hand on one rank: one rank writes a single file and the test looks for a set marker (registered on 2 and 4 ranks only) | #340 review | No order |
