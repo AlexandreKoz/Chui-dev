@@ -1270,6 +1270,188 @@ void testWorkflowRestart(int rank, int size) {
 
 }  // namespace c6
 
+// C14: the jet tracer mixing and diluting on a refined run, on 1, 2 and 4
+// ranks. Four root patches along x, the black hole on the face of the middle two,
+// which alone are refined. A momentum jet tags the fine cells in its cones, and
+// a uniform flow along +x then carries that material across the rank faces and
+// through the coarse/fine interface. The one-rank run writes the reference.
+void testAgnJetTracerMixing(int rank, int size) {
+  constexpr double L = 0.001;
+  const std::string text =
+      "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
+      "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
+      "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
+      "[cosmology]\nbox_size_x = 0.004\nbox_size_y = 0.001\nbox_size_z = 0.001\n\n"
+      "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.000000006\nmax_global_steps = 5\n"
+      "hierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
+      "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
+      "gravity_softening = 0.00001 kpc\namr_regrid_mode = automatic\namr_max_level = 1\n"
+      "amr_refine_jeans_cells = 0\namr_refine_cell_mass_code = 1.0e30\n\n[physics]\n"
+      "enable_cooling = true\nenable_black_hole_agn = true\nbh_engine_model = reference_v1\n"
+      "bh_supply_model = bondi\nbh_disk_viscous_time_years = 1.0e7\n"
+      "bh_kernel_radius_min_kpc_phys = 0.0008\nbh_kernel_radius_max_kpc_phys = 0.0008\n"
+      "bh_kernel_target_gas_mass_code = 1.0e8\nagn_feedback_model = channels_v1\n"
+      "agn_thermal_mode = reservoir\nagn_thermal_delta_t_k = 10\nagn_thermal_efficiency = 0.005\n"
+      "agn_jet_efficiency = 0.01\nagn_jet_half_opening_deg = 60\nagn_jet_tracer = true\n"
+      "thermochemistry_backend = equilibrium_primordial\nmetal_species_mode = core_elements\n"
+      "thermochemistry_allow_unqualified_rates = true\nuv_background_model = none\n"
+      "agn_refinement_enabled = true\nagn_refinement_injection_cells = 4\n\n[output]\n"
+      "run_name = agn_jet_mixing\noutput_directory = out\noutput_stem = snapshot\n"
+      "restart_stem = restart\nwrite_restarts = true\nrestart_interval_steps = 1\n\n"
+      "[parallel]\nmpi_ranks_expected = " + std::to_string(size) +
+      "\nomp_threads = 1\ngpu_devices = 0\ndeterministic_reduction = true\n"
+      "decomposition_runtime_rebalance_enabled = false\n";
+
+  constexpr std::uint32_t k_roots = 4U;
+  // Each root patch is 2x2x2 cells: with one-cell patches, four ranks stop in
+  // the fine-to-coarse exchange (with or without the tracer).
+  constexpr std::uint32_t k_cells = 8U * k_roots;
+  core::SimulationState state;
+  state.resizeParticles(k_cells + 1U);
+  state.resizeCells(k_cells);
+  state.resizePatches(k_roots);
+  const double mass = 1.0e15 * L * L * L;
+  state.species.count_by_species.fill(0);
+  std::vector<core::GasCellIdentityRecord> identities;
+  for (std::uint32_t root = 0; root < k_roots; ++root) {
+    const std::uint32_t owner = root * static_cast<std::uint32_t>(size) / k_roots;
+    state.patches.patch_id[root] = 9101U + root;
+    state.patches.first_cell[root] = 8U * root;
+    state.patches.cell_count[root] = 8U;
+    state.patches.owning_rank[root] = owner;
+    state.patches.origin_x_comoving[root] = root * L;
+    state.patches.extent_x_comoving[root] = state.patches.extent_y_comoving[root] =
+        state.patches.extent_z_comoving[root] = L;
+    state.patches.cell_dim_x[root] = state.patches.cell_dim_y[root] = state.patches.cell_dim_z[root] = 2U;
+    for (std::uint32_t local = 0; local < 8U; ++local) {
+      const std::uint32_t c = 8U * root + local;
+      const double x = (root + 0.25 + 0.5 * (local % 2U)) * L;
+      const double y = (0.25 + 0.5 * ((local / 2U) % 2U)) * L;
+      const double z = (0.25 + 0.5 * (local / 4U)) * L;
+      state.particles.position_x_comoving[c] = state.cells.center_x_comoving[c] = x;
+      state.particles.position_y_comoving[c] = state.cells.center_y_comoving[c] = y;
+      state.particles.position_z_comoving[c] = state.cells.center_z_comoving[c] = z;
+      state.particles.mass_code[c] = state.cells.mass_code[c] = mass / 8.0;
+      state.particle_sidecar.species_tag[c] = static_cast<std::uint32_t>(core::ParticleSpecies::kGas);
+      state.particle_sidecar.owning_rank[c] = owner;
+      state.cells.patch_index[c] = root;
+      state.gas_cells.gas_cell_id[c] = 9301U + c;
+      state.gas_cells.parent_particle_id[c] = 9201U + c;
+      state.gas_cells.density_code[c] = 1.0e15;
+      state.gas_cells.pressure_code[c] = 1.0e3;
+      state.gas_cells.internal_energy_code[c] = 1.0e-3;
+      state.gas_cells.temperature_code[c] = 100.0;
+      state.gas_cells.sound_speed_code[c] = 1.0e-3;
+      // About a fiftieth of a fine cell per step.
+      state.gas_cells.velocity_x_peculiar[c] = 5.0e3;
+      identities.push_back({.gas_cell_id = 9301U + c, .parent_particle_id = 9201U + c,
+                            .owning_patch_id = 9101U + root, .local_cell_row = c});
+    }
+  }
+  state.particles.position_x_comoving[k_cells] = 1.97 * L;
+  state.particles.position_y_comoving[k_cells] = 0.48 * L;
+  state.particles.position_z_comoving[k_cells] = 0.47 * L;
+  state.particles.mass_code[k_cells] = 1.0e10;
+  state.particle_sidecar.species_tag[k_cells] = static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole);
+  for (std::uint32_t i = 0; i <= k_cells; ++i) {
+    state.particle_sidecar.particle_id[i] = 9201U + i;
+    state.particle_sidecar.sfc_key[i] = 9201U + i;
+  }
+  const std::uint64_t bh_id = 9201U + k_cells;
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kGas)] = k_cells;
+  state.species.count_by_species[static_cast<std::size_t>(core::ParticleSpecies::kBlackHole)] = 1;
+  state.black_holes.resize(1);
+  state.black_holes.particle_index[0] = k_cells;
+  state.black_holes.host_cell_index[0] = 8U;
+  state.black_holes.subgrid_mass_code[0] = 1.0e10;
+  state.rebuildSpeciesIndex();
+  state.replaceGasCellIdentityRecords(std::move(identities));
+  {
+    cosmosim::physics::BlackHoleEngineStore store(state);
+    cosmosim::physics::BlackHoleEngineRecord record{};
+    record.horizon_mass_code = 1.0e10;
+    record.pending_thermal_energy_code = 1.0e8;
+    record.pending_jet_energy_code = 1.0e12;
+    record.disk_angular_momentum_code = {0.0, 0.0, 1.0};
+    store.put(bh_id, record);
+    state.sidecars.upsert(store.buildBlock(state));
+  }
+
+  const auto frozen = core::loadFrozenConfigFromString(text, "agn_jet_mixing");
+  cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
+  const std::string root = "integration_outputs/agn_jet_mixing_np" + std::to_string(size);
+  if (rank == 0) std::filesystem::remove_all(root);
+  MPI_Barrier(MPI_COMM_WORLD);
+  cosmosim::workflows::ReferenceWorkflowOptions options{
+      .dt_time_code = 1.0e-9, .write_outputs = true, .initial_state_override = &state, .max_steps_override = 5U};
+  const auto direct = runner.run(root + "/direct", options);
+
+  // Slots an eighth of a root patch wide: every cell centre has its own.
+  constexpr std::size_t k_nx = 32U, k_ny = 8U, k_slots = k_nx * k_ny * k_ny;
+  std::vector<double> values(3U * k_slots, 0.0);  // jet mass, gas mass, cell count
+  {
+    auto restored = cosmosim::io::readRestartCheckpointHdf5(direct.restart_path);
+    const auto layout = cosmosim::physics::CompositionLayout::make(
+        cosmosim::physics::compositionLayoutRequestFromConfig(frozen.config.physics));
+    require(cosmosim::physics::restoreGasCompositionFromModuleSidecar(restored.state, layout),
+            "checkpoint carries the gas composition", rank);
+    const std::uint32_t lane = layout.descriptor().jet_tracer_lane;
+    for (std::size_t row = 0; row < restored.state.cells.size(); ++row) {
+      const auto slot = [&](double x) { return static_cast<std::size_t>(x / (0.125 * L)); };
+      const std::size_t i = slot(restored.state.cells.center_x_comoving[row]) +
+          k_nx * (slot(restored.state.cells.center_y_comoving[row]) +
+                  k_ny * slot(restored.state.cells.center_z_comoving[row]));
+      require(i < k_slots, "cell inside the box", rank);
+      values[i] += restored.state.gas_composition.value(lane, row);
+      values[k_slots + i] += restored.state.cells.mass_code[row];
+      values[2U * k_slots + i] += 1.0;
+    }
+  }
+  MPI_Allreduce(MPI_IN_PLACE, values.data(), static_cast<int>(values.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+  std::size_t cells = 0U, coarse = 0U, diluted = 0U;
+  double coarse_jet = 0.0;
+  for (std::size_t i = 0; i < k_slots; ++i) {
+    if (values[2U * k_slots + i] == 0.0) continue;
+    require(values[2U * k_slots + i] == 1.0, "one cell per slot", rank);
+    ++cells;
+    const double x = values[i] / values[k_slots + i];
+    require(x >= 0.0 && x <= 1.0 + 1.0e-10, "jet fraction stays in [0, 1]", rank);
+    if (x > 0.01 && x < 0.99) ++diluted;
+    const std::size_t ix = i % k_nx;
+    if (ix < 8U || ix >= 24U) {
+      ++coarse;
+      coarse_jet += values[i];
+    }
+  }
+  if (rank == 0) {
+    std::cout << "jet mixing np=" << size << ": cells=" << cells << " coarse=" << coarse << " diluted=" << diluted
+              << " coarse_jet=" << coarse_jet << std::endl;
+  }
+  require(cells == 144U && coarse == 16U, "middle roots refined, outer roots coarse", rank);
+  require(diluted > 0U, "advection diluted the tracer", rank);
+  require(coarse_jet > 0.0, "the tracer crossed the coarse/fine interface", rank);
+
+  const std::string reference = "integration_outputs/agn_jet_mixing_reference.txt";
+  if (size == 1) {
+    std::ofstream out(reference);
+    out.precision(17);
+    for (const double v : values) out << v << '\n';
+  } else {
+    std::ifstream in(reference);
+    double worst = 0.0;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      double expected = 0.0;
+      require(static_cast<bool>(in >> expected), "one-rank reference present", rank);
+      // Jet masses are compared on the scale of their cell's gas mass.
+      const double scale = i < k_slots ? values[k_slots + i] : std::abs(expected);
+      if (scale > 0.0) worst = std::max(worst, std::abs(values[i] - expected) / scale);
+    }
+    if (rank == 0) std::cout << "jet mixing np=" << size << ": worst difference from np1 " << worst << std::endl;
+    require(worst <= 1.0e-12, "matches the one-rank run", rank);
+  }
+}
+
 }  // namespace
 
 #if COSMOSIM_ENABLE_MPI
@@ -1298,6 +1480,13 @@ int main(int argc, char** argv) {
     const int rank = mpi.worldRank();
     const int size = std::max(1, mpi.worldSize());
     const std::string_view mode = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
+    if (mode == "agn_jet_mixing") {
+      testAgnJetTracerMixing(rank, size);
+#if COSMOSIM_ENABLE_MPI
+      MPI_Finalize();
+#endif
+      return g_failures == 0 ? 0 : 1;
+    }
     if (mode == "agn_split" || mode == "agn_split_export") {
       testAgnSplitGasRefinedSupport(rank, size, mode == "agn_split_export" && argc > 2 ? argv[2] : "");
 #if COSMOSIM_ENABLE_MPI
