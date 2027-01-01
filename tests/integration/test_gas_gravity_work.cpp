@@ -277,8 +277,8 @@ int main(int argc, char** argv) {
   std::fflush(stdout);
   CHUI_REQUIRE(flux < 0.5 * kick);
   CHUI_REQUIRE(flux_half < 0.5 * kick_half);
-  CHUI_REQUIRE(flux_amr < 0.5 * kick_amr);
-  CHUI_REQUIRE(flux_sub < 0.5 * kick_sub);
+  CHUI_REQUIRE(flux_amr < 0.2 * kick_amr);  // 0.43 without the reflux moment, 0.10 with it
+  CHUI_REQUIRE(flux_sub < 0.2 * kick_sub);
 #if COSMOSIM_ENABLE_MPI
   MPI_Finalize();
 #endif
