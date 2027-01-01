@@ -16,7 +16,7 @@ run reaches everything the v10 route asks of them, and unclear counts as not met
 | Validated | Scientific validation. `no` everywhere: no gate is certified. Pull request reviews checked code changes; they are not scientific validation. Convergence studies are not run for now (owner, 29 December 2026: "dont need to perform the convergence tests worry more about code ok"); they stay listed as validation still to do |
 | Perf. measured | `no` everywhere: no requirement has a performance measurement on record |
 
-A row is source complete only when the five conditions in `plan.md` hold. No row is marked complete here.
+A row is source complete only when the five conditions in `plan.md` hold; `MHD-C20-01`, `C20-02` and `C20-04` do.
 The `baseline.md` suite results cover the tests that exist; they do not show that a row is covered.
 
 ## Counts
@@ -42,7 +42,7 @@ All 178 rows, by column:
 | Reachable | 79 | 47 | 35 | 17 | - |
 | Tested | - | 91 | 40 | - | 47 |
 
-No row is source complete, validated or performance measured.
+`MHD-C20-01`, `C20-02` and `C20-04` are source complete. No row is validated or performance measured.
 
 Conditions lacking, over the 178 requirements of the four campaigns, `P-04` (bound subhalos, added 31 December) and the shared-memory row `A24`. `P-01`, `P-02`, `P-03`, `P-05`, `P-15` and all `R` items are future research and have no rows:
 
@@ -128,9 +128,8 @@ says so, and the memory of a resume is not fully shown to be admitted. All 706 r
 `b205bb7f`, which covers everything up to #296. The owner's project instructions name the
 `mpi-hdf5-fftw-checked` preset for full runs once #306 merged. The last full run, at `91bd6d2e`, passed 727 of 731 and
 covers everything up to #323; its four failures were the composition derefine restart and hydro cases, a test fault
-fixed by #322, and they passed with their one-rank cases at `9cdd7dd6` (6 of 6). Tests added or changed by #322, #325,
-#327, #328 and #329 are **pending** a later full run, except the tests named on `MHD-C20-01`, `C20-02` and `C20-04`, which
-were also run at `90c47a3c` (all passed). **Lacks** counts the conditions not met. Requirements no
+fixed by #322. A later full run at `9cdd7dd6`
+passed 732 of 732 and covers everything up to #332, so no test is pending a full run. **Lacks** counts the conditions not met. Requirements no
 merged pull request worked on are in the next table.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete | Lacks |
@@ -149,7 +148,7 @@ merged pull request worked on are in the next table.
 | `BAR-G01` | met | particle copies stale inside a step | not shown | part | part | `integration_gas_particle_mirror_mpi_np4`, `unit_pm_solver`, `integration_dmo_first_step_gravity_limit_mpi_np4`, `validation_dmo_plane_wave_linear_growth` | #195, #202, #223, #239, #243 | no | 4 |
 | `BAR-T01` | partial | stale_within_cadence retry refused | rollback refusal untested | part | part | `integration_global_step_gas_retry_hydro_mpi_np4` | #187, #202 | no | 5 |
 | `MHD-C20-01` | met | met: refined set resumed through the marker (#322, #327 review), resume through `chui` (#308), retry, rank without gas, other rank count refused | met: its own memory, commit metadata, marker read and restart writer (#260, #286) | met | met: whole-row review with #327 | `integration_mhd_output_set_mpi_np4`, `integration_mhd_composition_chemistry_derefine_restart_mpi_np4` | #171, #260, #286, #304, #308, #322, #327 | yes | 0 |
-| `MHD-C20-02` | met | met: resume through `chui --resume` on 1, 2 and 4 ranks (#308, single level), resume of a refined hierarchy (#305, #322), retry and output readback | met: its own memory, donor buffers and the regrid controller record (#297) | met | met: whole-row review of 31 December (with #322); it reads the re-test of the HydroAmrRuntime wrapper after 21A as part of order A12 | `integration_mhd_composition_donor_stream_mpi_np4`, `integration_mhd_composition_command_resume_mpi_np4`, `integration_mhd_composition_chemistry_derefine_restart_mpi_np4` | #208, #297, #305, #308, #322 | yes | 0 |
+| `MHD-C20-02` | met | met: resume through `chui --resume` on 1, 2 and 4 ranks (#308, single level), resume of a refined hierarchy (#305, #322), retry and output readback | met: its own memory, donor buffers and the regrid controller record (#297) | met | met: whole-row review of 31 December (with #322); the review of #339 found the wrapper re-test after 21A met by the chemistry MPI cases | `integration_mhd_composition_donor_stream_mpi_np4`, `integration_mhd_composition_command_resume_mpi_np4`, `integration_mhd_composition_chemistry_derefine_restart_mpi_np4` | #208, #297, #305, #308, #322 | yes | 0 |
 | `MHD-C20-03` | partial | whole row not shown (retry limits) | not shown | part | part | `integration_amr_regrid_kick_mhd_mpi_np4` | #177, #187 | no | 5 |
 | `MHD-C20-04` | met | met: refined readback on 1, 2 and 4 ranks, both verification policies, retry and resume on a refined grid (#327) | met: its own memory, set metadata, validator IDs and streaming buffer (#263, #282) | met | met: whole-row review of #327 | `integration_mhd_snapshot_readback_mpi_np4`, `integration_mhd_output_set_mpi_np4` | #208, #247, #263, #281, #282, #283, #327 | yes | 0 |
 | `MHD-21A` | partial | part: retry and restart over tiled composition not shown; open-boundary admission now tested (#279) | met: its own buffers | part | met | `integration_mhd_composition_tiled_memory_nonideal` | #178, #208, #279 | no | 3 |
@@ -615,7 +614,7 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 Every pull request merged into `swarm/integration` up to `9cdd7dd6`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296, #298, #314 and #315 are this register's own updates. "Accepted" is the verdict of a separate review thread on
 the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 For the later pull requests, most are recorded only in their descriptions and in this table.
-A row not listed here was not changed. No row is source complete.
+A row not listed here was not changed. The rows that are source complete are `MHD-C20-01`, `C20-02` and `C20-04`.
 
 | PR | Order | Review | Rows | What the evidence shows |
 | --- | --- | --- | --- | --- |
@@ -776,5 +775,5 @@ A row not listed here was not changed. No row is source complete.
 | `b205bb7f` | #285 to #289, #291 to #296 | 706 passed, 0 failed |
 | `728cdf41` | #297, #299 to #306 | `mpi-hdf5-fftw-checked` preset (`-O2`, not the debug build, so no condition is marked from it): 705 passed, 4 failed, the `mhd_composition_chemistry_derefine_restart` and `_hydro` cases on 2 and 4 ranks (test change in #305) |
 
-The full `mpi-hdf5-fftw-checked` run at `91bd6d2e` passed 727 of 731 and covers up to #323 (the four failures are fixed by #322 and passed at `9cdd7dd6`); no full run covers #322, #325, #327, #328 or #329 yet. The 64 `mhd_output_set`, `mhd_snapshot_readback`, `mhd_composition` and `collective_regrid` tests passed in a `mpi-hdf5-fftw-checked` run at `90c47a3c` (64 of 64). Branch runs, not counted here: #239 561 of
+The latest full `mpi-hdf5-fftw-checked` run, at `9cdd7dd6`, passed 732 of 732 and covers everything up to #332. Branch runs, not counted here: #239 561 of
 561 at `c18e71b3`; #237 556 of 557 at `7f285f20`, the failure being the magnetic output memory race, which passed alone.
