@@ -49,7 +49,7 @@ on paper.
 
 1. What stops RUN 0. P-04 runs beside it.
 2. What stops RUN 1.
-3. `A12`, then `B11`, then `B8`.
+3. `B11`, which starts now, ahead of `A12` (owner, 1 January). `B8` stays after `A12`.
 4. `D3` and `C7`.
 5. `C10`.
 
@@ -90,8 +90,17 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
 
 ### RUN 0 and RUN 1 orders and choices (owner, 31 December)
 
-- The new orders are approved. `B15` starts now, `B14` after `B12`, and `A29` and `A30` after A12 is merged.
-  Overlapping changes are serialized.
+- The new orders are approved. `B15` starts now and `B14` after `B12`. `A29` and `A30` waited for A12 until 1 January
+  (below). Overlapping changes are serialized.
+- RUN 0 and RUN 1 may go ahead before the finer gas time steps of A12 are built, and `B11` starts now (owner,
+  1 January). So `A29` and `A30` no longer wait for A12, and the time steps are judged on real numbers from RUN 0.
+  `B8` stays after A12.
+- The RUN 0 and RUN 1 decks set `amr_derefine_hysteresis = 0.125`, so a cell coarsens only when every child is under 1/8
+  of the split mass (owner, 1 January; PR 360).
+- The gas energy difference between rank counts in dense cooling gas is accepted as solver accuracy, with no code or
+  tolerance change (owner, 1 January; `orders/a35.md`).
+- A new order is approved to fix the stop of the AGN energy closure check on round-off, with its tolerance unchanged
+  (owner, 1 January). The thread that builds it chooses its ID.
 - `A33` (fixed-size root grid blocks) starts first among the RUN 0 orders; `A29` and the A12 gravity work wait for
   it. `A31` and `A32` start when their files are free. A tracer order for black hole jets (`C14`) was prepared, and
   the owner started it later the same day ("happy i am go"), accepting the six choices in `orders/c14.md`.
@@ -110,6 +119,8 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
   the test box the energy error is about 10 times larger than it could be.
 - `B14` keeps designing the `entropy_v1` rule rather than accept a worse cold flow result: the test limit stays at 10%
   (owner, 1 January).
+- The best shock detector of `B14` is added as a new dual energy mode, opt-in and off by default, with a threshold of a
+  1.5 times density jump (owner, 1 January). `entropy_v1` is unchanged (`orders/b14.md`).
 - Synchronized AMR counts as AMR for RUN 1, provided its acceptance gates pass. `B8` no longer blocks RUN 1;
   subcycling stays mandatory in the long term.
 - `mhd.dual_energy=entropy_v1` is conditionally approved for engineering and qualification runs. Scientific use in
@@ -138,7 +149,7 @@ if it affects RUN 0.
 | The charter puts tracers, zoom and attached dust next | The decision is followed. Live dust (`BAR-D01`) stays mandatory |
 | `P-06` and `P-14` | Monte Carlo stays in `C9`. GPU gravity is future work, and GPU work in `C9` goes last |
 | ISM model of the runs | RUN 0 and RUN 1 use the effective multiphase ISM |
-| `B11` | The order is `A12`, `B11`, `B8` |
+| `B11` | The order was `A12`, `B11`, `B8`. On 1 January the owner started `B11` now, ahead of `A12` |
 | Arrays under 1% of peak memory | The safety reserve meets the charter if it is admitted at startup and checked against measured peak memory |
 | Performance gates | Speed and scaling gates are ready for owner. Memory limits stay the swarm's job |
 
@@ -418,14 +429,14 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A17 | Neutrino response follow-up: `EXP-N03`, `N05-a` | A | A8 |
 | B9 | Pass 21B remainder: derefinement with composition, dust, molecules and electron counts under MHD, feedback coupling, a real coefficient table | B | B3, B10 stages 1 to 3 |
 | B10 | The MHD reference deck stop and dual energy (stages 1 to 3). Merges as partial: `MHD-F1` to `F3` stay open | B | B4, B5; the owner's decision on draft #212 |
-| B11 | Pass 23 remainder, moved from B10 stage 4: `MHD-F1` to `F3` (`orders/b11.md`). Not on the same files as B9 at once | B | B10 stages 1 to 3; priority set on 31 December: after A12, before B8 |
+| B11 | Pass 23 remainder, moved from B10 stage 4: `MHD-F1` to `F3` (`orders/b11.md`). Not on the same files as B9 at once | B | B10 stages 1 to 3; started by the owner on 1 January, ahead of A12 |
 | B12 | B10 acceptance test 1: the HLLD to HLLE fallback rate on the reference deck (`orders/b12.md`) | B | B10; brought forward on 31 December; after the D3 change to `mhd_step_operator.cpp` merges |
 | A26 | RUN 0 (`orders/a26.md`) | A | What the trial run lists |
 | A27 | RUN 1 (`orders/a27.md`) | A | A26; what the trial run lists |
 | A28 | RUN 2 (`orders/a28.md`) | A | A27; what the paper study lists |
 | B13 | MHD with the effective multiphase ISM (`orders/b13.md`) | B | B10, A13 |
-| A29 | RUN 0: refined gas cell IDs depend on the rank count (`orders/a29.md`); approved | A | A12 merged |
-| A30 | RUN 1: a retried step stops on a stale memory baseline (`orders/a30.md`); approved | A | A12 merged |
+| A29 | RUN 0: refined gas cell IDs depend on the rank count (`orders/a29.md`); approved | A | A33 |
+| A30 | RUN 1: a retried step stops on a stale memory baseline (`orders/a30.md`); approved | A | None |
 | B14 | RUN 1: MHD in cold supersonic gas (`orders/b14.md`); approved | B | B12, B16 |
 | B15 | RUN 1: MHD memory per cell on 4 ranks (`orders/b15.md`); issued | B | None |
 | B16 | HLLD wave-speed check with HLLE fallback, MHD specification 6.2 (`orders/b16.md`); approved | B | B12 |
