@@ -833,8 +833,14 @@ files of its own steps. Columns: `bh_id`, `eddington_rate_ratio`; applied
 are code units, energies in the proper frame. The last four columns are the
 specification's "mode": `thermal_mode` and `jet_model` as configured, and the
 black hole's `accretion_state` (`thin`, `slim` or `low_accretion_continuation`)
-and `eddington_capped`. There is no tracer distribution:
-the code has no injected-material tracer.
+and `eddington_capped`. Appended last, zero without the jet tracer lane:
+`jet_tracer_mass_code`, `jet_tracer_volume_code`, `jet_tracer_radius_code`
+(C14). Each gas cell belongs to its nearest black hole (periodic distance, ties
+to the lower ID), so overlapping jets can be misassigned. Mass counts all jet
+material after the deposit; volume and radius (proper, to the farthest cell
+centre) count cells with at least 1% jet material (owner, 31 December 2026).
+With the tracer, a black hole that holds jet material gets a row even with
+nothing to release.
 
 ## AGN feedback ledger event (`sources.agn_feedback`)
 

@@ -5,6 +5,7 @@
 //  * mass_loaded_disk jets count the injected mass only.
 #include "../support/test_require.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <vector>
@@ -148,6 +149,19 @@ void testEntrainmentJetTagsPushedGas() {
     pushed += moved ? 1U : 0U;
   }
   CHUI_REQUIRE(pushed > 0U && pushed < s.state.cells.size());
+  // History: all tagged cells are above the cutoff and belong to the one hole.
+  const double cell_volume = std::pow(k_extent / k_n, 3);
+  double farthest = 0.0;
+  for (std::size_t r = 0; r < s.state.cells.size(); ++r) {
+    if (tracer(s.state, r) == 0.0) continue;
+    farthest = std::max(farthest, std::hypot(s.state.cells.center_x_comoving[r] - 2.0,
+        s.state.cells.center_y_comoving[r] - 2.0, s.state.cells.center_z_comoving[r] - 2.0));
+  }
+  CHUI_REQUIRE(report.source_history.size() == 1U);
+  const auto& h = report.source_history.front();
+  CHUI_REQUIRE(std::abs(h.jet_tracer_mass_code - 1.0e7 * pushed) <= 1.0e-12 * h.jet_tracer_mass_code);
+  CHUI_REQUIRE(std::abs(h.jet_tracer_volume_code - cell_volume * pushed) <= 1.0e-12 * h.jet_tracer_volume_code);
+  CHUI_REQUIRE(std::abs(h.jet_tracer_radius_code - farthest) <= 1.0e-12 * farthest);
 
   // A second push of the same gas keeps it at 1, never above.
   p::BlackHoleEngineStore store(s.state);
@@ -181,11 +195,57 @@ void testMassLoadedJetCountsInjectedMass() {
   CHUI_REQUIRE(std::abs(total - report.jet_mass_injected_code) <= 1.0e-12 * report.jet_mass_injected_code);
 }
 
+// Two holes and nothing to release: cells go to the nearer hole across the
+// periodic face, and a cell below 1% adds mass but no volume or radius.
+void testHistorySplitsByNearestHole() {
+  Setup s;
+  arm(s, 0.0, 0.0);
+  s.state.resizeParticles(2);
+  s.state.black_holes.resize(2);
+  for (std::size_t i = 0; i < 2; ++i) {
+    s.state.particles.position_x_comoving[i] = i == 0U ? 0.5 : 2.5;
+    s.state.particles.position_y_comoving[i] = s.state.particles.position_z_comoving[i] = 0.25;
+    s.state.particles.mass_code[i] = 1.0e7;
+    s.state.particle_sidecar.particle_id[i] = 99U + i;
+    s.state.particle_sidecar.species_tag[i] = static_cast<std::uint32_t>(c::ParticleSpecies::kBlackHole);
+    s.state.black_holes.particle_index[i] = static_cast<std::uint32_t>(i);
+    s.state.black_holes.subgrid_mass_code[i] = 1.0e7;
+  }
+  s.state.species.count_by_species[static_cast<std::size_t>(c::ParticleSpecies::kBlackHole)] = 2U;
+  s.state.rebuildSpeciesIndex();
+  {
+    p::BlackHoleEngineStore store(s.state);
+    const p::BlackHoleEngineRecord rec = store.get(99U);
+    store.put(100U, rec);
+    store.store(s.state);
+    s.state.particles.mass_code[0] = s.state.particles.mass_code[1] = rec.dynamicalMassCode();
+  }
+  const std::uint32_t lane = s.state.gas_composition.descriptor().jet_tracer_lane;
+  // Row index = i on the first x line (centres at 0.25 + 0.5 i).
+  s.state.gas_composition.setValue(lane, 7U, 2.0e6);  // x = 3.75: 0.75 from hole 99 across the face
+  s.state.gas_composition.setValue(lane, 5U, 5.0e6);  // x = 2.75: hole 100
+  s.state.gas_composition.setValue(lane, 3U, 1.0e4);  // x = 1.75: hole 100, 0.1%
+  c::AgnFeedbackConfig agn;
+  agn.model = c::AgnFeedbackModelConfig::kChannelsV1;
+  const auto report = p::AgnFeedbackInjector(agn).apply(s.state, s.ctx, s.exchange);
+  CHUI_REQUIRE(report.source_history.size() == 2U);
+  const auto& a = report.source_history[0];
+  const auto& b = report.source_history[1];
+  const double cell_volume = std::pow(k_extent / k_n, 3);
+  CHUI_REQUIRE(a.bh_id == 99U && a.jet_tracer_mass_code == 2.0e6);
+  CHUI_REQUIRE(a.jet_tracer_volume_code == cell_volume);
+  CHUI_REQUIRE(std::abs(a.jet_tracer_radius_code - 0.75) <= 1.0e-12);
+  CHUI_REQUIRE(b.bh_id == 100U && b.jet_tracer_mass_code == 5.0e6 + 1.0e4);
+  CHUI_REQUIRE(b.jet_tracer_volume_code == cell_volume);
+  CHUI_REQUIRE(std::abs(b.jet_tracer_radius_code - 0.25) <= 1.0e-12);
+}
+
 }  // namespace
 
 int main() {
   testLayout();
   testEntrainmentJetTagsPushedGas();
   testMassLoadedJetCountsInjectedMass();
+  testHistorySplitsByNearestHole();
   return 0;
 }
