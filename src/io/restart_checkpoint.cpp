@@ -3945,6 +3945,25 @@ std::string restartConfigurationCompatibilityRecord(
         refusal = "checkpoint predates physics.chemistry_shadow_interval_evidence_cells; set it to 0 to resume";
       }
     }
+    // A31: the seeded-halo memory settings act only on new seeds, and only
+    // when seeding runs. Their defaults are what an older checkpoint means.
+    const core::BlackHoleEngineConfig& bh = current.config.physics.bh_engine;
+    const core::BlackHoleEngineConfig bh_defaults{};
+    const bool seeding_runs = bh.seed_model != core::BhSeedModelConfig::kNone;
+    for (const auto& [name, at_default] : {
+             std::pair{std::string("bh_seed_core_particles"),
+                       bh.seed_core_particles == bh_defaults.seed_core_particles},
+             std::pair{std::string("bh_seed_core_retention"),
+                       bh.seed_core_retention == bh_defaults.seed_core_retention}}) {
+      const std::string key = "\n" + name + " = ";
+      const auto position = older.find(key);
+      if (position == std::string::npos || restart.normalized_config_text.find(key) != std::string::npos) continue;
+      older.erase(position, older.find('\n', position + 1U) - position);
+      changes += "added_key=physics." + name + "\n";
+      if (seeding_runs && !at_default) {
+        refusal = "checkpoint predates physics." + name + "; use its default to resume";
+      }
+    }
     const std::string tolerance_key = "\nthermochemistry_abundance_absolute_tolerance = ";
     const std::string new_tolerance = tolerance_key + "1e-15\n";
     const std::string old_tolerance = tolerance_key + "1e-12\n";

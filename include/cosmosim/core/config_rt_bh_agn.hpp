@@ -148,6 +148,11 @@ struct BlackHoleEngineConfig {
   double merger_radius_softening_factor = 2.0;
   BhSeedModelConfig seed_model = BhSeedModelConfig::kNone;
   std::uint32_t seed_cadence_steps = 1U;
+  // Order A31: a seed remembers its halo's core dark matter particles; a halo
+  // holding at least the retention fraction of one core is not seeded again.
+  // Provisional reference values (owner, 31 December 2026).
+  std::uint32_t seed_core_particles = 32U;
+  double seed_core_retention = 0.5;
   BhSpinModelConfig spin_model = BhSpinModelConfig::kNone;
   BhAccretionStateModelConfig accretion_state_model = BhAccretionStateModelConfig::kNone;
   // Pass 03 (P1-BH02/03/04): explicit opt-in for unqualified P1 BH models
