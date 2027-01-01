@@ -55,7 +55,10 @@ amr_refine_cell_mass_code = 6.08001764e8
 # without this rule; they are refined only where enough mass collects. A flagged cell refines its root
 # block, not the whole grid (order A33, amr_root_block_cells default).
 amr_refine_jump_threshold = 0.0
-amr_derefine_hysteresis = 0.5
+# Coarsen only when every child cell is under 1/8 of the split mass (owner, 1 January 2027). A split cell's
+# children weigh 1/8 of it, so 0.5 coarsened any parent below 4 times the threshold and refined it again.
+# The 1/8 is the 2:1 split in three dimensions, not a value from the specification or a paper.
+amr_derefine_hysteresis = 0.125
 global_step_max_retries = 2
 a_begin = 0.04
 time_begin_code = 0.0
