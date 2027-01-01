@@ -96,13 +96,19 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
   it. `A31` and `A32` start when their files are free. A tracer order for black hole jets (`C14`) was prepared, and
   the owner started it later the same day ("happy i am go"), accepting the six choices in `orders/c14.md`. The cutoff for
   its volume and radius is still open.
-- RUN 0 switches off refinement at density and pressure jumps. This is the coordinator's reading of the owner's
-  "yes you may start" as covering that question too, not a separate answer; the owner may correct it. It only delays the
-  full-box refinement: `A33` is the fix.
+- RUN 0 and RUN 1 refine by cell mass only, with refinement at density and pressure jumps switched off (owner,
+  31 December). The limits the owner was told: shocks, and RUN 1's jets, are refined only where enough mass collects,
+  and late collapse has not been tested. The RUN 1 deck still has the jump rule on. Refinement stays non-local until
+  `A33`.
+- `A33` uses root blocks of 16 cells a side with MHD and 8 otherwise (owner, 31 December).
+- `A32` may reuse the solver's derivatives, although results then differ by about 1e-9 (`orders/a32.md`).
+- `B16` builds a wave-speed check instead of the double-star thermal check (owner, 31 December; `orders/b16.md`).
+- `C14` counts gas pushed by a momentum jet as jet material (owner, 31 December; `orders/c14.md`).
 - Synchronized AMR counts as AMR for RUN 1, provided its acceptance gates pass. `B8` no longer blocks RUN 1;
   subcycling stays mandatory in the long term.
 - `mhd.dual_energy=entropy_v1` is conditionally approved for engineering and qualification runs. Scientific use in
-  RUN 1 needs B14 and its validation (`orders/a27.md`).
+  RUN 1 needs B14 and its validation (`orders/a27.md`). B14 may design a new `entropy_v1` rule so that shocks keep
+  their heat, and shows it to the owner before any solver code merges (`orders/b14.md`).
 - RUN 1 seeds black holes by the reference prescription in `orders/a27.md`: FoF halos of 5 × 10¹⁰ h⁻¹ solar masses and
   a seed of 8 × 10⁵ h⁻¹ solar masses.
 - The FoF groups for seeding link dark matter only, with b = 0.2 of the mean dark matter interparticle separation.
@@ -416,7 +422,7 @@ Until B11 merges, runs that combine `entropy_v1`, non-ideal MHD and AMR are labe
 | A30 | RUN 1: a retried step stops on a stale memory baseline (`orders/a30.md`); approved | A | A12 merged |
 | B14 | RUN 1: MHD in cold supersonic gas (`orders/b14.md`); approved | B | B12, B16 |
 | B15 | RUN 1: MHD memory per cell on 4 ranks (`orders/b15.md`); issued | B | None |
-| B16 | Thermal energy check on the HLLD double-star states, MHD specification 6.2 (`orders/b16.md`); approved | B | B12 |
+| B16 | HLLD wave-speed check with HLLE fallback, MHD specification 6.2 (`orders/b16.md`); approved | B | B12 |
 | A31 | RUN 1: black hole seeding occupancy and halo definition (`orders/a31.md`); approved | A | Its files free |
 | A32 | RUN 0: chemistry cost once the UV background comes on (`orders/a32.md`); approved | A | Its files free |
 | A33 | RUN 0: fixed-size root grid blocks, so refinement is local (`orders/a33.md`); approved, first among RUN 0 orders | A | None; A29 and the A12 gravity work wait for it |
