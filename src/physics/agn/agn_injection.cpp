@@ -440,6 +440,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
                 inc.delta.element_mass_code[el] += dmj * par[kWindElementFraction + el];
               }
               inc.delta.metal_mass_code += dmj * par[kWindMetalFraction];
+              inc.delta.jet_tracer_mass_code += dmj;
             }
           }
           // Jets: balanced lobes (momentum entrainment, A05 staged after kicks).
@@ -454,6 +455,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
               for (std::size_t a = 0; a < 3; ++a) dp[a] += dpj[a];
               de += dk;
               acc[kJetShare] += dk;
+              inc.tag_jet_material = s != 0.0;
             }
           }
           // Mass-loaded wind (BH rest frame radial at v_w, Galilean boost).

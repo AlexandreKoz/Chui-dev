@@ -71,6 +71,9 @@ struct GasCompositionLayoutDescriptor {
   std::uint32_t ion_lane_count = 0;
   static constexpr std::uint32_t k_no_lane = std::numeric_limits<std::uint32_t>::max();
   std::uint32_t sgs_energy_lane = k_no_lane;
+  // C14: extensive mass of jet material (passive scalar, always <= the row's
+  // element + dust mass). Not part of the composition mass sum.
+  std::uint32_t jet_tracer_lane = k_no_lane;
 
   [[nodiscard]] bool enabled() const noexcept { return layout_version != 0U && lane_count != 0U; }
   [[nodiscard]] bool isConsistent() const noexcept;

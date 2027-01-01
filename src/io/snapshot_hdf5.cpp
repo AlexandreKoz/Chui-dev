@@ -1488,6 +1488,7 @@ void writeScienceSnapshotHdf5(
       mix_u64(descriptor.dust_lane_count);
       mix_u64(descriptor.ion_lane_count);
       mix_u64(descriptor.sgs_energy_lane);
+      mix_u64(descriptor.jet_tracer_lane);
       mix_u64(state.gas_composition.sparseStorageEnabled() ? 1U : 0U);
     }
   }
@@ -1963,6 +1964,7 @@ void writeScienceSnapshotHdf5(
     std::optional<StreamingDataset> composition_species_ds;
     std::optional<StreamingDataset> composition_dust_ds;
     std::optional<StreamingDataset> composition_ion_ds;
+    std::optional<StreamingDataset> composition_jet_ds;
     const bool composition_out = type_index == 0U && state.gas_composition.enabled();
     const core::GasCompositionLayoutDescriptor composition_descriptor =
         composition_out ? state.gas_composition.descriptor() : core::GasCompositionLayoutDescriptor{};
@@ -2018,6 +2020,10 @@ void writeScienceSnapshotHdf5(
         meta.string(type_group.get(), "CHUI_IonStageNames", ion_names);
         meta.dataset(composition_ion_ds.emplace(), type_group.get(), "CHUI_IonStageMassFractions",
                      H5T_IEEE_F64LE, file_row_count, composition_descriptor.ion_lane_count, policy, close_order);
+      }
+      if (composition_descriptor.jet_tracer_lane != core::GasCompositionLayoutDescriptor::k_no_lane) {
+        meta.dataset(composition_jet_ds.emplace(), type_group.get(), "CHUI_JetMaterialMassFraction",
+                     H5T_IEEE_F64LE, file_row_count, 1U, policy, close_order);
       }
       if (composition_sgs) add_double("CHUI_SgsSpecificEnergy");
       add_double("CHUI_MeanMolecularWeight");
@@ -2292,6 +2298,7 @@ void writeScienceSnapshotHdf5(
           if (composition_species_ds.has_value()) write_lanes(*composition_species_ds, cd.species_lane_begin, cd.species_lane_count);
           if (composition_dust_ds.has_value()) write_lanes(*composition_dust_ds, cd.dust_lane_begin, cd.dust_lane_count);
           if (composition_ion_ds.has_value()) write_lanes(*composition_ion_ds, cd.ion_lane_begin, cd.ion_lane_count);
+          if (composition_jet_ds.has_value()) write_lanes(*composition_jet_ds, cd.jet_tracer_lane, 1U);
           for (std::size_t j = 0; j < count; ++j) {
             const std::size_t row = offset + j;
             const double gas = physics::compositionGasMass(sidecar, row);
