@@ -128,6 +128,10 @@ bool donorImageCloses(const DonorImage& donor, const ConservedIncrement& receive
 
 SourceTransactionBatch::SourceTransactionBatch(TransactionFloors floors) : m_floors(floors) {}
 
+std::size_t SourceTransactionBatch::bytesPerRecipient() noexcept {
+  return sizeof(GasCellIncrement) + 2U * sizeof(RowAggregate) + sizeof(std::uint32_t) + sizeof(SourceTouchedRow);
+}
+
 void SourceTransactionBatch::add(SourceTransactionPlan plan) {
   if (m_phase != TransactionPhase::kPlanned) {
     throw std::logic_error("SourceTransactionBatch: plans may only be added before prepare()");
@@ -155,7 +159,10 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
     }
   }
   const std::uint64_t epoch = state.cellIndexGeneration();
+  std::size_t recipients = 0U;
+  for (const SourceTransactionPlan& plan : m_plans) recipients += plan.cells.size();
   std::vector<RowAggregate> rows;
+  rows.reserve(recipients);
   for (const SourceTransactionPlan& plan : m_plans) {
     // Pass 02 (A09): persistent exactly-once semantics. A plan whose interval
     // is not newer than the source's last committed interval for the channel
@@ -227,6 +234,7 @@ bool SourceTransactionBatch::prepare(const core::SimulationState& state) {
   std::sort(rows.begin(), rows.end(),
             [](const RowAggregate& a, const RowAggregate& b) { return a.gas_cell_id < b.gas_cell_id; });
   m_rows.clear();
+  m_rows.reserve(rows.size());
   for (const RowAggregate& r : rows) {
     if (!m_rows.empty() && m_rows.back().gas_cell_id == r.gas_cell_id) {
       m_rows.back().delta += r.delta;

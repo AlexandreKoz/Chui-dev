@@ -239,7 +239,8 @@ std::vector<BhSupportReply> evaluateKernelStatistics(const core::SimulationState
 std::vector<BhSupportReply> evaluateWithdrawal(const core::SimulationState& state, const BhIntervalContext& ctx,
                                                const PeriodicBox& box, std::span<const BhSupportQuery> routed,
                                                BhSupportExchange& exchange, SourceTransactionBatch& batch,
-                                               bool& ok, std::string& failure) {
+                                               bool& ok, std::string& failure,
+                                               core::MemoryReservation& recipients_lease) {
   const std::uint32_t rank = exchange.worldRank();
   std::vector<BhSupportReply> replies(routed.size());
   for (std::size_t i = 0; i < routed.size(); ++i) {
@@ -254,7 +255,8 @@ std::vector<BhSupportReply> evaluateWithdrawal(const core::SimulationState& stat
     double mass;
   };
   std::vector<Request> requests;
-  if (!routed.empty()) {
+  const auto forEachRequest = [&](auto&& visit) {
+    if (routed.empty()) return;
     const BhProximityFilter filter(routed, box);
     std::vector<std::uint32_t> hits;
     for (std::size_t row = 0; row < state.cells.size(); ++row) {
@@ -276,10 +278,24 @@ std::vector<BhSupportReply> evaluateWithdrawal(const core::SimulationState& stat
         if (!(scale > 0.0)) continue;
         const double w = bhCellKernelWeight(r, hw, q.kernel_radius_proper);
         const double req = scale * w * m;
-        if (req > 0.0) requests.push_back(Request{static_cast<std::uint32_t>(row), qi, req});
+        if (req > 0.0) visit(Request{static_cast<std::uint32_t>(row), qi, req});
       }
     }
+  };
+  // One entry per (cell, query): counted first, so that the lists, which grow
+  // with the gas, are admitted before they are built.
+  std::size_t count = 0U;
+  forEachRequest([&](const Request&) { ++count; });
+  if (ctx.memory_governor != nullptr && count != 0U) {
+    // The request, the row's limit (a map node and its bucket) and the batch.
+    constexpr std::size_t k_limit_bytes = 48U;
+    recipients_lease = ctx.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+        count * (sizeof(Request) + k_limit_bytes + SourceTransactionBatch::bytesPerRecipient()),
+        "bh.engine.recipients");
+    recipients_lease.commit();
   }
+  requests.reserve(count);
+  forEachRequest([&](const Request& request) { requests.push_back(request); });
   // Joint limitation per row (deterministic: rows sorted, then query order).
   std::sort(requests.begin(), requests.end(), [](const Request& a, const Request& b) {
     return a.row != b.row ? a.row < b.row : a.query < b.query;
@@ -302,6 +318,11 @@ std::vector<BhSupportReply> evaluateWithdrawal(const core::SimulationState& stat
   }
   // Plans (one per routed query).
   std::vector<SourceTransactionPlan> plans(routed.size());
+  {
+    std::vector<std::size_t> per_query(routed.size(), 0U);
+    for (const Request& rq : requests) ++per_query[rq.query];
+    for (std::size_t qi = 0; qi < routed.size(); ++qi) plans[qi].cells.reserve(per_query[qi]);
+  }
   const bool composition = state.gas_composition.enabled();
   std::optional<CompositionLayout> layout;
   if (composition) layout = CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
@@ -719,6 +740,7 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
   // block are staged; ONE collective vote authorizes all of them; nothing in
   // `state` is mutated before that vote.
   const TransactionFloors floors{P.mass_floor_code, P.specific_internal_energy_floor_code};
+  core::MemoryReservation recipients_lease;  // held while the batch lives
   SourceTransactionBatch withdrawal_batch(floors);
   bool withdrawal_ok = true;
   std::string withdrawal_failure;
@@ -726,7 +748,7 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
     const auto routed = exchange.routeQueries(queries);
     const auto local = collectiveStage(exchange, "bh.withdrawal.plan", [&] {
       return evaluateWithdrawal(state, ctx, P.box, routed, exchange, withdrawal_batch, withdrawal_ok,
-                                withdrawal_failure);
+                                withdrawal_failure, recipients_lease);
     });
     const auto replies = exchange.returnReplies(local);
     collectiveStage(exchange, "bh.withdrawal.reduce",

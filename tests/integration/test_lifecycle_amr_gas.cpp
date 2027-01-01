@@ -37,10 +37,14 @@ constexpr const char* k_name = "lifecycle_amr_gas_adaptive";
 // P-04: the same case, linking length 1.0 so the dark matter lattice is one group and every snapshot gets
 // a halo and subhalo catalogue with dark matter and AMR gas cells as members.
 constexpr const char* k_name = "lifecycle_halo_catalogue";
+#elif defined(CHUI_LIFECYCLE_BLOCKS_LATE)
+// A29: the root-block case below, restarted after the derefinement instead of
+// from the refined blocks.
+constexpr const char* k_name = "lifecycle_amr_gas_blocks_derefined";
 #elif defined(CHUI_LIFECYCLE_BLOCKS)
-// A33: the root grid in blocks of 4 cells and one cell over the mass threshold.
-// Only its block refines (at step 2), derefines (at step 4) and refines again
-// (at step 6), with the same patches on every rank count.
+// A33: the root grid in blocks of 4 cells and two cells over the mass threshold.
+// Only their blocks refine (at step 2), derefine (at step 4) and refine again
+// (at step 6), with the same patches and gas cell IDs on every rank count (A29).
 constexpr const char* k_name = "lifecycle_amr_gas_blocks";
 #elif defined(CHUI_LIFECYCLE_SPECIES)
 // The same case with tracked species, so a gas composition goes through every
@@ -94,7 +98,9 @@ void writeGasIc(const std::filesystem::path& directory) {
         const double x = (i + 0.5) * dx;
         double rho = 8.0e16 * (1.0 + 0.25 * x / box);
 #ifdef CHUI_LIFECYCLE_BLOCKS
-        if (i == 1U && j == 1U && k == 1U) rho *= 8.0;
+        // Two blocks far apart, so that on 2 and 4 ranks two ranks refine at
+        // once and the new IDs show whether they depend on the rank count (A29).
+        if ((i == 1U && j == 1U && k == 1U) || (i == 5U && j == 5U && k == 5U)) rho *= 8.0;
 #endif
         position.insert(position.end(), {x, (j + 0.5) * dx, (k + 0.5) * dx});
         velocity.insert(velocity.end(), {x < 0.5 * box ? 1.0 : -1.0, 0.0, 0.0});
@@ -280,6 +286,24 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
 }
 #endif
 
+#ifdef CHUI_LIFECYCLE_BLOCKS
+// A29: the ranks comparison sees the last step only, so the IDs given at the
+// earlier regrids are fixed here, the same for every rank count. The initial
+// particle and cell IDs end at 1064. New IDs go to the parents in patch ID
+// order: the block in the low corner of the box before the one in the high.
+void requireNewCellIds(const lc::Record& record, std::uint64_t first, std::size_t per_block) {
+  std::array<std::size_t, 2> found{};
+  for (const auto& [key, value] : record) {
+    if (key.first != "cell.gas_cell_id" || value <= 1064.0) continue;
+    const std::size_t block = std::stod(key.second.substr(1U)) < 0.001 ? 0U : 1U;
+    const std::uint64_t id = static_cast<std::uint64_t>(value);
+    CHUI_REQUIRE(id >= first + block * per_block && id < first + (block + 1U) * per_block);
+    ++found[block];
+  }
+  CHUI_REQUIRE(found[0] == per_block && found[1] == per_block);
+}
+#endif
+
 // One value of one product of one run is changed, on rank 0 (on every cell for
 // the faults that scale a field).
 struct Damage {
@@ -438,12 +462,15 @@ int main(int argc, char** argv) {
     test_case.overrides.push_back({"numerics", key, value});
   }
   test_case.steps = 6;
+#ifdef CHUI_LIFECYCLE_BLOCKS_LATE
+  // The restart opens after the derefinement and resumes into the refinement.
+  test_case.restart_step = 4;
+#endif
   // Open boundaries let gas flow in; shorter steps keep six of them within the
   // mass check of this case.
   test_case.dt_time_code = 1.0e-11;
   // Patches now follow the deck, not the rank count: all of them are compared.
   test_case.rank_omits = {
-      {"cell.gas_cell_id", "gas cell IDs still differ between rank counts (order A29)"},
       {"cell.identity_local_row", "a row number is local to its rank"},
       {"cell.patch_index", "a patch row number is local to its rank"},
       {"patch.first_cell", "a row number is local to its rank"},
@@ -476,10 +503,15 @@ int main(int argc, char** argv) {
 #ifdef CHUI_LIFECYCLE_BLOCKS
     std::size_t cells = 0U;
     for (const auto& [key, value] : view.global) cells += key.first == "cell.mass" ? 1U : 0U;
-    // One block of 64 cells refined into 512; the other seven stay.
-    if (view.label == "regrid_refined") CHUI_REQUIRE(cells == 960U);
-    if (view.label == "direct") CHUI_REQUIRE(cells == 960U);
+    // Two blocks of 64 cells refined into 512 each; the other six stay.
+    if (view.label == "regrid_refined") CHUI_REQUIRE(cells == 1408U);
+    if (view.label == "direct") CHUI_REQUIRE(cells == 1408U);
     if (view.label == "regrid_before") CHUI_REQUIRE(cells == 512U);
+    // Step 2: two blocks refined. Step 4: both derefined.
+    if (view.label == "regrid_refined") requireNewCellIds(view.global, 1065U, 512U);
+#ifdef CHUI_LIFECYCLE_BLOCKS_LATE
+    if (view.label == "restart_opening") requireNewCellIds(view.global, 2089U, 64U);
+#endif
 #endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
     requireAdaptiveEvidence(view);

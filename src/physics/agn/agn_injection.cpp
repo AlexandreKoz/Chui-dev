@@ -50,6 +50,7 @@ enum Acc : std::size_t {
   kKickShare = 30,
   kJetShare = 31,
   kWindShare = 32,
+  kMomentumTermScale = 33,  // sum |dp_a| ((2|p_a| + |dp_a|) / 2m + |v_bh,a|), kick and entrainment
   // Pass 02 statistics slots.
   kLobePlusX = 35,         // sum_lobe+  omega^2 (r.n) / m   (kick-jet cross term)
   kLobeMinusX = 36,        // sum_lobe- -omega^2 (r.n) / m
@@ -126,6 +127,22 @@ void mergeStats(std::array<double, k_bh_reply_accumulator_count>& into,
       into[k] += from[k];
     }
   }
+}
+
+// Size of the products inside a kinetic change before any of them cancel:
+// sum_a |d_a| (2 |x_a| + |d_a|).
+[[nodiscard]] double kineticTermScale(const Vec3& x, const Vec3& d) noexcept {
+  double scale = 0.0;
+  for (std::size_t a = 0; a < 3U; ++a) scale += std::abs(d[a]) * (2.0 * std::abs(x[a]) + std::abs(d[a]));
+  return scale;
+}
+
+// The same for one cell's momentum change, plus the term it leaves in the black
+// hole's frame: the owner's sums carry dp . v_bh, also when the recoil cancels.
+[[nodiscard]] double momentumTermScale(double m, const Vec3& p, const Vec3& dp, const Vec3& v_bh) noexcept {
+  double scale = kineticTermScale(p, dp) / (2.0 * m);
+  for (std::size_t a = 0; a < 3U; ++a) scale += std::abs(dp[a] * v_bh[a]);
+  return scale;
 }
 
 }  // namespace
@@ -336,6 +353,8 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
         ? 2.0 * q.kernel_radius_proper / m_config.refinement_injection_cells : 0.0;
     queries.push_back(q);
   }
+  // Support cells per routed query on this rank, from the statistics round.
+  std::vector<std::size_t> recipient_counts;
   auto evaluate = [&](std::span<const BhSupportQuery> routed, bool commit_round,
                       SourceTransactionBatch* batch) -> std::vector<BhSupportReply> {
     std::vector<BhSupportReply> replies(routed.size());
@@ -351,6 +370,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
       plans[i].owner_rank = routed[i].origin_rank;
       plans[i].intended_time_code = ctx.time_end_code;
       plans[i].owner_gated = true;  // the owner closure gate below runs before the vote
+      if (commit_round) plans[i].cells.reserve(recipient_counts[i]);
     }
     if (!routed.empty()) {
       const BhProximityFilter filter(routed, ctx.box);
@@ -470,6 +490,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
             for (std::size_t a = 0; a < 3; ++a) dp[a] += dpk[a];
             de += dk;
             acc[kKickShare] += dk;
+            acc[kMomentumTermScale] += momentumTermScale(m, p, dpk, q.velocity_peculiar);
           }
           // Mass-loaded jets (A11): equal masses per lobe at +-v_j along the
           // axis in the BH rest frame, boosted with the post-kick BH velocity.
@@ -505,6 +526,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
               for (std::size_t a = 0; a < 3; ++a) dp[a] += dpj[a];
               de += dk;
               acc[kJetShare] += dk;
+              acc[kMomentumTermScale] += momentumTermScale(m, p_now, dpj, q.velocity_peculiar);
               inc.tag_jet_material = s != 0.0 && state.gas_composition.enabled() &&
                   state.gas_composition.descriptor().jet_tracer_lane != core::GasCompositionLayoutDescriptor::k_no_lane;
             }
@@ -556,6 +578,10 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     const auto routed = exchange.routeQueries(queries);
     const auto local_replies =
         collectiveStage(exchange, "agn.stats.evaluate", [&] { return evaluate(routed, false, nullptr); });
+    recipient_counts.reserve(local_replies.size());
+    for (const BhSupportReply& r : local_replies) {
+      recipient_counts.push_back(static_cast<std::size_t>(r.accumulators[kCells]));
+    }
     const auto replies = exchange.returnReplies(local_replies);
     collectiveStage(exchange, "agn.stats.reduce", [&] {
       std::vector<std::uint8_t> seen(sources.size(), 0U);
@@ -765,6 +791,19 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   // Round B: plan on the recipients, return the planned gas totals to the
   // owners, gate the owner closure, vote, then commit (prepare -> owner gate
   // -> unanimous vote -> commit). Nothing is mutated before the vote.
+  // The recipient cells are the one list here that grows with the gas, not with
+  // the black holes: admitted before the plans are built, and held while the
+  // batch lives. A refusal rejects on every rank with nothing changed.
+  core::MemoryReservation recipients_lease;
+  collectiveStage(exchange, "agn.recipients.admission", [&] {
+    if (ctx.memory_governor == nullptr) return;
+    std::size_t recipients = 0U;
+    for (const std::size_t count : recipient_counts) recipients += count;
+    if (recipients == 0U) return;
+    recipients_lease = ctx.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+        recipients * SourceTransactionBatch::bytesPerRecipient(), "bh.agn_injection.recipients");
+    recipients_lease.commit();
+  });
   SourceTransactionBatch batch(TransactionFloors{ctx.mass_floor_code, ctx.specific_internal_energy_floor_code});
   std::vector<BhSupportReply> commit_replies;
   bool local_ok = true;
@@ -772,6 +811,9 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   {
     const auto routed = exchange.routeQueries(queries);
     std::vector<BhSupportReply> local = collectiveStage(exchange, "agn.commit.plan", [&] {
+      if (routed.size() != recipient_counts.size()) {
+        throw std::runtime_error("AgnFeedbackInjector: commit queries do not match the statistics queries");
+      }
       std::vector<BhSupportReply> out = evaluate(routed, true, &batch);
       if (batch.size() > 0U) {
         local_ok = batch.prepare(state) && batch.validate();
@@ -783,6 +825,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   }
   std::vector<ConservedIncrement> gas_by_source(sources.size());
   std::vector<std::array<double, 4>> shares(sources.size(), {0.0, 0.0, 0.0, 0.0});
+  std::vector<double> term_scale_by_source(sources.size(), 0.0);
   for (const BhSupportReply& r : commit_replies) {
     if (r.query_index >= sources.size() || sources[r.query_index].id != r.bh_id) {
       local_ok = false;  // agreed below (E02): never a rank-local throw before the vote
@@ -794,6 +837,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     shares[r.query_index][1] += r.accumulators[kKickShare];
     shares[r.query_index][2] += r.accumulators[kJetShare];
     shares[r.query_index][3] += r.accumulators[kWindShare];
+    term_scale_by_source[r.query_index] += r.accumulators[kMomentumTermScale];
   }
   // Owner closure gate (A05/A09) and staged owner POSTIMAGE (pass 03
   // E03/E09). The owner independently authorizes, from its own record and
@@ -868,7 +912,20 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
         const double residual = std::abs(gas.total_energy_code + dk_bh - released) / released;
         report.max_energy_closure_residual = std::max(report.max_energy_closure_residual, residual);
         energy_residual_by_source[i] = residual;
-        if (!(residual <= 1.0e-10)) {
+        // Round-off room, kicks and momentum jets (owner, 1 January 2027). A
+        // kick's momentum need not shrink with its energy, and in fast gas the
+        // jet lobes' v . dp terms dwarf the release: kinetic terms far larger
+        // than it cancel down to it, and their round-off alone can exceed 1e-10
+        // of the release. The room is the first-order bound of a sum of n terms
+        // of total size S: n eps S, with n the support cells plus 16 for the
+        // operations inside each term.
+        double roundoff_room = 0.0;
+        if (s.kick_q > 0.0 || (s.jet_q > 0.0 && s.jet_mass == 0.0)) {
+          const double bh_scale = 0.5 * m_new * kineticTermScale(s.velocity, dv);
+          roundoff_room = (s.stats[kCells] + 16.0) * std::numeric_limits<double>::epsilon() *
+              (term_scale_by_source[i] + bh_scale);
+        }
+        if (!(std::abs(gas.total_energy_code + dk_bh - released) <= 1.0e-10 * released + roundoff_room)) {
           local_ok = false;
           failure = "AGN energy closure fails before commit for BH " + std::to_string(s.id) + " (residual " +
                     std::to_string(residual) + ")";
@@ -945,7 +1002,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
         blocks.push_back(buildAgnRefinementQueueBlock(report.refinement_requests));
       }
       prepared_sidecars = state.sidecars.prepareGroup(std::move(blocks));
-      report.thermodynamic_touches.reserve(batch.size() > 0U ? state.gas_cells.size() : 0U);
+      report.thermodynamic_touches.reserve(batch.size() > 0U ? batch.preparedRowCount() : 0U);
     }
   } catch (const std::exception& e) {
     local_ok = false;

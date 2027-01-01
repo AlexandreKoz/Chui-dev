@@ -217,6 +217,11 @@ class SourceTransactionBatch {
   void setReplayCursorProvider(SourceReplayCursorProvider provider) { m_cursor = std::move(provider); }
   void setDonorVersionProvider(SourceDonorVersionProvider provider) { m_version = std::move(provider); }
 
+  // Bytes one recipient cell occupies from planning to commit: its entry in a
+  // plan, its row in prepare() (built, then merged) and its commit records.
+  // Producers reserve this before they build their plans.
+  [[nodiscard]] static std::size_t bytesPerRecipient() noexcept;
+
   void add(SourceTransactionPlan plan);
   [[nodiscard]] std::size_t size() const noexcept { return m_plans.size(); }
   [[nodiscard]] std::span<const SourceTransactionPlan> plans() const noexcept { return m_plans; }
