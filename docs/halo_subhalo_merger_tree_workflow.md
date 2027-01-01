@@ -41,7 +41,9 @@ Groups: `group_id`, `dark_matter_count`, `member_count`, `mass_code`, `mass_by_s
 black hole), `first_subhalo`, `subhalo_count`. Subhalos: `subhalo_id`, `group_id`, `parent_id` (0 for the main one),
 `depth`, `central`, `progenitor_id` (0 if none), `bound_mass_code`, `mass_by_species_code`, `centre_comoving`,
 `velocity_peculiar`, `member_species` (0 dark matter, 1 gas, 2 star, 3 black hole) and `member_ids`, most bound first.
-A gas member's ID is its gas cell ID, which refinement changes. Top level: `previous_step_index`, `descendants`
+A gas member's ID is its gas cell ID, which refinement changes. IDs are unsigned 64-bit: stars and black holes
+born in a run have the top bit set, and a gas cell may carry the same number as a particle, so read `member_ids`
+together with `member_species`, with a reader that keeps all 64 bits. Top level: `previous_step_index`, `descendants`
 (pairs of earlier and present subhalo ID) and `subhalos_with_stars`.
 
 ## Limits

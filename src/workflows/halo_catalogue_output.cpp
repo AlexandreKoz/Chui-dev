@@ -59,9 +59,6 @@ static_assert(std::is_trivially_copyable_v<analysis::CatalogueRecord>);
       continue;  // neutrinos, tracers and excluded species
     }
     const std::uint64_t id = state.particle_sidecar.particle_id[row];
-    if ((id & analysis::k_gas_cell_member_bit) != 0U) {
-      throw std::runtime_error("halo catalogue needs particle IDs below 2^63");
-    }
     if (!(state.particles.mass_code[row] > 0.0)) continue;
     records.push_back({.id = id,
                        .species = static_cast<std::uint32_t>(kind),
@@ -80,10 +77,7 @@ static_assert(std::is_trivially_copyable_v<analysis::CatalogueRecord>);
     const auto gas = authoritativeGasGravitySource(state, cell, "halo catalogue");
     if (!(gas.mass_code > 0.0)) continue;
     const std::uint64_t id = state.gas_cells.gas_cell_id.at(cell);
-    if ((id & analysis::k_gas_cell_member_bit) != 0U) {
-      throw std::runtime_error("halo catalogue needs gas cell IDs below 2^63");
-    }
-    records.push_back({.id = id | analysis::k_gas_cell_member_bit,
+    records.push_back({.id = id,
                        .species = static_cast<std::uint32_t>(analysis::SubfindSpecies::kGas),
                        .position_comoving = {gas.x_comoving, gas.y_comoving, gas.z_comoving},
                        .velocity_peculiar = {state.gas_cells.velocity_x_peculiar.at(cell),
