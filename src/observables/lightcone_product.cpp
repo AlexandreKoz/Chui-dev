@@ -714,7 +714,8 @@ void LightconeRecorder::record(const core::SimulationState& state, std::uint64_t
       segments[i].s_begin = unordered[i].s_begin;
       segments[i].s_end = unordered[i].s_end;
     }
-    const auto merged = lightcone::mergeRankSegments({std::move(segments)});
+    lightcone::orderRaySegments(segments);
+    const auto& merged = segments;
     lightcone::requireContiguousSegments(merged, length);
     std::vector<Sample> ordered;
     ordered.reserve(merged.size());

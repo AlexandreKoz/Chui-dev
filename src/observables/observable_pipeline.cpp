@@ -949,7 +949,8 @@ ObservablePipelineReport ObservablePipeline::execute(const core::SimulationState
         segments[s_index].s_begin = unordered[s_index].s_begin;
         segments[s_index].s_end = unordered[s_index].s_end;
       }
-      const auto merged = lightcone::mergeRankSegments({std::move(segments)});
+      lightcone::orderRaySegments(segments);
+      const auto& merged = segments;
       lightcone::requireContiguousSegments(merged, los_length_code);
       if (merged.size() > plan.max_segments_per_sightline) {
         throw std::runtime_error("observables: a sightline exceeds its admitted segment capacity");
