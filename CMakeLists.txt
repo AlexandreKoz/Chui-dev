@@ -1484,6 +1484,13 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS})
       set_tests_properties(integration_mhd_level_stepper_mpi_${cosmosim_mhd_mpi_ranks}_rank
         PROPERTIES LABELS "mhd;mpi;integration")
+      # B15: the thin slabs of a 16^3 box stay within MP02 on every rank count.
+      add_test(
+        NAME integration_mhd_level_stepper_thin_slabs_mpi_${cosmosim_mhd_mpi_ranks}_rank
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_mhd_mpi_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS} thin-slabs)
+      set_tests_properties(integration_mhd_level_stepper_thin_slabs_mpi_${cosmosim_mhd_mpi_ranks}_rank
+        PROPERTIES LABELS "mhd;mpi;integration")
       foreach(cosmosim_mhd_dual_case IN ITEMS ideal nonideal)
         add_test(
           NAME integration_mhd_level_stepper_dual_${cosmosim_mhd_dual_case}_mpi_${cosmosim_mhd_mpi_ranks}_rank
@@ -2213,12 +2220,27 @@ if(COSMOSIM_ENABLE_TESTS)
     if(COSMOSIM_ENABLE_HDF5)
       include(tests/support/lifecycle_test.cmake)
       chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
+      chui_add_lifecycle_test(lifecycle_amr_gas_blocks tests/integration/test_lifecycle_amr_gas.cpp)
+      target_compile_definitions(test_integration_lifecycle_amr_gas_blocks PRIVATE CHUI_LIFECYCLE_BLOCKS)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
       add_test(NAME integration_lifecycle_observables_maps_ranks
         COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
                 ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
       set_tests_properties(integration_lifecycle_observables_maps_ranks PROPERTIES
         LABELS "integration;mpi" TIMEOUT 600 FIXTURES_REQUIRED lifecycle_observables_runs)
+      # EXP-S03-a: the maps of an AMR run after `chui run --resume`.
+      find_package(Python3 QUIET COMPONENTS Interpreter)
+      if(Python3_Interpreter_FOUND)
+        foreach(chui_obs_np IN ITEMS 1 2 4)
+          add_test(NAME integration_observables_command_resume_mpi_np${chui_obs_np}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_observables_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_obs_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables/np1/inputs)
+          set_tests_properties(integration_observables_command_resume_mpi_np${chui_obs_np} PROPERTIES
+            LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED lifecycle_observables_runs)
+        endforeach()
+      endif()
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
       add_executable(test_integration_halo_catalogue_mpi tests/integration/test_halo_catalogue_mpi.cpp)
       target_include_directories(test_integration_halo_catalogue_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -2442,6 +2464,20 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_integration_black_hole_agn_toy tests/integration/test_black_hole_agn_toy.cpp)
   target_link_libraries(test_integration_black_hole_agn_toy PRIVATE cosmosim_all)
   add_test(NAME integration_black_hole_agn_toy COMMAND test_integration_black_hole_agn_toy)
+  add_executable(test_integration_bh_seed_occupancy tests/integration/test_bh_seed_occupancy.cpp)
+  target_include_directories(test_integration_bh_seed_occupancy PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_link_libraries(test_integration_bh_seed_occupancy PRIVATE cosmosim_all)
+  add_test(NAME integration_bh_seed_occupancy COMMAND test_integration_bh_seed_occupancy)
+  cosmosim_append_test_labels(integration_bh_seed_occupancy rt_bh_agn integration)
+  if(COSMOSIM_ENABLE_MPI)
+    foreach(chui_seed_np IN ITEMS 2 4)
+      add_test(
+        NAME integration_bh_seed_occupancy_mpi_np${chui_seed_np}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_seed_np} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_bh_seed_occupancy> ${MPIEXEC_POSTFLAGS})
+      cosmosim_append_test_labels(integration_bh_seed_occupancy_mpi_np${chui_seed_np} rt_bh_agn mpi distributed integration)
+    endforeach()
+  endif()
   add_executable(test_integration_bh_engine_interval tests/integration/test_bh_engine_interval.cpp)
   target_link_libraries(test_integration_bh_engine_interval PRIVATE cosmosim_all)
   add_test(NAME integration_bh_engine_interval COMMAND test_integration_bh_engine_interval)
@@ -2539,6 +2575,9 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_unit_thermochemistry_backends tests/unit/test_thermochemistry_backends.cpp)
   target_link_libraries(test_unit_thermochemistry_backends PRIVATE cosmosim_all)
   add_test(NAME unit_thermochemistry_backends COMMAND test_unit_thermochemistry_backends)
+  add_executable(test_unit_chemistry_step_cost tests/unit/test_chemistry_step_cost.cpp)
+  target_link_libraries(test_unit_chemistry_step_cost PRIVATE cosmosim_all)
+  add_test(NAME unit_chemistry_step_cost COMMAND test_unit_chemistry_step_cost)
   add_executable(test_unit_chemistry_rate_references tests/unit/test_chemistry_rate_references.cpp)
   target_link_libraries(test_unit_chemistry_rate_references PRIVATE cosmosim_all)
   add_test(NAME unit_chemistry_rate_references COMMAND test_unit_chemistry_rate_references)
@@ -2607,6 +2646,11 @@ if(COSMOSIM_ENABLE_TESTS)
   set_tests_properties(validation_transform_fuzz_invariants_long PROPERTIES LABELS "validation;integration;fuzz")
 
   if(COSMOSIM_ENABLE_HDF5)
+    # A12: gravity work on gas from the mass flux of the gas update.
+    add_executable(test_integration_gas_gravity_work tests/integration/test_gas_gravity_work.cpp)
+    target_link_libraries(test_integration_gas_gravity_work PRIVATE cosmosim_all)
+    add_test(NAME integration_gas_gravity_work COMMAND test_integration_gas_gravity_work)
+    set_tests_properties(integration_gas_gravity_work PROPERTIES LABELS "integration;runtime_truth;gravity" RUN_SERIAL TRUE)
     # A12: gas softening by cell size, in the force and in the time-step limit.
     add_executable(test_integration_gas_cell_softening tests/integration/test_gas_cell_softening.cpp)
     target_link_libraries(test_integration_gas_cell_softening PRIVATE cosmosim_all)
@@ -3063,6 +3107,12 @@ target_link_libraries(test_integration_snapshot_readback_memory_admission PRIVAT
 target_compile_options(test_integration_snapshot_readback_memory_admission PRIVATE -UNDEBUG)
 add_test(NAME integration_snapshot_readback_memory_admission COMMAND test_integration_snapshot_readback_memory_admission)
 set_tests_properties(integration_snapshot_readback_memory_admission PROPERTIES TIMEOUT 300 LABELS "integration;memory")
+
+    add_executable(test_integration_memory_safety_reserve tests/integration/test_memory_safety_reserve.cpp)
+target_link_libraries(test_integration_memory_safety_reserve PRIVATE cosmosim_all)
+target_compile_options(test_integration_memory_safety_reserve PRIVATE -UNDEBUG)
+add_test(NAME integration_memory_safety_reserve COMMAND test_integration_memory_safety_reserve)
+set_tests_properties(integration_memory_safety_reserve PROPERTIES TIMEOUT 300 LABELS "integration;memory")
 
     add_executable(test_integration_isolated_pm_memory_estimate tests/integration/test_isolated_pm_memory_estimate.cpp)
 target_link_libraries(test_integration_isolated_pm_memory_estimate PRIVATE cosmosim_all)

@@ -51,7 +51,10 @@ amr_regrid_max_operations = 64
 # collapse are not to be trusted where the Jeans length spans fewer than 4 cells.
 amr_refine_jeans_cells = 0.0
 amr_refine_cell_mass_code = 6.08001764e8
-amr_refine_jump_threshold = 0.5
+# Jump indicator off (owner, 31 December: refine by cell mass only). UNTESTED: late collapse, and shocks and AGN jets
+# without this rule; they are refined only where enough mass collects. A flagged cell refines its root
+# block, not the whole grid (order A33, amr_root_block_cells default).
+amr_refine_jump_threshold = 0.0
 amr_derefine_hysteresis = 0.5
 global_step_max_retries = 2
 a_begin = 0.04

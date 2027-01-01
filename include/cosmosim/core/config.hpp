@@ -702,7 +702,13 @@ struct CosmologyConfig {
   bool ncdm_temperature_ratio_instantaneous_decoupling = false;
 };
 
+// How gravity does work on gas. kVelocityKick: only the half kicks change the
+// kinetic energy. kMassFlux: the internal energy also takes the difference to
+// the mass-flux work of Springel 2010 (arXiv:0901.4107) eq. 94.
+enum class GasGravityWork : std::uint8_t { kVelocityKick = 0, kMassFlux = 1 };
+
 struct NumericsConfig {
+  GasGravityWork gas_gravity_work = GasGravityWork::kVelocityKick;
   double a_begin = 1.0;
   double a_end = 1.0;
   double z_begin = 0.0;
@@ -779,6 +785,8 @@ struct NumericsConfig {
   double amr_predictive_event_lookahead_years = 0.0;
   int amr_regrid_interval_steps = 1;
   int amr_regrid_max_operations = 64;
+  // Cells a side of the fixed root grid blocks; 0 keeps one root patch per rank.
+  int amr_root_block_cells = 0;
   double amr_refine_cell_mass_code = 0.0;
   double amr_refine_jump_threshold = 0.0;
   double amr_refine_jeans_cells = 4.0;
@@ -1193,6 +1201,9 @@ struct ParallelConfig {
   // process-wide gate; the estimate/report is still produced. The legacy
   // gravity_memory_budget_bytes remains a gravity-subsystem compatibility gate.
   std::uint64_t process_memory_budget_bytes = 0U;
+  // One shared reserve per rank for memory not reserved array by array. It is
+  // admitted at startup and compared with measured peak memory at run end.
+  std::uint64_t process_memory_safety_reserve_bytes = 268435456U;
   // Explicit reserves for library/runtime memory that CHUI does not own and
   // cannot calculate exactly from container extents.
   std::uint64_t process_mpi_unknown_reserve_bytes = 0U;

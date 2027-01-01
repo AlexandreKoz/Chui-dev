@@ -597,9 +597,79 @@ void testPhysicsIndicators() {
   }
 }
 
+// A33: one optional budget over all blocks must keep the planner's ranking,
+// not the patch ID.
+void testOneBudgetKeepsBenefitRanking() {
+  core::SimulationState state;
+  state.resizeCells(16U);
+  state.resizePatches(2U);
+  std::vector<core::GasCellIdentityRecord> identity;
+  for (std::uint32_t p = 0U; p < 2U; ++p) {
+    amr::writePatchDescriptorToStateRow(state, p, {.patch_id = p + 1U, .parent_patch_id = 0U, .level = 0U,
+        .morton_key = p, .origin_comov = {static_cast<double>(p), 0.0, 0.0}, .extent_comov = {1.0, 1.0, 1.0},
+        .cell_dims = {2U, 2U, 2U}});
+    state.patches.first_cell[p] = 8U * p;
+    state.patches.cell_count[p] = 8U;
+    state.patches.owning_rank[p] = 0U;
+    for (std::uint32_t r = 0U; r < 8U; ++r) {
+      const std::uint32_t row = 8U * p + r;
+      const std::uint32_t i = r % 2U;
+      // Patch 2 has the much bigger metallicity jump.
+      const double metallicity = i == 1U ? (p == 0U ? 0.03 : 0.30) : 0.01;
+      state.cells.center_x_comoving[row] = p + 0.25 + 0.5 * i;
+      state.cells.center_y_comoving[row] = 0.25 + 0.5 * ((r / 2U) % 2U);
+      state.cells.center_z_comoving[row] = 0.25 + 0.5 * (r / 4U);
+      state.cells.patch_index[row] = p;
+      state.cells.mass_code[row] = 0.125;
+      state.gas_cells.gas_cell_id[row] = 100U + row;
+      state.gas_cells.density_code[row] = 1.0;
+      state.gas_cells.pressure_code[row] = 1.0;
+      state.gas_cells.internal_energy_code[row] = 1.5;
+      state.gas_cells.metal_mass_code[row] = metallicity * 0.125;
+      identity.push_back({.gas_cell_id = 100U + row, .parent_particle_id = std::nullopt,
+                          .owning_patch_id = p + 1U, .local_cell_row = row});
+    }
+  }
+  state.gas_cell_identity.assign(std::move(identity));
+
+  amr::ProductionAmrRegridPolicy policy;
+  policy.criteria.use_mass_threshold = false;
+  policy.criteria.use_jeans_condition = false;
+  policy.criteria.use_particle_count = false;
+  policy.criteria.use_gradient_indicator = false;
+  policy.physics.metallicity_jump = 0.005;
+  policy.max_level = 2;
+  policy.pass = amr::AmrRegridPassKind::kRefineOnly;
+  const auto unlimited = std::numeric_limits<std::uint64_t>::max();
+  policy.optional_control = {.enabled = true, .benefit_floor = 1.0, .memory_budget_bytes = unlimited,
+      .estimated_bytes_per_cell = 1U, .cell_step_budget = unlimited, .mpi_face_cell_budget = unlimited,
+      .churn_cell_budget = unlimited};
+  policy.max_operations = std::numeric_limits<std::size_t>::max();
+
+  const auto all = amr::planProductionAmrRegrid(state, {}, policy);
+  CHUI_REQUIRE(all.optional_candidates.size() == 2U);
+  const std::vector<std::uint64_t> admitted =
+      amr::selectProductionAmrOptionalPatchIds(all.optional_candidates, 1U, true);
+  policy.restrict_optional_patch_ids = true;
+  policy.admitted_optional_patch_ids = admitted;
+  const auto plan = amr::planProductionAmrRegrid(state, {}, policy);
+  CHUI_REQUIRE(plan.operations.size() == 1U);
+  CHUI_REQUIRE(plan.operations.front().patch.patch_id == 2U);
+
+  // Forced first, then benefit per cell-step, churn and ID; gather order is irrelevant.
+  const std::vector<amr::ProductionAmrOptionalRank> ranks{
+      {.patch_id = 4U, .benefit = 9.0, .incremental_cell_steps = 1U},
+      {.patch_id = 3U, .benefit = 2.0, .incremental_cell_steps = 1U, .forced = 1U},
+      {.patch_id = 2U, .benefit = 9.0, .incremental_cell_steps = 1U},
+      {.patch_id = 1U, .benefit = 3.0, .incremental_cell_steps = 1U}};
+  CHUI_REQUIRE((amr::selectProductionAmrOptionalPatchIds(ranks, 2U, true) == std::vector<std::uint64_t>{2U, 3U}));
+  CHUI_REQUIRE((amr::selectProductionAmrOptionalPatchIds(ranks, 2U, false) == std::vector<std::uint64_t>{1U, 2U}));
+}
+
 }  // namespace
 
 int main() {
+  testOneBudgetKeepsBenefitRanking();
   testPhysicsIndicators();
   testRefineDerefineConservesHydroAndComposition();
   testLargeLeafRefineKeepsLaneInventory();

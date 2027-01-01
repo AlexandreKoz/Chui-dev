@@ -3910,6 +3910,14 @@ std::string restartConfigurationCompatibilityRecord(
     }
     defaults_before_a13 = std::move(candidate);
   }
+  // A24: the safety reserve only decides whether a run is admitted, so an
+  // older checkpoint without the key continues under any value of it.
+  const std::string reserve_key = "\nprocess_memory_safety_reserve_bytes = ";
+  if (const auto position = defaults_before_a13.find(reserve_key);
+      position != std::string::npos && restart.normalized_config_text.find(reserve_key) == std::string::npos) {
+    defaults_before_a13.erase(position, defaults_before_a13.find('\n', position + 1U) - position);
+    a13_changes += "added_key=parallel.process_memory_safety_reserve_bytes\n";
+  }
   // A new key or a changed default that cannot act on this run: project the
   // current text back to what the older build wrote and require equality.
   if (restart.payload_integrity_verified) {
@@ -3935,6 +3943,25 @@ std::string restartConfigurationCompatibilityRecord(
       changes += "added_key=physics.chemistry_shadow_interval_evidence_cells\n";
       if (current.config.physics.chemistry_shadow_interval_evidence_cells != 0U) {
         refusal = "checkpoint predates physics.chemistry_shadow_interval_evidence_cells; set it to 0 to resume";
+      }
+    }
+    // A31: the seeded-halo memory settings act only on new seeds, and only
+    // when seeding runs. Their defaults are what an older checkpoint means.
+    const core::BlackHoleEngineConfig& bh = current.config.physics.bh_engine;
+    const core::BlackHoleEngineConfig bh_defaults{};
+    const bool seeding_runs = bh.seed_model != core::BhSeedModelConfig::kNone;
+    for (const auto& [name, at_default] : {
+             std::pair{std::string("bh_seed_core_particles"),
+                       bh.seed_core_particles == bh_defaults.seed_core_particles},
+             std::pair{std::string("bh_seed_core_retention"),
+                       bh.seed_core_retention == bh_defaults.seed_core_retention}}) {
+      const std::string key = "\n" + name + " = ";
+      const auto position = older.find(key);
+      if (position == std::string::npos || restart.normalized_config_text.find(key) != std::string::npos) continue;
+      older.erase(position, older.find('\n', position + 1U) - position);
+      changes += "added_key=physics." + name + "\n";
+      if (seeding_runs && !at_default) {
+        refusal = "checkpoint predates physics." + name + "; use its default to resume";
       }
     }
     const std::string tolerance_key = "\nthermochemistry_abundance_absolute_tolerance = ";

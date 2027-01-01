@@ -1746,6 +1746,7 @@ struct ConfigKeySpec {
       {"numerics.amr_refine_vorticity", "0.0"},
       {"numerics.gravity_softening", "1.0 kpc"},
       {"numerics.gravity_softening_gas", ""},
+      {"numerics.gas_gravity_work", "velocity_kick"},
       {"numerics.gravity_softening_gas_cell_factor", "0.0"},
       {"numerics.gravity_softening_dark_matter", ""},
       {"numerics.gravity_softening_star", ""},
@@ -1933,6 +1934,8 @@ struct ConfigKeySpec {
       {"physics.bh_merger_radius_softening_factor", "2.0"},
       {"physics.bh_seed_model", "none"},
       {"physics.bh_seed_cadence_steps", "1"},
+      {"physics.bh_seed_core_particles", "32"},
+      {"physics.bh_seed_core_retention", "0.5"},
       {"physics.bh_spin_model", "none"},
       {"physics.bh_accretion_state_model", "none"},
       {"physics.bh_allow_unqualified_p1_models", "false"},
@@ -2078,6 +2081,7 @@ struct ConfigKeySpec {
       {"parallel.gravity_backend_unknown_reserve_bytes", "0"},
       {"parallel.gravity_memory_safety_margin_fraction", "0.0"},
       {"parallel.process_memory_budget_bytes", "0"},
+      {"parallel.process_memory_safety_reserve_bytes", "268435456"},
       {"parallel.process_mpi_unknown_reserve_bytes", "0"},
       {"parallel.process_fftw_unknown_reserve_bytes", "0"},
       {"parallel.process_hdf5_unknown_reserve_bytes", "0"},
@@ -2972,6 +2976,11 @@ void validateConfig(const SimulationConfig& config) {
   if (config.numerics.amr_regrid_interval_steps < 1 || config.numerics.amr_regrid_max_operations < 1) {
     throw ConfigError("numerics.amr_regrid_interval_steps and numerics.amr_regrid_max_operations must be >= 1");
   }
+  // Blocks thinner than the deepest ghost stencil would read past their face neighbours.
+  if (config.numerics.amr_root_block_cells != 0 &&
+      (config.numerics.amr_root_block_cells < 4 || config.numerics.amr_root_block_cells > 256)) {
+    throw ConfigError("numerics.amr_root_block_cells must be 0 or in [4, 256]");
+  }
   if (!std::isfinite(config.numerics.v02_optional_memory_headroom_fraction) ||
       !(config.numerics.v02_optional_memory_headroom_fraction > 0.0) ||
       config.numerics.v02_optional_memory_headroom_fraction > 1.0) {
@@ -3213,6 +3222,15 @@ void validateConfig(const SimulationConfig& config) {
     }
   };
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_gas_kpc_comoving, "numerics.gravity_softening_gas");
+  if (config.numerics.gas_gravity_work == GasGravityWork::kMassFlux &&
+      (config.mhd.enabled || config.numerics.hydro_shadow_enabled)) {
+    throw ConfigError(
+        "numerics.gas_gravity_work = mass_flux is hydro only: disable mhd.enabled and the hydro shadow reference");
+  }
+  // Temporary guard (order A12): not yet tested across ranks.
+  if (config.numerics.gas_gravity_work == GasGravityWork::kMassFlux && config.parallel.mpi_ranks_expected > 1) {
+    throw ConfigError("numerics.gas_gravity_work = mass_flux needs parallel.mpi_ranks_expected = 1");
+  }
   if (!std::isfinite(config.numerics.gravity_softening_gas_cell_factor) ||
       config.numerics.gravity_softening_gas_cell_factor < 0.0) {
     throw ConfigError("numerics.gravity_softening_gas_cell_factor must be finite and >= 0");
@@ -3982,6 +4000,7 @@ using internal::roundTripDoubleToString;
   stream << "amr_predictive_event_lookahead_years = " << frozen.config.numerics.amr_predictive_event_lookahead_years << '\n';
   stream << "amr_regrid_interval_steps = " << frozen.config.numerics.amr_regrid_interval_steps << '\n';
   stream << "amr_regrid_max_operations = " << frozen.config.numerics.amr_regrid_max_operations << '\n';
+  stream << "amr_root_block_cells = " << frozen.config.numerics.amr_root_block_cells << '\n';
   stream << "amr_refine_cell_mass_code = " << frozen.config.numerics.amr_refine_cell_mass_code << '\n';
   stream << "amr_refine_jump_threshold = " << frozen.config.numerics.amr_refine_jump_threshold << '\n';
   stream << "amr_refine_jeans_cells = " << frozen.config.numerics.amr_refine_jeans_cells << '\n';
@@ -3999,6 +4018,10 @@ using internal::roundTripDoubleToString;
     stream << '\n';
   };
   emitOptionalSoftening("gravity_softening_gas", frozen.config.numerics.gravity_softening_gas_kpc_comoving);
+  // Written only when not the default, so earlier dumps and restarts are unchanged.
+  if (frozen.config.numerics.gas_gravity_work == GasGravityWork::kMassFlux) {
+    stream << "gas_gravity_work = mass_flux\n";
+  }
   // Written only when set, so earlier normalized dumps and restarts are unchanged.
   if (frozen.config.numerics.gravity_softening_gas_cell_factor > 0.0) {
     stream << "gravity_softening_gas_cell_factor = "
@@ -4274,6 +4297,8 @@ using internal::roundTripDoubleToString;
     stream << "bh_merger_radius_softening_factor = " << frozen.config.physics.bh_engine.merger_radius_softening_factor << '\n';
     stream << "bh_seed_model = " << bhSeedModelConfigToString(frozen.config.physics.bh_engine.seed_model) << '\n';
     stream << "bh_seed_cadence_steps = " << frozen.config.physics.bh_engine.seed_cadence_steps << '\n';
+    stream << "bh_seed_core_particles = " << frozen.config.physics.bh_engine.seed_core_particles << '\n';
+    stream << "bh_seed_core_retention = " << frozen.config.physics.bh_engine.seed_core_retention << '\n';
     stream << "bh_spin_model = " << bhSpinModelConfigToString(frozen.config.physics.bh_engine.spin_model) << '\n';
     stream << "bh_accretion_state_model = " << bhAccretionStateModelConfigToString(frozen.config.physics.bh_engine.accretion_state_model) << '\n';
     // Pass 03: P1 keys are emitted only when a P1 model is selected (existing
@@ -4474,6 +4499,8 @@ using internal::roundTripDoubleToString;
          << frozen.config.parallel.gravity_memory_safety_margin_fraction << '\n';
   stream << "process_memory_budget_bytes = "
          << frozen.config.parallel.process_memory_budget_bytes << '\n';
+  stream << "process_memory_safety_reserve_bytes = "
+         << frozen.config.parallel.process_memory_safety_reserve_bytes << '\n';
   stream << "process_mpi_unknown_reserve_bytes = "
          << frozen.config.parallel.process_mpi_unknown_reserve_bytes << '\n';
   stream << "process_fftw_unknown_reserve_bytes = "
@@ -5396,6 +5423,18 @@ using internal::roundTripDoubleToString;
   frozen.config.numerics.amr_regrid_max_operations = parseNumber<int>(
       requireString(entries, consumed, "numerics.amr_regrid_max_operations",
                     defaultFor("numerics.amr_regrid_max_operations")), "numerics.amr_regrid_max_operations");
+  // Unset (owner, 31 December 2026): 8 cells a side, or 16 with MHD, whose ghost
+  // memory per cell does not fit MP02 in 8-cell blocks, for a regridding
+  // cosmological cube, whose gas is a lattice; 0 elsewhere. [mhd] is parsed
+  // later, so the deck entry is read here.
+  const auto mhd_entry = entries.find("mhd.enabled");
+  const bool magnetized = mhd_entry != entries.end() && parseBool(mhd_entry->second.value, "mhd.enabled");
+  const bool blocks_by_default = frozen.config.mode.mode == SimulationMode::kCosmoCube &&
+      frozen.config.numerics.amr_regrid_mode == AmrRegridConfigMode::kAutomatic;
+  frozen.config.numerics.amr_root_block_cells = parseNumber<int>(
+      requireString(entries, consumed, "numerics.amr_root_block_cells",
+                    !blocks_by_default ? "0" : magnetized ? "16" : "8"),
+      "numerics.amr_root_block_cells");
   frozen.config.numerics.amr_refine_cell_mass_code = parseFloating(
       requireString(entries, consumed, "numerics.amr_refine_cell_mass_code",
                     defaultFor("numerics.amr_refine_cell_mass_code")), "numerics.amr_refine_cell_mass_code");
@@ -5419,6 +5458,15 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "numerics.gravity_softening", "1.0 kpc"),
       frozen.config.units.length_unit,
       "numerics.gravity_softening");
+  {
+    const std::string value = requireString(
+        entries, consumed, "numerics.gas_gravity_work", defaultFor("numerics.gas_gravity_work"));
+    if (value != "velocity_kick" && value != "mass_flux") {
+      throw ConfigError("numerics.gas_gravity_work must be velocity_kick or mass_flux");
+    }
+    frozen.config.numerics.gas_gravity_work =
+        value == "mass_flux" ? GasGravityWork::kMassFlux : GasGravityWork::kVelocityKick;
+  }
   auto parseOptionalSofteningKpc = [&](const char* key) -> double {
     const std::string value = requireString(entries, consumed, key, defaultFor(key));
     if (trim(value).empty()) {
@@ -5918,6 +5966,8 @@ using internal::roundTripDoubleToString;
   frozen.config.physics.bh_engine.merger_radius_softening_factor = parseFloating(requireString(entries, consumed, "physics.bh_merger_radius_softening_factor", defaultFor("physics.bh_merger_radius_softening_factor")), "physics.bh_merger_radius_softening_factor");
   frozen.config.physics.bh_engine.seed_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.bh_seed_model", defaultFor("physics.bh_seed_model")), "physics.bh_seed_model", internal::k_bh_seed_model_config_names);
   frozen.config.physics.bh_engine.seed_cadence_steps = parseNumber<std::uint32_t>(requireString(entries, consumed, "physics.bh_seed_cadence_steps", defaultFor("physics.bh_seed_cadence_steps")), "physics.bh_seed_cadence_steps");
+  frozen.config.physics.bh_engine.seed_core_particles = parseNumber<std::uint32_t>(requireString(entries, consumed, "physics.bh_seed_core_particles", defaultFor("physics.bh_seed_core_particles")), "physics.bh_seed_core_particles");
+  frozen.config.physics.bh_engine.seed_core_retention = parseFloating(requireString(entries, consumed, "physics.bh_seed_core_retention", defaultFor("physics.bh_seed_core_retention")), "physics.bh_seed_core_retention");
   frozen.config.physics.bh_engine.spin_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.bh_spin_model", defaultFor("physics.bh_spin_model")), "physics.bh_spin_model", internal::k_bh_spin_model_config_names);
   frozen.config.physics.bh_engine.accretion_state_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.bh_accretion_state_model", defaultFor("physics.bh_accretion_state_model")), "physics.bh_accretion_state_model", internal::k_bh_accretion_state_model_config_names);
   frozen.config.physics.bh_engine.allow_unqualified_p1_models = parseBool(requireString(entries, consumed, "physics.bh_allow_unqualified_p1_models", defaultFor("physics.bh_allow_unqualified_p1_models")), "physics.bh_allow_unqualified_p1_models");
@@ -6258,6 +6308,10 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "parallel.process_memory_budget_bytes",
                     defaultFor("parallel.process_memory_budget_bytes")),
       "parallel.process_memory_budget_bytes");
+  frozen.config.parallel.process_memory_safety_reserve_bytes = parseNumber<std::uint64_t>(
+      requireString(entries, consumed, "parallel.process_memory_safety_reserve_bytes",
+                    defaultFor("parallel.process_memory_safety_reserve_bytes")),
+      "parallel.process_memory_safety_reserve_bytes");
   frozen.config.parallel.process_mpi_unknown_reserve_bytes = parseNumber<std::uint64_t>(
       requireString(entries, consumed, "parallel.process_mpi_unknown_reserve_bytes",
                     defaultFor("parallel.process_mpi_unknown_reserve_bytes")),

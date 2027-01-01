@@ -28,11 +28,15 @@
 #include <iterator>
 #include <iostream>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "cosmosim/core/build_config.hpp"
+#if COSMOSIM_ENABLE_HDF5
+#include <hdf5.h>
+#endif
 #include "cosmosim/core/config.hpp"
 #if COSMOSIM_ENABLE_MPI
 #include <mpi.h>
@@ -54,6 +58,7 @@
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/star_formation.hpp"
 #include "cosmosim/workflows/reference_workflow.hpp"
+#include "../support/test_require.hpp"
 #include "workflows/internal/rt_bh_agn_bridge.hpp"
 
 namespace {
@@ -958,19 +963,131 @@ void test(const par::MpiContext& mpi, int rank, int size) {
   }
 }
 
+#if COSMOSIM_ENABLE_HDF5
+// Order A31: one halo is seeded once, so a merger needs two dark matter halos.
+// This IC is the generated isolated one (gas cells on a line, 36 dark matter
+// particles at rest, here with 8 cells so 4 ranks get aligned patches) with the dark matter split into two separate clumps of 18.
+void writeTwoHaloIc(const core::SimulationConfig& config, const std::filesystem::path& path) {
+  const core::UnitSystem units =
+      core::makeUnitSystem(config.units.length_unit, config.units.mass_unit, config.units.velocity_unit);
+  const double box = core::comovingMpcToCode(config, config.cosmology.box_size_mpc_comoving);
+  constexpr std::size_t k_gas = 8U;
+  constexpr std::size_t k_dm = 36U;
+  std::vector<double> gas_position, dm_position, gas_velocity, density;
+  std::vector<std::uint64_t> gas_id, dm_id;
+  for (std::size_t i = 0; i < k_gas; ++i) {
+    gas_position.insert(gas_position.end(), {box * (static_cast<double>(i) + 0.5) / k_gas, 0.5 * box, 0.5 * box});
+    gas_velocity.insert(gas_velocity.end(), {10.0, 0.0, 0.0});
+    gas_id.push_back(1U + i);
+  }
+  const std::vector<double> gas_mass(k_gas, units.massSiToCode(1.0e34));
+  density.assign(k_gas, gas_mass[0] / (box * box * box / k_gas));
+  const std::vector<double> energy(k_gas, 1.5);
+  for (std::size_t i = 0; i < k_dm; ++i) {
+    const double start = i < k_dm / 2U ? 0.125 : 0.625;
+    dm_position.insert(dm_position.end(),
+                       {box * (start + static_cast<double>(i % (k_dm / 2U)) / 72.0), 0.25 * box, 0.25 * box});
+    dm_id.push_back(1U + k_gas + i);
+  }
+  std::vector<double> dm_velocity(3U * k_dm, 0.0);
+  // Two more particles 6.8 Mpc apart, closing at 16000 km/s: they come within
+  // the linking length (about 3 Mpc) only after the step-4 checkpoint. They sit
+  // off one end of the gas line, so that they get a gas cell and not the merged
+  // black hole (at the middle), which would mark their halo as seeded, so a third
+  // halo is seeded after the resume.
+  for (const double side : {-1.0, 1.0}) {
+    dm_position.insert(dm_position.end(), {box * (0.094 + side * 0.068), 0.84 * box, 0.5 * box});
+    dm_velocity.insert(dm_velocity.end(), {-side * 8000.0, 0.0, 0.0});
+    dm_id.push_back(1U + k_gas + dm_id.size());
+  }
+  constexpr std::size_t k_all_dm = k_dm + 2U;
+  const std::vector<double> dm_mass(k_all_dm, units.massSiToCode(1.0e36));
+
+  const auto attribute = [](hid_t object, const char* name, hid_t type, const void* values, hsize_t count) {
+    const hid_t space = count == 0U ? H5Screate(H5S_SCALAR) : H5Screate_simple(1, &count, nullptr);
+    const hid_t handle = H5Acreate2(object, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
+    CHUI_REQUIRE(handle >= 0 && H5Awrite(handle, type, values) >= 0);
+    H5Aclose(handle);
+    H5Sclose(space);
+  };
+  const auto dataset = [](hid_t group, const char* name, hid_t type, const void* values, hsize_t rows,
+                          hsize_t columns) {
+    const std::array<hsize_t, 2> shape{rows, columns};
+    const hid_t space = H5Screate_simple(columns == 1U ? 1 : 2, shape.data(), nullptr);
+    const hid_t handle = H5Dcreate2(group, name, type, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    CHUI_REQUIRE(handle >= 0 && H5Dwrite(handle, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, values) >= 0);
+    H5Dclose(handle);
+    H5Sclose(space);
+  };
+  const hid_t file = H5Fcreate(path.string().c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+  CHUI_REQUIRE(file >= 0);
+  const hid_t header = H5Gcreate2(file, "Header", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+  const std::array<std::uint32_t, 6> here{k_gas, k_all_dm, 0, 0, 0, 0};
+  const std::array<std::uint64_t, 6> total{k_gas, k_all_dm, 0, 0, 0, 0};
+  const std::array<double, 6> mass_table{};
+  const double one = 1.0;
+  const double zero = 0.0;
+  const std::int32_t files = 1;
+  const double omega_matter = 0.31;
+  const double omega_lambda = 0.69;
+  const double hubble = 0.677;
+  attribute(header, "NumPart_ThisFile", H5T_NATIVE_UINT32, here.data(), 6);
+  attribute(header, "NumPart_Total", H5T_NATIVE_UINT64, total.data(), 6);
+  attribute(header, "MassTable", H5T_NATIVE_DOUBLE, mass_table.data(), 6);
+  attribute(header, "Time", H5T_NATIVE_DOUBLE, &one, 0);
+  attribute(header, "Redshift", H5T_NATIVE_DOUBLE, &zero, 0);
+  attribute(header, "BoxSize", H5T_NATIVE_DOUBLE, &box, 0);
+  attribute(header, "NumFilesPerSnapshot", H5T_NATIVE_INT32, &files, 0);
+  attribute(header, "Omega0", H5T_NATIVE_DOUBLE, &omega_matter, 0);
+  attribute(header, "OmegaLambda", H5T_NATIVE_DOUBLE, &omega_lambda, 0);
+  attribute(header, "HubbleParam", H5T_NATIVE_DOUBLE, &hubble, 0);
+  H5Gclose(header);
+  const hid_t gas = H5Gcreate2(file, "PartType0", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+  dataset(gas, "Coordinates", H5T_NATIVE_DOUBLE, gas_position.data(), k_gas, 3);
+  dataset(gas, "Velocities", H5T_NATIVE_DOUBLE, gas_velocity.data(), k_gas, 3);
+  dataset(gas, "ParticleIDs", H5T_NATIVE_UINT64, gas_id.data(), k_gas, 1);
+  dataset(gas, "Masses", H5T_NATIVE_DOUBLE, gas_mass.data(), k_gas, 1);
+  dataset(gas, "Density", H5T_NATIVE_DOUBLE, density.data(), k_gas, 1);
+  dataset(gas, "InternalEnergy", H5T_NATIVE_DOUBLE, energy.data(), k_gas, 1);
+  H5Gclose(gas);
+  const hid_t dm = H5Gcreate2(file, "PartType1", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+  dataset(dm, "Coordinates", H5T_NATIVE_DOUBLE, dm_position.data(), k_all_dm, 3);
+  dataset(dm, "Velocities", H5T_NATIVE_DOUBLE, dm_velocity.data(), k_all_dm, 3);
+  dataset(dm, "ParticleIDs", H5T_NATIVE_UINT64, dm_id.data(), k_all_dm, 1);
+  dataset(dm, "Masses", H5T_NATIVE_DOUBLE, dm_mass.data(), k_all_dm, 1);
+  H5Gclose(dm);
+  CHUI_REQUIRE(H5Fclose(file) >= 0);
+}
+#endif
+
 // A .param.txt run with seeding, friction and mergers enabled through the
 // reference workflow: a run resumed from the step-4 checkpoint ends in the same
 // state as the uninterrupted run.
 void testWorkflowRestart(int rank, int size) {
 #if COSMOSIM_ENABLE_HDF5
+  const std::filesystem::path ic = std::filesystem::absolute(
+      "integration_outputs/c6_two_halo_np" + std::to_string(size) + ".hdf5");
+  // Source units of the IC: the deck's default code units.
+  const core::UnitSystem units = core::makeUnitSystem("mpc", "msun", "km_s");
+  std::ostringstream bridge;
+  bridge.precision(17);
+  bridge << "ic_bridge_source_length_unit_to_si = " << units.lengthCodeToSi(1.0) << "\n"
+         << "ic_bridge_source_mass_unit_to_si = " << units.massCodeToSi(1.0) << "\n"
+         << "ic_bridge_source_velocity_unit_to_si = " << units.velocityCodeToSi(1.0) << "\n"
+         << "ic_bridge_coordinate_frame = comoving\nic_bridge_velocity_convention = physical_peculiar\n";
+  for (const char* quantity : {"length", "mass", "velocity"}) {
+    bridge << "ic_bridge_" << quantity << "_hubble_exponent = 0\n"
+           << "ic_bridge_" << quantity << "_scale_factor_exponent = 0\n";
+  }
   const std::string deck =
       std::string() +
       "schema_version = 1\n"
       "\n"
       "[mode]\n"
       "mode = isolated_galaxy\n"
-      "ic_file = generated\n"
-      "ic_convention = generated\n"
+      "ic_file = " + ic.string() + "\n"
+      "ic_convention = gadget_arepo_bridge_v1\n" + bridge.str() +
+      ""
       "\n"
       "[numerics]\n"
       "time_begin_code = 0.0\n"
@@ -997,8 +1114,9 @@ void testWorkflowRestart(int rank, int size) {
       "bh_dynamics_model = unresolved_chandrasekhar\n"
       "bh_df_neighbor_count = 8\n"
       "bh_merger_model = bound_pair\n"
-      // Wide enough for the first two seeds, which are at rest relative to each other.
-      "bh_merger_radius_softening_factor = 20.0\n"
+      // Wide enough for the two halos' seeds (about 31 Mpc apart), which are at
+      // rest relative to each other.
+      "bh_merger_radius_softening_factor = 25.0\n"
       "bh_enable_seeding = true\n"
       "bh_seed_model = halo_fof\n"
       "bh_seed_cadence_steps = 2\n"
@@ -1009,7 +1127,7 @@ void testWorkflowRestart(int rank, int size) {
       "\n"
       "[analysis]\n"
       "enable_halo_workflow = false\n"
-      "halo_fof_linking_length_factor = 1.0\n"
+      "halo_fof_linking_length_factor = 0.2\n"
       "halo_fof_min_group_size = 2\n"
       "\n"
       "[output]\n"
@@ -1027,6 +1145,10 @@ void testWorkflowRestart(int rank, int size) {
       "gpu_devices = 0\n"
       "deterministic_reduction = true\n";
   const auto frozen = core::loadFrozenConfigFromString(deck, "c6_restart_deck");
+  if (rank == 0) {
+    std::filesystem::create_directories(ic.parent_path());
+    writeTwoHaloIc(frozen.config, ic);
+  }
   cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
   const std::filesystem::path root = "integration_outputs/c6_restart_np" + std::to_string(size);
   // Committed snapshots are never overwritten, so start from an empty tree.
@@ -1057,6 +1179,21 @@ void testWorkflowRestart(int rank, int size) {
   require(sumOverRanks(static_cast<std::uint64_t>(cosmosim::physics::retiredParticleIds(checkpoint.state).size())) > 0U,
           "c6 restart: a merger happened before the checkpoint", rank);
   require(direct.final_state_digest == resumed.final_state_digest, "c6 restart: final state digest", rank);
+  // Live and merged-away black holes: one more of them means a seed was made.
+  const auto blackHolesEver = [](const core::SimulationState& state) {
+    std::uint64_t n = cosmosim::physics::retiredParticleIds(state).size();
+    for (const std::uint32_t tag : state.particle_sidecar.species_tag) {
+      n += tag == static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole) ? 1U : 0U;
+    }
+    return sumOverRanks(n);
+  };
+  require(!resumed.restart_path.empty(), "c6 restart: the resumed run wrote a checkpoint", rank);
+  if (resumed.restart_path.empty()) return;
+  const std::uint64_t at_checkpoint = blackHolesEver(checkpoint.state);
+  const std::uint64_t at_end =
+      blackHolesEver(cosmosim::io::readRestartCheckpointHdf5(resumed.restart_path).state);
+  if (rank == 0) std::cout << "c6 restart: black holes ever " << at_checkpoint << " -> " << at_end << std::endl;
+  require(at_end > at_checkpoint, "c6 restart: a seed was made after the resume", rank);
 #else
   (void)rank;
   (void)size;

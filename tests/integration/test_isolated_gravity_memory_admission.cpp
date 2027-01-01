@@ -80,7 +80,7 @@ std::string configText(std::uint64_t budget_bytes) {
          "treepm_enable_window_deconvolution = false\ntreepm_allow_diagnostic_naive_dft = true\n\n"
          "[output]\nrun_name = isolated_gravity_memory_admission\noutput_directory = out\n\n"
          "[parallel]\nomp_threads = 1\ngpu_devices = 0\ndeterministic_reduction = true\n"
-         "isolated_pm_root_workspace_limit_bytes = 1073741824\nprocess_memory_budget_bytes = " + std::to_string(budget_bytes) + "\n";
+         "isolated_pm_root_workspace_limit_bytes = 1073741824\nprocess_memory_safety_reserve_bytes = 0\nprocess_memory_budget_bytes = " + std::to_string(budget_bytes) + "\n";
 }
 
 }  // namespace

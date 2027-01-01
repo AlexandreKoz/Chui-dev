@@ -314,6 +314,44 @@ double amrRegridJumpIndicator(
   return indicator;
 }
 
+// Benefit per cell-step, larger first, infinite benefit ahead of any finite one.
+// Returns a negative value when lhs goes first, positive when rhs does.
+[[nodiscard]] int compareOptionalValue(
+    double lhs_benefit, std::uint64_t lhs_cell_steps,
+    double rhs_benefit, std::uint64_t rhs_cell_steps) {
+  const bool lhs_inf = !std::isfinite(lhs_benefit);
+  const bool rhs_inf = !std::isfinite(rhs_benefit);
+  if (lhs_inf != rhs_inf) return lhs_inf ? -1 : 1;
+  const long double lhs_ratio = static_cast<long double>(lhs_benefit) /
+      static_cast<long double>(std::max<std::uint64_t>(lhs_cell_steps, 1U));
+  const long double rhs_ratio = static_cast<long double>(rhs_benefit) /
+      static_cast<long double>(std::max<std::uint64_t>(rhs_cell_steps, 1U));
+  if (lhs_ratio == rhs_ratio) return 0;
+  return lhs_ratio > rhs_ratio ? -1 : 1;
+}
+
+std::vector<std::uint64_t> selectProductionAmrOptionalPatchIds(
+    std::vector<ProductionAmrOptionalRank> candidates, std::size_t budget,
+    bool rank_by_value) {
+  std::sort(candidates.begin(), candidates.end(),
+            [rank_by_value](const ProductionAmrOptionalRank& lhs, const ProductionAmrOptionalRank& rhs) {
+              if (rank_by_value) {
+                if (lhs.forced != rhs.forced) return lhs.forced > rhs.forced;
+                const int value = compareOptionalValue(
+                    lhs.benefit, lhs.incremental_cell_steps, rhs.benefit, rhs.incremental_cell_steps);
+                if (value != 0) return value < 0;
+                if (lhs.churn_cells != rhs.churn_cells) return lhs.churn_cells < rhs.churn_cells;
+              }
+              return lhs.patch_id < rhs.patch_id;
+            });
+  std::vector<std::uint64_t> ids;
+  for (std::size_t index = 0U; index < std::min(budget, candidates.size()); ++index) {
+    ids.push_back(candidates[index].patch_id);
+  }
+  std::sort(ids.begin(), ids.end());
+  return ids;
+}
+
 ProductionAmrRegridPlan planProductionAmrRegrid(
     const core::SimulationState& state,
     std::span<const PatchDescriptor> remote_neighbor_patches,
@@ -364,6 +402,17 @@ ProductionAmrRegridPlan planProductionAmrRegrid(
     return true;
   };
 
+  const auto inBalanceSet = [&](std::uint64_t id) {
+    return std::binary_search(
+        policy.balance_refine_patch_ids.begin(), policy.balance_refine_patch_ids.end(), id);
+  };
+
+  const auto admittedAcrossRanks = [&](std::uint64_t id) {
+    return !policy.restrict_optional_patch_ids ||
+        std::binary_search(policy.admitted_optional_patch_ids.begin(),
+                           policy.admitted_optional_patch_ids.end(), id);
+  };
+
   // One operation per target patch: the planner below visits each local leaf
   // exactly once, so a duplicated descriptor would duplicate an operation and
   // its ID reservation. Fail closed on corrupt patch metadata instead.
@@ -405,8 +454,11 @@ ProductionAmrRegridPlan planProductionAmrRegrid(
       bool forced = false;
       bool mandatory = false;
       double benefit = 0.0;
-      if (patchDecision(state, patch, policy, forced, &mandatory, &benefit) !=
-          RefinementDecision::kRefine) continue;
+      const bool wanted = patchDecision(state, patch, policy, forced, &mandatory, &benefit) ==
+          RefinementDecision::kRefine;
+      const bool for_balance = inBalanceSet(patch.patch_id);
+      if (!wanted && !for_balance) continue;
+      mandatory = mandatory || for_balance;
       const std::uint64_t parent_cells = cellCount(patch);
       const std::uint64_t incremental = multiply_u64(parent_cells, 7U, "AMR incremental cell-step cost");
       const std::uint64_t churn = multiply_u64(parent_cells, 9U, "AMR churn cost");
@@ -436,14 +488,9 @@ ProductionAmrRegridPlan planProductionAmrRegrid(
         return lhs.patch->patch_id < rhs.patch->patch_id;
       }
       if (lhs.forced != rhs.forced) return lhs.forced;
-      const bool lhs_inf = !std::isfinite(lhs.benefit);
-      const bool rhs_inf = !std::isfinite(rhs.benefit);
-      if (lhs_inf != rhs_inf) return lhs_inf;
-      const long double lhs_ratio = static_cast<long double>(lhs.benefit) /
-          static_cast<long double>(std::max<std::uint64_t>(lhs.incremental_cell_steps, 1U));
-      const long double rhs_ratio = static_cast<long double>(rhs.benefit) /
-          static_cast<long double>(std::max<std::uint64_t>(rhs.incremental_cell_steps, 1U));
-      if (lhs_ratio != rhs_ratio) return lhs_ratio > rhs_ratio;
+      const int value = compareOptionalValue(
+          lhs.benefit, lhs.incremental_cell_steps, rhs.benefit, rhs.incremental_cell_steps);
+      if (value != 0) return value < 0;
       if (lhs.mpi_face_cells != rhs.mpi_face_cells) return lhs.mpi_face_cells < rhs.mpi_face_cells;
       if (lhs.churn_cells != rhs.churn_cells) return lhs.churn_cells < rhs.churn_cells;
       return lhs.patch->patch_id < rhs.patch->patch_id;
@@ -472,7 +519,16 @@ ProductionAmrRegridPlan planProductionAmrRegrid(
         if (mandatory) ++plan.mandatory_blocked_by_max_level;
         continue;
       }
-      if (!neighbourLevelsAtLeast(patch, static_cast<int>(patch.level), {})) {
+      bool balanced = true;
+      for (const PatchDescriptor& other : all) {
+        if (other.patch_id == patch.patch_id || other.level >= patch.level ||
+            !patchesTouch(patch, other, frame) || inBalanceSet(other.patch_id)) {
+          continue;
+        }
+        balanced = false;
+        if (mandatory) plan.balance_blockers.push_back(other.patch_id);
+      }
+      if (!balanced) {
         ++plan.blocked_by_balance;
         if (mandatory) ++plan.mandatory_blocked_by_balance;
         continue;
@@ -508,8 +564,20 @@ ProductionAmrRegridPlan planProductionAmrRegrid(
                    policy.optional_control.churn_cell_budget) ||
            exceeds(admitted_memory_bytes, candidate.memory_bytes,
                    policy.optional_control.memory_budget_bytes));
+      const bool below_floor = policy.optional_control.enabled &&
+          std::isfinite(candidate.benefit) &&
+          candidate.benefit < policy.optional_control.benefit_floor;
+      if (!mandatory && !below_floor) {
+        plan.optional_candidates.push_back(ProductionAmrOptionalRank{
+            .patch_id = patch.patch_id,
+            .benefit = candidate.benefit,
+            .incremental_cell_steps = candidate.incremental_cell_steps,
+            .churn_cells = candidate.churn_cells,
+            .forced = candidate.forced ? 1U : 0U});
+      }
       if (!mandatory &&
-          (admitted_optional_operations >= policy.max_operations || resource_truncated)) {
+          (admitted_optional_operations >= policy.max_operations || resource_truncated ||
+           !admittedAcrossRanks(patch.patch_id))) {
         ++plan.truncated_by_budget;
         ++plan.optional_truncated_by_budget;
         continue;
@@ -630,7 +698,8 @@ ProductionAmrRegridPlan planProductionAmrRegrid(
         ++plan.blocked_by_balance;
         continue;
       }
-      if (plan.operations.size() >= policy.max_operations) {
+      plan.optional_candidates.push_back(ProductionAmrOptionalRank{.patch_id = parent_id});
+      if (plan.operations.size() >= policy.max_operations || !admittedAcrossRanks(parent_id)) {
         ++plan.truncated_by_budget;
         continue;
       }
@@ -638,6 +707,13 @@ ProductionAmrRegridPlan planProductionAmrRegrid(
           .kind = AmrRegridOperationKind::kDerefine, .patch = parent,
           .new_patch_ids = 0U, .new_gas_cell_ids = cellCount(parent)});
     }
+  }
+  // Coarser patches are refined first, before the finer neighbours that need them.
+  if (!policy.balance_refine_patch_ids.empty()) {
+    std::stable_sort(plan.operations.begin(), plan.operations.end(),
+                     [](const ProductionAmrRegridOperation& a, const ProductionAmrRegridOperation& b) {
+                       return a.patch.level < b.patch.level;
+                     });
   }
   for (const ProductionAmrRegridOperation& operation : plan.operations) {
     plan.required_patch_ids = core::checkedSizeAdd(plan.required_patch_ids, operation.new_patch_ids,

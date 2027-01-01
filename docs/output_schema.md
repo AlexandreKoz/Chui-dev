@@ -694,6 +694,8 @@ Status: source-implemented in pass 02, UNVALIDATED (no build or run).
 * BH engine state: module sidecar block `chui_bh_engine_v1` (schema 1,
   particle-indexed, `BlackHoleEngineRecord` byte layout) persisted generically
   with the other module blocks; no outer schema bump.
+* BH seeded-halo memory: run-level module block `chui_bh_seed_cores_v1` (schema 1, not particle-indexed), written
+  only after a halo has been seeded; layout in `docs/restart_checkpointing.md`. No outer schema bump.
 * Science snapshots: no new datasets in pass 01 (radiation fields and engine
   lanes are not exported yet; gap). Canonical GADGET/AREPO names unchanged.
 

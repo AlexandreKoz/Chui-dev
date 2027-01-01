@@ -392,6 +392,28 @@ pencil FFTW-MPI paths are implemented; their current np1--np4 correctness
 evidence remains a small-cluster validation boundary, not a large-scale
 performance claim.
 
+### `numerics.gas_gravity_work`
+
+How the work done by gravity reaches the gas internal energy.
+
+| Value | Meaning |
+|---|---|
+| `velocity_kick` (default) | The two half kicks change the velocity; the internal energy is not corrected. |
+| `mass_flux` | Over each step a cell gains `W = g . D / a`, with `g` the mean of the opening and closing accelerations and `D` the sum over its faces of (mass out) times (face position minus cell position), using the mass flux of the gas update, including reflux and subcycles (Springel 2010, arXiv:0901.4107, eq. 94). The internal energy takes `W` minus the kinetic energy the half kicks added. |
+
+- Valid for patch-based gas without MHD or the hydro shadow reference, on one MPI rank. Other combinations are
+  refused. (Hydro runs do not support `hierarchical_max_rung > 0` at all.)
+- Cells whose thermal energy the dual-energy switch does not take from the total energy are left alone.
+- A step stops with an error if the correction would make a cell's internal energy non-positive.
+- Accuracy evidence is a non-cosmological test (`integration_gas_gravity_work`): the error of the total energy is
+  about ten times smaller than with `velocity_kick`, uniform and with one refinement level. The expansion factor
+  follows the kick convention and has no separate energy test.
+- Known limit on cold cosmological gas: on a 16^3 version of the cosmological cube at z = 24 with
+  `hydro_dual_energy_eta = 0.01`, the run stops at the first step because the correction exceeds the thermal energy of
+  a cold cell. The same deck runs with `hydro_dual_energy_eta = 0.1`, but there the switch skips almost every
+  cell (about 15 of 4096 are corrected per step from z = 24 to 19), so the correction is nearly off at early times. Which value is right is an open choice.
+- The key is written to the normalized config only when it is `mass_flux`.
+
 ## Migration notes (axis-aware TreePM geometry)
 
 - Existing scalar configs remain valid:
@@ -454,6 +476,7 @@ Stellar evolution + AGN:
 - `enable_black_hole_agn`
 - `bh_seed_halo_mass_threshold_code`, `bh_seed_mass_code`, `bh_seed_max_per_cell`
 - `bh_seed_model` (`none`, `halo_fof_serial` for one rank, or `halo_fof` for any rank count; seeding requires `bh_enable_seeding = true` (default `false`), `bh_engine_model = reference_v1` and `bh_seed_cadence_steps >= 1`)
+- `bh_seed_core_particles` (default `32`, range 1 to 1024) and `bh_seed_core_retention` (default `0.5`, in (0, 1]). A seeded halo is remembered by this many dark matter particles nearest the seeding site; a later halo holding at least this fraction of them is not seeded again. Both defaults are provisional reference values, not calibrated ones. Reference engine only.
 - `bh_alpha_bondi`, `bh_use_eddington_cap`, `bh_epsilon_r`, `bh_epsilon_f`
 - `bh_feedback_coupling_efficiency`, `bh_duty_cycle_active_edd_ratio_threshold`
 - `bh_proton_mass_si`, `bh_thomson_cross_section_si`, `bh_newton_g_si`, `bh_speed_of_light_si`
@@ -543,6 +566,7 @@ GPU execution contract:
     `node_memory_reserve_bytes` (uint64, default `0`). Setting either while
     `node_memory_admission = off` is rejected (it would be silently ignored).
     A reserve that consumes the whole node limit is rejected.
+- `process_memory_safety_reserve_bytes` (default `268435456`, 256 MiB): one shared reserve per rank for the program, library buffers and arrays too small to reserve one by one. The workflow reserves it at startup under the owner `workflow.safety_reserve`, so a `process_memory_budget_bytes` or node limit without room for it is refused there; a deck with a smaller limit must set its own value. At the end of a run the `memory.safety_reserve_check` event compares the measured peak resident memory of the process with the reservations (a warning, not a failure, when the measurement is larger). Older checkpoints without the key resume normally.
 - `process_mpi_unknown_reserve_bytes`, `process_fftw_unknown_reserve_bytes`, `process_hdf5_unknown_reserve_bytes`, `process_allocator_unknown_reserve_bytes` (defaults `0`): explicit per-rank reserves for library/allocator memory CHUI cannot derive from owned container geometry. Known CHUI arrays must not be hidden in these reserves.
 - `process_output_restart_overlap_bytes` (default `0`): explicit owned I/O/restart staging allowance that may overlap the resident DMO+gravity state. IC import staging is excluded from the gravity-phase peak because importer ownership ends before the production integrator takes over the canonical state.
 - `process_memory_safety_margin_fraction` (default `0`, range `[0,1]`): multiplicative margin applied after known owned bytes plus external reserves. The M1B governor applies the same multiplicative/ceiling rule to reconciled runtime demand so preflight and runtime admission use compatible policy arithmetic. Swap and host overcommit are not part of this budget.
@@ -879,9 +903,10 @@ with every key at its default (exact restart projection).
 |---|---|---|---|
 | `amr_regrid_mode` | `off` \| `automatic` | `off` | `automatic` refines/derefines production AMR at synchronized hierarchy boundaries (after hydro sweep, reflux and composition commit). `off` keeps the static hierarchy. |
 | `amr_regrid_interval_steps` | int >= 1 | `1` | Regrid every N accepted steps. Passes alternate refine-only / derefine-only (2:1 face balance without exchanging decisions across ranks). |
+| `amr_root_block_cells` | `0` or 4..256 | in `cosmo_cube` with `amr_regrid_mode = automatic`: `16` with `mhd.enabled = true`, else `8`; otherwise `0` | Cells a side of the fixed blocks the root grid is cut into; refined patches are octants of a block and have the same number of cells. `0` keeps one root patch per rank, so refinement then depends on the rank count. When set, the gas must be a lattice of cubic cells filling the box and the value must divide the cell count on every axis. With MHD, 8-cell blocks exceed the MP02 limit of 512 bytes a cell (598 to 891 measured), and 16-cell blocks use 431 to 511. |
 | `amr_regrid_max_operations` | int >= 1 | `64` | Deterministic optional-operation budget per pass. Fixed-reference mode uses ascending patch id; joint V02 mode uses the documented typed benefit/cost order with patch id as its final tie-breaker. |
 | `amr_force_resolution_policy` | enum | `limit_optional_reject_mandatory` | A03 force-resolution action. `limit_optional_reject_mandatory` refuses optional refinement below gas softening and fails explicitly if a mandatory mass/Jeans/cooling request would cross it; `allow_counted_reference` preserves the historical counted/unqualified reference. |
-| `v02_control_mode` | enum | `fixed_reference` | `fixed_reference` keeps chemistry shadow control and AMR operation budgets independent. `joint_error_resource_v1` persists their shared controller state, reserves observed sparse-chemistry growth, and ranks optional AMR by typed benefit/cell-step, MPI-face, churn and RAM costs. Requires automatic AMR and adaptive chemistry. |
+| `v02_control_mode` | enum | `fixed_reference` | `fixed_reference` keeps chemistry shadow control and AMR operation budgets independent. `joint_error_resource_v1` persists their shared controller state, reserves observed sparse-chemistry growth, and ranks optional AMR by typed benefit/cell-step, MPI-face, churn and RAM costs. With `amr_root_block_cells > 0` one optional budget spans all ranks, ranked forced first, then benefit/cell-step, churn and patch ID; MPI-face cost is left out of that choice because it depends on the rank count (its ceiling and the memory budget still apply per rank). Requires automatic AMR and adaptive chemistry. |
 | `v02_optional_memory_headroom_fraction` | double in (0,1] | `0.5` | Fraction of remaining governor headroom available to optional AMR in joint V02 mode after the collective old/new hierarchy copy and observed chemistry-growth reserve. Mandatory refinement is never reduced by this budget. |
 | `amr_refine_cell_mass_code` | double >= 0 | `0.0` | Refine when the comoving cell mass `rho_com dx^3` exceeds it (0 disables). |
 | `amr_refine_jump_threshold` | double >= 0 | `0.0` | Refine when `max(|drho|/rho_min, |dP|/P_min)` over in-patch face neighbours exceeds it (contact/shock indicator; 0 disables). |

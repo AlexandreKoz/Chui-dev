@@ -145,7 +145,33 @@ struct ProductionAmrRegridPolicy {
   AmrForceResolutionAction force_resolution_action =
       AmrForceResolutionAction::kLimitOptionalRejectMandatory;
   OptionalRefinementControl optional_control{};
+  // Fixed root blocks (A33). Sorted patch IDs, the same on every rank, that are
+  // refined so that a finer neighbour keeps 2:1 face balance. A candidate next
+  // to a coarser patch listed here is not blocked: both refine in this pass.
+  std::span<const std::uint64_t> balance_refine_patch_ids{};
+  // When set, only optional operations on these parent patches (sorted) are
+  // emitted. With max_operations unlimited this makes one budget over all ranks.
+  bool restrict_optional_patch_ids = false;
+  std::span<const std::uint64_t> admitted_optional_patch_ids{};
 };
+
+// What one optional operation is ranked on when one budget spans all ranks.
+// Exchanged between ranks as raw bytes.
+struct ProductionAmrOptionalRank {
+  std::uint64_t patch_id = 0;  // parent patch of the operation
+  double benefit = 0.0;        // zero for derefinement
+  std::uint64_t incremental_cell_steps = 0U;
+  std::uint64_t churn_cells = 0U;
+  std::uint64_t forced = 0U;
+};
+
+// Sorted parent patch IDs of the first `budget` candidates. With
+// rank_by_value (joint V02 control) the order is forced, then benefit per
+// cell-step, churn and patch ID; otherwise patch ID alone. The planner's MPI
+// face cost is left out because it depends on the rank layout.
+[[nodiscard]] std::vector<std::uint64_t> selectProductionAmrOptionalPatchIds(
+    std::vector<ProductionAmrOptionalRank> candidates, std::size_t budget,
+    bool rank_by_value);
 
 enum class AmrRegridOperationKind : std::uint8_t {
   kRefine = 0,
@@ -196,6 +222,13 @@ struct ProductionAmrRegridPlan {
   double optional_min_admitted_benefit = 0.0;
   std::size_t mandatory_blocked_by_max_level = 0;
   std::size_t mandatory_blocked_by_balance = 0;
+  // Coarser neighbours (local or remote) that stop a mandatory refinement and
+  // are not yet in balance_refine_patch_ids.
+  std::vector<std::uint64_t> balance_blockers;
+  // Parent patches of the optional operations that passed every other check,
+  // including those the admitted set or max_operations then truncated. Patches
+  // below the V02 benefit floor are left out.
+  std::vector<ProductionAmrOptionalRank> optional_candidates;
   std::size_t required_patch_ids = 0;
   std::size_t required_gas_cell_ids = 0;
 };
