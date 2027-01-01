@@ -154,6 +154,10 @@ struct ThermochemistryCellOutput {
   double completed_seconds = 0.0;
   double suggested_retry_seconds = 0.0;
   std::string diagnostic;
+  // Cost counters of this solve (diagnostics only; not part of the state).
+  // Right-hand-side evaluations of the network, and reads of the UVB table.
+  std::uint64_t rate_evaluations = 0;
+  std::uint64_t uv_background_lookups = 0;
 };
 
 class ThermochemistrySolver {
@@ -201,6 +205,16 @@ class ThermochemistrySolver {
   [[nodiscard]] bool carbonIonizationOwnedByLadder() const noexcept;
 
  private:
+  // environment() / coolingHeating() with what one advanceCell already knows:
+  // the table rates at the cell's redshift (null: read the table) and the
+  // environment already built for (input, n, temperature_k).
+  [[nodiscard]] RateEnvironment environmentWithRates(const ThermochemistryCellInput& input,
+                                                     const NetworkState& n, double temperature_k,
+                                                     const UvBackgroundRates* uvb_at_redshift) const;
+  [[nodiscard]] CoolingHeatingTerms coolingHeatingInEnvironment(const ThermochemistryCellInput& input,
+                                                                const NetworkState& n, double temperature_k,
+                                                                RateEnvironment env) const;
+
   ThermochemistryConfig m_config;
   const NetworkManifest* m_manifest = nullptr;
   std::size_t m_species_count = 0;

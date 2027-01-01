@@ -407,6 +407,10 @@ void validateBlackHoleEngine(const SimulationConfig& config) {
   }
   if (bh.seed_model != BhSeedModelConfig::kNone) {
     require(bh.seed_cadence_steps >= 1U, "physics.bh_seed_cadence_steps must be >= 1");
+    require(bh.seed_core_particles >= 1U && bh.seed_core_particles <= 1024U,
+            "physics.bh_seed_core_particles must be in [1, 1024]");
+    require(bh.seed_core_retention > 0.0 && bh.seed_core_retention <= 1.0,
+            "physics.bh_seed_core_retention must be in (0, 1]");
   }
   require(p.bh_enable_seeding == (bh.seed_model != BhSeedModelConfig::kNone),
           "compatibility mapping: with the reference engine physics.bh_enable_seeding must agree with "

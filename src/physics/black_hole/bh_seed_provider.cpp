@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <optional>
@@ -25,6 +26,51 @@ std::uint64_t bhHaloSeedBirthKey(std::uint64_t halo_key, std::uint64_t step_inde
   return value == 0U ? 0x510e527fade682d1ULL : value;
 }
 
+std::vector<BhSeedCoreRecord> bhSeedCoreRecords(const core::SimulationState& state) {
+  const core::ModuleSidecarBlock* block = state.sidecars.find(k_bh_seed_cores_module);
+  if (block == nullptr) return {};
+  if (block->particle_indexed || block->schema_version != k_bh_seed_cores_schema ||
+      block->payload.size() % sizeof(std::uint64_t) != 0U) {
+    throw std::runtime_error("chui_bh_seed_cores_v1 block has an incompatible schema/layout");
+  }
+  std::vector<std::uint64_t> words(block->payload.size() / sizeof(std::uint64_t));
+  if (!words.empty()) std::memcpy(words.data(), block->payload.data(), block->payload.size());
+  std::vector<BhSeedCoreRecord> records;
+  for (std::size_t at = 0U; at < words.size();) {
+    if (words.size() - at < 3U || words[at + 2U] > words.size() - at - 3U) {
+      throw std::runtime_error("chui_bh_seed_cores_v1 block is truncated");
+    }
+    const auto first = words.begin() + static_cast<std::ptrdiff_t>(at + 3U);
+    records.push_back(BhSeedCoreRecord{words[at], words[at + 1U],
+                                       {first, first + static_cast<std::ptrdiff_t>(words[at + 2U])}});
+    at += 3U + static_cast<std::size_t>(words[at + 2U]);
+  }
+  return records;
+}
+
+core::ModuleSidecarBlock buildBhSeedCoreBlock(std::span<const BhSeedCoreRecord> records) {
+  std::vector<std::uint64_t> words;
+  for (const BhSeedCoreRecord& r : records) {
+    words.insert(words.end(), {r.halo_key, r.step_index, static_cast<std::uint64_t>(r.particle_ids.size())});
+    words.insert(words.end(), r.particle_ids.begin(), r.particle_ids.end());
+  }
+  core::ModuleSidecarBlock block;
+  block.module_name = k_bh_seed_cores_module;
+  block.schema_version = k_bh_seed_cores_schema;
+  block.particle_indexed = false;
+  block.payload.resize(words.size() * sizeof(std::uint64_t));
+  if (!words.empty()) std::memcpy(block.payload.data(), words.data(), block.payload.size());
+  return block;
+}
+
+std::uint64_t bhSeedCoreRequiredCount(std::size_t core_size, double retention) {
+  if (!(retention > 0.0) || !(retention <= 1.0)) {
+    throw std::invalid_argument("BH seed core retention must be in (0, 1]");
+  }
+  const double required = std::ceil(retention * static_cast<double>(core_size) * (1.0 - 1.0e-12));
+  return std::max<std::uint64_t>(1U, static_cast<std::uint64_t>(required));
+}
+
 void BhPrecommitLeaseRelease::operator()(ParticleIdPrecommit* registry) const noexcept {
   registry->finishPrecommit();
 }
@@ -33,7 +79,8 @@ PreparedHaloSeeding prepareHaloSeeding(core::SimulationState& state, std::span<c
                                        const BhSeedingParameters& par, std::uint64_t step_index,
                                        std::uint64_t interval_index, double event_time_code,
                                        ParticleIdPrecommit& registry, BhSupportExchange& exchange,
-                                       const core::HierarchicalTimeBinScheduler* scheduler) {
+                                       const core::HierarchicalTimeBinScheduler* scheduler,
+                                      std::span<const BhSeedCoreRecord> halo_cores) {
   // Configuration and epoch values are identical on every rank.
   if (!(par.seed_mass_code > 0.0) || !(par.halo_mass_threshold_code > 0.0)) {
     throw std::invalid_argument("applyHaloSeeding: seed mass and halo threshold must be > 0");
@@ -96,11 +143,34 @@ PreparedHaloSeeding prepareHaloSeeding(core::SimulationState& state, std::span<c
   const std::vector<std::uint64_t> ids = registry.precommit(state, keys);
   out.lease.reset(&registry);
 
+  // Every rank learns which halos seed, so every rank holds the same registry.
+  std::vector<std::uint8_t> accepted_bytes(keys.size() * sizeof(std::uint64_t));
+  for (std::size_t i = 0; i < unique.size(); ++i) {
+    std::memcpy(accepted_bytes.data() + i * sizeof(std::uint64_t), &unique[i].candidate->halo_key,
+                sizeof(std::uint64_t));
+  }
+  const std::vector<std::uint8_t> all_accepted = exchange.allgatherBytes(accepted_bytes);
+
   std::vector<std::uint64_t> new_ids;
   core::ParticleMigrationCommit commit;
   std::optional<BlackHoleEngineStore> staged_store;
   collectiveStage(exchange, "bh.seed.stage", [&] {
     if (ids.size() != unique.size()) throw std::runtime_error("applyHaloSeeding: ID precommit returned a wrong count");
+    std::vector<std::uint64_t> seeded_keys(all_accepted.size() / sizeof(std::uint64_t));
+    if (!seeded_keys.empty()) std::memcpy(seeded_keys.data(), all_accepted.data(), all_accepted.size());
+    std::sort(seeded_keys.begin(), seeded_keys.end());
+    std::vector<BhSeedCoreRecord> registry_records = bhSeedCoreRecords(state);
+    const std::size_t known = registry_records.size();
+    for (const std::uint64_t key : seeded_keys) {
+      const auto core = std::find_if(halo_cores.begin(), halo_cores.end(),
+                                     [key](const BhSeedCoreRecord& r) { return r.halo_key == key; });
+      if (core != halo_cores.end()) registry_records.push_back({key, step_index, core->particle_ids});
+    }
+    commit.world_rank = static_cast<int>(exchange.worldRank());
+    commit.preserve_gas_cell_state = true;
+    if (registry_records.size() != known) {
+      commit.replaced_module_blocks.push_back(buildBhSeedCoreBlock(registry_records));
+    }
     if (unique.empty()) return;
     if (state.particles.size() + unique.size() >=
         static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
@@ -111,8 +181,6 @@ PreparedHaloSeeding prepareHaloSeeding(core::SimulationState& state, std::span<c
     if (composition) layout = CompositionLayout::fromDescriptor(state.gas_composition.descriptor());
     BlackHoleEngineStore& store = staged_store.emplace(state);
     out.gas.emplace(TransactionFloors{par.mass_floor_code, 0.0});
-    commit.world_rank = static_cast<int>(exchange.worldRank());
-    commit.preserve_gas_cell_state = true;
     commit.inbound_records.reserve(unique.size());
     for (std::size_t i = 0; i < unique.size(); ++i) {
       const std::uint32_t row = unique[i].donor_row;
@@ -224,8 +292,10 @@ PreparedHaloSeeding prepareHaloSeeding(core::SimulationState& state, std::span<c
   }
   collectiveStage(exchange, "bh.seed.publish_prepare", [&] {
     if (growth_failure) std::rethrow_exception(growth_failure);
-    if (unique.empty()) return;
+    if (unique.empty() && commit.replaced_module_blocks.empty()) return;
+    out.new_particles = unique.size();
     out.particles.emplace(state.prepareParticleMigration(commit));
+    if (unique.empty()) return;
     if (scheduler != nullptr) {
       if (scheduler->currentTick() == std::numeric_limits<std::uint64_t>::max()) {
         throw std::overflow_error("applyHaloSeeding: newborn activation tick overflows uint64");
@@ -242,8 +312,10 @@ void publishHaloSeeding(core::SimulationState& state, PreparedHaloSeeding& prepa
   if (prepared.particles.has_value()) {
     state.publishParticleMigration(std::move(*prepared.particles));
     // Sized and authorized in prepare(): the commit does not allocate.
-    prepared.report.touched_gas_rows = prepared.gas->commit(state);
-    state.notifyParticleMassMutation();
+    if (prepared.new_particles > 0U) {
+      prepared.report.touched_gas_rows = prepared.gas->commit(state);
+      state.notifyParticleMassMutation();
+    }
     if (scheduler != nullptr && prepared.scheduler.has_value()) scheduler->publishStaged(std::move(*prepared.scheduler));
     prepared.particles.reset();
   }

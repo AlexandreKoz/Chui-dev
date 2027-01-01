@@ -97,7 +97,7 @@ The design is `a12_design.md`, with the shared rules in `clock_contract.md`, bot
   the owner started it later the same day ("happy i am go"), accepting the six choices in `orders/c14.md`.
 - RUN 0 and RUN 1 refine by cell mass only, with refinement at density and pressure jumps switched off (owner,
   31 December). The limits the owner was told: shocks, and RUN 1's jets, are refined only where enough mass collects,
-  and late collapse has not been tested. The RUN 1 deck still has the jump rule on. Refinement stays non-local until
+  and late collapse has not been tested. Both decks now have the jump rule off. Refinement stays non-local until
   `A33`.
 - `A33` uses root blocks of 16 cells a side with MHD and 8 otherwise (owner, 31 December).
 - `A32` may reuse the solver's derivatives (`orders/a32.md`). The differences measured afterwards in PR 337 are larger

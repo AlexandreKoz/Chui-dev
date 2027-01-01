@@ -155,6 +155,10 @@ class LeafGeometry {
 // owners of one path interval, relative tolerance 1e-12 of the ray length).
 [[nodiscard]] std::vector<RaySegment> mergeRankSegments(std::vector<std::vector<RaySegment>> per_rank);
 
+// The same order and overlap check on one list, in place: no allocation, so a
+// caller's admitted segment list is the only one.
+void orderRaySegments(std::vector<RaySegment>& segments);
+
 // Throws unless the merged segments of one ray cover [0, length] without a gap
 // (relative tolerance 1e-12 of the length): a missing owner is never skipped.
 void requireContiguousSegments(std::span<const RaySegment> merged, double length);

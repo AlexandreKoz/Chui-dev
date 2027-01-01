@@ -1934,6 +1934,8 @@ struct ConfigKeySpec {
       {"physics.bh_merger_radius_softening_factor", "2.0"},
       {"physics.bh_seed_model", "none"},
       {"physics.bh_seed_cadence_steps", "1"},
+      {"physics.bh_seed_core_particles", "32"},
+      {"physics.bh_seed_core_retention", "0.5"},
       {"physics.bh_spin_model", "none"},
       {"physics.bh_accretion_state_model", "none"},
       {"physics.bh_allow_unqualified_p1_models", "false"},
@@ -4295,6 +4297,8 @@ using internal::roundTripDoubleToString;
     stream << "bh_merger_radius_softening_factor = " << frozen.config.physics.bh_engine.merger_radius_softening_factor << '\n';
     stream << "bh_seed_model = " << bhSeedModelConfigToString(frozen.config.physics.bh_engine.seed_model) << '\n';
     stream << "bh_seed_cadence_steps = " << frozen.config.physics.bh_engine.seed_cadence_steps << '\n';
+    stream << "bh_seed_core_particles = " << frozen.config.physics.bh_engine.seed_core_particles << '\n';
+    stream << "bh_seed_core_retention = " << frozen.config.physics.bh_engine.seed_core_retention << '\n';
     stream << "bh_spin_model = " << bhSpinModelConfigToString(frozen.config.physics.bh_engine.spin_model) << '\n';
     stream << "bh_accretion_state_model = " << bhAccretionStateModelConfigToString(frozen.config.physics.bh_engine.accretion_state_model) << '\n';
     // Pass 03: P1 keys are emitted only when a P1 model is selected (existing
@@ -5962,6 +5966,8 @@ using internal::roundTripDoubleToString;
   frozen.config.physics.bh_engine.merger_radius_softening_factor = parseFloating(requireString(entries, consumed, "physics.bh_merger_radius_softening_factor", defaultFor("physics.bh_merger_radius_softening_factor")), "physics.bh_merger_radius_softening_factor");
   frozen.config.physics.bh_engine.seed_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.bh_seed_model", defaultFor("physics.bh_seed_model")), "physics.bh_seed_model", internal::k_bh_seed_model_config_names);
   frozen.config.physics.bh_engine.seed_cadence_steps = parseNumber<std::uint32_t>(requireString(entries, consumed, "physics.bh_seed_cadence_steps", defaultFor("physics.bh_seed_cadence_steps")), "physics.bh_seed_cadence_steps");
+  frozen.config.physics.bh_engine.seed_core_particles = parseNumber<std::uint32_t>(requireString(entries, consumed, "physics.bh_seed_core_particles", defaultFor("physics.bh_seed_core_particles")), "physics.bh_seed_core_particles");
+  frozen.config.physics.bh_engine.seed_core_retention = parseFloating(requireString(entries, consumed, "physics.bh_seed_core_retention", defaultFor("physics.bh_seed_core_retention")), "physics.bh_seed_core_retention");
   frozen.config.physics.bh_engine.spin_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.bh_spin_model", defaultFor("physics.bh_spin_model")), "physics.bh_spin_model", internal::k_bh_spin_model_config_names);
   frozen.config.physics.bh_engine.accretion_state_model = internal::parseRtBhAgnChoice(requireString(entries, consumed, "physics.bh_accretion_state_model", defaultFor("physics.bh_accretion_state_model")), "physics.bh_accretion_state_model", internal::k_bh_accretion_state_model_config_names);
   frozen.config.physics.bh_engine.allow_unqualified_p1_models = parseBool(requireString(entries, consumed, "physics.bh_allow_unqualified_p1_models", defaultFor("physics.bh_allow_unqualified_p1_models")), "physics.bh_allow_unqualified_p1_models");
