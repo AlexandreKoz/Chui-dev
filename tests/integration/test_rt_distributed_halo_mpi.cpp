@@ -1275,13 +1275,18 @@ void testWorkflowRestart(int rank, int size) {
 // which alone are refined. A momentum jet tags the fine cells in its cones, and
 // a uniform flow along +x then carries that material across the rank faces and
 // through the coarse/fine interface. The one-rank run writes the reference.
-void testAgnJetTracerMixing(int rank, int size) {
+// With `square` the four patches form a 2x2 block in (y, z), two refined below
+// two coarse. y and z lead the Morton key, so on 4 ranks each rank owns one
+// patch and on 2 ranks a z half, and the jet gas crosses every rank face.
+// (In the row along x, startup placement leaves nearly every patch on rank 0.)
+void testAgnJetTracerMixing(int rank, int size, bool square) {
   constexpr double L = 0.001;
   const std::string text =
       "schema_version = 1\n\n[units]\nlength_unit = kpc\nmass_unit = msun\nvelocity_unit = km_s\n"
       "coordinate_frame = physical\n\n[mode]\nmode = isolated_galaxy\nic_file = generated\n"
       "zoom_high_res_region = false\nhydro_boundary = open\ngravity_boundary = isolated_monopole\n\n"
-      "[cosmology]\nbox_size_x = 0.004\nbox_size_y = 0.001\nbox_size_z = 0.001\n\n"
+      "[cosmology]\nbox_size_x = " + std::string(square ? "0.001" : "0.004") +
+      "\nbox_size_y = " + std::string(square ? "0.002" : "0.001") + "\nbox_size_z = " + std::string(square ? "0.002" : "0.001") + "\n\n"
       "[numerics]\ntime_begin_code = 0.0\ntime_end_code = 0.000000006\nmax_global_steps = 5\n"
       "hierarchical_max_rung = 0\ntreepm_pm_grid = 4\ntreepm_enable_window_deconvolution = false\n"
       "treepm_update_cadence_steps = 1\ntreepm_allow_diagnostic_naive_dft = true\n"
@@ -1319,15 +1324,21 @@ void testAgnJetTracerMixing(int rank, int size) {
     state.patches.first_cell[root] = 8U * root;
     state.patches.cell_count[root] = 8U;
     state.patches.owning_rank[root] = owner;
-    state.patches.origin_x_comoving[root] = root * L;
+    // Patch position in units of L.
+    const std::uint32_t px = square ? 0U : root;
+    const std::uint32_t py = square ? root % 2U : 0U;
+    const std::uint32_t pz = square ? root / 2U : 0U;
+    state.patches.origin_x_comoving[root] = px * L;
+    state.patches.origin_y_comoving[root] = py * L;
+    state.patches.origin_z_comoving[root] = pz * L;
     state.patches.extent_x_comoving[root] = state.patches.extent_y_comoving[root] =
         state.patches.extent_z_comoving[root] = L;
     state.patches.cell_dim_x[root] = state.patches.cell_dim_y[root] = state.patches.cell_dim_z[root] = 2U;
     for (std::uint32_t local = 0; local < 8U; ++local) {
       const std::uint32_t c = 8U * root + local;
-      const double x = (root + 0.25 + 0.5 * (local % 2U)) * L;
-      const double y = (0.25 + 0.5 * ((local / 2U) % 2U)) * L;
-      const double z = (0.25 + 0.5 * (local / 4U)) * L;
+      const double x = (px + 0.25 + 0.5 * (local % 2U)) * L;
+      const double y = (py + 0.25 + 0.5 * ((local / 2U) % 2U)) * L;
+      const double z = (pz + 0.25 + 0.5 * (local / 4U)) * L;
       state.particles.position_x_comoving[c] = state.cells.center_x_comoving[c] = x;
       state.particles.position_y_comoving[c] = state.cells.center_y_comoving[c] = y;
       state.particles.position_z_comoving[c] = state.cells.center_z_comoving[c] = z;
@@ -1343,14 +1354,20 @@ void testAgnJetTracerMixing(int rank, int size) {
       state.gas_cells.temperature_code[c] = 100.0;
       state.gas_cells.sound_speed_code[c] = 1.0e-3;
       // About a fiftieth of a fine cell per step.
-      state.gas_cells.velocity_x_peculiar[c] = 5.0e3;
+      if (square) {
+        state.gas_cells.velocity_y_peculiar[c] = 0.0;
+        state.gas_cells.velocity_z_peculiar[c] = 3.5e3;
+      } else {
+        state.gas_cells.velocity_x_peculiar[c] = 5.0e3;
+      }
       identities.push_back({.gas_cell_id = 9301U + c, .parent_particle_id = 9201U + c,
                             .owning_patch_id = 9101U + root, .local_cell_row = c});
     }
   }
-  state.particles.position_x_comoving[k_cells] = 1.97 * L;
-  state.particles.position_y_comoving[k_cells] = 0.48 * L;
-  state.particles.position_z_comoving[k_cells] = 0.47 * L;
+  state.particles.position_x_comoving[k_cells] = (square ? 0.47 : 1.97) * L;
+  state.particles.position_y_comoving[k_cells] = (square ? 0.97 : 0.48) * L;
+  // Low enough that the kernel does not refine the two upper patches.
+  state.particles.position_z_comoving[k_cells] = (square ? 0.12 : 0.47) * L;
   state.particles.mass_code[k_cells] = 1.0e10;
   state.particle_sidecar.species_tag[k_cells] = static_cast<std::uint32_t>(core::ParticleSpecies::kBlackHole);
   for (std::uint32_t i = 0; i <= k_cells; ++i) {
@@ -1371,15 +1388,20 @@ void testAgnJetTracerMixing(int rank, int size) {
     cosmosim::physics::BlackHoleEngineRecord record{};
     record.horizon_mass_code = 1.0e10;
     record.pending_thermal_energy_code = 1.0e8;
-    record.pending_jet_energy_code = 1.0e12;
-    record.disk_angular_momentum_code = {0.0, 0.0, 1.0};
+    // Smaller in the square: a cell's kinetic energy millions of times the
+    // energy a later jet releases fails the AGN closure check by roundoff.
+    record.pending_jet_energy_code = square ? 1.0e9 : 1.0e12;
+    // In the square the jet points along y, through the face between the two
+    // lower patches, so the black hole can sit low in z.
+    record.disk_angular_momentum_code = {0.0, square ? 1.0 : 0.0, square ? 0.0 : 1.0};
     store.put(bh_id, record);
     state.sidecars.upsert(store.buildBlock(state));
   }
 
   const auto frozen = core::loadFrozenConfigFromString(text, "agn_jet_mixing");
   cosmosim::workflows::ReferenceWorkflowRunner runner(frozen);
-  const std::string root = "integration_outputs/agn_jet_mixing_np" + std::to_string(size);
+  const std::string name = square ? "agn_jet_faces" : "agn_jet_mixing";
+  const std::string root = "integration_outputs/" + name + "_np" + std::to_string(size);
   if (rank == 0) std::filesystem::remove_all(root);
   MPI_Barrier(MPI_COMM_WORLD);
   cosmosim::workflows::ReferenceWorkflowOptions options{
@@ -1387,8 +1409,10 @@ void testAgnJetTracerMixing(int rank, int size) {
   const auto direct = runner.run(root + "/direct", options);
 
   // Slots an eighth of a root patch wide: every cell centre has its own.
-  constexpr std::size_t k_nx = 32U, k_ny = 8U, k_slots = k_nx * k_ny * k_ny;
+  const std::size_t k_nx = square ? 8U : 32U, k_ny = square ? 16U : 8U, k_nz = k_ny;
+  const std::size_t k_slots = k_nx * k_ny * k_nz;
   std::vector<double> values(3U * k_slots, 0.0);  // jet mass, gas mass, cell count
+  std::vector<int> owner(k_slots, -1);
   {
     auto restored = cosmosim::io::readRestartCheckpointHdf5(direct.restart_path);
     const auto layout = cosmosim::physics::CompositionLayout::make(
@@ -1396,6 +1420,7 @@ void testAgnJetTracerMixing(int rank, int size) {
     require(cosmosim::physics::restoreGasCompositionFromModuleSidecar(restored.state, layout),
             "checkpoint carries the gas composition", rank);
     const std::uint32_t lane = layout.descriptor().jet_tracer_lane;
+    if (square) require(restored.state.cells.size() > 0U, "every rank holds gas", rank);
     for (std::size_t row = 0; row < restored.state.cells.size(); ++row) {
       const auto slot = [&](double x) { return static_cast<std::size_t>(x / (0.125 * L)); };
       const std::size_t i = slot(restored.state.cells.center_x_comoving[row]) +
@@ -1405,9 +1430,12 @@ void testAgnJetTracerMixing(int rank, int size) {
       values[i] += restored.state.gas_composition.value(lane, row);
       values[k_slots + i] += restored.state.cells.mass_code[row];
       values[2U * k_slots + i] += 1.0;
+      owner[i] = rank;
     }
   }
   MPI_Allreduce(MPI_IN_PLACE, values.data(), static_cast<int>(values.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+  MPI_Allreduce(MPI_IN_PLACE, owner.data(), static_cast<int>(owner.size()), MPI_INT, MPI_MAX, MPI_COMM_WORLD);
 
   std::size_t cells = 0U, coarse = 0U, diluted = 0U;
   double coarse_jet = 0.0;
@@ -1418,11 +1446,47 @@ void testAgnJetTracerMixing(int rank, int size) {
     const double x = values[i] / values[k_slots + i];
     require(x >= 0.0 && x <= 1.0 + 1.0e-10, "jet fraction stays in [0, 1]", rank);
     if (x > 0.01 && x < 0.99) ++diluted;
-    const std::size_t ix = i % k_nx;
-    if (ix < 8U || ix >= 24U) {
+    const std::size_t ix = i % k_nx, iz = i / (k_nx * k_ny);
+    // Coarse: the outer patches of the row, the upper patches of the square.
+    if (square ? iz >= 8U : (ix < 8U || ix >= 24U)) {
       ++coarse;
       coarse_jet += values[i];
     }
+  }
+  if (square) {
+    // Rank faces with jet material on both sides. Centres are in eighths of a
+    // patch; a fine cell sits on an odd slot and is 1 either side of it, a
+    // coarse cell on an even slot and is 2.
+    std::vector<std::pair<int, int>> pairs;
+    std::size_t faces = 0U;
+    const auto at = [&](std::size_t i) {
+      return std::array<int, 3>{static_cast<int>(i % k_nx), static_cast<int>((i / k_nx) % k_ny),
+                                static_cast<int>(i / (k_nx * k_ny))};
+    };
+    for (std::size_t i = 0; i < k_slots; ++i) {
+      for (std::size_t j = i + 1U; j < k_slots; ++j) {
+        if (owner[i] < 0 || owner[j] < 0 || owner[i] == owner[j] || values[i] <= 0.0 || values[j] <= 0.0) continue;
+        const auto a = at(i), b = at(j);
+        const int ha = a[0] % 2 == 1 ? 1 : 2, hb = b[0] % 2 == 1 ? 1 : 2;
+        int touching = 0, overlapping = 0;
+        for (std::size_t axis = 0; axis < 3U; ++axis) {
+          const int gap = std::abs(a[axis] - b[axis]);
+          if (gap == ha + hb) ++touching;
+          if (gap < std::max(ha, hb)) ++overlapping;
+        }
+        if (touching != 1 || overlapping != 2) continue;
+        ++faces;
+        const std::pair<int, int> pair{std::min(owner[i], owner[j]), std::max(owner[i], owner[j])};
+        if (std::find(pairs.begin(), pairs.end(), pair) == pairs.end()) pairs.push_back(pair);
+      }
+    }
+    if (rank == 0) {
+      std::cout << "jet faces np=" << size << ": rank pairs=" << pairs.size() << " cell faces=" << faces << std::endl;
+    }
+    // 2x2 patches: one pair of ranks on 2 ranks, four neighbouring pairs on 4.
+    const std::size_t expected = size == 1 ? 0U : (size == 2 ? 1U : 4U);
+    require(pairs.size() == expected, "jet gas on both sides of every rank face", rank);
+    require(size == 1 || faces >= 4U * expected, "several cell faces per rank face", rank);
   }
   if (rank == 0) {
     std::cout << "jet mixing np=" << size << ": cells=" << cells << " coarse=" << coarse << " diluted=" << diluted
@@ -1432,7 +1496,7 @@ void testAgnJetTracerMixing(int rank, int size) {
   require(diluted > 0U, "advection diluted the tracer", rank);
   require(coarse_jet > 0.0, "the tracer crossed the coarse/fine interface", rank);
 
-  const std::string reference = "integration_outputs/agn_jet_mixing_reference.txt";
+  const std::string reference = "integration_outputs/" + name + "_reference.txt";
   if (size == 1) {
     std::ofstream out(reference);
     out.precision(17);
@@ -1480,8 +1544,8 @@ int main(int argc, char** argv) {
     const int rank = mpi.worldRank();
     const int size = std::max(1, mpi.worldSize());
     const std::string_view mode = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
-    if (mode == "agn_jet_mixing") {
-      testAgnJetTracerMixing(rank, size);
+    if (mode == "agn_jet_mixing" || mode == "agn_jet_faces") {
+      testAgnJetTracerMixing(rank, size, mode == "agn_jet_faces");
 #if COSMOSIM_ENABLE_MPI
       MPI_Finalize();
 #endif
