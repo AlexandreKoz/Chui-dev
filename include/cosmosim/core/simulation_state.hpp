@@ -1442,6 +1442,10 @@ class SimulationState {
   [[nodiscard]] std::uint8_t particleTimeBin(std::size_t particle_index) const;
   void updateAllParticleDriftEpoch(double time_code, double scale_factor);
   void refreshGasCellIdentityFromParticleOrder();
+  // Puts the particle-bound gas cells in the order new_to_old_cell, moving the
+  // parent gas particles with them so both stay in the same order. Refused for
+  // a state whose cells are not particle bound or that carries a composition.
+  void reorderParticleBoundGasCells(std::span<const std::uint32_t> new_to_old_cell);
   [[nodiscard]] bool gasCellIdentityMatchesParticleOrder() const;
   // Legacy/bootstrap imports only: these construct the authoritative map from
   // old particle-bound or sidecar representations. Normal production mutation

@@ -1484,6 +1484,13 @@ if(COSMOSIM_ENABLE_TESTS)
                 $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS})
       set_tests_properties(integration_mhd_level_stepper_mpi_${cosmosim_mhd_mpi_ranks}_rank
         PROPERTIES LABELS "mhd;mpi;integration")
+      # B15: the thin slabs of a 16^3 box stay within MP02 on every rank count.
+      add_test(
+        NAME integration_mhd_level_stepper_thin_slabs_mpi_${cosmosim_mhd_mpi_ranks}_rank
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${cosmosim_mhd_mpi_ranks} ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:test_integration_mhd_level_stepper_mpi> ${MPIEXEC_POSTFLAGS} thin-slabs)
+      set_tests_properties(integration_mhd_level_stepper_thin_slabs_mpi_${cosmosim_mhd_mpi_ranks}_rank
+        PROPERTIES LABELS "mhd;mpi;integration")
       foreach(cosmosim_mhd_dual_case IN ITEMS ideal nonideal)
         add_test(
           NAME integration_mhd_level_stepper_dual_${cosmosim_mhd_dual_case}_mpi_${cosmosim_mhd_mpi_ranks}_rank
@@ -2213,6 +2220,8 @@ if(COSMOSIM_ENABLE_TESTS)
     if(COSMOSIM_ENABLE_HDF5)
       include(tests/support/lifecycle_test.cmake)
       chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
+      chui_add_lifecycle_test(lifecycle_amr_gas_blocks tests/integration/test_lifecycle_amr_gas.cpp)
+      target_compile_definitions(test_integration_lifecycle_amr_gas_blocks PRIVATE CHUI_LIFECYCLE_BLOCKS)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
       add_test(NAME integration_lifecycle_observables_maps_ranks
         COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
@@ -3072,6 +3081,12 @@ target_link_libraries(test_integration_snapshot_readback_memory_admission PRIVAT
 target_compile_options(test_integration_snapshot_readback_memory_admission PRIVATE -UNDEBUG)
 add_test(NAME integration_snapshot_readback_memory_admission COMMAND test_integration_snapshot_readback_memory_admission)
 set_tests_properties(integration_snapshot_readback_memory_admission PROPERTIES TIMEOUT 300 LABELS "integration;memory")
+
+    add_executable(test_integration_memory_safety_reserve tests/integration/test_memory_safety_reserve.cpp)
+target_link_libraries(test_integration_memory_safety_reserve PRIVATE cosmosim_all)
+target_compile_options(test_integration_memory_safety_reserve PRIVATE -UNDEBUG)
+add_test(NAME integration_memory_safety_reserve COMMAND test_integration_memory_safety_reserve)
+set_tests_properties(integration_memory_safety_reserve PROPERTIES TIMEOUT 300 LABELS "integration;memory")
 
     add_executable(test_integration_isolated_pm_memory_estimate tests/integration/test_isolated_pm_memory_estimate.cpp)
 target_link_libraries(test_integration_isolated_pm_memory_estimate PRIVATE cosmosim_all)

@@ -17,8 +17,10 @@
 namespace cosmosim::mhd::internal {
 
 // Tile extents per axis lie in [target, 2 target) (or the patch extent when it
-// is smaller), so no tile is thinner than the ghost depth.
-inline constexpr std::size_t k_min_tile_cells = 4U;
+// is smaller). The smallest target is thinner than the ghost depth: a tile's
+// ghosts come from the patch coordinate map and the halo plan, both of which
+// reach past a neighbouring tile and past a physical side (B15).
+inline constexpr std::size_t k_min_tile_cells = 2U;
 inline constexpr std::size_t k_max_tile_cells = 32U;
 // Largest local index range of one tile axis including 3 ghosts per side.
 inline constexpr std::size_t k_max_tile_extent = 2U * k_max_tile_cells + 6U;

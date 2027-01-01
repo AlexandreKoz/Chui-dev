@@ -5832,9 +5832,59 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     }
 
     amr::ProductionAmrRegridPlan plan;
+    // Fixed root blocks (A33): the refined set must not depend on the rank
+    // count, so the optional budget is one budget over all ranks and 2:1
+    // balance is completed by refining coarser neighbours, on any rank, until
+    // no mandatory request is blocked.
+    const bool fixed_blocks = m_config.numerics.amr_root_block_cells > 0;
+    std::vector<std::uint64_t> balance_ids;
+    std::size_t global_budget = 0U;
+    if (fixed_blocks) {
+      std::uint64_t budget = policy.max_operations;
+      // Ranks can differ in memory headroom; every rank takes the smallest.
+      budget = ~m_mpi_context.allreduceMaxUint64(~budget);
+      global_budget = static_cast<std::size_t>(budget);
+      policy.max_operations = std::numeric_limits<std::size_t>::max();
+    }
+    const auto gatherIds = [&](const std::vector<std::uint64_t>& local) {
+      const std::vector<std::uint8_t> bytes = m_mpi_context.allgatherBytesBounded(
+          std::span<const std::uint8_t>(
+              reinterpret_cast<const std::uint8_t*>(local.data()), local.size() * sizeof(std::uint64_t)));
+      std::vector<std::uint64_t> ids(bytes.size() / sizeof(std::uint64_t));
+      if (!ids.empty()) std::memcpy(ids.data(), bytes.data(), bytes.size());
+      std::sort(ids.begin(), ids.end());
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+      return ids;
+    };
+    while (fixed_blocks) {
+      failure = nullptr;
+      try {
+        policy.balance_refine_patch_ids = balance_ids;
+        plan = amr::planProductionAmrRegrid(context.state, remote_neighbors, policy);
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      m_mpi_context.rethrowCollectivePreparationFailure(failure, "fixed-block AMR regrid closure");
+      const std::vector<std::uint64_t> candidates = gatherIds(plan.optional_candidate_ids);
+      const std::uint64_t limit = candidates.size() <= global_budget
+          ? std::numeric_limits<std::uint64_t>::max()
+          : (global_budget == 0U ? 0U : candidates[global_budget - 1U]);
+      const std::vector<std::uint64_t> blockers = gatherIds(plan.balance_blockers);
+      std::vector<std::uint64_t> grown = balance_ids;
+      grown.insert(grown.end(), blockers.begin(), blockers.end());
+      std::sort(grown.begin(), grown.end());
+      grown.erase(std::unique(grown.begin(), grown.end()), grown.end());
+      if (grown.size() == balance_ids.size() && limit == policy.optional_patch_id_limit) {
+        break;
+      }
+      balance_ids = std::move(grown);
+      policy.optional_patch_id_limit = limit;
+    }
     failure = nullptr;
     try {
-      plan = amr::planProductionAmrRegrid(context.state, remote_neighbors, policy);
+      if (!fixed_blocks) {
+        plan = amr::planProductionAmrRegrid(context.state, remote_neighbors, policy);
+      }
       if (plan.mandatory_truncated_by_budget != 0U) {
         throw std::logic_error(
             "automatic AMR planner truncated a mandatory refinement request; hard criteria must bypass the optional budget");

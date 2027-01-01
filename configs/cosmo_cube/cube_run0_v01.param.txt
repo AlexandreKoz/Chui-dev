@@ -52,7 +52,10 @@ amr_regrid_max_operations = 64
 # collapse are not to be trusted where the Jeans length spans fewer than 4 cells.
 amr_refine_jeans_cells = 0.0
 amr_refine_cell_mass_code = 6.08001764e8
-amr_refine_jump_threshold = 0.5
+# Jump indicator off (31 December, coordinator's reading of the owner's yes, open to correction): it refined
+# the whole box at step 4. This only delays that. With one
+# root patch per rank, any flagged cell still refines its whole patch until order A33 splits the grid into blocks.
+amr_refine_jump_threshold = 0.0
 amr_derefine_hysteresis = 0.5
 global_step_max_retries = 2
 a_begin = 0.04
