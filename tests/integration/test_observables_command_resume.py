@@ -147,13 +147,14 @@ def main() -> int:
 
         pairs = list(zip(sorted(straight.rglob("restart_002*.hdf5")), sorted(resumed.rglob("restart_002*.hdf5"))))
         require(len(pairs) == ranks, f"step-2 checkpoints: {pairs}")
+        levels = []  # over all ranks: a rank may own no patch
         for straight_path, resumed_path in pairs:
             a, b = datasets(straight_path), datasets(resumed_path)
             require(a.keys() == b.keys(), f"{resumed_path.name}: datasets differ")
-            levels = a["state/patches/level"]
-            require(len(levels) > 0 and levels.min() >= 1, f"the run did not refine: {levels}")
+            levels.extend(a["state/patches/level"].tolist())
             differ = [name for name in a if name != "provenance_record" and a[name].tobytes() != b[name].tobytes()]
             require(not differ, f"{resumed_path.name}: {differ}")
+        require(bool(levels) and min(levels) >= 1, f"the run did not refine: {levels}")
         print(f"command resume reproduces the maps of an AMR run on {ranks} rank(s)")
     return 0
 
