@@ -410,7 +410,8 @@ How the work done by gravity reaches the gas internal energy.
   follows the kick convention and has no separate energy test.
 - Known limit on cold cosmological gas: on a 16^3 version of the cosmological cube at z = 24 with
   `hydro_dual_energy_eta = 0.01`, the run stops at the first step because the correction exceeds the thermal energy of
-  a cold cell. The same deck runs with `hydro_dual_energy_eta = 0.1`. Which value is right is an open choice.
+  a cold cell. The same deck runs with `hydro_dual_energy_eta = 0.1`, but there the switch skips almost every
+  cell (about 15 of 4096 are corrected per step from z = 24 to 19), so the correction is nearly off at early times. Which value is right is an open choice.
 - The key is written to the normalized config only when it is `mass_flux`.
 
 ## Migration notes (axis-aware TreePM geometry)
@@ -475,6 +476,7 @@ Stellar evolution + AGN:
 - `enable_black_hole_agn`
 - `bh_seed_halo_mass_threshold_code`, `bh_seed_mass_code`, `bh_seed_max_per_cell`
 - `bh_seed_model` (`none`, `halo_fof_serial` for one rank, or `halo_fof` for any rank count; seeding requires `bh_enable_seeding = true` (default `false`), `bh_engine_model = reference_v1` and `bh_seed_cadence_steps >= 1`)
+- `bh_seed_core_particles` (default `32`, range 1 to 1024) and `bh_seed_core_retention` (default `0.5`, in (0, 1]). A seeded halo is remembered by this many dark matter particles nearest the seeding site; a later halo holding at least this fraction of them is not seeded again. Both defaults are provisional reference values, not calibrated ones. Reference engine only.
 - `bh_alpha_bondi`, `bh_use_eddington_cap`, `bh_epsilon_r`, `bh_epsilon_f`
 - `bh_feedback_coupling_efficiency`, `bh_duty_cycle_active_edd_ratio_threshold`
 - `bh_proton_mass_si`, `bh_thomson_cross_section_si`, `bh_newton_g_si`, `bh_speed_of_light_si`

@@ -163,13 +163,13 @@ class RtBhAgnSourceBridge {
   [[nodiscard]] std::uint64_t radiationPeakEstimateBytes(const core::SimulationState& state) const;
 
  private:
-  [[nodiscard]] std::vector<physics::BhHaloSeedCandidate> serialHaloCandidates(const core::SimulationState& state,
-                                                                               const RtBhAgnEpochInputs& in) const;
-  // Collective friends-of-friends over the owned particles of every rank
-  // (physics.bh_seed_model=halo_fof). Each candidate is returned on the rank
-  // that owns its donor cell.
-  [[nodiscard]] std::vector<physics::BhHaloSeedCandidate> distributedHaloCandidates(
-      const core::SimulationState& state, const RtBhAgnEpochInputs& in, physics::BhSupportExchange& exchange) const;
+  // Collective friends-of-friends on the dark matter of every rank, with gas
+  // cells, stars and black holes joined to their nearest dark matter particle.
+  // Each candidate is returned on the rank that owns its donor cell;
+  // halo_cores (same on every rank) holds the core of each one that may seed.
+  [[nodiscard]] std::vector<physics::BhHaloSeedCandidate> haloSeedCandidates(
+      const core::SimulationState& state, const RtBhAgnEpochInputs& in, physics::BhSupportExchange& exchange,
+      std::vector<physics::BhSeedCoreRecord>& halo_cores) const;
   core::SimulationConfig m_config;
   core::UnitSystem m_units;
   const parallel::MpiContext& m_mpi;

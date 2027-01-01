@@ -104,6 +104,20 @@ void testBlackHoleRankAdmission() {
   no_cadence.replace(no_cadence.find("seed_cadence_steps = 4"), std::string("seed_cadence_steps = 4").size(),
                      "seed_cadence_steps = 0");
   CHUI_REQUIRE(rejects(no_cadence, "bh_seed_cadence_steps"));
+  // Order A31: the seeded-halo core settings have defaults, survive the
+  // normalized dump and are range checked.
+  CHUI_REQUIRE(frozen.config.physics.bh_engine.seed_core_particles == 32U);
+  CHUI_REQUIRE(frozen.config.physics.bh_engine.seed_core_retention == 0.5);
+  const std::string seeded = seeding + "physics.bh_seed_model = halo_fof\n";
+  const auto custom = loadFrozenConfigFromString(
+      seeded + "physics.bh_seed_core_particles = 12\nphysics.bh_seed_core_retention = 0.25\n" + ranks, "a31_core");
+  CHUI_REQUIRE(custom.config.physics.bh_engine.seed_core_particles == 12U);
+  CHUI_REQUIRE(custom.config.physics.bh_engine.seed_core_retention == 0.25);
+  CHUI_REQUIRE(loadFrozenConfigFromString(custom.normalized_text, "a31_reload").normalized_text ==
+               custom.normalized_text);
+  CHUI_REQUIRE(rejects(seeded + "physics.bh_seed_core_particles = 0\n", "bh_seed_core_particles"));
+  CHUI_REQUIRE(rejects(seeded + "physics.bh_seed_core_retention = 0\n", "bh_seed_core_retention"));
+  CHUI_REQUIRE(rejects(seeded + "physics.bh_seed_core_retention = 1.5\n", "bh_seed_core_retention"));
 }
 
 void testRadiationAdmission() {
