@@ -93,6 +93,7 @@ placement.
 | Black hole seeding takes 76 to 86 s per event at 224^3 on 4 ranks (author's figure); RUN 1 needs a faster search or a decided cadence | #340 review | A31 |
 | The `rt_distributed_halo` AGN resume case aborts if run by hand on one rank: one rank writes a single file and the test looks for a set marker (registered on 2 and 4 ranks only) | #340 review | No order |
 | Late collapse, shocks and AGN jets are untested with mass-only refinement | #344 | A33 |
+| On 4 ranks, one-cell root patches with refinement stop mid-run with "directed AMR fine-to-coarse boundary depth exceeds source patch dimension" (a deliberate check with a terse message; 1 and 2 ranks run). RUN 0 and RUN 1 use blocks of 8 or 16 cells | C14, at `f7851bca` | No order |
 | `c6` restart: a 4-rank resumed run sometimes differs from the direct run (black hole seeding and mergers), also without #330; differences are round-off sized (up to 3e-14, 3 of 40 runs under load); cause not found | #330, #345 reviews | A34 |
 | 16^3 MHD derefinement is refused on 2 and 4 ranks by the MP02 memory limit (the tests run on 24^3 leaves) (refusal) | #279 review | No order (B9 is merged) |
 | `diffuseRkl2` refuses negative energy on entry, so round-off from advection or streaming would stop a run | #278 review, #285 | D3 |
