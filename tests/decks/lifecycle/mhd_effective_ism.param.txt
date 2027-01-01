@@ -30,7 +30,9 @@ hydro_boundary = reflective
 gravity_boundary = isolated_monopole
 
 [cosmology]
-box_size = 1.0 kpc
+box_size_x = 2.0 kpc
+box_size_y = 1.0 kpc
+box_size_z = 1.0 kpc
 
 [numerics]
 time_begin_code = 0.0
@@ -38,7 +40,9 @@ time_end_code = 0.01
 max_global_steps = 4
 hierarchical_max_rung = 0
 global_step_max_retries = 1
-treepm_pm_grid = 16
+treepm_pm_grid_nx = 32
+treepm_pm_grid_ny = 16
+treepm_pm_grid_nz = 16
 # A short tree cutoff keeps the run short; force accuracy is not what this tests.
 treepm_asmth_cells = 0.5
 treepm_rcut_cells = 1.5
@@ -50,8 +54,11 @@ amr_regrid_mode = automatic
 amr_regrid_interval_steps = 2
 amr_max_level = 1
 amr_refine_jeans_cells = 0
-# Below every root cell mass: the whole grid refines.
-amr_refine_cell_mass_code = 500000.0
+# The root grid is two blocks of 16^3 cells on every rank count: blocks thinner
+# than that exceed the MHD memory per cell. One cell is over the mass threshold,
+# so its block refines and the other stays.
+amr_root_block_cells = 16
+amr_refine_cell_mass_code = 2000000.0
 amr_derefine_hysteresis = 0.01
 
 [physics]

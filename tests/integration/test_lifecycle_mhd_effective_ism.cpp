@@ -18,13 +18,14 @@ namespace lc = cosmosim::test_support::lifecycle;
 
 namespace {
 
-// 16^3 gas particles (the smallest root grid the MHD memory limit admits on
-// these rank counts) converging along x with a density gradient.
+// 32 x 16 x 16 gas particles on a lattice (two root blocks of 16^3) converging
+// along x with a density gradient and one dense cell.
 void writeIc(const std::filesystem::path& directory) {
   constexpr std::uint32_t n = 16U;
-  constexpr double box = 1.0;  // kpc
-  constexpr double dx = box / n;
-  constexpr std::size_t count = static_cast<std::size_t>(n) * n * n;
+  constexpr std::uint32_t nx = 2U * n;
+  constexpr double box = 2.0;  // kpc along x, half of it along y and z
+  constexpr double dx = box / nx;
+  constexpr std::size_t count = static_cast<std::size_t>(nx) * n * n;
   std::vector<double> position;
   std::vector<double> velocity;
   std::vector<double> mass;
@@ -33,9 +34,10 @@ void writeIc(const std::filesystem::path& directory) {
   std::vector<std::uint64_t> id;
   for (std::uint32_t k = 0; k < n; ++k) {
     for (std::uint32_t j = 0; j < n; ++j) {
-      for (std::uint32_t i = 0; i < n; ++i) {
+      for (std::uint32_t i = 0; i < nx; ++i) {
         const double x = (i + 0.5) * dx;
-        const double rho = 3.0e9 * (1.0 + 0.25 * x / box);
+        // One cell 8 times denser: the only one over the refinement mass.
+        const double rho = 3.0e9 * (1.0 + 0.25 * x / box) * (i == 2U && j == 2U && k == 2U ? 8.0 : 1.0);
         position.insert(position.end(), {x, (j + 0.5) * dx, (k + 0.5) * dx});
         velocity.insert(velocity.end(), {x < 0.5 * box ? 1.0 : -1.0, 0.0, 0.0});
         mass.push_back(rho * dx * dx * dx);
