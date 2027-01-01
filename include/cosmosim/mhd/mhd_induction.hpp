@@ -78,6 +78,10 @@ struct MhdPrimitivePatch {
   // OPTIONAL padded lane of the grey cosmic ray energy density (comoving
   // volume). Empty unless enableCosmicRayLane(true). Not part of load()/store().
   MhdDoubleArray cosmic_ray_energy;
+  // OPTIONAL padded lane of the thermodynamic closure's regime gate (see
+  // applyMhdThermodynamicClosure). Empty unless enableEosGateLane(true); the
+  // closure then owns every cell. Not part of load()/store().
+  MhdDoubleArray eos_gate;
 
   void resize(std::size_t patch_nx, std::size_t patch_ny, std::size_t patch_nz,
               std::size_t ghost_cells);
@@ -85,6 +89,10 @@ struct MhdPrimitivePatch {
   // (released to zero capacity when disabled). Call after resize().
   void enableParticleClosureLane(bool enabled);
   void enableCosmicRayLane(bool enabled);
+  void enableEosGateLane(bool enabled);
+  [[nodiscard]] bool hasEosGateLane() const noexcept {
+    return !eos_gate.empty() && eos_gate.size() == px * py * pz;
+  }
   [[nodiscard]] bool hasCosmicRayLane() const noexcept {
     return !cosmic_ray_energy.empty() && cosmic_ray_energy.size() == px * py * pz;
   }

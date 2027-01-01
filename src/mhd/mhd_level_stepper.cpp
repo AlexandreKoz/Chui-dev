@@ -424,7 +424,7 @@ MhdLevelStepper::MhdLevelStepper(MhdNumericsPolicy policy, MhdLevelDomain domain
   }
   m_gas_lanes = MhdGasStateSoa::k_lane_count + (dual ? 1U : 0U) + (cosmic_rays ? 1U : 0U);
   m_record_width = m_gas_lanes + (cosmic_rays ? 1U : 0U);
-  m_cell_values = crValueOffset() + (cosmic_rays ? 1U : 0U);
+  m_cell_values = eosGateValueOffset() + (m_config.eos_gate_lane ? 1U : 0U);
   buildTopology(std::move(remote_patches));
   const std::size_t slots =
       std::min<std::size_t>(m_config.batch_patches, std::max<std::size_t>(m_local.size(), 1U));
@@ -1255,6 +1255,9 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
     if (m_config.cosmic_ray_lane) {
       push(gas.cosmicRayEnergy()[g.cellIndex(ui, uj, uk)]);
     }
+    if (m_config.eos_gate_lane) {
+      push(source.eos_gate[g.cellIndex(ui, uj, uk)]);
+    }
   };
   const auto restricted_cell = [&](std::int64_t i0, std::int64_t j0, std::int64_t k0) {
     MhdConservedState sum{};
@@ -1291,6 +1294,18 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
             cosmic_ray_sum += gas.cosmicRayEnergy()[g.cellIndex(static_cast<std::size_t>(i0 + di),
                                                                 static_cast<std::size_t>(j0 + dj),
                                                                 static_cast<std::size_t>(k0 + dk))];
+          }
+        }
+      }
+    }
+    double eos_gate_sum = 0.0;
+    if (m_config.eos_gate_lane) {
+      for (std::int64_t dk = 0; dk < 2; ++dk) {
+        for (std::int64_t dj = 0; dj < 2; ++dj) {
+          for (std::int64_t di = 0; di < 2; ++di) {
+            eos_gate_sum += source.eos_gate[g.cellIndex(static_cast<std::size_t>(i0 + di),
+                                                        static_cast<std::size_t>(j0 + dj),
+                                                        static_cast<std::size_t>(k0 + dk))];
           }
         }
       }
@@ -1346,6 +1361,9 @@ void MhdLevelStepper::computeItemValues(const Item& item, double scale_factor,
     }
     if (m_config.cosmic_ray_lane) {
       push(cosmic_ray_sum / 8.0);
+    }
+    if (m_config.eos_gate_lane) {
+      push(eos_gate_sum / 8.0);
     }
   };
   const Box& box = item.dst_box;
@@ -1652,6 +1670,9 @@ void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slo
               if (m_config.cosmic_ray_lane) {
                 primitives.cosmic_ray_energy[primitives.index(cell)] = values[cursor + crValueOffset()];
               }
+              if (m_config.eos_gate_lane) {
+                primitives.eos_gate[primitives.index(cell)] = values[cursor + eosGateValueOffset()];
+              }
               cursor += m_cell_values;
             }
           }
@@ -1695,6 +1716,10 @@ void MhdLevelStepper::fillExternalGhosts(std::size_t patch_index, BatchSlot& slo
     if (m_config.cosmic_ray_lane) {
       primitives.cosmic_ray_energy[primitives.index(recipe.dst)] = prolongedCosmicRay(recipe, slot);
     }
+    if (m_config.eos_gate_lane) {
+      primitives.eos_gate[primitives.index(recipe.dst)] = slot.cell_samples[
+          m_cell_values * static_cast<std::size_t>(recipe.center) + eosGateValueOffset()];
+    }
     if (m_config.particle_closure_lane) {
       // Pass 19: the particle closure of a prolonged ghost is the coarse
       // centre value (piecewise constant: no slope, so x stays a convex
@@ -1736,8 +1761,43 @@ void MhdLevelStepper::prepareSlot(std::size_t patch_index, BatchSlot& slot, doub
   if (m_config.particle_closure_lane) {
     fillInteriorParticleClosure(patch_index, slot);
   }
+  if (m_config.eos_gate_lane) {
+    fillInteriorEosGate(patch_index, slot);
+  }
   fillExternalGhosts(patch_index, slot, scale_factor);
   MhdStepOperator::fillPhysicalGhosts(patch.boundary, slot.workspace);
+}
+
+void MhdLevelStepper::fillInteriorEosGate(std::size_t patch_index, BatchSlot& slot) const noexcept {
+  const PatchRuntime& patch = m_local[patch_index];
+  const MhdPatchGeometry& g = patch.binding.geometry;
+  MhdPrimitivePatch& primitives = slot.workspace.primitives;
+  for (std::size_t k = 0; k < g.nz; ++k) {
+    for (std::size_t j = 0; j < g.ny; ++j) {
+      for (std::size_t i = 0; i < g.nx; ++i) {
+        primitives.eos_gate[primitives.index(static_cast<std::ptrdiff_t>(i),
+                                             static_cast<std::ptrdiff_t>(j),
+                                             static_cast<std::ptrdiff_t>(k))] =
+            patch.eos_gate[g.cellIndex(i, j, k)];
+      }
+    }
+  }
+}
+
+void MhdLevelStepper::fillEosGateStart(const MhdLevelAdvanceOptions& options) {
+  if (!m_config.eos_gate_lane) {
+    return;
+  }
+  collective("eos_gate_start", [&]() {
+    if (!options.eos_gate) {
+      throw MhdError(MhdErrorCode::kInvalidField,
+                     makeContext("mhd_level_stepper",
+                                 "an eos_gate_lane stepper requires an eos_gate provider"));
+    }
+    for (std::size_t index = 0; index < m_local.size(); ++index) {
+      options.eos_gate(index, m_local[index].eos_gate.span());
+    }
+  });
 }
 
 void MhdLevelStepper::fillInteriorParticleClosure(std::size_t patch_index,
@@ -2072,6 +2132,9 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
         patch.closure_particle.resize(cells, 0.0);
         patch.closure_mass.resize(cells, 0.0);
       }
+      if (m_config.eos_gate_lane) {
+        patch.eos_gate.resize(cells, 0.0);
+      }
     }
     if (mass_integrals && !m_allocated_mass_integrals) {
       for (auto& stage : patch.mass_integral) {
@@ -2207,6 +2270,9 @@ void MhdLevelStepper::ensureAllocated(const MhdLevelAdvanceOptions& options) {
       }
       if (m_config.cosmic_ray_lane) {
         slot.workspace.primitives.enableCosmicRayLane(true);
+      }
+      if (m_config.eos_gate_lane) {
+        slot.workspace.primitives.enableEosGateLane(true);
       }
     }
     if (slot.cell_samples.size() < m_cell_values * static_cast<std::size_t>(max_cell_samples)) {
@@ -3393,7 +3459,8 @@ MhdLevelCapacityBreakdown MhdLevelStepper::measuredCapacity() const noexcept {
         patch.yjm2_energy_integral.ownedCapacityBytes() +
         patch.energy_records_y0.ownedCapacityBytes() +
         patch.rollback_energy_integral.ownedCapacityBytes() +
-        patch.closure_particle.ownedCapacityBytes() + patch.closure_mass.ownedCapacityBytes();
+        patch.closure_particle.ownedCapacityBytes() + patch.closure_mass.ownedCapacityBytes() +
+        patch.eos_gate.ownedCapacityBytes();
     for (std::size_t axis = 0; axis < 3U; ++axis) {
       bytes += patch.rollback_faces[axis].ownedCapacityBytes() +
           patch.stage0_faces[axis].ownedCapacityBytes() + patch.yjm2_faces[axis].ownedCapacityBytes();
@@ -3518,6 +3585,9 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     if (m_config.particle_closure_lane) {
       resident += 2U * lane(cells);  // pass 19: particle-closure lanes (P, M_c)
     }
+    if (m_config.eos_gate_lane) {
+      resident += lane(cells);
+    }
     if (flux_integrals) {
       resident += 3U * gas_records;
       if (nonideal) {
@@ -3532,7 +3602,7 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
     const MhdPatchGeometry shape = slotGeometry(patch);
     slot_layout.maxWith(
         mhdStageWorkspaceLayout(shape, m_policy.reconstruction, /*owns_edge_outputs=*/false));
-    if (m_config.particle_closure_lane || m_config.cosmic_ray_lane) {
+    if (m_config.particle_closure_lane || m_config.cosmic_ray_lane || m_config.eos_gate_lane) {
       const std::size_t ghost = m_policy.ghostCells();
       max_padded_cells = std::max(max_padded_cells, (shape.nx + 2U * ghost) *
                                                         (shape.ny + 2U * ghost) *
@@ -3573,7 +3643,8 @@ MhdLevelMemoryPlan MhdLevelStepper::planMemory(const MhdLevelAdvanceOptions& mod
   }
   plan.slot_signal_bytes = slot_layout.signalBytes();
   per_slot += tile_output_bytes;
-  const std::uint64_t padded_lanes = (m_config.particle_closure_lane ? 1U : 0U) + (m_config.cosmic_ray_lane ? 1U : 0U);
+  const std::uint64_t padded_lanes = (m_config.particle_closure_lane ? 1U : 0U) + (m_config.cosmic_ray_lane ? 1U : 0U) +
+      (m_config.eos_gate_lane ? 1U : 0U);
   per_slot += padded_lanes * lane(max_padded_cells) +
       lane(m_cell_values * static_cast<std::size_t>(max_cell_samples)) +
       lane(static_cast<std::size_t>(max_face_samples)) + max_item_values * sizeof(double);
@@ -3797,6 +3868,7 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
       // Pass 19 (M07-09): every attempt restarts from the interval-start
       // closure (M^n); the forecast and the first D/H halves sample it.
       fillParticleClosureStart(options);
+      fillEosGateStart(options);
       // Pass 19 (M07-09/M07-10): private post-ideal composition stage. The
       // hook's own failures are collective; the agreement here additionally
       // covers a rank-local failure raised after its last internal vote.
@@ -3943,6 +4015,13 @@ MhdLevelAdvanceResult MhdLevelStepper::advance(const MhdStageContext& interval,
 double MhdLevelStepper::estimateStableTimeStep(const MhdStageContext& interval,
                                                const MhdLevelAdvanceOptions& options) {
   double dt = std::numeric_limits<double>::infinity();
+  if (m_config.eos_gate_lane) {
+    collective("estimate.eos_gate_allocation", [&]() {
+      requireModeAdmitted(options);
+      ensureAllocated(options);
+    });
+    fillEosGateStart(options);
+  }
   collective("estimate.ideal", [&]() {
     for (const PatchRuntime& patch : m_local) {
       const MhdFaceFluxView view{&patch.binding.geometry,
@@ -3954,7 +4033,8 @@ double MhdLevelStepper::estimateStableTimeStep(const MhdStageContext& interval,
                                  patch.binding.level};
       dt = std::min(dt, m_operator.estimateIdealTimeStep(patch.binding.geometry,
                                                          *patch.binding.gas, view,
-                                                         interval.scale_factor, m_policy.cfl_ideal));
+                                                         interval.scale_factor, m_policy.cfl_ideal,
+                                                         std::as_const(patch.eos_gate).span()));
     }
   });
   if (options.nonideal != nullptr) {
@@ -4182,6 +4262,7 @@ void MhdLevelStepper::prepareTile(const Tile& tile, BatchSlot& slot, double scal
   }
   const bool closure = m_config.particle_closure_lane;
   const bool cosmic_rays = m_config.cosmic_ray_lane;
+  const bool eos_gate = m_config.eos_gate_lane;
   // A wall image negates the normal velocity and the tangential field.
   const auto mirror = [](MhdPrimitiveState state, const std::array<bool, 3>& odd) {
     if (odd[0]) {
@@ -4237,6 +4318,9 @@ void MhdLevelStepper::prepareTile(const Tile& tile, BatchSlot& slot, double scal
             continue;
           }
           primitives.cosmic_ray_energy[primitives.index(local)] = energy;
+        }
+        if (eos_gate) {
+          primitives.eos_gate[primitives.index(local)] = patch.eos_gate[cell];
         }
         if (closure) {
           primitives.inverse_mu_amu[primitives.index(local)] =
@@ -4389,6 +4473,9 @@ void MhdLevelStepper::prepareTile(const Tile& tile, BatchSlot& slot, double scal
             if (cosmic_rays) {
               primitives.cosmic_ray_energy[primitives.index(local)] = value[crValueOffset()];
             }
+            if (eos_gate) {
+              primitives.eos_gate[primitives.index(local)] = value[eosGateValueOffset()];
+            }
           } else {
             const std::size_t a = (item.axis + 1U) % 3U;
             const std::size_t b = (item.axis + 2U) % 3U;
@@ -4422,6 +4509,10 @@ void MhdLevelStepper::prepareTile(const Tile& tile, BatchSlot& slot, double scal
                                                  map[2].odd(local[2])}));
           if (cosmic_rays) {
             primitives.cosmic_ray_energy[primitives.index(local)] = prolongedCosmicRay(recipe, slot);
+          }
+          if (eos_gate) {
+            primitives.eos_gate[primitives.index(local)] = slot.cell_samples[
+                m_cell_values * static_cast<std::size_t>(recipe.center) + eosGateValueOffset()];
           }
           if (closure) {
             primitives.inverse_mu_amu[primitives.index(local)] =

@@ -7,13 +7,17 @@ namespace cosmosim::mhd {
 bool applyMhdThermodynamicClosure(const hydro::HydroThermodynamicClosure& closure,
                                   double gamma_adiabatic,
                                   double scale_factor,
-                                  MhdPrimitiveState& state) {
+                                  MhdPrimitiveState& state,
+                                  double closure_weight) {
   state.eos_pressure_offset_comoving = 0.0;
   state.eos_bulk_modulus_comoving = 0.0;
+  if (closure_weight == 0.0) {
+    return true;
+  }
   const double rho = state.rho_comoving;
   const double thermal_pressure = state.pressure_comoving;
   if (!(rho > 0.0) || !(thermal_pressure > 0.0) || !(gamma_adiabatic > 1.0) ||
-      !(scale_factor > 0.0)) {
+      !(scale_factor > 0.0) || !(closure_weight > 0.0) || !(closure_weight <= 1.0)) {
     return false;
   }
   hydro::HydroPrimitiveState ideal{};
@@ -43,8 +47,10 @@ bool applyMhdThermodynamicClosure(const hydro::HydroThermodynamicClosure& closur
     return false;
   }
   if (result.uses_effective_ism) {
-    state.eos_pressure_offset_comoving = result.pressure_comoving - thermal_pressure;
-    state.eos_bulk_modulus_comoving = rho * result.signal_speed_squared_code;
+    state.eos_pressure_offset_comoving =
+        closure_weight * (result.pressure_comoving - thermal_pressure);
+    state.eos_bulk_modulus_comoving = closure_weight * rho * result.signal_speed_squared_code +
+        (1.0 - closure_weight) * gamma_adiabatic * thermal_pressure;
   }
   return true;
 }
