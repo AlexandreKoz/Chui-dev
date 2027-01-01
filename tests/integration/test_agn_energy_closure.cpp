@@ -221,6 +221,23 @@ void testSmallKickIntoInflow() {
   CHUI_REQUIRE(report.kinetic_budget_injected_code == 1.0);
 }
 
+// A small momentum jet into fast gas: the two lobes' v . dp terms are far larger
+// than the release and cancel between the lobes. Same round-off room as a kick
+// (owner, 1 January 2027).
+void testSmallJetIntoFastGas() {
+  for (const double energy : {1.0, 1.0e-3}) {
+    Setup s;
+    arm(s, {.jet = energy}, 1.0e7, {3.0e4, -2.0e4, 5.0e4}, {0.0, 0.0, 0.0});
+    // Off the grid's symmetry point, so mirrored cells do not cancel bit for bit.
+    s.state.particles.position_x_comoving[0] = 2.1;
+    s.state.particles.position_y_comoving[0] = 1.95;
+    s.state.particles.position_z_comoving[0] = 2.03;
+    const auto report = p::AgnFeedbackInjector(channels()).apply(s.state, s.ctx, s.exchange);
+    CHUI_REQUIRE(report.jet_budget_injected_code == energy);
+    CHUI_REQUIRE(report.jet_mass_injected_code == 0.0);  // a momentum jet
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -228,5 +245,6 @@ int main() {
   testMovingBlackHole();
   testComovingGasAndBlackHole();
   testSmallKickIntoInflow();
+  testSmallJetIntoFastGas();
   return 0;
 }

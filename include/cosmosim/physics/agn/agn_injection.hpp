@@ -62,8 +62,8 @@
 //  * Owner closure gate BEFORE commit: per source, the planned gas energy plus
 //    the predicted BH kinetic change must equal the released budget; the
 //    collective vote includes this gate (no post-mutation first check).
-//    The gate allows 1e-10 of the released energy; with an active kick it also
-//    allows the round-off of the kinetic terms that cancel (n eps S).
+//    The gate allows 1e-10 of the released energy; with an active kick or momentum
+//    jet it also allows the round-off of the kinetic terms that cancel (n eps S).
 //  * Exactly-once: the record's mechanical_event_cursor is advanced at commit;
 //    a source already committed for the interval is not re-injected.
 
