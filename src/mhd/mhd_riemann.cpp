@@ -528,6 +528,14 @@ MhdRiemann::Result MhdRiemann::solve(MhdAxis axis,
   // B_n -> 0 collapses both rotational waves onto the contact; the double-star
   // region has zero width and the flux is F_L* or F_R* (MK05 section 4).
   const bool vanishing_normal_field = bn * bn <= k_degenerate_relative * pressure_scale;
+  // Wave-speed sanity (REF section 6.2): the outer speeds are Davis estimates,
+  // and a rotational wave outside them leaves the fan out of order (order B16).
+  // The double-star states need no thermal check of their own: across a
+  // rotational wave their thermal energy equals that of the star state above.
+  if (!vanishing_normal_field &&
+      (speed_star_left < speed_left || speed_star_right > speed_right)) {
+    return solveHlle(axis, left, right, shared_normal_b_comoving, gamma_adiabatic);
+  }
   if (vanishing_normal_field) {
     flux = speed_contact >= 0.0 ? f_star_left : f_star_right;
   } else if (speed_star_left >= 0.0) {
