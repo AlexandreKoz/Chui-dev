@@ -1239,20 +1239,23 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_rt_distributed_halo_mpi_np${chui_rt_np}
         PROPERTIES LABELS "extended_physics;rt;mpi;distributed;integration")
     endforeach()
-    # C14: the jet tracer dilutes on a refined run; np1 writes the reference.
-    foreach(chui_jet_np IN ITEMS 1 2 4)
-      set(chui_jet_test integration_agn_jet_mixing_mpi_np${chui_jet_np})
-      add_test(
-        NAME ${chui_jet_test}
-        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_jet_np} ${MPIEXEC_PREFLAGS}
-                $<TARGET_FILE:test_integration_rt_distributed_halo_mpi> agn_jet_mixing ${MPIEXEC_POSTFLAGS})
-      set_tests_properties(${chui_jet_test}
-        PROPERTIES LABELS "extended_physics;mpi;distributed;integration" TIMEOUT 600)
-      if(chui_jet_np EQUAL 1)
-        set_tests_properties(${chui_jet_test} PROPERTIES FIXTURES_SETUP agn_jet_mixing_reference)
-      else()
-        set_tests_properties(${chui_jet_test} PROPERTIES FIXTURES_REQUIRED agn_jet_mixing_reference)
-      endif()
+    # C14: the jet tracer dilutes on a refined run, and again with 2x2 patches
+    # so that it crosses rank faces; np1 writes each reference.
+    foreach(chui_jet_case IN ITEMS mixing faces)
+      foreach(chui_jet_np IN ITEMS 1 2 4)
+        set(chui_jet_test integration_agn_jet_${chui_jet_case}_mpi_np${chui_jet_np})
+        add_test(
+          NAME ${chui_jet_test}
+          COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${chui_jet_np} ${MPIEXEC_PREFLAGS}
+                  $<TARGET_FILE:test_integration_rt_distributed_halo_mpi> agn_jet_${chui_jet_case} ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(${chui_jet_test}
+          PROPERTIES LABELS "extended_physics;mpi;distributed;integration" TIMEOUT 600)
+        if(chui_jet_np EQUAL 1)
+          set_tests_properties(${chui_jet_test} PROPERTIES FIXTURES_SETUP agn_jet_${chui_jet_case}_reference)
+        else()
+          set_tests_properties(${chui_jet_test} PROPERTIES FIXTURES_REQUIRED agn_jet_${chui_jet_case}_reference)
+        endif()
+      endforeach()
     endforeach()
     # RBA-K10: a refined AGN support split between ranks; np1 writes the reference.
     foreach(chui_split_np IN ITEMS 1 2 4)
