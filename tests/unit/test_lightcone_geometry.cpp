@@ -5,6 +5,7 @@
 // interpolation. Expected values are analytic. NOT RUN in pass 01.
 #include "../support/test_require.hpp"
 
+#include <iostream>
 #include <cstdlib>
 #include <new>
 #include <array>
@@ -315,6 +316,21 @@ void testOwnedRayAllocatesOnlyAdmittedSegments() {
   CHUI_REQUIRE(g_allocated_blocks == 1U && g_largest_block == k_max_segments * sizeof(lc::RaySegment));
 }
 
+// EXP-S03-a: ordering one ray's segments for a product uses only the list the
+// memory plan counted: it sorts in place and allocates nothing.
+void testOrderingOneRayAllocatesNothing() {
+  const auto geometry = lc::LeafGeometry::uniformGrid({8, 8, 8}, {0, 0, 0}, {1, 1, 1}, lc::RayBoundary::kPeriodic);
+  auto segments = geometry.traceOwnedRay({0.01, 0.02, 0.03}, {2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0}, 3.0, 512);
+  std::reverse(segments.begin(), segments.end());
+  g_allocated_blocks = 0;
+  g_count_allocations = true;
+  lc::orderRaySegments(segments);
+  g_count_allocations = false;
+  std::cout << "ordering one ray: " << g_allocated_blocks << " allocations\n";
+  CHUI_REQUIRE(g_allocated_blocks == 0U);
+  lc::requireContiguousSegments(segments, 3.0);
+}
+
 // EXT-S03-T05: comoving distances (EdS analytic), shells, replication, time weights.
 void testLightconePlan() {
   c::CosmologyBackgroundConfig eds;
@@ -428,6 +444,7 @@ int main() {
   testOwnedEdgeAndCornerRays();
   testOwnedNearEdgeRays();
   testOwnedRayAllocatesOnlyAdmittedSegments();
+  testOrderingOneRayAllocatesNothing();
   testLightconePlan();
   return 0;
 }

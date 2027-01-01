@@ -392,6 +392,28 @@ pencil FFTW-MPI paths are implemented; their current np1--np4 correctness
 evidence remains a small-cluster validation boundary, not a large-scale
 performance claim.
 
+### `numerics.gas_gravity_work`
+
+How the work done by gravity reaches the gas internal energy.
+
+| Value | Meaning |
+|---|---|
+| `velocity_kick` (default) | The two half kicks change the velocity; the internal energy is not corrected. |
+| `mass_flux` | Over each step a cell gains `W = g . D / a`, with `g` the mean of the opening and closing accelerations and `D` the sum over its faces of (mass out) times (face position minus cell position), using the mass flux of the gas update, including reflux and subcycles (Springel 2010, arXiv:0901.4107, eq. 94). The internal energy takes `W` minus the kinetic energy the half kicks added. |
+
+- Valid for patch-based gas without MHD or the hydro shadow reference, on one MPI rank. Other combinations are
+  refused. (Hydro runs do not support `hierarchical_max_rung > 0` at all.)
+- Cells whose thermal energy the dual-energy switch does not take from the total energy are left alone.
+- A step stops with an error if the correction would make a cell's internal energy non-positive.
+- Accuracy evidence is a non-cosmological test (`integration_gas_gravity_work`): the error of the total energy is
+  about ten times smaller than with `velocity_kick`, uniform and with one refinement level. The expansion factor
+  follows the kick convention and has no separate energy test.
+- Known limit on cold cosmological gas: on a 16^3 version of the cosmological cube at z = 24 with
+  `hydro_dual_energy_eta = 0.01`, the run stops at the first step because the correction exceeds the thermal energy of
+  a cold cell. The same deck runs with `hydro_dual_energy_eta = 0.1`, but there the switch skips almost every
+  cell (about 15 of 4096 are corrected per step from z = 24 to 19), so the correction is nearly off at early times. Which value is right is an open choice.
+- The key is written to the normalized config only when it is `mass_flux`.
+
 ## Migration notes (axis-aware TreePM geometry)
 
 - Existing scalar configs remain valid:
@@ -884,7 +906,7 @@ with every key at its default (exact restart projection).
 | `amr_root_block_cells` | `0` or 4..256 | in `cosmo_cube` with `amr_regrid_mode = automatic`: `16` with `mhd.enabled = true`, else `8`; otherwise `0` | Cells a side of the fixed blocks the root grid is cut into; refined patches are octants of a block and have the same number of cells. `0` keeps one root patch per rank, so refinement then depends on the rank count. When set, the gas must be a lattice of cubic cells filling the box and the value must divide the cell count on every axis. With MHD, 8-cell blocks exceed the MP02 limit of 512 bytes a cell (598 to 891 measured), and 16-cell blocks use 431 to 511. |
 | `amr_regrid_max_operations` | int >= 1 | `64` | Deterministic optional-operation budget per pass. Fixed-reference mode uses ascending patch id; joint V02 mode uses the documented typed benefit/cost order with patch id as its final tie-breaker. |
 | `amr_force_resolution_policy` | enum | `limit_optional_reject_mandatory` | A03 force-resolution action. `limit_optional_reject_mandatory` refuses optional refinement below gas softening and fails explicitly if a mandatory mass/Jeans/cooling request would cross it; `allow_counted_reference` preserves the historical counted/unqualified reference. |
-| `v02_control_mode` | enum | `fixed_reference` | `fixed_reference` keeps chemistry shadow control and AMR operation budgets independent. `joint_error_resource_v1` persists their shared controller state, reserves observed sparse-chemistry growth, and ranks optional AMR by typed benefit/cell-step, MPI-face, churn and RAM costs. Requires automatic AMR and adaptive chemistry. |
+| `v02_control_mode` | enum | `fixed_reference` | `fixed_reference` keeps chemistry shadow control and AMR operation budgets independent. `joint_error_resource_v1` persists their shared controller state, reserves observed sparse-chemistry growth, and ranks optional AMR by typed benefit/cell-step, MPI-face, churn and RAM costs. With `amr_root_block_cells > 0` one optional budget spans all ranks, ranked forced first, then benefit/cell-step, churn and patch ID; MPI-face cost is left out of that choice because it depends on the rank count (its ceiling and the memory budget still apply per rank). Requires automatic AMR and adaptive chemistry. |
 | `v02_optional_memory_headroom_fraction` | double in (0,1] | `0.5` | Fraction of remaining governor headroom available to optional AMR in joint V02 mode after the collective old/new hierarchy copy and observed chemistry-growth reserve. Mandatory refinement is never reduced by this budget. |
 | `amr_refine_cell_mass_code` | double >= 0 | `0.0` | Refine when the comoving cell mass `rho_com dx^3` exceeds it (0 disables). |
 | `amr_refine_jump_threshold` | double >= 0 | `0.0` | Refine when `max(|drho|/rho_min, |dP|/P_min)` over in-patch face neighbours exceeds it (contact/shock indicator; 0 disables). |

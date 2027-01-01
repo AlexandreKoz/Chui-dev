@@ -2228,6 +2228,19 @@ if(COSMOSIM_ENABLE_TESTS)
                 ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
       set_tests_properties(integration_lifecycle_observables_maps_ranks PROPERTIES
         LABELS "integration;mpi" TIMEOUT 600 FIXTURES_REQUIRED lifecycle_observables_runs)
+      # EXP-S03-a: the maps of an AMR run after `chui run --resume`.
+      find_package(Python3 QUIET COMPONENTS Interpreter)
+      if(Python3_Interpreter_FOUND)
+        foreach(chui_obs_np IN ITEMS 1 2 4)
+          add_test(NAME integration_observables_command_resume_mpi_np${chui_obs_np}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_observables_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_obs_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables/np1/inputs)
+          set_tests_properties(integration_observables_command_resume_mpi_np${chui_obs_np} PROPERTIES
+            LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED lifecycle_observables_runs)
+        endforeach()
+      endif()
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
       add_executable(test_integration_halo_catalogue_mpi tests/integration/test_halo_catalogue_mpi.cpp)
       target_include_directories(test_integration_halo_catalogue_mpi PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -2558,6 +2571,9 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_unit_thermochemistry_backends tests/unit/test_thermochemistry_backends.cpp)
   target_link_libraries(test_unit_thermochemistry_backends PRIVATE cosmosim_all)
   add_test(NAME unit_thermochemistry_backends COMMAND test_unit_thermochemistry_backends)
+  add_executable(test_unit_chemistry_step_cost tests/unit/test_chemistry_step_cost.cpp)
+  target_link_libraries(test_unit_chemistry_step_cost PRIVATE cosmosim_all)
+  add_test(NAME unit_chemistry_step_cost COMMAND test_unit_chemistry_step_cost)
   add_executable(test_unit_chemistry_rate_references tests/unit/test_chemistry_rate_references.cpp)
   target_link_libraries(test_unit_chemistry_rate_references PRIVATE cosmosim_all)
   add_test(NAME unit_chemistry_rate_references COMMAND test_unit_chemistry_rate_references)
@@ -2626,6 +2642,11 @@ if(COSMOSIM_ENABLE_TESTS)
   set_tests_properties(validation_transform_fuzz_invariants_long PROPERTIES LABELS "validation;integration;fuzz")
 
   if(COSMOSIM_ENABLE_HDF5)
+    # A12: gravity work on gas from the mass flux of the gas update.
+    add_executable(test_integration_gas_gravity_work tests/integration/test_gas_gravity_work.cpp)
+    target_link_libraries(test_integration_gas_gravity_work PRIVATE cosmosim_all)
+    add_test(NAME integration_gas_gravity_work COMMAND test_integration_gas_gravity_work)
+    set_tests_properties(integration_gas_gravity_work PROPERTIES LABELS "integration;runtime_truth;gravity" RUN_SERIAL TRUE)
     # A12: gas softening by cell size, in the force and in the time-step limit.
     add_executable(test_integration_gas_cell_softening tests/integration/test_gas_cell_softening.cpp)
     target_link_libraries(test_integration_gas_cell_softening PRIVATE cosmosim_all)

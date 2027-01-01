@@ -1746,6 +1746,7 @@ struct ConfigKeySpec {
       {"numerics.amr_refine_vorticity", "0.0"},
       {"numerics.gravity_softening", "1.0 kpc"},
       {"numerics.gravity_softening_gas", ""},
+      {"numerics.gas_gravity_work", "velocity_kick"},
       {"numerics.gravity_softening_gas_cell_factor", "0.0"},
       {"numerics.gravity_softening_dark_matter", ""},
       {"numerics.gravity_softening_star", ""},
@@ -3221,6 +3222,15 @@ void validateConfig(const SimulationConfig& config) {
     }
   };
   requireOptionalPositiveSoftening(config.numerics.gravity_softening_gas_kpc_comoving, "numerics.gravity_softening_gas");
+  if (config.numerics.gas_gravity_work == GasGravityWork::kMassFlux &&
+      (config.mhd.enabled || config.numerics.hydro_shadow_enabled)) {
+    throw ConfigError(
+        "numerics.gas_gravity_work = mass_flux is hydro only: disable mhd.enabled and the hydro shadow reference");
+  }
+  // Temporary guard (order A12): not yet tested across ranks.
+  if (config.numerics.gas_gravity_work == GasGravityWork::kMassFlux && config.parallel.mpi_ranks_expected > 1) {
+    throw ConfigError("numerics.gas_gravity_work = mass_flux needs parallel.mpi_ranks_expected = 1");
+  }
   if (!std::isfinite(config.numerics.gravity_softening_gas_cell_factor) ||
       config.numerics.gravity_softening_gas_cell_factor < 0.0) {
     throw ConfigError("numerics.gravity_softening_gas_cell_factor must be finite and >= 0");
@@ -4008,6 +4018,10 @@ using internal::roundTripDoubleToString;
     stream << '\n';
   };
   emitOptionalSoftening("gravity_softening_gas", frozen.config.numerics.gravity_softening_gas_kpc_comoving);
+  // Written only when not the default, so earlier dumps and restarts are unchanged.
+  if (frozen.config.numerics.gas_gravity_work == GasGravityWork::kMassFlux) {
+    stream << "gas_gravity_work = mass_flux\n";
+  }
   // Written only when set, so earlier normalized dumps and restarts are unchanged.
   if (frozen.config.numerics.gravity_softening_gas_cell_factor > 0.0) {
     stream << "gravity_softening_gas_cell_factor = "
@@ -5444,6 +5458,15 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "numerics.gravity_softening", "1.0 kpc"),
       frozen.config.units.length_unit,
       "numerics.gravity_softening");
+  {
+    const std::string value = requireString(
+        entries, consumed, "numerics.gas_gravity_work", defaultFor("numerics.gas_gravity_work"));
+    if (value != "velocity_kick" && value != "mass_flux") {
+      throw ConfigError("numerics.gas_gravity_work must be velocity_kick or mass_flux");
+    }
+    frozen.config.numerics.gas_gravity_work =
+        value == "mass_flux" ? GasGravityWork::kMassFlux : GasGravityWork::kVelocityKick;
+  }
   auto parseOptionalSofteningKpc = [&](const char* key) -> double {
     const std::string value = requireString(entries, consumed, key, defaultFor(key));
     if (trim(value).empty()) {
