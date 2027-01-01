@@ -1753,3 +1753,11 @@ in the order of the parent patch IDs (`rankIndependentAmrRegridIdWindow`); `Prod
 `operation_ids` for the non-consecutive ranges. Migration note: additive header change; an empty `operation_ids`
 keeps the old consecutive behaviour. Checkpoints store IDs and resume unchanged. Multi-rank runs now assign
 different (rank-independent) IDs than before, so their later random draws differ from earlier builds.
+
+## 2027-01-01 — Black hole recipient cells are admitted before they are built (RBA-K08)
+
+The AGN injection commit and the accretion withdrawal hold one entry per (cell, black hole), and the source
+transaction holds rows per recipient. These are the black hole lists that grow with the gas, so they are reserved
+under `bh.agn_injection.recipients` and `bh.engine.recipients` before they are built; the per-black-hole lists are
+left to the shared safety reserve unless already reserved. Public interface: `SourceTransactionBatch` gains the static
+`bytesPerRecipient()`. It is an addition, so callers need no change. No config, schema or result changes.

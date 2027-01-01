@@ -333,6 +333,8 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
         ? 2.0 * q.kernel_radius_proper / m_config.refinement_injection_cells : 0.0;
     queries.push_back(q);
   }
+  // Support cells per routed query on this rank, from the statistics round.
+  std::vector<std::size_t> recipient_counts;
   auto evaluate = [&](std::span<const BhSupportQuery> routed, bool commit_round,
                       SourceTransactionBatch* batch) -> std::vector<BhSupportReply> {
     std::vector<BhSupportReply> replies(routed.size());
@@ -348,6 +350,7 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
       plans[i].owner_rank = routed[i].origin_rank;
       plans[i].intended_time_code = ctx.time_end_code;
       plans[i].owner_gated = true;  // the owner closure gate below runs before the vote
+      if (commit_round) plans[i].cells.reserve(recipient_counts[i]);
     }
     if (!routed.empty()) {
       const BhProximityFilter filter(routed, ctx.box);
@@ -553,6 +556,10 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
     const auto routed = exchange.routeQueries(queries);
     const auto local_replies =
         collectiveStage(exchange, "agn.stats.evaluate", [&] { return evaluate(routed, false, nullptr); });
+    recipient_counts.reserve(local_replies.size());
+    for (const BhSupportReply& r : local_replies) {
+      recipient_counts.push_back(static_cast<std::size_t>(r.accumulators[kCells]));
+    }
     const auto replies = exchange.returnReplies(local_replies);
     collectiveStage(exchange, "agn.stats.reduce", [&] {
       std::vector<std::uint8_t> seen(sources.size(), 0U);
@@ -762,6 +769,19 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   // Round B: plan on the recipients, return the planned gas totals to the
   // owners, gate the owner closure, vote, then commit (prepare -> owner gate
   // -> unanimous vote -> commit). Nothing is mutated before the vote.
+  // The recipient cells are the one list here that grows with the gas, not with
+  // the black holes: admitted before the plans are built, and held while the
+  // batch lives. A refusal rejects on every rank with nothing changed.
+  core::MemoryReservation recipients_lease;
+  collectiveStage(exchange, "agn.recipients.admission", [&] {
+    if (ctx.memory_governor == nullptr) return;
+    std::size_t recipients = 0U;
+    for (const std::size_t count : recipient_counts) recipients += count;
+    if (recipients == 0U) return;
+    recipients_lease = ctx.memory_governor->reserve(core::MemoryClass::kPhaseResident,
+        recipients * SourceTransactionBatch::bytesPerRecipient(), "bh.agn_injection.recipients");
+    recipients_lease.commit();
+  });
   SourceTransactionBatch batch(TransactionFloors{ctx.mass_floor_code, ctx.specific_internal_energy_floor_code});
   std::vector<BhSupportReply> commit_replies;
   bool local_ok = true;
@@ -769,6 +789,9 @@ AgnInjectionReport AgnFeedbackInjector::apply(core::SimulationState& state, cons
   {
     const auto routed = exchange.routeQueries(queries);
     std::vector<BhSupportReply> local = collectiveStage(exchange, "agn.commit.plan", [&] {
+      if (routed.size() != recipient_counts.size()) {
+        throw std::runtime_error("AgnFeedbackInjector: commit queries do not match the statistics queries");
+      }
       std::vector<BhSupportReply> out = evaluate(routed, true, &batch);
       if (batch.size() > 0U) {
         local_ok = batch.prepare(state) && batch.validate();

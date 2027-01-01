@@ -136,7 +136,17 @@ void testIntervalLedgersClose() {
   ctx.interval_index = 1U;
   const double m0 = gasMass(state) + state.particles.mass_code[0];
   const double p0 = gasMomentumX(state) + state.particles.mass_code[0] * state.particles.velocity_x_peculiar[0];
+  // RBA-K08: the per-cell recipient lists of the withdrawal are admitted.
+  c::MemoryGovernor engine_governor{c::MemoryGovernorPolicy{}};
+  ctx.memory_governor = &engine_governor;
   const auto report = engine.advanceInterval(state, ctx, exchange);
+  ctx.memory_governor = nullptr;
+  std::uint64_t withdrawal_bytes = 0U;
+  for (const c::MemoryOwnerTelemetry& owner : engine_governor.ownerTelemetry()) {
+    if (owner.label == "bh.engine.recipients") withdrawal_bytes = owner.peak_live_bytes;
+  }
+  CHUI_REQUIRE(withdrawal_bytes >= p::SourceTransactionBatch::bytesPerRecipient());
+  CHUI_REQUIRE(engine_governor.snapshot().committed_bytes == 0U);
   CHUI_REQUIRE(report.local_black_holes == 1U);
   CHUI_REQUIRE(report.withdrawn_mass_code > 0.0);
   CHUI_REQUIRE(report.withdrawn_mass_code <= report.requested_mass_code * (1.0 + 1.0e-12));
@@ -178,9 +188,30 @@ void testIntervalLedgersClose() {
   CHUI_REQUIRE(refused);
   CHUI_REQUIRE(gasEnergy(state) == e_before);
   CHUI_REQUIRE(p::BlackHoleEngineStore(state).get(99U).pending_thermal_energy_code == pending);
+  // A budget that holds the owner lists but not the recipient cells: refused
+  // before any cell or record changes (RBA-K08).
+  c::MemoryGovernor lists_only{c::MemoryGovernorPolicy{.hard_limit_bytes = 4096U}};
+  actx.memory_governor = &lists_only;
+  std::string refusal;
+  try {
+    (void)injector.apply(state, actx, exchange);
+  } catch (const std::exception& error) {
+    refusal = error.what();
+  }
+  CHUI_REQUIRE(refusal.find("bh.agn_injection.recipients") != std::string::npos);
+  CHUI_REQUIRE(gasEnergy(state) == e_before);
+  CHUI_REQUIRE(p::BlackHoleEngineStore(state).get(99U).pending_thermal_energy_code == pending);
   c::MemoryGovernor governor{c::MemoryGovernorPolicy{}};
   actx.memory_governor = &governor;
   const auto agn = injector.apply(state, actx, exchange);
+  std::uint64_t recipient_bytes = 0U;
+  for (const c::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
+    if (owner.label == "bh.agn_injection.recipients") recipient_bytes = owner.peak_live_bytes;
+  }
+  // One entry per support cell, all of it covered.
+  CHUI_REQUIRE(agn.source_history.size() == 1U && agn.source_history[0].support_cells > 0.0);
+  CHUI_REQUIRE(recipient_bytes == static_cast<std::uint64_t>(agn.source_history[0].support_cells) *
+               p::SourceTransactionBatch::bytesPerRecipient());
   std::uint64_t owner_bytes = 0U;
   for (const c::MemoryOwnerTelemetry& owner : governor.ownerTelemetry()) {
     if (owner.label == "bh.agn_injection.owner_lists") owner_bytes = owner.peak_live_bytes;
@@ -759,6 +790,7 @@ void testEngineBuffersAreReserved() {
   const p::PeriodicBox box{{k_extent, k_extent, k_extent}, true};
   const p::BlackHoleEngine engine(p::makeBlackHoleEngineParameters(physics, units, 0.1, box, 1.0e-20));
   constexpr std::size_t k_matter = 64U;
+  std::uint64_t recipient_bytes = 0U;
   const auto makeFrictionState = [&] {
     auto state = makeState();
     state.resizeParticles(1U + k_matter);
@@ -787,16 +819,18 @@ void testEngineBuffersAreReserved() {
     for (const auto& owner : governor.ownerTelemetry()) {
       if (owner.label == "bh.engine.owner_lists") owner_lists = owner.peak_live_bytes;
       if (owner.label == "bh.engine.friction_samples") samples = owner.peak_live_bytes;
+      if (owner.label == "bh.engine.recipients") recipient_bytes = owner.peak_live_bytes;
     }
     CHUI_REQUIRE(owner_lists > 0U);
     // Each of the 64 matter particles is matched once and may be answered once.
     CHUI_REQUIRE(samples == 2U * k_matter * 56U);  // 56 B per sample, ranked and answered
   }
-  // A budget that holds the lists but not the samples.
+  // A budget that holds the lists, the per-hole ones and the recipient cells,
+  // but not the samples.
   auto state = makeFrictionState();
   const double mass_before = state.particles.mass_code[0];
   const double energy_before = gasEnergy(state);
-  c::MemoryGovernor governor(c::MemoryGovernorPolicy{.hard_limit_bytes = 4096U});
+  c::MemoryGovernor governor(c::MemoryGovernorPolicy{.hard_limit_bytes = 4096U + recipient_bytes});
   auto ctx = spinContext(units);
   ctx.memory_governor = &governor;
   p::LocalBhSupportExchange exchange;
