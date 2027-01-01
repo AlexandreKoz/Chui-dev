@@ -115,17 +115,21 @@ int main() {
                                      MhdBoundaryKind::kReflectingConductingWall}) {
     for (const bool nonideal : {false, true}) {
       const Result whole = run(kind, nonideal, 0U);
-      const Result tiled = run(kind, nonideal, 4U);
-      const double edges = difference(whole.edges, tiled.edges);
-      const double faces = difference(whole.faces, tiled.faces);
-      const double gas = difference(whole.gas, tiled.gas);
-      std::printf("kind=%d nonideal=%d edges=%.2e faces=%.2e gas=%.2e heat=%.6e/%.6e div=%.2e/%.2e\n",
-                  static_cast<int>(kind), nonideal ? 1 : 0, edges, faces, gas, whole.heating,
-                  tiled.heating, whole.divergence, tiled.divergence);
-      std::fflush(stdout);
-      CHUI_REQUIRE(edges <= 1e-13 && faces <= 1e-13 && gas <= 1e-13);
-      CHUI_REQUIRE(whole.divergence <= 1e-12 && tiled.divergence <= 1e-12);
-      CHUI_REQUIRE(std::abs(whole.heating - tiled.heating) <= 1e-12 * std::abs(whole.heating));
+      // 2 and 3 are thinner than the PPM ghost depth: a tile one cell away from a
+      // wall or open side then reaches the boundary through its ghosts (B15).
+      for (const std::uint32_t tile : {4U, 3U, 2U}) {
+        const Result tiled = run(kind, nonideal, tile);
+        const double edges = difference(whole.edges, tiled.edges);
+        const double faces = difference(whole.faces, tiled.faces);
+        const double gas = difference(whole.gas, tiled.gas);
+        std::printf("kind=%d nonideal=%d tile=%u edges=%.2e faces=%.2e gas=%.2e heat=%.6e/%.6e div=%.2e/%.2e\n",
+                    static_cast<int>(kind), nonideal ? 1 : 0, tile, edges, faces, gas, whole.heating,
+                    tiled.heating, whole.divergence, tiled.divergence);
+        std::fflush(stdout);
+        CHUI_REQUIRE(edges <= 1e-13 && faces <= 1e-13 && gas <= 1e-13);
+        CHUI_REQUIRE(whole.divergence <= 1e-12 && tiled.divergence <= 1e-12);
+        CHUI_REQUIRE(std::abs(whole.heating - tiled.heating) <= 1e-12 * std::abs(whole.heating));
+      }
     }
   }
   return 0;

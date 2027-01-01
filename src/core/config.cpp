@@ -2079,6 +2079,7 @@ struct ConfigKeySpec {
       {"parallel.gravity_backend_unknown_reserve_bytes", "0"},
       {"parallel.gravity_memory_safety_margin_fraction", "0.0"},
       {"parallel.process_memory_budget_bytes", "0"},
+      {"parallel.process_memory_safety_reserve_bytes", "268435456"},
       {"parallel.process_mpi_unknown_reserve_bytes", "0"},
       {"parallel.process_fftw_unknown_reserve_bytes", "0"},
       {"parallel.process_hdf5_unknown_reserve_bytes", "0"},
@@ -2972,6 +2973,11 @@ void validateConfig(const SimulationConfig& config) {
   // CHUI Part 3 automatic AMR regrid.
   if (config.numerics.amr_regrid_interval_steps < 1 || config.numerics.amr_regrid_max_operations < 1) {
     throw ConfigError("numerics.amr_regrid_interval_steps and numerics.amr_regrid_max_operations must be >= 1");
+  }
+  // Blocks thinner than the deepest ghost stencil would read past their face neighbours.
+  if (config.numerics.amr_root_block_cells != 0 &&
+      (config.numerics.amr_root_block_cells < 4 || config.numerics.amr_root_block_cells > 256)) {
+    throw ConfigError("numerics.amr_root_block_cells must be 0 or in [4, 256]");
   }
   if (!std::isfinite(config.numerics.v02_optional_memory_headroom_fraction) ||
       !(config.numerics.v02_optional_memory_headroom_fraction > 0.0) ||
@@ -3992,6 +3998,7 @@ using internal::roundTripDoubleToString;
   stream << "amr_predictive_event_lookahead_years = " << frozen.config.numerics.amr_predictive_event_lookahead_years << '\n';
   stream << "amr_regrid_interval_steps = " << frozen.config.numerics.amr_regrid_interval_steps << '\n';
   stream << "amr_regrid_max_operations = " << frozen.config.numerics.amr_regrid_max_operations << '\n';
+  stream << "amr_root_block_cells = " << frozen.config.numerics.amr_root_block_cells << '\n';
   stream << "amr_refine_cell_mass_code = " << frozen.config.numerics.amr_refine_cell_mass_code << '\n';
   stream << "amr_refine_jump_threshold = " << frozen.config.numerics.amr_refine_jump_threshold << '\n';
   stream << "amr_refine_jeans_cells = " << frozen.config.numerics.amr_refine_jeans_cells << '\n';
@@ -4488,6 +4495,8 @@ using internal::roundTripDoubleToString;
          << frozen.config.parallel.gravity_memory_safety_margin_fraction << '\n';
   stream << "process_memory_budget_bytes = "
          << frozen.config.parallel.process_memory_budget_bytes << '\n';
+  stream << "process_memory_safety_reserve_bytes = "
+         << frozen.config.parallel.process_memory_safety_reserve_bytes << '\n';
   stream << "process_mpi_unknown_reserve_bytes = "
          << frozen.config.parallel.process_mpi_unknown_reserve_bytes << '\n';
   stream << "process_fftw_unknown_reserve_bytes = "
@@ -5410,6 +5419,18 @@ using internal::roundTripDoubleToString;
   frozen.config.numerics.amr_regrid_max_operations = parseNumber<int>(
       requireString(entries, consumed, "numerics.amr_regrid_max_operations",
                     defaultFor("numerics.amr_regrid_max_operations")), "numerics.amr_regrid_max_operations");
+  // Unset (owner, 31 December 2026): 8 cells a side, or 16 with MHD, whose ghost
+  // memory per cell does not fit MP02 in 8-cell blocks, for a regridding
+  // cosmological cube, whose gas is a lattice; 0 elsewhere. [mhd] is parsed
+  // later, so the deck entry is read here.
+  const auto mhd_entry = entries.find("mhd.enabled");
+  const bool magnetized = mhd_entry != entries.end() && parseBool(mhd_entry->second.value, "mhd.enabled");
+  const bool blocks_by_default = frozen.config.mode.mode == SimulationMode::kCosmoCube &&
+      frozen.config.numerics.amr_regrid_mode == AmrRegridConfigMode::kAutomatic;
+  frozen.config.numerics.amr_root_block_cells = parseNumber<int>(
+      requireString(entries, consumed, "numerics.amr_root_block_cells",
+                    !blocks_by_default ? "0" : magnetized ? "16" : "8"),
+      "numerics.amr_root_block_cells");
   frozen.config.numerics.amr_refine_cell_mass_code = parseFloating(
       requireString(entries, consumed, "numerics.amr_refine_cell_mass_code",
                     defaultFor("numerics.amr_refine_cell_mass_code")), "numerics.amr_refine_cell_mass_code");
@@ -6281,6 +6302,10 @@ using internal::roundTripDoubleToString;
       requireString(entries, consumed, "parallel.process_memory_budget_bytes",
                     defaultFor("parallel.process_memory_budget_bytes")),
       "parallel.process_memory_budget_bytes");
+  frozen.config.parallel.process_memory_safety_reserve_bytes = parseNumber<std::uint64_t>(
+      requireString(entries, consumed, "parallel.process_memory_safety_reserve_bytes",
+                    defaultFor("parallel.process_memory_safety_reserve_bytes")),
+      "parallel.process_memory_safety_reserve_bytes");
   frozen.config.parallel.process_mpi_unknown_reserve_bytes = parseNumber<std::uint64_t>(
       requireString(entries, consumed, "parallel.process_mpi_unknown_reserve_bytes",
                     defaultFor("parallel.process_mpi_unknown_reserve_bytes")),

@@ -1,6 +1,8 @@
 // P-04 item 8: the gas members of the catalogue are the leaf cells, before a
 // refinement, after it and after the derefinement. A gas particle row is not
-// counted beside its cell, and mass split off into a star is counted once.
+// counted beside its cell, and mass split off into a star is counted once. A
+// star and a black hole born in a run have IDs above 2^63, and a particle may
+// carry the number of a gas cell.
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -15,6 +17,7 @@
 #include "cosmosim/core/memory_governor.hpp"
 #include "cosmosim/core/profiling.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
+#include "cosmosim/physics/star_formation.hpp"
 #include "test_require.hpp"
 #include "workflows/internal/halo_catalogue_output.hpp"
 
@@ -122,8 +125,27 @@ int main(int argc, char** argv) {
     // Part of a cell's gas split off into a star: the cell and the star count.
     const double split = 0.25 * state.cells.mass_code[0];
     state.cells.mass_code[0] -= split;
-    addParticle(960000U, core::ParticleSpecies::kStar, 0.25, split);
+    const std::uint64_t star_id = physics::starFormationParticleIdFromBirthKey(12345U, 0U);
+    CHUI_REQUIRE(star_id >= (std::uint64_t{1} << 63U));
+    addParticle(star_id, core::ParticleSpecies::kStar, 0.25, split);
     check(5, 8, 1, split);
+    // The born star is listed by its whole ID, in the catalogue and the tracers.
+    for (const char* name : {"halo_catalog_step_5.json", "halo_catalog_step_5.tracers"}) {
+      std::ifstream input(run / "analysis" / name);
+      const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+      CHUI_REQUIRE(text.find(std::to_string(star_id)) != std::string::npos);
+    }
+    // A black hole born in the run, and a particle numbered like a gas cell.
+    addParticle(physics::starFormationParticleIdFromBirthKey(67890U, 0U), core::ParticleSpecies::kBlackHole, 0.25,
+                1.0);
+    addParticle(state.gas_cells.gas_cell_id[0], core::ParticleSpecies::kDarkMatter, 0.25, 1.0);
+    integrator.step_index = 6;
+    workflows::internal::writeHaloCatalogueIfEnabled(config, state, integrator, services, run);
+    std::ifstream input(run / "analysis" / "halo_catalog_step_6.json");
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    CHUI_REQUIRE(numberAfter(text, "\"dark_matter_count\":") == static_cast<double>(dark + 1U));
+    CHUI_REQUIRE(numberAfter(text, "\"member_count\":") == static_cast<double>(dark + 1U + 8U + 2U));
+    CHUI_REQUIRE(text.find("\"previous_step_index\":5,") != std::string::npos);
   }
   MPI_Finalize();
   return 0;
