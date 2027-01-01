@@ -36,12 +36,14 @@ interval (the target is then taken at the new density). This is first order in t
 | 5. Deck on 1, 2 and 4 ranks with AMR, retry, restart, output, memory | tests, configs | Yes |
 | 6. Remove the refusal, last | `config.cpp` | Yes |
 
-The gate still needs a wave-propagation case (a linear fast wave at the closure's speed) once step 3 exists.
 
 ## Limits
 
 - The refusal stays for non-ideal MHD and cosmic rays with the closure until each is tested; RUN 1 uses neither.
 - PPM projects on eigenvectors built with `c^2` but the thermal pressure. This changes dissipation, not the order.
+
+- A ghost averaged from fine donors in different regimes scales the closure by the effective fraction
+  (`effective_multiphase_ism.md`, "With MHD").
 
 ## Dual energy (owner, 1 January)
 
