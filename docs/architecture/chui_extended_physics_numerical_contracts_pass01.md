@@ -265,6 +265,10 @@ tables).
 * **MPI.** Rank-local leaves; additive LOS integrals reduce per ray; ordered transfer needs
   `mergeRankSegments` (sorted by s then global patch id, overlap refused). The exchange of segment
   records between ranks is NOT implemented in pass 01 (single-rank ordered transfer only; ledger gap).
+  Added 2027-01-01 (`EXP-S03-a`): `orderRaySegments` applies the same order and overlap check to one list
+  in place, so a product holds only the segment list its memory plan counted. It is a new call, and
+  `mergeRankSegments` is unchanged, so callers need no migration. The observable pipeline now gathers
+  sightline samples from all ranks at the root and orders them there.
 * **Lightcone.** `χ(a)` table on ln a (cumulative adaptive conformal-time integrals of the S01 authority,
   cubic Hermite interpolation, bisection inverse). Shell i owns χ between midpoints to its neighbours;
   replicas `⌈χ_max/L⌉`, missing modes k < 2π/L and repeated-structure flag recorded. Temporal weights linear

@@ -1,3 +1,4 @@
+#include "cosmosim/core/root_block_layout.hpp"
 #include "cosmosim/io/ic_reader.hpp"
 #include "io/internal/ic_file_set_common.hpp"
 #include "io/internal/ic_memory_admission.hpp"
@@ -971,6 +972,28 @@ IcReadResult readDistributedGadgetArepoHdf5Ic(
             return values;
           });
 
+  // With fixed root blocks a whole block goes to one rank; gas is routed by the
+  // block holding it, everything else by x as before.
+  std::optional<core::RootBlockLayout> blocks;
+  if (config.numerics.amr_root_block_cells > 0) {
+    std::uint64_t global_gas = 0U;
+    for (const auto& counts : inspection.manifest.num_part_this_file) global_gas += counts[0];
+    blocks = runCollectivePhase<core::RootBlockLayout>(
+        mpi_context, "IC root block layout", [&]() {
+          return core::makeRootBlockLayout(
+              core::boxSizeCode(config), global_gas,
+              static_cast<std::uint32_t>(config.numerics.amr_root_block_cells));
+        });
+  }
+  const auto recordOwner = [&](const ParticleRecord& record) {
+    if (blocks.has_value() &&
+        record.species == static_cast<std::uint32_t>(core::ParticleSpecies::kGas)) {
+      return blocks->blockOwner(
+          blocks->blockOrdinal(record.x, record.y, record.z), mpi_context.worldSize());
+    }
+    return ownerForX(record.x, routing.box_size, mpi_context.worldSize());
+  };
+
   std::set<std::size_t> assigned_files;
   std::array<double, core::k_particle_species_count> local_source_mass{};
   std::array<distributed_audit_internal::CompensatedMassAccumulator, core::k_particle_species_count>
@@ -1071,9 +1094,7 @@ IcReadResult readDistributedGadgetArepoHdf5Ic(
                       static_cast<std::size_t>(mpi_context.worldSize()));
                   if (mpi_context.worldRank() == reader_rank) {
                     for (const ParticleRecord& record : records) {
-                      const int owner = ownerForX(
-                          record.x, routing.box_size,
-                          mpi_context.worldSize());
+                      const int owner = recordOwner(record);
                       internal::serializeIcRecord(
                           record, buckets[static_cast<std::size_t>(owner)]);
                     }
@@ -1152,10 +1173,7 @@ IcReadResult readDistributedGadgetArepoHdf5Ic(
                     validateRecordScientificState(
                         record, policy, routing.box_size,
                         routing.periodic_geometry);
-                    if (ownerForX(
-                            record.x, routing.box_size,
-                            mpi_context.worldSize()) !=
-                        mpi_context.worldRank()) {
+                    if (recordOwner(record) != mpi_context.worldRank()) {
                       throw std::runtime_error(
                           "distributed IC record arrived at the wrong owner");
                     }
