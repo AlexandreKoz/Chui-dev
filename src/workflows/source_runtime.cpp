@@ -65,6 +65,7 @@
 #include "cosmosim/workflows/hydro_shadow_chronology.hpp"
 #include "cosmosim/workflows/runtime_services.hpp"
 #include "workflows/internal/gas_cell_ownership.hpp"
+#include "parallel/internal/distributed_memory_support.hpp"
 #include "workflows/internal/gas_composition_cache.hpp"
 #include "workflows/internal/mpi_stage_collective_decision.hpp"
 #include "workflows/internal/particle_id_registry.hpp"
@@ -3234,6 +3235,24 @@ class SourceRuntimeImpl final : public SourceRuntime {
     state.sidecars.upsert(std::move(block));
   }
 
+  // Test seam (COSMOSIM_MPI_TEST_FAULT="refuse.<owner>:<world rank>"): that
+  // rank's governor has no room left when it next asks for `owner`.
+  [[nodiscard]] core::MemoryReservation starveForTest(std::string_view owner) const {
+#if COSMOSIM_ENABLE_TESTS
+    if (m_memory_governor != nullptr) {
+      try {
+        parallel::internal::injectMpiTestFault(m_mpi_context, "refuse." + std::string(owner));
+      } catch (const std::runtime_error&) {
+        return m_memory_governor->reserve(core::MemoryClass::kPhaseResident,
+                                          m_memory_governor->availableAdmissionBytes(), "test.ballast");
+      }
+    }
+#else
+    static_cast<void>(owner);
+#endif
+    return {};
+  }
+
   [[nodiscard]] std::uint64_t shadowEvidenceBudget() const noexcept {
     const physics::ChemistryShadowConfig& shadow = m_thermochemistry->config().shadow;
     return shadow.interval_evidence_cells != 0U ? shadow.interval_evidence_cells : shadow.max_cells;
@@ -3256,6 +3275,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     core::MemoryReservation scratch;
     std::exception_ptr failure;
     try {
+      const core::MemoryReservation starved = starveForTest("sources.chemistry_shadow.evidence_candidates");
       if (m_memory_governor != nullptr && keep != 0U) {
         scratch = m_memory_governor->reserve(
             core::MemoryClass::kPhaseResident,
@@ -3312,6 +3332,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
           std::pair<std::uint64_t, std::uint64_t>{threshold, std::numeric_limits<std::uint64_t>::max()}) -
           lowest.begin());
       // Held until the interval closes, so the lease lives beside the sample.
+      const core::MemoryReservation starved = starveForTest("sources.chemistry_shadow.evidence_sample");
       if (m_memory_governor != nullptr && chosen != 0U) {
         m_shadow_sample_lease = m_memory_governor->reserve(
             core::MemoryClass::kPhaseResident,
@@ -3696,6 +3717,7 @@ class SourceRuntimeImpl final : public SourceRuntime {
     physics::BaryonicSourceStage stage(*m_thermochemistry, m_source_stage_config);
     const internal::MpiStageCollectiveDecision decision(m_mpi_context);
     core::StageTransaction transaction("sources.baryonic_stage", m_memory_governor, &decision);
+    const core::MemoryReservation starved_rows = starveForTest("sources.baryonic_stage.staged_rows");
     (void)transaction.reserve(core::MemoryClass::kPhaseResident,
                               physics::BaryonicSourceStage::stagingBytes(
                                   row_count, context.state.gas_composition.laneCount()),
@@ -3712,6 +3734,8 @@ class SourceRuntimeImpl final : public SourceRuntime {
             core::checkedSizeAdd(composition.sparseActiveRowCount(),
                                  stage.sparseRowsToActivate(),
                                  "adaptive chemistry sparse row capacity"));
+        const core::MemoryReservation starved =
+            starveForTest("sources.baryonic_stage.adaptive_chemistry_rows");
         sparse_capacity.execute(
             m_memory_governor, core::MemoryClass::kCanonicalPersistent,
             "sources.baryonic_stage.adaptive_chemistry_rows");
