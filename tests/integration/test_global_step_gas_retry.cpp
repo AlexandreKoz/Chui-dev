@@ -462,6 +462,41 @@ int main(int argc, char** argv) {
                      wf::GlobalStepTestRejectPoint::kAfterSecondSourceHalf, false, /*gravity_limited=*/true);
         runPatchCase(workspace.root(), "gravity_hydro", rank, world_size, false, 2U,
                      wf::GlobalStepTestRejectPoint::kAfterHydro, false, /*gravity_limited=*/true);
+        // A restart written right after a rebalance carries no force (the rows
+        // moved). The resumed run and the run that never stopped must still
+        // choose the same gravity-limited step.
+        const std::filesystem::path root = workspace.root();
+        std::string config = configText("moved_restart", world_size, false);
+        const std::string off = "decomposition_runtime_rebalance_enabled = false";
+        config.replace(config.find(off), off.size(),
+                       "decomposition_runtime_rebalance_enabled = true\ndecomposition_rebalance_imbalance_trigger = 1.0");
+        const std::string anchor = "hierarchical_max_rung = 0\n";
+        config.insert(config.find(anchor) + anchor.size(), "gravity_timestep_eta = 0.000000001\n");
+        const auto frozen = co::loadFrozenConfigFromString(config, "moved_restart");
+        const wf::ReferenceWorkflowRunner runner(frozen);
+        const co::SimulationState initial = barState(1024U, world_size);
+        for (std::uint64_t steps = 1; steps <= 3; ++steps) {
+          const std::string tag = "moved_" + std::to_string(steps);
+          const auto opening = runner.run(root / (tag + "_opening"), {.dt_time_code = k_dt, .write_outputs = true,
+              .initial_state_override = &initial, .max_steps_override = steps});
+          const auto opening_read = cosmosim::io::readRestartCheckpointHdf5(opening.restart_path);
+          const auto direct = runner.run(root / (tag + "_direct"), {.dt_time_code = k_dt, .write_outputs = true,
+              .initial_state_override = &initial, .max_steps_override = steps + 1U});
+          const auto resumed = runner.run(root / (tag + "_resumed"), {.dt_time_code = k_dt, .write_outputs = true,
+              .restart_state_override = &opening_read, .max_steps_override = 1});
+          const auto direct_read = cosmosim::io::readRestartCheckpointHdf5(direct.restart_path);
+          const auto resumed_read = cosmosim::io::readRestartCheckpointHdf5(resumed.restart_path);
+          if (rank == 0) {
+            std::printf("case %s np=%d saved_force=%d direct dt=%.17g resumed dt=%.17g\n", tag.c_str(), world_size,
+                        int(opening_read.gravity_force_cache.valid), direct_read.integrator_state.dt_time_code,
+                        resumed_read.integrator_state.dt_time_code);
+          }
+          std::fflush(stdout);
+          CHUI_REQUIRE(direct_read.integrator_state.dt_time_code < 0.5 * k_dt);
+          CHUI_REQUIRE(resumed_read.integrator_state.dt_time_code == direct_read.integrator_state.dt_time_code);
+          CHUI_REQUIRE(resumed_read.integrator_state.current_time_code == direct_read.integrator_state.current_time_code);
+          requireSameById(resumed_read.state, direct_read.state, 1024U);
+        }
       } else if (mode == "hydro") {
         // Hydro and gravity only, rejected on a later step without a regrid.
         runPatchCase(workspace.root(), "hydro_after_hydro", rank, world_size, false, 2U,
