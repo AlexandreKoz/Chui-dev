@@ -263,7 +263,8 @@ void runCandidateRegridTransaction(
     core::SimulationState& state, const parallel::MpiContext& mpi,
     core::MemoryGovernor* governor, bool topology_work,
     std::span<const CandidateRegridStage> stages,
-    const CandidateRegridRecordStage& controller, std::string_view controller_name) {
+    const CandidateRegridRecordStage& controller, std::string_view controller_name,
+    const CandidateRegridNextStepBytes& next_step_bytes) {
   // Declaration order is the lifetime proof (destroyed in reverse): every
   // lease outlives the storage it admits, and the publication token (which
   // owns the controller lease once prepared) outlives the candidate and the
@@ -399,6 +400,21 @@ void runCandidateRegridTransaction(
             core::checkedMemoryBytesAdd(live - old_lanes - old_controller, new_controller,
                                         "regrid committed baseline"),
             publish_structure, "regrid committed registry structure");
+        // A24: refuse the new mesh while the old state is still authoritative
+        // if the next step is known not to fit: its reservations on top of the
+        // baseline the regrid leaves exceed the process budget (0 = none).
+        if (topology_work && next_step_bytes) {
+          const std::uint64_t state_after = core::checkedMemoryBytesAdd(
+              core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state)) - old_lanes,
+              candidate_bytes, "regrid next-step state");
+          const std::uint64_t needed = next_step_bytes(*candidate, state_after);
+          const std::uint64_t limit = governor->snapshot().hard_limit_bytes;
+          if (limit != 0U && (final_baseline > limit || needed > limit - final_baseline)) {
+            throw core::MemoryAdmissionError("regrid refused: the regridded run holds " +
+                std::to_string(final_baseline) + " bytes, its next step needs at least " + std::to_string(needed) +
+                " more, and the process memory budget is " + std::to_string(limit));
+          }
+        }
         parallel::internal::injectMpiTestFault(mpi, "regrid_final_accounting");
         publication.emplace(governor->prepareBaselineCommit(
             final_baseline, std::move(controller_lease)));

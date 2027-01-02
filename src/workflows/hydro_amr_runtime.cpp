@@ -6316,8 +6316,25 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
     const auto prior_mhd_binding = m_mhd != nullptr ? m_mhd->checkpointRegridBinding()
         : internal::MhdRuntimeBridge::RegridBindingCheckpoint{};
     try {
-      internal::runCandidateRegridTransaction(
-          context.state, m_mpi_context, m_memory_governor, true, stages, controller, controller_name);
+      // What the next step holds for certain beyond the baseline: the safety
+      // reserve, the global-step retry copy of the state and the composition
+      // transport buffers.
+      const auto next_step_bytes = [this](const core::SimulationState& candidate, std::uint64_t state_bytes) {
+        std::uint64_t bytes = core::checkedMemoryBytesAdd(
+            m_config.parallel.process_memory_safety_reserve_bytes,
+            m_config.numerics.global_step_max_retries > 0 ? state_bytes : 0U, "regrid next-step headroom");
+        if (candidate.gas_composition.enabled()) {
+          bytes = core::checkedMemoryBytesAdd(bytes, core::checkedMemoryBytesAdd(
+              physics::CompositionFluxAccumulator::deltaBufferBytes(
+                  candidate.gas_composition.laneCount(), candidate.cells.size()),
+              core::checkedMemoryBytesMultiply(static_cast<std::uint64_t>(candidate.cells.size()), sizeof(double),
+                                               "regrid next-step composition accepted mass"),
+              "regrid next-step composition buffers"), "regrid next-step headroom");
+        }
+        return bytes;
+      };
+      internal::runCandidateRegridTransaction(context.state, m_mpi_context, m_memory_governor, true, stages,
+                                              controller, controller_name, next_step_bytes);
     } catch (...) {
       if (m_mhd != nullptr) m_mhd->discardRegridBinding(prior_mhd_binding);
       throw;

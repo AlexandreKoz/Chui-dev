@@ -1,0 +1,169 @@
+diff --git a/src/workflows/hydro_amr_runtime.cpp b/src/workflows/hydro_amr_runtime.cpp
+index 2fa3a3b9..36ca8011 100644
+--- a/src/workflows/hydro_amr_runtime.cpp
++++ b/src/workflows/hydro_amr_runtime.cpp
+@@ -1,6 +1,7 @@
+ #include "cosmosim/workflows/hydro_amr_runtime.hpp"
+ #include "cosmosim/core/build_config.hpp"
+ 
++#include <cstdlib>
+ #include <algorithm>
+ #include <bit>
+ #include <array>
+@@ -5391,6 +5392,7 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
+     if (m_config.numerics.amr_regrid_mode != core::AmrRegridConfigMode::kAutomatic) {
+       return;
+     }
++    if (std::getenv("MEMPROBE_NO_REGRID") != nullptr) return;
+     const std::uint64_t interval = static_cast<std::uint64_t>(m_config.numerics.amr_regrid_interval_steps);
+     const std::uint64_t step = context.integrator_state.step_index + 1U;
+     if (step % interval != 0U) {
+diff --git a/src/workflows/time_coordinator.cpp b/src/workflows/time_coordinator.cpp
+index 2e841b80..74651e13 100644
+--- a/src/workflows/time_coordinator.cpp
++++ b/src/workflows/time_coordinator.cpp
+@@ -1,3 +1,15 @@
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <malloc.h>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unistd.h>
+ #include "cosmosim/neutrinos/neutrino_particles.hpp"
+ #include "cosmosim/workflows/time_coordinator.hpp"
+ #include "cosmosim/core/stage_transaction.hpp"
+@@ -52,6 +64,94 @@
+ #include "cosmosim/workflows/analysis_runtime.hpp"
+ #include "cosmosim/workflows/output_restart_runtime.hpp"
+ 
++
++namespace cosmosim::workflows::memprobe {
++struct Sample { long rss = 0, pss = 0; std::size_t live = 0, free = 0; std::uint64_t reserved = 0, committed = 0, accounted = 0, safety = 0; };
++inline std::atomic<const char*> g_stage{"startup"};
++inline std::atomic<std::uint64_t> g_step{0};
++inline std::atomic<core::MemoryGovernor*> g_governor{nullptr};
++inline std::mutex g_mutex;
++inline const char* dir() { static const char* d = std::getenv("MEMPROBE_DIR"); return d; }
++inline Sample take() {
++  Sample s;
++  std::ifstream r("/proc/self/smaps_rollup");
++  for (std::string key; r >> key;) {
++    if (key == "Rss:") r >> s.rss;
++    else if (key == "Pss:") r >> s.pss;
++  }
++  const struct mallinfo2 m = mallinfo2();
++  s.live = (m.uordblks + m.hblkhd) / 1024;
++  s.free = m.fordblks / 1024;
++  if (auto* g = g_governor.load()) {
++    const auto snap = g->snapshot();
++    s.reserved = snap.reserved_bytes / 1024;
++    s.committed = snap.committed_bytes / 1024;
++    s.accounted = snap.accounted_bytes / 1024;
++    for (const auto& o : g->ownerTelemetry())
++      if (o.label == "workflow.safety_reserve") s.safety = o.live_bytes / 1024;
++  }
++  return s;
++}
++inline void emit(const char* tag, std::uint64_t step, const char* stage, const Sample& s) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  std::ofstream o(std::string(dir()) + "/stage." + std::to_string(getpid()), std::ios::app);
++  o << tag << ' ' << step << ' ' << stage << ' ' << s.rss << ' ' << s.pss << ' ' << s.live << ' ' << s.free << ' '
++    << s.reserved << ' ' << s.committed << ' ' << s.accounted << ' ' << s.safety << '\n';
++}
++// Largest resident sample seen inside each stage, with the values taken at the same instant.
++inline void startSampler() {
++  static std::once_flag once;
++  std::call_once(once, [] {
++    std::thread([] {
++      Sample best;
++      const char* stage = g_stage.load();
++      std::uint64_t step = g_step.load();
++      for (;;) {
++        const char* now = g_stage.load();
++        const std::uint64_t now_step = g_step.load();
++        if (now != stage || now_step != step) {
++          if (best.rss > 0) emit("peak", step, stage, best);
++          best = Sample{};
++          stage = now;
++          step = now_step;
++        }
++        const Sample s = take();
++        if (s.rss > best.rss) best = s;
++        std::this_thread::sleep_for(std::chrono::milliseconds(100));
++      }
++    }).detach();
++  });
++}
++inline void mark(const char* stage, std::uint64_t step, core::MemoryGovernor* governor) {
++  if (dir() == nullptr) return;
++  g_governor.store(governor);
++  g_step.store(step);
++  g_stage.store(stage);
++  startSampler();
++  emit("at", step, stage, take());
++}
++inline void census(const core::SimulationState& state, std::uint64_t step, int rank) {
++  if (dir() == nullptr) return;
++  std::map<int, std::array<std::uint64_t, 3>> levels;  // patches, cells, faces
++  for (std::size_t i = 0; i < state.patches.level.size(); ++i) {
++    auto& e = levels[state.patches.level[i]];
++    const auto cells = static_cast<std::uint64_t>(state.patches.cell_count[i]);
++    const auto n = static_cast<std::uint64_t>(std::llround(std::cbrt(static_cast<double>(cells))));
++    e[0] += 1;
++    e[1] += cells;
++    e[2] += 3 * n * n * (n + 1);
++  }
++  std::lock_guard<std::mutex> lock(g_mutex);
++  std::ofstream o(std::string(dir()) + "/census." + std::to_string(getpid()), std::ios::app);
++  for (const auto& [level, e] : levels)
++    o << step << ' ' << rank << ' ' << level << ' ' << e[0] << ' ' << e[1] << ' ' << e[2] << ' ' << state.particles.size() << '\n';
++}
++inline void endStep() {
++  static const bool trim = std::getenv("MEMPROBE_TRIM") != nullptr;
++  if (trim) malloc_trim(0);
++}
++}  // namespace cosmosim::workflows::memprobe
++
+ namespace cosmosim::workflows {
+ namespace {
+ 
+@@ -1833,6 +1933,7 @@ void TimeCoordinator::runRungZeroSegment(
+       integrator_state.dt_time_code = resume_dt_after_step;
+     }
+ 
++    memprobe::mark("post_step", integrator_state.step_index, m_services.memory_governor);
+     const std::array runtime_reports{
+         core::collectSimulationMemoryReport(state, &workspace),
+         core::collectSchedulerMemoryReport(
+@@ -1897,6 +1998,7 @@ void TimeCoordinator::runRungZeroSegment(
+         hydro_ghost_exchange_bytes > 0;
+     const bool long_range_field_was_current =
+         integrator_state.pm_source_generation == state.gravitySourceGeneration();
++    memprobe::mark("rebalance", integrator_state.step_index, m_services.memory_governor);
+     const bool particle_decomposition_changed = m_migration_balance.rebalance(
+         state,
+         particle_scheduler,
+@@ -1981,6 +2083,9 @@ void TimeCoordinator::runRungZeroSegment(
+         console_status.memory_pressure = std::string(core::memoryPressureLabel(
+             memory_report->governor_snapshot->pressure));
+       }
++      memprobe::endStep();
++      memprobe::census(state, console_status.step_index, m_services.mpi_context.worldRank());
++      memprobe::mark("end_step", console_status.step_index, m_services.memory_governor);
+       m_services.console_reporter->emitStep(console_status);
+     }
+   }
+@@ -3596,6 +3701,7 @@ void TimeCoordinator::dispatchStage(
+         stage_name + ".invocations", 1U);
+   }
+ 
++  memprobe::mark(core::integrationStageName(context.stage).data(), context.integrator_state.step_index, m_services.memory_governor);
+   coordinatePmRefreshDirective(context);
+ 
+   const std::uint64_t cell_generation_before_stage = context.state.cellIndexGeneration();

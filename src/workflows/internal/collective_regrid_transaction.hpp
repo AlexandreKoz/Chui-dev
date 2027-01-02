@@ -158,10 +158,19 @@ class CandidateRegridRecordStage {
 
 // Global topology work has a private copy of the affected lanes on EVERY
 // rank. Controller-only work prepares only its named block.
+// Bytes the next step is known to hold on top of the governor baseline, given
+// the candidate and the report-owned size of the simulation state alone after
+// publication (not the whole baseline, which also covers meshes and module
+// buffers). It must be a lower bound, so that a run that fits is never refused:
+// reservations that are only sized mid-step are left out.
+using CandidateRegridNextStepBytes = std::function<std::uint64_t(
+    const core::SimulationState& candidate, std::uint64_t state_bytes_after_publication)>;
+
 void runCandidateRegridTransaction(
     core::SimulationState& state, const parallel::MpiContext& mpi,
     core::MemoryGovernor* governor, bool topology_work,
     std::span<const CandidateRegridStage> stages,
-    const CandidateRegridRecordStage& controller, std::string_view controller_name);
+    const CandidateRegridRecordStage& controller, std::string_view controller_name,
+    const CandidateRegridNextStepBytes& next_step_bytes = {});
 
 }  // namespace cosmosim::workflows::internal
