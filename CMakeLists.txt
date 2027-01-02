@@ -2250,6 +2250,14 @@ if(COSMOSIM_ENABLE_TESTS)
         endif()
       endforeach()
     endforeach()
+    # B19: a dark-matter-only run keeps its long-range field across a migration.
+    add_executable(test_integration_dmo_migration_pm_reuse_mpi tests/integration/test_dmo_migration_pm_reuse_mpi.cpp)
+    target_link_libraries(test_integration_dmo_migration_pm_reuse_mpi PRIVATE cosmosim_all)
+    add_test(NAME integration_dmo_migration_pm_reuse_mpi_np2
+      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+              $<TARGET_FILE:test_integration_dmo_migration_pm_reuse_mpi> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(integration_dmo_migration_pm_reuse_mpi_np2 PROPERTIES
+      LABELS "integration;gravity;mpi" RUN_SERIAL TRUE TIMEOUT 600)
     # B17: a run resumed from a checkpoint written after a migration is bit exact.
     add_executable(test_integration_restart_after_migration_mpi tests/integration/test_restart_after_migration_mpi.cpp)
     target_link_libraries(test_integration_restart_after_migration_mpi PRIVATE cosmosim_all)
