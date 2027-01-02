@@ -143,7 +143,7 @@ says so, and the memory of a resume is not fully shown to be admitted. All 706 r
 `mpi-hdf5-fftw-checked` preset for full runs once #306 merged. The last full run, at `91bd6d2e`, passed 727 of 731 and
 covers everything up to #323; its four failures were the composition derefine restart and hydro cases, a test fault
 fixed by #322. A later full run at `9cdd7dd6`
-passed 732 of 732 and covers everything up to #332, so no test was pending a full run then. A full run at `7d801d2a` passed 771 of 771 and covers everything up to #368 except #366, which was still open. A later full run at `a4bc89f1` passed 781 of 781 and covers everything up to #372 and #375. Tests added or changed by #376 to #380 are **pending** a later full run, except the `BAR-C03`, `RBA-K03` and `RBA-K05` tests, run at `5007361f` (see below). **Lacks** counts the conditions not met. Requirements no
+passed 732 of 732 and covers everything up to #332, so no test was pending a full run then. A full run at `7d801d2a` passed 771 of 771 and covers everything up to #368 except #366, which was still open. A later full run at `a4bc89f1` passed 781 of 781 and covers everything up to #372 and #375. Tests added or changed by #373, #374 and #376 to #380 are **pending** a later full run, except the `BAR-C03`, `RBA-K03` and `RBA-K05` tests, run at `5007361f` (see below). **Lacks** counts the conditions not met. Requirements no
 merged pull request worked on are in the next table.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete | Lacks |
