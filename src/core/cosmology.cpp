@@ -440,6 +440,13 @@ double LambdaCdmBackground::scaleFactorAfterCosmicTimeSi(
   if (elapsed_time_si == 0.0) {
     return scale_factor_begin;
   }
+  // Below this the neglected term, of order (H dt)^2, is under one unit in the
+  // last place, while the quadrature interval is a few units wide and the
+  // inversion below cannot converge on it.
+  const double first_order = hubbleSi(scale_factor_begin) * elapsed_time_si;
+  if (first_order < 1.0e-12) {
+    return scale_factor_begin * (1.0 + first_order);
+  }
   // f(x) = t(a_begin -> a_begin e^x) - elapsed, strictly increasing in x.
   const double ln_begin = std::log(scale_factor_begin);
   // a(x) = a_begin e^x. Evaluated as a product, not exp(ln_begin + x): for a

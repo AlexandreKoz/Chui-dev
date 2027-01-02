@@ -134,7 +134,10 @@ measured rebalance commits an actual particle-ownership change, is persisted in
 `/distributed_gravity/state` and provenance, and is restored before TreePM use.
 The dense-row acceleration cache is invalidated immediately on such a commit,
 so a checkpoint written after migration honestly stores `cache.valid=false`
-rather than stale row-indexed force history.
+rather than stale row-indexed force history. The global-step (rung-zero) loop
+then evaluates the force again before it chooses the next timestep, both in the
+run that continues and in a run resumed from that checkpoint, so the two apply
+the same gravity limit.
 
 `provenance_v6` introduced the normalized tree-opening criterion, theta,
 relative-force tolerance, and relative-acceleration floor. Current writers emit
@@ -1100,3 +1103,9 @@ far (one `uint64`, not particle indexed, written on every rank). The black hole 
 that numbering, so a resumed run must continue it; before this record it restarted at zero and feedback was skipped as
 already committed until the count caught up. A checkpoint without the record continues past the newest stored cursor,
 which keeps feedback running but is not bit-identical to the uninterrupted run.
+
+## Star formation ledger precision
+
+The `star_formation` module sidecar writes every floating point ledger value with 17 significant digits, so a
+resumed run continues its cumulative ledgers exactly. Restart files written earlier hold 6 digits; they load, and
+their ledgers keep that rounding.

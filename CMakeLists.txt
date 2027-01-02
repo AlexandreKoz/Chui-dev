@@ -712,6 +712,7 @@ target_link_libraries(cosmosim_analysis PUBLIC cosmosim_parallel)
 add_library(cosmosim_mhd STATIC
   src/mhd/internal/mhd_sha256.cpp
   src/mhd/mhd_amr.cpp
+  src/mhd/mhd_eos.cpp
   src/mhd/mhd_geometry.cpp
   src/mhd/mhd_induction.cpp
   src/mhd/mhd_initial_conditions.cpp
@@ -1924,8 +1925,9 @@ if(COSMOSIM_ENABLE_TESTS)
   set_tests_properties(unit_mhd_dual_energy_shock PROPERTIES LABELS "mhd;unit")
   add_test(NAME unit_mhd_dual_energy_shock_heat COMMAND test_unit_mhd_dual_energy shock-heat)
   add_test(NAME unit_mhd_dual_energy_shock_loss COMMAND test_unit_mhd_dual_energy shock-heat-off)
+  # Each runs for over 120 s on a slow 4-CPU machine, so they take the long limit (owner, 2 January 2027).
   set_tests_properties(unit_mhd_dual_energy_shock_heat unit_mhd_dual_energy_shock_loss
-    PROPERTIES LABELS "mhd;unit")
+    PROPERTIES LABELS "mhd;unit" TIMEOUT 300)
 
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
   target_link_libraries(test_unit_mhd_uct_face_consistency PRIVATE cosmosim_mhd)
@@ -2146,6 +2148,10 @@ if(COSMOSIM_ENABLE_TESTS)
   add_executable(test_unit_effective_multiphase_ism tests/unit/test_effective_multiphase_ism.cpp)
   target_link_libraries(test_unit_effective_multiphase_ism PRIVATE cosmosim_all)
   add_test(NAME unit_effective_multiphase_ism COMMAND test_unit_effective_multiphase_ism)
+  add_executable(test_unit_mhd_effective_eos tests/unit/mhd/test_mhd_effective_eos.cpp)
+  target_link_libraries(test_unit_mhd_effective_eos PRIVATE cosmosim_all)
+  add_test(NAME unit_mhd_effective_eos COMMAND test_unit_mhd_effective_eos)
+  set_tests_properties(unit_mhd_effective_eos PROPERTIES LABELS "mhd;unit")
   add_executable(test_unit_black_hole_agn tests/unit/test_black_hole_agn.cpp)
   target_link_libraries(test_unit_black_hole_agn PRIVATE cosmosim_all)
   add_test(NAME unit_black_hole_agn COMMAND test_unit_black_hole_agn)
@@ -2261,6 +2267,22 @@ if(COSMOSIM_ENABLE_TESTS)
         endif()
       endforeach()
     endforeach()
+    # B19: a dark-matter-only run keeps its long-range field across a migration.
+    add_executable(test_integration_dmo_migration_pm_reuse_mpi tests/integration/test_dmo_migration_pm_reuse_mpi.cpp)
+    target_link_libraries(test_integration_dmo_migration_pm_reuse_mpi PRIVATE cosmosim_all)
+    add_test(NAME integration_dmo_migration_pm_reuse_mpi_np2
+      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+              $<TARGET_FILE:test_integration_dmo_migration_pm_reuse_mpi> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(integration_dmo_migration_pm_reuse_mpi_np2 PROPERTIES
+      LABELS "integration;gravity;mpi" RUN_SERIAL TRUE TIMEOUT 600)
+    # B17: a run resumed from a checkpoint written after a migration is bit exact.
+    add_executable(test_integration_restart_after_migration_mpi tests/integration/test_restart_after_migration_mpi.cpp)
+    target_link_libraries(test_integration_restart_after_migration_mpi PRIVATE cosmosim_all)
+    add_test(NAME integration_restart_after_migration_mpi_np2
+      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+              $<TARGET_FILE:test_integration_restart_after_migration_mpi> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(integration_restart_after_migration_mpi_np2 PROPERTIES
+      LABELS "integration;restart;mpi" RUN_SERIAL TRUE TIMEOUT 600)
     # A2: a rejected global step with gas is rolled back and retried.
     add_executable(test_integration_global_step_gas_retry_mpi tests/integration/test_global_step_gas_retry.cpp)
     target_link_libraries(test_integration_global_step_gas_retry_mpi PRIVATE cosmosim_all)
@@ -2298,7 +2320,17 @@ if(COSMOSIM_ENABLE_TESTS)
       chui_add_lifecycle_test(lifecycle_amr_gas tests/integration/test_lifecycle_amr_gas.cpp)
       chui_add_lifecycle_test(lifecycle_amr_gas_blocks tests/integration/test_lifecycle_amr_gas.cpp)
       target_compile_definitions(test_integration_lifecycle_amr_gas_blocks PRIVATE CHUI_LIFECYCLE_BLOCKS)
+      chui_add_lifecycle_test(lifecycle_amr_gas_blocks_derefined tests/integration/test_lifecycle_amr_gas.cpp)
+      target_compile_definitions(test_integration_lifecycle_amr_gas_blocks_derefined
+        PRIVATE CHUI_LIFECYCLE_BLOCKS CHUI_LIFECYCLE_BLOCKS_LATE)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
+      chui_add_lifecycle_test(lifecycle_agn tests/integration/test_lifecycle_agn.cpp)
+      chui_add_lifecycle_test(lifecycle_bh_torque tests/integration/test_lifecycle_agn.cpp)
+      target_compile_definitions(test_integration_lifecycle_bh_torque PRIVATE CHUI_LIFECYCLE_TORQUE)
+      chui_add_lifecycle_test(lifecycle_bh_suppressed tests/integration/test_lifecycle_agn.cpp)
+      target_compile_definitions(test_integration_lifecycle_bh_suppressed PRIVATE CHUI_LIFECYCLE_SUPPRESSED)
+      chui_add_lifecycle_test(lifecycle_bh_seeding tests/integration/test_lifecycle_agn.cpp)
+      target_compile_definitions(test_integration_lifecycle_bh_seeding PRIVATE CHUI_LIFECYCLE_SEEDING)
       add_test(NAME integration_lifecycle_observables_maps_ranks
         COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
                 ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
@@ -2315,6 +2347,43 @@ if(COSMOSIM_ENABLE_TESTS)
           set_tests_properties(integration_observables_command_resume_mpi_np${chui_obs_np} PROPERTIES
             LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
             FIXTURES_REQUIRED lifecycle_observables_runs)
+        endforeach()
+      endif()
+      if(Python3_Interpreter_FOUND)
+        foreach(chui_agn_np IN ITEMS 1 2 4)
+          add_test(NAME integration_agn_channels_command_resume_mpi_np${chui_agn_np}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_agn_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_agn_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_agn/np${chui_agn_np}/inputs)
+          set_tests_properties(integration_agn_channels_command_resume_mpi_np${chui_agn_np} PROPERTIES
+            LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED lifecycle_agn_runs)
+          add_test(NAME integration_agn_overlap_command_resume_mpi_np${chui_agn_np}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_agn_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_agn_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_agn/np${chui_agn_np}/inputs two_holes)
+          set_tests_properties(integration_agn_overlap_command_resume_mpi_np${chui_agn_np} PROPERTIES
+            LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED lifecycle_agn_runs)
+          # RBA-K03: the same, from the torque and suppressed supply decks.
+          foreach(chui_supply IN ITEMS torque suppressed)
+            set(chui_supply_test integration_bh_${chui_supply}_command_resume_mpi_np${chui_agn_np})
+            add_test(NAME ${chui_supply_test}
+              COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_agn_command_resume.py
+                ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_agn_np}
+                ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_bh_${chui_supply}/np${chui_agn_np}/inputs)
+            set_tests_properties(${chui_supply_test} PROPERTIES
+              LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+              FIXTURES_REQUIRED lifecycle_bh_${chui_supply}_runs)
+          endforeach()
+          # RBA-K05: the same, from the deck that seeds its black hole.
+          add_test(NAME integration_bh_seeding_command_resume_mpi_np${chui_agn_np}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_agn_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_agn_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_bh_seeding/np${chui_agn_np}/inputs)
+          set_tests_properties(integration_bh_seeding_command_resume_mpi_np${chui_agn_np} PROPERTIES
+            LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED lifecycle_bh_seeding_runs)
         endforeach()
       endif()
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
@@ -2356,6 +2425,29 @@ if(COSMOSIM_ENABLE_TESTS)
             FIXTURES_REQUIRED lifecycle_amr_gas_adaptive_runs)
         endforeach()
       endif()
+      # BAR-C03: the adaptive case with derefinement and in the other three modes.
+      foreach(chui_case IN ITEMS derefined:BLOCKS cluster:CLUSTER cosmo:COSMO zoom:ZOOM)
+        string(REPLACE ":" ";" chui_case_parts ${chui_case})
+        list(GET chui_case_parts 0 chui_case_name)
+        list(GET chui_case_parts 1 chui_case_macro)
+        chui_add_lifecycle_test(lifecycle_amr_gas_adaptive_${chui_case_name}
+          tests/integration/test_lifecycle_amr_gas.cpp)
+        target_compile_definitions(test_integration_lifecycle_amr_gas_adaptive_${chui_case_name}
+          PRIVATE CHUI_LIFECYCLE_ADAPTIVE CHUI_LIFECYCLE_${chui_case_macro})
+        if(Python3_Interpreter_FOUND)
+          foreach(chui_resume_np IN ITEMS 1 2 4)
+            set(chui_resume_test integration_chemistry_adaptive_${chui_case_name}_resume_mpi_np${chui_resume_np})
+            add_test(NAME ${chui_resume_test}
+              COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_chemistry_adaptive_resume.py
+                ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness>
+                ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_amr_gas_adaptive_${chui_case_name}/np${chui_resume_np}/inputs
+                ${chui_resume_np})
+            set_tests_properties(${chui_resume_test} PROPERTIES
+              LABELS "integration;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800
+              FIXTURES_REQUIRED lifecycle_amr_gas_adaptive_${chui_case_name}_runs)
+          endforeach()
+        endif()
+      endforeach()
       chui_add_lifecycle_test(lifecycle_amr_gas_three_level tests/integration/test_lifecycle_amr_gas.cpp)
       target_compile_definitions(test_integration_lifecycle_amr_gas_three_level PRIVATE CHUI_LIFECYCLE_THREE_LEVEL)
       chui_add_lifecycle_test(lifecycle_hydro_muscl_ppm tests/integration/test_lifecycle_hydro_schemes.cpp)

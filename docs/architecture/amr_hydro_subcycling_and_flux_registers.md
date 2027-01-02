@@ -185,3 +185,12 @@ exchanges only the neighbours of the levels it advances, so the recursive driver
 the all-level neighbours, before any level advances. Its level sweeps set
 `DistributedAmrHydroExchange::remote_patches_cover_swept_levels_only` and check only patches with active cells. Every
 other sweep checks every local patch. A caller that sets the flag must do the full check itself.
+
+## Sweep geometry memory
+
+`AmrHydroPatchGeometry::faces` (one `AmrHydroFaceDescriptor` per face of `geometry.faces`) is a descriptive record that
+no sweep reads. The synchronized sweep builds its patch geometries with `AmrHydroGeometryOptions::face_descriptors =
+false`, and admits them with the matching `amrHydroGeometryCapacity(..., false)` bound. All other geometry arrays, and
+the numerics, are unchanged. Migration note: both the option and the capacity argument default to `true`, so other
+callers keep the previous behaviour; a new caller that turns the option off must not read `faces` or call
+`internalFaceIndices()`, which would then be empty.

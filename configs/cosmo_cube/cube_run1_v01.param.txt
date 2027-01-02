@@ -1,5 +1,5 @@
-# RUN 1 (order A27): RUN 0 plus ideal MHD, black holes and AGN. REFUSED AT STARTUP today:
-# MHD with the effective multiphase ISM waits for order B13. See docs/swarm/orders/a27.md.
+# RUN 1 (order A27): RUN 0 plus ideal MHD, black holes and AGN. Order B13 admits MHD with the
+# effective multiphase ISM. NOT a qualified science run; see docs/swarm/orders/a27.md.
 # Initial conditions and data tables as in cube_run0_v01.param.txt.
 schema_version = 1
 
@@ -72,7 +72,8 @@ hydro_solver = godunov_fv
 # Cold, fast gas needs the auxiliary thermal energy.
 # MHD carries its own dual energy (mhd.dual_energy).
 hydro_dual_energy = off
-treepm_pm_grid = 64
+# Twice the 64 particles per side (owner, 1 January 2027). Change it with the particle count.
+treepm_pm_grid = 128
 treepm_asmth_cells = 1.25
 treepm_rcut_cells = 6.25
 treepm_assignment_scheme = tsc

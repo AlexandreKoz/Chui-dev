@@ -1359,6 +1359,8 @@ core::ModuleSidecarBlock StarFormationModel::buildMetadataSidecar(
     std::string_view configuration_hash,
     const StarFormationCounters* cumulative_counters) const {
   std::ostringstream stream;
+  // The ledgers are restart truth: every double must read back exactly.
+  stream.precision(std::numeric_limits<double>::max_digits10);
   stream << "module_name=star_formation\n";
   stream << "model_name=" << core::starFormationModelKindToString(m_config.model) << "\n";
   stream << "model_schema_version=" << m_config.metadata_schema_version << "\n";

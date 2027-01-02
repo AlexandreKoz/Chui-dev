@@ -183,6 +183,8 @@ struct Event {
   bool include_gas = true;
   bool include_stars = true;
   bool fail_growth = false;
+  core::MemoryGovernor* governor = nullptr;
+  std::string* refusal = nullptr;
 };
 
 std::uint64_t sum(const par::MpiContext& mpi, std::uint64_t value) {
@@ -197,6 +199,7 @@ long seedingEvent(core::SimulationState& state, const par::MpiContext& mpi, std:
       core::makeUnitSystem(cfg.units.length_unit, cfg.units.mass_unit, cfg.units.velocity_unit);
   const double box = core::comovingMpcToCode(cfg, cfg.cosmology.box_size_mpc_comoving);
   cosmosim::workflows::internal::RtBhAgnSourceBridge bridge(cfg, units, mpi, {box, box, box}, true);
+  bridge.setMemoryGovernor(event.governor);
   core::HierarchicalTimeBinScheduler scheduler(2);
   scheduler.reset(static_cast<std::uint32_t>(state.particles.size()), 0U, 0U);
   const std::vector<std::uint8_t> owned(state.cells.size(), 1U);
@@ -214,7 +217,8 @@ long seedingEvent(core::SimulationState& state, const par::MpiContext& mpi, std:
   try {
     return static_cast<long>(sum(mpi, bridge.executeDiscreteEpoch(state, in).seeded));
   } catch (const std::exception& e) {
-    if (!event.fail_growth) std::cerr << "epoch failed: " << e.what() << "\n";
+    if (event.refusal != nullptr) *event.refusal = e.what();
+    else if (!event.fail_growth) std::cerr << "epoch failed: " << e.what() << "\n";
     return -1;
   }
 }
@@ -299,6 +303,52 @@ std::vector<std::byte> run(const par::MpiContext& mpi) {
   require(registryBytes(retried).empty() && retried.black_holes.size() == 0U, at("nothing was published"));
   require(seedingEvent(retried, mpi, 1U) == 1, at("the retry seeds once"));
   require(registryBytes(retried) == after_one, at("the retried registry equals an undisturbed one"));
+
+  // The halo finder's arrays are admitted before they are built: under a small
+  // limit every rank refuses, naming them, and nothing is published.
+  core::MemoryGovernor small_limit(core::MemoryGovernorPolicy{.hard_limit_bytes = 4096U});
+  std::string refusal;
+  Event starved;
+  starved.governor = &small_limit;
+  starved.refusal = &refusal;
+  core::SimulationState refused_state = makeState(one, rank, size);
+  require(seedingEvent(refused_state, mpi, 1U, starved) == -1, at("the halo finder is refused"));
+  require(refusal.find("bh.seed.halo_fof") != std::string::npos, at("the refusal names the halo finder: " + refusal));
+  require(registryBytes(refused_state).empty() && refused_state.black_holes.size() == 0U,
+          at("nothing was published under the small limit"));
+  require(small_limit.snapshot().committed_bytes == 0U, at("no reservation is left behind"));
+
+  // So is the second set of particle tables that the seeding commit builds: a
+  // limit that admits the finder and not that copy refuses on every rank, also
+  // on ranks whose own copy would fit. Large module rows make the copy big;
+  // the finder does not read them.
+  core::SimulationState heavy_rows = makeState(one, rank, size);
+  core::ModuleSidecarBlock ballast;
+  ballast.module_name = "test_ballast";
+  ballast.particle_indexed = true;
+  ballast.row_stride_bytes = 65536U;
+  ballast.particle_id_by_row.assign(heavy_rows.particle_sidecar.particle_id.begin(),
+                                    heavy_rows.particle_sidecar.particle_id.end());
+  ballast.payload.resize(ballast.particle_id_by_row.size() * ballast.row_stride_bytes);
+  heavy_rows.sidecars.upsert(ballast);
+  core::MemoryGovernor finder_only(core::MemoryGovernorPolicy{.hard_limit_bytes = 1U << 20U});
+  Event no_room;
+  no_room.governor = &finder_only;
+  no_room.refusal = &refusal;
+  refusal.clear();
+  require(seedingEvent(heavy_rows, mpi, 1U, no_room) == -1, at("the staged tables are refused"));
+  if (mpi.worldSize() == 1) {
+    require(refusal.find("bh.seed.staged_tables") != std::string::npos,
+            at("the refusal names the staged tables: " + refusal));
+  }
+  require(refusal.find("bh.seed.halo_fof") == std::string::npos, at("the halo finder was admitted: " + refusal));
+  require(registryBytes(heavy_rows).empty() && heavy_rows.black_holes.size() == 0U,
+          at("nothing was published without room for the staged tables"));
+  require(finder_only.snapshot().committed_bytes == 0U, at("no reservation is left after the refused copy"));
+  core::MemoryGovernor roomy(core::MemoryGovernorPolicy{.hard_limit_bytes = 1U << 26U});
+  no_room.governor = &roomy;
+  require(seedingEvent(heavy_rows, mpi, 1U, no_room) == 1, at("with room the retry seeds once"));
+  require(roomy.snapshot().committed_bytes == 0U, at("the staged admission is released"));
 
   // The threshold applies to the total group mass, whatever the halo
   // catalogue output includes: the dark matter (8e7) is below 1e8, with its gas

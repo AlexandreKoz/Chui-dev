@@ -966,6 +966,19 @@ enum class SchedulerElementFamily {
 
 
 
+// A migration moves particle rows between ranks and changes no gravity source.
+// The compact dark-matter commit still advances the source generation, so a
+// long-range field that matched the sources before the migration is bound to
+// the new generation; otherwise its next reuse is rejected.
+void keepLongRangeFieldAcrossMigration(
+    const core::SimulationState& state,
+    bool field_was_current,
+    core::IntegratorState& integrator_state) {
+  if (field_was_current) {
+    integrator_state.pm_source_generation = state.gravitySourceGeneration();
+  }
+}
+
 }  // namespace
 
 RungZeroTimeState::RungZeroTimeState(std::uint8_t max_bin)
@@ -1229,14 +1242,14 @@ void TimeCoordinator::runRungZeroSegment(
       : static_cast<std::uint64_t>(std::max(config.numerics.max_global_steps, 0));
   const std::uint64_t target_step_index = integrator_state.step_index + configured_segment_steps;
   core::TransientStepWorkspace workspace(m_services.memory_governor);
-  // BAR-G01: a fresh run holds no force yet, so the first timestep choice would
-  // skip the gravity limit. Evaluate the initial force once, before that choice.
-  // It runs as the step-zero bootstrap of the pre-kick with a kick of zero
-  // length (no velocity or thermal change); the first real pre-kick then reuses
-  // the cached result. Resumed runs restore their forces and do not come here.
+  // BAR-G01: the timestep choice needs a force on every row, or it skips the
+  // gravity limit. A fresh run holds none yet, and a rebalance drops them
+  // because the force lanes do not migrate (a checkpoint written then carries
+  // none either). In both cases evaluate the force once, before the choice.
+  // It runs as a bootstrap of the pre-kick with a kick of zero length (no
+  // velocity or thermal change); the next real pre-kick reuses the result.
   // Collective.
-  if (!restoring_from_restart && integrator_state.step_index < target_step_index &&
-      integrator_state.current_time_code < config.numerics.t_code_end) {
+  const auto evaluate_force_before_step_choice = [&] {
     std::vector<std::uint32_t> cell_rows;
     core::MemoryReservation cell_rows_reservation;
     std::exception_ptr preparation_failure;
@@ -1317,7 +1330,13 @@ void TimeCoordinator::runRungZeroSegment(
       m_services.memory_governor->setBaselineOwnedBytes(
           core::memoryReportBaselineOwnedBytes(core::mergeMemoryReports(reports)));
     }
+  };
+  if (!restoring_from_restart && integrator_state.step_index < target_step_index &&
+      integrator_state.current_time_code < config.numerics.t_code_end) {
+    evaluate_force_before_step_choice();
   }
+  // True while a rebalance has dropped the forces and no solve has run since.
+  bool force_dropped = restoring_from_restart && !m_gravity.restartForceCacheView(state).valid;
   // CHUI Part 3 Checkpoint D: collective global-step rollback (rung zero).
   // With numerics.global_step_max_retries > 0, the complete authoritative
   // step-start state (SimulationState incl. composition/star/module
@@ -1354,6 +1373,10 @@ void TimeCoordinator::runRungZeroSegment(
         RuntimeConsoleReporter::Clock::now();
     const std::uint64_t pm_refresh_count_before = m_gravity.longRangeRefreshCount();
     const std::uint64_t pm_reuse_count_before = m_gravity.longRangeReuseCount();
+    if (force_dropped) {
+      evaluate_force_before_step_choice();
+      force_dropped = false;
+    }
     GlobalStepRetryPoint retry_point;
     if (global_step_max_retries > 0U) {
       std::exception_ptr capture_failure;
@@ -1604,6 +1627,8 @@ void TimeCoordinator::runRungZeroSegment(
     if (active_work_rank_count == 0ULL) {
       particle_scheduler.endSubstep();
       gas_cell_scheduler.endSubstep();
+      const bool long_range_field_was_current =
+          integrator_state.pm_source_generation == state.gravitySourceGeneration();
       const bool particle_decomposition_changed = m_migration_balance.rebalance(
           state,
           particle_scheduler,
@@ -1614,7 +1639,9 @@ void TimeCoordinator::runRungZeroSegment(
           integrator_state.step_index,
           integrator_state.current_scale_factor);
       if (particle_decomposition_changed) {
+        force_dropped = true;
         m_gravity.commitParticleDecompositionChange();
+        keepLongRangeFieldAcrossMigration(state, long_range_field_was_current, integrator_state);
         m_hydro_amr.rederiveGasCompositionCaches(state);
         install_authoritative_domain_geometry();
       }
@@ -1868,6 +1895,8 @@ void TimeCoordinator::runRungZeroSegment(
     rebalance_measurements.has_measurements = rebalance_measurements.has_measurements ||
         hydro_profile.face_count > 0 || hydro_profile.total_ms > 0.0 ||
         hydro_ghost_exchange_bytes > 0;
+    const bool long_range_field_was_current =
+        integrator_state.pm_source_generation == state.gravitySourceGeneration();
     const bool particle_decomposition_changed = m_migration_balance.rebalance(
         state,
         particle_scheduler,
@@ -1878,7 +1907,9 @@ void TimeCoordinator::runRungZeroSegment(
         integrator_state.step_index,
         integrator_state.current_scale_factor);
     if (particle_decomposition_changed) {
+      force_dropped = true;
       m_gravity.commitParticleDecompositionChange();
+      keepLongRangeFieldAcrossMigration(state, long_range_field_was_current, integrator_state);
       m_hydro_amr.rederiveGasCompositionCaches(state);
       install_authoritative_domain_geometry();
       if (m_services.console_reporter != nullptr) {

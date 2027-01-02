@@ -3412,11 +3412,16 @@ void validateConfig(const SimulationConfig& config) {
           "total energy (thermal+kinetic+magnetic) is the single energy authority and the "
           "existing dual-energy auxiliary has no magnetic-aware contract (REF section 6.3)");
     }
+    // REF section 9: the effective multiphase closure is evaluated in the
+    // ideal MHD solver (gate unit_mhd_effective_eos). Its combinations with
+    // non-ideal terms and cosmic rays are not verified yet.
     if (config.physics.enable_star_formation &&
-        config.physics.star_formation_model == StarFormationModelKind::kEffectiveMultiphaseTngLike) {
+        config.physics.star_formation_model == StarFormationModelKind::kEffectiveMultiphaseTngLike &&
+        (config.mhd.nonideal.enabled ||
+         config.extended.cosmic_rays.model != CosmicRayModelConfig::kNone)) {
       throw ConfigError(
-          "mhd.enabled=true is incompatible with the effective multiphase ISM EOS until a "
-          "dedicated MHD-EOS verification gate exists (REF section 9)");
+          "mhd.enabled=true with the effective multiphase ISM EOS is verified for ideal MHD only: "
+          "disable mhd_nonideal and cosmic rays (REF section 9)");
     }
     if (config.mhd.amr.distributed_subcycling && config.parallel.mpi_ranks_expected > 1) {
       throw ConfigError(

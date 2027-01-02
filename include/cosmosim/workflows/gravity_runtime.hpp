@@ -253,6 +253,10 @@ class GravityRuntime : public GravityAccelerationProvider,
       std::uint64_t source_generation) = 0;
   [[nodiscard]] virtual bool authoritativeDomainGeometryMatches(
       std::uint64_t source_generation) const noexcept = 0;
+  // Makes the next solve rebuild the long-range PM mesh from the current sources,
+  // even where cadence reuses the field. It repeats the reused field's build: same
+  // version, scale factor and sources, so no cadence refresh is recorded.
+  virtual void rebuildLongRangeMeshOnNextSolve() = 0;
   virtual void importRestartForceCache(
       const io::GravityForceCachePersistentState& cache,
       const core::SimulationState& state) = 0;

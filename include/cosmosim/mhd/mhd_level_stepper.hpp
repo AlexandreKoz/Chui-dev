@@ -214,6 +214,12 @@ struct MhdLevelStepperConfig {
   // work from and gives no force to the gas here. false keeps the layout and
   // memory exactly.
   bool cosmic_ray_lane = false;
+  // Regime gate of the thermodynamic closure (MhdNumericsPolicy): one value
+  // per cell from MhdLevelAdvanceOptions::eos_gate, carried to ghosts like a
+  // scalar (restriction: mean of the eight fine cells; prolongation: coarse
+  // centre). Off, the closure owns every cell and no memory is used. Same
+  // setting on every rank.
+  bool eos_gate_lane = false;
   // MHD-21A: allow admitMemory() to run the kernels tile by tile when the
   // whole-patch plan does not fit the MP02 per-cell cap or the governor. The
   // level-resident images, halo exchange, stage barriers, owners and rollback
@@ -252,6 +258,10 @@ struct MhdLevelAdvanceOptions {
   // (physics::CompositionFluxAccumulator). Three face lanes per patch,
   // level-resident, planned and admitted like every other family.
   bool produce_face_mass_integrals = false;
+  // eos_gate_lane steppers only (required there): fills the regime gate of
+  // local patch `index` (1 closure, 0 resolved; the patch's cell order) with
+  // the interval-start tags. Rank-local; a failure rejects collectively.
+  std::function<void(std::size_t index, std::span<double> gate)> eos_gate{};
   // Pass 19 (M07-09, particle_closure_lane steppers only; required there):
   // fills the closure lanes of local patch `index` (one value per cell, the
   // patch's cell order) with the INTERVAL-START composition: P (particle
@@ -689,6 +699,7 @@ class MhdLevelStepper {
     // Pass 19: particle-closure lanes (P, M_c) per cell (particle_closure_lane).
     MhdDoubleArray closure_particle{};
     MhdDoubleArray closure_mass{};
+    MhdDoubleArray eos_gate{};  // eos_gate_lane
   };
 
   // Reusable batch workspace (one per active slot).
@@ -962,10 +973,15 @@ class MhdLevelStepper {
   bool m_track_mass_integrals = false;     // pass 05: composition producer
   // Pass 19: values per halo cell (9 primitives, + x = P / M_c with the
   // particle-closure lane). Fixed at construction.
-  std::size_t m_cell_values = 9U;  // 9 gas, then closure, then cosmic rays
+  std::size_t m_cell_values = 9U;  // 9 gas, then closure, cosmic rays, EOS gate
   [[nodiscard]] std::size_t crValueOffset() const noexcept {
     return m_config.particle_closure_lane ? 10U : 9U;
   }
+  [[nodiscard]] std::size_t eosGateValueOffset() const noexcept {
+    return crValueOffset() + (m_config.cosmic_ray_lane ? 1U : 0U);
+  }
+  void fillEosGateStart(const MhdLevelAdvanceOptions& options);
+  void fillInteriorEosGate(std::size_t patch_index, BatchSlot& slot) const noexcept;
   // options.particle_closure_inverse_mu of the current advance/forecast.
   std::function<double(std::size_t, std::size_t, double, double, double)> m_closure_inverse_mu{};
   void refreshStateDependentClosure(double scale_factor);

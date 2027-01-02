@@ -24,6 +24,7 @@
 // holes join the group of their nearest dark matter particle. `halo_fof` runs
 // on any rank count; `halo_fof_serial` is the same provider restricted to one.
 
+#include "cosmosim/core/memory_governor.hpp"
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -80,6 +81,9 @@ struct BhSeedingParameters {
   // (event_time_code, event_scale_factor): it is born AT the epoch, never
   // drifted from time zero, and is scheduled from the next legal tick.
   double event_scale_factor = 1.0;
+  // Admits the staged particle tables and scheduler copy before they are built
+  // (label "bh.seed.staged_tables"). Null: no admission.
+  core::MemoryGovernor* memory_governor = nullptr;
 };
 
 struct BhSeedingReport {
@@ -100,6 +104,9 @@ struct BhPrecommitLeaseRelease {
 
 // A fully staged seeding event on this rank; nothing is published yet.
 struct PreparedHaloSeeding {
+  // Holds the admission of `particles` and `scheduler`; declared first so that
+  // it is released after them.
+  core::MemoryReservation staging_memory;
   BhSeedingReport report;
   std::unique_ptr<ParticleIdPrecommit, BhPrecommitLeaseRelease> lease;
   std::optional<SourceTransactionBatch> gas;

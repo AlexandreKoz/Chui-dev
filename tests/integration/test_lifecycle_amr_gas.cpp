@@ -28,6 +28,16 @@ namespace {
 
 #if defined(CHUI_LIFECYCLE_THREE_LEVEL)
 constexpr const char* k_name = "lifecycle_amr_gas_three_level";
+#elif defined(CHUI_LIFECYCLE_ADAPTIVE) && defined(CHUI_LIFECYCLE_BLOCKS)
+// BAR-C03: the adaptive case below on the root blocks, so refined cells are
+// also derefined.
+constexpr const char* k_name = "lifecycle_amr_gas_adaptive_derefined";
+#elif defined(CHUI_LIFECYCLE_ADAPTIVE) && defined(CHUI_LIFECYCLE_CLUSTER)
+constexpr const char* k_name = "lifecycle_amr_gas_adaptive_cluster";
+#elif defined(CHUI_LIFECYCLE_ADAPTIVE) && defined(CHUI_LIFECYCLE_COSMO)
+constexpr const char* k_name = "lifecycle_amr_gas_adaptive_cosmo";
+#elif defined(CHUI_LIFECYCLE_ADAPTIVE) && defined(CHUI_LIFECYCLE_ZOOM)
+constexpr const char* k_name = "lifecycle_amr_gas_adaptive_zoom";
 #elif defined(CHUI_LIFECYCLE_ADAPTIVE)
 // A25 (BAR-C03): the same case with adaptive chemistry and its shadow evidence
 // under recursive AMR stepping. Half the gas is warm and stays reduced, the
@@ -37,10 +47,14 @@ constexpr const char* k_name = "lifecycle_amr_gas_adaptive";
 // P-04: the same case, linking length 1.0 so the dark matter lattice is one group and every snapshot gets
 // a halo and subhalo catalogue with dark matter and AMR gas cells as members.
 constexpr const char* k_name = "lifecycle_halo_catalogue";
+#elif defined(CHUI_LIFECYCLE_BLOCKS_LATE)
+// A29: the root-block case below, restarted after the derefinement instead of
+// from the refined blocks.
+constexpr const char* k_name = "lifecycle_amr_gas_blocks_derefined";
 #elif defined(CHUI_LIFECYCLE_BLOCKS)
-// A33: the root grid in blocks of 4 cells and one cell over the mass threshold.
-// Only its block refines (at step 2), derefines (at step 4) and refines again
-// (at step 6), with the same patches on every rank count.
+// A33: the root grid in blocks of 4 cells and two cells over the mass threshold.
+// Only their blocks refine (at step 2), derefine (at step 4) and refine again
+// (at step 6), with the same patches and gas cell IDs on every rank count (A29).
 constexpr const char* k_name = "lifecycle_amr_gas_blocks";
 #elif defined(CHUI_LIFECYCLE_SPECIES)
 // The same case with tracked species, so a gas composition goes through every
@@ -94,7 +108,9 @@ void writeGasIc(const std::filesystem::path& directory) {
         const double x = (i + 0.5) * dx;
         double rho = 8.0e16 * (1.0 + 0.25 * x / box);
 #ifdef CHUI_LIFECYCLE_BLOCKS
-        if (i == 1U && j == 1U && k == 1U) rho *= 8.0;
+        // Two blocks far apart, so that on 2 and 4 ranks two ranks refine at
+        // once and the new IDs show whether they depend on the rank count (A29).
+        if ((i == 1U && j == 1U && k == 1U) || (i == 5U && j == 5U && k == 5U)) rho *= 8.0;
 #endif
         position.insert(position.end(), {x, (j + 0.5) * dx, (k + 0.5) * dx});
         velocity.insert(velocity.end(), {x < 0.5 * box ? 1.0 : -1.0, 0.0, 0.0});
@@ -174,6 +190,14 @@ void requireAdaptiveEvidence(const lc::StageView& view) {
   const auto* block = view.checkpoint.state.sidecars.find("chui_adaptive_chemistry_control_v1");
   CHUI_REQUIRE(block != nullptr);
   const std::string sidecar(reinterpret_cast<const char*>(block->payload.data()), block->payload.size());
+#if defined(CHUI_LIFECYCLE_COSMO) || defined(CHUI_LIFECYCLE_ZOOM)
+  // The near zero step of the regrid measurement does not move the scale factor,
+  // so the chemistry interval is empty and the controller holds.
+  if (view.label.rfind("regrid_", 0) == 0 && view.label != "regrid_before") {
+    CHUI_REQUIRE(sidecar.find("\nlast_bias_update=held_no_samples\n") != std::string::npos);
+    return;
+  }
+#endif
   CHUI_REQUIRE(sidecar.find("\nlast_bias_update=updated\n") != std::string::npos);
   CHUI_REQUIRE(sidecar.find("\nlast_global_shadow_distinct_cells=64\n") != std::string::npos);
   CHUI_REQUIRE(sidecar.find("\nlast_global_shadow_cell_digest=") != std::string::npos);
@@ -277,6 +301,24 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
   } else {
     std::ofstream(reference) << members;
   }
+}
+#endif
+
+#ifdef CHUI_LIFECYCLE_BLOCKS
+// A29: the ranks comparison sees the last step only, so the IDs given at the
+// earlier regrids are fixed here, the same for every rank count. The initial
+// particle and cell IDs end at 1064. New IDs go to the parents in patch ID
+// order: the block in the low corner of the box before the one in the high.
+void requireNewCellIds(const lc::Record& record, std::uint64_t first, std::size_t per_block) {
+  std::array<std::size_t, 2> found{};
+  for (const auto& [key, value] : record) {
+    if (key.first != "cell.gas_cell_id" || value <= 1064.0) continue;
+    const std::size_t block = std::stod(key.second.substr(1U)) < 0.001 ? 0U : 1U;
+    const std::uint64_t id = static_cast<std::uint64_t>(value);
+    CHUI_REQUIRE(id >= first + block * per_block && id < first + (block + 1U) * per_block);
+    ++found[block];
+  }
+  CHUI_REQUIRE(found[0] == per_block && found[1] == per_block);
 }
 #endif
 
@@ -410,6 +452,15 @@ int main(int argc, char** argv) {
       {"dataset:PartType0/EffectiveInternalEnergy", derived},
       {"dataset:PartType0/IsOnEffectiveEos", derived},
   };
+#if defined(CHUI_LIFECYCLE_COSMO) || defined(CHUI_LIFECYCLE_ZOOM)
+  test_case.readback_omits.push_back({"particle.last_drift_scale_factor", "the snapshot does not store drift epochs"});
+  test_case.readback_omits.push_back(
+      {"metadata.scale_factor", "a checkpoint does not store it; a resumed run takes it from the integrator"});
+  for (const char* field : {"cell.density", "cell.pressure", "particle.mass", "particle.position_y",
+                            "particle.position_z"}) {
+    test_case.readback.fields[field] = {.relative = 4.0e-16, .reason = "one unit conversion there and back"};
+  }
+#endif
   // What depends on the rank count by design. Every other field is compared.
   const std::string own_patches = "each rank builds its own root patches, so the patch layout follows the rank count";
   const std::string placement = "which rank holds an item depends on the rank count";
@@ -431,6 +482,23 @@ int main(int argc, char** argv) {
                                 .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"},
                                               {"parallel", "process_memory_safety_reserve_bytes", "0"}},
                                 .message = "memory reservation rejected"});
+#ifdef CHUI_LIFECYCLE_ADAPTIVE
+  // A finite budget, so a full governor can be arranged; nothing is near it.
+  test_case.overrides.push_back({"parallel", "process_memory_budget_bytes", "17179869184"});
+  // Each reservation of the row on its own: one rank's governor is full when it
+  // is asked for, every rank refuses, and the files of the run it resumed stay.
+  for (const char* owner : {"sources.chemistry_shadow.evidence_candidates",
+                            "sources.chemistry_shadow.evidence_sample", "sources.baryonic_stage.staged_rows",
+                            "sources.baryonic_stage.adaptive_chemistry_rows"}) {
+    test_case.refusals.push_back({.name = owner,
+                                  .fault = std::string("refuse.") + owner + ":0",
+                                  .message = "memory reservation rejected",
+                                  // Sparse rows are added when cells are first promoted,
+                                  // which only a run from the start does.
+                                  .resume_after_steps =
+                                      std::string_view(owner).ends_with("adaptive_chemistry_rows") ? 0U : 2U});
+  }
+#endif
 #ifdef CHUI_LIFECYCLE_BLOCKS
   for (const auto& [key, value] : {std::pair{"amr_root_block_cells", "4"},
                                    std::pair{"amr_refine_cell_mass_code", "4000000.0"},
@@ -438,12 +506,15 @@ int main(int argc, char** argv) {
     test_case.overrides.push_back({"numerics", key, value});
   }
   test_case.steps = 6;
+#ifdef CHUI_LIFECYCLE_BLOCKS_LATE
+  // The restart opens after the derefinement and resumes into the refinement.
+  test_case.restart_step = 4;
+#endif
   // Open boundaries let gas flow in; shorter steps keep six of them within the
   // mass check of this case.
   test_case.dt_time_code = 1.0e-11;
   // Patches now follow the deck, not the rank count: all of them are compared.
   test_case.rank_omits = {
-      {"cell.gas_cell_id", "gas cell IDs still differ between rank counts (order A29)"},
       {"cell.identity_local_row", "a row number is local to its rank"},
       {"cell.patch_index", "a patch row number is local to its rank"},
       {"patch.first_cell", "a row number is local to its rank"},
@@ -476,10 +547,15 @@ int main(int argc, char** argv) {
 #ifdef CHUI_LIFECYCLE_BLOCKS
     std::size_t cells = 0U;
     for (const auto& [key, value] : view.global) cells += key.first == "cell.mass" ? 1U : 0U;
-    // One block of 64 cells refined into 512; the other seven stay.
-    if (view.label == "regrid_refined") CHUI_REQUIRE(cells == 960U);
-    if (view.label == "direct") CHUI_REQUIRE(cells == 960U);
+    // Two blocks of 64 cells refined into 512 each; the other six stay.
+    if (view.label == "regrid_refined") CHUI_REQUIRE(cells == 1408U);
+    if (view.label == "direct") CHUI_REQUIRE(cells == 1408U);
     if (view.label == "regrid_before") CHUI_REQUIRE(cells == 512U);
+    // Step 2: two blocks refined. Step 4: both derefined.
+    if (view.label == "regrid_refined") requireNewCellIds(view.global, 1065U, 512U);
+#ifdef CHUI_LIFECYCLE_BLOCKS_LATE
+    if (view.label == "restart_opening") requireNewCellIds(view.global, 2089U, 64U);
+#endif
 #endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
     requireAdaptiveEvidence(view);
@@ -495,6 +571,31 @@ int main(int argc, char** argv) {
            {"thermochemistry_allow_unqualified_rates", "true"}}}) {
     test_case.overrides.push_back({"physics", key, value});
   }
+#endif
+#ifdef CHUI_LIFECYCLE_CLUSTER
+  test_case.overrides.push_back({"mode", "mode", "isolated_cluster"});
+#endif
+#if defined(CHUI_LIFECYCLE_COSMO) || defined(CHUI_LIFECYCLE_ZOOM)
+#ifdef CHUI_LIFECYCLE_COSMO
+  test_case.overrides.push_back({"mode", "mode", "cosmo_cube"});
+#else
+  test_case.overrides.push_back({"mode", "mode", "zoom_in"});
+  // cosmo_cube cuts the root grid into 8-cell blocks by default; zoom_in keeps
+  // one root patch per rank, where refinement depends on the rank count
+  // (docs/configuration.md, amr_root_block_cells).
+  test_case.overrides.push_back({"numerics", "amr_root_block_cells", "8"});
+#endif
+  test_case.overrides.push_back({"units", "coordinate_frame", "comoving"});
+  // The start epoch and cosmology of the IC file: a = 1.
+  test_case.overrides.push_back({"numerics", "a_begin", "1.0"});
+  test_case.overrides.push_back({"cosmology", "omega_matter", "0.31"});
+  test_case.overrides.push_back({"cosmology", "omega_lambda", "0.69"});
+  test_case.overrides.push_back({"cosmology", "hubble_param", "0.677"});
+  test_case.overrides.push_back({"mode", "hydro_boundary", "periodic"});
+  test_case.overrides.push_back({"mode", "gravity_boundary", "periodic"});
+  // The short-range cutoff of the periodic split must fit half of the 8 cell grid.
+  test_case.overrides.push_back({"numerics", "treepm_asmth_cells", "1.0"});
+  test_case.overrides.push_back({"numerics", "treepm_rcut_cells", "3.5"});
 #endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
   for (const auto& [key, value] : std::array<std::array<const char*, 2>, 5>{{
