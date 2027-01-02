@@ -1907,8 +1907,9 @@ if(COSMOSIM_ENABLE_TESTS)
   set_tests_properties(unit_mhd_dual_energy_shock PROPERTIES LABELS "mhd;unit")
   add_test(NAME unit_mhd_dual_energy_shock_heat COMMAND test_unit_mhd_dual_energy shock-heat)
   add_test(NAME unit_mhd_dual_energy_shock_loss COMMAND test_unit_mhd_dual_energy shock-heat-off)
+  # Each runs for over 120 s on a slow 4-CPU machine, so they take the long limit (owner, 2 January 2027).
   set_tests_properties(unit_mhd_dual_energy_shock_heat unit_mhd_dual_energy_shock_loss
-    PROPERTIES LABELS "mhd;unit")
+    PROPERTIES LABELS "mhd;unit" TIMEOUT 300)
 
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
   target_link_libraries(test_unit_mhd_uct_face_consistency PRIVATE cosmosim_mhd)
@@ -2244,6 +2245,14 @@ if(COSMOSIM_ENABLE_TESTS)
         endif()
       endforeach()
     endforeach()
+    # B17: a run resumed from a checkpoint written after a migration is bit exact.
+    add_executable(test_integration_restart_after_migration_mpi tests/integration/test_restart_after_migration_mpi.cpp)
+    target_link_libraries(test_integration_restart_after_migration_mpi PRIVATE cosmosim_all)
+    add_test(NAME integration_restart_after_migration_mpi_np2
+      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+              $<TARGET_FILE:test_integration_restart_after_migration_mpi> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(integration_restart_after_migration_mpi_np2 PROPERTIES
+      LABELS "integration;restart;mpi" RUN_SERIAL TRUE TIMEOUT 600)
     # A2: a rejected global step with gas is rolled back and retried.
     add_executable(test_integration_global_step_gas_retry_mpi tests/integration/test_global_step_gas_retry.cpp)
     target_link_libraries(test_integration_global_step_gas_retry_mpi PRIVATE cosmosim_all)
@@ -2290,6 +2299,8 @@ if(COSMOSIM_ENABLE_TESTS)
       target_compile_definitions(test_integration_lifecycle_bh_torque PRIVATE CHUI_LIFECYCLE_TORQUE)
       chui_add_lifecycle_test(lifecycle_bh_suppressed tests/integration/test_lifecycle_agn.cpp)
       target_compile_definitions(test_integration_lifecycle_bh_suppressed PRIVATE CHUI_LIFECYCLE_SUPPRESSED)
+      chui_add_lifecycle_test(lifecycle_bh_seeding tests/integration/test_lifecycle_agn.cpp)
+      target_compile_definitions(test_integration_lifecycle_bh_seeding PRIVATE CHUI_LIFECYCLE_SEEDING)
       add_test(NAME integration_lifecycle_observables_maps_ranks
         COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
                 ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
@@ -2335,6 +2346,14 @@ if(COSMOSIM_ENABLE_TESTS)
               LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
               FIXTURES_REQUIRED lifecycle_bh_${chui_supply}_runs)
           endforeach()
+          # RBA-K05: the same, from the deck that seeds its black hole.
+          add_test(NAME integration_bh_seeding_command_resume_mpi_np${chui_agn_np}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_agn_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_agn_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_bh_seeding/np${chui_agn_np}/inputs)
+          set_tests_properties(integration_bh_seeding_command_resume_mpi_np${chui_agn_np} PROPERTIES
+            LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED lifecycle_bh_seeding_runs)
         endforeach()
       endif()
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)

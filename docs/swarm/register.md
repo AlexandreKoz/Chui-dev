@@ -5,7 +5,7 @@ It was not re-derived from the code, except where noted. On 29 December 2026 the
 and `RA03-a` was set to `no` (those functions are kernels that no run calls) and of `EXP-F02` to `partial`
 (photoionization now runs without MHD). `BAR-H01` and `C02` were set to `partial`: the closing lane could not show that a
 run reaches everything the v10 route asks of them, and unclear counts as not met. Rows touched by pull requests merged into
-`swarm/integration` up to `7422710e` are updated from those pull requests and their reviews; see
+`swarm/integration` up to `742c8eaf` are updated from those pull requests and their reviews; see
 [Merged pull requests](#merged-pull-requests).
 
 | Column | Values |
@@ -16,7 +16,7 @@ run reaches everything the v10 route asks of them, and unclear counts as not met
 | Validated | Scientific validation. `no` everywhere: no gate is certified. Pull request reviews checked code changes; they are not scientific validation. Convergence studies are not run for now (owner, 29 December 2026: "dont need to perform the convergence tests worry more about code ok"); they stay listed as validation still to do |
 | Perf. measured | `no` everywhere: no requirement has a performance measurement on record |
 
-A row is source complete only when the five conditions in `plan.md` hold; `MHD-C20-01`, `C20-02`, `C20-04`, `RBA-K10` and `EXP-S03-a` do.
+A row is source complete only when the five conditions in `plan.md` hold; `MHD-C20-01`, `C20-02`, `C20-04`, `RBA-K08`, `RBA-K10` and `EXP-S03-a` do.
 The `baseline.md` suite results cover the tests that exist; they do not show that a row is covered.
 
 ## Counts
@@ -42,13 +42,13 @@ All 178 rows, by column:
 | Reachable | 79 | 47 | 35 | 17 | - |
 | Tested | - | 91 | 40 | - | 47 |
 
-`MHD-C20-01`, `C20-02`, `C20-04`, `RBA-K10` and `EXP-S03-a` are source complete. No row is validated or performance measured.
+`MHD-C20-01`, `C20-02`, `C20-04`, `RBA-K08`, `RBA-K10` and `EXP-S03-a` are source complete. No row is validated or performance measured.
 
 Conditions lacking, over the 178 requirements of the four campaigns, `P-04` (bound subhalos, added 31 December) and the shared-memory row `A24`. `P-01`, `P-02`, `P-03`, `P-05`, `P-15` and all `R` items are future research and have no rows:
 
 | Source complete | Lacks 1 | Lacks 2 | Lacks 3 | Lacks 4 | Lacks 5 |
 | --- | --- | --- | --- | --- | --- |
-| 5 | 0 | 0 | 7 | 73 | 95 |
+| 6 | 0 | 0 | 6 | 73 | 95 |
 
 ## Order delivery
 
@@ -109,13 +109,16 @@ mean source complete. **PARTIAL** means part of it is missing or refused. Leftov
 | A34 | PARTIAL | Ownership no longer depends on timing (#349) | A34 |
 | A35 | PARTIAL | Cause found, no code change (#354); the owner accepted it as solver accuracy | none |
 | C14 | PARTIAL | Jet tracer (#350, #356, #358); tracer conservation is not asserted | C14 |
+| A29 | PARTIAL | Gas cell IDs match across ranks and are now compared (#365); a three-level derefinement is not shown | A29 |
+| B14 | PARTIAL | Opt-in `entropy_shock_v1` (#367); sensitive to round-off in fast cold flow | B14 |
+| C15 | PARTIAL | The AGN closure stops are fixed, with owner-approved round-off room (#364, #368, #369) | C15 |
 
 | Total | Count |
 | --- | --- |
-| Merged orders | 51 |
+| Merged orders | 54 |
 | Delivered | 12 |
-| Partial | 39 |
-| Requirements source complete (of 178) | 5 |
+| Partial | 42 |
+| Requirements source complete (of 178) | 6 |
 
 ## Source-complete conditions
 
@@ -137,7 +140,7 @@ says so, and the memory of a resume is not fully shown to be admitted. All 706 r
 `mpi-hdf5-fftw-checked` preset for full runs once #306 merged. The last full run, at `91bd6d2e`, passed 727 of 731 and
 covers everything up to #323; its four failures were the composition derefine restart and hydro cases, a test fault
 fixed by #322. A later full run at `9cdd7dd6`
-passed 732 of 732 and covers everything up to #332, so no test was pending a full run then. The latest full run, at `cd890f1f`, passed 748 of 748 and covers everything up to #348. Tests added or changed by #349, #350, #352, #353 and #355 to #359 are **pending** a later full run, except the tests named on `RBA-K10` and `RBA-K05`, run again at `ed6ca65f` (12 of 12 passed). **Lacks** counts the conditions not met. Requirements no
+passed 732 of 732 and covers everything up to #332, so no test was pending a full run then. The latest full run, at `7d801d2a`, passed 771 of 771 and covers everything up to #368 except #366, which was still open. Tests added or changed by #366 and #369 are **pending** a later full run, except those run at `742c8eaf` (27 of 27 passed): the `RBA-K08`, `RBA-K10` and `RBA-K05` tests and `integration_agn_energy_closure`. **Lacks** counts the conditions not met. Requirements no
 merged pull request worked on are in the next table.
 
 | ID | 1 Reachable | 2 Lifecycle | 3 Memory first | 4 Test passes | 5 Review | Registered test | ACCEPT on | Source complete | Lacks |
@@ -167,12 +170,12 @@ merged pull request worked on are in the next table.
 | `MHD-MP02` | met | part: open, wall and two-leaf 16^3 non-ideal cases now tested (#279); the whole-row lifecycle is not judged | met: its own buffers | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178, #208, #279, #331 | no | 3 |
 | `MHD-MP03` | met | label overflow and long regrid run untested | counted labels only | part | part | `integration_global_step_gas_retry_mhd_mpi_np4` | #213 | no | 4 |
 | `MHD-MP05` | met | not measured beyond the tiled cases | met: its own buffers | part | part | `integration_mhd_composition_tiled_memory_ideal` | #178 | no | 3 |
-| `RBA-K02` | met | fresh radiation state moved before the vote | part: the AGN and black hole transaction batch is not admitted | part | part | `unit_source_transaction` | #175, #181, #214 | no | 4 |
+| `RBA-K02` | met | fresh radiation state moved before the vote | part: the AGN batch is reserved (#366); other users of the transaction batch are not checked | part | part | `unit_source_transaction` | #175, #181, #214, #366 | no | 4 |
 | `RBA-K04` | met | no checkpoint round trip of a populated vector-disk block | not shown | part | part | `integration_bh_engine_interval` | #174 | no | 4 |
 | `RBA-K05` | met | retry injection shown; HDF5 restart shown only by the test route, not through `chui`; output and AMR not shown | distributed halo finder under a small limit untested | met | part | `integration_rt_distributed_halo_mpi_np4`, `unit_rt_bh_agn_config` | #220, #303 | no | 3 |
 | `RBA-K06` | met | gas drag and friction timestep limit missing | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #220 | no | 4 |
 | `RBA-K07` | met | tidal context not evaluated | not shown | part | part | `integration_rt_distributed_halo_mpi_np4` | #174, #220 | no | 4 |
-| `RBA-K08` | met | part: a resume no longer skips feedback, shown on 2 and 4 ranks (#303); whole row not shown | part: support exchange (#271), injection owner lists (#284), engine owner lists and friction samples (#289) reserved; recipient lists, the transaction batch, the record store copy, friction and merger exchanges, sidecar blocks and rank boxes are not | met | part | `unit_rt_bh_agn_pass02`, `integration_bh_support_exchange_memory_mpi_np4`, `integration_bh_engine_interval` | #214, #271, #284, #289, #303 | no | 3 |
+| `RBA-K08` | met | met: the four channels from a parameter file with AMR, a retried step, restart, `chui run --resume`, snapshot readback, overlapping supports and 1, 2 and 4 ranks (#366; the snapshot does not carry the module restart sidecars) | met: recipient entries and rows, which grow with the gas, are reserved (#366); the other black hole arrays rest on the safety reserve, none shown above 1% of peak and none measured at size | met | met: third review of #366 | `unit_rt_bh_agn_pass02`, `integration_bh_support_exchange_memory_mpi_np4`, `integration_bh_engine_interval`, `integration_lifecycle_agn_mpi_np4`, `integration_agn_channels_command_resume_mpi_np4`, `integration_agn_overlap_command_resume_mpi_np4` | #214, #271, #284, #289, #303, #366 | yes | 0 |
 | `RBA-K10` | met | met: refined support with split gas and resume through `chui` on 1, 2 and 4 ranks (#310), per-source history written each accepted step, none on a rejected one (#330; tracer distribution left out by the owner, 31 December) | met: its own memory, the refinement queue and forced rows (#299, #302, #309) | met | met | `unit_rt_bh_agn_pass03`, `integration_bh_engine_interval`, `integration_rt_distributed_halo_mpi_np4`, `integration_agn_split_support_mpi_np4`, `integration_agn_split_command_resume_mpi_np4` | #185, #294, #299, #302, #303, #309, #310, #330 | yes | 0 |
 | `RBA-K11` | met | grey row-order path untested | not shown | part | part | `unit_rt_photochemistry_runtime`, `unit_rmhd_integration` | #194, #199 | no | 4 |
 | `RBA-K12` | partial | no RMHD deck runs | not shown | part | part | `unit_rt_bh_agn_pass02` | #182 | no | 5 |
@@ -619,10 +622,10 @@ Audit section 4. `A06-` findings are listed against their orders in `plan.md`.
 
 ## Merged pull requests
 
-Every pull request merged into `swarm/integration` up to `7422710e`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296, #298, #314, #315, #316, #339, #345 and #351 are this register's own updates. "Accepted" is the verdict of a separate review thread on
+Every pull request merged into `swarm/integration` up to `742c8eaf`. #196, #206, #224, #225, #235, #240, #246, #250, #252, #256, #257, #258, #262, #265, #266, #277, #290, #296, #298, #314, #315, #316, #339, #345, #351 and #362 are this register's own updates. "Accepted" is the verdict of a separate review thread on
 the merged change. For #170 to #205, open items and limits are in `docs/repair_open_issues.md` under the 2026-12-25 headings.
 For the later pull requests, most are recorded only in their descriptions and in this table.
-A row not listed here was not changed. The rows that are source complete are `MHD-C20-01`, `C20-02`, `C20-04`, `RBA-K10` and `EXP-S03-a`.
+A row not listed here was not changed. The rows that are source complete are `MHD-C20-01`, `C20-02`, `C20-04`, `RBA-K08`, `RBA-K10` and `EXP-S03-a`.
 
 | PR | Order | Review | Rows | What the evidence shows |
 | --- | --- | --- | --- | --- |
@@ -783,6 +786,13 @@ A row not listed here was not changed. The rows that are source complete are `MH
 | #359 | A24 | accepted as partial | none | Tests for both reservations |
 | #360 | A33 | accepted as partial | none | RUN 0 and RUN 1 decks coarsen at 0.125 of the split mass |
 | #361 | none | accepted | none | Owner decisions of 1 January |
+| #363 | none | accepted | none | Review notes added to B14 and A29 |
+| #364 | C15 | accepted as partial | none | AGN energy closure no longer refuses good injections |
+| #365 | A29 | accepted as partial | none | Gas cell IDs compared across rank counts (test only) |
+| #366 | Closing lane | accepted | `RBA-K08` | AGN recipients reserved; the four channels tested end to end |
+| #367 | B14 | accepted as partial | none | Opt-in shock sensor for MHD dual energy |
+| #368 | C15 | accepted | none | Round-off room for the kick energy check (owner approved) |
+| #369 | C15 | accepted | none | Round-off room for momentum jets (owner approved) |
 | #212 | B10 | accepted as partial | `MHD-F1` | `mhd.dual_energy = entropy_v1`, off by default, not for science runs; false current at patch edges fixed |
 
 ### Full suite evidence
@@ -811,5 +821,5 @@ A row not listed here was not changed. The rows that are source complete are `MH
 | `b205bb7f` | #285 to #289, #291 to #296 | 706 passed, 0 failed |
 | `728cdf41` | #297, #299 to #306 | `mpi-hdf5-fftw-checked` preset (`-O2`, not the debug build, so no condition is marked from it): 705 passed, 4 failed, the `mhd_composition_chemistry_derefine_restart` and `_hydro` cases on 2 and 4 ranks (test change in #305) |
 
-The latest full `mpi-hdf5-fftw-checked` run, at `cd890f1f`, passed 748 of 748 and covers everything up to #348; no full run covers #349, #350, #352, #353 or #355 to #359 yet. Branch runs, not counted here: #239 561 of
+The latest full `mpi-hdf5-fftw-checked` run, at `7d801d2a`, passed 771 of 771 and covers everything up to #368 except #366; no full run covers #366 or #369 yet. Branch runs, not counted here: #239 561 of
 561 at `c18e71b3`; #237 556 of 557 at `7f285f20`, the failure being the magnetic output memory race, which passed alone.

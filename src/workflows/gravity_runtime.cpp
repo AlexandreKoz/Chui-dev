@@ -1271,6 +1271,14 @@ class GravityRuntimeImpl final : public GravityRuntime {
     // migration payload. Invalidate immediately so an output boundary after
     // migration serializes an honest cache.valid=false state instead of
     // rejecting or persisting stale row ownership.
+    // A checkpoint written after a migration holds no force cache, and a run
+    // resumed from it can only rebuild the mesh under the new ownership. Rebuild
+    // here too, or the two runs sum the mesh in different orders and differ in
+    // round-off, which MHD amplifies. A multirate cycle reuses a field whose
+    // sources have since drifted, so it cannot be rebuilt.
+    if (m_config.numerics.hierarchical_max_rung == 0) {
+      rebuildLongRangeMeshOnNextSolve();
+    }
     m_force_cache_valid = false;
     m_force_cache_particle_index_generation = 0U;
     m_force_cache_cell_index_generation = 0U;
@@ -1433,6 +1441,8 @@ class GravityRuntimeImpl final : public GravityRuntime {
   // order, so particle rows are matched by stable ID
   // (internal::remapForceEndpointById). Transactional rollback inside a
   // frozen-layout PM cycle uses restoreTransactionalForceEndpoint instead.
+  void rebuildLongRangeMeshOnNextSolve() override { m_rebuild_long_range_mesh = true; }
+
   void importRestartForceCache(
       const io::GravityForceCachePersistentState& cache,
       const core::SimulationState& state) {

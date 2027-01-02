@@ -6,6 +6,9 @@
 // supply is Bondi for the hot gas plus gravitational torque for the cold disk,
 // and both phases must be in reach of the hole. With CHUI_LIFECYCLE_SUPPRESSED
 // the hot gas supply is the angular-momentum suppressed Bondi rate.
+// With CHUI_LIFECYCLE_SEEDING (RBA-K05) the box starts without a black hole and
+// with one dark matter clump; halo_fof seeding makes the hole from its densest
+// gas cell in the first step, before the AMR refines.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -30,6 +33,30 @@
 namespace lc = cosmosim::test_support::lifecycle;
 
 namespace {
+
+#ifdef CHUI_LIFECYCLE_SEEDING
+constexpr std::uint32_t k_clump = 48U;
+#endif
+
+#ifdef CHUI_LIFECYCLE_SEEDING
+// Gas cells and every other particle (dark matter, stars, black holes).
+double totalMass(const lc::Record& record) {
+  double mass = 0.0;
+  for (const auto& [key, value] : record) {
+    if (key.first == "cell.mass" || key.first == "particle.mass") mass += value;
+  }
+  return mass;
+}
+
+std::size_t blackHoles(const lc::Record& record) {
+  std::size_t count = 0U;
+  for (const auto& [key, value] : record) {
+    if (key.first == "particle.species" &&
+        value == static_cast<double>(cosmosim::core::ParticleSpecies::kBlackHole)) ++count;
+  }
+  return count;
+}
+#endif
 
 #if defined(CHUI_LIFECYCLE_THREE_LEVEL)
 constexpr const char* k_name = "lifecycle_amr_gas_three_level";
@@ -107,8 +134,13 @@ void writeAgnIc(const std::filesystem::path& directory) {
       H5Fcreate((directory / "amr_gas_ics.hdf5").c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
   CHUI_REQUIRE(file >= 0);
   const hid_t header = H5Gcreate2(file, "Header", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+#ifdef CHUI_LIFECYCLE_SEEDING
+  const std::array<std::uint32_t, 6> here{count, 64 + k_clump, 0, 0, 0, 0};
+  const std::array<std::uint64_t, 6> total{count, 64 + k_clump, 0, 0, 0, 0};
+#else
   const std::array<std::uint32_t, 6> here{count, 64, 0, 0, 0, 1};
   const std::array<std::uint64_t, 6> total{count, 64, 0, 0, 0, 1};
+#endif
   const std::array<double, 6> mass_table{};
   const double one = 1.0;
   const double zero = 0.0;
@@ -145,6 +177,15 @@ void writeAgnIc(const std::filesystem::path& directory) {
       }
     }
   }
+#ifdef CHUI_LIFECYCLE_SEEDING
+  // One clump, far tighter than the linking length, beside the box centre.
+  for (std::uint32_t c = 0U; c < k_clump; ++c) {
+    dm_position.insert(dm_position.end(), {0.49 * box + 2.0e-6 * static_cast<double>(c % 4U),
+                                           0.48 * box + 2.0e-6 * static_cast<double>(c / 4U % 4U),
+                                           0.47 * box + 2.0e-6 * static_cast<double>(c / 16U)});
+    dm_id.push_back(2001U + c);
+  }
+#endif
   std::vector<double> dm_velocity(dm_position.size(), 0.0);
   for (std::size_t i = 2U; i < dm_velocity.size(); i += 3U) dm_velocity[i] = 1.0;
   const std::vector<double> dm_mass(dm_id.size(), 1.0);
@@ -154,6 +195,7 @@ void writeAgnIc(const std::filesystem::path& directory) {
   writeDataset(dm, "ParticleIDs", H5T_NATIVE_UINT64, dm_id.data(), dm_id.size(), 1);
   writeDataset(dm, "Masses", H5T_NATIVE_DOUBLE, dm_mass.data(), dm_id.size(), 1);
   H5Gclose(dm);
+#ifndef CHUI_LIFECYCLE_SEEDING
   // One black hole beside the box centre, off every cell symmetry plane.
   const std::array<double, 3> bh_position{0.49 * box, 0.48 * box, 0.47 * box};
   const std::array<double, 3> bh_velocity{0.0, 0.0, 1.0};
@@ -168,6 +210,7 @@ void writeAgnIc(const std::filesystem::path& directory) {
   writeDataset(bh, "BH_Mass", H5T_NATIVE_DOUBLE, &bh_mass, 1, 1);
   writeDataset(bh, "BH_Mdot", H5T_NATIVE_DOUBLE, &bh_rate, 1, 1);
   H5Gclose(bh);
+#endif
   CHUI_REQUIRE(H5Fclose(file) >= 0);
 }
 
@@ -256,6 +299,15 @@ void recordModuleValues(const cosmosim::io::RestartReadResult& checkpoint, lc::R
     const std::size_t deposited = word_of(offsetof(BlackHoleEngineRecord, cumulative_deposited_energy_code));
     put("bh.deposited_energy", deposited, value[deposited]);
     done[deposited] = true;
+#elif defined(CHUI_LIFECYCLE_SEEDING)
+    // A seeded hole accretes so little that two ledgers are mostly the rounding
+    // of the larger numbers they are differences of.
+    const std::size_t deposited = word_of(offsetof(BlackHoleEngineRecord, cumulative_deposited_energy_code));
+    const std::size_t dissipated = word_of(offsetof(BlackHoleEngineRecord, cumulative_capture_dissipation_code));
+    put("bh.deposited_energy", deposited, value[deposited]);
+    put("bh.capture_dissipation", dissipated, value[dissipated]);
+    done[deposited] = true;
+    done[dissipated] = true;
 #endif
     for (std::size_t w = 0; w < k_words; ++w) {
       if (!done[w]) put("bh.value", w, value[w]);
@@ -306,6 +358,19 @@ int main(int argc, char** argv) {
   test_case.name = "lifecycle_bh_suppressed";
   test_case.overrides = {{"physics", "bh_supply_model", "bondi_angular_suppressed"},
                          {"physics", "bh_angular_suppression_c_visc", "1.0e6"}};
+#elif defined(CHUI_LIFECYCLE_SEEDING)
+  test_case.name = "lifecycle_bh_seeding";
+  test_case.overrides = {{"physics", "bh_enable_seeding", "true"},
+                         {"physics", "bh_seed_model", "halo_fof"},
+                         {"physics", "bh_seed_cadence_steps", "1"},
+                         {"physics", "bh_seed_halo_mass_threshold_code", "1.0e-6"},
+                         {"physics", "bh_seed_mass_code", "0.5"},
+                         {"analysis", "halo_fof_linking_length_factor", "0.2"},
+                         {"analysis", "halo_fof_min_group_size", "2"},
+                         // The clump is tight enough for the tree's multipoles to
+                         // depend on each rank's tree. Open every node, so rank
+                         // counts compare the same pair sums.
+                         {"numerics", "treepm_tree_opening_theta", "1.0e-6"}};
 #else
   test_case.name = "lifecycle_agn";
 #endif
@@ -328,6 +393,13 @@ int main(int argc, char** argv) {
   // Sum of per cell energy changes: one ulp of a support cell's energy (1.25e3).
   test_case.ranks.fields["bh.deposited_energy"] = {.relative = 1.0e-11, .absolute = 2.3e-13,
                                                    .reason = "a difference of cell energies near 1.25e3"};
+#elif defined(CHUI_LIFECYCLE_SEEDING)
+  // Sum of per cell energy changes: one ulp of a support cell's energy (1.25e3).
+  test_case.ranks.fields["bh.deposited_energy"] = {.relative = 1.0e-11, .absolute = 2.3e-13,
+                                                   .reason = "a difference of cell energies near 1.25e3"};
+  // Kinetic energy before minus after capture, both near 1.
+  test_case.ranks.fields["bh.capture_dissipation"] = {.relative = 1.0e-11, .absolute = 2.3e-16,
+                                                      .reason = "a difference of kinetic energies near 1"};
 #endif
   test_case.record_extra = recordModuleValues;
   // What the science snapshot and its reader do not carry.
@@ -356,7 +428,13 @@ int main(int argc, char** argv) {
       {"dataset:PartType0/EffectiveInternalEnergy", derived},
       {"dataset:PartType0/IsOnEffectiveEos", derived},
   };
-#if defined(CHUI_LIFECYCLE_TORQUE) || defined(CHUI_LIFECYCLE_SUPPRESSED)
+#ifdef CHUI_LIFECYCLE_SEEDING
+  // The seeded hole has a sort key and a registry entry the science snapshot
+  // does not hold, and a nonzero rate that passes through solar masses a year.
+  test_case.readback_omits.push_back({"particle.sfc_key*", "a derived sort key the snapshot does not store"});
+  test_case.readback_omits.push_back({"sidecar.chui_bh_seed_cores_v1*", module_state});
+#endif
+#if defined(CHUI_LIFECYCLE_TORQUE) || defined(CHUI_LIFECYCLE_SUPPRESSED) || defined(CHUI_LIFECYCLE_SEEDING)
   test_case.readback.fields["bh.accretion_rate"] = {.relative = 4.0e-16,
                                                     .reason = "one unit conversion there and back"};
 #endif
@@ -383,6 +461,19 @@ int main(int argc, char** argv) {
                                 .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"},
                                               {"parallel", "process_memory_safety_reserve_bytes", "0"}},
                                 .message = "memory reservation rejected"});
+#ifdef CHUI_LIFECYCLE_SEEDING
+  double first_mass = 0.0;
+  test_case.check = [&](const lc::StageView& view) {
+    // One seed in the one clump, however often the step is repeated; the gas it
+    // takes moves into the hole.
+    CHUI_REQUIRE(blackHoles(view.global) == 1U);
+    if (view.label == "direct") {
+      first_mass = totalMass(view.global);
+      CHUI_REQUIRE(view.checkpoint.state.sidecars.find("chui_bh_seed_cores_v1") != nullptr);
+    }
+    if (first_mass > 0.0) CHUI_REQUIRE(std::abs(totalMass(view.global) - first_mass) <= 1.0e-6 * first_mass);
+  };
+#else
   test_case.check = [&](const lc::StageView& view) {
     if (view.rank != 0 || view.label != "direct") return;
 #ifdef CHUI_LIFECYCLE_TORQUE
@@ -400,5 +491,6 @@ int main(int argc, char** argv) {
       CHUI_REQUIRE(budgets.contains(name) && budgets.at(name) > 0.0);
     }
   };
+#endif
   return lc::runLifecycle(test_case, argc, argv);
 }

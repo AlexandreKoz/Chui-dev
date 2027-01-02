@@ -187,6 +187,12 @@ template <typename T>
 [[nodiscard]] std::uint64_t amrHydroReplacementOwnedBytes(const SimulationState& state);
 [[nodiscard]] std::uint64_t amrRegridOwnedBytes(const SimulationState& state);
 
+// Upper bound on the transient heap of SimulationState::prepareParticleMigration
+// for a commit that keeps every particle and adds `inbound_records` rows: the
+// second set of particle tables and module sidecars, the records and the
+// working indices. Reserve it before the call. Scheduler copies are not counted.
+[[nodiscard]] std::uint64_t particleMigrationStagingBytes(const SimulationState& state, std::size_t inbound_records);
+
 // Authoritative scheduler storage is process-persistent runtime truth and must
 // appear in the same ownership tree used to seed/reconcile MemoryGovernor.
 [[nodiscard]] MemoryReport collectSchedulerMemoryReport(
