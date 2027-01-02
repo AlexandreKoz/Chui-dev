@@ -11,6 +11,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -251,6 +252,45 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
       CHUI_REQUIRE(got == expected);
       CHUI_REQUIRE(got.find("\"previous_step_index\":" + std::to_string(at_step - 1U)) != std::string::npos);
       CHUI_REQUIRE(got.find("\"descendants\":[[") != std::string::npos);
+    }
+  }
+  // A rejected and retried step publishes one catalogue, of the accepted step.
+  // The retried run has the catalogues of its accepted steps and no other, links
+  // to its last accepted one, and holds what the clean run at the accepted step
+  // length holds. The clean run starts from a checkpoint in memory, so it has no
+  // earlier catalogue and its links are empty. Checked by whichever of the pair
+  // is seen second.
+  if (view.label.rfind("retry_after_", 0) == 0) {
+    const std::string clean = view.label.ends_with("_clean") ? view.label : view.label + "_clean";
+    const std::filesystem::path faulted_files = labels / clean.substr(0, clean.size() - 6U) / k_name / "analysis";
+    const std::filesystem::path clean_files = labels / clean / k_name / "analysis";
+    const std::string last = "halo_catalog_step_" + std::to_string(step) + ".json";
+    if (std::filesystem::exists(faulted_files / last) && std::filesystem::exists(clean_files / last)) {
+      std::size_t files = 0U;
+      for (const auto& entry : std::filesystem::directory_iterator(faulted_files)) {
+        static_cast<void>(entry);
+        ++files;
+      }
+      CHUI_REQUIRE(files == 2U * step);
+      const auto read = [&last](const std::filesystem::path& directory) {
+        std::ifstream file(directory / last, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      };
+      const auto unlinked = [](std::string catalogue) {
+        catalogue = std::regex_replace(catalogue, std::regex("\"progenitor_id\":[0-9]+"), "");
+        catalogue = std::regex_replace(catalogue, std::regex("\"previous_step_index\":[a-z0-9]+"), "");
+        const std::size_t at = catalogue.find("\"descendants\":");
+        CHUI_REQUIRE(at != std::string::npos);
+        const std::size_t close = catalogue.find("]]", at);
+        const std::size_t empty = catalogue.find("[]", at);
+        CHUI_REQUIRE(std::min(close, empty) != std::string::npos);
+        catalogue.erase(at, std::min(close, empty) + 2U - at);
+        return catalogue;
+      };
+      const std::string retried = read(faulted_files);
+      CHUI_REQUIRE(unlinked(retried) == unlinked(read(clean_files)));
+      CHUI_REQUIRE(retried.find("\"previous_step_index\":" + std::to_string(step - 1U) + ",") != std::string::npos);
+      std::ofstream(work / ("catalogue_retry_compared_" + clean)) << files << '\n';
     }
   }
   CHUI_REQUIRE(text.find("\"format\":\"cosmosim_halo_catalog_v3\"") != std::string::npos);
