@@ -350,6 +350,24 @@ void runNextStepRefusal(const par::MpiContext& mpi) {
       [](const core::SimulationState&, std::uint64_t state_bytes) { return state_bytes; });
   const bool published = state.cells.size() == 0U || state.cells.mass_code[0] == initial.cells.mass_code[0] + 1.0;
   require(mpi.allreduceMaxUint64(published ? 0U : 1U) == 0U, "a regrid that fits still publishes", rank);
+  // Memory held outside the state (meshes, module buffers) is not copied by the
+  // next step's retry point, so it must not be counted twice.
+  auto other = makeState(rank, size);
+  const auto other_initial = other;
+  constexpr std::uint64_t k_outside_state = 600000U;
+  core::MemoryGovernor crowded(core::MemoryGovernorPolicy{.hard_limit_bytes = k_limit});
+  crowded.setBaselineOwnedBytes(baseline(other) + k_outside_state);
+  bool fit_refused = false;
+  std::uint64_t copy_bytes = 0U;
+  try {
+    wi::runCandidateRegridTransaction(other, mpi, &crowded, true, stages, controller_stage, {},
+        [&](const core::SimulationState&, std::uint64_t state_bytes) { return copy_bytes = state_bytes; });
+  } catch (const std::exception& error) {
+    std::cerr << "[rank " << rank << "] " << error.what() << "\n";
+    fit_refused = true;
+  }
+  const bool kept = !fit_refused && copy_bytes == baseline(other_initial);
+  require(mpi.allreduceMaxUint64(kept ? 0U : 1U) == 0U, "memory outside the state is not part of the retry copy", rank);
 }
 
 // Pass 17A1 (M16-05/M16-06), revised by Pass 18C1 (R18-02): a controller

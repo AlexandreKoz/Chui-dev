@@ -401,16 +401,18 @@ void runCandidateRegridTransaction(
                                         "regrid committed baseline"),
             publish_structure, "regrid committed registry structure");
         // A24: refuse the new mesh while the old state is still authoritative
-        // if the next step is known not to fit. Publication frees the old
-        // lanes and controller record, so those count as available. The
-        // governor's headroom is unbounded when no process budget is set.
+        // if the next step is known not to fit: its reservations on top of the
+        // baseline the regrid leaves exceed the process budget (0 = none).
         if (topology_work && next_step_bytes) {
-          const std::uint64_t needed = next_step_bytes(*candidate, final_baseline);
-          const std::uint64_t headroom = governor->snapshot().headroom_bytes;
-          if (needed > headroom && needed - headroom > old_lanes + old_controller) {
-            throw core::MemoryAdmissionError("regrid refused: the next step needs at least " +
-                std::to_string(needed) + " bytes and " + std::to_string(headroom + old_lanes + old_controller) +
-                " bytes of the process memory budget would be free after the regrid");
+          const std::uint64_t state_after = core::checkedMemoryBytesAdd(
+              core::memoryReportBaselineOwnedBytes(core::collectSimulationMemoryReport(state)) - old_lanes,
+              candidate_bytes, "regrid next-step state");
+          const std::uint64_t needed = next_step_bytes(*candidate, state_after);
+          const std::uint64_t limit = governor->snapshot().hard_limit_bytes;
+          if (limit != 0U && (final_baseline > limit || needed > limit - final_baseline)) {
+            throw core::MemoryAdmissionError("regrid refused: the regridded run holds " +
+                std::to_string(final_baseline) + " bytes, its next step needs at least " + std::to_string(needed) +
+                " more, and the process memory budget is " + std::to_string(limit));
           }
         }
         parallel::internal::injectMpiTestFault(mpi, "regrid_final_accounting");

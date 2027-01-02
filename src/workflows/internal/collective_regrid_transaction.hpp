@@ -158,9 +158,11 @@ class CandidateRegridRecordStage {
 
 // Global topology work has a private copy of the affected lanes on EVERY
 // rank. Controller-only work prepares only its named block.
-// Bytes the next step is known to reserve for the regridded mesh, given the
-// candidate and the report-owned size the live state will have after
-// publication. A lower bound: terms that are only sized mid-step are not in it.
+// Bytes the next step is known to hold on top of the governor baseline, given
+// the candidate and the report-owned size of the simulation state alone after
+// publication (not the whole baseline, which also covers meshes and module
+// buffers). It must be a lower bound, so that a run that fits is never refused:
+// reservations that are only sized mid-step are left out.
 using CandidateRegridNextStepBytes = std::function<std::uint64_t(
     const core::SimulationState& candidate, std::uint64_t state_bytes_after_publication)>;
 
