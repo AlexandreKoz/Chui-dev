@@ -72,6 +72,10 @@ struct AmrHydroGeometryOptions {
   // corners (same-level, coarse/fine, periodic and MPI). Edge ghosts are
   // stencil-only: no face, no flux register, never advanced.
   std::uint8_t edge_stencil_depth = 0;
+  // Build AmrHydroPatchGeometry::faces, one descriptive record per face of
+  // geometry.faces. No sweep reads it, so the synchronized sweep turns it off
+  // to keep it out of memory; every other array is the same either way.
+  bool face_descriptors = true;
 };
 
 struct AmrHydroCellDescriptor {
@@ -156,7 +160,8 @@ struct AmrHydroGeometryCapacity {
 // AmrHydroGeometryOptions::ghost_layers); the default keeps the historical
 // one-layer bound for existing callers.
 [[nodiscard]] AmrHydroGeometryCapacity amrHydroGeometryCapacity(
-    const PatchDescriptor& patch, std::uint8_t ghost_layers = 1, std::uint8_t edge_stencil_depth = 0);
+    const PatchDescriptor& patch, std::uint8_t ghost_layers = 1, std::uint8_t edge_stencil_depth = 0,
+    bool face_descriptors = true);
 
 [[nodiscard]] AmrHydroPatchGeometry buildAmrHydroPatchGeometry(
     const core::SimulationState& state,

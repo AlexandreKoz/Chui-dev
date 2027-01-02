@@ -552,7 +552,8 @@ void appendEdgeStencilGhosts(
 }  // namespace
 
 AmrHydroGeometryCapacity amrHydroGeometryCapacity(
-    const PatchDescriptor& patch, std::uint8_t ghost_layers, std::uint8_t edge_stencil_depth) {
+    const PatchDescriptor& patch, std::uint8_t ghost_layers, std::uint8_t edge_stencil_depth,
+    bool face_descriptors) {
   const std::size_t nx = patch.cell_dims[0];
   const std::size_t ny = patch.cell_dims[1];
   const std::size_t nz = patch.cell_dims[2];
@@ -579,9 +580,12 @@ AmrHydroGeometryCapacity amrHydroGeometryCapacity(
        sizeof(std::uint64_t), sizeof(std::uint32_t)}) {
     retained = core::checkedMemoryBytesAdd(retained, bytes(n, width), "AMR geometry storage");
   }
-  for (const std::size_t width : {sizeof(hydro::HydroFace),
-       sizeof(hydro::HydroFluxRegisterFace), sizeof(AmrHydroFaceDescriptor)}) {
+  for (const std::size_t width : {sizeof(hydro::HydroFace), sizeof(hydro::HydroFluxRegisterFace)}) {
     retained = core::checkedMemoryBytesAdd(retained, bytes(faces, width), "AMR geometry storage");
+  }
+  if (face_descriptors) {
+    retained = core::checkedMemoryBytesAdd(
+        retained, bytes(faces, sizeof(AmrHydroFaceDescriptor)), "AMR geometry storage");
   }
   for (const std::size_t width : {sizeof(hydro::HydroGhostCell),
        sizeof(AmrHydroGhostDescriptor)}) {
@@ -672,7 +676,7 @@ AmrHydroPatchGeometry buildAmrHydroPatchGeometry(
   result.geometry.ghost_cells.reserve(capacity.ghost_cells);
   result.geometry.flux_register_faces.reserve(capacity.faces);
   result.ghosts.reserve(capacity.ghost_cells);
-  result.faces.reserve(capacity.faces);
+  if (options.face_descriptors) result.faces.reserve(capacity.faces);
   result.real_cells.reserve(row_by_patch_cell.size());
   result.gas_cell_ids.reserve(row_by_patch_cell.size());
   result.local_cell_rows.reserve(row_by_patch_cell.size());
@@ -771,9 +775,11 @@ AmrHydroPatchGeometry buildAmrHydroPatchGeometry(
   }
   appendEdgeStencilGhosts(result, options);
 
-  result.faces.reserve(result.geometry.faces.size());
-  for (std::size_t face_index = 0; face_index < result.geometry.faces.size(); ++face_index) {
-    result.faces.push_back(makeFaceDescriptor(result, face_index));
+  if (options.face_descriptors) {
+    result.faces.reserve(result.geometry.faces.size());
+    for (std::size_t face_index = 0; face_index < result.geometry.faces.size(); ++face_index) {
+      result.faces.push_back(makeFaceDescriptor(result, face_index));
+    }
   }
   return result;
 }
@@ -812,7 +818,7 @@ AmrHydroPatchGeometry buildRemoteAmrHydroPatchGeometry(
   result.geometry.ghost_cells.reserve(capacity.ghost_cells);
   result.geometry.flux_register_faces.reserve(capacity.faces);
   result.ghosts.reserve(capacity.ghost_cells);
-  result.faces.reserve(capacity.faces);
+  if (options.face_descriptors) result.faces.reserve(capacity.faces);
   result.real_cells.reserve(expected_cells);
   result.gas_cell_ids.assign(gas_cell_ids.begin(), gas_cell_ids.end());
   result.local_cell_rows.assign(expected_cells, core::kInvalidGasCellRow);
@@ -905,9 +911,11 @@ AmrHydroPatchGeometry buildRemoteAmrHydroPatchGeometry(
     appendDeepGhostLayers(result, options, layer_info);
     linkDeepGhostStencils(result, layer_info);
   }
-  result.faces.reserve(result.geometry.faces.size());
-  for (std::size_t face_index = 0; face_index < result.geometry.faces.size(); ++face_index) {
-    result.faces.push_back(makeFaceDescriptor(result, face_index));
+  if (options.face_descriptors) {
+    result.faces.reserve(result.geometry.faces.size());
+    for (std::size_t face_index = 0; face_index < result.geometry.faces.size(); ++face_index) {
+      result.faces.push_back(makeFaceDescriptor(result, face_index));
+    }
   }
   return result;
 }

@@ -222,6 +222,17 @@ void testProductionAmrGeometryScatterAndRefluxPath() {
 
   assert(diagnostics.patch_count == 2U);
   assert(diagnostics.advanced_patch_count == 2U);
+  // The sweep retains no per-face descriptor array: nothing in a sweep reads it.
+  std::uint64_t expected_geometry_bytes = 0U;
+  for (const auto& descriptor : descriptors) {
+    cosmosim::amr::AmrHydroGeometryOptions geometry_options;
+    geometry_options.ghost_layers = 2U;  // piecewise-linear default
+    geometry_options.edge_stencil_depth = options.ctu_edge_stencils ? 2U : 0U;
+    const auto view = cosmosim::amr::buildAmrHydroPatchGeometry(state, descriptor, geometry_options);
+    expected_geometry_bytes += view.ownedCapacityBytes() -
+        view.faces.capacity() * sizeof(cosmosim::amr::AmrHydroFaceDescriptor);
+  }
+  assert(diagnostics.geometry_capacity_bytes == expected_geometry_bytes);
   assert(diagnostics.ghost_fill.same_level_ghosts_filled + diagnostics.ghost_fill.coarse_to_fine_ghosts_filled + diagnostics.ghost_fill.fine_to_coarse_ghosts_filled > 0U);
   assert(diagnostics.flux_register_entry_count > 0U);
   // BAR-H01: the register entry lists of the sweep are admitted.

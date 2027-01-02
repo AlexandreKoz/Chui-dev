@@ -2688,7 +2688,7 @@ struct AmrSynchronizedSweepWorkspace {
       descriptors.size(), sizeof(AmrHydroPatchGeometry), "AMR geometry objects"));
   std::uint64_t row_scratch_bytes = 0U;
   for (const PatchDescriptor& patch : descriptors) {
-    const auto capacity = amrHydroGeometryCapacity(patch, ghost_layers, edge_stencil_depth);
+    const auto capacity = amrHydroGeometryCapacity(patch, ghost_layers, edge_stencil_depth, false);
     geometry_bytes = core::checkedMemoryBytesAdd(
         geometry_bytes, capacity.retained_bytes, "AMR geometry live set");
     row_scratch_bytes = std::max(row_scratch_bytes, capacity.construction_scratch_bytes);
@@ -2715,6 +2715,7 @@ struct AmrSynchronizedSweepWorkspace {
     geometry_options.physical_boundary_kind = options.physical_boundary_kind;
     geometry_options.ghost_layers = ghost_layers;
     geometry_options.edge_stencil_depth = edge_stencil_depth;
+    geometry_options.face_descriptors = false;
     geometry_options.boundary_classes = {
         boundaryClassForSide(patch, all_descriptors, hydro::HydroFaceAxis::kX, hydro::HydroFaceSide::kLower, periodic_frame),
         boundaryClassForSide(patch, all_descriptors, hydro::HydroFaceAxis::kX, hydro::HydroFaceSide::kUpper, periodic_frame),
@@ -2738,7 +2739,7 @@ struct AmrSynchronizedSweepWorkspace {
     populateAmrHydroFluxRegisterFaces(geometries.back(), all_descriptors,
         periodic_box ? options.periodic_box_extent_comoving : std::array<double, 3>{0.0, 0.0, 0.0});
     const std::uint64_t actual = geometries.back().ownedCapacityBytes();
-    if (actual > amrHydroGeometryCapacity(patch, ghost_layers, edge_stencil_depth).retained_bytes) {
+    if (actual > amrHydroGeometryCapacity(patch, ghost_layers, edge_stencil_depth, false).retained_bytes) {
       throw std::runtime_error("AMR geometry physical capacity exceeds admitted topology bound");
     }
     diagnostics.geometry_capacity_bytes = core::checkedMemoryBytesAdd(
