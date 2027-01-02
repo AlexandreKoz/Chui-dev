@@ -589,6 +589,14 @@ std::uint64_t particleMigrationStagingBytes(const SimulationState& state, std::s
     bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(block->particle_id_by_row.size(), 64U,
                                                                     "staged module row index"),
                                   "staged module row index");
+    // The rebuild appends the rows without reserving them, so a reallocating
+    // payload holds its old and doubled buffers at once: count it twice more.
+    const std::uint64_t rows_bytes = checkedMemoryBytesAdd(
+        block->payload.size(), checkedMemoryBytesMultiply(block->particle_id_by_row.size(), sizeof(std::uint64_t),
+                                                          "staged module rows"),
+        "staged module rows");
+    bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(rows_bytes, 2U, "staged module rows"),
+                                  "staged module rows");
   }
   return bytes;
 }
