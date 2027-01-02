@@ -580,6 +580,10 @@ int main(int argc, char** argv) {
   test_case.overrides.push_back({"mode", "mode", "cosmo_cube"});
 #else
   test_case.overrides.push_back({"mode", "mode", "zoom_in"});
+  // cosmo_cube cuts the root grid into 8-cell blocks by default; zoom_in keeps
+  // one root patch per rank, where refinement depends on the rank count
+  // (docs/configuration.md, amr_root_block_cells).
+  test_case.overrides.push_back({"numerics", "amr_root_block_cells", "8"});
 #endif
   test_case.overrides.push_back({"units", "coordinate_frame", "comoving"});
   // The start epoch and cosmology of the IC file: a = 1.
