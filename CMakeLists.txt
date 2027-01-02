@@ -1907,8 +1907,9 @@ if(COSMOSIM_ENABLE_TESTS)
   set_tests_properties(unit_mhd_dual_energy_shock PROPERTIES LABELS "mhd;unit")
   add_test(NAME unit_mhd_dual_energy_shock_heat COMMAND test_unit_mhd_dual_energy shock-heat)
   add_test(NAME unit_mhd_dual_energy_shock_loss COMMAND test_unit_mhd_dual_energy shock-heat-off)
+  # Each runs for over 120 s on a slow 4-CPU machine, so they take the long limit (owner, 2 January 2027).
   set_tests_properties(unit_mhd_dual_energy_shock_heat unit_mhd_dual_energy_shock_loss
-    PROPERTIES LABELS "mhd;unit")
+    PROPERTIES LABELS "mhd;unit" TIMEOUT 300)
 
   add_executable(test_unit_mhd_uct_face_consistency tests/unit/mhd/test_mhd_uct_face_consistency.cpp)
   target_link_libraries(test_unit_mhd_uct_face_consistency PRIVATE cosmosim_mhd)
