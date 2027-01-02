@@ -194,3 +194,15 @@ false`, and admits them with the matching `amrHydroGeometryCapacity(..., false)`
 the numerics, are unchanged. Migration note: both the option and the capacity argument default to `true`, so other
 callers keep the previous behaviour; a new caller that turns the option off must not read `faces` or call
 `internalFaceIndices()`, which would then be empty.
+
+## Magnetized derefinement without positive thermal energy
+
+Restricting face fluxes can leave a parent with more magnetic energy than its eight children held. Total energy is
+conserved, so the difference comes out of the parent's thermal energy. `MhdRuntimeBridge::applyMagnetizedRegridPlan`
+checks this before changing anything. If any parent cell would end with internal energy at or below zero, that one
+derefinement is not applied: the eight children stay, the rest of the plan runs, and no energy is added. The decision
+uses only the owning rank's data. A later derefinement pass may plan the same group again.
+
+`ProductionAmrRegridSummary::skipped_nonpositive_derefinements` counts the skips (rank-local), and the
+`hydro.amr_automatic_regrid` event reports it under the same name. Migration note: the new field defaults to zero;
+gas-only regrids never set it.

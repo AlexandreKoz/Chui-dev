@@ -251,7 +251,7 @@ struct Run {
       wi::MhdRuntimeBridge setup(frozen.config, serial, &governor, core::UnitSystem{});
       setup.ensureMagneticState(state, integrator, domain, true);
       if (twisted) setTwistedField(state, extent);
-      regrid(serial, setup, {refineOperation(find(state, key(state, 0U)))});
+      (void)regrid(serial, setup, {refineOperation(find(state, key(state, 0U)))});
     }
     CHUI_REQUIRE(state.patches.size() == 8U);
     core::AmrPatchMigrationCommit commit{};
@@ -273,9 +273,9 @@ struct Run {
     const std::size_t x = find(state, x_key);
     if (x < state.patches.size()) {
       x_descriptor = amr::patchDescriptorFromStateRow(state, static_cast<std::uint32_t>(x));
-      apply({refineOperation(x)});
+      (void)apply({refineOperation(x)});
     } else {
-      apply({});
+      (void)apply({});
     }
     rebind();
   }
@@ -298,7 +298,7 @@ struct Run {
   }
 
   // Collective over `context`; each rank lists the operations it owns.
-  void regrid(const MpiContext& context, wi::MhdRuntimeBridge& owner,
+  amr::ProductionAmrRegridSummary regrid(const MpiContext& context, wi::MhdRuntimeBridge& owner,
               const std::vector<amr::ProductionAmrRegridOperation>& operations) {
     std::uint64_t max_patch = 0U;
     std::uint64_t max_cell = 0U;
@@ -317,11 +317,12 @@ struct Run {
     options.regrid_memory_governor = &governor;
     const auto window = amr::rankStripedAmrRegridIdWindow(
         max_patch, max_cell, context.worldRank(), context.worldSize(), 16U, 16U * k_cells);
-    (void)owner.applyMagnetizedRegridPlan(state, plan, window, options, 1.0);
+    return owner.applyMagnetizedRegridPlan(state, plan, window, options, 1.0);
   }
 
-  void apply(const std::vector<amr::ProductionAmrRegridOperation>& operations) {
-    regrid(mpi, *bridge, operations);
+  amr::ProductionAmrRegridSummary apply(
+      const std::vector<amr::ProductionAmrRegridOperation>& operations) {
+    return regrid(mpi, *bridge, operations);
   }
 
   void rebind() { (void)bridge->stableTimeStep(state, integrator, domain, false); }
@@ -364,7 +365,11 @@ void testMixedRefineAndDerefine(const MpiContext& mpi) {
       if (!derefine_first && operations.size() == 2U) std::swap(operations[0], operations[1]);
     }
     const core::SimulationState before = run.state;
-    run.apply(operations);
+    const auto summary = run.apply(operations);
+    requireAll(run.mpi, summary.skipped_nonpositive_derefinements == 0U &&
+                   run.mpi.allreduceSumUint64(summary.applied_derefinements) == 1U &&
+                   run.mpi.allreduceSumUint64(summary.applied_refinements) == 1U,
+               "mixed regrid did not apply one derefinement and one refinement");
     // Shared faces, coarse/fine flux sums and run-wide divergence.
     run.bridge->acceptMagnetizedRegrid(run.state, run.domain);
     wi::validateMagnetizedTopologyConservation(before, run.state, run.mpi, 1.0, 1.0e-12);
@@ -462,18 +467,41 @@ void testColdDerefinementStaysPositive(const MpiContext& mpi) {
   run.rebind();
   requireAll(mpi, maximumDivergence(run.state) <= 1.0e-12, "fixture field is not solenoidal");
   requireAll(mpi, run.minimumInternalEnergy() > 0.0, "fixture starts with a non-positive cell");
+  // One plan: the derefinement that cannot be done, then a refinement of Y that
+  // must still happen.
   std::vector<amr::ProductionAmrRegridOperation> operations;
-  if (run.x_descriptor.patch_id != 0U) operations.push_back(run.derefineXOperation());
-  std::string refusal;
-  try {
-    run.apply(operations);
-  } catch (const std::exception& error) {
-    refusal = error.what();
+  const bool owns_x = run.x_descriptor.patch_id != 0U;
+  if (owns_x) operations.push_back(run.derefineXOperation());
+  const std::size_t y = find(run.state, run.y_key);
+  if (y < run.state.patches.size()) operations.push_back(run.refineOperation(y));
+  std::vector<std::pair<std::array<double, 4>, std::array<std::vector<double>, 3>>> faces_before;
+  std::vector<std::vector<double>> gas_before;
+  for (std::size_t p = 0; p < run.state.patches.size(); ++p) {
+    if (run.state.patches.level[p] != 2U) continue;
+    faces_before.emplace_back(key(run.state, p), faceLanes(run.state, p));
+    gas_before.push_back(gasValues(run.state, p));
+  }
+  const core::SimulationState before = run.state;
+  const auto summary = run.apply(operations);
+  run.bridge->acceptMagnetizedRegrid(run.state, run.domain);
+  // REF G07: total energy within 1e-9.
+  wi::validateMagnetizedTopologyConservation(before, run.state, run.mpi, 1.0, 1.0e-9);
+  bool kept = true;
+  for (std::size_t n = 0; n < faces_before.size(); ++n) {
+    const std::size_t p = find(run.state, faces_before[n].first);
+    kept = kept && p < run.state.patches.size() &&
+        faceLanes(run.state, p) == faces_before[n].second && gasValues(run.state, p) == gas_before[n];
   }
   const double minimum = run.minimumInternalEnergy();
   std::cout << "rank " << mpi.worldRank() << " cold derefinement: min u " << minimum
-            << ", refusal '" << refusal << "'\n";
+            << ", skipped " << summary.skipped_nonpositive_derefinements << '\n';
   requireAll(mpi, minimum > 0.0, "derefinement committed a non-positive internal energy");
+  requireAll(mpi, summary.skipped_nonpositive_derefinements == (owns_x ? 1U : 0U) &&
+                 summary.applied_derefinements == 0U,
+             "the inadmissible derefinement was not skipped and counted");
+  requireAll(mpi, kept, "a skipped derefinement changed the fine leaves");
+  requireAll(mpi, mpi.allreduceSumUint64(run.state.patches.size()) == 22U,
+             "the rest of the plan was not applied");
 }
 
 }  // namespace

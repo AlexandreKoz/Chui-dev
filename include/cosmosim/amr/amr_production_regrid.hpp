@@ -280,6 +280,9 @@ struct ProductionAmrRegridIdRequest {
 struct ProductionAmrRegridSummary {
   std::size_t applied_refinements = 0;
   std::size_t applied_derefinements = 0;
+  // Magnetized derefinements left undone, keeping the fine cells: the parent
+  // would have had a non-positive internal energy.
+  std::size_t skipped_nonpositive_derefinements = 0;
   std::size_t created_gas_cells = 0;
   std::size_t retired_gas_cells = 0;
   double mass_change_code = 0.0;

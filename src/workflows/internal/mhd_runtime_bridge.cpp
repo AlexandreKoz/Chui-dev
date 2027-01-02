@@ -3491,8 +3491,10 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
                                  "regrid plane authority"),
             "regrid scratch");
       } else {
+        // Deltas plus the five restricted gas sums of the positivity check.
         bytes = core::checkedMemoryBytesAdd(checkedBytesMultiply(image, 10U, "regrid siblings"),
-                                            cells, "regrid scratch");
+                                            checkedBytesMultiply(cells, 6U, "regrid derefine cells"),
+                                            "regrid scratch");
       }
       scratch_bytes = std::max(scratch_bytes, bytes);
     }
@@ -3528,13 +3530,20 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
   const double b_ref = runWideReferenceField(state);
   std::array<mhd::MhdFaceFluxStorage, 8> children;
   std::vector<double> delta_m;
+  std::vector<double> restricted_gas;  // mass, momentum and energy densities
   failure = nullptr;
   try {
     std::size_t max_cells = 0U;
+    std::size_t max_derefined_cells = 0U;
     for (const amr::ProductionAmrRegridOperation& op : plan.operations) {
-      max_cells = std::max(max_cells, geometryFromDescriptor(op.patch).cellCount());
+      const std::size_t cells = geometryFromDescriptor(op.patch).cellCount();
+      max_cells = std::max(max_cells, cells);
+      if (op.kind != amr::AmrRegridOperationKind::kRefine) {
+        max_derefined_cells = std::max(max_derefined_cells, cells);
+      }
     }
     delta_m.assign(max_cells, 0.0);
+    restricted_gas.assign(5U * max_derefined_cells, 0.0);
   } catch (...) {
     failure = std::current_exception();
   }
@@ -3724,6 +3733,56 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
           magnetic_change += delta_m[cell] * parent_geometry.cellVolume();
         }
       }
+    }
+    // REF 7.2 / G07: every patch stays positively admissible. Restrict the gas
+    // as the derefinement below will, then take delta_m out of it. A parent
+    // that would be left without thermal energy keeps its eight children
+    // (decided from local data only, before anything is changed).
+    std::fill(restricted_gas.begin(), restricted_gas.end(), 0.0);
+    const double gamma_minus_one = options.adiabatic_index - 1.0;
+    for (std::size_t c = 0; c < 8U; ++c) {
+      const auto child_row = statePatchRow(state, sibling_id[c]);
+      if (!child_row.has_value()) {
+        fail("regrid", "derefined sibling has no gas patch row");
+      }
+      const amr::PatchDescriptor child = amr::patchDescriptorFromStateRow(state, *child_row);
+      const mhd::MhdPatchGeometry& g = children[c].geometry();
+      const std::uint32_t first = state.patches.first_cell[*child_row];
+      const std::uint32_t count = state.patches.cell_count[*child_row];
+      for (std::uint32_t row = first; row < first + count; ++row) {
+        const std::size_t cell =
+            amr::patchLocalCellForRow(state, child, row, "MHD composite derefinement").linear_index;
+        const std::size_t pi = (c & 1U) * hx + (cell % g.nx) / 2U;
+        const std::size_t pj = ((c >> 1U) & 1U) * hy + ((cell / g.nx) % g.ny) / 2U;
+        const std::size_t pk = ((c >> 2U) & 1U) * hz + (cell / (g.nx * g.ny)) / 2U;
+        double* sum = restricted_gas.data() + 5U * parent_geometry.cellIndex(pi, pj, pk);
+        const double rho = std::max(state.gas_cells.density_code[row], options.density_floor);
+        const double u = state.gas_cells.internal_energy_code[row];
+        const double pressure = std::max(
+            u > 0.0 ? gamma_minus_one * rho * u : state.gas_cells.pressure_code[row],
+            options.pressure_floor);
+        const double vx = state.gas_cells.velocity_x_peculiar[row];
+        const double vy = state.gas_cells.velocity_y_peculiar[row];
+        const double vz = state.gas_cells.velocity_z_peculiar[row];
+        sum[0] += rho / 8.0;
+        sum[1] += rho * vx / 8.0;
+        sum[2] += rho * vy / 8.0;
+        sum[3] += rho * vz / 8.0;
+        sum[4] += (pressure / gamma_minus_one + 0.5 * rho * (vx * vx + vy * vy + vz * vz)) / 8.0;
+      }
+    }
+    bool admissible = true;
+    for (std::size_t cell = 0; cell < parent_cells && admissible; ++cell) {
+      const double* sum = restricted_gas.data() + 5U * cell;
+      const double kinetic = 0.5 * (sum[1] * sum[1] + sum[2] * sum[2] + sum[3] * sum[3]) / sum[0];
+      const double thermal =
+          std::max(sum[4] - kinetic, options.pressure_floor / gamma_minus_one);
+      admissible = std::isfinite(thermal) && thermal - delta_m[cell] > 0.0;
+    }
+    if (!admissible) {
+      next_gas_cell_id += operation.new_gas_cell_ids;
+      ++summary.skipped_nonpositive_derefinements;
+      continue;
     }
     std::vector<std::uint64_t> removed(sibling_id.begin(), sibling_id.end());
     std::vector<mhd::MhdInsertedFacePatch> inserted(1U);

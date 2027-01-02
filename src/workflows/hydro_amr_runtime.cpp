@@ -6343,6 +6343,8 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
           .payload = {{"pass", policy.pass == amr::AmrRegridPassKind::kRefineOnly ? "refine" : "derefine"},
                       {"refinements", std::to_string(summary.applied_refinements)},
                       {"derefinements", std::to_string(summary.applied_derefinements)},
+                      {"skipped_nonpositive_derefinements",
+                       std::to_string(summary.skipped_nonpositive_derefinements)},
                       {"created_gas_cells", std::to_string(summary.created_gas_cells)},
                       {"retired_gas_cells", std::to_string(summary.retired_gas_cells)},
                       {"blocked_by_balance", std::to_string(plan.blocked_by_balance)},
