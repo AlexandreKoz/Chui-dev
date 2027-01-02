@@ -263,7 +263,8 @@ void runCandidateRegridTransaction(
     core::SimulationState& state, const parallel::MpiContext& mpi,
     core::MemoryGovernor* governor, bool topology_work,
     std::span<const CandidateRegridStage> stages,
-    const CandidateRegridRecordStage& controller, std::string_view controller_name) {
+    const CandidateRegridRecordStage& controller, std::string_view controller_name,
+    const CandidateRegridNextStepBytes& next_step_bytes) {
   // Declaration order is the lifetime proof (destroyed in reverse): every
   // lease outlives the storage it admits, and the publication token (which
   // owns the controller lease once prepared) outlives the candidate and the
@@ -399,6 +400,19 @@ void runCandidateRegridTransaction(
             core::checkedMemoryBytesAdd(live - old_lanes - old_controller, new_controller,
                                         "regrid committed baseline"),
             publish_structure, "regrid committed registry structure");
+        // A24: refuse the new mesh while the old state is still authoritative
+        // if the next step is known not to fit. Publication frees the old
+        // lanes and controller record, so those count as available. The
+        // governor's headroom is unbounded when no process budget is set.
+        if (topology_work && next_step_bytes) {
+          const std::uint64_t needed = next_step_bytes(*candidate, final_baseline);
+          const std::uint64_t headroom = governor->snapshot().headroom_bytes;
+          if (needed > headroom && needed - headroom > old_lanes + old_controller) {
+            throw core::MemoryAdmissionError("regrid refused: the next step needs at least " +
+                std::to_string(needed) + " bytes and " + std::to_string(headroom + old_lanes + old_controller) +
+                " bytes of the process memory budget would be free after the regrid");
+          }
+        }
         parallel::internal::injectMpiTestFault(mpi, "regrid_final_accounting");
         publication.emplace(governor->prepareBaselineCommit(
             final_baseline, std::move(controller_lease)));

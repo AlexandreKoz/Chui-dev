@@ -158,10 +158,17 @@ class CandidateRegridRecordStage {
 
 // Global topology work has a private copy of the affected lanes on EVERY
 // rank. Controller-only work prepares only its named block.
+// Bytes the next step is known to reserve for the regridded mesh, given the
+// candidate and the report-owned size the live state will have after
+// publication. A lower bound: terms that are only sized mid-step are not in it.
+using CandidateRegridNextStepBytes = std::function<std::uint64_t(
+    const core::SimulationState& candidate, std::uint64_t state_bytes_after_publication)>;
+
 void runCandidateRegridTransaction(
     core::SimulationState& state, const parallel::MpiContext& mpi,
     core::MemoryGovernor* governor, bool topology_work,
     std::span<const CandidateRegridStage> stages,
-    const CandidateRegridRecordStage& controller, std::string_view controller_name);
+    const CandidateRegridRecordStage& controller, std::string_view controller_name,
+    const CandidateRegridNextStepBytes& next_step_bytes = {});
 
 }  // namespace cosmosim::workflows::internal

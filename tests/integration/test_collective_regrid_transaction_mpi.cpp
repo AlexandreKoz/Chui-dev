@@ -314,6 +314,44 @@ void runCandidateRegridCase(const par::MpiContext& mpi) {
 }
 
 
+// A24: a regrid whose next step cannot fit the process budget is refused on
+// every rank, before publication, when only one rank is short.
+void runNextStepRefusal(const par::MpiContext& mpi) {
+  const int rank = mpi.worldRank();
+  const int size = std::max(1, mpi.worldSize());
+  auto state = makeState(rank, size);
+  const auto initial = state;
+  const auto initial_bytes = baseline(state);
+  constexpr std::uint64_t k_limit = 1U << 20U;
+  core::MemoryGovernor governor(core::MemoryGovernorPolicy{.hard_limit_bytes = k_limit});
+  governor.setBaselineOwnedBytes(initial_bytes);
+  const auto application = [](core::SimulationState& candidate) {
+    if (!candidate.cells.mass_code.empty()) candidate.cells.mass_code[0] += 1.0;
+  };
+  const auto controller = controllerRecord(0U, std::byte{0});
+  const std::array stages{wi::CandidateRegridStage("candidate apply", application)};
+  const wi::CandidateRegridRecordStage controller_stage(1U, controller);
+  std::uint64_t projected = 0U;
+  const auto too_big = [&](const core::SimulationState&, std::uint64_t state_bytes) -> std::uint64_t {
+    projected = state_bytes;
+    return rank == size - 1 ? 2U * k_limit : 0U;
+  };
+  bool refused = false;
+  try {
+    wi::runCandidateRegridTransaction(state, mpi, &governor, true, stages, controller_stage, {}, too_big);
+  } catch (const std::exception&) {
+    refused = true;
+  }
+  const bool unchanged = refused && projected == initial_bytes && sameCells(state, initial) &&
+      governor.snapshot().accounted_bytes == initial_bytes;
+  require(mpi.allreduceMaxUint64(unchanged ? 0U : 1U) == 0U,
+          "next-step refusal on one rank leaves the old state on every rank", rank);
+  wi::runCandidateRegridTransaction(state, mpi, &governor, true, stages, controller_stage, {},
+      [](const core::SimulationState&, std::uint64_t state_bytes) { return state_bytes; });
+  const bool published = state.cells.size() == 0U || state.cells.mass_code[0] == initial.cells.mass_code[0] + 1.0;
+  require(mpi.allreduceMaxUint64(published ? 0U : 1U) == 0U, "a regrid that fits still publishes", rank);
+}
+
 // Pass 17A1 (M16-05/M16-06), revised by Pass 18C1 (R18-02): a controller
 // block that does NOT yet exist is inserted through the live registry's
 // prepare(). Since 18C1 prepare() builds a PRIVATE replacement table and the
@@ -750,6 +788,7 @@ int main(int argc, char** argv) {
     runControllerCase(mpi, "zero-work-rank controller rejection", size - 1, true);
     runControllerAdmissionRefusal(mpi);
     runCandidateRegridCase(mpi);
+    runNextStepRefusal(mpi);
     runControllerInsertionGrowthCase(mpi);
     runControllerFaultMatrix(mpi);
 #if COSMOSIM_ENABLE_HDF5
