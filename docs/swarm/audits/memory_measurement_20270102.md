@@ -95,3 +95,39 @@ It was not measured. An earlier estimate took the measured slope of about 7.5 KB
 giving about 55 GB. A partial heap profile named owners for about 18 GB of that. The difference, 37 GB, was "memory
 without a named owner" in that arithmetic only. The later full-segment profile names almost all of the 16^3 total, so
 37 GB should not be quoted as a quantity. The 55 GB is still an extrapolation from 16^3 and 32^3.
+
+## Fixed mmap threshold, same 50 fixed-grid steps
+
+`MALLOC_MMAP_THRESHOLD_=131072`, nothing else changed. Setting it also stops glibc from raising the threshold on its own.
+
+| step | resident, default | resident, threshold | freed but kept, default | freed but kept, threshold | live heap, threshold |
+|---|---|---|---|---|---|
+| 961 | 733 | 637 | 300 | 78 | 718 |
+| 970 | 853 | 671 | 386 | 98 | 777 |
+| 980 | 945 | 689 | 462 | 125 | 759 |
+| 990 | 958 | 704 | 473 | 127 | 755 |
+| 1000 | 997 | 719 | 517 | 125 | 768 |
+| 1009 | 1141 | 776 | 628 | 135 | 827 |
+
+MB summed over 4 ranks. At step 1009 resident memory is 32% lower. It still rose by about 140 MB over the 49 steps,
+while live heap rose by about 110 MB, so a slower growth remains and is not explained. Live heap can exceed resident
+memory because untouched pages are not resident. Results with this one setting alone have not been compared bit for bit.
+
+## Top five memory users, 16^3 at 111,616 cells (1.21 GB, default settings)
+
+From the heap profile of a segment with regrid, rebalance and restart writes:
+
+| rank | user | GB |
+|---|---|---|
+| 1 | freed memory the C library keeps | 0.33 |
+| 2 | gas, particle and composition state, with regrid and rebalance staging | 0.13 |
+| 3 | code and libraries (does not grow with the problem) | 0.12 |
+| 4 | global-step retry copy | 0.11 |
+| 5 | gravity communication arena, composition face records and patch geometry (tied) | 0.10 each |
+
+## Proposed design for the largest (not implemented)
+
+Call `mallopt(M_MMAP_THRESHOLD, 131072)` once at program start, on glibc only, and not when the user has already set
+`MALLOC_MMAP_THRESHOLD_`. It changes where large blocks come from and no arithmetic. Before it is accepted: compare
+restarts bit for bit with and without it, time it on an idle machine (large blocks then cost page faults each time they
+are allocated), and repeat the fixed-grid run.
