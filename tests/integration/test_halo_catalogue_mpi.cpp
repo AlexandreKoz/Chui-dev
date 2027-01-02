@@ -4,18 +4,22 @@
 // two snapshots, a memory refusal and a file that cannot be written.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <new>
 #include <numbers>
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include <malloc.h>
 #include <mpi.h>
 
 #include "cosmosim/analysis/subfind.hpp"
@@ -24,6 +28,27 @@
 #include "cosmosim/core/units.hpp"
 #include "cosmosim/parallel/distributed_memory.hpp"
 #include "workflows/internal/halo_catalogue_output.hpp"
+
+// Every C++ allocation of this program is counted, so the peak of a catalogue
+// write can be held against what it reserved.
+namespace {
+std::atomic<std::size_t> g_heap_live{0};
+std::atomic<std::size_t> g_heap_peak{0};
+}  // namespace
+
+void* operator new(std::size_t size) {
+  void* memory = std::malloc(size == 0U ? 1U : size);
+  if (memory == nullptr) throw std::bad_alloc();
+  const std::size_t now = g_heap_live.fetch_add(malloc_usable_size(memory)) + malloc_usable_size(memory);
+  std::size_t peak = g_heap_peak.load();
+  while (peak < now && !g_heap_peak.compare_exchange_weak(peak, now)) {}
+  return memory;
+}
+void operator delete(void* memory) noexcept {
+  if (memory != nullptr) g_heap_live.fetch_sub(malloc_usable_size(memory));
+  std::free(memory);
+}
+void operator delete(void* memory, std::size_t) noexcept { operator delete(memory); }
 
 namespace {
 
@@ -214,6 +239,70 @@ int main(int argc, char** argv) {
       REQUIRE(second.find("\"progenitor_id\":4294967297,") != std::string::npos);
       REQUIRE(second.find("\"progenitor_id\":4294967298,") != std::string::npos);
       REQUIRE(second.find("[4294967297,8589934593],[4294967298,8589934594]") != std::string::npos);
+    }
+
+    // What a catalogue allocates stays within what it reserved, on every rank.
+    // The fixed part (paths, small buffers) falls under the safety reserve.
+    {
+      core::MemoryGovernor fresh;
+      const workflows::RuntimeServices counted{.mpi_context = mpi, .profiler = profiler, .memory_governor = &fresh};
+      integrator.step_index = 7;
+      const std::size_t before = g_heap_live.load();
+      g_heap_peak.store(before);
+      workflows::internal::writeHaloCatalogueIfEnabled(config, state, integrator, counted, run);
+      const std::size_t used = g_heap_peak.load() - before;
+      const std::uint64_t reserved = fresh.snapshot().peak_accounted_bytes;
+      std::printf("rank %d: catalogue peak heap %zu bytes, reserved %llu, members %zu\n", rank, used,
+                  static_cast<unsigned long long>(reserved), b.members.size());
+      REQUIRE(used <= reserved + (std::size_t{1} << 20U));
+    }
+
+    // The other made-up halos of the checklist on several ranks: a halo inside a
+    // halo inside a halo across the periodic face, and many small groups, which
+    // cost the most memory per member.
+    Builder nested;
+    nested.plummer(4000, 4.0, 0.08, {0.999, 0.5, 0.5}, {0.0, 0.0, 0.0});
+    nested.plummer(600, 0.3, 0.012, {0.249, 0.5, 0.5}, {0.0, 2.5, 0.0});
+    nested.plummer(120, 0.02, 0.002, {0.279, 0.5, 0.5}, {0.0, 2.5, 0.3});
+    Builder crowd;
+    for (std::size_t i = 0; i < 125; ++i) {
+      const std::array<double, 3> centre{(static_cast<double>(i % 5U) + 0.5) / 5.0,
+                                         (static_cast<double>(i / 5U % 5U) + 0.5) / 5.0,
+                                         (static_cast<double>(i / 25U) + 0.5) / 5.0};
+      crowd.plummer(40, 0.01, 0.002, centre, {0.0, 0.0, 0.0});
+    }
+    for (const auto& [label, members] :
+         {std::pair{std::string{"nested"}, &nested.members}, std::pair{std::string{"crowd"}, &crowd.members}}) {
+      const core::SimulationState other = localState(*members, rank, size, 1.0 / g);
+      // The wide nested system needs a longer link to be one group.
+      core::SimulationConfig linked = config;
+      if (label == "nested") linked.analysis.halo_fof_linking_length_factor = 1.5;
+      const std::filesystem::path directory = run / label;
+      core::MemoryGovernor fresh;
+      const workflows::RuntimeServices counted{.mpi_context = mpi, .profiler = profiler, .memory_governor = &fresh};
+      for (const std::uint64_t step : {std::uint64_t{1}, std::uint64_t{2}}) {
+        integrator.step_index = step;
+        const std::size_t before = g_heap_live.load();
+        g_heap_peak.store(before);
+        workflows::internal::writeHaloCatalogueIfEnabled(linked, other, integrator, counted, directory);
+        const std::size_t used = g_heap_peak.load() - before;
+        const std::uint64_t reserved = fresh.snapshot().peak_accounted_bytes;
+        std::printf("rank %d: %s step %llu peak heap %zu bytes, reserved %llu, members %zu\n", rank, label.c_str(),
+                    static_cast<unsigned long long>(step), used, static_cast<unsigned long long>(reserved),
+                    members->size());
+        REQUIRE(used <= reserved + (std::size_t{1} << 20U));
+      }
+      if (mpi.isRoot()) {
+        const std::string text = slurp(directory / "analysis" / "halo_catalog_step_2.json");
+        const std::filesystem::path reference = work / ("reference_" + label + ".json");
+        if (size == 1) {
+          std::ofstream(reference, std::ios::binary | std::ios::trunc) << text;
+        } else {
+          REQUIRE(slurp(reference) == text);
+        }
+        if (label == "nested") REQUIRE(text.find("\"depth\":2,") != std::string::npos);
+        if (label == "crowd") REQUIRE(text.find("\"group_id\":") != text.rfind("\"group_id\":"));
+      }
     }
 
     // A small memory limit refuses on every rank and writes nothing.

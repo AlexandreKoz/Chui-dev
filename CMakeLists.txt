@@ -2401,6 +2401,22 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_halo_catalogue_amr PROPERTIES LABELS "integration;amr" TIMEOUT 600)
       chui_add_lifecycle_test(lifecycle_halo_catalogue tests/integration/test_lifecycle_amr_gas.cpp)
       target_compile_definitions(test_integration_lifecycle_halo_catalogue PRIVATE CHUI_LIFECYCLE_HALO)
+      chui_add_lifecycle_test(lifecycle_halo_catalogue_blocks tests/integration/test_lifecycle_amr_gas.cpp)
+      target_compile_definitions(test_integration_lifecycle_halo_catalogue_blocks
+        PRIVATE CHUI_LIFECYCLE_HALO CHUI_LIFECYCLE_BLOCKS)
+      # P-04: links across `chui run --resume` into another output directory.
+      if(Python3_Interpreter_FOUND)
+        foreach(chui_resume_np IN ITEMS 1 2 4)
+          set(chui_resume_test integration_halo_catalogue_command_resume_mpi_np${chui_resume_np})
+          add_test(NAME ${chui_resume_test}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_halo_catalogue_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_resume_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_halo_catalogue/np${chui_resume_np}/inputs)
+          set_tests_properties(${chui_resume_test} PROPERTIES
+            LABELS "integration;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800 SKIP_RETURN_CODE 77
+            FIXTURES_REQUIRED lifecycle_halo_catalogue_runs)
+        endforeach()
+      endif()
       chui_add_lifecycle_test(lifecycle_amr_gas_adaptive tests/integration/test_lifecycle_amr_gas.cpp)
       target_compile_definitions(test_integration_lifecycle_amr_gas_adaptive PRIVATE CHUI_LIFECYCLE_ADAPTIVE)
       if(Python3_Interpreter_FOUND)

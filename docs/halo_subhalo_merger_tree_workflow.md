@@ -51,9 +51,14 @@ together with `member_species`, with a reader that keeps all 64 bits. Top level:
 - The members are gathered and analysed on one rank. That rank reserves 1024 bytes per member before the gather, and
   the run stops if the memory budget refuses.
 - Links come from the latest earlier step in the same directory that has its catalogue and was written with the same
-  configuration hash. A run resumed into another directory starts without links.
-- Gas cell IDs come from per-rank ID ranges, so the IDs of gas members can differ between rank counts. Dark matter,
-  star and black hole IDs do not, and links use only those.
+  configuration hash. `chui run --resume` into another output directory copies the latest such catalogue up to the
+  checkpoint's step, with its tracer file, from `analysis/` beside the checkpoint. A checkpoint moved away from its
+  run directory has none beside it, and the resumed run starts without links.
+- With fixed root blocks (`numerics.amr_root_block_cells > 0`) gas cell IDs, and so the gas members, match on every
+  rank count. With `0` each rank cuts its own root patch and the IDs of gas members can differ between rank counts.
+  Dark matter, star and black hole IDs do not depend on it, and links use only those.
+- The assembling rank's peak C++ heap stays below the 1024 bytes a member it reserves in the registered cases (up to
+  about 810 bytes a member, in `test_halo_catalogue_mpi.cpp`); MPI's own buffers are not counted.
 - Very fast unbound material can shift the mean velocity of a candidate enough to remove bound members early. This is
   a property of the published unbinding.
 - Subhalos on exactly mirror-symmetric data can exchange equal gas cells between rank counts, because round-off breaks

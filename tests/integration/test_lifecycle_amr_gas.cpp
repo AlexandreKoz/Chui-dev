@@ -11,6 +11,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -43,6 +44,11 @@ constexpr const char* k_name = "lifecycle_amr_gas_adaptive_zoom";
 // under recursive AMR stepping. Half the gas is warm and stays reduced, the
 // cold half is promoted.
 constexpr const char* k_name = "lifecycle_amr_gas_adaptive";
+#elif defined(CHUI_LIFECYCLE_HALO) && defined(CHUI_LIFECYCLE_BLOCKS)
+// P-04, items 7 and 8: the halo case on fixed root blocks, where patches and gas
+// cell IDs match on every rank count, through refinement, derefinement and
+// refinement again. Every member ID, gas included, must match across ranks.
+constexpr const char* k_name = "lifecycle_halo_catalogue_blocks";
 #elif defined(CHUI_LIFECYCLE_HALO)
 // P-04: the same case, linking length 1.0 so the dark matter lattice is one group and every snapshot gets
 // a halo and subhalo catalogue with dark matter and AMR gas cells as members.
@@ -253,6 +259,45 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
       CHUI_REQUIRE(got.find("\"descendants\":[[") != std::string::npos);
     }
   }
+  // A rejected and retried step publishes one catalogue, of the accepted step.
+  // The retried run has the catalogues of its accepted steps and no other, links
+  // to its last accepted one, and holds what the clean run at the accepted step
+  // length holds. The clean run starts from a checkpoint in memory, so it has no
+  // earlier catalogue and its links are empty. Checked by whichever of the pair
+  // is seen second.
+  if (view.label.rfind("retry_after_", 0) == 0) {
+    const std::string clean = view.label.ends_with("_clean") ? view.label : view.label + "_clean";
+    const std::filesystem::path faulted_files = labels / clean.substr(0, clean.size() - 6U) / k_name / "analysis";
+    const std::filesystem::path clean_files = labels / clean / k_name / "analysis";
+    const std::string last = "halo_catalog_step_" + std::to_string(step) + ".json";
+    if (std::filesystem::exists(faulted_files / last) && std::filesystem::exists(clean_files / last)) {
+      std::size_t files = 0U;
+      for (const auto& entry : std::filesystem::directory_iterator(faulted_files)) {
+        static_cast<void>(entry);
+        ++files;
+      }
+      CHUI_REQUIRE(files == 2U * step);
+      const auto read = [&last](const std::filesystem::path& directory) {
+        std::ifstream file(directory / last, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      };
+      const auto unlinked = [](std::string catalogue) {
+        catalogue = std::regex_replace(catalogue, std::regex("\"progenitor_id\":[0-9]+"), "");
+        catalogue = std::regex_replace(catalogue, std::regex("\"previous_step_index\":[a-z0-9]+"), "");
+        const std::size_t at = catalogue.find("\"descendants\":");
+        CHUI_REQUIRE(at != std::string::npos);
+        const std::size_t close = catalogue.find("]]", at);
+        const std::size_t empty = catalogue.find("[]", at);
+        CHUI_REQUIRE(std::min(close, empty) != std::string::npos);
+        catalogue.erase(at, std::min(close, empty) + 2U - at);
+        return catalogue;
+      };
+      const std::string retried = read(faulted_files);
+      CHUI_REQUIRE(unlinked(retried) == unlinked(read(clean_files)));
+      CHUI_REQUIRE(retried.find("\"previous_step_index\":" + std::to_string(step - 1U) + ",") != std::string::npos);
+      std::ofstream(work / ("catalogue_retry_compared_" + clean)) << files << '\n';
+    }
+  }
   CHUI_REQUIRE(text.find("\"format\":\"cosmosim_halo_catalog_v3\"") != std::string::npos);
   CHUI_REQUIRE(text.find("\"dark_matter_count\":64,") != std::string::npos);
   CHUI_REQUIRE(text.find("\"depth\":0,") != std::string::npos);
@@ -286,6 +331,14 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
     for (std::size_t i = 0; i < ids.size(); ++i) {
       if (species_of[i] == 0U) dark.push_back(ids[i]);
     }
+#ifdef CHUI_LIFECYCLE_BLOCKS
+    std::vector<std::uint64_t> gas;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      if (species_of[i] == 1U) gas.push_back(ids[i]);
+    }
+    std::sort(gas.begin(), gas.end());
+    for (const std::uint64_t id : gas) members += " g" + std::to_string(id);
+#endif
     std::sort(dark.begin(), dark.end());
     members += std::to_string(ids.size()) + ':';
     for (const std::uint64_t id : dark) members += ' ' + std::to_string(id);
@@ -293,6 +346,11 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
   }
   const bool refined = view.label.rfind("regrid", 0) == 0;
   if (refined) return;  // those runs use another step length or mesh
+#ifdef CHUI_LIFECYCLE_BLOCKS
+  // Here the retried step length moves ties on this lattice; the retried run is
+  // held to its clean run above.
+  if (view.label.rfind("retry_after_", 0) == 0) return;
+#endif
   const std::filesystem::path reference = work / ("catalogue_members_step_" + std::to_string(step) + ".txt");
   if (std::filesystem::exists(reference)) {
     std::ifstream stored(reference);

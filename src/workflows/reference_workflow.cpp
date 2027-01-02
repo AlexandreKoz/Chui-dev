@@ -8,6 +8,7 @@
 #include "cosmosim/workflows/runtime_services.hpp"
 #include "cosmosim/workflows/time_coordinator.hpp"
 #include "cosmosim/workflows/analysis_runtime.hpp"
+#include "workflows/internal/halo_catalogue_output.hpp"
 #include "workflows/internal/gas_gravity_work.hpp"
 #include "workflows/internal/initial_condition_runtime.hpp"
 #include "cosmosim/workflows/migration_balance_runtime.hpp"
@@ -586,6 +587,10 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
       resume_failure = std::current_exception();
     }
     mpi_context.rethrowCollectivePreparationFailure(resume_failure, "keeping earlier run records");
+    internal::carryHaloCatalogueAcrossResume(
+        config, mpi_context, caller_options.resume_checkpoint_path, report.shared_run_directory,
+        resumed_checkpoint->integrator_state.step_index,
+        resumed_checkpoint->state.metadata.normalized_config_hash);
   }
   internal::GasGravityWorkLedger gas_gravity_work_ledger;
   const RuntimeServices runtime_services{

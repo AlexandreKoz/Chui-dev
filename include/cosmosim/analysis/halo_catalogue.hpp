@@ -102,6 +102,13 @@ void linkToPrevious(HaloSubhaloCatalogue& catalogue, const TracerFile& previous)
 void writeHaloCatalogue(const HaloSubhaloCatalogue& catalogue, const std::filesystem::path& directory,
                         const std::string& stem);
 
+// Copies the latest catalogue that readPreviousTracers would link to (tracer file
+// and catalogue) from `source` into `destination`, so a run resumed into another
+// directory links as the unbroken one does. Does nothing when there is none or
+// both are the same directory.
+void carryPreviousCatalogue(const std::filesystem::path& source, const std::filesystem::path& destination,
+                            const std::string& stem, std::uint64_t before_step, std::uint64_t config_hash);
+
 // The latest tracer file of an earlier step in `directory` that has its
 // catalogue and was written with this configuration, if any.
 [[nodiscard]] std::optional<TracerFile> readPreviousTracers(const std::filesystem::path& directory,
