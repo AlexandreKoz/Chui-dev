@@ -2362,6 +2362,29 @@ if(COSMOSIM_ENABLE_TESTS)
             FIXTURES_REQUIRED lifecycle_amr_gas_adaptive_runs)
         endforeach()
       endif()
+      # BAR-C03: the adaptive case with derefinement and in the other three modes.
+      foreach(chui_case IN ITEMS derefined:BLOCKS cluster:CLUSTER cosmo:COSMO zoom:ZOOM)
+        string(REPLACE ":" ";" chui_case_parts ${chui_case})
+        list(GET chui_case_parts 0 chui_case_name)
+        list(GET chui_case_parts 1 chui_case_macro)
+        chui_add_lifecycle_test(lifecycle_amr_gas_adaptive_${chui_case_name}
+          tests/integration/test_lifecycle_amr_gas.cpp)
+        target_compile_definitions(test_integration_lifecycle_amr_gas_adaptive_${chui_case_name}
+          PRIVATE CHUI_LIFECYCLE_ADAPTIVE CHUI_LIFECYCLE_${chui_case_macro})
+        if(Python3_Interpreter_FOUND)
+          foreach(chui_resume_np IN ITEMS 1 2 4)
+            set(chui_resume_test integration_chemistry_adaptive_${chui_case_name}_resume_mpi_np${chui_resume_np})
+            add_test(NAME ${chui_resume_test}
+              COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_chemistry_adaptive_resume.py
+                ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness>
+                ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_amr_gas_adaptive_${chui_case_name}/np${chui_resume_np}/inputs
+                ${chui_resume_np})
+            set_tests_properties(${chui_resume_test} PROPERTIES
+              LABELS "integration;restart;mpi" RUN_SERIAL TRUE TIMEOUT 1800
+              FIXTURES_REQUIRED lifecycle_amr_gas_adaptive_${chui_case_name}_runs)
+          endforeach()
+        endif()
+      endforeach()
       chui_add_lifecycle_test(lifecycle_amr_gas_three_level tests/integration/test_lifecycle_amr_gas.cpp)
       target_compile_definitions(test_integration_lifecycle_amr_gas_three_level PRIVATE CHUI_LIFECYCLE_THREE_LEVEL)
       chui_add_lifecycle_test(lifecycle_hydro_muscl_ppm tests/integration/test_lifecycle_hydro_schemes.cpp)

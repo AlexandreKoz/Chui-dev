@@ -28,6 +28,16 @@ namespace {
 
 #if defined(CHUI_LIFECYCLE_THREE_LEVEL)
 constexpr const char* k_name = "lifecycle_amr_gas_three_level";
+#elif defined(CHUI_LIFECYCLE_ADAPTIVE) && defined(CHUI_LIFECYCLE_BLOCKS)
+// BAR-C03: the adaptive case below on the root blocks, so refined cells are
+// also derefined.
+constexpr const char* k_name = "lifecycle_amr_gas_adaptive_derefined";
+#elif defined(CHUI_LIFECYCLE_ADAPTIVE) && defined(CHUI_LIFECYCLE_CLUSTER)
+constexpr const char* k_name = "lifecycle_amr_gas_adaptive_cluster";
+#elif defined(CHUI_LIFECYCLE_ADAPTIVE) && defined(CHUI_LIFECYCLE_COSMO)
+constexpr const char* k_name = "lifecycle_amr_gas_adaptive_cosmo";
+#elif defined(CHUI_LIFECYCLE_ADAPTIVE) && defined(CHUI_LIFECYCLE_ZOOM)
+constexpr const char* k_name = "lifecycle_amr_gas_adaptive_zoom";
 #elif defined(CHUI_LIFECYCLE_ADAPTIVE)
 // A25 (BAR-C03): the same case with adaptive chemistry and its shadow evidence
 // under recursive AMR stepping. Half the gas is warm and stays reduced, the
@@ -180,6 +190,14 @@ void requireAdaptiveEvidence(const lc::StageView& view) {
   const auto* block = view.checkpoint.state.sidecars.find("chui_adaptive_chemistry_control_v1");
   CHUI_REQUIRE(block != nullptr);
   const std::string sidecar(reinterpret_cast<const char*>(block->payload.data()), block->payload.size());
+#if defined(CHUI_LIFECYCLE_COSMO) || defined(CHUI_LIFECYCLE_ZOOM)
+  // The near zero step of the regrid measurement does not move the scale factor,
+  // so the chemistry interval is empty and the controller holds.
+  if (view.label.rfind("regrid_", 0) == 0 && view.label != "regrid_before") {
+    CHUI_REQUIRE(sidecar.find("\nlast_bias_update=held_no_samples\n") != std::string::npos);
+    return;
+  }
+#endif
   CHUI_REQUIRE(sidecar.find("\nlast_bias_update=updated\n") != std::string::npos);
   CHUI_REQUIRE(sidecar.find("\nlast_global_shadow_distinct_cells=64\n") != std::string::npos);
   CHUI_REQUIRE(sidecar.find("\nlast_global_shadow_cell_digest=") != std::string::npos);
@@ -434,6 +452,15 @@ int main(int argc, char** argv) {
       {"dataset:PartType0/EffectiveInternalEnergy", derived},
       {"dataset:PartType0/IsOnEffectiveEos", derived},
   };
+#if defined(CHUI_LIFECYCLE_COSMO) || defined(CHUI_LIFECYCLE_ZOOM)
+  test_case.readback_omits.push_back({"particle.last_drift_scale_factor", "the snapshot does not store drift epochs"});
+  test_case.readback_omits.push_back(
+      {"metadata.scale_factor", "a checkpoint does not store it; a resumed run takes it from the integrator"});
+  for (const char* field : {"cell.density", "cell.pressure", "particle.mass", "particle.position_y",
+                            "particle.position_z"}) {
+    test_case.readback.fields[field] = {.relative = 4.0e-16, .reason = "one unit conversion there and back"};
+  }
+#endif
   // What depends on the rank count by design. Every other field is compared.
   const std::string own_patches = "each rank builds its own root patches, so the patch layout follows the rank count";
   const std::string placement = "which rank holds an item depends on the rank count";
@@ -455,6 +482,23 @@ int main(int argc, char** argv) {
                                 .overrides = {{"parallel", "process_memory_budget_bytes", "1048576"},
                                               {"parallel", "process_memory_safety_reserve_bytes", "0"}},
                                 .message = "memory reservation rejected"});
+#ifdef CHUI_LIFECYCLE_ADAPTIVE
+  // A finite budget, so a full governor can be arranged; nothing is near it.
+  test_case.overrides.push_back({"parallel", "process_memory_budget_bytes", "17179869184"});
+  // Each reservation of the row on its own: one rank's governor is full when it
+  // is asked for, every rank refuses, and the files of the run it resumed stay.
+  for (const char* owner : {"sources.chemistry_shadow.evidence_candidates",
+                            "sources.chemistry_shadow.evidence_sample", "sources.baryonic_stage.staged_rows",
+                            "sources.baryonic_stage.adaptive_chemistry_rows"}) {
+    test_case.refusals.push_back({.name = owner,
+                                  .fault = std::string("refuse.") + owner + ":0",
+                                  .message = "memory reservation rejected",
+                                  // Sparse rows are added when cells are first promoted,
+                                  // which only a run from the start does.
+                                  .resume_after_steps =
+                                      std::string_view(owner).ends_with("adaptive_chemistry_rows") ? 0U : 2U});
+  }
+#endif
 #ifdef CHUI_LIFECYCLE_BLOCKS
   for (const auto& [key, value] : {std::pair{"amr_root_block_cells", "4"},
                                    std::pair{"amr_refine_cell_mass_code", "4000000.0"},
@@ -527,6 +571,27 @@ int main(int argc, char** argv) {
            {"thermochemistry_allow_unqualified_rates", "true"}}}) {
     test_case.overrides.push_back({"physics", key, value});
   }
+#endif
+#ifdef CHUI_LIFECYCLE_CLUSTER
+  test_case.overrides.push_back({"mode", "mode", "isolated_cluster"});
+#endif
+#if defined(CHUI_LIFECYCLE_COSMO) || defined(CHUI_LIFECYCLE_ZOOM)
+#ifdef CHUI_LIFECYCLE_COSMO
+  test_case.overrides.push_back({"mode", "mode", "cosmo_cube"});
+#else
+  test_case.overrides.push_back({"mode", "mode", "zoom_in"});
+#endif
+  test_case.overrides.push_back({"units", "coordinate_frame", "comoving"});
+  // The start epoch and cosmology of the IC file: a = 1.
+  test_case.overrides.push_back({"numerics", "a_begin", "1.0"});
+  test_case.overrides.push_back({"cosmology", "omega_matter", "0.31"});
+  test_case.overrides.push_back({"cosmology", "omega_lambda", "0.69"});
+  test_case.overrides.push_back({"cosmology", "hubble_param", "0.677"});
+  test_case.overrides.push_back({"mode", "hydro_boundary", "periodic"});
+  test_case.overrides.push_back({"mode", "gravity_boundary", "periodic"});
+  // The short-range cutoff of the periodic split must fit half of the 8 cell grid.
+  test_case.overrides.push_back({"numerics", "treepm_asmth_cells", "1.0"});
+  test_case.overrides.push_back({"numerics", "treepm_rcut_cells", "3.5"});
 #endif
 #ifdef CHUI_LIFECYCLE_ADAPTIVE
   for (const auto& [key, value] : std::array<std::array<const char*, 2>, 5>{{

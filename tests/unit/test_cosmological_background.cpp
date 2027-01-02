@@ -269,6 +269,12 @@ void testCosmicTimeInverse() {
     }
   }
   CHUI_REQUIRE(bg.scaleFactorAfterCosmicTimeSi(0.3, 0.0) == 0.3);
+  // Intervals too short for the quadrature to resolve (the scale factor moves
+  // by less than a part in 1e12) return a (1 + H dt).
+  for (const double elapsed : {1.0e-12, 3.0e-8, 1.0, 1.0e4}) {
+    const double a = bg.scaleFactorAfterCosmicTimeSi(1.0, elapsed);
+    CHUI_REQUIRE(closeRel(a, 1.0 + bg.hubbleSi(1.0) * elapsed, 1.0e-15));
+  }
   bool threw = false;
   try {
     (void)bg.scaleFactorAfterCosmicTimeSi(-1.0, 1.0);
