@@ -867,6 +867,13 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
               std::move(effective_eos_table));
       m_effective_ism_energy_source =
           std::make_unique<physics::EffectiveIsmEnergyRelaxationSource>(*m_effective_ism_closure);
+      if (m_mhd != nullptr) {
+        m_mhd->setThermodynamicClosure(
+            m_effective_ism_closure.get(),
+            [this](core::SimulationState& state, std::uint32_t row, double volume_comoving) {
+              relaxMagnetizedEffectiveIsm(state, row, volume_comoving);
+            });
+      }
     }
   }
 
@@ -1173,7 +1180,15 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
         hooks = attempt->hooks();
       } catch (...) { attempt_failure = std::current_exception(); }
       m_mpi_context.rethrowCollectivePreparationFailure(attempt_failure, "MHD composition attempt preparation");
+      if (m_effective_ism_energy_source != nullptr) {
+        m_effective_ism_energy_source->resetLedger();
+        m_mhd_relaxation_dt_code = context.integrator_state.dt_time_code;
+        m_mhd_relaxation_scale_factor = context.timeline_step.cosmological
+            ? context.timeline_step.scale_factor_end
+            : 1.0;
+      }
       m_mhd->advance(context, domain, m_temperature_k_per_internal_energy_code, &hooks);
+      persistEffectiveIsmDiagnostics(context.state);
       // Published: gas, composition, mu, T and the metal mirror are one
       // accepted state. Only noexcept bookkeeping follows.
       if (attempt->committed()) m_last_composition_transport = attempt->lastCommit();
@@ -2973,6 +2988,36 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
             {"density_floor_correction_l1_code", std::to_string(m_last_floor_diagnostics.density_floor_correction_l1_code)},
             {"pressure_floor_correction_l1_code", std::to_string(m_last_floor_diagnostics.pressure_floor_correction_l1_code)},
         }});
+  }
+
+  // MHD counterpart of the relaxation the hydro solver applies as a source:
+  // the same EffectiveIsmEnergyRelaxationSource and ledger, on the thermal
+  // energy of one accepted leaf row (operator split, first order).
+  void relaxMagnetizedEffectiveIsm(core::SimulationState& state, std::uint32_t row,
+                                   double volume_comoving) const {
+    if (m_effective_ism_energy_source == nullptr ||
+        hydro::ismRegimeAllowsEffectiveClosure(state, row) == 0U) {
+      return;
+    }
+    const double rho = state.gas_cells.density_code[row];
+    const double u = state.gas_cells.internal_energy_code[row];
+    hydro::HydroPrimitiveState primitive{};
+    primitive.rho_comoving = rho;
+    primitive.specific_internal_energy_code = u;
+    primitive.pressure_comoving = (k_gamma_adiabatic - 1.0) * rho * u;
+    primitive.signal_speed_squared_code = k_gamma_adiabatic * primitive.pressure_comoving / rho;
+    hydro::HydroConservedState conserved{};
+    conserved.mass_density_comoving = rho;
+    conserved.total_energy_density_comoving = rho * u;
+    hydro::HydroSourceContext source_context{};
+    source_context.update.dt_code = m_mhd_relaxation_dt_code;
+    source_context.update.scale_factor = m_mhd_relaxation_scale_factor;
+    source_context.redshift = 1.0 / m_mhd_relaxation_scale_factor - 1.0;
+    source_context.cell_volume_comoving = volume_comoving;
+    const hydro::HydroConservedState rate =
+        m_effective_ism_energy_source->sourceForCell(row, conserved, primitive, source_context);
+    state.gas_cells.internal_energy_code[row] =
+        u + rate.total_energy_density_comoving * m_mhd_relaxation_dt_code / rho;
   }
 
   void persistEffectiveIsmDiagnostics(core::SimulationState& state) const {
@@ -6664,6 +6709,9 @@ class HydroAmrRuntimeImpl final : public HydroAmrRuntime, public HydroShadowChro
   SourceRuntime* m_source_runtime = nullptr;  // non-owning, composition lifetime
   std::unique_ptr<physics::EffectiveIsmThermodynamicClosure> m_effective_ism_closure;
   std::unique_ptr<physics::EffectiveIsmEnergyRelaxationSource> m_effective_ism_energy_source;
+  // Interval of the current magnetized advance, for the relaxation callback.
+  double m_mhd_relaxation_dt_code = 0.0;
+  double m_mhd_relaxation_scale_factor = 1.0;
   hydro::HydroConservedStateSoa m_conserved;
   hydro::HydroScratchBuffers m_scratch;
   hydro::HydroPatchGeometry m_geometry;

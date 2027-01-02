@@ -371,6 +371,23 @@ class MhdRuntimeBridge {
 
   // Pass 20A (R20-03): everything the publication of an accepted interval
   // needs, computed and agreed before the acceptance. Plain values only.
+  // The effective multiphase ISM under MHD (specification section 9).
+  // `closure` enters the solver, the time step and every thermodynamic cache
+  // refresh; `relaxation` applies the internal-energy target to one published
+  // leaf row of an accepted interval, before its caches are refreshed. Both
+  // must outlive the bridge; set once, before the first bind.
+ public:
+  using EffectiveRelaxation =
+      std::function<void(core::SimulationState& state, std::uint32_t row, double volume_comoving)>;
+  void setThermodynamicClosure(const hydro::HydroThermodynamicClosure* closure,
+                               EffectiveRelaxation relaxation) {
+    m_policy.thermodynamic_closure = closure;
+    m_relaxation = std::move(relaxation);
+  }
+
+ private:
+  EffectiveRelaxation m_relaxation{};
+
   struct PublicationPlan {
     hydro::GasThermodynamicRefreshPolicy refresh{};
     double scale_factor_end = 1.0;

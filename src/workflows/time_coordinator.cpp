@@ -966,6 +966,19 @@ enum class SchedulerElementFamily {
 
 
 
+// A migration moves particle rows between ranks and changes no gravity source.
+// The compact dark-matter commit still advances the source generation, so a
+// long-range field that matched the sources before the migration is bound to
+// the new generation; otherwise its next reuse is rejected.
+void keepLongRangeFieldAcrossMigration(
+    const core::SimulationState& state,
+    bool field_was_current,
+    core::IntegratorState& integrator_state) {
+  if (field_was_current) {
+    integrator_state.pm_source_generation = state.gravitySourceGeneration();
+  }
+}
+
 }  // namespace
 
 RungZeroTimeState::RungZeroTimeState(std::uint8_t max_bin)
@@ -1614,6 +1627,8 @@ void TimeCoordinator::runRungZeroSegment(
     if (active_work_rank_count == 0ULL) {
       particle_scheduler.endSubstep();
       gas_cell_scheduler.endSubstep();
+      const bool long_range_field_was_current =
+          integrator_state.pm_source_generation == state.gravitySourceGeneration();
       const bool particle_decomposition_changed = m_migration_balance.rebalance(
           state,
           particle_scheduler,
@@ -1626,6 +1641,7 @@ void TimeCoordinator::runRungZeroSegment(
       if (particle_decomposition_changed) {
         force_dropped = true;
         m_gravity.commitParticleDecompositionChange();
+        keepLongRangeFieldAcrossMigration(state, long_range_field_was_current, integrator_state);
         m_hydro_amr.rederiveGasCompositionCaches(state);
         install_authoritative_domain_geometry();
       }
@@ -1879,6 +1895,8 @@ void TimeCoordinator::runRungZeroSegment(
     rebalance_measurements.has_measurements = rebalance_measurements.has_measurements ||
         hydro_profile.face_count > 0 || hydro_profile.total_ms > 0.0 ||
         hydro_ghost_exchange_bytes > 0;
+    const bool long_range_field_was_current =
+        integrator_state.pm_source_generation == state.gravitySourceGeneration();
     const bool particle_decomposition_changed = m_migration_balance.rebalance(
         state,
         particle_scheduler,
@@ -1891,6 +1909,7 @@ void TimeCoordinator::runRungZeroSegment(
     if (particle_decomposition_changed) {
       force_dropped = true;
       m_gravity.commitParticleDecompositionChange();
+      keepLongRangeFieldAcrossMigration(state, long_range_field_was_current, integrator_state);
       m_hydro_amr.rederiveGasCompositionCaches(state);
       install_authoritative_domain_geometry();
       if (m_services.console_reporter != nullptr) {

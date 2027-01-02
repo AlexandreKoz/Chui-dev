@@ -1147,8 +1147,10 @@ Compatibility rules:
   flags false; `mhd_ref_nonideal_v01` requires `mhd_nonideal.enabled = true` and
   at least one of `ohmic_enabled`, `ambipolar_enabled`, `hall_enabled`.
 * MHD requires `numerics.hydro_dual_energy = off` and is incompatible with
-  `physics.star_formation_model = effective_multiphase_tng_like` (no verified
-  MHD-EOS contract). `mhd_amr.distributed_subcycling = true` and
+  `physics.star_formation_model = effective_multiphase_tng_like` only together
+  with `mhd_nonideal.enabled = true` or a cosmic-ray model (not yet tested).
+  Ideal MHD runs the closure (`docs/effective_multiphase_ism.md`, "With MHD").
+  `mhd_amr.distributed_subcycling = true` and
   `mhd_performance.optional_gpu_backend = true` are rejected.
 * Coefficient providers: `constant` takes `eta_ohmic_phys_cgs >= 0`, signed
   `eta_hall_phys_cgs`, `eta_ambipolar_phys_cgs >= 0` (cm^2/s, physical) and

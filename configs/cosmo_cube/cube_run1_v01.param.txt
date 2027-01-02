@@ -1,5 +1,5 @@
-# RUN 1 (order A27): RUN 0 plus ideal MHD, black holes and AGN. REFUSED AT STARTUP today:
-# MHD with the effective multiphase ISM waits for order B13. See docs/swarm/orders/a27.md.
+# RUN 1 (order A27): RUN 0 plus ideal MHD, black holes and AGN. Order B13 admits MHD with the
+# effective multiphase ISM. NOT a qualified science run; see docs/swarm/orders/a27.md.
 # Initial conditions and data tables as in cube_run0_v01.param.txt.
 schema_version = 1
 

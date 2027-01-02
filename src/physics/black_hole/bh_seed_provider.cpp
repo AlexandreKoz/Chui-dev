@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "cosmosim/core/memory_accounting.hpp"
 #include "cosmosim/core/simulation_state.hpp"
 #include "cosmosim/physics/baryon_composition.hpp"
 #include "cosmosim/physics/black_hole/bh_neighborhood.hpp"
@@ -294,6 +295,17 @@ PreparedHaloSeeding prepareHaloSeeding(core::SimulationState& state, std::span<c
     if (growth_failure) std::rethrow_exception(growth_failure);
     if (unique.empty() && commit.replaced_module_blocks.empty()) return;
     out.new_particles = unique.size();
+    if (par.memory_governor != nullptr) {
+      std::uint64_t bytes = core::particleMigrationStagingBytes(state, commit.inbound_records.size());
+      if (scheduler != nullptr && !unique.empty()) {
+        // The copy, and its reallocation when the newborns are appended.
+        bytes = core::checkedMemoryBytesAdd(
+            bytes, core::checkedMemoryBytesMultiply(scheduler->ownedCapacityBytes(), 3U, "seed scheduler copy"),
+            "seed staged tables");
+      }
+      out.staging_memory =
+          par.memory_governor->reserve(core::MemoryClass::kPhaseResident, bytes, "bh.seed.staged_tables");
+    }
     out.particles.emplace(state.prepareParticleMigration(commit));
     if (unique.empty()) return;
     if (scheduler != nullptr) {

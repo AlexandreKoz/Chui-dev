@@ -1,5 +1,7 @@
 #include "cosmosim/mhd/mhd_step_operator.hpp"
 
+#include "cosmosim/mhd/mhd_eos.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -58,6 +60,20 @@ MhdFailureContext makeContext(std::string_view owner, std::string detail) {
           0.5 * (faces.phi_z[geometry.faceIndexZ(i, j, k)] +
                  faces.phi_z[geometry.faceIndexZ(i, j, k + 1U)]) /
               geometry.faceAreaZ()};
+}
+
+// Pressure and sound speed of one state under the configured closure; a no-op
+// for the perfect gas. gate is the owning cell's regime gate.
+void applyPolicyEos(const MhdNumericsPolicy& policy, double scale_factor, double gate,
+                    MhdPrimitiveState& state) {
+  if (policy.thermodynamic_closure == nullptr) {
+    return;
+  }
+  if (!applyMhdThermodynamicClosure(*policy.thermodynamic_closure, policy.gamma_adiabatic,
+                                    scale_factor, state, gate)) {
+    throw MhdError(MhdErrorCode::kNonPositiveState,
+                   makeContext("mhd_eos", "the thermodynamic closure refused a state"));
+  }
 }
 
 // Recover a primitive state from comoving conserved gas lanes plus the
@@ -755,6 +771,7 @@ void MhdStepOperator::fillGhostPrimitives(const MhdPatchBoundary& boundary,
   std::array<MhdDoubleArray*, 3> field{&primitives.bx, &primitives.by, &primitives.bz};
   const bool closure_lane = primitives.hasParticleClosureLane();
   const bool cosmic_ray_lane = primitives.hasCosmicRayLane();
+  const bool eos_gate_lane = primitives.hasEosGateLane();
   // Sequential axis passes over the full padded range: a corner ghost is
   // finalized by the last axis pass, which reads values already produced by the
   // earlier passes (or by the level stepper for neighbour sides).
@@ -808,6 +825,9 @@ void MhdStepOperator::fillGhostPrimitives(const MhdPatchBoundary& boundary,
           }
           if (cosmic_ray_lane) {
             primitives.cosmic_ray_energy[to] = primitives.cosmic_ray_energy[from];
+          }
+          if (eos_gate_lane) {
+            primitives.eos_gate[to] = primitives.eos_gate[from];
           }
           if (wall) {
             // Wall-normal velocity odd (zero mass/energy flux), wall-normal
@@ -924,7 +944,8 @@ bool MhdStepOperator::reconstructCell(const MhdPrimitivePatch& primitives,
                                       const MhdIndex3& cell,
                                       MhdAxis axis,
                                       MhdCellFaceStates& states,
-                                      std::uint64_t* characteristic_fallbacks) const {
+                                      std::uint64_t* characteristic_fallbacks,
+                                      double eigen_gamma) const {
   const std::size_t along = mhdAxisIndex(axis);
   const auto neighbour = [&](std::ptrdiff_t offset) {
     MhdIndex3 c = cell;
@@ -955,7 +976,8 @@ bool MhdStepOperator::reconstructCell(const MhdPrimitivePatch& primitives,
   const double bn = normalField(center, axis);
   Matrix7 right{};
   Matrix7 left{};
-  const bool basis_ok = buildRightEigenvectors(w[2], bn, m_policy.gamma_adiabatic, right) &&
+  const bool basis_ok = buildRightEigenvectors(
+      w[2], bn, eigen_gamma > 0.0 ? eigen_gamma : m_policy.gamma_adiabatic, right) &&
       invertMatrix7(right, left);
   if (!basis_ok) {
     if (characteristic_fallbacks != nullptr) {
@@ -1110,6 +1132,24 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
   };
   workspace.signals.induction_correction_valid = true;
 
+  const bool closure_active = m_policy.thermodynamic_closure != nullptr;
+  const bool eos_gate_lane = primitives.hasEosGateLane();
+  const auto gateOf = [&](const MhdIndex3& c) {
+    return eos_gate_lane ? primitives.eos_gate[primitives.index(c)] : 1.0;
+  };
+  // Characteristic reconstruction projects with Gamma1 = rho c^2 / p_thermal
+  // of the cell (0 keeps gamma).
+  const auto eigenGamma = [&](const MhdIndex3& c) {
+    if (!closure_active) {
+      return 0.0;
+    }
+    MhdPrimitiveState state = primitives.load(c);
+    applyPolicyEos(m_policy, a_stage, gateOf(c), state);
+    return state.eos_bulk_modulus_comoving > 0.0
+        ? state.eos_bulk_modulus_comoving / state.pressure_comoving
+        : 0.0;
+  };
+
   for (std::size_t axis = 0; axis < 3U; ++axis) {
     const MhdAxis normal = static_cast<MhdAxis>(axis);
     const std::size_t t1 = (axis + 1U) % 3U;
@@ -1128,7 +1168,7 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
         cell[axis] = -1;
         MhdCellFaceStates previous{};
         if (!reconstructCell(primitives, cell, normal, previous,
-                             &counters.ppm_characteristic_fallback_cells)) {
+                             &counters.ppm_characteristic_fallback_cells, eigenGamma(cell))) {
           throw MhdError(MhdErrorCode::kNonPositiveState,
                          makeContext("mhd_ideal", "inadmissible ghost cell before the sweep"));
         }
@@ -1137,7 +1177,8 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
           // Cell f (a ghost cell when f == n) supplies the right state of face f.
           MhdCellFaceStates current{};
           if (!reconstructCell(primitives, cell, normal, current,
-                               &counters.ppm_characteristic_fallback_cells)) {
+                               &counters.ppm_characteristic_fallback_cells,
+                               eigenGamma(cell))) {
             throw MhdError(MhdErrorCode::kNonPositiveState,
                            makeContext("mhd_ideal", "inadmissible cell in the face sweep"));
           }
@@ -1148,6 +1189,8 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
           MhdPrimitiveState& right = current.lower;
           MhdIndex3 left_cell = cell;
           left_cell[axis] = f - 1;
+          applyPolicyEos(m_policy, a_stage, gateOf(left_cell), left);
+          applyPolicyEos(m_policy, a_stage, gateOf(cell), right);
           // gamma_cr P_cr = (4/3)(e/3) of the adjacent cells stiffens the fan.
           double cr_left = 0.0;
           double cr_right = 0.0;
@@ -1166,8 +1209,11 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             MhdRiemann::Result ghost_solved =
                 MhdRiemann::solve(normal, left, right, bn, gamma, m_policy.riemann);
             if (!ghost_solved.valid) {
-              ghost_solved = firstOrderPositivityFlux(normal, primitives.load(left_cell),
-                                                      primitives.load(cell), bn, gamma);
+              MhdPrimitiveState left_average = primitives.load(left_cell);
+              MhdPrimitiveState right_average = primitives.load(cell);
+              applyPolicyEos(m_policy, a_stage, gateOf(left_cell), left_average);
+              applyPolicyEos(m_policy, a_stage, gateOf(cell), right_average);
+              ghost_solved = firstOrderPositivityFlux(normal, left_average, right_average, bn, gamma);
             }
             if (!ghost_solved.valid) {
               throw MhdError(MhdErrorCode::kNonPositiveState,
@@ -1196,8 +1242,10 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             return w.pressure_comoving * std::pow(w.rho_comoving, -gamma);
           };
           if (!solved.valid) {
-            const MhdPrimitiveState left_average = primitives.load(left_cell);
-            const MhdPrimitiveState right_average = primitives.load(cell);
+            MhdPrimitiveState left_average = primitives.load(left_cell);
+            MhdPrimitiveState right_average = primitives.load(cell);
+            applyPolicyEos(m_policy, a_stage, gateOf(left_cell), left_average);
+            applyPolicyEos(m_policy, a_stage, gateOf(cell), right_average);
             solved = firstOrderPositivityFlux(normal, left_average, right_average, bn, gamma);
             if (!solved.valid) {
               std::ostringstream stream;
@@ -1320,6 +1368,37 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
     }
   }
 
+  // Dual energy under the closure (owner, 1 January): advecting rho s carries
+  // the perfect-gas compression work -p_th div u, so the entropy lane gets the
+  // rest, -(P_force - p_th) div u, as hydro's dual energy uses the effective
+  // pressure. Central differences.
+  if (closure_active && gas_target.hasEntropy()) {
+    for (std::ptrdiff_t k = 0; k < n[2]; ++k) {
+      for (std::ptrdiff_t j = 0; j < n[1]; ++j) {
+        for (std::ptrdiff_t i = 0; i < n[0]; ++i) {
+          const MhdIndex3 c{i, j, k};
+          MhdPrimitiveState state = primitives.load(c);
+          applyPolicyEos(m_policy, a_stage, gateOf(c), state);
+          if (state.eos_pressure_offset_comoving == 0.0) {
+            continue;
+          }
+          double divergence = 0.0;  // times flux_weight / a
+          for (std::size_t axis = 0; axis < 3U; ++axis) {
+            const MhdDoubleArray& u = primitives.velocity(static_cast<MhdAxis>(axis));
+            MhdIndex3 minus = c;
+            MhdIndex3 plus = c;
+            minus[axis] -= 1;
+            plus[axis] += 1;
+            divergence += flux_weight / (a_stage * spacingAlong(geometry, axis)) * 0.5 *
+                (u[primitives.index(plus)] - u[primitives.index(minus)]);
+          }
+          lanes[6][cellIndex(c)] -= (gamma - 1.0) * std::pow(state.rho_comoving, 1.0 - gamma) *
+              state.eos_pressure_offset_comoving * divergence;
+        }
+      }
+    }
+  }
+
   // Comoving expansion source at the stage state (CHUI-MHD-REF v1.0 4.3):
   //   dm_c/dt = -H m_c,  dE_c/dt = -H (2 K_c + 3 p_c + M_c),  M_c = B_eff^2/2.
   if (apply_expansion_source && hubble_stage != 0.0) {
@@ -1327,7 +1406,8 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
       for (std::ptrdiff_t j = 0; j < n[1]; ++j) {
         for (std::ptrdiff_t i = 0; i < n[0]; ++i) {
           const MhdIndex3 c{i, j, k};
-          const MhdPrimitiveState state = primitives.load(c);
+          MhdPrimitiveState state = primitives.load(c);
+          applyPolicyEos(m_policy, a_stage, gateOf(c), state);
           const std::size_t index = cellIndex(c);
           const double rho = state.rho_comoving;
           const double kinetic = 0.5 * rho *
@@ -1340,7 +1420,7 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
           lanes[2][index] += rate * rho * state.vel_y_peculiar;
           lanes[3][index] += rate * rho * state.vel_z_peculiar;
           lanes[4][index] +=
-              rate * (2.0 * kinetic + 3.0 * state.pressure_comoving + magnetic);
+              rate * (2.0 * kinetic + 3.0 * state.forcePressure() + magnetic);
           if (cosmic_rays) {
             // P = e/3: proper e falls as a^-4, so the comoving-volume e as 1/a.
             lanes[lane_count - 1U][index] += rate * primitives.cosmic_ray_energy[primitives.index(c)];
@@ -1349,7 +1429,7 @@ void MhdStepOperator::evaluateIdealStage(const MhdPatchGeometry& geometry,
             // Thermal energy loses 3 H p = 3 (gamma - 1) H U, so rho s does too
             // (2 H for gamma = 5/3: temperature falls as a^-2).
             lanes[6][index] +=
-                rate * 3.0 * (gamma - 1.0) * state.pressure_comoving * std::pow(rho, 1.0 - gamma);
+                rate * 3.0 * (gamma - 1.0) * state.forcePressure() * std::pow(rho, 1.0 - gamma);
           }
         }
       }
@@ -1409,7 +1489,8 @@ double MhdStepOperator::estimateIdealTimeStep(const MhdPatchGeometry& geometry,
                                               const MhdGasStateSoa& gas,
                                               const MhdFaceFluxView& faces,
                                               double scale_factor,
-                                              double cfl) const {
+                                              double cfl,
+                                              std::span<const double> eos_gate) const {
   if (!faces.valid() || gas.size() != geometry.cellCount() || !(scale_factor > 0.0) ||
       !(cfl > 0.0)) {
     throw MhdError(MhdErrorCode::kInvalidField,
@@ -1436,6 +1517,7 @@ double MhdStepOperator::estimateIdealTimeStep(const MhdPatchGeometry& geometry,
         if (gas.hasCosmicRays()) {
           primitive.cr_gamma_pressure_comoving = (4.0 / 9.0) * gas.cosmicRayEnergy()[cell];
         }
+        applyPolicyEos(m_policy, scale_factor, eos_gate.empty() ? 1.0 : eos_gate[cell], primitive);
         const std::array<double, 3> velocity{primitive.vel_x_peculiar, primitive.vel_y_peculiar,
                                              primitive.vel_z_peculiar};
         double rate = 0.0;
