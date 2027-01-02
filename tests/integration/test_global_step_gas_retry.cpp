@@ -423,6 +423,9 @@ void runPatchCase(const std::filesystem::path& root, const std::string& name, in
                     .global_step_test_reject_point = point,
                     .global_step_test_reject_step = steps - 1U,
                     .global_step_test_reject_rank = world_size - 1});
+  // The retry copy is taken, and released before output and rebalancing.
+  CHUI_REQUIRE(retried.global_step_rollback_captured_bytes > 0U);
+  CHUI_REQUIRE(retried.global_step_rollback_bytes_held_after_accept == 0U);
   const auto read = cosmosim::io::readRestartCheckpointHdf5(retried.restart_path);
   const auto clean_read = cosmosim::io::readRestartCheckpointHdf5(clean.restart_path);
   if (!mhd && world_size == 1 && steps == 3U) CHUI_REQUIRE(read.state.patches.size() > 4U);  // the rejected step regridded

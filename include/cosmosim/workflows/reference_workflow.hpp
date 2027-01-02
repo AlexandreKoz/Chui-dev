@@ -150,6 +150,11 @@ struct ReferenceWorkflowReport {
   bool restart_roundtrip_ok = false;
   bool snapshot_roundtrip_ok = false;
   std::uint64_t completed_steps = 0;
+  // Global-step rollback memory on this rank: the largest reservation taken for a
+  // retry copy, and the largest amount still reserved at rebalancing or output.
+  // The second is zero: the copy is released as soon as the step is accepted.
+  std::uint64_t global_step_rollback_captured_bytes = 0;
+  std::uint64_t global_step_rollback_bytes_held_after_accept = 0;
   // Committed endpoint observability. These are additive report fields; they
   // do not change snapshot/restart schemas or integration-state ownership.
   double final_time_code = 0.0;

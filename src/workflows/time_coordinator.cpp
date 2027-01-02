@@ -1361,6 +1361,17 @@ void TimeCoordinator::runRungZeroSegment(
     GlobalStepForceSnapshot forces{};
     core::MemoryReservation reservation;
   };
+  constexpr std::string_view k_rollback_owner = "time.global_step_rollback.state_copy";
+  // Reports what the retry copy still holds where later work allocates.
+  const auto noteRollbackBytesHeld = [this, &report, k_rollback_owner] {
+    if (m_services.memory_governor == nullptr) return;
+    for (const core::MemoryOwnerTelemetry& owner : m_services.memory_governor->ownerTelemetry()) {
+      if (owner.label == k_rollback_owner) {
+        report.global_step_rollback_bytes_held_after_accept =
+            std::max(report.global_step_rollback_bytes_held_after_accept, owner.live_bytes);
+      }
+    }
+  };
   const std::uint32_t global_step_max_retries =
       static_cast<std::uint32_t>(std::max(config.numerics.global_step_max_retries, 0));
   std::uint32_t global_step_retries = 0U;
@@ -1395,8 +1406,10 @@ void TimeCoordinator::runRungZeroSegment(
                   core::checkedMemoryBytesAdd(state_copy_bytes, scheduler_copy_bytes,
                                               "global-step rollback state plus scheduler copy"),
                   m_gravity.globalStepForceSnapshotBytes(), "global-step rollback forces"),
-              "time.global_step_rollback.state_copy");
+              k_rollback_owner);
           retry_point.reservation.commit();
+          report.global_step_rollback_captured_bytes =
+              std::max(report.global_step_rollback_captured_bytes, retry_point.reservation.bytes());
         }
         retry_point.state.emplace(state);
         retry_point.integrator = integrator_state;
@@ -1800,6 +1813,14 @@ void TimeCoordinator::runRungZeroSegment(
       global_step_retries = 0U;
       global_step_retry_dt_limit = 0.0;
     }
+    // Every rank accepted the step (the votes above), so nothing can restore
+    // from the retry point any more. Free the copy, then the reservation that
+    // covered it, before rebalancing and output allocate.
+    retry_point.state.reset();
+    retry_point.particles.reset();
+    retry_point.cells.reset();
+    retry_point.forces = {};
+    if (retry_point.reservation.valid()) retry_point.reservation.release();
     // A regrid during the step replaced the gas rows (and the scheduler's set),
     // and a black hole merger does the same for the particle rows.
     active_particles = particle_scheduler.activeElements();
@@ -1897,6 +1918,7 @@ void TimeCoordinator::runRungZeroSegment(
         hydro_ghost_exchange_bytes > 0;
     const bool long_range_field_was_current =
         integrator_state.pm_source_generation == state.gravitySourceGeneration();
+    noteRollbackBytesHeld();
     const bool particle_decomposition_changed = m_migration_balance.rebalance(
         state,
         particle_scheduler,
@@ -1928,6 +1950,7 @@ void TimeCoordinator::runRungZeroSegment(
     if (integrator_state.last_completed_restart_safe &&
         integrator_state.last_completed_boundary_kind !=
             core::StepBoundaryKind::kLocalActiveBinStep) {
+      noteRollbackBytesHeld();
       executeOutputBoundary(
           state,
           integrator_state,
