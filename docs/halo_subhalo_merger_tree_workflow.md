@@ -51,7 +51,9 @@ together with `member_species`, with a reader that keeps all 64 bits. Top level:
 - The members are gathered and analysed on one rank. That rank reserves 1024 bytes per member before the gather, and
   the run stops if the memory budget refuses.
 - Links come from the latest earlier step in the same directory that has its catalogue and was written with the same
-  configuration hash. A run resumed into another directory starts without links.
+  configuration hash. `chui run --resume` into another output directory copies the latest such catalogue up to the
+  checkpoint's step, with its tracer file, from `analysis/` beside the checkpoint. A checkpoint moved away from its
+  run directory has none beside it, and the resumed run starts without links.
 - Gas cell IDs come from per-rank ID ranges, so the IDs of gas members can differ between rank counts. Dark matter,
   star and black hole IDs do not, and links use only those.
 - Very fast unbound material can shift the mean velocity of a candidate enough to remove bound members early. This is

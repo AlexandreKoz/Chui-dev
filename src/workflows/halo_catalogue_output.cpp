@@ -185,4 +185,19 @@ void writeHaloCatalogueIfEnabled(const core::SimulationConfig& config, const cor
   failures.rethrowCollectiveFailure(failure, "halo catalogue assembly and publication");
 }
 
+void carryHaloCatalogueAcrossResume(const core::SimulationConfig& config, const parallel::MpiContext& mpi,
+                                    const std::filesystem::path& checkpoint_path,
+                                    const std::filesystem::path& shared_run_directory,
+                                    std::uint64_t resumed_step, std::uint64_t config_hash) {
+  if (!config.analysis.enable_halo_workflow) return;
+  std::exception_ptr failure;
+  try {
+    if (mpi.isRoot()) {
+      analysis::carryPreviousCatalogue(checkpoint_path.parent_path() / "analysis", shared_run_directory / "analysis",
+                                       config.analysis.halo_catalog_stem, resumed_step + 1U, config_hash);
+    }
+  } catch (...) { failure = std::current_exception(); }
+  mpi.rethrowCollectivePreparationFailure(failure, "halo catalogue of the resumed run");
+}
+
 }  // namespace cosmosim::workflows::internal

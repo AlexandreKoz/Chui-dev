@@ -370,8 +370,11 @@ void writeHaloCatalogue(const HaloSubhaloCatalogue& catalogue, const std::filesy
   }
 }
 
-std::optional<TracerFile> readPreviousTracers(const std::filesystem::path& directory, const std::string& stem,
-                                              std::uint64_t before_step, std::uint64_t config_hash) {
+namespace {
+
+// The step of the latest committed catalogue of this configuration before `before_step`.
+std::optional<std::uint64_t> latestCatalogueStep(const std::filesystem::path& directory, const std::string& stem,
+                                                 std::uint64_t before_step, std::uint64_t config_hash) {
   std::error_code error;
   if (!std::filesystem::is_directory(directory, error)) return std::nullopt;
   const std::string prefix = stem + "_step_";
@@ -398,6 +401,33 @@ std::optional<TracerFile> readPreviousTracers(const std::filesystem::path& direc
     }
     if (header_hash == config_hash) best = step;
   }
+  return best;
+}
+
+}  // namespace
+
+void carryPreviousCatalogue(const std::filesystem::path& source, const std::filesystem::path& destination,
+                            const std::string& stem, std::uint64_t before_step, std::uint64_t config_hash) {
+  std::error_code error;
+  if (std::filesystem::equivalent(source, destination, error)) return;
+  const std::optional<std::uint64_t> step = latestCatalogueStep(source, stem, before_step, config_hash);
+  if (!step) return;
+  std::filesystem::create_directories(destination);
+  const std::string name = stem + "_step_" + std::to_string(*step);
+  // The catalogue marks the pair as committed, so it goes away first and lands last.
+  std::filesystem::remove(destination / (name + ".json"));
+  for (const char* extension : {".tracers", ".json"}) {
+    const std::filesystem::path target = destination / (name + extension);
+    const std::filesystem::path staged = destination / (name + extension + ".tmp");
+    std::filesystem::copy_file(source / (name + extension), staged, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::rename(staged, target);
+  }
+}
+
+std::optional<TracerFile> readPreviousTracers(const std::filesystem::path& directory, const std::string& stem,
+                                              std::uint64_t before_step, std::uint64_t config_hash) {
+  const std::string prefix = stem + "_step_";
+  const std::optional<std::uint64_t> best = latestCatalogueStep(directory, stem, before_step, config_hash);
   if (!best) return std::nullopt;
   const std::filesystem::path path = directory / (prefix + std::to_string(*best) + ".tracers");
   std::ifstream in(path);

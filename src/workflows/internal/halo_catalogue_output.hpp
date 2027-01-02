@@ -13,4 +13,12 @@ void writeHaloCatalogueIfEnabled(const core::SimulationConfig& config, const cor
                                  const core::IntegratorState& integrator_state, const RuntimeServices& services,
                                  const std::filesystem::path& shared_run_directory);
 
+// A resume into another output directory takes over the catalogue the next one
+// links to: the latest up to the checkpoint's step, found beside the checkpoint.
+// Collective.
+void carryHaloCatalogueAcrossResume(const core::SimulationConfig& config, const parallel::MpiContext& mpi,
+                                    const std::filesystem::path& checkpoint_path,
+                                    const std::filesystem::path& shared_run_directory,
+                                    std::uint64_t resumed_step, std::uint64_t config_hash);
+
 }  // namespace cosmosim::workflows::internal
