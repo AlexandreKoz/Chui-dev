@@ -2245,6 +2245,14 @@ if(COSMOSIM_ENABLE_TESTS)
         endif()
       endforeach()
     endforeach()
+    # B18: a rank that resumes with only dark matter can still receive gas.
+    add_executable(test_integration_restart_gasfree_rank_mpi tests/integration/test_restart_gasfree_rank_mpi.cpp)
+    target_link_libraries(test_integration_restart_gasfree_rank_mpi PRIVATE cosmosim_all)
+    add_test(NAME integration_restart_gasfree_rank_mpi_np2
+      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+              $<TARGET_FILE:test_integration_restart_gasfree_rank_mpi> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(integration_restart_gasfree_rank_mpi_np2 PROPERTIES
+      LABELS "integration;restart;mpi" RUN_SERIAL TRUE TIMEOUT 600)
     # A2: a rejected global step with gas is rolled back and retried.
     add_executable(test_integration_global_step_gas_retry_mpi tests/integration/test_global_step_gas_retry.cpp)
     target_link_libraries(test_integration_global_step_gas_retry_mpi PRIVATE cosmosim_all)
