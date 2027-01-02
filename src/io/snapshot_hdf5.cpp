@@ -2149,6 +2149,14 @@ void writeScienceSnapshotHdf5(
       writeStreamingChunk(write_metrics, extra.at(std::string(name)), H5T_NATIVE_UINT8, values, file_row_base + offset, count);
     };
 
+    // The state holds a host cell as this rank's row. A collective single file
+    // numbers gas rows over all ranks, so the row is shifted into the file's.
+    const auto file_host_row = [&](std::uint32_t row) {
+      if (!payload.collective_single_file || row == core::kInvalidGasCellRow) return row;
+      return static_cast<std::uint32_t>(core::checkedSizeAdd(
+          static_cast<std::size_t>(payload.collective_file_row_offset[0]), row, "snapshot host cell row"));
+    };
+
     auto write_base = [&](std::size_t output_offset, std::size_t count) {
       writeStreamingChunk(write_metrics, coords_ds, H5T_NATIVE_DOUBLE, coords.data(), file_row_base + output_offset, count);
       writeStreamingChunk(write_metrics, velocities_ds, H5T_NATIVE_DOUBLE, velocities.data(), file_row_base + output_offset, count);
@@ -2389,7 +2397,7 @@ void writeScienceSnapshotHdf5(
                 static_cast<std::uint32_t>(idx));
             u640[j] = state.tracers.parent_particle_id[row];
             u641[j] = state.tracers.injection_step[row];
-            u320[j] = state.tracers.host_cell_index[row];
+            u320[j] = file_host_row(state.tracers.host_cell_index[row]);
             d0[j] = state.tracers.mass_fraction_of_host[row];
             d1[j] = conversion.massToStored(state.tracers.last_host_mass_code[row]);
             d2[j] = conversion.massToStored(state.tracers.cumulative_exchanged_mass_code[row]);
@@ -2404,7 +2412,7 @@ void writeScienceSnapshotHdf5(
             d5[j] = state.black_holes.cumulative_feedback_energy_code[row];
             d6[j] = state.black_holes.duty_cycle_active_time_code[row];
             d7[j] = state.black_holes.duty_cycle_total_time_code[row];
-            u320[j] = state.black_holes.host_cell_index[row];
+            u320[j] = file_host_row(state.black_holes.host_cell_index[row]);
           }
         }
         write_base(output_offset, count);

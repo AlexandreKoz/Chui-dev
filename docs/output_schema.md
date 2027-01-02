@@ -892,3 +892,9 @@ Publishing and validating a snapshot set reserves its member metadata under `io.
 global `ParticleIDs` buffer of the uniqueness proof under `io.snapshot.validation_ids`, both before allocation, and its one streaming chunk under `io.snapshot.validation_stream`.
 `SnapshotReadOptions::memory_governor` is optional; without it the validator behaves as before. A completion that
 fails validation removes its own set marker in both layouts.
+
+## Host cell rows (`TracerHostCellIndex`, `CHUI_BHHostCellIndex`)
+
+A row of `/PartType0` in the same file; 4294967295 means no host. The collective single-file writer shifts each
+rank's local row by that rank's place in `/PartType0`. Before RBA-K05 it wrote the local row, so in a single file
+written by more than one rank the host cell of a tracer or black hole on a rank other than the first was wrong.
