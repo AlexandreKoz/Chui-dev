@@ -2320,6 +2320,11 @@ if(COSMOSIM_ENABLE_TESTS)
       target_compile_definitions(test_integration_lifecycle_bh_torque PRIVATE CHUI_LIFECYCLE_TORQUE)
       chui_add_lifecycle_test(lifecycle_bh_suppressed tests/integration/test_lifecycle_agn.cpp)
       target_compile_definitions(test_integration_lifecycle_bh_suppressed PRIVATE CHUI_LIFECYCLE_SUPPRESSED)
+      # RBA-K22: vector disk and Kerr spin. RBA-K04: the instantaneous comparator.
+      chui_add_lifecycle_test(lifecycle_bh_spin tests/integration/test_lifecycle_agn.cpp)
+      target_compile_definitions(test_integration_lifecycle_bh_spin PRIVATE CHUI_LIFECYCLE_SPIN)
+      chui_add_lifecycle_test(lifecycle_bh_instantaneous tests/integration/test_lifecycle_agn.cpp)
+      target_compile_definitions(test_integration_lifecycle_bh_instantaneous PRIVATE CHUI_LIFECYCLE_INSTANTANEOUS)
       chui_add_lifecycle_test(lifecycle_bh_seeding tests/integration/test_lifecycle_agn.cpp)
       target_compile_definitions(test_integration_lifecycle_bh_seeding PRIVATE CHUI_LIFECYCLE_SEEDING)
       add_test(NAME integration_lifecycle_observables_maps_ranks
@@ -2356,13 +2361,14 @@ if(COSMOSIM_ENABLE_TESTS)
           set_tests_properties(integration_agn_overlap_command_resume_mpi_np${chui_agn_np} PROPERTIES
             LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
             FIXTURES_REQUIRED lifecycle_agn_runs)
-          # RBA-K03: the same, from the torque and suppressed supply decks.
-          foreach(chui_supply IN ITEMS torque suppressed)
+          # RBA-K03, K04, K22: the same, from the supply, spin and comparator decks.
+          foreach(chui_supply IN ITEMS torque suppressed spin instantaneous)
             set(chui_supply_test integration_bh_${chui_supply}_command_resume_mpi_np${chui_agn_np})
             add_test(NAME ${chui_supply_test}
               COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_agn_command_resume.py
                 ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_agn_np}
-                ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_bh_${chui_supply}/np${chui_agn_np}/inputs)
+                ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_bh_${chui_supply}/np${chui_agn_np}/inputs
+                $<$<STREQUAL:${chui_supply},instantaneous>:no_wind_jet>)
             set_tests_properties(${chui_supply_test} PROPERTIES
               LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
               FIXTURES_REQUIRED lifecycle_bh_${chui_supply}_runs)

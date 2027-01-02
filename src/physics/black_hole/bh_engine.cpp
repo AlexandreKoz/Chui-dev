@@ -905,6 +905,15 @@ BhEngineIntervalReport BlackHoleEngine::advanceInterval(core::SimulationState& s
       const double pool = disk_left + wind_out + untracked;
       if (!(pool > 0.0)) return;
       for (std::size_t a = 0; a < 3; ++a) {
+        if (disk_left == 0.0) {
+          // An emptied disk keeps no angular momentum, not even a rounding
+          // residue whose direction would depend on the order of the sums.
+          const double to_wind = rec.disk_angular_momentum_code[a] * (wind_out / pool);
+          rec.wind_angular_momentum_code[a] += to_wind;
+          rec.untracked_angular_momentum_code[a] += rec.disk_angular_momentum_code[a] - to_wind;
+          rec.disk_angular_momentum_code[a] = 0.0;
+          continue;
+        }
         const double specific = rec.disk_angular_momentum_code[a] / pool;
         rec.wind_angular_momentum_code[a] += specific * wind_out;
         rec.untracked_angular_momentum_code[a] += specific * untracked;
