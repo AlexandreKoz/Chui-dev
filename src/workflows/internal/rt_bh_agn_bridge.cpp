@@ -1028,6 +1028,7 @@ RtBhAgnEpochReport RtBhAgnSourceBridge::executeDiscreteEpoch(core::SimulationSta
       sp.halo_mass_threshold_code = m_config.physics.bh_seed_halo_mass_threshold_code;
       sp.seed_mass_code = m_config.physics.bh_seed_mass_code;
       sp.event_scale_factor = in.scale_factor_end;  // A04: the committed epoch
+      sp.memory_governor = m_governor;
       physics::LocalParticleIdRegistry local_registry;
       physics::ParticleIdPrecommit& ids = in.id_precommit != nullptr ? *in.id_precommit : local_registry;
       physics::PreparedHaloSeeding prepared =

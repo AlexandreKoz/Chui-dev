@@ -2295,6 +2295,8 @@ if(COSMOSIM_ENABLE_TESTS)
         PRIVATE CHUI_LIFECYCLE_BLOCKS CHUI_LIFECYCLE_BLOCKS_LATE)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
       chui_add_lifecycle_test(lifecycle_agn tests/integration/test_lifecycle_agn.cpp)
+      chui_add_lifecycle_test(lifecycle_bh_seeding tests/integration/test_lifecycle_agn.cpp)
+      target_compile_definitions(test_integration_lifecycle_bh_seeding PRIVATE CHUI_LIFECYCLE_SEEDING)
       add_test(NAME integration_lifecycle_observables_maps_ranks
         COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
                 ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
@@ -2329,6 +2331,14 @@ if(COSMOSIM_ENABLE_TESTS)
           set_tests_properties(integration_agn_overlap_command_resume_mpi_np${chui_agn_np} PROPERTIES
             LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
             FIXTURES_REQUIRED lifecycle_agn_runs)
+          # RBA-K05: the same, from the deck that seeds its black hole.
+          add_test(NAME integration_bh_seeding_command_resume_mpi_np${chui_agn_np}
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/integration/test_agn_command_resume.py
+              ${PROJECT_SOURCE_DIR}/chui $<TARGET_FILE:cosmosim_harness> ${chui_agn_np}
+              ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_bh_seeding/np${chui_agn_np}/inputs)
+          set_tests_properties(integration_bh_seeding_command_resume_mpi_np${chui_agn_np} PROPERTIES
+            LABELS "integration;mpi;restart" TIMEOUT 1800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED lifecycle_bh_seeding_runs)
         endforeach()
       endif()
       chui_add_lifecycle_break_tests(lifecycle_amr_gas)
