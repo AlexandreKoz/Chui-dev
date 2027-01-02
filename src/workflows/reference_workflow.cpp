@@ -841,6 +841,19 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
       }
       failure_coordinator.rethrowCollectiveFailure(
           local_dmo_compaction_failure, "global DMO metadata compaction");
+    } else {
+      // Every rank takes part in the vote below, compact or not.
+      // The restart reader compacts each rank on its own, so a rank with only
+      // dark matter arrives compact although the run is not gas-free. It must
+      // be materialized, or it cannot receive gas in a later migration.
+      std::exception_ptr local_materialization_failure;
+      try {
+        if (state.hasHomogeneousDmoMetadata()) state.materializeParticleMetadata();
+      } catch (...) {
+        local_materialization_failure = std::current_exception();
+      }
+      failure_coordinator.rethrowCollectiveFailure(
+          local_materialization_failure, "mixed-run metadata materialization");
     }
 
     profiler.recordEvent(core::RuntimeEvent{
