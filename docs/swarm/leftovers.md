@@ -57,7 +57,6 @@ placement.
 | No registered multi-rank black hole or AGN run from a parameter file | #271 | Closing lane |
 | Snapshot readback does not load the species sidecar; forest, HI and lightcone products are not run through the lifecycle; other ray memory is not admitted | #273, #276 | Closing lane |
 | Lifecycle harness: regrid conservation omits magnetic and radiation fields, readback omits HDF5 attributes, no MHD or radiation deck tried, no example of the `phase:rank` refusal (composition is compared since #274) | #261 | Closing lane (placed here by the register) |
-| No test refuses the adaptive chemistry row's own memory reservations; its fixed-size objects are not reserved | #293 | No order (A25 is merged) |
 | No test fails if the operator applies the C+ electron rule under a carbon ladder | #293 review | No order (A25 is merged) |
 | The chemistry solver step control amplifies round-off in very hot dense gas, giving rank differences up to 0.3% | #293 | No order; lead |
 | No registered test compares a command-line resume with an uninterrupted run | #264 review | Closing lane |
@@ -71,7 +70,6 @@ placement.
 | AGN output is one total per evaluation, not per-source history; the report keeps the last 4096 events; the flagged ID list is not reserved | #294 | Closing lane |
 | `report.budgets`, the friction sample arrays of the kick and sample stages, and the velocity and mass overlays are not reserved | #289 review | Closing lane |
 | Patch load and store, `packPrimitive` and prolongation drop `cr_gamma_pressure_comoving`, so filling it is not enough | #285 review | D3 |
-| The adaptive chemistry lifecycle runs only in `isolated_galaxy` mode and never derefines | #296 review | No order (A25 is merged) |
 | The jet tracer is in the AGN history (#350), but tracer conservation is not asserted and there is no one-rank deck run or snapshot readback of it | #350, #356, #358 | C14 |
 | Gas kicks after refinement are reduced, not removed: the softening is capped at 0.20 r_s; the registered test has one level, no particles, one rank | #325 | A12 |
 | The 1% own-memory threshold for `MHD-C20-02` was judged from how arrays scale, not measured | #322 review | A24 |
@@ -187,6 +185,19 @@ placement.
 | Zoom and isolated initial conditions; final cube decks need the SSP yield table. Data | #198, #204 | Lead |
 | One `asan-debug` test runs past the 1800 s limit under ctest | #170 | Lead |
 | The `[lightcone]` HEALPix text in `docs/configuration.md` (#236) and the `docs/output_schema.md` paragraphs for lightcone summary version 2 and HEALPix (#231, #236) are not added | #231, #236 | Lead |
+| `lifecycle_mhd_effective_ism` (ideal MHD with the multiphase ISM from a parameter file) is not registered in `CMakeLists.txt`: merge `f5d65908` dropped it | #379 | No order (B13 is merged) |
+| `lifecycle_amr_gas_species` (gas composition in readback and across ranks) and its break tests are not registered in `CMakeLists.txt`: merge `c6207c90` dropped them | #274 | No order |
+| Non-ideal MHD and cosmic rays with the effective multiphase ISM are refused (refusal) | #379 | No order (B13 is merged) |
+| With MHD and the multiphase closure, no test shows the solver and time step follow the per-cell regime gate; scale factors other than 1 are covered at unit level only; mixed-regime ghosts scale the closure by the effective fraction while hydro averages donor pressures | #379 | No order (B13 is merged) |
+| The snapshot's `IsOnEffectiveEos` ignores the regime tag | #379 | No order (B13 is merged) |
+| A dark-matter-only run with `stale_within_cadence` and `treepm_update_cadence_steps = 3` stops with "TreePM PM-field reuse rejected", also on one rank (refusal) | #380 review | No order |
+| A hierarchical run that migrates does 11 long-range refreshes against 9 without migration, and no test covers it | #380 review | No order |
+| A 2-rank resume before the first refinement stopped with "could not restore the pre-transaction homogeneous-DMO metadata representation" | #374 | B18 (PR #381, open) |
+| `zoom_in` without root blocks differs between rank counts once AMR regrids | #378 | No order |
+| The per-cell lists of the source stage commit and the thermodynamic refresh are not reserved (about 28 B per cell, read from code, not measured) | #378 review | A24 |
+| With tree opening angle 0.7 a tight clump gives forces that differ between rank counts by about 5e-9 (reported by the author of #373, not reproduced by the review) | #373 | No order |
+| Black hole mergers use the same staged table rebuild as seeding and do not reserve it | #373 | A24 |
+| Tracer host cell rows got the snapshot fix but have no test | #373 review | No order |
 
 ## Physics audit findings (not leftovers of a merged pull request)
 
