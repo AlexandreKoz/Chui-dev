@@ -7,6 +7,7 @@
 #include <string>
 #include <utility>
 
+#include "cosmosim/hydro/hydro_core_solver.hpp"
 #include "cosmosim/mhd/mhd_geometry.hpp"
 #include "cosmosim/mhd/mhd_induction.hpp"
 #include "cosmosim/mhd/mhd_riemann.hpp"
@@ -51,6 +52,10 @@ struct MhdNumericsPolicy {
   double divergence_tolerance = 1.0e-11;
   bool deterministic = true;
   MhdStiffnessLimits stiffness{};
+  // Gas thermodynamic closure (the effective multiphase ISM), applied to every
+  // face and cell state the gas gate admits; null is the calorically perfect
+  // gas. Not owned; must outlive the operator.
+  const hydro::HydroThermodynamicClosure* thermodynamic_closure = nullptr;
 
   [[nodiscard]] std::size_t ghostCells() const noexcept { return mhdGhostCells(reconstruction); }
 };
@@ -385,7 +390,8 @@ class MhdStepOperator {
                                              const MhdGasStateSoa& gas,
                                              const MhdFaceFluxView& faces,
                                              double scale_factor,
-                                             double cfl) const;
+                                             double cfl,
+                                             std::span<const double> eos_gate = {}) const;
 
   // Conservative budget of a patch (comoving volume integrals; magnetic energy
   // uses B_c^2/(2a) at the supplied scale factor).
@@ -403,7 +409,8 @@ class MhdStepOperator {
                                      const MhdIndex3& cell,
                                      MhdAxis axis,
                                      MhdCellFaceStates& states,
-                                     std::uint64_t* characteristic_fallbacks) const;
+                                     std::uint64_t* characteristic_fallbacks,
+                                     double eigen_gamma = 0.0) const;
 
   // Scalar one-dimensional limiters, exposed for unit tests. Both return
   // {value at lower face, value at upper face} of the centre cell. PLM-MC uses

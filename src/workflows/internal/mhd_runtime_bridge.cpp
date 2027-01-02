@@ -1439,6 +1439,10 @@ void MhdRuntimeBridge::bind(core::SimulationState& state, const MhdDomainSpec& d
     stepper_config.topology_governor = m_governor;
     stepper_config.comm_budget_bytes = m_config.mhd.performance.mhd_comm_budget_mib_per_rank * k_mib;
     stepper_config.particle_closure_lane = m_closure_lane;  // pass 19
+    // The ISM regime tag gates the closure (as in hydro) whenever the run has
+    // composition; without it the closure owns every cell and needs no lane.
+    stepper_config.eos_gate_lane =
+        m_policy.thermodynamic_closure != nullptr && m_composition_transport;
     // MHD-21A: run the kernels on patch tiles when whole-patch scratch exceeds
     // the MP02 limit or the governor refuses it.
     stepper_config.tiled_execution = true;
@@ -1591,7 +1595,7 @@ void MhdRuntimeBridge::advance(core::StepContext& context, const MhdDomainSpec& 
   publication.refresh.pressure_floor_code = 0.0;
   publication.refresh.scale_factor = interval.scale_factor_end;
   publication.refresh.redshift = 1.0 / interval.scale_factor_end - 1.0;
-  publication.refresh.closure = nullptr;
+  publication.refresh.closure = m_policy.thermodynamic_closure;
   publication.refresh.temperature_k_per_internal_energy_code = temperature_k_per_internal_energy_code;
   const mhd::MhdLevelAdvanceOptions options =
       loadAttempt(state, interval.scale_factor, &publication);
@@ -1755,7 +1759,12 @@ void MhdRuntimeBridge::publishAcceptedInterval(core::SimulationState& state,
     refreshMeanMolecularWeightCache(state);
   }
   for (const LocalPatch& patch : m_patches) {
+    const double volume = patch.geometry.dx_comoving * patch.geometry.dy_comoving *
+        patch.geometry.dz_comoving;
     for (const std::uint32_t row : patch.rows) {
+      if (m_relaxation) {
+        m_relaxation(state, row, volume);
+      }
       (void)hydro::refreshGasThermodynamicCell(state, row, plan.refresh);
     }
   }
@@ -1883,6 +1892,17 @@ void appendWord(std::vector<std::uint8_t>& bytes, std::uint64_t word) {
 mhd::MhdLevelAdvanceOptions MhdRuntimeBridge::attemptOptions(const core::SimulationState& state,
                                                              PublicationPlan* publication) {
   mhd::MhdLevelAdvanceOptions options = advanceOptions();
+  if (m_policy.thermodynamic_closure != nullptr && m_composition_transport) {
+    options.eos_gate = [this, &state](std::size_t index, std::span<double> gate) {
+      const LocalPatch& patch = m_patches.at(index);
+      if (gate.size() != patch.rows.size()) {
+        fail("eos_gate", "regime gate lane does not match the bound patch");
+      }
+      for (std::size_t cell = 0; cell < gate.size(); ++cell) {
+        gate[cell] = hydro::ismRegimeAllowsEffectiveClosure(state, patch.rows[cell]) != 0U ? 1.0 : 0.0;
+      }
+    };
+  }
   if (m_closure_lane) {
     options.particle_closure_start = [this, &state](std::size_t index, std::span<double> particle,
                                                     std::span<double> mass) {
@@ -3557,6 +3577,7 @@ amr::ProductionAmrRegridSummary MhdRuntimeBridge::applyMagnetizedRegridPlan(
   // Pass 20A (R20-03): a mixed (restricted) row's mu cache is NaN; re-derive
   // it from the remapped lanes. No-op for kinds without a lane closure.
   refresh.mean_molecular_weight = &m_closure;
+  refresh.closure = m_policy.thermodynamic_closure;
   std::uint64_t next_patch_id = window.first_patch_id;
   std::uint64_t next_gas_cell_id = window.first_gas_cell_id;
   std::size_t entry_cursor = 0U;

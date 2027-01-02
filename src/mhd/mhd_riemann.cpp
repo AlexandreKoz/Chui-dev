@@ -13,7 +13,9 @@ struct LocalPrimitive {
   double vn = 0.0;
   double vt1 = 0.0;
   double vt2 = 0.0;
-  double p = 0.0;
+  double p = 0.0;  // thermal pressure: the energy lane only
+  double p_offset = 0.0;     // force pressure minus p (effective EOS)
+  double bulk_modulus = 0.0;  // rho c^2 of the effective EOS; 0 = gamma p
   double bn = 0.0;
   double bt1 = 0.0;
   double bt2 = 0.0;
@@ -49,6 +51,8 @@ LocalPrimitive toLocal(const MhdPrimitiveState& primitive, MhdAxis axis) noexcep
   local.vt2 = local_velocity[2];
   local.p = primitive.pressure_comoving;
   local.cr_gamma_p = primitive.cr_gamma_pressure_comoving;
+  local.p_offset = primitive.eos_pressure_offset_comoving;
+  local.bulk_modulus = primitive.eos_bulk_modulus_comoving;
   local.bn = local_field[0];
   local.bt1 = local_field[1];
   local.bt2 = local_field[2];
@@ -60,7 +64,7 @@ double magneticPressure(const LocalPrimitive& state) noexcept {
 }
 
 double totalPressure(const LocalPrimitive& state) noexcept {
-  return state.p + magneticPressure(state);
+  return state.p + state.p_offset + magneticPressure(state);
 }
 
 LocalVector conservedFromPrimitive(const LocalPrimitive& state, double gamma) noexcept {
@@ -100,7 +104,8 @@ double fastSpeed(const LocalPrimitive& state, double gamma) noexcept {
   if (!(state.rho > 0.0) || !(gamma > 1.0)) {
     return 0.0;
   }
-  const double sound_squared = (gamma * state.p + state.cr_gamma_p) / state.rho;
+  const double gas_modulus = state.bulk_modulus > 0.0 ? state.bulk_modulus : gamma * state.p;
+  const double sound_squared = (gas_modulus + state.cr_gamma_p) / state.rho;
   const double alfven_squared =
       (state.bn * state.bn + state.bt1 * state.bt1 + state.bt2 * state.bt2) / state.rho;
   const double alfven_normal_squared = state.bn * state.bn / state.rho;
@@ -156,7 +161,8 @@ bool finiteState(const LocalPrimitive& state) noexcept {
   return std::isfinite(state.rho) && std::isfinite(state.p) &&
       std::isfinite(state.vn) && std::isfinite(state.vt1) && std::isfinite(state.vt2) &&
       std::isfinite(state.bn) && std::isfinite(state.bt1) && std::isfinite(state.bt2) &&
-      state.rho > 0.0 && state.p > 0.0;
+      std::isfinite(state.p_offset) && std::isfinite(state.bulk_modulus) &&
+      state.rho > 0.0 && state.p > 0.0 && state.p + state.p_offset > 0.0;
 }
 
 }  // namespace

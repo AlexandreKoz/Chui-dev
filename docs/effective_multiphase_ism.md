@@ -125,6 +125,30 @@ The ghost's mass, momentum and energy are the donor average in both cases, and c
 
 Interface notes: `HydroSourceContext` gained `ghost_closure` records, `ProductionAmrHydroDiagnostics::ism_regime_gate_owner_proxied_ghosts` became `ism_regime_gate_mixed_ghosts`, and `amrPreparedGhostWorkspaceBytes` takes an optional regime-gate flag so the records are admitted before allocation. Nothing persisted changes.
 
+## With MHD
+
+Ideal MHD (`mhd.enabled=true`) uses the same table, parameters, cell gate, relaxation source and ledger.
+
+| Quantity | Under the closure |
+|---|---|
+| Specific internal energy | `(E - K - M) / rho`, M from the face fields |
+| Force and expansion-work pressure | `P_eff` on the effective branch, else the perfect-gas value |
+| Wave speeds and time step | `c^2 = dP/drho` from the table on the effective branch |
+| Dual-energy entropy lane | compression and expansion work with `P_eff`, as in hydro (owner, 1 January 2027) |
+| Internal-energy target | `EffectiveIsmEnergyRelaxationSource`, applied once after the accepted MHD interval (first order in time) |
+
+The public interface is `mhd::MhdNumericsPolicy::thermodynamic_closure` (null is the perfect gas, and then results are
+unchanged bit for bit). The level stepper takes the cell gate through `MhdLevelAdvanceOptions::eos_gate`.
+
+Limits:
+
+- Non-ideal MHD and cosmic rays with the closure are refused at startup.
+- A ghost averaged from fine donors in different regimes scales the closure by the fraction of effective donors, and
+  evaluates it on the averaged state. Hydro instead averages the donor pressures. Coarse-fine fluxes are refluxed, so
+  conservation does not depend on this.
+- PPM projects on eigenvectors built with `c^2` but the thermal pressure. This changes dissipation, not the order.
+- The `entropy_shock_v1` shock sensor still uses the perfect-gas entropy sound speed.
+
 ## Star-formation rate and birth mass
 
 The unresolved cold mass is \(M_{\rm cold}=x_{\rm cold}M_g\). For the default `initial_ssp_mass` convention,

@@ -1,0 +1,113 @@
+# Lifecycle deck of order B13: ideal MHD with the effective multiphase ISM, on
+# AMR. A walled isolated box (mass stays in) of dense star-forming gas (n_H about
+# 70 cm^-3, Jeans length under the resolution, so the cells are tagged
+# effective). ICs are an HDF5 file the test writes.
+schema_version = 1
+
+[units]
+length_unit = kpc
+mass_unit = msun
+velocity_unit = km_s
+coordinate_frame = physical
+
+[mode]
+mode = isolated_galaxy
+ic_file = mhd_ism_ics.hdf5
+ic_convention = gadget_arepo_bridge_v1
+ic_bridge_source_length_unit_to_si = 3.0856775814913673e19
+ic_bridge_source_mass_unit_to_si = 1.98847e30
+ic_bridge_source_velocity_unit_to_si = 1000
+ic_bridge_coordinate_frame = comoving
+ic_bridge_velocity_convention = physical_peculiar
+ic_bridge_length_hubble_exponent = 0
+ic_bridge_length_scale_factor_exponent = 0
+ic_bridge_mass_hubble_exponent = 0
+ic_bridge_mass_scale_factor_exponent = 0
+ic_bridge_velocity_hubble_exponent = 0
+ic_bridge_velocity_scale_factor_exponent = 0
+zoom_high_res_region = false
+hydro_boundary = reflective
+gravity_boundary = isolated_monopole
+
+[cosmology]
+box_size_x = 2.0 kpc
+box_size_y = 1.0 kpc
+box_size_z = 1.0 kpc
+
+[numerics]
+time_begin_code = 0.0
+time_end_code = 0.01
+max_global_steps = 4
+hierarchical_max_rung = 0
+global_step_max_retries = 1
+treepm_pm_grid_nx = 32
+treepm_pm_grid_ny = 16
+treepm_pm_grid_nz = 16
+# A short tree cutoff keeps the run short; force accuracy is not what this tests.
+treepm_asmth_cells = 0.5
+treepm_rcut_cells = 1.5
+treepm_enable_window_deconvolution = false
+treepm_update_cadence_steps = 1
+treepm_allow_diagnostic_naive_dft = true
+gravity_softening = 0.005 kpc
+amr_regrid_mode = automatic
+amr_regrid_interval_steps = 2
+amr_max_level = 1
+amr_refine_jeans_cells = 0
+# The root grid is two blocks of 16^3 cells on every rank count: blocks thinner
+# than that exceed the MHD memory per cell. One cell is over the mass threshold,
+# so its block refines and the other stays.
+amr_root_block_cells = 16
+amr_refine_cell_mass_code = 2000000.0
+amr_derefine_hysteresis = 0.01
+
+[physics]
+enable_cooling = true
+thermochemistry_backend = fixed_hybrid
+thermochemistry_allow_unqualified_rates = true
+uv_background_model = none
+metal_species_mode = core_elements
+enable_star_formation = true
+# Without these every cell spawns nine tiny stars every step (default 0.1 Msun).
+sf_stochastic_spawning = true
+sf_target_star_particle_mass_code = 2.0e4
+sf_min_star_particle_mass_code = 2.0e4
+star_formation_model = effective_multiphase_tng_like
+ism_regime_model = effective_or_resolved
+# The run is a few ten thousand years on a coarse grid: allow the switch at once
+# and require many cells per Jeans length, so the dense gas is tagged effective.
+ism_regime_min_dwell_years = 0
+ism_jeans_resolution_cells = 64
+enable_stellar_evolution = false
+enable_feedback = false
+enable_black_hole_agn = false
+enable_tracers = false
+
+[output]
+run_name = lifecycle_mhd_effective_ism
+output_directory = out
+output_stem = snapshot
+restart_stem = restart
+snapshot_interval_steps = 1
+write_restarts = true
+
+[parallel]
+mpi_ranks_expected = 1
+omp_threads = 1
+gpu_devices = 0
+deterministic_reduction = true
+decomposition_runtime_rebalance_enabled = false
+
+[mhd]
+enabled = true
+reference_profile = mhd_ref_ideal_v01
+dual_energy = entropy_v1
+reconstruction = ppm
+
+[mhd_performance]
+active_batch_target_patches = 1
+
+[mhd_io]
+output_face_flux = true
+initial_field_seed = uniform
+initial_field_uniform_b_z_comoving = 1.0e5
