@@ -72,7 +72,21 @@ Highest resident sample of each rank over all these steps, summed: 967 MB.
 
 ## Fixed grid, 50 steps
 
-@@FIXED@@
+Resumed at step 960 with regrid switched off (probe only): 111,616 gas cells on every step. MB summed over 4 ranks,
+each rank at its highest sample in the step.
+
+| step | resident | live heap | freed but kept |
+|---|---|---|---|
+| 961 | 733 | 634 | 300 |
+| 970 | 853 | 732 | 386 |
+| 980 | 945 | 670 | 462 |
+| 990 | 958 | 751 | 473 |
+| 1000 | 997 | 687 | 517 |
+| 1009 | 1141 | 774 | 628 |
+
+- Resident memory grows by about 400 MB in 49 steps with the same cells. It had not levelled off.
+- Live heap moves between about 630 and 780 MB without a steady rise. The growth follows the freed-but-kept memory of
+  the C library. This points to retention and fragmentation, not a leak, but 50 steps cannot rule out a slow leak.
 
 ## Where the "37 GB" figure came from
 
