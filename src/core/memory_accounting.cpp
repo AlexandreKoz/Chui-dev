@@ -565,6 +565,34 @@ std::uint64_t amrRegridOwnedBytes(const SimulationState& state) {
                                "AMR candidate temporal history");
 }
 
+std::uint64_t particleMigrationStagingBytes(const SimulationState& state, std::size_t inbound_records) {
+  MemoryReportBuilder builder;
+  accountParticleSoa(builder, state.particles);
+  accountParticleSidecar(builder, state.particle_sidecar);
+  accountSpeciesIndex(builder, state.particle_species_index);
+  accountStarSidecar(builder, state.star_particles);
+  accountBlackHoleSidecar(builder, state.black_holes);
+  accountTracerSidecar(builder, state.tracers);
+  accountModulePayloads(builder, state.sidecars);
+  // The staged copies of the tables.
+  std::uint64_t bytes = memoryReportBaselineOwnedBytes(std::move(builder).finish());
+  // A migration record has one member for every table column, so it bounds an
+  // inbound row; the record itself and the staged row are both live.
+  bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(inbound_records, 2U * sizeof(ParticleMigrationRecord),
+                                                                  "staged inbound rows"), "staged inbound rows");
+  // Working storage of the staged rebuild: row masks, old-to-new map and the
+  // identifier sets (a hash node with its allocator header and bucket).
+  const std::uint64_t rows = checkedMemoryBytesAdd(state.particles.size(), inbound_records, "staged rows");
+  bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(rows, 96U, "staged rebuild index"),
+                                "staged rebuild index");
+  for (const ModuleSidecarBlock* block : state.sidecars.blocksSortedByName()) {
+    bytes = checkedMemoryBytesAdd(bytes, checkedMemoryBytesMultiply(block->particle_id_by_row.size(), 64U,
+                                                                    "staged module row index"),
+                                  "staged module row index");
+  }
+  return bytes;
+}
+
 MemoryReport collectSimulationMemoryReport(const SimulationState& state, const TransientStepWorkspace* workspace) {
   MemoryReportBuilder builder;
   accountParticleSoa(builder, state.particles);

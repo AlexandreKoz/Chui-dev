@@ -79,6 +79,12 @@ The results do not depend on the decomposition.
   the run-level block `chui_bh_seed_cores_v1`, identical on every rank. Each seed adds 280 bytes per rank. It
   supplements the exactly-once seeding transaction and does not replace it. A history-based tracker or another
   seeding model can replace the occupancy rule without changing the transaction.
+* **Memory.** A seeding commit builds a second set of the particle tables and module sidecars, and a copy of the
+  particle scheduler, before it publishes. Each rank admits them first (`bh.seed.staged_tables`, sized by
+  `core::particleMigrationStagingBytes` plus three times the scheduler capacity). If any rank is refused, every rank
+  refuses and nothing is published. `BhSeedingParameters::memory_governor` is optional; callers of
+  `prepareHaloSeeding` that leave it null get no admission. Black-hole mergers use the same staged rebuild and do not
+  admit it yet.
 * **Seed composition.** The elements and metals removed from the gas are recorded in the new black hole's
   captured-composition ledger (`captured_element_mass_code`, `captured_metal_mass_code`, engine block schema 4).
   They do not enter the disk or feedback. A merger adds the two ledgers.
