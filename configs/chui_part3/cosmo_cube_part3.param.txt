@@ -68,7 +68,8 @@ hydro_solver = godunov_fv
 # Cold, fast gas needs the auxiliary thermal energy.
 hydro_dual_energy = thermal_fraction
 hydro_dual_energy_eta = 1.0e-2
-treepm_pm_grid = 64
+# Twice the 64 particles per side (owner, 1 January 2027). Change it with the particle count.
+treepm_pm_grid = 128
 treepm_asmth_cells = 1.25
 treepm_rcut_cells = 6.25
 treepm_assignment_scheme = tsc
