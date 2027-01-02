@@ -358,6 +358,23 @@ int main(int argc, char** argv) {
   test_case.name = "lifecycle_bh_suppressed";
   test_case.overrides = {{"physics", "bh_supply_model", "bondi_angular_suppressed"},
                          {"physics", "bh_angular_suppression_c_visc", "1.0e6"}};
+#elif defined(CHUI_LIFECYCLE_SPIN)
+  test_case.name = "lifecycle_bh_spin";
+  test_case.overrides = {{"physics", "bh_spin_model", "kerr_thin_disk"},
+                         {"physics", "bh_allow_unqualified_p1_models", "true"},
+                         {"physics", "bh_mass_ledger", "relativistic_defect"}};
+#elif defined(CHUI_LIFECYCLE_INSTANTANEOUS)
+  test_case.name = "lifecycle_bh_instantaneous";
+  test_case.overrides = {{"physics", "bh_disk_model", "instantaneous"},
+                         {"physics", "bh_disk_viscous_time_years", "0"},
+                         {"physics", "bh_disk_wind_loading", "0"},
+                         // A wind needs disk wind mass, which the comparator has none of.
+                         {"physics", "agn_wind_efficiency", "0"},
+                         // The jet is left out too: against infalling gas its
+                         // energy-constrained momentum stays finite however small
+                         // the energy, so a release inside the regrid measurement
+                         // differs between the two meshes. The other cases cover it.
+                         {"physics", "agn_jet_efficiency", "0"}};
 #elif defined(CHUI_LIFECYCLE_SEEDING)
   test_case.name = "lifecycle_bh_seeding";
   test_case.overrides = {{"physics", "bh_enable_seeding", "true"},
@@ -485,9 +502,36 @@ int main(int argc, char** argv) {
       CHUI_REQUIRE(engine.last_supply_rate_code > 0.0 && engine.cumulative_withdrawn_mass_code > 0.0);
     }
 #endif
+#if !defined(CHUI_LIFECYCLE_TORQUE) && !defined(CHUI_LIFECYCLE_SUPPRESSED)
+    // RBA-K04 and K22: the disk state the restart and resume stages compare is
+    // populated, not zero.
+    const cosmosim::physics::BlackHoleEngineStore disks(view.checkpoint.state);
+    for (const std::uint64_t id : disks.ids()) {
+      const auto engine = disks.get(id);
+      const auto length = [](const std::array<double, 3>& v) { return std::hypot(v[0], v[1], v[2]); };
+      CHUI_REQUIRE(engine.cumulative_withdrawn_mass_code > 0.0 && engine.cumulative_inner_inflow_mass_code > 0.0);
+#ifdef CHUI_LIFECYCLE_INSTANTANEOUS
+      // The comparator keeps no reservoir: everything taken goes inward.
+      CHUI_REQUIRE(engine.disk_mass_code == 0.0 && engine.cumulative_disk_wind_mass_code == 0.0);
+      CHUI_REQUIRE(length(engine.disk_angular_momentum_code) == 0.0);
+      CHUI_REQUIRE(std::abs(engine.cumulative_inner_inflow_mass_code - engine.cumulative_withdrawn_mass_code) <=
+                   1.0e-12 * engine.cumulative_withdrawn_mass_code);
+#else
+      CHUI_REQUIRE(engine.disk_mass_code > 0.0 && engine.cumulative_disk_wind_mass_code > 0.0);
+      CHUI_REQUIRE(length(engine.disk_angular_momentum_code) > 0.0);
+#endif
+#ifdef CHUI_LIFECYCLE_SPIN
+      CHUI_REQUIRE(length(engine.spin_angular_momentum_code) > 0.0);
+      CHUI_REQUIRE(engine.cumulative_mass_defect_code > 0.0);
+#endif
+    }
+#endif
     const auto budgets = channelBudgets(view.output_directory.parent_path());
     // Every channel released energy in the run.
     for (const char* name : {"thermal_code", "kinetic_budget_code", "jet_budget_code", "wind_budget_code"}) {
+#ifdef CHUI_LIFECYCLE_INSTANTANEOUS
+      if (std::string_view(name) == "wind_budget_code" || std::string_view(name) == "jet_budget_code") continue;
+#endif
       CHUI_REQUIRE(budgets.contains(name) && budgets.at(name) > 0.0);
     }
   };

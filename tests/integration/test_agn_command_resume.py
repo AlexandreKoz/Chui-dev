@@ -112,6 +112,8 @@ def main() -> int:
     chui, harness, ranks, inputs = sys.argv[1:5]
     ranks = int(ranks)
     two_holes = sys.argv[5:] == ["two_holes"]
+    # The instantaneous disk comparator runs without the wind and jet channels.
+    absent = ("wind_budget_code", "jet_budget_code") if sys.argv[5:] == ["no_wind_jet"] else ()
     suffix = "hdf5" if ranks == 1 else "complete"
     with tempfile.TemporaryDirectory(prefix="chui_agn_resume_") as temp:
         straight, resumed = Path(temp) / "straight", Path(temp) / "resumed"
@@ -161,7 +163,8 @@ def main() -> int:
                 for row in csv.DictReader(file):
                     for name in CHANNELS:
                         released[name] = max(released[name], float(row[name]))
-        require(all(value > 0.0 for value in released.values()), f"a channel released nothing: {released}")
+        require(all(value > 0.0 for name, value in released.items() if name not in absent),
+                f"a channel released nothing: {released}")
         for step in (2, 3):  # the two resumed steps; the files count from zero
             require(bool(history(straight, step)), f"no AGN history at step {step}")
             require(history(straight, step) == history(resumed, step), f"AGN history differs at step {step}")
