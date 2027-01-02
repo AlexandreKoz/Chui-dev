@@ -1013,6 +1013,15 @@ ReferenceWorkflowReport ReferenceWorkflowRunner::runImpl(
           restart.distributed_gravity_state.decomposition_epoch);
       if (restart.gravity_force_cache.valid) {
         gravity_callback.importRestartForceCache(restart.gravity_force_cache, state);
+      } else if (config.numerics.hierarchical_max_rung == 0 &&
+                 integrator_state.pm_refresh_enabled && integrator_state.pm_long_range_field_valid) {
+        // The writing run migrated after its last solve, which drops the force
+        // cache but keeps the long-range field. Keep the field too: rebuild its
+        // mesh, as the writing run does, instead of refreshing it. Source
+        // generations count from the start of a process, so bind the field to
+        // this one's.
+        gravity_callback.rebuildLongRangeMeshOnNextSolve();
+        integrator_state.pm_source_generation = state.gravitySourceGeneration();
       } else {
         // A pre-v20 checkpoint has no cache that can safely service the next
         // KDK pre-kick.  Do not pretend its persisted PM validity bit implies
