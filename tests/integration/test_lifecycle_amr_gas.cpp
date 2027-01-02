@@ -44,6 +44,11 @@ constexpr const char* k_name = "lifecycle_amr_gas_adaptive_zoom";
 // under recursive AMR stepping. Half the gas is warm and stays reduced, the
 // cold half is promoted.
 constexpr const char* k_name = "lifecycle_amr_gas_adaptive";
+#elif defined(CHUI_LIFECYCLE_HALO) && defined(CHUI_LIFECYCLE_BLOCKS)
+// P-04, items 7 and 8: the halo case on fixed root blocks, where patches and gas
+// cell IDs match on every rank count, through refinement, derefinement and
+// refinement again. Every member ID, gas included, must match across ranks.
+constexpr const char* k_name = "lifecycle_halo_catalogue_blocks";
 #elif defined(CHUI_LIFECYCLE_HALO)
 // P-04: the same case, linking length 1.0 so the dark matter lattice is one group and every snapshot gets
 // a halo and subhalo catalogue with dark matter and AMR gas cells as members.
@@ -326,6 +331,14 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
     for (std::size_t i = 0; i < ids.size(); ++i) {
       if (species_of[i] == 0U) dark.push_back(ids[i]);
     }
+#ifdef CHUI_LIFECYCLE_BLOCKS
+    std::vector<std::uint64_t> gas;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      if (species_of[i] == 1U) gas.push_back(ids[i]);
+    }
+    std::sort(gas.begin(), gas.end());
+    for (const std::uint64_t id : gas) members += " g" + std::to_string(id);
+#endif
     std::sort(dark.begin(), dark.end());
     members += std::to_string(ids.size()) + ':';
     for (const std::uint64_t id : dark) members += ' ' + std::to_string(id);
@@ -333,6 +346,11 @@ void requireHaloCatalogue(const lc::StageView& view, const std::filesystem::path
   }
   const bool refined = view.label.rfind("regrid", 0) == 0;
   if (refined) return;  // those runs use another step length or mesh
+#ifdef CHUI_LIFECYCLE_BLOCKS
+  // Here the retried step length moves ties on this lattice; the retried run is
+  // held to its clean run above.
+  if (view.label.rfind("retry_after_", 0) == 0) return;
+#endif
   const std::filesystem::path reference = work / ("catalogue_members_step_" + std::to_string(step) + ".txt");
   if (std::filesystem::exists(reference)) {
     std::ifstream stored(reference);

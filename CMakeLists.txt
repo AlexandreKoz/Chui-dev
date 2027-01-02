@@ -2393,6 +2393,9 @@ if(COSMOSIM_ENABLE_TESTS)
       set_tests_properties(integration_halo_catalogue_amr PROPERTIES LABELS "integration;amr" TIMEOUT 600)
       chui_add_lifecycle_test(lifecycle_halo_catalogue tests/integration/test_lifecycle_amr_gas.cpp)
       target_compile_definitions(test_integration_lifecycle_halo_catalogue PRIVATE CHUI_LIFECYCLE_HALO)
+      chui_add_lifecycle_test(lifecycle_halo_catalogue_blocks tests/integration/test_lifecycle_amr_gas.cpp)
+      target_compile_definitions(test_integration_lifecycle_halo_catalogue_blocks
+        PRIVATE CHUI_LIFECYCLE_HALO CHUI_LIFECYCLE_BLOCKS)
       # P-04: links across `chui run --resume` into another output directory.
       if(Python3_Interpreter_FOUND)
         foreach(chui_resume_np IN ITEMS 1 2 4)
