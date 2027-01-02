@@ -1100,3 +1100,10 @@ far (one `uint64`, not particle indexed, written on every rank). The black hole 
 that numbering, so a resumed run must continue it; before this record it restarted at zero and feedback was skipped as
 already committed until the count caught up. A checkpoint without the record continues past the newest stored cursor,
 which keeps feedback running but is not bit-identical to the uninterrupted run.
+
+## Star formation ledger precision
+
+The `star_formation` module sidecar writes every floating point ledger value with 17 significant digits, so a
+resumed run continues its cumulative ledgers exactly. Restart files written earlier hold 6 digits; they load, and
+their ledgers keep that rounding.
+

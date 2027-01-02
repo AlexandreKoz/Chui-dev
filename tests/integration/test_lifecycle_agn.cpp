@@ -250,6 +250,13 @@ void recordModuleValues(const cosmosim::io::RestartReadResult& checkpoint, lc::R
     const double requested = engine.cumulative_supply_requested_mass_code;
     put("bh.unmet_fraction", unmet, requested > 0.0 ? value[unmet] / requested : value[unmet]);
     done[unmet] = true;
+#ifdef CHUI_LIFECYCLE_SUPPRESSED
+    // The suppressed hole accretes so little that this ledger is mostly the
+    // rounding of the cell energies it is a difference of.
+    const std::size_t deposited = word_of(offsetof(BlackHoleEngineRecord, cumulative_deposited_energy_code));
+    put("bh.deposited_energy", deposited, value[deposited]);
+    done[deposited] = true;
+#endif
     for (std::size_t w = 0; w < k_words; ++w) {
       if (!done[w]) put("bh.value", w, value[w]);
     }
@@ -317,6 +324,11 @@ int main(int argc, char** argv) {
                                      .reason = "a ratio to the vector or request it belongs to, so the same "
                                                "round-off bound as the other fields"};
   }
+#ifdef CHUI_LIFECYCLE_SUPPRESSED
+  // Sum of per cell energy changes: one ulp of a support cell's energy (1.25e3).
+  test_case.ranks.fields["bh.deposited_energy"] = {.relative = 1.0e-11, .absolute = 2.3e-13,
+                                                   .reason = "a difference of cell energies near 1.25e3"};
+#endif
   test_case.record_extra = recordModuleValues;
   // What the science snapshot and its reader do not carry.
   const std::string no_patches = "the snapshot stores no AMR patch table; OwningPatchIDs is compared as a dataset";
