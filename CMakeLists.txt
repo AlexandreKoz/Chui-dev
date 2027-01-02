@@ -2245,6 +2245,14 @@ if(COSMOSIM_ENABLE_TESTS)
         endif()
       endforeach()
     endforeach()
+    # B19: a dark-matter-only run keeps its long-range field across a migration.
+    add_executable(test_integration_dmo_migration_pm_reuse_mpi tests/integration/test_dmo_migration_pm_reuse_mpi.cpp)
+    target_link_libraries(test_integration_dmo_migration_pm_reuse_mpi PRIVATE cosmosim_all)
+    add_test(NAME integration_dmo_migration_pm_reuse_mpi_np2
+      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+              $<TARGET_FILE:test_integration_dmo_migration_pm_reuse_mpi> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(integration_dmo_migration_pm_reuse_mpi_np2 PROPERTIES
+      LABELS "integration;gravity;mpi" RUN_SERIAL TRUE TIMEOUT 600)
     # A2: a rejected global step with gas is rolled back and retried.
     add_executable(test_integration_global_step_gas_retry_mpi tests/integration/test_global_step_gas_retry.cpp)
     target_link_libraries(test_integration_global_step_gas_retry_mpi PRIVATE cosmosim_all)
