@@ -211,9 +211,10 @@ void checkRun0RefinesByCellMass(const std::filesystem::path& config_root) {
   (void)mean_cell_mass;
 }
 
-// RUN 1 is refused until order B13 admits MHD with the effective multiphase ISM.
-// Its black-hole seed values are the owner's h^-1 figures converted to Msun.
-void checkRun1DeckWaitsForB13(const std::filesystem::path& config_root) {
+// RUN 1 loads with ideal MHD and the effective multiphase ISM (order B13); the
+// same deck with non-ideal MHD is still refused. Its black-hole seed values are
+// the owner's h^-1 figures converted to Msun.
+void checkRun1DeckAdmitsMhdEffectiveIsm(const std::filesystem::path& config_root) {
   const std::filesystem::path deck = config_root / "cosmo_cube/cube_run1_v01.param.txt";
   std::ifstream input(deck);
   std::stringstream text;
@@ -222,12 +223,21 @@ void checkRun1DeckWaitsForB13(const std::filesystem::path& config_root) {
   assert(text.str().find("bh_seed_mass_code = 1.18168390e6") != std::string::npos);
   assert(std::abs(7.38552437e10 * 0.677 / 5.0e10 - 1.0) < 1.0e-6);
   assert(std::abs(1.18168390e6 * 0.677 / 8.0e5 - 1.0) < 1.0e-6);
+  const auto config = cosmosim::core::loadFrozenConfigFromFile(deck).config;
+  assert(config.mhd.enabled && !config.mhd.nonideal.enabled);
+  (void)config;
+  std::string nonideal = text.str();
+  const std::string ideal_profile = "reference_profile = mhd_ref_ideal_v01";
+  const std::size_t at = nonideal.find(ideal_profile);
+  assert(at != std::string::npos);
+  nonideal.replace(at, ideal_profile.size(), "reference_profile = mhd_ref_nonideal_v01");
+  nonideal += "\n[mhd_nonideal]\nenabled = true\nohmic_enabled = true\ncoefficient_provider = constant\n"
+              "eta_ohmic_phys_cgs = 1.0\n";
   bool refused_for_mhd_eos = false;
   try {
-    (void)cosmosim::core::loadFrozenConfigFromFile(deck);
+    (void)cosmosim::core::loadFrozenConfigFromString(nonideal, "run1_nonideal");
   } catch (const cosmosim::core::ConfigError& error) {
-    refused_for_mhd_eos =
-        std::string(error.what()).find("incompatible with the effective multiphase ISM EOS") != std::string::npos;
+    refused_for_mhd_eos = std::string(error.what()).find("effective multiphase ISM") != std::string::npos;
   }
   assert(refused_for_mhd_eos);
   (void)refused_for_mhd_eos;
@@ -246,7 +256,7 @@ void checkNewerCosmologicalDecksKeepColdGas(const std::filesystem::path& config_
 }
 
 int main() {
-  checkRun1DeckWaitsForB13(std::filesystem::path(COSMOSIM_SOURCE_DIR) / "configs");
+  checkRun1DeckAdmitsMhdEffectiveIsm(std::filesystem::path(COSMOSIM_SOURCE_DIR) / "configs");
   checkRun0RefinesByCellMass(std::filesystem::path(COSMOSIM_SOURCE_DIR) / "configs");
   checkNewerCosmologicalDecksKeepColdGas(std::filesystem::path(COSMOSIM_SOURCE_DIR) / "configs");
   const std::filesystem::path source_dir = COSMOSIM_SOURCE_DIR;
