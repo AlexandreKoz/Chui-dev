@@ -2,6 +2,10 @@
 // from a .param.txt deck through AMR refinement, 1/2/4 ranks, a rejected and
 // retried step, restart and snapshot readback.
 //
+// With CHUI_LIFECYCLE_TORQUE (RBA-K03) the lower half of the box is cold, the
+// supply is Bondi for the hot gas plus gravitational torque for the cold disk,
+// and both phases must be in reach of the hole. With CHUI_LIFECYCLE_SUPPRESSED
+// the hot gas supply is the angular-momentum suppressed Bondi rate.
 // With CHUI_LIFECYCLE_SEEDING (RBA-K05) the box starts without a black hole and
 // with one dark matter clump; halo_fof seeding makes the hole from its densest
 // gas cell in the first step, before the AMR refines.
@@ -119,6 +123,9 @@ void writeAgnIc(const std::filesystem::path& directory) {
         velocity.insert(velocity.end(), {-4.0 * cy - 2.0 * cx, 4.0 * cx - 2.0 * cy, 1.0});
         mass.push_back(rho * dx * dx * dx);
         density.push_back(rho);
+#ifdef CHUI_LIFECYCLE_TORQUE
+        if (k < n / 2U) energy[id.size()] = 1.0e-3;  // cold, rotating: the torque supply's disk
+#endif
         id.push_back(1U + id.size());  // gas IDs 1..512
       }
     }
@@ -286,7 +293,13 @@ void recordModuleValues(const cosmosim::io::RestartReadResult& checkpoint, lc::R
     const double requested = engine.cumulative_supply_requested_mass_code;
     put("bh.unmet_fraction", unmet, requested > 0.0 ? value[unmet] / requested : value[unmet]);
     done[unmet] = true;
-#ifdef CHUI_LIFECYCLE_SEEDING
+#ifdef CHUI_LIFECYCLE_SUPPRESSED
+    // The suppressed hole accretes so little that this ledger is mostly the
+    // rounding of the cell energies it is a difference of.
+    const std::size_t deposited = word_of(offsetof(BlackHoleEngineRecord, cumulative_deposited_energy_code));
+    put("bh.deposited_energy", deposited, value[deposited]);
+    done[deposited] = true;
+#elif defined(CHUI_LIFECYCLE_SEEDING)
     // A seeded hole accretes so little that two ledgers are mostly the rounding
     // of the larger numbers they are differences of.
     const std::size_t deposited = word_of(offsetof(BlackHoleEngineRecord, cumulative_deposited_energy_code));
@@ -337,7 +350,15 @@ void recordModuleValues(const cosmosim::io::RestartReadResult& checkpoint, lc::R
 
 int main(int argc, char** argv) {
   lc::LifecycleCase test_case;
-#ifdef CHUI_LIFECYCLE_SEEDING
+#ifdef CHUI_LIFECYCLE_TORQUE
+  test_case.name = "lifecycle_bh_torque";
+  test_case.overrides = {{"physics", "bh_supply_model", "bondi_torque"},
+                         {"physics", "bh_torque_epsilon", "0.1"}};
+#elif defined(CHUI_LIFECYCLE_SUPPRESSED)
+  test_case.name = "lifecycle_bh_suppressed";
+  test_case.overrides = {{"physics", "bh_supply_model", "bondi_angular_suppressed"},
+                         {"physics", "bh_angular_suppression_c_visc", "1.0e6"}};
+#elif defined(CHUI_LIFECYCLE_SEEDING)
   test_case.name = "lifecycle_bh_seeding";
   test_case.overrides = {{"physics", "bh_enable_seeding", "true"},
                          {"physics", "bh_seed_model", "halo_fof"},
@@ -368,7 +389,11 @@ int main(int argc, char** argv) {
                                      .reason = "a ratio to the vector or request it belongs to, so the same "
                                                "round-off bound as the other fields"};
   }
-#ifdef CHUI_LIFECYCLE_SEEDING
+#ifdef CHUI_LIFECYCLE_SUPPRESSED
+  // Sum of per cell energy changes: one ulp of a support cell's energy (1.25e3).
+  test_case.ranks.fields["bh.deposited_energy"] = {.relative = 1.0e-11, .absolute = 2.3e-13,
+                                                   .reason = "a difference of cell energies near 1.25e3"};
+#elif defined(CHUI_LIFECYCLE_SEEDING)
   // Sum of per cell energy changes: one ulp of a support cell's energy (1.25e3).
   test_case.ranks.fields["bh.deposited_energy"] = {.relative = 1.0e-11, .absolute = 2.3e-13,
                                                    .reason = "a difference of cell energies near 1.25e3"};
@@ -408,6 +433,8 @@ int main(int argc, char** argv) {
   // does not hold, and a nonzero rate that passes through solar masses a year.
   test_case.readback_omits.push_back({"particle.sfc_key*", "a derived sort key the snapshot does not store"});
   test_case.readback_omits.push_back({"sidecar.chui_bh_seed_cores_v1*", module_state});
+#endif
+#if defined(CHUI_LIFECYCLE_TORQUE) || defined(CHUI_LIFECYCLE_SUPPRESSED) || defined(CHUI_LIFECYCLE_SEEDING)
   test_case.readback.fields["bh.accretion_rate"] = {.relative = 4.0e-16,
                                                     .reason = "one unit conversion there and back"};
 #endif
@@ -449,6 +476,15 @@ int main(int argc, char** argv) {
 #else
   test_case.check = [&](const lc::StageView& view) {
     if (view.rank != 0 || view.label != "direct") return;
+#ifdef CHUI_LIFECYCLE_TORQUE
+    const cosmosim::physics::BlackHoleEngineStore store(view.checkpoint.state);
+    for (const std::uint64_t id : store.ids()) {
+      // Each cell is in one phase; both phases are in reach and the hole is fed.
+      const auto engine = store.get(id);
+      CHUI_REQUIRE(engine.last_hot_gas_mass_code > 0.0 && engine.last_cold_gas_mass_code > 0.0);
+      CHUI_REQUIRE(engine.last_supply_rate_code > 0.0 && engine.cumulative_withdrawn_mass_code > 0.0);
+    }
+#endif
     const auto budgets = channelBudgets(view.output_directory.parent_path());
     // Every channel released energy in the run.
     for (const char* name : {"thermal_code", "kinetic_budget_code", "jet_budget_code", "wind_budget_code"}) {
