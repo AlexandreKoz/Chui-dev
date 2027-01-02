@@ -2286,6 +2286,10 @@ if(COSMOSIM_ENABLE_TESTS)
         PRIVATE CHUI_LIFECYCLE_BLOCKS CHUI_LIFECYCLE_BLOCKS_LATE)
       chui_add_lifecycle_test(lifecycle_observables tests/integration/test_lifecycle_observables.cpp)
       chui_add_lifecycle_test(lifecycle_agn tests/integration/test_lifecycle_agn.cpp)
+      chui_add_lifecycle_test(lifecycle_bh_torque tests/integration/test_lifecycle_agn.cpp)
+      target_compile_definitions(test_integration_lifecycle_bh_torque PRIVATE CHUI_LIFECYCLE_TORQUE)
+      chui_add_lifecycle_test(lifecycle_bh_suppressed tests/integration/test_lifecycle_agn.cpp)
+      target_compile_definitions(test_integration_lifecycle_bh_suppressed PRIVATE CHUI_LIFECYCLE_SUPPRESSED)
       add_test(NAME integration_lifecycle_observables_maps_ranks
         COMMAND $<TARGET_FILE:test_integration_lifecycle_observables>
                 ${CMAKE_CURRENT_BINARY_DIR}/lifecycle/lifecycle_observables maps)
