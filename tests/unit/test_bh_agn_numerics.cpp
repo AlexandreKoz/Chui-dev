@@ -102,6 +102,83 @@ void testSupplyClosures() {
   CHUI_REQUIRE(p::bhKernelShape(1.0) == 0.0);
 }
 
+// estimateBhSupply in kpc, Msun, km/s against values worked by hand
+// (accretion specification section 4 and the torque gate of section 9).
+void testSupplyEstimates() {
+  const auto units = cosmosim::core::makeUnitSystem("kpc", "msun", "km_s");
+  const p::ProperFrameContext frame = p::ProperFrameContext::isolated(units);
+  const double g = frame.newtonGCode();
+  CHUI_REQUIRE(close(g, 4.3009e-6, 1.0e-4));
+
+  // Hot gas: rho = 2/4, c_s = 100, at rest relative to the hole, V_phi = 200.
+  p::BhPhaseSums hot{};
+  hot.weight_mass = 2.0;
+  hot.weight_volume = 4.0;
+  hot.weight_mass_cs2 = 2.0e4;
+  hot.weight_angular_momentum = {0.0, 0.0, 200.0};
+  hot.weight_mass_radius = 1.0;
+  hot.mass = 2.0e9;
+  hot.cells = 4U;
+  // Cold gas 3e9 with 0.5e9 counter-rotating, stars 5e9 with 1e9: the disk
+  // holds 2e9 of gas and 3e9 of stars, f_d = 5/10 and f_gas = 2/5.
+  p::BhKernelStatistics cold_and_stars;
+  cold_and_stars.cold.mass = 3.0e9;
+  cold_and_stars.cold.cells = 4U;
+  cold_and_stars.cold_counter_rotating_mass = 0.5e9;
+  cold_and_stars.cold_r_cross_p = {0.0, 0.0, 1.0};
+  cold_and_stars.star_mass = 5.0e9;
+  cold_and_stars.star_counter_rotating_mass = 1.0e9;
+  cold_and_stars.stars = 10U;
+
+  p::BhSupplyInputs in;
+  in.bh_mass_code = 1.0e8;
+  in.kernel_radius_proper = 0.1;  // R0 = 100 pc
+  in.torque_epsilon = 0.1;
+
+  const double bondi = 4.0 * cosmosim::core::constants::k_pi * g * g * 1.0e16 * 0.5 / 1.0e6;
+  // M_BH = 1e8, M_enc = 1e10, R0 = 100 pc, M_d = 5e9, in Msun/yr.
+  const double f0 = 0.31 * 0.25 / std::cbrt(5.0);
+  const double torque_msun_yr = 0.1 * std::pow(0.5, 2.5) * 10.0 / (1.0 + f0 / 0.4);
+  const double years_per_code_time = 3.0856775814913673e16 / 3.15576e7;
+  const double torque = torque_msun_yr * years_per_code_time;
+
+  p::BhKernelStatistics both = cold_and_stars;
+  both.hot = hot;
+  const p::BhSupplyEstimate full = p::estimateBhSupply(both, in, frame);
+  CHUI_REQUIRE(close(full.hot_rate_code, bondi, 1.0e-12));
+  CHUI_REQUIRE(full.angular_suppression_factor == 1.0);
+  CHUI_REQUIRE(full.torque_adequate);
+  CHUI_REQUIRE(close(full.disk_mass_code, 5.0e9, 1.0e-14));
+  CHUI_REQUIRE(close(full.disk_fraction, 0.5, 1.0e-14));
+  CHUI_REQUIRE(close(full.disk_gas_fraction, 0.4, 1.0e-14));
+  CHUI_REQUIRE(close(full.cold_rate_code, torque, 1.0e-6));
+
+  // Suppression: (c_s / V_phi)^3 / C_visc = (1/2)^3 / 2.
+  p::BhSupplyInputs suppressed = in;
+  suppressed.c_visc = 2.0;
+  suppressed.use_torque = false;
+  const p::BhSupplyEstimate damped = p::estimateBhSupply(both, suppressed, frame);
+  CHUI_REQUIRE(close(damped.hot_rotation_speed, 200.0, 1.0e-14));
+  CHUI_REQUIRE(close(damped.angular_suppression_factor, 0.0625, 1.0e-14));
+  CHUI_REQUIRE(close(damped.hot_rate_code, 0.0625 * bondi, 1.0e-12));
+  CHUI_REQUIRE(close(damped.bondi_unsuppressed_rate_code, bondi, 1.0e-12));
+
+  // Each phase feeds one estimator only.
+  p::BhKernelStatistics hot_only;
+  hot_only.hot = hot;
+  const p::BhSupplyEstimate from_hot = p::estimateBhSupply(hot_only, in, frame);
+  CHUI_REQUIRE(from_hot.cold_rate_code == 0.0 && from_hot.hot_rate_code == full.hot_rate_code);
+  const p::BhSupplyEstimate from_cold = p::estimateBhSupply(cold_and_stars, in, frame);
+  CHUI_REQUIRE(from_cold.hot_rate_code == 0.0 && from_cold.cold_rate_code > 0.0);
+  // Stars alone make a disk but offer no gas to draw.
+  p::BhKernelStatistics stars_only = cold_and_stars;
+  stars_only.cold = p::BhPhaseSums{};
+  stars_only.cold_counter_rotating_mass = 0.0;
+  stars_only.cold_r_cross_p = {};
+  stars_only.star_r_cross_p = {0.0, 0.0, 1.0};
+  CHUI_REQUIRE(p::estimateBhSupply(stars_only, in, frame).cold_rate_code == 0.0);
+}
+
 void testFrictionLimits() {
   // Small-X series continuity with the closed form. The bracket scales as
   // X^3, so X^3 is divided out (1.2e-5 of genuine variation over the gap).
@@ -217,6 +294,7 @@ int main() {
   testDiskCappedRetainsExcess();
   testLedgersAndEddington();
   testSupplyClosures();
+  testSupplyEstimates();
   testFrictionLimits();
   testKerrLimits();
   testBlandfordZnajekAreaTheorem();

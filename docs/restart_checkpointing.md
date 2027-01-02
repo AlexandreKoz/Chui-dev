@@ -1106,4 +1106,3 @@ which keeps feedback running but is not bit-identical to the uninterrupted run.
 The `star_formation` module sidecar writes every floating point ledger value with 17 significant digits, so a
 resumed run continues its cumulative ledgers exactly. Restart files written earlier hold 6 digits; they load, and
 their ledgers keep that rounding.
-
